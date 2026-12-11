@@ -2,6 +2,7 @@ use service::Connection;
 use storage::Segment;
 use storage::protocol::TensorListing;
 
+use super::accounting::DeltaLedger;
 use super::accounting::{DeviceAccounting, ServingAccounting};
 use super::exclusive::untaken_device_bytes;
 use super::transport::FullDuplex;
@@ -1154,20 +1155,24 @@ fn sanitizer_accounting_charge_refusal_does_not_mutate_private_bytes_or_drift_en
     let full_duplex = FullDuplex::from_client(sanitizer_client, false).unwrap();
     let accounting = SanitizerAccounting::new(gpu, GPU_TOTAL, SANITIZER_LIMIT, full_duplex);
 
-    // 1. Initial 10 MiB charge fits within both `memory_limit` (50 MiB) and server room (25 + 10 <= 50 MiB).
-    accounting.charge(dev, 10 * MIB).unwrap();
-    assert_eq!(service::lock(&accounting.ledger).private_bytes, 10 * MIB);
+    // 1. Initial 10 MiB delta fits within both `memory_limit` (50 MiB) and server room (25 + 10 <= 50 MiB).
+    accounting.apply_delta(dev, 1, (10 * MIB) as i64).unwrap();
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        10 * MIB
+    );
 
-    // 2. 40 MiB charge passes local `<= 50 MiB` fast-fail, hits Storage Server `OutsideBound`
-    //    `Quota` refusal (25 + 40 = 65 > 50 MiB), and MUST leave `private_bytes` untouched at 10 MiB!
+    // 2. +30 MiB raise (`10 + 30 = 40 MiB`) passes local `<= 50 MiB` fast-fail, hits Storage Server
+    //    `OutsideBound` `Quota` refusal (25 + 40 = 65 > 50 MiB), and MUST leave `committed_bytes`
+    //    untouched at 10 MiB and `seq = 2` unapplied!
     let refused = accounting
-        .charge(dev, 40 * MIB)
-        .expect_err("Storage Server OutsideBound must refuse 40 MiB charge");
+        .apply_delta(dev, 2, (30 * MIB) as i64)
+        .expect_err("Storage Server OutsideBound must refuse 40 MiB total");
     assert!(refused.is_quota(), "expected typed Quota error: {refused}");
     assert_eq!(
-        service::lock(&accounting.ledger).private_bytes,
+        service::lock(&accounting.ledger).delta.committed_bytes(),
         10 * MIB,
-        "refused Storage Server RPC must never advance SanitizerAccounting.private_bytes"
+        "refused Storage Server RPC must never advance SanitizerAccounting committed_bytes"
     );
 
     // 3. Subsequent `end_window(5 MiB)` computes `5 + 10 = 15 MiB` (NOT `5 + 40 = 45 MiB`),
@@ -1176,16 +1181,22 @@ fn sanitizer_accounting_charge_refusal_does_not_mutate_private_bytes_or_drift_en
     accounting
         .end_window(dev, StorageTag::Sanitizer, 5 * MIB)
         .unwrap();
-    assert_eq!(service::lock(&accounting.ledger).private_bytes, 10 * MIB);
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        10 * MIB
+    );
     assert_eq!(service::lock(&accounting.ledger).driver_bytes, 5 * MIB);
 
-    // 4. Subsequent raising charge `46 MiB` (`46 + 5 = 51 MiB > 50 MiB`, `46 > 10`) still trips
-    //    local fast-fail against `memory_limit` without mutating `private_bytes`.
+    // 4. Subsequent raising delta `+36 MiB` (`10 + 36 + 5 = 51 MiB > 50 MiB`) still trips local
+    //    fast-fail against `memory_limit` without mutating `committed_bytes` or marking `seq = 3`.
     let over_limit = accounting
-        .charge(dev, 46 * MIB)
-        .expect_err("raising charge over memory_limit must fast-fail");
+        .apply_delta(dev, 3, (36 * MIB) as i64)
+        .expect_err("raising delta over memory_limit must fast-fail");
     assert!(over_limit.is_quota());
-    assert_eq!(service::lock(&accounting.ledger).private_bytes, 10 * MIB);
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        10 * MIB
+    );
 
     accounting.clear_reservations();
     let _ = sibling.reserve(
@@ -1195,8 +1206,9 @@ fn sanitizer_accounting_charge_refusal_does_not_mutate_private_bytes_or_drift_en
         Some(SANITIZER_LIMIT),
         vec![(StorageTag::Sanitizer, 0)],
     );
-    assert_eq!(service::lock(&accounting.ledger).private_bytes, 0);
+    assert_eq!(service::lock(&accounting.ledger).delta.committed_bytes(), 0);
     assert_eq!(service::lock(&accounting.ledger).driver_bytes, 0);
+    assert_eq!(service::lock(&accounting.ledger).explicit_bytes, 0);
 }
 
 /// Verifies P0-1: cloning `Arc<AccountingGuard>` from a temporary loader struct into a retained
@@ -1287,6 +1299,218 @@ fn sanitizer_accounting_guard_survives_loader_drop_when_cloned_into_session_owne
     // zeroes `StorageTag::Sanitizer`.
     drop(session_private);
     assert!(!platform::private::is_registered(dev));
-    assert_eq!(service::lock(&backend.ledger).private_bytes, 0);
+    assert_eq!(service::lock(&backend.ledger).delta.committed_bytes(), 0);
     assert_eq!(service::lock(&backend.ledger).driver_bytes, 0);
+    assert_eq!(service::lock(&backend.ledger).explicit_bytes, 0);
+}
+
+/// Verifies `#2176` P0 against a real `StorageServer`:
+/// - `StorageClient::reserve_sanitizer` routes through the registered single-owner
+///   `SanitizerAccounting` connection (one `ClientId` / `WindowOwner` for private deltas,
+///   measurement windows, and explicit reservations).
+/// - An over-limit `end_window` (`private + driver > memory_limit`) cleanly exits the Storage
+///   Server's exclusive GPU measurement window and returns typed `platform::Error::Quota`.
+/// - Follow-up `reserve_sanitizer` and a sibling connection's `window_begin` / `window_end`
+///   immediately succeed without deadlocking behind a leaked window.
+#[test]
+fn sanitizer_single_connection_over_limit_end_window_exits_cleanly_without_deadlock() {
+    use platform::private::StorageAccounting as _;
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::accounting::SanitizerAccounting;
+
+    const MIB: u64 = 1024 * 1024;
+    const GPU_TOTAL: u64 = 100 * MIB;
+    const SANITIZER_LIMIT: u64 = 32 * MIB;
+    let gpu = [0xC7_u8; 16];
+    let dev = DeviceId(9_103);
+
+    let server = StorageServer::start();
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let scope_id = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope_id.clone()], Vec::new())
+        .unwrap();
+
+    // Open the sanitizer rank's `StorageClient` plus its single-owner `SanitizerAccounting`
+    // connection, and a separate sibling connection simulating live serving on the same GPU.
+    let launch = StorageLaunch {
+        socket: server.socket.display().to_string(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: proto::request::StandbyStorage::default(),
+    };
+    let rank_client = StorageClient::connect_rank(&launch, "model-0", 0, 2).unwrap();
+    let dedicated_raw = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope_id.clone(),
+            generation: 2,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let dedicated = FullDuplex::from_client(dedicated_raw, false).unwrap();
+    let accounting = Arc::new(SanitizerAccounting::new(
+        gpu,
+        GPU_TOTAL,
+        SANITIZER_LIMIT,
+        dedicated,
+    ));
+    rank_client.bind_sanitizer_accounting_for_test(dev, &accounting);
+
+    let sibling_raw = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope_id,
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let sibling = FullDuplex::from_client(sibling_raw, false).unwrap();
+
+    // 1. Pre-book 10 MiB private + 16 MiB explicit via the unified `StorageClient::reserve_sanitizer`.
+    accounting.apply_delta(dev, 1, (10 * MIB) as i64).unwrap();
+    rank_client
+        .reserve_sanitizer(dev, 16 * MIB, SANITIZER_LIMIT)
+        .expect("explicit reservation routes through single-owner SanitizerAccounting");
+    assert_eq!(service::lock(&accounting.ledger).explicit_bytes, 16 * MIB);
+
+    // 2. Open a measurement window and settle 30 MiB driver bytes (`10 + 30 = 40 > 32 MiB`).
+    //    `end_window` MUST return `Error::Quota` AND cleanly release the Storage Server window.
+    accounting.begin_window(dev).unwrap();
+    let err = accounting
+        .end_window(dev, StorageTag::Sanitizer, 30 * MIB)
+        .expect_err("over-limit end_window must return Quota");
+    assert!(err.is_quota(), "expected typed Quota error, got: {err}");
+
+    // 3. A sibling connection on the same GPU immediately enters and exits its own measurement
+    //    window — proving `window_holder` was NOT leaked on the over-limit `end_window`!
+    sibling
+        .window_begin(gpu)
+        .expect("sibling window_begin must not deadlock");
+    sibling
+        .window_end(gpu, GPU_TOTAL, StorageTag::Process, 4 * MIB)
+        .expect("sibling window_end succeeds cleanly");
+
+    // 4. Subsequent `reserve_sanitizer` calls on `rank_client` fail fast when over limit and
+    //    succeed immediately when clearing (`0`), with zero self-deadlock.
+    let over = rank_client
+        .reserve_sanitizer(dev, SANITIZER_LIMIT + MIB, SANITIZER_LIMIT)
+        .expect_err("over-limit reserve_sanitizer must fail fast");
+    assert!(
+        over.to_string()
+            .contains("exceeds sanitizer_config.memory_limit")
+    );
+    rank_client
+        .reserve_sanitizer(dev, 0, SANITIZER_LIMIT)
+        .expect("zeroing explicit sanitizer reservation succeeds immediately");
+    assert_eq!(service::lock(&accounting.ledger).explicit_bytes, 0);
+
+    accounting.clear_reservations();
+    let _ = sibling.reserve(gpu, GPU_TOTAL, None, None, vec![(StorageTag::Process, 0)]);
+}
+
+/// Verifies `#2176` P1 against a real `StorageServer`: when `driver_bytes` rises via `end_window`,
+/// a subsequent `apply_delta` that now exceeds `memory_limit` fails fast with `Quota` without
+/// prematurely committing `seq` or `committed_bytes`, and the exact same `seq` succeeds once
+/// `driver_bytes` drops back within budget.
+#[test]
+fn sanitizer_apply_delta_after_driver_rise_never_commits_over_limit_and_stays_retryable() {
+    use platform::private::StorageAccounting as _;
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::accounting::SanitizerAccounting;
+
+    const MIB: u64 = 1024 * 1024;
+    const GPU_TOTAL: u64 = 100 * MIB;
+    const SANITIZER_LIMIT: u64 = 32 * MIB;
+    let gpu = [0xD8_u8; 16];
+    let dev = DeviceId(9_104);
+
+    let server = StorageServer::start();
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let scope_id = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope_id.clone()], Vec::new())
+        .unwrap();
+    let dedicated_raw = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope_id,
+            generation: 2,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let dedicated = FullDuplex::from_client(dedicated_raw, false).unwrap();
+    let accounting = SanitizerAccounting::new(gpu, GPU_TOTAL, SANITIZER_LIMIT, dedicated);
+
+    // Commit 10 MiB private (seq 1), then raise driver_bytes to 18 MiB via `end_window` (total 28 <= 32).
+    accounting.apply_delta(dev, 1, (10 * MIB) as i64).unwrap();
+    accounting.begin_window(dev).unwrap();
+    accounting
+        .end_window(dev, StorageTag::Sanitizer, 18 * MIB)
+        .unwrap();
+
+    // Now seq 2 (+8 MiB private -> 10 + 8 + 18 = 36 > 32 MiB) MUST fail fast with Quota and
+    // leave both `committed_bytes == 10 MiB` and `seq 2` unapplied.
+    let err = accounting
+        .apply_delta(dev, 2, (8 * MIB) as i64)
+        .expect_err("raise crossing memory_limit after driver_bytes rise must fail");
+    assert!(err.is_quota(), "expected typed Quota error, got: {err}");
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        10 * MIB
+    );
+
+    // Lower driver_bytes to 4 MiB via `end_window`; re-applying seq 2 (+8 MiB -> 10 + 8 + 4 = 22)
+    // now succeeds because seq 2 was NOT prematurely marked applied on the rejected raise.
+    accounting.begin_window(dev).unwrap();
+    accounting
+        .end_window(dev, StorageTag::Sanitizer, 4 * MIB)
+        .unwrap();
+    accounting.apply_delta(dev, 2, (8 * MIB) as i64).unwrap();
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        18 * MIB
+    );
+
+    accounting.clear_reservations();
 }

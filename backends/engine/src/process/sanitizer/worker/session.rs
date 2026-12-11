@@ -164,7 +164,7 @@ impl Session {
             .iter()
             .filter_map(|rank| rank.model_runner.device())
             .collect();
-        settle_sanitizer_devices(&loaded_devices);
+        settle_sanitizer_devices(&loaded_devices)?;
 
         let memory_limit = spec.memory_limit;
         let baselines = measure_post_warmup_baselines(&loaded, memory_limit, offloaded)?;
@@ -238,9 +238,9 @@ impl Session {
     /// Re-measures and settles each sanitizer rank's exact driver-owned NVML bytes (e.g. cuBLASLt
     /// handles/workspaces lazily created on a forward) into `Item::Sanitizer` in parallel across
     /// devices.
-    pub(super) fn settle_sanitizer_memory(&self) {
+    pub(super) fn settle_sanitizer_memory(&self) -> Result<()> {
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
-        settle_sanitizer_devices(&devices);
+        settle_sanitizer_devices(&devices)
     }
 
     /// Verifies candidate generation `generation` (`stated`) directly against pinned Gen 0
@@ -394,7 +394,8 @@ impl Session {
         let operator_ms = operator_began.elapsed().as_millis() as u64;
         let forward_ms = began.elapsed().as_millis() as u64;
         self.publish(peers)?;
-        self.settle_sanitizer_memory();
+        self.settle_sanitizer_memory()
+            .map_err(|error| Failure::clean(format!("{error:#}")))?;
 
         let agreement_began = Instant::now();
         let staged = self
@@ -934,7 +935,7 @@ fn size_and_warm_golden(
         }
 
         let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
-        settle_sanitizer_devices(&devices);
+        settle_sanitizer_devices(&devices)?;
         for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
             if let Some(bytes) = measured {
                 reserve_outside(rank.client.as_deref(), rank.device, bytes, memory_limit)?;
@@ -987,7 +988,7 @@ fn remeasure_after_reclaim(
             .model_runner
             .device()
             .context("a sanitizer rank serves no device")?;
-        settle_sanitizer_device(device);
+        settle_sanitizer_device(device)?;
         let post_reclaim = settle_nvml_outside(
             rank.client.as_deref(),
             device,
@@ -1262,7 +1263,7 @@ fn load_golden_ranks(
             launch,
             preloaded_devices,
             open_keys,
-        );
+        )?;
         let loaded = load_ranks(
             model_runners,
             Backing::Sanitizer {

@@ -270,6 +270,8 @@ fn step_sync_coordinates_multi_rank_rounds_and_aborts_immediately_on_cancel() {
     );
 }
 
+static GPU_SETTLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Verifies P0-2(a): multi-GPU `settle_sanitizer_devices` (`devices.len() > 1`) propagates the
 /// caller's `EpochContext` (`PrivateScope`) to every scoped settle worker thread so every GPU
 /// settles into its isolated `StorageTag::Sanitizer` backend and NEVER falls back to live
@@ -296,7 +298,12 @@ fn multi_gpu_settle_sanitizer_devices_preserves_private_scope_without_polluting_
     }
 
     impl StorageAccounting for RecordingAccounting {
-        fn charge(&self, _device: DeviceId, _total_bytes: u64) -> platform::Result<()> {
+        fn apply_delta(
+            &self,
+            _device: DeviceId,
+            _seq: u64,
+            _delta_bytes: i64,
+        ) -> platform::Result<()> {
             Ok(())
         }
         fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
@@ -316,8 +323,14 @@ fn multi_gpu_settle_sanitizer_devices_preserves_private_scope_without_polluting_
         }
     }
 
-    let dev0 = DeviceId(9_201);
-    let dev1 = DeviceId(9_202);
+    let _serial = GPU_SETTLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (dev0, dev1) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
+        (DeviceId(0), DeviceId(1))
+    } else {
+        (DeviceId(9_201), DeviceId(9_202))
+    };
     let serving_backend = RecordingAccounting::new();
     let sanitizer_backend = RecordingAccounting::new();
 
@@ -350,7 +363,7 @@ fn multi_gpu_settle_sanitizer_devices_preserves_private_scope_without_polluting_
     )
     .unwrap();
 
-    super::memory::settle_sanitizer_devices(&[dev0, dev1]);
+    super::memory::settle_sanitizer_devices(&[dev0, dev1]).unwrap();
 
     // Live serving backends must receive ZERO windows from multi-GPU sanitizer settlement.
     assert!(
@@ -365,6 +378,181 @@ fn multi_gpu_settle_sanitizer_devices_preserves_private_scope_without_polluting_
         settled,
         vec![(dev0, StorageTag::Sanitizer), (dev1, StorageTag::Sanitizer)]
     );
+}
+
+/// Verifies `#2176` P0: `settle_sanitizer_device` and multi-GPU `settle_sanitizer_devices` never
+/// swallow `OutsideExceeded` / `Error::Quota` or window failures returned by `end_window`.
+#[test]
+fn settle_sanitizer_device_propagates_quota_and_window_errors_without_swallowing() {
+    use platform::DeviceId;
+    use platform::private::{PrivateScope, StorageAccounting, StorageTag};
+
+    use crate::process::control::host::EpochContext;
+
+    struct FailingWindowAccounting {
+        fail_device: DeviceId,
+    }
+
+    impl StorageAccounting for FailingWindowAccounting {
+        fn apply_delta(
+            &self,
+            _device: DeviceId,
+            _seq: u64,
+            _delta_bytes: i64,
+        ) -> platform::Result<()> {
+            Ok(())
+        }
+        fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+            Ok(())
+        }
+        fn end_window(
+            &self,
+            device: DeviceId,
+            _tag: StorageTag,
+            _bytes: u64,
+        ) -> platform::Result<()> {
+            if device == self.fail_device {
+                return Err(platform::Error::Quota(
+                    "simulated OutsideExceeded on sanitizer window_end".into(),
+                ));
+            }
+            Ok(())
+        }
+        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let _serial = GPU_SETTLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (ok_dev, fail_dev) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
+        (DeviceId(0), DeviceId(1))
+    } else {
+        (DeviceId(9_211), DeviceId(9_212))
+    };
+    let backend = Arc::new(FailingWindowAccounting {
+        fail_device: fail_dev,
+    });
+
+    let mut ctx = EpochContext::default();
+    ctx.private_scope = Some(PrivateScope::new());
+    let _ctx_guard = ctx.enter();
+
+    let _g0 =
+        platform::private::register(ok_dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
+            .unwrap();
+    let _g1 =
+        platform::private::register(fail_dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
+            .unwrap();
+
+    super::memory::settle_sanitizer_device(ok_dev).expect("healthy device settles cleanly");
+    let single_err = super::memory::settle_sanitizer_device(fail_dev)
+        .expect_err("single-GPU settle_sanitizer_device must propagate Quota error");
+    assert!(
+        format!("{single_err:#}").contains("OutsideExceeded"),
+        "expected Quota/OutsideExceeded error, got: {single_err:#}"
+    );
+
+    let multi_err = super::memory::settle_sanitizer_devices(&[ok_dev, fail_dev])
+        .expect_err("multi-GPU settle_sanitizer_devices must propagate Quota error");
+    assert!(
+        format!("{multi_err:#}").contains("OutsideExceeded"),
+        "expected Quota/OutsideExceeded error, got: {multi_err:#}"
+    );
+}
+
+/// Verifies `#2186` P0: single-host `Role::Alone` in `connect_leader_peers` returns a never-closing
+/// `lost_rx` channel so `run_leader_loop` (`next_leader_event`) never fires a spurious
+/// `"peer disconnected"` poisoned teardown after `GoldenRef` warmup and delivers
+/// `PublishReference`, `Verify`, `Shutdown`, and `CancelSignal` cleanly.
+#[test]
+fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer_disconnect() {
+    use std::sync::Mutex;
+
+    use crate::process::control::host::CancelSignal;
+    use crate::process::sanitizer::worker::{
+        LeaderLoopEvent, connect_leader_peers, next_leader_event,
+    };
+    use crate::process::sanitizer::{Role, SanitizerRequest, SanitizerSpec};
+
+    let launch = testkit::serving::launch();
+    let golden = launch.engine_config.graph_options();
+    let tolerance = launch.engine_config.sanitizer.tolerance;
+    let mut spec = SanitizerSpec {
+        role: Role::Alone,
+        launch,
+        storage: crate::storage::client::StorageLaunch {
+            socket: String::new(),
+            deployment: String::new(),
+            claim: [0; 16],
+            tcp: None,
+            peers: Vec::new(),
+            epoch: 1,
+            standby: false,
+            standby_storage: proto::request::StandbyStorage::default(),
+        },
+        golden: golden.clone(),
+        batches: Vec::new(),
+        replay_tokens: 1,
+        memory_limit: 0,
+        pre_resolved_env: None,
+    };
+    let peer_lost = Arc::new(Mutex::new(None));
+    let leader_diag = Arc::new(Mutex::new(None));
+    let cancel = Arc::new(CancelSignal::default());
+
+    let (_peers, lost_rx) =
+        connect_leader_peers(&mut spec, &peer_lost, &leader_diag, &cancel).unwrap();
+    let cancel_rx = cancel.channel();
+    let (req_tx, req_rx) = crossbeam_channel::unbounded();
+
+    // `lost_rx` MUST remain permanently pending (never Disconnected) for `Role::Alone`.
+    assert!(matches!(
+        lost_rx.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    ));
+
+    // Deliver `PublishReference`, `Verify`, and `Shutdown` sequentially through `next_leader_event`.
+    req_tx.send(SanitizerRequest::PublishReference).unwrap();
+    assert!(matches!(
+        next_leader_event(&req_rx, &cancel_rx, &lost_rx),
+        LeaderLoopEvent::Request(SanitizerRequest::PublishReference)
+    ));
+
+    req_tx
+        .send(SanitizerRequest::Verify {
+            generation: 2,
+            stated: Box::new(golden.clone()),
+            golden: Box::new(golden),
+            tolerance,
+        })
+        .unwrap();
+    assert!(matches!(
+        next_leader_event(&req_rx, &cancel_rx, &lost_rx),
+        LeaderLoopEvent::Request(SanitizerRequest::Verify { generation: 2, .. })
+    ));
+
+    req_tx.send(SanitizerRequest::Shutdown).unwrap();
+    assert!(matches!(
+        next_leader_event(&req_rx, &cancel_rx, &lost_rx),
+        LeaderLoopEvent::Request(SanitizerRequest::Shutdown)
+    ));
+
+    // Closing `req_tx` produces orderly `Closed` (not `PeerLost`).
+    drop(req_tx);
+    assert!(matches!(
+        next_leader_event(&req_rx, &cancel_rx, &lost_rx),
+        LeaderLoopEvent::Closed
+    ));
+
+    // Triggering `CancelSignal` wakes `next_leader_event` with `Cancelled`.
+    let (_req_tx2, req_rx2) = crossbeam_channel::unbounded::<SanitizerRequest>();
+    cancel.trigger();
+    assert!(matches!(
+        next_leader_event(&req_rx2, &cancel_rx, &lost_rx),
+        LeaderLoopEvent::Cancelled
+    ));
 }
 
 /// Verifies P0-5: `run_offline_step_sequence` coordinates all ranks across prefix steps and the

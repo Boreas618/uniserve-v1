@@ -250,58 +250,77 @@ pub(super) fn settle_nvml_outside(
 
 /// Settles driver-attributed NVML bytes for `device` into `StorageTag::Sanitizer` when an
 /// accounting backend is registered on this device.
-pub(super) fn settle_sanitizer_device(device: DeviceId) {
+///
+/// Propagates `OutsideExceeded` (`Error::Quota`) and measurement-window failures directly to the
+/// caller instead of swallowing them, so callers never issue follow-up reservations after a
+/// failed window settlement.
+pub(super) fn settle_sanitizer_device(device: DeviceId) -> Result<()> {
     if !platform::private::is_registered(device) {
-        return;
+        return Ok(());
     }
-    let result = platform::private::MeasuredWindow::enter(
-        device,
-        platform::private::StorageTag::Sanitizer,
-        0,
-    )
-    .and_then(|window| window.settle_current());
-    if let Err(error) = result {
-        tracing::debug!(
-            device = %device,
-            %error,
-            "settling sanitizer process NVML bytes after replay forward failed"
-        );
-    }
+    platform::private::MeasuredWindow::enter(device, platform::private::StorageTag::Sanitizer, 0)
+        .and_then(|window| window.settle_current())
+        .with_context(|| {
+            format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
+        })?;
+    Ok(())
 }
 
 /// Settles per-GPU driver-attributed NVML bytes into `Item::Sanitizer` in parallel across devices
 /// so per-GPU measurement windows do not serialize across ranks, propagating the caller's active
-/// [`crate::process::control::host::EpochContext`] (and isolated `PrivateScope`) to every worker.
-pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) {
+/// [`crate::process::control::host::EpochContext`] (and isolated `PrivateScope`) to every worker
+/// and returning the first settlement error without swallowing quota or window failures.
+pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
     if devices.len() <= 1 {
         for &device in devices {
-            settle_sanitizer_device(device);
+            settle_sanitizer_device(device)?;
         }
-        return;
+        return Ok(());
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(devices.len());
+        let mut first_error: Option<anyhow::Error> = None;
         for &device in devices {
             match super::rank::spawn_scoped_with_scope(
                 scope,
                 format!("sanitizer-settle-{}", device.0),
                 move || settle_sanitizer_device(device),
             ) {
-                Ok(handle) => handles.push(handle),
+                Ok(handle) => handles.push((device, handle)),
                 Err(error) => {
                     tracing::debug!(
                         device = %device,
                         %error,
                         "spawning sanitizer settle thread failed; settling inline"
                     );
-                    settle_sanitizer_device(device);
+                    if let Err(err) = settle_sanitizer_device(device)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
                 }
             }
         }
-        for handle in handles {
-            let _ = handle.join();
+        for (device, handle) in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(anyhow!("sanitizer settle thread on {device} panicked"));
+                    }
+                }
+            }
         }
-    });
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Exact [`crate::storage::pool::KvCacheConfig`] for a sanitizer rank with `units` arena units and

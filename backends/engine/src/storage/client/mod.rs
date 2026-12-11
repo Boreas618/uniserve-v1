@@ -156,6 +156,10 @@ struct StorageClientInner {
     /// Host-owned registry of live in-process device buffers for zero-IPC P2P copies across
     /// co-resident co-resident epochs.
     buffers: Arc<DeviceBufferRegistry>,
+    /// Single-owner per-device [`SanitizerAccounting`] handles registered by this client so
+    /// explicit `reserve_sanitizer` calls route over the exact same Storage Server connection
+    /// (`WindowOwner`) as private VMM deltas and `MeasuredWindow` settlements.
+    sanitizer_accounting: Mutex<BTreeMap<DeviceId, Weak<SanitizerAccounting>>>,
 }
 
 /// Fast local bookkeeping held beside the full-duplex transport; NEVER locked across RPCs.
@@ -312,6 +316,7 @@ impl StorageClient {
                 session: RwLock::new(None),
                 window_launch,
                 buffers,
+                sanitizer_accounting: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -358,8 +363,31 @@ impl StorageClient {
             installed = Some(Arc::clone(&backend));
             Ok(backend as Arc<dyn StorageAccounting>)
         })?;
-        Ok(guard
-            .and_then(|guard| installed.map(|backend| AccountingGuard::sanitizer(guard, backend))))
+        Ok(guard.and_then(|guard| {
+            installed.map(|backend| {
+                lock(&self.inner.sanitizer_accounting).insert(device, Arc::downgrade(&backend));
+                AccountingGuard::sanitizer(guard, backend)
+            })
+        }))
+    }
+
+    /// Returns the active single-owner [`SanitizerAccounting`] backend for `device`, if any.
+    fn sanitizer_accounting(&self, device: DeviceId) -> Option<Arc<SanitizerAccounting>> {
+        let mut table = lock(&self.inner.sanitizer_accounting);
+        let entry = table.get(&device).and_then(Weak::upgrade);
+        if entry.is_none() {
+            table.remove(&device);
+        }
+        entry
+    }
+
+    #[cfg(test)]
+    fn bind_sanitizer_accounting_for_test(
+        &self,
+        device: DeviceId,
+        backend: &Arc<SanitizerAccounting>,
+    ) {
+        lock(&self.inner.sanitizer_accounting).insert(device, Arc::downgrade(backend));
     }
 
     pub(crate) fn register_private_device(
@@ -373,7 +401,6 @@ impl StorageClient {
         let gpu = self.gpu(device)?;
         let total = device.total_memory()?;
         let this = Arc::clone(self);
-
 
         let hub = DeviceAccounting::for_device(device);
         if lock(&hub.slots)

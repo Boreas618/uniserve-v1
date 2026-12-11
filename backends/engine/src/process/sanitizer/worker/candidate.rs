@@ -52,15 +52,16 @@ pub(super) struct Candidate {
 }
 
 /// Collects canonical sorted kernel descriptor entries (`operator|entry` plus `module:<key>`)
-/// from a rank's profiled launch [`Keys`] and loaded [`ops::Generation`] for cryptographic
+/// from a rank's profiled launch records and loaded [`ops::Generation`] for cryptographic
 /// isomorphic fingerprinting ([`super::super::published::kernel_digest_of`]).
 pub(super) fn kernel_entries_of(
-    keys: &Keys,
+    keys: &BTreeSet<ops::LaunchRecord>,
     kernels: &ops::Generation,
     replaced: Option<&BTreeMap<builder::Key, builder::Key>>,
 ) -> BTreeSet<String> {
     let mut entries = BTreeSet::new();
-    for (op, entry) in keys {
+    for record in keys {
+        let (op, entry) = (record.operator.as_ref(), record.key.as_str());
         let resolved = match replaced {
             Some(map) if !map.is_empty() => entry
                 .split(' ')
@@ -72,7 +73,7 @@ pub(super) fn kernel_entries_of(
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
-            _ => entry.clone(),
+            _ => entry.to_owned(),
         };
         entries.insert(format!("launch:{op}:{resolved}"));
     }

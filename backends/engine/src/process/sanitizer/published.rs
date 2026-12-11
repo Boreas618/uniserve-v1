@@ -203,16 +203,16 @@ pub(crate) fn config_digest_of(config: &EngineConfig) -> [u8; 32] {
 /// (`toolchain`, `target`, `device`, and per-kind toolchains). Returns `[0; 32]` when the build
 /// lacks a populated toolchain or target (such as meta/uninitialized builds) or on encode error.
 pub(crate) fn build_digest_of(build: &builder::Build) -> [u8; 32] {
-    if build.toolchain.is_empty() || build.target.is_empty() {
+    if build.toolchains.all.is_empty() || build.target.is_empty() {
         return [0; 32];
     }
     let key = (
-        build.toolchain.as_str(),
+        build.toolchains.all.as_str(),
         build.target.as_str(),
         build.device.as_str(),
-        build.toolchain_for(builder::Kind::Triton),
-        build.toolchain_for(builder::Kind::CuteDsl),
-        build.toolchain_for(builder::Kind::Nvcc),
+        build.toolchains.for_kind(builder::Kind::Triton),
+        build.toolchains.for_kind(builder::Kind::CuteDsl),
+        build.toolchains.for_kind(builder::Kind::Nvcc),
     );
     let Ok(encoded) = service::msgpack::encode(&key) else {
         return [0; 32];
