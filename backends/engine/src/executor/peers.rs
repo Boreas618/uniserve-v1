@@ -1062,6 +1062,22 @@ impl Remote {
         }
     }
 
+    /// Enqueues a lock-free Phase-2 [`MainProcessRequest::ReleaseSanitizerSlot`] directive
+    /// (`id == 0`) to release or abort a coordinated sanitizer slot on the peer without acquiring
+    /// `in_flight`.
+    pub(super) fn release_sanitizer_slot(&self, token: u64, proceed: bool, reason: Option<String>) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let frame = ToPeer {
+            id: 0,
+            request: MainProcessRequest::release_sanitizer_slot(token, proceed, reason),
+        };
+        if self.outbox.send(frame).is_ok() {
+            self.wake.wake();
+        }
+    }
+
     /// Ends the epoch on the peer (Phase 1): sends `MainProcessRequest::Close`, which tells the
     /// peer to stop accepting new batches, reply [`MainProcessResponse::CloseAck`], and begin
     /// Phase 2 worker teardown, while keeping the link waiting up to `bound` for the peer to close

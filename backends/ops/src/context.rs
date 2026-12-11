@@ -68,6 +68,7 @@ struct InputStaging {
 }
 
 /// The execution resources of one runner's forwards.
+#[derive(Clone)]
 pub struct Context {
     /// The GPU ordinal and the stream of a context that launches; a meta context has neither.
     device: Option<(usize, Stream)>,

@@ -177,7 +177,7 @@ use self::thread::Thread;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -633,6 +633,61 @@ impl Drop for PrepareTicket {
     }
 }
 
+/// RAII ticket attached to [`Job::SanitizerSlot`] ensuring that if the job is cancelled by
+/// `Queue::begin_close`, skipped on a sticky device error, rejected on submit, or aborted at
+/// Phase-1 consensus, any uncommitted Phase-1 [`PrepareTicket`] aborts first and the owning
+/// [`SanitizerSlotRegistry`] is idempotently notified via `note_serving_declined` so committed
+/// multi-GPU sanitizer steps hand off immediately to direct execution.
+pub(crate) struct SanitizerSlotTicket {
+    pub(super) route_id: u64,
+    pub(super) token: u64,
+    pub(super) device: DeviceId,
+    pub(super) prepare: Option<PrepareTicket>,
+    slots: Option<Arc<crate::process::control::sanitizer_slot::SanitizerSlotRegistry>>,
+    executed: bool,
+}
+
+impl SanitizerSlotTicket {
+    pub(crate) fn new(
+        route_id: u64,
+        token: u64,
+        device: DeviceId,
+        prepare: PrepareTicket,
+        slots: Option<Arc<crate::process::control::sanitizer_slot::SanitizerSlotRegistry>>,
+    ) -> Self {
+        Self {
+            route_id,
+            token,
+            device,
+            prepare: Some(prepare),
+            slots,
+            executed: false,
+        }
+    }
+
+    pub(super) fn registry(
+        &self,
+    ) -> Option<&Arc<crate::process::control::sanitizer_slot::SanitizerSlotRegistry>> {
+        self.slots.as_ref()
+    }
+
+    pub(super) fn mark_executed(&mut self) {
+        self.executed = true;
+    }
+}
+
+impl Drop for SanitizerSlotTicket {
+    fn drop(&mut self) {
+        // Abort any uncommitted Phase-1 barrier before recording serving decline.
+        drop(self.prepare.take());
+        if !self.executed
+            && let Some(slots) = &self.slots
+        {
+            slots.note_serving_declined(self.device, self.token, self.route_id);
+        }
+    }
+}
+
 /// The streams of each kind a worker makes for each runner (and each group's side streams) at
 /// its start for the generation updates beside serving to take ([`Worker::spawn`]): an update's
 /// profile instances, its model's instance and the capture instances its commit renews take a
@@ -737,6 +792,9 @@ pub(crate) enum Job {
     /// Roll the generation of this number back, on trial or prepared and never switched to: its
     /// graphs are released, and after a trial the generation it replaced serves again.
     Rollback(u64),
+    /// Hardware-ordered sanitizer replay slot inserted between serving batches when a colocated
+    /// in-process sanitizer shares `>= 2` GPUs with live serving epochs.
+    SanitizerSlot(SanitizerSlotTicket),
     /// Call `operation` with the runners between two jobs; when `quiesce` is set, only once the
     /// device has passed everything they issued.
     Control {
@@ -798,6 +856,7 @@ impl Job {
             Self::Switch(_) => c"hlse.worker.switch",
             Self::Commit(_) => c"hlse.worker.commit",
             Self::Rollback(_) => c"hlse.worker.rollback",
+            Self::SanitizerSlot(_) => c"hlse.worker.sanitizer_slot",
             Self::Control { .. } => c"hlse.worker.control",
         }
     }
@@ -887,6 +946,9 @@ impl std::fmt::Display for Job {
             Self::Switch(number) => write!(formatter, "switching to generation {number}"),
             Self::Commit(number) => write!(formatter, "committing generation {number}"),
             Self::Rollback(number) => write!(formatter, "rolling back generation {number}"),
+            Self::SanitizerSlot(ticket) => {
+                write!(formatter, "executing sanitizer slot {}", ticket.token)
+            }
             Self::Control { label, .. } => formatter.write_str(label),
         }
     }
@@ -985,6 +1047,9 @@ pub(super) struct Counters {
 /// The worker of one device, as every other thread holds it.
 pub struct Worker {
     device: Option<DeviceId>,
+    /// Logical GPU ordinal used by [`SanitizerSlotRegistry`] (`device.0` on CUDA workers, or
+    /// `rank` by default on pure-CPU test workers).
+    slot_device: AtomicI32,
     /// The worker group the device is a rank of, and the rank's place among those that report to
     /// the group's [`Watermark`].
     group: GroupId,
@@ -1184,6 +1249,7 @@ impl Worker {
 
         Ok(Self {
             device,
+            slot_device: AtomicI32::new(device.map_or(rank as i32, |d| d.0)),
             group,
             rank,
             first,
@@ -1201,6 +1267,31 @@ impl Worker {
     /// The CUDA device this worker issues on, if it has one.
     pub(crate) fn device(&self) -> Option<DeviceId> {
         self.device
+    }
+
+    /// Logical GPU ordinal used to look up [`Job::SanitizerSlot`] actions in
+    /// [`crate::process::control::sanitizer_slot::SanitizerSlotRegistry`].
+    pub(crate) fn slot_device(&self) -> DeviceId {
+        DeviceId(self.slot_device.load(Ordering::Relaxed))
+    }
+
+    /// Overrides the logical GPU ordinal for pure-CPU tests where `self.device` is `None`.
+    #[cfg(test)]
+    pub(crate) fn set_slot_device(&self, device: DeviceId) {
+        self.slot_device.store(device.0, Ordering::Relaxed);
+    }
+
+    /// Submits a hardware-ordered [`Job::SanitizerSlot`] between adjacent serving batches on this
+    /// worker's queue.
+    pub(crate) fn sanitizer_slot(
+        &self,
+        route_id: u64,
+        token: u64,
+        prepare: PrepareTicket,
+    ) -> Result<Submission> {
+        let slots = crate::process::control::host::current_sanitizer_slots();
+        let ticket = SanitizerSlotTicket::new(route_id, token, self.slot_device(), prepare, slots);
+        self.queue.submit(Job::SanitizerSlot(ticket))
     }
 
     /// The worker group the device is a rank of.

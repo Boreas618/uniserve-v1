@@ -477,10 +477,29 @@ enum AlignKey {
 /// (`ModelRunner::shadow_forward`), replayed on the sanitizer's least-priority primary-context
 /// stream without per-step kernel launch overhead.
 struct ShadowGraph {
-    executable: Executable,
+    executable: Arc<Executable>,
     copies: Copies,
     kernels: Arc<Generation>,
     outputs: Option<(Tensor, Tensor)>,
+}
+
+/// Prepared input-staging and context-save state returned by [`Graphs::begin_shadow_step`] so
+/// eager and offline-diagnostic sanitizer forwards can dispatch their GPU launch through
+/// `SanitizerSlot` while dropping the runner lock during dispatch, then complete readback and
+/// synchronization via [`Graphs::finish_shadow_step`].
+pub(crate) struct ShadowStepPrep {
+    slot: usize,
+    serving: Arc<Generation>,
+    load: Option<ops::moe::ExpertLoad>,
+    stream: Stream,
+    held: Event<Recording>,
+}
+
+impl ShadowStepPrep {
+    /// Sanitizer compute stream on which the prepared step will launch.
+    pub(crate) fn stream(&self) -> &Stream {
+        &self.stream
+    }
 }
 
 /// The captured graphs of one runner, the context its forwards compute under, and the
@@ -2264,22 +2283,23 @@ impl Graphs {
         })
     }
 
-    /// Shared staging, context save/restore, synchronization, and sticky-error check used by both
-    /// [`Graphs::run_shadow_eager`] and [`Graphs::run_shadow_diagnostic`].
-    fn run_shadow_step<T>(
+    /// Prepares inputs, stages H2D copies onto the sanitizer stream, and binds `kernels` onto the
+    /// launching context ahead of a dispatched eager or offline-diagnostic sanitizer forward.
+    /// Pair every call with [`Self::finish_shadow_step`] to restore context state, release the
+    /// input buffer slot, synchronize once, and check sticky device faults.
+    pub(crate) fn begin_shadow_step(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: Arc<Generation>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        run: impl FnOnce(&Cuda) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<ShadowStepPrep> {
         self.prepare_inputs(runner, bucket, fill)?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
         let cuda = self.cuda()?;
         let serving = Arc::clone(&self.state.borrow().serving);
 
-        // The copies hold the slot and the input tensors until the device passed them.
+        // The copies hold the slot and the input tensors until the device passes them.
         let _copied = self.with_buffer(|buffer| {
             buffer.issue(
                 slot,
@@ -2296,15 +2316,77 @@ impl Graphs {
         cuda.launching.set_expert_load(None);
         cuda.launching.set_kernels(kernels);
         cuda.launching.reset();
-        let result = run(cuda);
-        cuda.launching.set_kernels(serving);
-        cuda.launching.set_expert_load(load);
+        let held = self.launch_leases(cuda)?;
+        Ok(ShadowStepPrep {
+            slot,
+            serving,
+            load,
+            stream: cuda.stream.clone(),
+            held,
+        })
+    }
 
-        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+    /// Executes an eager sanitizer forward body on the launching context under `watch` (called
+    /// either on the sanitizer rank thread when `overlap_gpus <= 1` or on the overlapping serving
+    /// worker thread inside `Job::SanitizerSlot` when `overlap_gpus >= 2`).
+    pub(crate) fn execute_shadow_eager_body<T>(
+        &self,
+        runner: &dyn Forward,
+        watch: Arc<dyn ops::Profiler>,
+        run: impl FnOnce(&Stream) -> Result<T>,
+    ) -> Result<T> {
+        let cuda = self.cuda()?;
+        cuda.launching.set_profiler(Some(watch));
+        let result = computing(Some(&cuda.launching), runner.packages(), || {
+            run(&cuda.stream)
+        });
+        cuda.launching.set_profiler(None);
+        result
+    }
+
+    /// Executes an offline per-operator diagnostic forward body on the launching context under
+    /// `comparison` (called either directly or via `Job::SanitizerSlot`).
+    pub(crate) fn execute_shadow_diagnostic_body(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        comparison: Arc<std::sync::Mutex<ops::Comparison>>,
+    ) -> Result<()> {
+        let cuda = self.cuda()?;
+        cuda.launching.set_comparison(Some(comparison));
+        let result = computing(Some(&cuda.launching), runner.packages(), || {
+            runner.forward(bucket).map(drop)
+        });
+        cuda.launching.set_comparison(None);
+        result
+    }
+
+    /// Completes a shadow step prepared by [`Self::begin_shadow_step`]: runs `read` on the
+    /// sanitizer stream after `launch_result` succeeds, restores the launching context's serving
+    /// kernels and expert load counters, releases the input buffer slot, synchronizes the
+    /// sanitizer stream once, and checks sticky device faults.
+    pub(crate) fn finish_shadow_step<T>(
+        &self,
+        runner: &dyn Forward,
+        prep: ShadowStepPrep,
+        launch_result: Result<()>,
+        read: impl FnOnce(&Stream) -> Result<T>,
+    ) -> Result<T> {
+        let cuda = self.cuda()?;
+        drop(prep.held);
+        let read_result = launch_result.and_then(|()| {
+            computing(Some(&cuda.launching), runner.packages(), || {
+                read(&cuda.stream)
+            })
+        });
+        cuda.launching.set_kernels(prep.serving);
+        cuda.launching.set_expert_load(prep.load);
+
+        let released = self.with_buffer(|buffer| buffer.release(prep.slot, &cuda.stream));
         cuda.traced_forward()?;
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
-        let value = result?;
+        let value = read_result?;
         released?;
         recorded?;
         synced?;
@@ -2361,7 +2443,7 @@ impl Graphs {
         self.shadow_graphs.borrow_mut().insert(
             key,
             ShadowGraph {
-                executable,
+                executable: Arc::new(executable),
                 copies,
                 kernels,
                 outputs,
@@ -2392,17 +2474,22 @@ impl Graphs {
     }
 
     /// Replays a cached sanitizer CUDA graph for `(bucket, kernels.number())` over the inputs
-    /// written by `fill`, invoking `enter_submit` only across `cuGraphLaunch` (so multi-rank
-    /// sanitizer sessions share one `GroupMode::GraphSubmit` hold concurrent with live serving's
-    /// `GraphSubmit`), then invokes `read_outputs` on the cached output tensors, synchronizes the
-    /// sanitizer stream once, and checks sticky device errors.
-    pub(crate) fn run_shadow_graphed<T, G>(
+    /// written by `fill`, dispatching the pure `'static + Send` `cuGraphLaunch` closure through
+    /// `dispatch_launch` (either directly on the sanitizer thread when `overlap_gpus <= 1`, or
+    /// hardware-fenced on the overlapping serving worker thread via `Job::SanitizerSlot` when
+    /// `overlap_gpus >= 2`), then invokes `read_outputs` on the cached output tensors,
+    /// synchronizes the sanitizer stream once, and checks sticky device errors.
+    pub(crate) fn run_shadow_graphed<T>(
         &self,
         runner: &dyn Forward,
         (bucket, kernels): (&Bucket, Arc<Generation>),
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
         prepare_forward: impl FnOnce() -> Result<()>,
-        enter_submit: impl FnOnce() -> Result<G>,
+        dispatch_launch: impl FnOnce(
+            Stream,
+            platform::driver_gate::GroupMode,
+            Box<dyn FnOnce() -> Result<()> + Send>,
+        ) -> Result<()>,
         read_outputs: impl FnOnce(Option<&(Tensor, Tensor)>, &Stream) -> Result<T>,
     ) -> Result<T> {
         let cuda = self.cuda()?;
@@ -2425,7 +2512,13 @@ impl Graphs {
         if needs_refresh {
             let mut graphs = self.shadow_graphs.borrow_mut();
             if let Some(graph) = graphs.get_mut(&key) {
-                let _ = graph.executable.refresh()?;
+                if let Some(exec) = Arc::get_mut(&mut graph.executable) {
+                    let _ = exec.refresh()?;
+                } else {
+                    let mut cloned = graph.executable.clone_for_instantiation()?;
+                    let _ = cloned.refresh()?;
+                    graph.executable = Arc::new(cloned);
+                }
             }
         }
 
@@ -2442,7 +2535,6 @@ impl Graphs {
             check_prepared_copies(bucket, &prepared, &copies)?;
         }
 
-        let backend = backend(&cuda.stream)?;
         let _copied = self.with_buffer(|buffer| {
             buffer.issue(
                 slot,
@@ -2461,8 +2553,7 @@ impl Graphs {
         cuda.launching.reset();
         let held = self.launch_leases(cuda)?;
 
-        let launch_result = {
-            let _submit = enter_submit()?;
+        let executable = {
             let graphs = self.shadow_graphs.borrow();
             let graph = graphs.get(&key).ok_or_else(|| {
                 Error::Invariant(format!(
@@ -2470,10 +2561,19 @@ impl Graphs {
                     key.1
                 ))
             })?;
-            computing(Some(&cuda.launching), runner.packages(), || {
-                graph.executable.launch(&*backend)
-            })
+            Arc::clone(&graph.executable)
         };
+        let launch_stream = cuda.stream.clone();
+        let launching = cuda.launching.clone();
+        let packages = runner.packages();
+        let launch_result = dispatch_launch(
+            cuda.stream.clone(),
+            platform::driver_gate::GroupMode::GraphSubmit,
+            Box::new(move || {
+                let backend = backend(&launch_stream)?;
+                computing(Some(&launching), packages, || executable.launch(&*backend))
+            }),
+        );
         drop(held);
 
         let read_result = launch_result.and_then(|()| {
@@ -2498,77 +2598,6 @@ impl Graphs {
         Ok(value)
     }
 
-    /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
-    /// in-process sanitizer (`process::sanitizer`): `run` issues the step's forward under the
-    /// launching context, on the runner's least-priority stream, and reads what it needs of the
-    /// outputs. The stream is synchronized once behind it and the device's sticky error checked, so
-    /// a kernel that faulted fails the run instead of a later one. `watch` is the forward's
-    /// profiler, which follows the modules it enters and the calls it launches for diagnosis of a
-    /// rank that stalls. The context's kernels are the serving generation's again afterwards, and
-    /// it holds no profiler.
-    ///
-    /// # Errors
-    ///
-    /// Graphs that hold no device, what `fill` or `run` fails with, or the device's fault.
-    pub(crate) fn run_shadow_eager<T>(
-        &self,
-        runner: &dyn Forward,
-        bucket: &Bucket,
-        (kernels, watch): (Arc<Generation>, Arc<dyn ops::Profiler>),
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        run: impl FnOnce(&Stream) -> Result<T>,
-    ) -> Result<T> {
-        self.run_shadow_step(runner, bucket, kernels, fill, |cuda| {
-            cuda.launching.set_profiler(Some(watch));
-            let result = computing(Some(&cuda.launching), runner.packages(), || {
-                run(&cuda.stream)
-            });
-            cuda.launching.set_profiler(None);
-            result
-        })
-    }
-
-    /// Runs `bucket` once over the inputs `fill` writes with every call of a function at a path
-    /// of `changed` computed by both sides on the same inputs ([`ops::comparison`]): the
-    /// candidate under `candidate` writes shadow outputs carved from `comparison`'s region, the
-    /// reference under `serving` writes the tensors themselves, and `judge`'s `difference`
-    /// kernel measures each pair. The sanitizer runs it only offline after a `NumericGate` refusal,
-    /// to name the operator that diverged. Returns the calls compared, the largest difference
-    /// among them and the function that differed most.
-    ///
-    /// # Errors
-    ///
-    /// Graphs that hold no device, a comparison refusal, what the forward fails with, or the
-    /// device's fault.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the comparison's sides, generations, gate entry, and inputs are each the caller's"
-    )]
-    pub(crate) fn run_shadow_diagnostic<G>(
-        &self,
-        runner: &dyn Forward,
-        bucket: &Bucket,
-        (serving, candidate): (Arc<Generation>, Arc<Generation>),
-        judge: Arc<dyn ops::Packages>,
-        changed: &[String],
-        comparison: &Arc<std::sync::Mutex<ops::Comparison>>,
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        enter_eager: impl FnOnce() -> Result<G>,
-    ) -> Result<ops::Compared> {
-        ops::comparison::lock(comparison).begin(changed.to_vec(), serving, judge);
-        self.run_shadow_step(runner, bucket, candidate, fill, |cuda| {
-            cuda.launching.set_comparison(Some(Arc::clone(comparison)));
-            let outputs = {
-                let _eager = enter_eager()?;
-                computing(Some(&cuda.launching), runner.packages(), || {
-                    runner.forward(bucket)
-                })
-            };
-            cuda.launching.set_comparison(None);
-            outputs.and_then(|_| Ok(ops::comparison::lock(comparison).finish(&cuda.stream)?))
-        })
-    }
-
     // ---- What the public operations share ----
 
     /// The device side, or the refusal of graphs that hold none.
@@ -2576,6 +2605,11 @@ impl Graphs {
         self.device
             .as_ref()
             .ok_or(Error::State("these graphs hold no device"))
+    }
+
+    /// The serving compute stream of these graphs (`None` on meta graphs).
+    pub(crate) fn serving_stream(&self) -> Option<Stream> {
+        self.device.as_ref().map(|cuda| cuda.stream.clone())
     }
 
     /// Waits for the device to pass everything issued on these graphs' stream (forwards, device

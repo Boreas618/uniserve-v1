@@ -165,9 +165,25 @@ int64_t span(int64_t rows, int64_t heads, int64_t head_dim, int64_t row_stride,
 // overwrites a subsequent decode's self-resetting arrival counters.
 constexpr int64_t kPrefillSplitKvScratchOffsetMin = 64LL << 10;
 
-// Minimum split-KV scratch capacity required past the reserved counter zone
-// before prefill opts into Generation multi-CTA KV splitting.
-constexpr int64_t kPrefillSplitKvMinScratchBytes = 1LL << 20;
+// Exact upper bound on the partial-stats + partial-O scratch bytes a 1-wave
+// trtllm-gen GMEM-reduction split-KV launch writes past `multiCtasKvScratchPtr`.
+// FlashInfer's `fitsMultiCtasKvScratch` skips its scratch-size check when
+// `!mMultiWaveKvSplit`, and `kernelParams.h` lays out:
+//   statsBytes    = max(mMultiProcessorCount, numCtas) * mStepQ * sizeof(float2)
+//   partialOBytes = numCtas * mStepQ * mHeadDimPerCtaV * (m2CtaMma ? 2 : 1) * 2
+// with `numCtas <= sm_count` for 1-wave splits, `mStepQ <= 128`, and
+// `mHeadDimPerCtaV * (m2CtaMma ? 2 : 1) <= head_dim`.
+constexpr int64_t kTrtllmMaxStepQ = 128;
+constexpr int64_t kTrtllmPartialStatsBytes = sizeof(float2);
+constexpr int64_t kTrtllmPartialOutputEltBytes = 2;
+
+int64_t one_wave_gmem_scratch_bytes(int32_t sm_count, int64_t head_dim) {
+  const int64_t ctas = std::max<int64_t>(sm_count, 1);
+  const int64_t dim = std::max<int64_t>(head_dim, 1);
+  const int64_t stats = ctas * kTrtllmMaxStepQ * kTrtllmPartialStatsBytes;
+  const int64_t partial_o = ctas * kTrtllmMaxStepQ * dim * kTrtllmPartialOutputEltBytes;
+  return stats + partial_o;
+}
 
 // Maximum query extent (`max_q_len` and packed `tokens`) eligible for
 // multi-CTA split-KV prefill via trtllm-gen's VarSeq Generation kernels.
@@ -434,12 +450,18 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
     // zero-scratch 1-wave policy where 1-wave splitting avoids multi-wave GMEM reduction overhead.
     // A short sliding window (`window_left <= 1024`, e.g. 2-4 Kv256 tiles) fits in a single CTA;
     // disabling multi-CTA KV split avoids 2-CTA cluster/GMEM reduction overhead across all batch sizes.
+    // Also require the workspace to hold a full 1-wave GMEM reduction scratch before enabling
+    // `mMultiCtasKvMode`, because FlashInfer skips `fitsMultiCtasKvScratch` for 1-wave splits.
     const bool short_window = windowed && call->window_left <= 1024;
+    const bool fits_one_wave_scratch =
+        call->workspace_bytes >=
+        counter + one_wave_gmem_scratch_bytes(params.mMultiProcessorCount, call->head_dim);
+    const bool use_multi_cta = !short_window && fits_one_wave_scratch;
     params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
                                 : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
-    params.mTileScheduler = short_window ? TileScheduler::Persistent : TileScheduler::Static;
-    params.mMultiCtasKvMode = !short_window;
+    params.mTileScheduler = use_multi_cta ? TileScheduler::Static : TileScheduler::Persistent;
+    params.mMultiCtasKvMode = use_multi_cta;
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
     params.mMultiCtasKvScratchBytes =
@@ -488,7 +510,9 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
             sm_count);
         prefill_scratch_offset =
             std::max<int64_t>(prefill_counter, kPrefillSplitKvScratchOffsetMin);
-        if (call->workspace_bytes >= prefill_scratch_offset + kPrefillSplitKvMinScratchBytes) {
+        const int64_t required_one_wave_scratch =
+            one_wave_gmem_scratch_bytes(sm_count, call->head_dim);
+        if (call->workspace_bytes >= prefill_scratch_offset + required_one_wave_scratch) {
           small_q_split_kv = true;
         }
       }

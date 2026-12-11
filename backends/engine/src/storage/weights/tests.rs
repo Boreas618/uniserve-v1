@@ -136,3 +136,183 @@ fn pack_entries_forget_retained_records_without_freeing_and_free_empty_ephemeral
     assert!(!ephemeral.retain_unforgotten(&BTreeSet::from([k1])));
     assert!(ephemeral.retain_unforgotten(&BTreeSet::from([k2])));
 }
+
+#[test]
+fn rebind_watchers_trigger_live_borrowers_and_skip_dropped_watchers() {
+    use crate::process::control::host::CancelSignal;
+
+    let live_a = Arc::new(CancelSignal::default());
+    let live_b = Arc::new(CancelSignal::default());
+    let dropped = Arc::new(CancelSignal::default());
+    let weak_dropped = Arc::downgrade(&dropped);
+    drop(dropped);
+
+    let watchers = vec![
+        (Arc::downgrade(&live_a), None),
+        (weak_dropped, None),
+        (Arc::downgrade(&live_b), None),
+    ];
+
+    assert!(!live_a.is_cancelled());
+    assert!(!live_b.is_cancelled());
+    notify_rebind_watchers(watchers, DeviceId(0));
+    assert!(
+        live_a.is_cancelled(),
+        "live colocated borrower A must be cancelled before Storage::rebind"
+    );
+    assert!(
+        live_b.is_cancelled(),
+        "live colocated borrower B must be cancelled before Storage::rebind"
+    );
+}
+
+/// A remap of shared weights waits for a borrower launch admitted before it to finish
+/// submitting, and admits no borrower launch until every address is mapped again (the remap
+/// permits drop), so no borrower kernel is ever submitted against an unmapped address.
+#[test]
+fn a_rebind_waits_for_admitted_borrower_launches_and_holds_new_ones_off_until_remapped() {
+    use std::time::Duration;
+
+    use crate::process::control::host::CancelSignal;
+
+    const SHORT: Duration = Duration::from_millis(100);
+    const LONG: Duration = Duration::from_secs(10);
+
+    // The sanitizer submits under a child signal of the one its store registered: both share
+    // one gate.
+    let registered = Arc::new(CancelSignal::default());
+    let borrower = registered.child();
+
+    // A launch admitted before the remap is still submitting.
+    let admitted = borrower.remap_gate().launch();
+
+    let (remapped_tx, remapped_rx) = crossbeam_channel::bounded(1);
+    let watcher = Arc::downgrade(&registered);
+    let remapper = std::thread::spawn(move || {
+        let permits = notify_rebind_watchers(vec![(watcher, None)], DeviceId(0));
+        remapped_tx.send(()).unwrap();
+        permits
+    });
+    assert!(
+        remapped_rx.recv_timeout(SHORT).is_err(),
+        "the remap must wait for the admitted launch to finish submitting"
+    );
+    drop(admitted);
+    remapped_rx
+        .recv_timeout(LONG)
+        .expect("the remap proceeds once the admitted launch ends");
+    let permits = remapper.join().unwrap();
+    assert!(registered.is_cancelled() && borrower.is_cancelled());
+
+    // While the remap holds its permits, a new borrower launch is not admitted.
+    let (launched_tx, launched_rx) = crossbeam_channel::bounded(1);
+    let gate = Arc::clone(borrower.remap_gate());
+    let launcher = std::thread::spawn(move || {
+        let permit = gate.launch();
+        launched_tx.send(()).unwrap();
+        drop(permit);
+    });
+    assert!(
+        launched_rx.recv_timeout(SHORT).is_err(),
+        "no borrower launch may be admitted while an address is unmapped"
+    );
+    drop(permits);
+    launched_rx
+        .recv_timeout(LONG)
+        .expect("borrower launches resume once every address is mapped again");
+    launcher.join().unwrap();
+}
+
+/// A remap and a multi-rank sanitizer step never deadlock on the driver gate: the step takes its
+/// one launch permit before its shared `GroupHold`, so while a remap holds its permit and enters
+/// the driver gate (`Storage::rebind`), the step waits on the remap gate holding no driver gate;
+/// and once a step is admitted, every rank launches under the step's hold without asking the gate
+/// again, so a remap that started meanwhile never strands a rank of a launched collective.
+#[test]
+fn a_remap_and_a_multi_rank_step_never_deadlock_on_the_driver_gate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use platform::driver_gate::{GroupMode, enter_driver_op};
+
+    use crate::process::control::host::CancelSignal;
+    use crate::process::control::sanitizer_slot::{SanitizerSlotAction, StepHold};
+
+    const SHORT: Duration = Duration::from_millis(100);
+    const LONG: Duration = Duration::from_secs(10);
+
+    let cancel = Arc::new(CancelSignal::default());
+    let gate = Arc::clone(cancel.remap_gate());
+
+    // 1. A remap holds its permit and enters the driver gate while a step asks to be admitted:
+    //    the step waits on the remap gate, so the remap's driver op enters at once.
+    let remapping = gate.remap();
+    let (admitted_tx, admitted_rx) = crossbeam_channel::bounded(1);
+    let step_gate = Arc::clone(&gate);
+    let stepper = std::thread::spawn(move || {
+        let step = StepHold::acquire(Some(&step_gate), GroupMode::GraphSubmit);
+        admitted_tx.send(()).unwrap();
+        drop(step);
+    });
+    assert!(
+        admitted_rx.recv_timeout(SHORT).is_err(),
+        "a step is not admitted while a remap is in progress"
+    );
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let rebinding = std::thread::spawn(move || {
+        let op = enter_driver_op("test_rebind");
+        entered_tx.send(()).unwrap();
+        drop(op);
+        drop(remapping);
+    });
+    entered_rx
+        .recv_timeout(LONG)
+        .expect("the remap's driver op must not wait on a step that holds no driver gate");
+    rebinding.join().unwrap();
+    admitted_rx
+        .recv_timeout(LONG)
+        .expect("the step is admitted once the remap ends");
+    stepper.join().unwrap();
+
+    // 2. An admitted two-rank step: a remap starts and waits, yet both ranks still launch under
+    //    the step's hold, and the remap proceeds once the step ends.
+    let step = Arc::new(StepHold::acquire(Some(&gate), GroupMode::GraphSubmit));
+    let watcher = Arc::downgrade(&cancel);
+    let (remapped_tx, remapped_rx) = crossbeam_channel::bounded(1);
+    let remapper = std::thread::spawn(move || {
+        let permits = notify_rebind_watchers(vec![(watcher, None)], DeviceId(0));
+        remapped_tx.send(()).unwrap();
+        drop(permits);
+    });
+    assert!(
+        remapped_rx.recv_timeout(SHORT).is_err(),
+        "the remap waits for the admitted step"
+    );
+    let launched = Arc::new(AtomicUsize::new(0));
+    let ranks: Vec<_> = (0..2)
+        .map(|_| {
+            let step = Arc::clone(&step);
+            let gate = Arc::clone(&gate);
+            let launched = Arc::clone(&launched);
+            std::thread::spawn(move || {
+                SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                    launched.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })
+                .guarded_by(gate)
+                .execute_direct_under(Some(step))
+            })
+        })
+        .collect();
+    for rank in ranks {
+        rank.join()
+            .unwrap()
+            .expect("each rank launches under the step's hold");
+    }
+    assert_eq!(launched.load(Ordering::Acquire), 2);
+    drop(step);
+    remapped_rx
+        .recv_timeout(LONG)
+        .expect("the remap proceeds once the step's hold drops");
+    remapper.join().unwrap();
+}

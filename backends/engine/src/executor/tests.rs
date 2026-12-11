@@ -1624,3 +1624,707 @@ fn cross_host_peer_multi_rank_begin_close_after_rank0_prepared_aborts_head_never
     remote.close();
     upstream.close();
 }
+
+fn spawn_probe_worker_in_group(
+    group: GroupId,
+    watermark: Arc<Watermark>,
+    rank: usize,
+    counters: &ProbeCounters,
+) -> Arc<crate::worker::Worker> {
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
+    let runner = PrepareProbeRunner {
+        functions: vec!["decode".to_owned()],
+        graphs: Graphs::meta(Arc::clone(&kernels), 0),
+        collective_entries: Arc::clone(&counters.collective_entries),
+        aborted_count: Arc::clone(&counters.aborted_count),
+        fail_tables_once: Arc::clone(&counters.fail_tables_once),
+        fail_prepare_once: Arc::clone(&counters.fail_prepare_once),
+        on_prepared_hook: counters.on_prepared_hook.clone(),
+        on_abort_hook: counters.on_abort_hook.clone(),
+    };
+    Arc::new(
+        crate::worker::Worker::spawn(
+            None,
+            vec![Box::new(runner)],
+            Arc::clone(&kernels),
+            PageTable::new(group, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
+            watermark,
+            rank,
+        )
+        .expect("probe worker"),
+    )
+}
+
+/// Verifies single-group and multi-group (`TP2xDP2 -> TP4` spanning 2 `GroupId`s in 1 `Route`)
+/// `SanitizerSlot` FIFO interleaving against active serving batches, zero host wait on sanitizer
+/// CPU work, and clean `RouteDispatchLease` drop preserving unique `Arc::into_inner(worker)`.
+#[test]
+fn sanitizer_slot_multi_group_fifo_interleaves_and_releases_worker_ownership() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::{
+        ActiveEpochs, EpochContext, PrefixCompatibility, overlapping_serving_routes,
+    };
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    const GROUP_A: GroupId = GroupId(10);
+    const GROUP_B: GroupId = GroupId(11);
+
+    let active_epochs = Arc::new(ActiveEpochs::default());
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.active_epochs = Some(Arc::clone(&active_epochs));
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+    let _entered = ctx.enter();
+
+    let counters_a = ProbeCounters::default();
+    let counters_b = ProbeCounters::default();
+    let wm_a = Watermark::new(GROUP_A, 2, Vec::new());
+    let wm_b = Watermark::new(GROUP_B, 2, Vec::new());
+    let w0 = spawn_probe_worker_in_group(GROUP_A, Arc::clone(&wm_a), 0, &counters_a);
+    let w1 = spawn_probe_worker_in_group(GROUP_A, Arc::clone(&wm_a), 1, &counters_a);
+    let w2 = spawn_probe_worker_in_group(GROUP_B, Arc::clone(&wm_b), 0, &counters_b);
+    let w3 = spawn_probe_worker_in_group(GROUP_B, Arc::clone(&wm_b), 1, &counters_b);
+    let devices = [DeviceId(20), DeviceId(21), DeviceId(22), DeviceId(23)];
+    for (w, dev) in [&w0, &w1, &w2, &w3].into_iter().zip(devices) {
+        w.set_slot_device(dev);
+    }
+
+    let route = Arc::new(
+        Route::new(
+            vec![wm_a, wm_b],
+            vec![
+                Arc::clone(&w0),
+                Arc::clone(&w1),
+                Arc::clone(&w2),
+                Arc::clone(&w3),
+            ],
+            Vec::new(),
+        )
+        .expect("multi-group route"),
+    );
+
+    let key = ("multi-group".to_owned(), 1_u64, 1_u64);
+    active_epochs.register(
+        key.clone(),
+        PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+    );
+    active_epochs.publish_route(
+        &key,
+        &route,
+        true,
+        BTreeMap::from([
+            (DeviceId(20), GROUP_A),
+            (DeviceId(21), GROUP_A),
+            (DeviceId(22), GROUP_B),
+            (DeviceId(23), GROUP_B),
+        ]),
+        BTreeSet::new(),
+    );
+
+    // Interleave serving batch 1 -> SanitizerSlot token -> serving batch 2 in strict FIFO order.
+    let mut b1_a = decode(1, 1);
+    b1_a.group = GROUP_A;
+    let mut b1_b = decode(1, 1);
+    b1_b.group = GROUP_B;
+    let sub1_a = route.submit(b1_a).expect("serving batch 1a");
+    let sub1_b = route.submit(b1_b).expect("serving batch 1b");
+
+    let token = slots.next_token();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let snap = overlapping_serving_routes(&devices, &[]);
+    assert_eq!(snap.scheduler_routes.len(), 1);
+    assert_eq!(snap.scheduler_routes[0].1, vec![GROUP_A, GROUP_B]);
+
+    for &dev in &devices {
+        let count = Arc::clone(&executed);
+        let expected = snap.expected_routes.get(&dev).cloned().unwrap_or_default();
+        slots.register(
+            dev,
+            token,
+            expected,
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+
+    let prepared = snap.scheduler_routes[0]
+        .0
+        .route()
+        .prepare_sanitizer_slot(&snap.scheduler_routes[0].1, token)
+        .expect("prepare multi-group sanitizer slot");
+    slots.mark_committed(&devices, token);
+    prepared.proceed();
+    drop(snap);
+
+    let mut b2_a = decode(2, 1);
+    b2_a.group = GROUP_A;
+    let mut b2_b = decode(2, 1);
+    b2_b.group = GROUP_B;
+    let sub2_a = route.submit(b2_a).expect("serving batch 2a");
+    let sub2_b = route.submit(b2_b).expect("serving batch 2b");
+
+    for sub in [sub1_a, sub1_b, sub2_a, sub2_b] {
+        assert!(matches!(sub.wait_timeout(LONG), Some(Status::Success(_))));
+    }
+    for &dev in &devices {
+        assert!(matches!(
+            slots.wait_or_take(dev, token),
+            SlotWaitOutcome::Completed(Ok(()))
+        ));
+    }
+    assert_eq!(executed.load(Ordering::Acquire), 4);
+    assert_eq!(counters_a.collective_entries.load(Ordering::Acquire), 4);
+    assert_eq!(counters_b.collective_entries.load(Ordering::Acquire), 4);
+
+    // Dropping `route` after `clear_route` leaves unique `Arc<Worker>` ownership (`Arc::into_inner`
+    // succeeds with zero leaked dispatch leases).
+    let closed_id = active_epochs.clear_route(&key).unwrap();
+    slots.note_serving_route_closed(closed_id);
+    drop(route);
+    for worker in [w0, w1, w2, w3] {
+        let owned = Arc::into_inner(worker).expect("worker must have unique Arc ownership");
+        owned.close().expect("worker closes cleanly");
+    }
+}
+
+/// Verifies 2-host (`Route` + `Remote` + `Upstream` + peer `Route`) `SanitizerSlot` commit over
+/// loopback TCP, Phase-1 abort when a peer host's slot for `token` cannot be launched by its
+/// route, and a peer host the sanitizer does not span (no slot registered, such as host B of a
+/// `TP8` serving group under a `TP4` sanitizer on host A) parking in lockstep without action.
+#[test]
+fn sanitizer_slot_cross_host_commits_parks_bystander_hosts_and_aborts_unready_peers() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    use super::peers::{Liveness, Remote, accept, register};
+    use super::upstream::Upstream;
+    use service::{Endpoint, Listener};
+
+    let head_slots = Arc::new(SanitizerSlotRegistry::default());
+    let peer_slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut head_ctx = EpochContext::default();
+    head_ctx.sanitizer_slots = Some(Arc::clone(&head_slots));
+    let mut peer_ctx = EpochContext::default();
+    peer_ctx.sanitizer_slots = Some(Arc::clone(&peer_slots));
+
+    let peer_counters = ProbeCounters::default();
+    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+    let peer_worker = spawn_probe_worker_with(Arc::clone(&peer_wm), 0, &peer_counters);
+    peer_worker.set_slot_device(DeviceId(31));
+    let peer_route =
+        Arc::new(Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap());
+
+    let listener = Listener::bind(&Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port: 0,
+    })
+    .expect("peer listener");
+    let address = listener.endpoint().to_string();
+    let peer_liveness = Liveness::new(Arc::new(|| {}));
+    let head_liveness = Liveness::new(Arc::new(|| {}));
+    let peer_route_bg = Arc::clone(&peer_route);
+    let peer_ctx_bg = peer_ctx.clone();
+    let peer_handle = std::thread::spawn(move || {
+        let _entered = peer_ctx_bg.enter();
+        let channel = register(&address, 1, 91, LONG).expect("peer registers");
+        Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
+    });
+    let (_, channel) = accept(&listener, 1, 91, LONG)
+        .expect("accept peer")
+        .pop()
+        .expect("one peer");
+    let upstream = peer_handle.join().expect("peer thread");
+    let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
+
+    let _head_entered = head_ctx.enter();
+    let head_counters = ProbeCounters::default();
+    let head_wm = Watermark::new(GROUP, 2, Vec::new());
+    let head_worker = spawn_probe_worker_with(Arc::clone(&head_wm), 0, &head_counters);
+    head_worker.set_slot_device(DeviceId(30));
+    let head_route = Arc::new(
+        Route::new(
+            vec![head_wm],
+            vec![Arc::clone(&head_worker)],
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+
+    // 1. Happy path: both hosts register `token` -> Phase-1 succeeds -> both hosts launch via
+    //    `Job::SanitizerSlot`.
+    let token_ok = head_slots.next_token();
+    let launched = Arc::new(AtomicUsize::new(0));
+    {
+        let c = Arc::clone(&launched);
+        head_slots.register(
+            DeviceId(30),
+            token_ok,
+            BTreeSet::from([head_route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                c.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+    {
+        let c = Arc::clone(&launched);
+        peer_slots.register(
+            DeviceId(31),
+            token_ok,
+            BTreeSet::from([peer_route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                c.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    let mut prepared = head_route
+        .prepare_sanitizer_slot(&[GROUP], token_ok)
+        .expect("enqueue token_ok");
+    prepared
+        .wait_phase1(&cancel_rx)
+        .expect("both hosts must report Phase-1 ready for token_ok");
+    head_slots.mark_committed(&[DeviceId(30)], token_ok);
+    peer_slots.mark_committed(&[DeviceId(31)], token_ok);
+    prepared.proceed();
+    assert!(matches!(
+        head_slots.wait_or_take(DeviceId(30), token_ok),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+    assert!(matches!(
+        peer_slots.wait_or_take(DeviceId(31), token_ok),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+    assert_eq!(launched.load(Ordering::Acquire), 2);
+
+    // 2. Phase-1 abort: both hosts register `token_unready`, but the peer's slot expects another
+    //    serving route than the peer's -> `wait_phase1` returns `Err`, head recovers its
+    //    unlaunched action via `abort_before_commit`, and normal serving continues cleanly.
+    let token_miss = head_slots.next_token();
+    head_slots.register(
+        DeviceId(30),
+        token_miss,
+        BTreeSet::from([head_route.id()]),
+        SanitizerSlotAction::new(None, GroupMode::GraphSubmit, || Ok(())),
+    );
+    peer_slots.register(
+        DeviceId(31),
+        token_miss,
+        BTreeSet::from([peer_route.id() + 1_000]),
+        SanitizerSlotAction::new(None, GroupMode::GraphSubmit, || Ok(())),
+    );
+    let mut prepared_miss = head_route
+        .prepare_sanitizer_slot(&[GROUP], token_miss)
+        .expect("enqueue token_miss");
+    let abort_reason = prepared_miss
+        .wait_phase1(&cancel_rx)
+        .expect_err("an unready peer slot must abort Phase-1");
+    assert!(
+        abort_reason.contains("not ready") || abort_reason.contains("aborted"),
+        "unexpected Phase-1 abort reason: {abort_reason}"
+    );
+    head_slots.abort_before_commit(DeviceId(30), token_miss, abort_reason);
+    assert!(matches!(
+        head_slots.wait_or_take(DeviceId(30), token_miss),
+        SlotWaitOutcome::Aborted(_, _)
+    ));
+    peer_slots.remove_if_unclaimed(DeviceId(31), token_miss);
+    assert_eq!(launched.load(Ordering::Acquire), 2);
+
+    let sub = head_route
+        .submit(decode(1, 1))
+        .expect("serving stays healthy");
+    assert!(matches!(sub.wait_timeout(LONG), Some(Status::Success(_))));
+
+    // 3. A peer host the sanitizer does not span registers nothing for `token_partial`: its
+    //    worker parks at the slot's place, Phase 1 succeeds, the head launches alone, and both
+    //    hosts serve on.
+    let token_partial = head_slots.next_token();
+    {
+        let c = Arc::clone(&launched);
+        head_slots.register(
+            DeviceId(30),
+            token_partial,
+            BTreeSet::from([head_route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                c.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+    let mut prepared_partial = head_route
+        .prepare_sanitizer_slot(&[GROUP], token_partial)
+        .expect("enqueue token_partial");
+    prepared_partial
+        .wait_phase1(&cancel_rx)
+        .expect("a host the sanitizer does not span must not abort Phase-1");
+    head_slots.mark_committed(&[DeviceId(30)], token_partial);
+    prepared_partial.proceed();
+    assert!(matches!(
+        head_slots.wait_or_take(DeviceId(30), token_partial),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+    assert_eq!(launched.load(Ordering::Acquire), 3);
+    let sub = head_route
+        .submit(decode(2, 1))
+        .expect("serving continues past a partial-overlap slot");
+    assert!(matches!(sub.wait_timeout(LONG), Some(Status::Success(_))));
+
+    remote.close();
+    upstream.close();
+}
+
+/// A serving group wider than the sanitizer on one host (`TP4` serving on GPUs `0..3` under a
+/// `TP2` sanitizer on GPUs `0, 1`): only the overlapping workers' devices hold slots, the others
+/// park in lockstep without action, Phase 1 succeeds on the first attempt, the sanitizer launches
+/// once per target device, and serving batches before and after the slot all complete.
+#[test]
+fn sanitizer_slot_on_a_group_wider_than_the_sanitizer_parks_non_overlapping_ranks() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+    let _entered = ctx.enter();
+
+    let counters = ProbeCounters::default();
+    let watermark = Watermark::new(GROUP, 4, Vec::new());
+    let devices = [DeviceId(50), DeviceId(51), DeviceId(52), DeviceId(53)];
+    let workers: Vec<_> = devices
+        .iter()
+        .enumerate()
+        .map(|(rank, &device)| {
+            let worker = spawn_probe_worker_with(Arc::clone(&watermark), rank, &counters);
+            worker.set_slot_device(device);
+            worker
+        })
+        .collect();
+    let route = Route::new(vec![watermark], workers.clone(), Vec::new()).expect("TP4 route");
+
+    let before = route.submit(decode(1, 1)).expect("serving batch before");
+    let token = slots.next_token();
+    let launched = Arc::new(AtomicUsize::new(0));
+    let targets = [devices[0], devices[1]];
+    for &device in &targets {
+        let count = Arc::clone(&launched);
+        slots.register(
+            device,
+            token,
+            BTreeSet::from([route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    let mut prepared = route
+        .prepare_sanitizer_slot(&[GROUP], token)
+        .expect("enqueue the slot on all four ranks");
+    prepared
+        .wait_phase1(&cancel_rx)
+        .expect("non-overlapping ranks must not fail Phase 1");
+    slots.mark_committed(&targets, token);
+    prepared.proceed();
+    for &device in &targets {
+        assert!(matches!(
+            slots.wait_or_take(device, token),
+            SlotWaitOutcome::Completed(Ok(()))
+        ));
+    }
+    assert_eq!(launched.load(Ordering::Acquire), targets.len());
+
+    let after = route.submit(decode(2, 1)).expect("serving batch after");
+    for submission in [before, after] {
+        assert!(matches!(
+            submission.wait_timeout(LONG),
+            Some(Status::Success(_))
+        ));
+    }
+
+    drop(route);
+    for worker in workers {
+        Arc::into_inner(worker)
+            .expect("worker must have unique Arc ownership")
+            .close()
+            .expect("worker closes cleanly");
+    }
+}
+
+/// A peer host's response to a `SanitizerSlot` waits for the cluster-wide release, but a
+/// `Stamp` of another group sent while the slot is parked is answered at once: the slot never
+/// holds the peer's table responses behind its barrier.
+#[test]
+fn a_parked_sanitizer_slot_on_a_peer_never_holds_back_another_group_s_stamp() {
+    use std::collections::BTreeSet;
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    use super::peers::{Liveness, Remote, accept, register};
+    use super::upstream::Upstream;
+    use service::{Endpoint, Listener};
+
+    const OTHER: GroupId = GroupId(4);
+
+    let head_slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut head_ctx = EpochContext::default();
+    head_ctx.sanitizer_slots = Some(Arc::clone(&head_slots));
+    let mut peer_ctx = EpochContext::default();
+    peer_ctx.sanitizer_slots = Some(Arc::new(SanitizerSlotRegistry::default()));
+
+    let peer_counters = ProbeCounters::default();
+    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+    let peer_other_wm = Watermark::new(OTHER, 1, Vec::new());
+    let peer_worker = spawn_probe_worker_in_group(GROUP, Arc::clone(&peer_wm), 0, &peer_counters);
+    peer_worker.set_slot_device(DeviceId(61));
+    let peer_other =
+        spawn_probe_worker_in_group(OTHER, Arc::clone(&peer_other_wm), 0, &peer_counters);
+    peer_other.set_slot_device(DeviceId(62));
+    let peer_route = Arc::new(
+        Route::new(
+            vec![peer_wm, peer_other_wm],
+            vec![Arc::clone(&peer_worker), Arc::clone(&peer_other)],
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+
+    let listener = Listener::bind(&Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port: 0,
+    })
+    .expect("peer listener");
+    let address = listener.endpoint().to_string();
+    let peer_route_bg = Arc::clone(&peer_route);
+    let peer_handle = std::thread::spawn(move || {
+        let _entered = peer_ctx.enter();
+        let channel = register(&address, 1, 92, LONG).expect("peer registers");
+        Upstream::serve_jobs(channel, peer_route_bg, Liveness::new(Arc::new(|| {})))
+            .expect("peer serves")
+    });
+    let (_, channel) = accept(&listener, 1, 92, LONG)
+        .expect("accept peer")
+        .pop()
+        .expect("one peer");
+    let upstream = peer_handle.join().expect("peer thread");
+    let remote = Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).expect("remote link");
+
+    let _head_entered = head_ctx.enter();
+    let head_counters = ProbeCounters::default();
+    let head_wm = Watermark::new(GROUP, 2, Vec::new());
+    let head_other_wm = Watermark::new(OTHER, 2, Vec::new());
+    let head_worker = spawn_probe_worker_in_group(GROUP, Arc::clone(&head_wm), 0, &head_counters);
+    head_worker.set_slot_device(DeviceId(60));
+    let head_other =
+        spawn_probe_worker_in_group(OTHER, Arc::clone(&head_other_wm), 0, &head_counters);
+    head_other.set_slot_device(DeviceId(63));
+    let head_route = Arc::new(
+        Route::new(
+            vec![head_wm, head_other_wm],
+            vec![Arc::clone(&head_worker), Arc::clone(&head_other)],
+            vec![(vec![GROUP, OTHER], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+
+    let token = head_slots.next_token();
+    head_slots.register(
+        DeviceId(60),
+        token,
+        BTreeSet::from([head_route.id()]),
+        SanitizerSlotAction::new(None, GroupMode::GraphSubmit, || Ok(())),
+    );
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    let mut prepared = head_route
+        .prepare_sanitizer_slot(&[GROUP], token)
+        .expect("enqueue the slot on GROUP");
+    prepared
+        .wait_phase1(&cancel_rx)
+        .expect("both hosts report Phase-1 ready");
+
+    // The slot is parked on both hosts until `proceed`: a stamp of OTHER still completes.
+    let stamped = head_route
+        .stamp(OTHER, Vec::new())
+        .expect("stamp OTHER while the slot is parked");
+    assert!(
+        matches!(stamped.wait_timeout(LONG), Some(Status::Success(_))),
+        "the peer's stamp response must not wait behind the parked sanitizer slot"
+    );
+
+    head_slots.mark_committed(&[DeviceId(60)], token);
+    prepared.proceed();
+    assert!(matches!(
+        head_slots.wait_or_take(DeviceId(60), token),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+    let sub = head_route
+        .submit(decode(1, 1))
+        .expect("serving continues after the slot");
+    assert!(matches!(sub.wait_timeout(LONG), Some(Status::Success(_))));
+
+    remote.close();
+    upstream.close();
+}
+
+/// Verifies co-resident 2-route fencing on the same GPU (`expected_routes` idempotency +
+/// `pending_post_fencers`), mid-switch partial close letting the surviving route launch, and
+/// sole-route post-commit close handing off directly to `SlotWaitOutcome::RunDirect`.
+#[test]
+fn sanitizer_slot_co_resident_two_routes_fence_and_mid_switch_close_hands_off() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    let registry = Arc::new(SanitizerSlotRegistry::default());
+    let dev = DeviceId(40);
+
+    // 1. Two co-resident serving routes (101 and 102) on the same GPU: route 101 arrives first and
+    //    waits for route 102; when route 102 arrives, route 102 claims and runs `action` ONCE,
+    //    then wakes route 101 so both finish cleanly.
+    let t1 = registry.next_token();
+    let runs = Arc::new(AtomicUsize::new(0));
+    {
+        let r = Arc::clone(&runs);
+        registry.register(
+            dev,
+            t1,
+            BTreeSet::from([101_u64, 102_u64]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                r.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+    registry.mark_committed(&[dev], t1);
+    let (r101_done_tx, r101_done_rx) = crossbeam_channel::bounded::<()>(1);
+    let reg_bg = Arc::clone(&registry);
+    let t_r101 = std::thread::spawn(move || {
+        reg_bg
+            .execute_on_serving_worker(dev, t1, 101, &[])
+            .expect("route 101 fencer");
+        let _ = r101_done_tx.send(());
+    });
+    // Route 101 must wait until route 102 arrives before launching.
+    assert!(
+        r101_done_rx
+            .recv_timeout(std::time::Duration::from_millis(40))
+            .is_err(),
+        "route 101 must wait for co-resident route 102 before claiming action"
+    );
+    assert_eq!(runs.load(Ordering::Acquire), 0);
+
+    registry
+        .execute_on_serving_worker(dev, t1, 102, &[])
+        .expect("route 102 claims and executes");
+    t_r101.join().expect("route 101 joins");
+    assert_eq!(runs.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        registry.wait_or_take(dev, t1),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+
+    // 2. Mid-switch partial close: route 201 arrived and is waiting on route 202, then route 202
+    //    closes (`note_serving_route_closed(202)`) -> surviving route 201 wakes, claims, and runs
+    //    `action` ONCE (never prematurely handing off while route 201 is live!).
+    let t2 = registry.next_token();
+    let runs2 = Arc::new(AtomicUsize::new(0));
+    {
+        let r = Arc::clone(&runs2);
+        registry.register(
+            dev,
+            t2,
+            BTreeSet::from([201_u64, 202_u64]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                r.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+    registry.mark_committed(&[dev], t2);
+    let reg_bg2 = Arc::clone(&registry);
+    let t_r201 = std::thread::spawn(move || {
+        reg_bg2
+            .execute_on_serving_worker(dev, t2, 201, &[])
+            .expect("surviving route 201 claims after 202 closes");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    registry.note_serving_route_closed(202);
+    t_r201.join().expect("route 201 joins");
+    assert_eq!(runs2.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        registry.wait_or_take(dev, t2),
+        SlotWaitOutcome::Completed(Ok(()))
+    ));
+
+    // 3. Sole serving route 301 closes after commit -> sanitizer thread wakes immediately with
+    //    `SlotWaitOutcome::RunDirect` and executes the action cleanly.
+    let t3 = registry.next_token();
+    let runs3 = Arc::new(AtomicUsize::new(0));
+    {
+        let r = Arc::clone(&runs3);
+        registry.register(
+            dev,
+            t3,
+            BTreeSet::from([301_u64]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                r.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+    registry.mark_committed(&[dev], t3);
+    registry.note_serving_route_closed(301);
+    match registry.wait_or_take(dev, t3) {
+        SlotWaitOutcome::RunDirect(action, hold) => {
+            action.execute_direct_under(hold).expect("direct launch");
+        }
+        SlotWaitOutcome::Completed(res) => {
+            panic!("expected RunDirect after sole route closed, got Completed({res:?})")
+        }
+        SlotWaitOutcome::Aborted(_, reason) => {
+            panic!("expected RunDirect after sole route closed, got Aborted({reason})")
+        }
+    }
+    assert_eq!(runs3.load(Ordering::Acquire), 1);
+}

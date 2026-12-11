@@ -1848,7 +1848,7 @@ fn load_rank(
                         .finish_load(prepared)
                         .context("loading the sanitizer rank's kernels")?;
                     let _ = window
-                        .settle_current()
+                        .settle()
                         .context("settling sanitizer rank kernel module bytes")?;
                     modules
                 }
@@ -2176,6 +2176,10 @@ fn load_rank(
     let weights = store.finish().context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
+    // Publish this serving rank's `WeightStore` (as a weak reference in `ActiveEpochs`) so
+    // colocated in-process sanitizers reuse existing read-only VMM mappings with zero IPC or
+    // `cuMemSetAccess`.
+    crate::process::control::host::publish_serving_weights(&[(device, Arc::clone(&store))]);
     let computes_tokens = super::model::computes_tokens(model.as_ref());
     if let Some(hook) = weights_loaded {
         hook.arrive(computes_tokens);

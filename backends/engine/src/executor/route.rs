@@ -49,9 +49,10 @@
 //!   the group takes it, and the ranks of the block that computes its function compute it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+use crossbeam_channel::{Receiver, Sender};
 use hlse_core::executor::Sequencer;
 
 use super::messages::MainProcessRequest;
@@ -406,9 +407,17 @@ impl Drop for ColdCoordinator {
     }
 }
 
+/// Monotonic process-unique identifier generator for [`Route`] instances (used by
+/// `SanitizerSlotRegistry` for idempotent per-route fencing and mid-switch close handoff).
+static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A node's workers and peer links, by worker group, as the engine hands them its jobs.
 pub struct Route {
+    id: u64,
     groups: Vec<Arc<Group>>,
+    /// Active peer-side prepare gates for incoming `MainProcessRequest::SanitizerSlot` requests,
+    /// keyed by sanitizer slot `token`.
+    sanitizer_prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
     _cold: Option<ColdCoordinator>,
 }
 
@@ -643,6 +652,270 @@ impl HostPrepare {
     }
 }
 
+/// External-release Phase-1/Phase-2 barrier for one coordinated [`Route::prepare_sanitizer_slot`]
+/// spanning one or more overlapping worker groups and remote peer hosts.
+///
+/// Unlike [`BatchBarrier`] (which settles `Proceed` automatically when `remaining == 0`),
+/// `SanitizerBarrier` signals `phase1_tx` once every local worker and remote peer reports Phase-1
+/// readiness so the sanitizer coordinator can synchronize cluster-wide commit across multiple
+/// routes/hosts before calling [`PreparedSanitizerSlot::proceed`] or
+/// [`PreparedSanitizerSlot::abort`].
+struct SanitizerBarrier {
+    token: u64,
+    gate: Arc<PrepareGate>,
+    state: Mutex<SanitizerBarrierState>,
+}
+
+struct SanitizerBarrierState {
+    remaining: usize,
+    dispatched: Vec<Arc<Remote>>,
+    decision: Option<PrepareOutcome>,
+    phase1_tx: Option<Sender<std::result::Result<(), String>>>,
+}
+
+impl SanitizerBarrier {
+    fn new(token: u64, parties: usize) -> (Arc<Self>, Receiver<std::result::Result<(), String>>) {
+        let (phase1_tx, phase1_rx) = crossbeam_channel::bounded(1);
+        let barrier = Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_barrier = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(barrier) = weak_barrier.upgrade() {
+                    barrier.abort(reason);
+                }
+            });
+            Self {
+                token,
+                gate,
+                state: Mutex::new(SanitizerBarrierState {
+                    remaining: parties,
+                    dispatched: Vec::new(),
+                    decision: None,
+                    phase1_tx: Some(phase1_tx),
+                }),
+            }
+        });
+        (barrier, phase1_rx)
+    }
+
+    fn register_remote(&self, link: Arc<Remote>) {
+        let immediate = {
+            let mut state = lock(&self.state);
+            if let Some(decision) = state.decision.clone() {
+                Some((link, decision))
+            } else {
+                state.dispatched.push(link);
+                None
+            }
+        };
+        if let Some((link, decision)) = immediate {
+            self.send_release(&link, &decision);
+        }
+    }
+
+    fn settle(&self, proposed: PrepareOutcome) {
+        let (winning, _) = self.gate.settle(proposed);
+        let (release, notify_err) = {
+            let mut state = lock(&self.state);
+            if state.decision.is_some() {
+                return;
+            }
+            state.decision = Some(winning.clone());
+            let notify_err = match &winning {
+                PrepareOutcome::Abort(reason) => {
+                    state.phase1_tx.take().map(|tx| (tx, reason.clone()))
+                }
+                PrepareOutcome::Proceed => {
+                    drop(state.phase1_tx.take());
+                    None
+                }
+            };
+            (std::mem::take(&mut state.dispatched), notify_err)
+        };
+        if let Some((tx, reason)) = notify_err {
+            let _ = tx.send(Err(reason));
+        }
+        for link in release {
+            self.send_release(&link, &winning);
+        }
+    }
+
+    fn report_ok(&self) {
+        let tx = {
+            let mut state = lock(&self.state);
+            if state.decision.is_some() {
+                return;
+            }
+            state.remaining = state.remaining.saturating_sub(1);
+            if state.remaining == 0 {
+                state.phase1_tx.take()
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    fn abort(&self, reason: String) {
+        self.settle(PrepareOutcome::Abort(reason));
+    }
+
+    fn send_release(&self, link: &Remote, outcome: &PrepareOutcome) {
+        match outcome {
+            PrepareOutcome::Proceed => link.release_sanitizer_slot(self.token, true, None),
+            PrepareOutcome::Abort(reason) => {
+                link.release_sanitizer_slot(self.token, false, Some(reason.clone()));
+            }
+        }
+    }
+}
+
+/// Peer-host Phase-1 aggregator for an incoming `MainProcessRequest::SanitizerSlot`.
+struct HostSanitizerPrepare {
+    prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+    token: u64,
+    gate: Arc<PrepareGate>,
+    state: Mutex<HostPrepareState>,
+}
+
+impl HostSanitizerPrepare {
+    fn new(
+        prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+        token: u64,
+        parties: usize,
+        on_prepared: PrepareCallback,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_peer = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(peer) = weak_peer.upgrade() {
+                    peer.abort(reason);
+                }
+            });
+            Self {
+                prepared,
+                token,
+                gate,
+                state: Mutex::new(HostPrepareState {
+                    remaining: parties,
+                    on_prepared: Some(on_prepared),
+                }),
+            }
+        })
+    }
+
+    fn report_ok(&self) {
+        let callback = {
+            let mut state = lock(&self.state);
+            if state.on_prepared.is_none() {
+                return;
+            }
+            state.remaining = state.remaining.saturating_sub(1);
+            if state.remaining > 0 {
+                return;
+            }
+            state.on_prepared.take()
+        };
+        let Some(callback) = callback else {
+            return;
+        };
+        if let Some(reason) = self.gate.abort_reason() {
+            lock(&self.prepared).remove(&self.token);
+            callback(false, Some(reason));
+        } else {
+            callback(true, None);
+        }
+    }
+
+    fn abort(&self, reason: String) {
+        let callback = lock(&self.state).on_prepared.take();
+        self.gate.abort(reason.clone());
+        lock(&self.prepared).remove(&self.token);
+        if let Some(callback) = callback {
+            callback(false, Some(reason));
+        }
+    }
+}
+
+/// Handle returned by [`Route::prepare_sanitizer_slot`] holding ZERO `Arc<Route>` or
+/// `Arc<Worker>` references (so `Engine::close` always sees unique worker ownership).
+///
+/// Automatically aborts its [`SanitizerBarrier`] on drop if neither [`Self::proceed`] nor
+/// [`Self::abort`] was called, so no serving worker can ever remain parked at `PrepareGate`.
+pub(crate) struct PreparedSanitizerSlot {
+    barrier: Option<Arc<SanitizerBarrier>>,
+    phase1_rx: Receiver<std::result::Result<(), String>>,
+    token: u64,
+    resolved: bool,
+}
+
+impl PreparedSanitizerSlot {
+    /// Waits until every overlapping local worker and remote peer reports Phase-1 readiness, any
+    /// party aborts, or `cancel_rx` fires (in which case this slot aborts immediately).
+    pub(crate) fn wait_phase1(
+        &mut self,
+        cancel_rx: &Receiver<()>,
+    ) -> std::result::Result<(), String> {
+        if self.barrier.is_none() {
+            return Ok(());
+        }
+        crossbeam_channel::select! {
+            recv(self.phase1_rx) -> msg => match msg {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(reason)) => {
+                    self.resolved = true;
+                    Err(reason)
+                }
+                Err(_) => {
+                    self.resolved = true;
+                    Err("sanitizer slot barrier closed before Phase-1 completion".to_owned())
+                }
+            },
+            recv(cancel_rx) -> _ => {
+                let reason = "sanitizer slot cancelled before Phase-1 completion".to_owned();
+                if let Some(barrier) = self.barrier.take() {
+                    barrier.abort(reason.clone());
+                }
+                self.resolved = true;
+                Err(reason)
+            }
+        }
+    }
+
+    /// Releases every participating local worker and remote peer into Phase-2 hardware-fenced
+    /// execution, ensuring one host-shared `GroupHold` is attached when `> 1` local ranks share
+    /// `self.token`.
+    pub(crate) fn proceed(mut self) {
+        self.resolved = true;
+        let Some(barrier) = self.barrier.take() else {
+            return;
+        };
+        if let Some(slots) = crate::process::control::host::current_sanitizer_slots() {
+            slots.ensure_hold_attached(self.token);
+        }
+        barrier.settle(PrepareOutcome::Proceed);
+    }
+
+    /// Aborts Phase-2 execution on all participating local workers and remote peers.
+    pub(crate) fn abort(mut self, reason: String) {
+        self.resolved = true;
+        if let Some(barrier) = self.barrier.take() {
+            barrier.abort(reason);
+        }
+    }
+}
+
+impl Drop for PreparedSanitizerSlot {
+    fn drop(&mut self) {
+        if !self.resolved
+            && let Some(barrier) = self.barrier.take()
+        {
+            barrier.abort("sanitizer slot handle dropped before release".to_owned());
+        }
+    }
+}
+
 /// One worker group's ranks, as [`Route`] hands them the group's jobs.
 struct Group {
     watermark: Arc<Watermark>,
@@ -759,7 +1032,9 @@ impl Route {
         // Construct `Route` before attaching callbacks and sending `StageColdInstall` so any error
         // during handshake deterministically detaches worker/remote callbacks via `Drop for Route`.
         let route = Self {
+            id: NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed),
             groups,
+            sanitizer_prepared: Arc::new(Mutex::new(BTreeMap::new())),
             _cold: cold,
         };
         if let Some(coordinator) = &route._cold {
@@ -811,6 +1086,12 @@ impl Route {
         }
 
         Ok(route)
+    }
+
+    /// Process-unique identifier for this [`Route`], used for idempotent per-route fencing in
+    /// `SanitizerSlotRegistry`.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Waits deterministically until all in-flight cross-node cold capture coordinations and their
@@ -980,8 +1261,210 @@ impl Route {
             gates.extend(prepared.values().cloned());
             prepared.clear();
         }
+        {
+            let mut san = lock(&self.sanitizer_prepared);
+            gates.extend(san.values().cloned());
+            san.clear();
+        }
         for gate in gates {
             gate.abort(reason);
+        }
+    }
+
+    /// Enqueues a coordinated hardware-ordered sanitizer slot (`token`) across every group in
+    /// `groups` owned by this [`Route`], acquiring group locks strictly in `self.groups` order
+    /// (matching [`Self::everywhere`]) and returning a [`PreparedSanitizerSlot`] that retains ZERO
+    /// strong references to `Route` or `Worker`.
+    ///
+    /// Never faults serving's `GroupOrder` on dispatch failure because sanitizer slots take no
+    /// batch sequence number and touch no serving `PageTable`.
+    pub(crate) fn prepare_sanitizer_slot(
+        &self,
+        groups: &[GroupId],
+        token: u64,
+    ) -> Result<PreparedSanitizerSlot> {
+        let wanted: BTreeSet<GroupId> = groups.iter().copied().collect();
+        let target_groups: Vec<&Arc<Group>> = self
+            .groups
+            .iter()
+            .filter(|group| wanted.contains(&group.watermark.group()))
+            .collect();
+        if target_groups.is_empty() {
+            let (_, rx) = crossbeam_channel::bounded(1);
+            return Ok(PreparedSanitizerSlot {
+                barrier: None,
+                phase1_rx: rx,
+                token,
+                resolved: true,
+            });
+        }
+
+        // Lock only overlapping groups in `self.groups` order (strict subsequence of
+        // `Route::everywhere`, preventing any lock-ordering cycle with `switch`/`commit`).
+        let orders: Vec<_> = target_groups
+            .iter()
+            .map(|group| lock(&group.next))
+            .collect();
+        for (group, order) in target_groups.iter().zip(&orders) {
+            order.ensure_healthy(group.watermark.group())?;
+        }
+
+        let mut peer_groups: Vec<(Arc<Remote>, Vec<GroupId>)> = Vec::new();
+        let mut local_workers: Vec<&Arc<Worker>> = Vec::new();
+        for group in &target_groups {
+            let group_id = group.watermark.group();
+            for remote in &group.remotes {
+                if let Some((_, list)) = peer_groups
+                    .iter_mut()
+                    .find(|(existing, _)| Arc::ptr_eq(existing, remote))
+                {
+                    list.push(group_id);
+                } else {
+                    peer_groups.push((Arc::clone(remote), vec![group_id]));
+                }
+            }
+            for worker in &group.workers {
+                local_workers.push(worker);
+            }
+        }
+
+        let parties = local_workers.len() + peer_groups.len();
+        if parties == 0 {
+            let (_, rx) = crossbeam_channel::bounded(1);
+            return Ok(PreparedSanitizerSlot {
+                barrier: None,
+                phase1_rx: rx,
+                token,
+                resolved: true,
+            });
+        }
+
+        let (barrier, phase1_rx) = SanitizerBarrier::new(token, parties);
+
+        for (link, remote_groups) in peer_groups {
+            let barrier_cb = Arc::clone(&barrier);
+            let rank = link.rank();
+            let on_prepared: PrepareCallback = Box::new(move |ok, reason| {
+                if ok {
+                    barrier_cb.report_ok();
+                } else {
+                    barrier_cb.abort(reason.unwrap_or_else(|| {
+                        format!("peer rank {rank} aborted sanitizer slot {token}")
+                    }));
+                }
+            });
+            let frame = MainProcessRequest::sanitizer_slot(remote_groups, token);
+            if let Err(error) = link.send_coordinated(frame, None, Some(on_prepared)) {
+                barrier.abort(error.to_string());
+                return Err(error);
+            }
+            barrier.register_remote(link);
+        }
+
+        for worker in local_workers {
+            let barrier_cb = Arc::clone(&barrier);
+            let ticket =
+                PrepareTicket::new(Arc::clone(&barrier.gate), move |outcome| match outcome {
+                    Ok(()) => barrier_cb.report_ok(),
+                    Err(reason) => barrier_cb.abort(reason),
+                });
+            if let Err(error) = worker.sanitizer_slot(self.id, token, ticket) {
+                barrier.abort(error.to_string());
+                return Err(error);
+            }
+        }
+
+        drop(orders);
+        Ok(PreparedSanitizerSlot {
+            barrier: Some(barrier),
+            phase1_rx,
+            token,
+            resolved: false,
+        })
+    }
+
+    /// Peer-host entry point for `MainProcessRequest::SanitizerSlot`: enqueues
+    /// `Job::SanitizerSlot` on every local worker of `groups` in `self.groups` order, aggregates
+    /// local Phase-1 readiness via `on_prepared`, and parks workers until
+    /// [`Self::release_sanitizer_slot`] or [`Self::abort_all_prepared`].
+    pub(super) fn run_sanitizer_slot(
+        &self,
+        groups: &[GroupId],
+        token: u64,
+        on_prepared: PrepareCallback,
+    ) -> Result<Submission> {
+        let wanted: BTreeSet<GroupId> = groups.iter().copied().collect();
+        let target_groups: Vec<&Arc<Group>> = self
+            .groups
+            .iter()
+            .filter(|group| wanted.contains(&group.watermark.group()))
+            .collect();
+        let orders: Vec<_> = target_groups
+            .iter()
+            .map(|group| lock(&group.next))
+            .collect();
+        for (group, order) in target_groups.iter().zip(&orders) {
+            order.ensure_healthy(group.watermark.group())?;
+        }
+
+        let local_workers: Vec<&Arc<Worker>> = target_groups
+            .iter()
+            .flat_map(|group| group.workers.iter())
+            .collect();
+        if local_workers.is_empty() {
+            on_prepared(true, None);
+            let (submission, state) =
+                Submission::pending(crate::worker::completion::SubmissionId(token));
+            state.finish(Status::Success((
+                crate::batch::BatchOutput::default(),
+                Vec::new(),
+            )));
+            return Ok(submission);
+        }
+
+        let peer = HostSanitizerPrepare::new(
+            Arc::clone(&self.sanitizer_prepared),
+            token,
+            local_workers.len(),
+            on_prepared,
+        );
+        lock(&self.sanitizer_prepared).insert(token, Arc::clone(&peer.gate));
+
+        let mut parts = Vec::with_capacity(local_workers.len());
+        for worker in local_workers {
+            let peer_cb = Arc::clone(&peer);
+            let ticket = PrepareTicket::new(Arc::clone(&peer.gate), move |outcome| match outcome {
+                Ok(()) => peer_cb.report_ok(),
+                Err(reason) => peer_cb.abort(reason),
+            });
+            match worker.sanitizer_slot(self.id, token, ticket) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    peer.abort(error.to_string());
+                    return Err(error);
+                }
+            }
+        }
+        drop(orders);
+        joined(parts)
+    }
+
+    /// Releases or aborts a peer-host sanitizer slot upon receiving
+    /// `MainProcessRequest::ReleaseSanitizerSlot` from the scheduler node.
+    pub(super) fn release_sanitizer_slot(&self, token: u64, proceed: bool, reason: Option<String>) {
+        let entry = lock(&self.sanitizer_prepared).remove(&token);
+        let Some(gate) = entry else {
+            return;
+        };
+        if proceed {
+            if let Some(slots) = crate::process::control::host::current_sanitizer_slots() {
+                slots.ensure_hold_attached(token);
+            }
+            gate.proceed();
+        } else {
+            gate.abort(
+                reason.unwrap_or_else(|| "sanitizer slot aborted by scheduler node".to_owned()),
+            );
         }
     }
 

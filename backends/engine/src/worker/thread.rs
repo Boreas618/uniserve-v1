@@ -729,6 +729,10 @@ impl Thread {
                 self.rollback(number)?;
                 Ok(done)
             }
+            Job::SanitizerSlot(mut ticket) => {
+                self.sanitizer_slot(&mut ticket)?;
+                Ok(done)
+            }
             Job::Control {
                 operation, quiesce, ..
             } => {
@@ -745,6 +749,72 @@ impl Thread {
                 Ok(done)
             }
         }
+    }
+
+    /// Executes a hardware-ordered [`Job::SanitizerSlot`] between adjacent serving batches.
+    ///
+    /// Phase 1 classifies this worker in `SanitizerSlotRegistry` with a `< 1us` non-blocking
+    /// lookup (never waiting on any sanitizer CPU/IO thread) and awaits the cluster-wide prepare
+    /// gate. A worker whose device the sanitizer does not run on ([`SlotRole::Bystander`]: a
+    /// non-overlapping rank of a group wider than the sanitizer, or a process with no sanitizer)
+    /// only parks there so its group stays in lockstep, and takes no action. On
+    /// [`super::PrepareOutcome::Proceed`], a target worker's Phase 2 fences every serving stream on
+    /// this worker into the sanitizer stream, runs the pre-staged GPU launch (`cuGraphLaunch` or
+    /// eager fallback), records `E_post` strictly before enqueueing `H_r.wait_event(E_post)`, and
+    /// immediately resumes serving subsequent batches with zero `stream.synchronize()`.
+    ///
+    /// [`SlotRole::Bystander`]: crate::process::control::sanitizer_slot::SlotRole::Bystander
+    fn sanitizer_slot(&mut self, ticket: &mut super::SanitizerSlotTicket) -> Result<()> {
+        use crate::process::control::sanitizer_slot::SlotRole;
+
+        let Some(prepare) = ticket.prepare.take() else {
+            return Ok(());
+        };
+        let slots = ticket
+            .registry()
+            .cloned()
+            .or_else(crate::process::control::host::current_sanitizer_slots);
+        let classified = slots.map(|slots| {
+            let role = slots.role(ticket.device, ticket.token, ticket.route_id);
+            (role, slots)
+        });
+        let slots = match classified {
+            Some((SlotRole::Target, slots)) => slots,
+            Some((SlotRole::Unready, _)) => {
+                prepare.fail(format!(
+                    "sanitizer slot {} not ready on {} for route {}",
+                    ticket.token, ticket.device, ticket.route_id
+                ));
+                return Ok(());
+            }
+            // A process with no registry runs no sanitizer, so none of its devices is a target.
+            Some((SlotRole::Bystander, _)) | None => {
+                // Nothing of the slot is this worker's to decline: it holds its place until the
+                // cluster decides, then serves on.
+                ticket.mark_executed();
+                let gate = prepare.report_prepared();
+                let _ = self.queue.wait_prepare(&gate);
+                return Ok(());
+            }
+        };
+        let gate = prepare.report_prepared();
+        if let super::PrepareOutcome::Abort(_) = self.queue.wait_prepare(&gate) {
+            // Leaving `ticket.executed == false` triggers `note_serving_declined` on drop so any
+            // already-committed cross-host step hands off directly to the sanitizer rank thread.
+            return Ok(());
+        }
+        let serving_streams: Vec<platform::Stream> = self
+            .runners
+            .iter()
+            .filter_map(|runner| runner.graphs().serving_stream())
+            .collect();
+        ticket.mark_executed();
+        slots.execute_on_serving_worker(
+            ticket.device,
+            ticket.token,
+            ticket.route_id,
+            &serving_streams,
+        )
     }
 
     /// Applies `requests` to the tables and stamps each with the number of the last job the rank
