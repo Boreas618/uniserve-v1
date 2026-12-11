@@ -1190,12 +1190,8 @@ LEMMA TargetReportW ==
       BY <1>2, SetUSeqW
     <2> QED
       BY <2>1, SetRecW, SetUW DEF UFields, SeqUFields
-  <1>4. IsSeq(Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
-  <1>5. WorldOK(GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n))))
-    BY <1>4, GrowOnW
+  <1>5. WorldOK(GrowOn(w, {r.host}, u.nodes))
+    BY <1>1, GrowOnW
   <1>6. WorldOK(SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j}))
     BY RouteW, SetUW DEF UFields, SeqUFields
   <1>7. /\ WorldOK(SetU(w, "tleft", u.tleft \cup {j}))
@@ -1211,14 +1207,10 @@ LEMMA PreviousReportW ==
   <1> DEFINE u == U(w)
   <1>1. IsSeq(u.targets)
     BY WorldFacts
-  <1>2. IsSeq(Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
   <1>3. WorldOK(SetU(w, "drained", u.drained \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>2, <1>3, PromotePreviousW, PreviousServesW, GrowOnW, AbandonW, RollBackW, FailsOnW DEF PreviousReport
+    BY <1>1, <1>3, PromotePreviousW, PreviousServesW, GrowOnW, AbandonW, RollBackW, FailsOnW DEF PreviousReport
 
 LEMMA ReportArrivedW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW r

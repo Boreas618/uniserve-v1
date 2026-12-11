@@ -416,21 +416,20 @@ impl Updater {
                     self.active = Some(u);
                 }
             }
+            // A target that drains for a rollback released memory on `host`: the previous engines
+            // there grow into it, their request slots' step pages first, whether or not a target
+            // maps their regions.
             (Stage::Switching, true, EngineReport::Shrunk { host }) => {
                 let mut growing: Vec<Node> = Vec::new();
                 if let Some(u) = &self.active {
-                    if let ActiveForm::Epoch(t) = &u.form {
-                        let mut i: usize = 0;
-                        while i < u.nodes.len()
-                            invariant
-                                0 <= i <= u.nodes@.len(),
-                            decreases u.nodes@.len() - i,
-                        {
-                            if drains_across(&u.nodes[i], t.targets.as_slice(), t.plan.target_layouts.as_slice()) {
-                                growing.push(clone_node(&u.nodes[i]));
-                            }
-                            i = i + 1;
-                        }
+                    let mut i: usize = 0;
+                    while i < u.nodes.len()
+                        invariant
+                            0 <= i <= u.nodes@.len(),
+                        decreases u.nodes@.len() - i,
+                    {
+                        growing.push(clone_node(&u.nodes[i]));
+                        i = i + 1;
                     }
                 }
                 let mut hvec: Vec<String> = Vec::new();
@@ -562,6 +561,9 @@ impl Updater {
             (Stage::Switching, true, EngineReport::Serving { .. }) => {
                 self.previous_serves(node);
             }
+            // A draining previous engine released memory on `host`, its request slots' step pages
+            // or pages it gave back across layouts: the targets there grow into it, whether or
+            // not they map its regions.
             (Stage::Switching | Stage::Trial, false, EngineReport::Shrunk { host }) => {
                 let mut growing: Vec<Node> = Vec::new();
                 if let Some(u) = &self.active {
@@ -572,9 +574,7 @@ impl Updater {
                                 0 <= i <= t.targets@.len(),
                             decreases t.targets@.len() - i,
                         {
-                            if grows_across(&t.targets[i], t.targets.as_slice(), u.nodes.as_slice()) {
-                                growing.push(clone_node(&t.targets[i]));
-                            }
+                            growing.push(clone_node(&t.targets[i]));
                             i = i + 1;
                         }
                     }

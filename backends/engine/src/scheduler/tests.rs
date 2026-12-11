@@ -1450,7 +1450,7 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
         match req {
             Request::Attach { owner, .. } => {
                 holder_owner = Some(owner);
-                push_completion(&mut pool, id, Completion::Done);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
             }
             Request::Import {
                 owner,
@@ -4793,12 +4793,18 @@ fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_tr
     assert_eq!(sched.serving.refusals(), 0);
 }
 
-/// Behavioral test for off-hotpath step-page slot gating: when `group.slots` has 0 mapped slots
-/// (e.g. step pages could not be pre-mapped), the scheduler refuses to admit or schedule batches
-/// onto unmapped slots; resizing `group.slots` upward via `Message::Resize` updates
-/// `WorkerGroup::mapped_slots` and admits exactly up to the mapped slot bound.
-#[test]
-fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
+/// A scheduler of one worker group of 8 request slots over a KV region of 64 units (region 0)
+/// and the group's `slots` region (region 1, 256 bytes a row), which opens with `slot_rows`
+/// rows; with its pool's end of the queue pair, its outputs and the requests its executor
+/// stamped. The initial listing is answered.
+fn make_slot_region_scheduler(
+    slot_rows: u32,
+) -> (
+    Scheduler,
+    QueuePair,
+    Receiver<Output>,
+    Arc<Mutex<Vec<Request>>>,
+) {
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
@@ -4830,7 +4836,7 @@ fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
                 unit_bytes: 256,
                 part_bytes: 256,
                 reserved: 1,
-                units: 0,
+                units: slot_rows,
                 limit: 9,
                 segments: Vec::new(),
                 memory: String::new(),
@@ -4866,7 +4872,7 @@ fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
         schedulers: vec![vec![group_id]],
     };
     let opened = Opened {
-        regions: vec![(0, 64), (1, 0)],
+        regions: vec![(0, 64), (1, slot_rows)],
         segments: vec![Segments::default(), Segments::default()],
         limits: vec![64, 9],
         registers: vec![Registers { completed: vec![0] }],
@@ -4895,6 +4901,7 @@ fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
     )
     .remove(0);
     let executor = RecordingExecutor::default();
+    let stamped = Arc::clone(&executor.stamped);
     let (out_tx, out_rx) = crossbeam_channel::unbounded();
     let mut sched = Scheduler::new(
         SchedulerConfig::default(),
@@ -4913,6 +4920,17 @@ fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
     .unwrap();
     sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    (sched, pool, out_rx, stamped)
+}
+
+/// Behavioral test for off-hotpath step-page slot gating: when `group.slots` has 0 mapped slots
+/// (e.g. step pages could not be pre-mapped), the scheduler refuses to admit or schedule batches
+/// onto unmapped slots; resizing `group.slots` upward via `Message::Resize` updates
+/// `WorkerGroup::mapped_slots` and admits exactly up to the mapped slot bound.
+#[test]
+fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
+    let (mut sched, mut pool, out_rx, _) = make_slot_region_scheduler(0);
 
     let make_req = |id: u64| proto::request::GenerationRequest {
         request_id: proto::request::RequestId(id),
@@ -8591,5 +8609,375 @@ fn orphaned_precopy_holder_releases_after_default_ttl_when_lease_unset() {
     assert!(
         sched.requests.waiting.is_empty(),
         "fresh request must be admitted once orphaned pre-copy holder releases its slot"
+    );
+}
+
+/// A pre-copy holder of an epoch update's target: the follow that fills it, its owner, the
+/// predecessor's owner it copies, and the slot row the pool gave it.
+struct Holder {
+    follow: RequestId,
+    owner: OwnerId,
+    lent: u64,
+    row: u32,
+}
+
+/// Attaches one pre-copy holder for each of the predecessor's owners `lent`, on the slot rows
+/// `1..=lent.len()` in that order, and lets each follow catch up on two blocks.
+fn attach_precopy_holders(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    lent: &[u64],
+) -> Vec<Holder> {
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    let (ready, readied) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(ready));
+    sched.step();
+    let owners = drain_requests(pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("a pre-copy asks for the predecessor's owners");
+    let runs = lent
+        .iter()
+        .map(|&owner| (1, OwnerId(owner), 0, 0, 2))
+        .collect();
+    push_completion(pool, owners, Completion::Owners { runs });
+    sched.step();
+
+    let mut rows: Vec<(OwnerId, u32)> = Vec::new();
+    let mut follows: Vec<(RequestId, OwnerId, u64)> = Vec::new();
+    for (id, req) in drain_requests(pool) {
+        match req {
+            Request::Attach { owner, .. } => {
+                let row = rows.len() as u32 + 1;
+                rows.push((owner, row));
+                push_completion(pool, id, Completion::Attached { slot: row });
+            }
+            Request::Import {
+                owner,
+                lender,
+                follow: true,
+                ..
+            } => follows.push((id, owner, lender.owner.0)),
+            other => panic!("unexpected pre-copy request: {other:?}"),
+        }
+    }
+    assert_eq!(follows.len(), lent.len());
+
+    for (index, &(follow, _, _)) in follows.iter().enumerate() {
+        let base = (index as u64) * 2 * PAGE;
+        let pages = vec![
+            Page {
+                arena: 0,
+                offset: base,
+                bytes: PAGE,
+            },
+            Page {
+                arena: 0,
+                offset: base + PAGE,
+                bytes: PAGE,
+            },
+        ];
+        push_completion(
+            pool,
+            follow,
+            Completion::Followed {
+                blocks: vec![(0, 0), (0, 1)],
+                pages,
+                done: false,
+            },
+        );
+    }
+    sched.step();
+    readied.try_recv().expect("the pre-copy caught up");
+
+    follows
+        .into_iter()
+        .map(|(follow, owner, lent)| {
+            let row = rows
+                .iter()
+                .find_map(|&(attached, row)| (attached == owner).then_some(row))
+                .expect("every holder was attached");
+            Holder {
+                follow,
+                owner,
+                lent,
+                row,
+            }
+        })
+        .collect()
+}
+
+/// States the group's `slots` region (region 1 of [`make_slot_region_scheduler`]) to `asked`
+/// rows, as the engine does for the request slots its ranks mapped step pages for, and answers
+/// as a pool whose region reached `reached` rows, the executor returning what it stamped.
+/// Returns the rows the scheduler replied.
+fn state_slot_rows(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    stamped: &Arc<Mutex<Vec<Request>>>,
+    asked: u32,
+    reached: u32,
+) -> u32 {
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, asked, reply));
+    sched.step();
+    flush_stamped(sched, stamped);
+    let requests = drain_requests(pool);
+    let resize = requests
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::SetTarget { arena: 1, bytes } if *bytes == u64::from(asked) * 256)
+                .then_some(*id)
+        })
+        .unwrap_or_else(|| panic!("the resize asks the pool for the stated rows: {requests:?}"));
+    push_completion(
+        pool,
+        resize,
+        Completion::Resized {
+            bytes: u64::from(reached) * 256,
+        },
+    );
+    sched.step();
+    replied.try_recv().expect("the resize is answered")
+}
+
+/// A generation request of `prompt` tokens, a continuation of the predecessor's owner `lent`
+/// when given.
+fn slot_test_request(
+    id: u64,
+    prompt: Vec<u32>,
+    lend: Option<proto::request::Lend>,
+) -> proto::request::Request {
+    proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(id),
+        trace: 0,
+        prompt_token_ids: prompt,
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend,
+        extras: Default::default(),
+    }))
+}
+
+/// What the pool saw of the admissions while [`pump_admissions`] answered it: the owners whose
+/// final imports started (the continuations that took their holders) and the owners attached.
+#[derive(Default)]
+struct Admissions {
+    imported: Vec<OwnerId>,
+    attached: Vec<OwnerId>,
+}
+
+/// Steps the scheduler `turns` times, the executor returning what it stamped, answering as the
+/// pool every in-place take, final import and attach it asks for, and records the admissions
+/// those requests show.
+fn pump_admissions(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    stamped: &Arc<Mutex<Vec<Request>>>,
+    seen: &mut Admissions,
+    turns: usize,
+) {
+    for _ in 0..turns {
+        sched.step();
+        flush_stamped(sched, stamped);
+        for (id, req) in drain_requests(pool) {
+            match req {
+                Request::Take { .. } => {
+                    push_completion(pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import {
+                    owner,
+                    follow: false,
+                    ..
+                } => {
+                    seen.imported.push(owner);
+                    push_completion(pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                Request::Attach { owner, .. } => {
+                    seen.attached.push(owner);
+                    push_completion(pool, id, Completion::Attached { slot: 5 });
+                }
+                _ => {}
+            }
+        }
+        // The prompts' chains are hashed on a thread beside the scheduler's.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The request slots an engine states at an epoch update's promotion are those its ranks mapped
+/// step pages for, and the pre-copy holders attached before the promotion may hold rows past
+/// them. A continuation whose holder's row is backed takes its holder at once; one whose
+/// holder's row is not waits with its holder, and no new owner is attached while the region
+/// holds a row past the backed ones. Once the engine mapped the remaining step pages and states
+/// them, the waiting continuations and the new request are admitted.
+#[test]
+fn continuations_past_the_step_page_backed_slots_wait_until_the_engine_maps_them() {
+    let (mut sched, mut pool, _outputs, stamped) = make_slot_region_scheduler(8);
+    let root = sched.lend_root(0);
+    let holders = attach_precopy_holders(&mut sched, &mut pool, &[44, 45, 46, 47]);
+
+    // The promotion: the ranks mapped step pages for two request slots, and the holders of
+    // rows 3 and 4 keep the region at four rows.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 4), 4);
+
+    // A new request arrives first, then every continuation, and the predecessor's lends close
+    // the follows.
+    sched.apply(Message::AddRequest(
+        slot_test_request(900, vec![7; 16], None),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    for (index, holder) in holders.iter().enumerate() {
+        let lend = proto::request::Lend {
+            endpoint: None,
+            session: 1,
+            owner: holder.lent,
+            tokens: 34,
+            stored: 0,
+            root: Some(root),
+        };
+        sched.apply(Message::AddRequest(
+            slot_test_request(100 + index as u64, vec![index as u32 + 2; 34], Some(lend)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    for holder in &holders {
+        push_completion(
+            &mut pool,
+            holder.follow,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    let backed: Vec<OwnerId> = holders
+        .iter()
+        .filter(|holder| holder.row <= 2)
+        .map(|holder| holder.owner)
+        .collect();
+    seen.imported.sort_unstable_by_key(|owner| owner.0);
+    assert_eq!(
+        seen.imported, backed,
+        "only the continuations whose holders' rows are backed by step pages enter"
+    );
+    assert!(
+        seen.attached.is_empty(),
+        "no owner is attached while the region holds rows past the backed slots"
+    );
+
+    // The predecessor released its step pages, the engine mapped its own for every slot and
+    // states them: the step that reads the pool's answer admits what waited.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 8, 8), 8);
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    let mut every: Vec<OwnerId> = holders.iter().map(|holder| holder.owner).collect();
+    every.sort_unstable_by_key(|owner| owner.0);
+    seen.imported.sort_unstable_by_key(|owner| owner.0);
+    assert_eq!(
+        seen.imported, every,
+        "every continuation takes its holder once its row is backed"
+    );
+    assert_eq!(
+        seen.attached.len(),
+        1,
+        "the new request is attached once every row of the region is backed"
+    );
+}
+
+/// While a group's `slots` region holds rows past its step-page-backed slots, a row that comes
+/// free could be the pool's next for a new owner. The scheduler has the region give the free
+/// rows up as each owner past the bound leaves, and attaches a new owner only once the pool
+/// answered that no row past the bound is left.
+#[test]
+fn a_freed_row_past_the_backed_slots_leaves_the_region_before_an_owner_is_attached() {
+    let (mut sched, mut pool, _outputs, stamped) = make_slot_region_scheduler(8);
+    let clock = Clock::driven();
+    sched.set_clock(clock.clone());
+    sched.policy.config.lease = None;
+    let holders = attach_precopy_holders(&mut sched, &mut pool, &[44, 45, 46, 47]);
+    for holder in &holders {
+        push_completion(
+            &mut pool,
+            holder.follow,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+    sched.step();
+
+    // The promotion states two backed slots over the holders' four rows, and admission opens.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 4), 4);
+    sched.apply(Message::Resume);
+    sched.apply(Message::AddRequest(
+        slot_test_request(900, vec![7; 16], None),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    assert!(
+        drain_requests(&mut pool)
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "no owner is attached while the region holds rows past the backed slots"
+    );
+
+    // No continuation takes the holders: they leave once their time passed, and their rows
+    // come free at the pool.
+    clock.advance(crate::scheduler::serving::DEFAULT_FOLLOWER_TTL + Duration::from_secs(1));
+    let mut events: Vec<&str> = Vec::new();
+    for _ in 0..10 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                Request::SetTarget { arena: 1, bytes } => {
+                    assert_eq!(
+                        bytes,
+                        2 * 256,
+                        "the region is asked to end at the backed slots"
+                    );
+                    events.push("trimmed");
+                    push_completion(&mut pool, id, Completion::Resized { bytes });
+                }
+                Request::Attach { .. } => {
+                    events.push("attached");
+                    push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(
+        events.first(),
+        Some(&"trimmed"),
+        "the freed rows leave the region before any owner is attached: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|event| **event == "attached").count(),
+        1,
+        "the new request is attached once the region ends at the backed slots: {events:?}"
     );
 }
