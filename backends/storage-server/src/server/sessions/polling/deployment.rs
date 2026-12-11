@@ -305,6 +305,9 @@ struct InFlight {
     /// any open allocator question held for the displaced lessee on `arena` is cleared from
     /// [`Outstanding`] to match `Arenas::lease`.
     lease_arena: Option<u32>,
+    /// Whether this in-flight request is a `Request::SetTarget` whose bounded shrink convergence
+    /// has not yet emitted its terminal `Completion::Resized` / `Completion::Refused`.
+    set_target: bool,
 }
 
 /// Serialized [`InFlight`] record persisted in [`QueueState`] across two-process handovers.
@@ -317,6 +320,8 @@ struct InFlightState {
     finish_copy: Option<u64>,
     #[serde(default)]
     lease_arena: Option<u32>,
+    #[serde(default)]
+    set_target: bool,
 }
 
 /// The buffer pool's end of one scheduler's v4 dual-lane queue pair.
@@ -354,10 +359,12 @@ struct Queue {
     active_copies: BTreeMap<u64, u64>,
     /// `Lane::Hot` non-reply requests already popped from `HotSub` (so a subsequent
     /// `Request::Reply` / `Request::Moved` is never head-of-line blocked) and held in strict wire
-    /// FIFO order behind a leading `Request::SetTarget` whose target arena currently has an open
-    /// allocator upcall in [`Outstanding`]. Each request receives its monotonic internal `pool_id`
-    /// only when admitted into [`BufferPool`], preserving R1 monotonicity and preventing
-    /// subsequent online requests from overtaking or starving the pending `SetTarget`.
+    /// FIFO order behind either a leading `Request::SetTarget` whose target arena currently has an
+    /// open allocator upcall in [`Outstanding`] or an admitted shrinking `Request::SetTarget`
+    /// currently converging in [`BufferPool`] maintenance. Each request receives its monotonic
+    /// internal `pool_id` only when admitted into [`BufferPool`], preserving R1 monotonicity,
+    /// `ResizeBeforeUpcall`, and preventing subsequent online requests on the same queue from
+    /// overtaking or starving the pending `SetTarget`.
     deferred_hot: VecDeque<(RequestId, Request)>,
 }
 
@@ -366,6 +373,28 @@ impl Queue {
         match lane {
             Lane::Hot => self.pending_hot.push_back(record),
             Lane::Cold => self.pending_cold.push_back(record),
+        }
+    }
+
+    /// Whether this queue has an admitted shrinking `Request::SetTarget` still converging in
+    /// bounded pool maintenance (terminal `Completion::Resized` / `Completion::Refused` not yet
+    /// emitted).
+    fn has_pending_set_target(&self) -> bool {
+        self.in_flight.values().any(|entry| entry.set_target)
+    }
+
+    /// Whether the front entry of [`Self::deferred_hot`] is unblocked and ready to admit into
+    /// [`BufferPool`].
+    fn has_ready_deferred(&self, id: QueueId, outstanding: &Outstanding) -> bool {
+        if self.broken || self.has_pending_set_target() {
+            return false;
+        }
+        match self.deferred_hot.front() {
+            None => false,
+            Some((_, Request::SetTarget { arena, .. })) => {
+                !outstanding.has_open_question_for(id, *arena)
+            }
+            Some(_) => true,
         }
     }
 }
@@ -721,12 +750,17 @@ impl Deployment {
         // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
         // recording, route `Lane::Cold` background maintenance requests (`Request::List`, batch
         // `Request::Evict`) through `take_budgeted(..., 0)` so they enqueue in O(1) and advance in
-        // time-bounded, hot-preemptive slices below. Any `Request::List`, `Request::Evict`, or
-        // `Request::SetTarget` arriving on `Lane::Hot` has a waiting online request or causal
-        // ordering dependency and runs synchronously via `Machine::take` so it is never starved
-        // behind cold background maintenance and `Completion::Resized` always precedes subsequent
-        // `Completion::Upcall`s (`ResizeBeforeUpcall`). When `watch` is active, run synchronously
-        // so recorded completions match `log::replay` / `replay::replay` order exactly.
+        // time-bounded, hot-preemptive slices below. Route `Request::SetTarget` through
+        // `take_budgeted(..., 1)`: growing/no-op/invalid targets and already-clear shrinks finish
+        // immediately inline in O(log N), while multi-segment tail shrinks advance through bounded
+        // `Maintenance::ConvergeTarget` slices without stalling the polling thread or other
+        // sessions' `Lane::Hot` traffic; any subsequent non-reply `Lane::Hot` request on the same
+        // queue stays in `Queue::deferred_hot` until `Completion::Resized` arrives, preserving
+        // strict wire FIFO and `ResizeBeforeUpcall`. Any `Request::List` or `Request::Evict`
+        // arriving on `Lane::Hot` has a waiting online request and runs synchronously via
+        // `Machine::take` so it is never starved behind cold background maintenance. When `watch`
+        // is active, run synchronously so recorded completions match `log::replay` /
+        // `replay::replay` order exactly.
         while let Some(input) = turn.wait() {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
@@ -756,6 +790,13 @@ impl Deployment {
                 } if is_cold_maintenance && !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
                 }
+                PoolInput::Request {
+                    queue,
+                    id,
+                    request: request @ Request::SetTarget { .. },
+                } if !turn.watch.watching() => {
+                    self.pool.take_budgeted(queue, id, request, 1);
+                }
                 other => Machine::take(&mut self.pool, other),
             }
             while let Some(output) = self.pool.next() {
@@ -784,7 +825,11 @@ impl Deployment {
                     while let Some(output) = self.pool.next() {
                         turn.perform(output);
                     }
-                    if !more || turn.any_hot_signal() || Instant::now() >= deadline {
+                    if !more
+                        || turn.any_hot_signal()
+                        || turn.any_ready_deferred()
+                        || Instant::now() >= deadline
+                    {
                         break;
                     }
                     quantum = quantum.saturating_mul(2);
@@ -807,6 +852,7 @@ impl Deployment {
             next_cold_cursor,
             ..
         } = turn;
+        let busy = busy || self.has_ready_deferred();
         self.cold_cursor = next_cold_cursor;
         self.ledger.report(deployment);
 
@@ -1258,6 +1304,18 @@ impl Turn<'_> {
         })
     }
 
+    /// Whether any live queue pair has an unblocked request waiting at the front of
+    /// [`Queue::deferred_hot`], signalling maintenance to yield and keeping the polling thread
+    /// awake until it drains.
+    fn any_ready_deferred(&self) -> bool {
+        self.order.iter().any(|&id| {
+            self.to
+                .queues
+                .get(&id)
+                .is_some_and(|served| served.has_ready_deferred(id, self.to.outstanding))
+        })
+    }
+
     /// The next request on `lane` of the queue pair `queue` the pool takes: a reply consumes the
     /// token it names, and one that names nothing held is dropped. Any other request is taken and
     /// handed once the queue pair's words were read again ([`Turn::hand_taken`]); the trace
@@ -1317,6 +1375,7 @@ impl Turn<'_> {
                     served.last_engine_id[li] = number.0;
                     let defer_hot = lane == Lane::Hot
                         && (!served.deferred_hot.is_empty()
+                            || served.has_pending_set_target()
                             || matches!(request, Request::SetTarget { arena, .. }
                                 if self.to.outstanding.has_open_question_for(id, arena)));
                     if defer_hot {
@@ -1426,6 +1485,7 @@ impl Turn<'_> {
             Request::Lease { arena } => Some(*arena),
             _ => None,
         };
+        let set_target = matches!(&request, Request::SetTarget { .. });
         if let Request::Prefetch { class, .. } = &request {
             let tokens = self
                 .session_class_tokens
@@ -1442,6 +1502,7 @@ impl Turn<'_> {
                 remaining,
                 finish_copy,
                 lease_arena,
+                set_target,
             },
         );
         let mut logged = Vec::new();
@@ -1458,26 +1519,17 @@ impl Turn<'_> {
     }
 
     /// Releases the front request of any queue's [`Queue::deferred_hot`] FIFO queue once its
-    /// head is no longer a `Request::SetTarget` blocked on an open allocator upcall in
-    /// [`Outstanding`], strictly ahead of admitting further online submissions.
+    /// head is no longer blocked behind an in-flight bounded shrinking `Request::SetTarget` or an
+    /// open allocator upcall in [`Outstanding`], strictly ahead of admitting further online
+    /// submissions.
     fn next_ready_deferred(&mut self) -> Option<PoolInput> {
         for queue_idx in 0..self.order.len() {
             let id = self.order[queue_idx];
-            let ready = {
-                let Some(served) = self.to.queues.get(&id) else {
-                    continue;
-                };
-                if served.broken {
-                    continue;
-                }
-                match served.deferred_hot.front() {
-                    None => false,
-                    Some((_, Request::SetTarget { arena, .. })) => {
-                        !self.to.outstanding.has_open_question_for(id, *arena)
-                    }
-                    Some(_) => true,
-                }
-            };
+            let ready = self
+                .to
+                .queues
+                .get(&id)
+                .is_some_and(|served| served.has_ready_deferred(id, self.to.outstanding));
             if ready
                 && let Some((number, request)) = self
                     .to
@@ -1735,11 +1787,20 @@ impl Deployment {
         self.watch = Watch::new(deployment, &self.pool, trace);
     }
 
+    /// Whether any live queue pair has an unblocked request waiting at the front of
+    /// [`Queue::deferred_hot`].
+    fn has_ready_deferred(&self) -> bool {
+        self.queues
+            .iter()
+            .any(|(&id, served)| served.has_ready_deferred(id, &self.outstanding))
+    }
+
     /// Arms every live queue pair of this deployment for sleep ([`QueuePair::arm`]) using exact
     /// per-lane 2-sided interest bits; returns `false` as soon as an engine published work since
-    /// the turn looked or bounded maintenance work remains queued.
+    /// the turn looked, bounded maintenance work remains queued, or a deferred hot request is
+    /// ready to run.
     pub(super) fn arm_queues(&self) -> bool {
-        if self.pool.has_pending_maintenance() {
+        if self.pool.has_pending_maintenance() || self.has_ready_deferred() {
             return false;
         }
         for served in self.queues.values().filter(|served| !served.broken) {
@@ -2451,6 +2512,7 @@ impl Deployment {
                         remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
                         finish_copy: entry.finish_copy,
                         lease_arena: entry.lease_arena,
+                        set_target: entry.set_target,
                     })
                     .collect(),
                 active_copies: served
@@ -2571,6 +2633,7 @@ impl Deployment {
                                         .max(1),
                                     finish_copy: entry.finish_copy,
                                     lease_arena: entry.lease_arena,
+                                    set_target: entry.set_target,
                                 },
                             )
                         })

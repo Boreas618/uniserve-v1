@@ -1016,6 +1016,102 @@ impl BufferPool {
         }
     }
 
+    /// Proves [`cache_entries_wf`] is preserved across updating entry `cidx` (`pre_entry` ->
+    /// `new_entry`, dropping at most `dev_at` from `device`) and optionally swap-removing `cidx`.
+    proof fn lemma_cache_entries_wf_evict(
+        pre_cache: Seq<Entry>,
+        mid_cache: Seq<Entry>,
+        post_cache: Seq<Entry>,
+        blocks: Seq<Option<Block>>,
+        cidx: int,
+        pre_entry: Entry,
+        new_entry: Entry,
+        dev_at: Option<usize>,
+        empty: bool,
+    )
+        requires
+            cache_entries_wf(pre_cache, blocks),
+            0 <= cidx < pre_cache.len(),
+            pre_entry == pre_cache[cidx],
+            match dev_at {
+                Some(at) => (at as int) < pre_entry.device@.len()
+                    && new_entry.device@ == pre_entry.device@.remove(at as int),
+                None => new_entry.device@ == pre_entry.device@,
+            },
+            mid_cache =~= pre_cache.update(cidx, new_entry),
+            empty ==> post_cache =~= if cidx == mid_cache.len() - 1 {
+                mid_cache.drop_last()
+            } else {
+                mid_cache.update(cidx, mid_cache.last()).drop_last()
+            },
+            !empty ==> post_cache == mid_cache,
+        ensures
+            cache_entries_wf(post_cache, blocks),
+    {
+        assert forall|ci: int| 0 <= ci < post_cache.len() implies {
+            let dev = (#[trigger] post_cache[ci]).device@;
+            &&& forall|d: int| 0 <= d < dev.len() ==> {
+                let bid = (#[trigger] dev[d]).0;
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().valid.nonempty_spec()
+                    && blocks[bid as int].unwrap().has_storage_spec()
+            }
+            &&& forall|d1: int, d2: int|
+                #![trigger dev[d1], dev[d2]]
+                0 <= d1 < d2 < dev.len() ==> {
+                    let b1 = dev[d1].0;
+                    let b2 = dev[d2].0;
+                    blocks[b1 as int].unwrap().region_spec()
+                        != blocks[b2 as int].unwrap().region_spec()
+                }
+        } by {
+            let orig = if empty && ci == cidx {
+                pre_cache.len() - 1
+            } else {
+                ci
+            };
+            if !empty && ci == cidx {
+                let dev = post_cache[ci].device@;
+                assert(dev == new_entry.device@);
+                let pdev = pre_cache[cidx].device@;
+                assert forall|d: int| 0 <= d < dev.len() implies {
+                    let bid = (#[trigger] dev[d]).0;
+                    (bid as int) < blocks.len()
+                        && blocks[bid as int].is_some()
+                        && blocks[bid as int].unwrap().valid.nonempty_spec()
+                        && blocks[bid as int].unwrap().has_storage_spec()
+                } by {
+                    let pd = match dev_at {
+                        Some(at) => if d < at as int { d } else { d + 1 },
+                        None => d,
+                    };
+                    assert(pdev[pd] == dev[d]);
+                };
+                assert forall|d1: int, d2: int|
+                    #![trigger dev[d1], dev[d2]]
+                    0 <= d1 < d2 < dev.len() implies {
+                        let b1 = dev[d1].0;
+                        let b2 = dev[d2].0;
+                        blocks[b1 as int].unwrap().region_spec()
+                            != blocks[b2 as int].unwrap().region_spec()
+                    } by {
+                    let pd1 = match dev_at {
+                        Some(at) => if d1 < at as int { d1 } else { d1 + 1 },
+                        None => d1,
+                    };
+                    let pd2 = match dev_at {
+                        Some(at) => if d2 < at as int { d2 } else { d2 + 1 },
+                        None => d2,
+                    };
+                    assert(pdev[pd1] == dev[d1] && pdev[pd2] == dev[d2]);
+                };
+            } else {
+                assert(post_cache[ci] == pre_cache[orig]);
+            }
+        };
+    }
+
     /// Removes one device or host block (whose `refs == 1`) from `self.store.cache` at `cidx`, removing
     /// the cache entry if empty, and transfers its 1 reference into `self._ghost_held`.
     #[verifier::spinoff_prover]
@@ -1081,6 +1177,7 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.imports == old(self).handoffs.imports,
     {
+        hide(cache_entries_wf);
         proof {
             // The cache so far keeps every copy it had.
             lemma_kept_refl(self.store.cache.map_view());
@@ -1148,10 +1245,12 @@ impl BufferPool {
         if empty {
             let _ = self.store.cache.remove_at(cidx);
         }
-        if !keep_trial {
-            proof {
+        proof {
+            assert(self.store.trial_keys.wf()) by {
                 reveal(trial_keys_wf);
-            }
+            };
+        }
+        if !keep_trial {
             let _ = self.store.trial_keys.remove(&key);
         }
         if check_np && !still_in_reg {
@@ -1161,7 +1260,17 @@ impl BufferPool {
             // Every device copy the entry keeps is one it had: every pin and every load fill
             // stays visible (P5).
             old(self).store.cache.lemma_map_view_at(cidx as int);
-            reveal(trial_keys_wf);
+            Self::lemma_cache_entries_wf_evict(
+                pre_cache,
+                mid_cache,
+                self.store.cache.vals_spec(),
+                self.store.blocks@,
+                cidx as int,
+                pre_entry,
+                new_entry,
+                dev_at,
+                empty,
+            );
             lemma_extents_unheld_sound_cache_evict(
                 self.paging.ledgers.map_view(),
                 self.paging.places.map_view(),
@@ -1186,23 +1295,27 @@ impl BufferPool {
                 );
             } else {
                 assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
-                if keep_trial {
-                    if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
-                        let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
-                        match dev_at {
-                            Some(at) => {
-                                let pd = if d < at as int { d } else { d + 1 };
-                                assert(pre_entry.device@[pd] == new_entry.device@[d]);
+                assert(keep_trial ==> self.store.trial_keys.dom_spec().contains(key)) by {
+                    reveal(trial_keys_wf);
+                    if keep_trial {
+                        if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                            let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                            match dev_at {
+                                Some(at) => {
+                                    let pd = if d < at as int { d } else { d + 1 };
+                                    assert(pre_entry.device@[pd] == new_entry.device@[d]);
+                                }
+                                None => {
+                                    assert(pre_entry.device@[d] == new_entry.device@[d]);
+                                }
                             }
-                            None => {
-                                assert(pre_entry.device@[d] == new_entry.device@[d]);
-                            }
+                        } else {
+                            assert(new_entry.host == pre_entry.host);
                         }
-                    } else {
-                        assert(new_entry.host == pre_entry.host);
+                        assert(entry_has_trial(pre_entry));
+                        assert(pre_map.dom().contains(key) && pre_map[key] == pre_entry);
                     }
-                    assert(entry_has_trial(pre_entry));
-                }
+                };
                 lemma_trial_keys_wf_update_key(
                     pre_map,
                     self.store.cache.map_view(),

@@ -609,7 +609,12 @@ impl BufferPool {
     {
         match self.store.page_set(id) {
             Some((ledger, set)) => match self.paging.ledger_find(ledger) {
-                Some(lidx) => self.paging.ledgers.val_at(lidx).isolated(set, queue),
+                Some(lidx) => {
+                    proof {
+                        self.paging.ledgers.lemma_map_view_at(lidx as int);
+                    }
+                    self.paging.ledgers.val_at(lidx).isolated(set, queue)
+                }
                 None => false,
             },
             None => false,
