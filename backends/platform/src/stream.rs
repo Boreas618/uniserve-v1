@@ -12,9 +12,9 @@ use crate::{DeviceId, Error, Event, Lease, PrimaryContext, Recording, Result, lo
 /// An owned CUDA Green Context (`CUgreenCtx`) carving a small SM partition for pure non-capture
 /// background kernels on one device.
 ///
-/// Destroyed via `cuGreenCtxDestroy` when its last `Arc` drops (including during the reset hook
-/// run before `PrimaryContext::reset_all`).
-struct GreenContext {
+/// Destroyed via `cuGreenCtxDestroy` when its last `Arc` drops (including during per-device
+/// teardown inside [`PrimaryContext::reset_all`]).
+pub(crate) struct GreenContext {
     raw: Handle,
     sm_count: u32,
     primary: PrimaryContext,
@@ -78,34 +78,17 @@ const fn background_green_ctx_sm_count(
     }
 }
 
-/// Cached per-device background Green Context (`Some(None)` caches graceful fallback when the
-/// driver or GPU does not support Green Context SM partitioning).
-static BACKGROUND_GREEN_CTX: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<DeviceId, Option<Arc<GreenContext>>>>,
-> = std::sync::LazyLock::new(|| {
-    crate::context::on_reset(clear_background_green_ctxs);
-    Mutex::default()
-});
-
-/// Drops every cached background Green Context before `PrimaryContext::reset_all` resets devices.
-fn clear_background_green_ctxs() {
-    let drained: Vec<_> = lock(&BACKGROUND_GREEN_CTX)
-        .drain()
-        .filter_map(|(_, ctx)| ctx)
-        .collect();
-    drop(drained);
-}
-
 /// Resolves or creates the cached minimum-partition background Green Context for `device`,
 /// returning `Ok(None)` when the driver or GPU does not support Green Context SM partitioning.
 fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>>> {
-    if let Some(cached) = lock(&BACKGROUND_GREEN_CTX).get(&device) {
+    let state = crate::context::device_state(device);
+    if let Some(cached) = lock(state.background_green_ctx()).as_ref() {
         return Ok(cached.clone());
     }
 
     let driver = driver()?;
     if !driver.supports_green_context() {
-        lock(&BACKGROUND_GREEN_CTX).insert(device, None);
+        *lock(state.background_green_ctx()) = Some(None);
         return Ok(None);
     }
 
@@ -124,8 +107,8 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
             })
     };
 
-    let mut table = lock(&BACKGROUND_GREEN_CTX);
-    let entry = table.entry(device).or_insert_with(|| created.clone());
+    let mut slot = lock(state.background_green_ctx());
+    let entry = slot.get_or_insert_with(|| created.clone());
     Ok(entry.clone())
 }
 
@@ -592,10 +575,7 @@ impl Drop for StreamScopeInner {
 /// and registries across every scope without retaining scopes past their owners or dropping any
 /// `Arc` while holding `SCOPES`.
 static SCOPES: std::sync::LazyLock<Mutex<Vec<Weak<StreamScopeInner>>>> =
-    std::sync::LazyLock::new(|| {
-        crate::context::on_reset(clear_all_scopes);
-        Mutex::default()
-    });
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Fallback scope used when a thread creates or quiesces streams outside an explicit
 /// [`StreamScope::enter`] guard (standalone tools, tests, and single-epoch callers).
@@ -609,7 +589,7 @@ thread_local! {
 
 /// Clears idle pools and live registries of every active [`StreamScope`] during
 /// [`PrimaryContext::reset_all`].
-fn clear_all_scopes() {
+pub(crate) fn clear_all_scopes() {
     // Collect every live scope into a local `Vec` so ZERO `Arc<StreamScopeInner>` is dropped
     // while `SCOPES` is locked.
     let live_scopes: Vec<Arc<StreamScopeInner>> = {

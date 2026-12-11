@@ -993,14 +993,17 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(RANKS + 1));
 
+        let test_scope = crate::context::TestDeviceScope::new();
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(RANKS);
             for ordinal in 0..RANKS {
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
                 let start = Arc::clone(&start);
+                let worker_scope = test_scope.clone();
                 workers.push(scope.spawn(move || {
-                    let device = DeviceId(9_200 + ordinal as i32);
+                    let _entered = worker_scope.enter();
+                    let device = DeviceId(ordinal as i32);
                     start.wait();
                     for _ in 0..ROUNDS {
                         let _window = crate::memory::private::lock_device_window(device);

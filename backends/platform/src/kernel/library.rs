@@ -1,5 +1,6 @@
-//! Device code loaded as a CUDA library with `cuLibraryLoadData`, backed by a process-wide
-//! content-addressed [`LibraryCache`] keyed by `(DeviceId, sha256(image))`.
+//! Device code loaded as a CUDA library with `cuLibraryLoadData`, backed by a per-device
+//! content-addressed [`DeviceLibraryCache`] keyed by `sha256(image)` inside
+//! [`crate::context::DeviceState`].
 //!
 //! Because `cuLibraryLoadData`, `cuLibraryUnload`, and `cuFuncSetAttribute` acquire global
 //! `libcuda.so` module locks and synchronize contexts, caching loaded libraries, resolved
@@ -10,12 +11,12 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::launch::{FunctionAttribute, LaunchConfig, build_launch_attributes};
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
-use crate::{Device, DeviceId, Error, Result, Stream, lock, reclaim};
+use crate::{Device, Error, Result, Stream, lock, reclaim};
 
 /// Standard FIPS 180-4 SHA-256 over `data` (zero external dependencies so `platform` preserves
 /// its minimal lockfile surface).
@@ -182,8 +183,9 @@ unsafe impl Send for CachedFunction {}
 // SAFETY: as above; `max_dynamic_shared_memory` uses atomic operations.
 unsafe impl Sync for CachedFunction {}
 
-/// Owning driver handle for a loaded `CUlibrary`, retained in [`LIBRARY_CACHE`] for the context's
-/// lifetime so identical cubins never trigger runtime `cuLibraryLoadData` or `cuLibraryUnload`.
+/// Owning driver handle for a loaded `CUlibrary`, retained in [`DeviceLibraryCache`] for the
+/// context's lifetime so identical cubins never trigger runtime `cuLibraryLoadData` or
+/// `cuLibraryUnload`.
 struct LoadedLibrary {
     raw: Handle,
     device: Device,
@@ -240,20 +242,28 @@ impl InFlight {
     }
 }
 
-type CacheKey = (DeviceId, [u8; 32]);
+/// Per-device content-addressed CUDA library cache owned by [`crate::context::DeviceState`] and
+/// cleared on [`crate::PrimaryContext::reset_all`].
+pub(crate) struct DeviceLibraryCache {
+    entries: Mutex<HashMap<[u8; 32], Arc<InFlight>>>,
+}
 
-/// Process-wide content-addressed CUDA library cache cleared on [`crate::PrimaryContext::reset_all`].
-static LIBRARY_CACHE: LazyLock<Mutex<HashMap<CacheKey, Arc<InFlight>>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| {
-        let drained = std::mem::take(&mut *lock(&LIBRARY_CACHE));
+impl DeviceLibraryCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let drained = std::mem::take(&mut *lock(&self.entries));
         drop(drained);
-    });
-    Mutex::new(HashMap::new())
-});
+    }
+}
 
 /// A module of one device loaded as a library (`CUlibrary`).
 ///
-/// Loading is content-addressed by `(device.id(), sha256(image))`: subsequent loads of an
+/// Loading is content-addressed by `sha256(image)` on `device`: subsequent loads of an
 /// identical cubin, fatbin, or PTX image on the same device return the already-resident handle
 /// without invoking `cuLibraryLoadData`.
 #[derive(Clone)]
@@ -273,15 +283,16 @@ impl Library {
             return Err(Error::invalid("a library image is empty"));
         }
 
-        let key = (device.id(), sha256(image));
+        let library_cache = device.context().state().libraries();
+        let digest = sha256(image);
         loop {
             let (slot, is_loader) = {
-                let mut cache = lock(&LIBRARY_CACHE);
-                if let Some(existing) = cache.get(&key) {
+                let mut cache = lock(&library_cache.entries);
+                if let Some(existing) = cache.get(&digest) {
                     (Arc::clone(existing), false)
                 } else {
                     let slot = Arc::new(InFlight::new());
-                    cache.insert(key, Arc::clone(&slot));
+                    cache.insert(digest, Arc::clone(&slot));
                     (slot, true)
                 }
             };
@@ -297,9 +308,12 @@ impl Library {
                     }
                     Err(err) => {
                         {
-                            let mut cache = lock(&LIBRARY_CACHE);
-                            if cache.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
-                                cache.remove(&key);
+                            let mut cache = lock(&library_cache.entries);
+                            if cache
+                                .get(&digest)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+                            {
+                                cache.remove(&digest);
                             }
                         }
                         let mut guard = lock(&slot.state);

@@ -365,6 +365,10 @@ impl Device {
         self.id
     }
 
+    pub(crate) fn context(&self) -> &crate::PrimaryContext {
+        &self.context
+    }
+
     /// The compute capability as (major, minor), such as (10, 0) for sm_100.
     pub fn architecture(&self) -> (i32, i32) {
         self.architecture

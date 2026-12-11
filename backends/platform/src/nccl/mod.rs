@@ -5,6 +5,7 @@ mod ffi;
 mod multicast;
 mod rendezvous;
 
+pub(crate) use multicast::clear_probed as clear_multicast_probed;
 pub use multicast::{Fill, Reservation, SymmetricHeap, SymmetricWindow};
 
 use std::ffi::c_void;
