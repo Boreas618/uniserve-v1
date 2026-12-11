@@ -579,9 +579,8 @@ def test_disaggregation_prefills_on_one_replica_and_decodes_on_the_other(
 #: The gauge ``pd-schedule`` publishes its count of prefill groups as.
 PREFILL_GROUPS = "prefill_groups"
 
-#: How long the controller ``chunk`` may take to read the latencies of the
-#: requests and its revision to end, in seconds: a few of its ten-second
-#: periods and an update's convergence.
+#: The time in seconds allowed for both a routing decision in a complete
+#: observation interval and the controller's revision to converge.
 REVISED_S = 120
 
 
@@ -623,21 +622,25 @@ def test_pd_schedule_and_chunk_read_the_deployments_latencies(
         start = admin.now(server)
         responses: list[str] = []
         revisions: list[admin.Event] = []
+        groups: list[admin.Sample] = []
         deadline = time.monotonic() + server.scaled(REVISED_S)
-        # Requests go on until the controller's revision ended: each of its
-        # readings is of the last ten seconds' latencies.
-        while not revisions:
+        # The controller can converge before the next routing decision.
+        # Only a request can trigger that decision and publish its gauge.
+        while not revisions or not groups:
             assert time.monotonic() < deadline, (
-                f"no revision of chunk ended within {REVISED_S} s "
-                f"after {len(responses)} responses"
+                f"After {len(responses)} responses the deadline expired. "
+                f"Observed chunk revisions were {revisions!r} and "
+                f"prefill group samples were {groups!r}."
             )
             responses.append(
                 chat.content(ask(server.base_url, chat.long_prompt(20), 32))
             )
-            revisions = admin.events(
-                server, "revision", after=start, submitter="chunk"
-            )
-        groups = admin.gauge(server, PREFILL_GROUPS, after=start)
+            if not revisions:
+                revisions = admin.events(
+                    server, "revision", after=start, submitter="chunk"
+                )
+            if not groups:
+                groups = admin.latest_gauge(server, PREFILL_GROUPS, after=start)
 
     [revision] = revisions[:1]
     record_property(
