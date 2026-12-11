@@ -1,22 +1,13 @@
 //! Reserved VMM virtual address ranges, access grants, local allocation helper, and teardown.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex};
 
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
-use crate::driver::{Driver, driver, in_context, reserve_addresses};
+use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result, reclaim};
-
-/// Cached per-device physical VMM granularity used to slice `cuMemSetAccess` when a caller does
-/// not supply the range's own reservation granularity. Cleared on [`PrimaryContext::reset_all`].
-static ACCESS_GRANULARITY: LazyLock<Mutex<BTreeMap<i32, usize>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| crate::lock(&ACCESS_GRANULARITY).clear());
-    Mutex::new(BTreeMap::new())
-});
 
 /// A reserved virtual address range, the segments mapped into it and the
 /// physical allocation references that back them.
@@ -35,9 +26,6 @@ pub(crate) struct VirtualRange {
     context: PrimaryContext,
     address: u64,
     reserved: usize,
-    /// Physical allocation granularity supplied to [`Self::reserve_untracked`], used to slice
-    /// `cuMemSetAccess` into hardware-aligned units without extra driver queries.
-    granularity: usize,
     mapped: Vec<(u64, usize)>,
     handles: Vec<u64>,
     /// Bytes of `CREATED` accounted to `context.device()` whose creating
@@ -59,7 +47,6 @@ impl VirtualRange {
             context,
             address: 0,
             reserved: 0,
-            granularity: 0,
             mapped: Vec::new(),
             handles: Vec::new(),
             created_bytes: 0,
@@ -126,7 +113,6 @@ impl VirtualRange {
         let address = reserve_addresses(driver()?, bytes, alignment)?;
         self.address = address;
         self.reserved = bytes;
-        self.granularity = alignment;
         Ok(())
     }
 
@@ -135,7 +121,6 @@ impl VirtualRange {
     pub(crate) fn disarm(&mut self) {
         self.address = 0;
         self.reserved = 0;
-        self.granularity = 0;
         self.mapped.clear();
         self.handles.clear();
         self.created_bytes = 0;
@@ -325,34 +310,28 @@ impl VirtualRange {
     /// over a mapped range changes its access in place, at an unchanged
     /// address.
     ///
-    /// Preserves individual mapped segment boundaries in `self.mapped` and slices each span by
-    /// this range's physical allocation granularity (`cuMemGetAllocationGranularity`), releasing
-    /// `driver_gate` between slices so foreground serving collectives preempt cleanly even on
-    /// multi-GiB single-segment mappings.
+    /// Preserves individual `cuMemMap` mapping boundaries in `self.mapped`, acquiring and
+    /// releasing `driver_gate` once per whole mapped span so foreground serving collectives
+    /// preempt cleanly between distinct mappings without violating CUDA VMM's requirement
+    /// (`cuda.h`: `cuMemSetAccess` must cover whole `cuMemCreate`/`cuMemMap` allocations).
     pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
         }
-        let granularity = if self.granularity > 0 {
-            self.granularity
-        } else {
-            access_granularity_for(devices)?
-        };
         let descriptors = build_access_descriptors(devices, protection)?;
         let driver = driver()?;
         grant_spans_with(
             self.address,
             self.reserved,
             &self.mapped,
-            granularity,
-            |slice_addr, slice_bytes| {
+            |span_addr, span_bytes| {
                 driver.check(
-                    // SAFETY: `[slice_addr, slice_addr + slice_bytes)` lies inside a mapped,
-                    // granularity-aligned span of this range and `descriptors` stays live.
+                    // SAFETY: `[span_addr, span_addr + span_bytes)` is a complete `cuMemMap`
+                    // mapping of this range and `descriptors` stays live for the call.
                     unsafe {
                         driver.mem_set_access(
-                            slice_addr,
-                            slice_bytes,
+                            span_addr,
+                            span_bytes,
                             descriptors.as_ptr(),
                             descriptors.len(),
                         )
@@ -361,69 +340,6 @@ impl VirtualRange {
                 )
             },
         )
-    }
-
-    /// Applies `cuMemSetAccess` across `[address, address + bytes)` sliced into
-    /// `granularity`-byte physical units (`cuMemGetAllocationGranularity`), acquiring and
-    /// releasing `driver_gate` around each slice so waiting foreground `collective_submit` steps
-    /// preempt immediately between slices.
-    pub(crate) fn set_access_slices(
-        driver: &Driver,
-        address: u64,
-        bytes: usize,
-        granularity: usize,
-        descriptors: &[sys::CUmemAccessDesc],
-    ) -> Result<()> {
-        if descriptors.is_empty() {
-            return Ok(());
-        }
-        Self::for_each_access_slice(address, bytes, granularity, |slice_addr, slice_bytes| {
-            driver.check(
-                // SAFETY: the caller guarantees `[address, address + bytes)` is mapped, aligned
-                // to the physical allocation granularity, and `descriptors` stays live.
-                unsafe {
-                    driver.mem_set_access(
-                        slice_addr,
-                        slice_bytes,
-                        descriptors.as_ptr(),
-                        descriptors.len(),
-                    )
-                },
-                "cuMemSetAccess",
-            )
-        })
-    }
-
-    /// Iterates `[address, address + bytes)` in `granularity`-byte physical steps, holding
-    /// `driver_gate` (`Side::B`, yielding priority to foreground `collective_submit`) only for
-    /// one slice at a time and short-circuiting immediately on the first error.
-    pub(crate) fn for_each_access_slice(
-        address: u64,
-        bytes: usize,
-        granularity: usize,
-        mut apply: impl FnMut(u64, usize) -> Result<()>,
-    ) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if granularity == 0 {
-            return Err(Error::invalid(
-                "VMM access slicing granularity must be positive",
-            ));
-        }
-        let mut offset = 0usize;
-        while offset < bytes {
-            let slice_bytes = (bytes - offset).min(granularity);
-            let slice_addr = address
-                .checked_add(offset as u64)
-                .ok_or_else(|| Error::invalid("VMM access slice address overflow"))?;
-            {
-                let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
-                apply(slice_addr, slice_bytes)?;
-            }
-            offset += slice_bytes;
-        }
-        Ok(())
     }
 
     /// Takes everything the range holds out of it (its mapped segments, its reserved addresses
@@ -440,7 +356,6 @@ impl VirtualRange {
         let private_reservations = std::mem::take(&mut self.private_reservations);
         self.address = 0;
         self.reserved = 0;
-        self.granularity = 0;
         if (address == 0
             && handles.is_empty()
             && created_bytes == 0
@@ -537,106 +452,6 @@ impl Drop for VirtualRange {
     }
 }
 
-const fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let rem = a % b;
-        a = b;
-        b = rem;
-    }
-    a
-}
-
-fn lcm(a: usize, b: usize) -> Result<usize> {
-    if a == 0 || b == 0 {
-        return Err(Error::invalid(
-            "VMM allocation granularity must be positive",
-        ));
-    }
-    (a / gcd(a, b))
-        .checked_mul(b)
-        .ok_or_else(|| Error::invalid("VMM allocation granularity overflow"))
-}
-
-fn query_granularity(
-    driver: &Driver,
-    ordinal: i32,
-    handle_type: sys::CUmemAllocationHandleType,
-    option: sys::CUmemAllocationGranularity_flags,
-) -> std::result::Result<usize, sys::CUresult> {
-    let properties = sys::CUmemAllocationProp::device(ordinal, handle_type);
-    let mut granularity = 0;
-    // SAFETY: the driver reads `properties` and writes one `size_t` to `granularity`.
-    let status =
-        unsafe { (driver.mem_get_allocation_granularity)(&mut granularity, &properties, option) };
-    if status == sys::CUDA_SUCCESS {
-        Ok(granularity)
-    } else {
-        Err(status)
-    }
-}
-
-/// Returns a physical VMM granularity aligned with every supported allocation handle type on
-/// `device` (`NONE`, `POSIX_FILE_DESCRIPTOR`, `FABRIC`) using read-only
-/// `cuMemGetAllocationGranularity` metadata queries (no allocations or context switches).
-fn device_access_granularity(device: DeviceId) -> Result<usize> {
-    if let Some(cached) = crate::lock(&ACCESS_GRANULARITY).get(&device.0).copied() {
-        return Ok(cached);
-    }
-    let driver = driver()?;
-    let ordinal = device.handle()?;
-    let mut step = match query_granularity(
-        driver,
-        ordinal,
-        sys::CU_MEM_HANDLE_TYPE_NONE,
-        sys::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-    ) {
-        Ok(granularity) if granularity > 0 => granularity,
-        Ok(_) => {
-            return Err(Error::invalid(format!(
-                "{device} reports zero VMM allocation granularity"
-            )));
-        }
-        Err(status) => {
-            driver.check(status, "cuMemGetAllocationGranularity")?;
-            return Err(Error::invalid(format!(
-                "{device} failed to report VMM allocation granularity"
-            )));
-        }
-    };
-    for (handle_type, option) in [
-        (
-            sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
-            sys::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-        ),
-        (
-            sys::CU_MEM_HANDLE_TYPE_FABRIC,
-            sys::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-        ),
-    ] {
-        match query_granularity(driver, ordinal, handle_type, option) {
-            Ok(granularity) if granularity > 0 => step = lcm(step, granularity)?,
-            Ok(_) => {}
-            Err(sys::CUDA_ERROR_NOT_SUPPORTED | sys::CUDA_ERROR_INVALID_VALUE) => {}
-            Err(status) => driver.check(status, "cuMemGetAllocationGranularity")?,
-        }
-    }
-    crate::lock(&ACCESS_GRANULARITY).insert(device.0, step);
-    Ok(step)
-}
-
-fn access_granularity_for(devices: &[DeviceId]) -> Result<usize> {
-    let Some((&first, rest)) = devices.split_first() else {
-        return Err(Error::invalid(
-            "cannot resolve VMM access granularity for an empty device list",
-        ));
-    };
-    let mut step = device_access_granularity(first)?;
-    for &device in rest {
-        step = lcm(step, device_access_granularity(device)?)?;
-    }
-    Ok(step)
-}
-
 fn build_access_descriptors(
     devices: &[DeviceId],
     protection: Protection,
@@ -652,27 +467,33 @@ fn build_access_descriptors(
         .collect()
 }
 
+/// Applies `apply` to each whole mapped `cuMemMap` span in ascending address order, acquiring and
+/// releasing `driver_gate` around each individual span so foreground `collective_submit` steps
+/// preempt between distinct mappings without ever splitting a single `cuMemMap` allocation.
 fn grant_spans_with(
     address: u64,
     reserved: usize,
     mapped: &[(u64, usize)],
-    granularity: usize,
     mut apply: impl FnMut(u64, usize) -> Result<()>,
 ) -> Result<()> {
     if mapped.is_empty() {
-        return VirtualRange::for_each_access_slice(address, reserved, granularity, apply);
+        if reserved == 0 {
+            return Ok(());
+        }
+        let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+        return apply(address, reserved);
     }
     let mut spans: Vec<(u64, usize)> = mapped.iter().copied().filter(|&(_, len)| len > 0).collect();
     spans.sort_unstable_by_key(|&(addr, _)| addr);
     for (addr, len) in spans {
-        VirtualRange::for_each_access_slice(addr, len, granularity, &mut apply)?;
+        let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+        apply(addr, len)?;
     }
     Ok(())
 }
 
-/// Grants `protection` over `[address, address + bytes)` to every device in `devices`, slicing
-/// `cuMemSetAccess` along physical allocation granularity (`cuMemGetAllocationGranularity`) and
-/// releasing `driver_gate` between slices so foreground `collective_submit` steps preempt cleanly.
+/// Grants `protection` over the complete mapped `cuMemMap` span `[address, address + bytes)` to
+/// every device in `devices`, holding `driver_gate` only for that single `cuMemSetAccess` call.
 /// Runs with the mapping's context current.
 pub(super) fn grant_devices(
     address: u64,
@@ -683,10 +504,15 @@ pub(super) fn grant_devices(
     if bytes == 0 || devices.is_empty() {
         return Ok(());
     }
-    let granularity = access_granularity_for(devices)?;
     let descriptors = build_access_descriptors(devices, protection)?;
     let driver = driver()?;
-    VirtualRange::set_access_slices(driver, address, bytes, granularity, &descriptors)
+    let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+    driver.check(
+        // SAFETY: the caller guarantees `[address, address + bytes)` is a complete `cuMemMap`
+        // mapping and `descriptors` stays live for the call.
+        unsafe { driver.mem_set_access(address, bytes, descriptors.as_ptr(), descriptors.len()) },
+        "cuMemSetAccess",
+    )
 }
 
 /// Creates a process-local unexported physical VMM allocation of `bytes` on `device`
@@ -717,180 +543,127 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use super::{VirtualRange, grant_spans_with, lcm};
+    use super::grant_spans_with;
     use crate::Error;
 
     #[test]
-    fn access_slicing_covers_exact_granularity_multiples_tails_and_rejects_invalid_inputs() {
-        let g = 2 * 1024 * 1024;
-        let base = 0x1000_0000_u64;
-
-        // Exact multiple: 3 * g -> 3 contiguous slices covering [base, base + 3*g).
-        let mut visited = Vec::new();
-        VirtualRange::for_each_access_slice(base, 3 * g, g, |addr, len| {
-            visited.push((addr, len));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            visited,
-            vec![(base, g), (base + g as u64, g), (base + 2 * g as u64, g)]
-        );
-
-        // Non-multiple tail: 2 * g + half_g -> 2 full slices + tail slice.
-        let tail = g / 2;
-        visited.clear();
-        VirtualRange::for_each_access_slice(base, 2 * g + tail, g, |addr, len| {
-            visited.push((addr, len));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            visited,
-            vec![(base, g), (base + g as u64, g), (base + 2 * g as u64, tail)]
-        );
-
-        // Zero bytes invokes zero slices without error.
-        visited.clear();
-        VirtualRange::for_each_access_slice(base, 0, g, |addr, len| {
-            visited.push((addr, len));
-            Ok(())
-        })
-        .unwrap();
-        assert!(visited.is_empty());
-
-        // Zero granularity is rejected without looping.
-        assert!(VirtualRange::for_each_access_slice(base, g, 0, |_, _| Ok(())).is_err());
-
-        // Address overflow is rejected cleanly before invoking `apply`.
-        assert!(
-            VirtualRange::for_each_access_slice(u64::MAX - (g as u64) + 1, 2 * g, g, |_, _| Ok(()))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn grant_spans_slices_each_mapped_segment_without_coalescing_and_short_circuits_on_error() {
+    fn grant_spans_preserves_whole_mapped_spans_without_splitting_and_short_circuits_on_error() {
         let g = 2 * 1024 * 1024;
         let seg_a = 0x2000_0000_u64;
         let seg_b = 0x3000_0000_u64;
-        // Pass segments unsorted plus a zero-length segment to verify sorting and filtering.
-        let mapped = vec![(seg_b, 3 * g), (seg_a, 0), (seg_a, 2 * g)];
+        let seg_c = 0x4000_0000_u64;
+        // Pass unsorted multi-granularity `cuMemMap` spans plus a zero-length entry: each span
+        // must be granted intact (never sub-sliced into `g`-byte pieces) in ascending order.
+        let mapped = vec![(seg_c, 4 * g), (seg_a, 0), (seg_b, 3 * g), (seg_a, 2 * g)];
 
-        let mut slices = Vec::new();
-        grant_spans_with(0, 0, &mapped, g, |addr, len| {
-            slices.push((addr, len));
+        let mut visited = Vec::new();
+        grant_spans_with(0, 0, &mapped, |addr, len| {
+            visited.push((addr, len));
             Ok(())
         })
         .unwrap();
         assert_eq!(
-            slices,
-            vec![
-                (seg_a, g),
-                (seg_a + g as u64, g),
-                (seg_b, g),
-                (seg_b + g as u64, g),
-                (seg_b + 2 * g as u64, g),
-            ]
+            visited,
+            vec![(seg_a, 2 * g), (seg_b, 3 * g), (seg_c, 4 * g)]
         );
 
-        // Error on slice 3 (first slice of seg_b) must short-circuit immediately.
+        // Error on span 2 (`seg_b`) must short-circuit immediately without touching `seg_c`, and
+        // leave `driver_gate` unlocked for subsequent foreground graph launches.
         let mut attempted = Vec::new();
-        let err = grant_spans_with(0, 0, &mapped, g, |addr, len| {
+        let err = grant_spans_with(0, 0, &mapped, |addr, len| {
             attempted.push((addr, len));
-            if attempted.len() == 3 {
+            if attempted.len() == 2 {
                 return Err(Error::invalid("injected cuMemSetAccess failure"));
             }
             Ok(())
         })
         .unwrap_err();
         assert!(err.to_string().contains("injected cuMemSetAccess failure"));
-        assert_eq!(
-            attempted,
-            vec![(seg_a, g), (seg_a + g as u64, g), (seg_b, g)]
-        );
+        assert_eq!(attempted, vec![(seg_a, 2 * g), (seg_b, 3 * g)]);
+        let _launch = crate::driver_gate::enter_graph_launch();
+        drop(_launch);
 
-        // Empty `mapped` falls back to slicing `[address, address + reserved)`.
+        // Empty `mapped` grants the whole `[address, address + reserved)` span when non-empty,
+        // and invokes nothing when `reserved == 0`.
         let mut fallback = Vec::new();
-        grant_spans_with(seg_a, 2 * g, &[], g, |addr, len| {
+        grant_spans_with(seg_a, 4 * g, &[], |addr, len| {
             fallback.push((addr, len));
             Ok(())
         })
         .unwrap();
-        assert_eq!(fallback, vec![(seg_a, g), (seg_a + g as u64, g)]);
+        assert_eq!(fallback, vec![(seg_a, 4 * g)]);
+
+        fallback.clear();
+        grant_spans_with(seg_a, 0, &[], |addr, len| {
+            fallback.push((addr, len));
+            Ok(())
+        })
+        .unwrap();
+        assert!(fallback.is_empty());
     }
 
     #[test]
-    fn lcm_combines_physical_granularities_and_rejects_zero_or_overflow() {
-        let mib2 = 2 * 1024 * 1024;
-        let mib64 = 64 * 1024 * 1024;
-        assert_eq!(lcm(mib2, mib2).unwrap(), mib2);
-        assert_eq!(lcm(mib2, mib64).unwrap(), mib64);
-        assert_eq!(lcm(6, 4).unwrap(), 12);
-        assert!(lcm(0, mib2).is_err());
-        assert!(lcm(mib2, 0).is_err());
-        assert!(lcm(usize::MAX, 2).is_err());
-    }
-
-    #[test]
-    fn access_slicing_releases_driver_gate_between_granularity_units_so_graph_launch_preempts() {
-        let g = 2 * 1024 * 1024;
+    fn grant_spans_releases_driver_gate_between_mapped_spans_so_graph_launch_preempts() {
+        let span_bytes = 8 * 1024 * 1024;
         let base = 0x4000_0000_u64;
 
-        // Phase 1: prove `for_each_access_slice` actually holds `driver_gate` with tag
-        // `cuMemSetAccess` while inside a slice callback and releases it cleanly on exit.
-        let (in_slice_tx, in_slice_rx) = mpsc::sync_channel(1);
-        let (release_slice_tx, release_slice_rx) = mpsc::sync_channel(1);
+        // Phase 1: prove `grant_spans_with` holds `driver_gate` with tag `cuMemSetAccess` while
+        // inside a span callback and releases it cleanly on exit.
+        let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
+        let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
         let holder_check = thread::spawn(move || {
-            VirtualRange::for_each_access_slice(base, g, g, |_, _| {
-                in_slice_tx.send(()).unwrap();
-                release_slice_rx.recv().unwrap();
+            grant_spans_with(0, 0, &[(base, span_bytes)], |_, _| {
+                in_span_tx.send(()).unwrap();
+                release_span_rx.recv().unwrap();
                 Ok(())
             })
             .unwrap();
         });
-        in_slice_rx.recv().unwrap();
+        in_span_rx.recv().unwrap();
         let holder = crate::driver_gate::snapshot_active_driver_holder();
         assert!(
             holder.starts_with("cuMemSetAccess@"),
-            "expected cuMemSetAccess driver_gate holder during slice, got {holder:?}"
+            "expected cuMemSetAccess driver_gate holder during span, got {holder:?}"
         );
-        release_slice_tx.send(()).unwrap();
+        release_span_tx.send(()).unwrap();
         holder_check.join().unwrap();
 
         // Phase 2: prove mutual exclusion (zero overlap) AND strict mid-operation preemption of
-        // foreground `enter_graph_launch` (Side A) between slices of `for_each_access_slice`
-        // (Side B) without any sleep/yield/park_timeout.
-        let in_slice = Arc::new(AtomicUsize::new(0));
+        // foreground `enter_graph_launch` (Side A) between distinct `cuMemMap` spans of
+        // `grant_spans_with` (Side B) without any sleep/yield/park_timeout.
+        let in_span = Arc::new(AtomicUsize::new(0));
         let in_launch = Arc::new(AtomicUsize::new(0));
         let overlap = Arc::new(AtomicBool::new(false));
-        let slices_in_call = Arc::new(AtomicUsize::new(0));
+        let spans_in_call = Arc::new(AtomicUsize::new(0));
         let mid_call_preempted = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let slice_count = 64usize;
-        let bg_in_slice = Arc::clone(&in_slice);
+        let span_count = 64usize;
+        let mapped: Vec<(u64, usize)> = (0..span_count)
+            .map(|i| (base + (i * span_bytes) as u64, span_bytes))
+            .collect();
+        let bg_in_span = Arc::clone(&in_span);
         let bg_in_launch = Arc::clone(&in_launch);
         let bg_overlap = Arc::clone(&overlap);
-        let bg_slices = Arc::clone(&slices_in_call);
+        let bg_spans = Arc::clone(&spans_in_call);
         let bg_stop = Arc::clone(&stop);
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let bg = thread::spawn(move || {
             let mut signaled = false;
             while !bg_stop.load(Ordering::Acquire) {
-                bg_slices.store(0, Ordering::Release);
-                VirtualRange::for_each_access_slice(base, slice_count * g, g, |_, _| {
-                    bg_in_slice.fetch_add(1, Ordering::AcqRel);
+                bg_spans.store(0, Ordering::Release);
+                grant_spans_with(0, 0, &mapped, |_, _| {
+                    bg_in_span.fetch_add(1, Ordering::AcqRel);
                     if bg_in_launch.load(Ordering::Acquire) > 0 {
                         bg_overlap.store(true, Ordering::Release);
                     }
-                    let done_now = bg_slices.fetch_add(1, Ordering::AcqRel) + 1;
+                    let done_now = bg_spans.fetch_add(1, Ordering::AcqRel) + 1;
                     if !signaled && done_now == 1 {
                         signaled = true;
                         ready_tx.send(()).unwrap();
                     }
-                    bg_in_slice.fetch_sub(1, Ordering::AcqRel);
+                    bg_in_span.fetch_sub(1, Ordering::AcqRel);
                     Ok(())
                 })
                 .unwrap();
@@ -903,16 +676,16 @@ mod tests {
         while !mid_call_preempted.load(Ordering::Acquire) || launches < 16 {
             let _launch = crate::driver_gate::enter_graph_launch();
             in_launch.fetch_add(1, Ordering::AcqRel);
-            if in_slice.load(Ordering::Acquire) > 0 {
+            if in_span.load(Ordering::Acquire) > 0 {
                 overlap.store(true, Ordering::Release);
             }
-            let seen = slices_in_call.load(Ordering::Acquire);
-            if seen > 0 && seen < slice_count {
-                // Foreground Side A acquired `driver_gate` strictly between slices of an
-                // in-flight `for_each_access_slice` call; while `_launch` is held, Side B must
-                // not advance past `seen`.
+            let seen = spans_in_call.load(Ordering::Acquire);
+            if seen > 0 && seen < span_count {
+                // Foreground Side A acquired `driver_gate` strictly between mapped spans of an
+                // in-flight `grant_spans_with` call; while `_launch` is held, Side B must not
+                // advance past `seen`.
                 assert_eq!(
-                    slices_in_call.load(Ordering::Acquire),
+                    spans_in_call.load(Ordering::Acquire),
                     seen,
                     "Side B advanced cuMemSetAccess while foreground graph launch held driver_gate"
                 );
@@ -926,11 +699,11 @@ mod tests {
         bg.join().unwrap();
         assert!(
             !overlap.load(Ordering::Acquire),
-            "cuMemSetAccess slice overlapped foreground enter_graph_launch"
+            "cuMemSetAccess span overlapped foreground enter_graph_launch"
         );
         assert!(
             mid_call_preempted.load(Ordering::Acquire),
-            "foreground enter_graph_launch never preempted between cuMemSetAccess slices"
+            "foreground enter_graph_launch never preempted between cuMemSetAccess spans"
         );
     }
 }
