@@ -753,3 +753,134 @@ async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lo
         crate::engine::client::SubmitError::Unavailable(_)
     ));
 }
+
+/// When `EngineOp::Route` defers (`prefill_slot = None`) and `scheduler.starvation_timeout` is
+/// configured, `Replicas::route` must wake right past `starvation_timeout` and re-invoke `Route`
+/// even when zero stats reports, zero completions, and zero status changes arrive (so the
+/// engine's `Router::starved_at` takedown fires promptly on an otherwise quiet deployment).
+#[tokio::test]
+async fn route_wakes_at_starvation_timeout_without_stats_or_completion_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let client = Arc::new(
+        EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            EngineProcess {
+                engine: 30,
+                processes: supervision.processes.clone(),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let route_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = Arc::clone(&route_attempts);
+    let mut engine_conn = service::Connection::new(link).unwrap();
+    let engine_thread = std::thread::spawn(move || {
+        while let Ok(Some(msg)) = engine_conn.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+            match msg.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(route)),
+                })) => {
+                    let n = attempts_bg.fetch_add(1, Ordering::AcqRel);
+                    let slot = (n >= 1).then_some(0u32);
+                    let operated = wire::Operated {
+                        id: route.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                            prefill_slot: slot,
+                            decode_slot: slot,
+                        })),
+                    };
+                    engine_conn
+                        .deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        })
+                        .unwrap();
+                }
+                Some(to_engine::Kind::Submit(submit)) => {
+                    for request in submit.requests {
+                        let request_id = request.id;
+                        engine_conn
+                            .deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                                    request: request_id,
+                                    scheduler: 0,
+                                    engine_request: request_id,
+                                    session: None,
+                                    owner: None,
+                                    endpoint: None,
+                                })),
+                            })
+                            .unwrap();
+                        let (wire_event, _) = Event::Finished {
+                            reason: FinishReason::Eos,
+                            stop_reason: None,
+                            prompt_tokens: 4,
+                            completion_tokens: 1,
+                        }
+                        .to_wire(proto::request::RequestId(request_id));
+                        engine_conn
+                            .deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Event(wire_event)),
+                            })
+                            .unwrap();
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Shutdown(_)),
+                })) => {
+                    let _ = engine_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::State(wire::State {
+                            state: wire::EngineState::Stopped as i32,
+                            info: None,
+                            error: String::new(),
+                            stage: String::new(),
+                            fault: None,
+                        })),
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let leader = leader_over("starvation-wake-model".into(), vec![Arc::clone(&client)]);
+    let replica = Arc::clone(&leader.replicas()[0]);
+    let mut cfg = replica.config();
+    cfg.engine.scheduler.starvation_timeout = Some(Duration::from_millis(60));
+    replica.set_config(cfg);
+
+    let started = Instant::now();
+    let (mut stream, (chosen_replica, _)) =
+        tokio::time::timeout(Duration::from_secs(3), leader.submit(text_request()))
+            .await
+            .expect("route must wake via starvation_timeout without external events")
+            .expect("second route attempt succeeds");
+    let elapsed = started.elapsed();
+
+    assert_eq!(chosen_replica, 0);
+    assert_eq!(route_attempts.load(Ordering::Acquire), 2);
+    assert!(
+        elapsed >= Duration::from_millis(55),
+        "route must wait for starvation_timeout before re-invoking Route (elapsed={elapsed:?})"
+    );
+    assert!(finishes(&mut stream).await);
+
+    leader.shutdown().await.expect("shutdown leader");
+    engine_thread.join().unwrap();
+}

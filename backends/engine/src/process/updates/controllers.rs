@@ -524,6 +524,7 @@ impl ControllerHost {
         asked: Asked,
         incoming_states: &[PolicyState],
     ) -> Tuned {
+        let now_ns = context.now_ns;
         self.shared.ctx.store(Arc::new(context));
         if let Some(ended) = self.registry.deployment_ended() {
             match self.registry.reinstantiate_deployment() {
@@ -541,8 +542,11 @@ impl ControllerHost {
         self.restore_policies(incoming_states);
         self.synced = true;
 
+        let keys = self.registry.keys(INTERFACE);
+        self.due.retain(|key, _| keys.iter().any(|k| k == key));
+
         let mut answers = Vec::new();
-        for key in self.registry.keys(INTERFACE) {
+        for key in keys {
             if let Asked::Due(now) = asked
                 && self.due.get(&key).is_some_and(|due| *due > now)
             {
@@ -565,9 +569,23 @@ impl ControllerHost {
                     );
                 }
             }
-            if let Asked::Due(now) = asked {
-                let period = self.period(&key);
-                self.due.insert(key, now.saturating_add(period));
+            match asked {
+                Asked::Due(now) => {
+                    let period = self.period(&key);
+                    self.due.insert(key, now.saturating_add(period));
+                }
+                Asked::Every => {
+                    // An event- or trial-driven wake on a fresh host (such as startup lifecycle
+                    // events before any periodic tick, or after a program reload) must seed `due`
+                    // so `Tuned::next_ns` honors its contract (`Some(_)` whenever at least one
+                    // controller is registered) instead of parking the daemon controller loop
+                    // forever. Preserve an existing future periodic deadline on early out-of-band
+                    // wakes, and advance it if this wake ran at or past that deadline.
+                    if self.due.get(&key).is_none_or(|&due| due <= now_ns) {
+                        let period = self.period(&key);
+                        self.due.insert(key, now_ns.saturating_add(period));
+                    }
+                }
             }
         }
 
@@ -1557,5 +1575,73 @@ mod tests {
         assert_eq!(pair[0] + 1, pair[1]);
         assert!(pair == [11, 12] || pair == [21, 22]);
         assert_eq!(slot.with_loaded(v0, |h| *h), Some(pair[1]));
+    }
+
+    /// A fresh `ControllerHost` whose very first call is event-driven or trial-driven
+    /// (`Asked::Every`, as at deployment startup when `node: serving` / `engine: serving`
+    /// lifecycle events are already recorded) must still seed `due` and return
+    /// `next_ns = Some(now_ns + period)` so the daemon controller loop schedules subsequent
+    /// periodic calls instead of parking on `None` forever.
+    #[test]
+    fn first_call_with_events_or_trial_still_schedules_periodic_next_ns() {
+        let builtins = registry::tree_builtins().expect("build builtins wasm");
+        let options = sample_options(&[]);
+        let start = 10_000_000_000u64;
+        let period = 1_000_000_000u64;
+
+        // Case 1: first call on a fresh host carries startup lifecycle events (`Asked::Every`).
+        let mut host =
+            ControllerHost::open(builtins, Some(deployment())).expect("open controller host");
+        let mut startup = periodic(start);
+        startup.events = vec![engine_event(start, 0, "serving")];
+        assert!(matches!(Asked::of(&startup), Asked::Every));
+
+        let first = host.tune(&options, startup.clone(), Asked::of(&startup));
+        assert_eq!(asked(&first), ["stepping", "trial"]);
+        assert_eq!(
+            first.next_ns,
+            Some(start + period),
+            "startup event call must seed periodic next_ns instead of returning None"
+        );
+
+        // An early out-of-band event preserves the existing future periodic deadline.
+        let mut early_event = periodic(start + 100_000_000);
+        early_event.events = vec![engine_event(start + 100_000_000, 0, "failed")];
+        let mid = host.tune(&options, early_event.clone(), Asked::of(&early_event));
+        assert_eq!(asked(&mid), ["stepping", "trial"]);
+        assert_eq!(mid.next_ns, Some(start + period));
+
+        // Before `start + period`, a periodic check runs nobody and keeps the deadline.
+        let before = host.tune(
+            &options,
+            periodic(start + 500_000_000),
+            Asked::Due(start + 500_000_000),
+        );
+        assert!(before.answers.is_empty());
+        assert_eq!(before.next_ns, Some(start + period));
+
+        // At `start + period`, the periodic tick fires and advances `next_ns`.
+        let due = start + period;
+        let on_time = host.tune(&options, periodic(due), Asked::Due(due));
+        assert_eq!(asked(&on_time), ["stepping", "trial"]);
+        assert_eq!(on_time.next_ns, Some(due + period));
+
+        // An event arriving at or past the due deadline runs every controller and advances
+        // `next_ns` past `now_ns` so the daemon does not spin immediately.
+        let late_at = due + period + 50_000_000;
+        let mut late_event = periodic(late_at);
+        late_event.events = vec![engine_event(late_at, 0, "serving")];
+        let late = host.tune(&options, late_event.clone(), Asked::of(&late_event));
+        assert_eq!(asked(&late), ["stepping", "trial"]);
+        assert_eq!(late.next_ns, Some(late_at + period));
+
+        // Case 2: first call on a fresh host is trial-driven (`Asked::Every`).
+        let mut trial_host =
+            ControllerHost::open(builtins, Some(deployment())).expect("open trial host");
+        let trial_ctx = judging(&options, TrialPhase::Trial, start, &[]);
+        assert!(matches!(Asked::of(&trial_ctx), Asked::Every));
+        let trial_first = trial_host.tune(&options, trial_ctx.clone(), Asked::of(&trial_ctx));
+        assert_eq!(asked(&trial_first), ["stepping", "trial"]);
+        assert_eq!(trial_first.next_ns, Some(start + period));
     }
 }

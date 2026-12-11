@@ -2874,3 +2874,356 @@ fn message_kind_name_and_incremental_demote_unheld_wave_pacing() {
     }
     panic!("incremental DemoteUnheld did not settle across 4 waves (stored={stored})");
 }
+
+/// While a waiting request is loading suffix blocks from the host tier (`self.tier.loading`), its
+/// already-resident device prefix blocks must be protected from `relieve_immutable_publish` /
+/// `evict_in` self-eviction so:
+/// 1. When all blocks in `kv_ro` belong to the loading request's resident prefix, `evict_in`
+///    evicts zero of them and `relieve_immutable_publish` requests `ExpandArena` (`RwToRo`) for
+///    `kv_ro` instead of destroying block 0..N-1.
+/// 2. Any unrelated cold unheld block remains evictable while the resident prefix stays intact.
+/// 3. Once the host-tier loads finish, the request is admitted with the full resident + loaded
+///    prefix cached (`7 * 16 = 112` tokens, not `0`).
+#[test]
+fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    const SEG_UNITS: u32 = 4;
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: u64::from(SEG_UNITS) * PAGE,
+                reserved: 0,
+                units: 40,
+                limit: 44,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: u64::from(SEG_UNITS) * PAGE,
+                reserved: 0,
+                units: SEG_UNITS,
+                limit: 44,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-host".to_owned(),
+                tier: Medium::Host,
+                space: "kv-host".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: Some((3, 1)),
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 40), (1, SEG_UNITS), (2, 4), (3, 32)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![44, 44, 4, 32],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: true,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(ContextDecl::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 128, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 128, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 128, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(TestExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("dual host-tier scheduler builds on CPU");
+
+    // 7 full blocks (112 tokens) + 5 tail tokens = 117 tokens:
+    // blocks 0..4 sit resident in `kv_ro` (filling all 4 slots of its initial 1 segment) and also
+    // exist on the host tier; blocks 4..7 exist only on the host tier.
+    let prompt: Vec<u32> = (1..=117).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let block_keys: Vec<Key> = chained.block_digests()[0]
+        .iter()
+        .map(|d| Key(d.0))
+        .collect();
+    assert_eq!(block_keys.len(), 7);
+
+    let mut listing = Vec::new();
+    for (idx, &key) in block_keys.iter().enumerate() {
+        let on_device = u64::from(idx < 4);
+        listing.push((key, 0u8, 16u16, 0u8, on_device, 1u64));
+    }
+    finish_listing(&mut sched, &mut pool, listing);
+    assert_eq!(sched.unheld_named_for_class(0, 0), 4);
+
+    // Fill all 4 pages of `kv_ro` (arena 1) so publish pressure hits `kv_ro` full.
+    let held_ro: Vec<Page> = (0..4u64)
+        .map(|i| Page {
+            arena: 1,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(held_ro),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+    while out_rx.try_recv().is_ok() {}
+
+    // Submit the matching 117-token prompt and answer `Attach` so `begin_load` starts loading
+    // blocks 4..7 from the host tier while blocks 0..4 stay resident in `kv_ro`.
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut load_ids = Vec::new();
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { .. } => load_ids.push(id),
+                _ => {}
+            }
+        }
+        if !sched.tier.loading.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(sched.tier.loading.len(), 1, "host load must be in flight");
+    assert_eq!(
+        sched.unheld_named_for_class(0, 0),
+        0,
+        "all 4 resident prefix blocks must be protected while the suffix load is in flight"
+    );
+
+    // Simulate `BufferPool` hitting `kv_ro` full while publishing loaded suffix blocks:
+    // `relieve_immutable_publish` must evict ZERO resident prefix blocks and request `ExpandArena`
+    // (`target = 1`, `donor = 0`) instead.
+    while out_rx.try_recv().is_ok() {}
+    let mut unplaced = crate::scheduler::serving::Places::default();
+    unplaced.add((1, PAGE, 64), 1);
+    sched.relieve_immutable_publish(1, &unplaced);
+    sched.pair.post().unwrap();
+    let pool_reqs = drain_requests(&mut pool);
+    assert!(
+        !pool_reqs
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { .. })),
+        "relieve_immutable_publish must not evict protected resident prefix blocks: {pool_reqs:?}"
+    );
+    for (idx, key) in block_keys.iter().take(4).enumerate() {
+        assert!(
+            sched
+                .serving
+                .contexts()
+                .shared_entry(0, &hlse_core::key::Key(key.0))
+                .is_some(),
+            "resident prefix block {idx} must survive publish relief"
+        );
+    }
+    let mut expanded_ro = false;
+    while let Ok(ev) = out_rx.try_recv() {
+        if let crate::scheduler::Output::ExpandArena {
+            target: 1,
+            donor: 0,
+            ..
+        } = ev
+        {
+            expanded_ro = true;
+        }
+    }
+    assert!(
+        expanded_ro,
+        "relieve_immutable_publish must request RwToRo ExpandArena when all kv_ro blocks are \
+         protected by an active host load"
+    );
+
+    // An unrelated cold block added to `shared[0]` (already backed on host tier so `Input::Demote`
+    // reclaims its device copy synchronously) MUST still be evictable without disturbing the 4
+    // protected resident prefix blocks.
+    let cold_key = Key([0xEE; 32]);
+    let cold_id = sched.blocks.catalogue.identity(cold_key, 0);
+    sched.take(hlse_core::serving::Catalogue::learned(
+        0,
+        vec![(cold_id, hlse_core::key::Key(cold_key.0), 0, KeyForm::Prefix)],
+        vec![(hlse_core::key::Key(cold_key.0), 0, KeyForm::Prefix)],
+    ));
+    sched.perform();
+    assert_eq!(sched.unheld_named_for_class(0, 0), 1);
+    let ro_classes = sched.immutable_class_rooms(0);
+    let mut want_two = crate::scheduler::serving::Places::default();
+    want_two.add((1, PAGE, 64), 2);
+    let evicted = sched.evict_in(0, &want_two, &ro_classes);
+    assert_eq!(evicted, 1, "only the 1 unrelated cold block may be evicted");
+    assert!(
+        sched
+            .serving
+            .contexts()
+            .shared_entry(0, &hlse_core::key::Key(cold_key.0))
+            .is_none(),
+        "unrelated cold block should be evicted"
+    );
+    for (idx, key) in block_keys.iter().take(4).enumerate() {
+        assert!(
+            sched
+                .serving
+                .contexts()
+                .shared_entry(0, &hlse_core::key::Key(key.0))
+                .is_some(),
+            "resident prefix block {idx} must still survive targeted cold eviction"
+        );
+    }
+
+    // Complete all 3 `Request::Load`s (serialized by `Pair::post`) and verify `finish_load`
+    // admits request 1 with ALL 7 blocks (`112` tokens) cached.
+    let mut completed_loads = 0usize;
+    for _ in 0..12 {
+        for id in load_ids.drain(..) {
+            push_completion(&mut pool, id, Completion::Loaded);
+            completed_loads += 1;
+        }
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            if matches!(req, PoolRequest::Load { .. }) {
+                load_ids.push(id);
+            }
+        }
+        if sched.tier.loading.is_empty() && load_ids.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(completed_loads, 3);
+    assert!(sched.tier.loading.is_empty());
+    let view = sched
+        .serving
+        .view(ProtoRequestId(1))
+        .expect("request 1 admitted after host load");
+    assert_eq!(
+        view.computed, 112,
+        "request 1 must hit all 4 resident + 3 loaded blocks (112 tokens), not 0"
+    );
+}

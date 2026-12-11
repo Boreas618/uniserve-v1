@@ -377,20 +377,24 @@ impl ModelRunner {
             self.engine_config().kv_cache.write_protection,
         );
         let least = fewest_units(layout, unit);
-        let state_bytes = layout.state_bytes();
         let left_alone = CapacityPlanner::remainder(
             alone,
             regions,
             u64::from(least),
             &[("arena's fewest units", cost)],
         )?;
-        // A slot of a model that keeps a recurrent state costs its state in the arena (`alone`)
+        // A slot of a model that keeps a recurrent or overwritten state costs the whole arena
+        // units required beyond `least` (matching `CapacityPlanner::cache_units` below, including
+        // per-page metadata inside `cost` and overwritten-only `slot_states` slab-cell overhead)
         // beside its fixed startup storages.
         let slots = CapacityPlanner::request_slots(self.slots(), left_alone, |slots| {
-            let states = u64::from(slots).saturating_mul(state_bytes);
+            let (_, _, required) = arena_required_units(layout, unit, least, slots);
+            let extra_arena = required
+                .saturating_sub(u64::from(least))
+                .saturating_mul(cost);
             Ok::<u64, anyhow::Error>(
                 self.slot_storage(model, (layout, unit), slots)?
-                    .saturating_add(states),
+                    .saturating_add(extra_arena),
             )
         })?;
         let slots = host
@@ -407,18 +411,8 @@ impl ModelRunner {
         let whole = CapacityPlanner::remainder(alone, &regions, 0, &[])?;
 
         // The arena holds the fewest units and every slot's state; a stated arena is its units.
-        let states = u64::from(slots)
-            .saturating_mul(state_bytes)
-            .div_ceil(unit.max(1));
-        let capacity = self.arena_capacity(unit).or_else(|| {
-            slot_states(
-                layout,
-                unit,
-                least,
-                u32::try_from(states).unwrap_or(u32::MAX),
-                slots,
-            )
-        });
+        let (states, auto_capacity, _) = arena_required_units(layout, unit, least, slots);
+        let capacity = self.arena_capacity(unit).or(auto_capacity);
         let units = CapacityPlanner::cache_units(
             whole,
             cost,
@@ -480,34 +474,29 @@ impl ModelRunner {
     }
 }
 
-/// Slab cell byte size matching the built-in slab allocator (`packages/allocators/src/slab`):
-/// the fewest `slab`-byte granules, from those of the largest aligned page size, that every page
-/// size divides to within 1/64.
-fn slab_cell_bytes(sizes: &[u64], slab: u64) -> u64 {
-    let slab = slab.max(1);
-
-    let Some(&largest) = sizes.iter().max() else {
-        return slab;
-    };
-    let least = {
-        let base = largest.div_ceil(slab);
-        (base..base.saturating_add(64))
-            .find(|&span| {
-                let bytes = span.saturating_mul(slab);
-                (bytes % largest).saturating_mul(64) <= bytes
-            })
-            .unwrap_or(base)
-    };
-    let fits = |span: u64| {
-        let bytes = span.saturating_mul(slab);
-        sizes
-            .iter()
-            .all(|&size| (bytes % size).saturating_mul(64) <= bytes)
-    };
-    let span = (least..=least.saturating_mul(64))
-        .find(|&span| fits(span))
-        .unwrap_or(least);
-    span.saturating_mul(slab)
+/// Exact automatic cache-arena unit requirement for `slots` concurrent requests under `layout`,
+/// shared by `divide_unreserved`'s `request_slots` pricing and `CapacityPlanner::cache_units`:
+/// returns `(state_units, auto_capacity, required_units)` where `required_units` is at least
+/// `least + state_units` and, for overwritten-only layouts, at least [`slot_states`].
+fn arena_required_units(
+    layout: &CacheLayout,
+    unit: u64,
+    least: u32,
+    slots: u32,
+) -> (u64, Option<u32>, u64) {
+    let states = u64::from(slots)
+        .saturating_mul(layout.state_bytes())
+        .div_ceil(unit.max(1));
+    let floor = u64::from(least).saturating_add(states);
+    let capacity = slot_states(
+        layout,
+        unit,
+        least,
+        u32::try_from(states).unwrap_or(u32::MAX),
+        slots,
+    );
+    let required = capacity.map_or(floor, |units| u64::from(units).max(floor));
+    (states, capacity, required)
 }
 
 /// The units an arena of `layout` holds when no capacity is stated: for an arena of no appended
@@ -516,6 +505,10 @@ fn slab_cell_bytes(sizes: &[u64], slab: u64) -> u64 {
 /// concurrent requests (covering active slots plus a draining/incoming handoff overlap while the
 /// predecessor's asynchronous `Detach` completes); an arena of keys and values takes what remains
 /// of the rank's share (`None`).
+///
+/// Uses [`hlse::allocator::slab::index::cell_of`] directly so startup sizing matches the runtime
+/// slab allocator's exact cell size at every physical granularity (including coarse 256 MiB
+/// VMM segments where `granularity > largest_page`).
 ///
 /// Every page of an appended context a request may still hit as a cached prefix is worth the
 /// memory it takes, so such an arena grows into the rest. An arena of overwritten classes alone
@@ -537,6 +530,7 @@ fn slot_states(
     // Group overwritten contexts by aligned slot size because the slab allocator dedicates
     // whole cells to one slot size at a time: summing raw `state_bytes` across heterogeneous
     // sizes (e.g. a 41.4 MB video latent and a 154 KB audio latent) under-allocates cells.
+    let mut pages = Vec::new();
     let mut counts_by_size = std::collections::BTreeMap::<u64, u64>::new();
     for (_, overwritten) in layout.overwritten() {
         if overwritten.bytes == 0 {
@@ -544,14 +538,14 @@ fn slot_states(
         }
         let align = overwritten.align.max(1);
         let size = overwritten.bytes.div_ceil(align).saturating_mul(align);
+        pages.push((overwritten.bytes, align));
         *counts_by_size.entry(size).or_default() += 1;
     }
     if counts_by_size.is_empty() {
         return Some(baseline);
     }
 
-    let sizes: Vec<u64> = counts_by_size.keys().copied().collect();
-    let cell = slab_cell_bytes(&sizes, unit);
+    let cell = hlse::allocator::slab::index::cell_of(&pages, unit, 0).max(1);
     let concurrent = u64::from(slots).saturating_add(1);
     let total_cells: u64 = counts_by_size
         .iter()
@@ -1401,5 +1395,117 @@ mod tests {
         assert_eq!(now, limit - held - 50 * GIB - live_proc - live_priv);
         // `alone` is NOT clamped down by `e1_priv` via `own_alone`: it sees full solo room.
         assert_eq!(alone, limit - held - (base_ctx + e2_proc) - e2_priv);
+    }
+
+    /// At coarse GPU VMM granularity (`256 MiB > largest_page`), `slot_states` must match
+    /// `hlse::allocator::slab::index::cell_of` (bounding the logical slab quantum by the largest
+    /// aligned page size instead of multiplying 256 MiB into multi-GiB cells).
+    #[test]
+    fn slot_states_matches_slab_cell_of_at_256mib_granularity() {
+        const UNIT_256M: u64 = 256 << 20;
+
+        let media = CacheLayout::new(
+            &[
+                ContextLayout::overwritten(
+                    "video",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[24, 431_424])]],
+                ),
+                ContextLayout::overwritten(
+                    "audio",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[64, 603])]],
+                ),
+            ],
+            1,
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(media.state_bytes(), 41_416_704 + 154_368);
+
+        let least = fewest_units(&media, UNIT_256M);
+        assert_eq!(least, 1);
+
+        // `cell_of` bounds the slab quantum at `41,416,704 B` (39.5 MiB), so:
+        // - `slots = 1`: 2 video + 1 audio = 3 cells = 124.25 MB (1 unit) -> baseline `1 + 1 = 2`
+        // - `slots = 2`: 3 video + 1 audio = 4 cells = 165.67 MB (1 unit) -> baseline `1 + 1 = 2`
+        // - `slots = 8`: 9 video + 1 audio = 10 cells = 414.17 MB -> `2` units (`2` units = 512 MiB,
+        //   fitting comfortably inside 3.96 GiB instead of the stale 20-unit / 5.37 GiB bloat).
+        let (states_1, cap_1, req_1) = arena_required_units(&media, UNIT_256M, least, 1);
+        assert_eq!((states_1, cap_1, req_1), (1, Some(2), 2));
+
+        let (states_2, cap_2, req_2) = arena_required_units(&media, UNIT_256M, least, 2);
+        assert_eq!((states_2, cap_2, req_2), (1, Some(2), 2));
+
+        let (states_8, cap_8, req_8) = arena_required_units(&media, UNIT_256M, least, 8);
+        assert_eq!((states_8, cap_8, req_8), (2, Some(3), 3));
+    }
+
+    /// `CapacityPlanner::request_slots` priced with `arena_required_units` must select the exact
+    /// largest slot count whose whole-unit arena requirement fits in `alone`, so
+    /// `CapacityPlanner::cache_units` never rejects the agreed `slots` under tight quota.
+    #[test]
+    fn request_slots_and_cache_units_agree_under_tight_overwritten_quota() {
+        const UNIT: u64 = 4 << 20;
+
+        let media = CacheLayout::new(
+            &[
+                ContextLayout::overwritten(
+                    "video",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[10_354_176])]],
+                ),
+                ContextLayout::overwritten(
+                    "audio",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[38_592])]],
+                ),
+            ],
+            1,
+            DType::F32,
+        )
+        .unwrap();
+        let (unit, cost) = arena_unit(&media, UNIT, WriteProtection::Always);
+        let least = fewest_units(&media, unit);
+        assert_eq!(least, 10);
+
+        // Give `alone` room for 35 units (enough for `slots = 1` -> 30 units, NOT enough for
+        // `slots = 2` -> 40 units; raw `2 * state_bytes = 83 MB < 35 * 4 MiB = 140 MiB` would
+        // previously have picked `slots = 2` and then failed `cache_units` requiring 40 units).
+        let alone = 35u64 * cost;
+        let left_alone = CapacityPlanner::remainder(
+            alone,
+            &[],
+            u64::from(least),
+            &[("arena's fewest units", cost)],
+        )
+        .unwrap();
+        let slots = CapacityPlanner::request_slots(4, left_alone, |slots| {
+            let (_, _, required) = arena_required_units(&media, unit, least, slots);
+            Ok::<u64, anyhow::Error>(
+                required
+                    .saturating_sub(u64::from(least))
+                    .saturating_mul(cost),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            slots, 1,
+            "tight 35-unit quota holds 1 slot (30 units), not 2 (40 units)"
+        );
+
+        let (states, capacity, required) = arena_required_units(&media, unit, least, slots);
+        assert_eq!(capacity, Some(30));
+        assert_eq!(required, 30);
+        let host = HostGroup::local(1).unwrap().remove(0);
+        let units = CapacityPlanner::cache_units(
+            alone,
+            cost,
+            u64::from(least).saturating_add(states),
+            capacity.map(u64::from),
+            &host,
+        )
+        .expect("cache_units must always accept the slot count agreed by request_slots");
+        assert_eq!(units, 30);
     }
 }

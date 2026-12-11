@@ -938,7 +938,7 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
     failures: list[str] = []
 
     with deployments.serve(
-        deployment(),
+        deployment(scheduler_config={"starvation_timeout": "5s"}),
         name="refused",
         dependencies=dependencies,
         main="fn main() {\n    schedules::arrival::register();\n}\n",
