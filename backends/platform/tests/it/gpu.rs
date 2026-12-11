@@ -590,7 +590,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
 /// `cuMemSetAccess` intact on both initial grant and subsequent `protect` transitions without
 /// sub-slicing a single mapping (`cuda.h`: `cuMemSetAccess` requires whole mapped allocations).
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn multi_granularity_vmm_mappings_grant_and_reprotect_whole_spans() {
     let _driver = exclusive_driver();
     let granularity = DeviceAllocation::granularity(DEVICE).unwrap();
