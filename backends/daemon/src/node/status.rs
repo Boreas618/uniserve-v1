@@ -269,17 +269,13 @@ fn sample_deployment(leader: &Leader, recorder: &Recorder) {
         let mut state = at.clone();
         state.insert("state".to_owned(), status.engine.name().to_owned());
         set("hlse_replica_state", &state, 1.0);
-        if let Some(generation) = status.generation {
-            set("hlse_replica_generation", &at, generation as f64);
+        if let Some(launch) = status.launch {
+            set("hlse_replica_generation", &at, launch as f64);
         }
-        for (member, generation) in status.standby.iter().enumerate() {
+        for (member, launch) in status.standby.iter().enumerate() {
             let mut labels = at.clone();
             labels.insert("member".to_owned(), member.to_string());
-            set(
-                "hlse_replica_standby_generation",
-                &labels,
-                *generation as f64,
-            );
+            set("hlse_replica_standby_generation", &labels, *launch as f64);
         }
     }
     for epoch in leader.epochs().statuses() {

@@ -153,13 +153,13 @@ fn of_update(replicas: &[Arc<Replica>], program: &core::Program) -> bool {
     })
 }
 
-/// Whether `client`'s world holds the engine of launch generation `launch`.
+/// Whether `client`'s world holds the engine of launch number `launch`.
 fn holds(client: &EngineClient, launch: u64) -> bool {
     client.engine() == Some(launch)
         || client
             .processes()
             .iter()
-            .any(|process| process.engine == launch)
+            .any(|process| process.launch == launch)
 }
 
 /// Has the engine `program` names take it: the target's program `target`, which the first
@@ -544,7 +544,7 @@ fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError>
         let head = placed
             .iter()
             .find(|(first, _)| *first == 0)
-            .map(|(_, process)| process.engine)
+            .map(|(_, process)| process.launch)
             .ok_or_else(|| {
                 UpdateError::Refused("no engine holds its world's first rank".to_owned())
             })?;
@@ -553,7 +553,7 @@ fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError>
             nodes.push(Node::new(
                 process.host,
                 rank,
-                process.engine,
+                process.launch,
                 head,
                 scopes,
                 layout.clone(),
@@ -618,12 +618,12 @@ async fn restart_target(
     started.ok()
 }
 
-/// The launch generations of `client`'s world, the scheduler node's first.
+/// The launch numbers of `client`'s world, the scheduler node's first.
 fn launches(client: &EngineClient) -> Vec<u64> {
     client
         .processes()
         .into_iter()
-        .map(|process| process.engine)
+        .map(|process| process.launch)
         .collect()
 }
 
