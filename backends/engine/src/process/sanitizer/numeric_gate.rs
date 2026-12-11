@@ -1,4 +1,4 @@
-//! Matched-sample `B/2 + B/2` self-calibrated `NumericGate` for the colocated sanitizer.
+//! Matched-sample self-calibrated `NumericGate` for the colocated sanitizer.
 //!
 //! ## Gate Contract
 //! 1. **Hard gates** (zero tolerance):
@@ -7,8 +7,12 @@
 //!    - 0 tampered bytes across every `PoisonPool` bystander/guard block (`0x7FC0_0000`).
 //! 2. **Self-calibrated numeric gate**:
 //!    - Measure natural FP / 256-expert MoE Top-8 routing JSD baseline `eps_nat_max` and
-//!      `eps_nat_mean` (in nats) by re-running the exact same `B` rows split as `B/2 + B/2`
-//!      (or `T/2 + T/2` real prefill split when `B == 1`) on pinned Gen 0 `GoldenRef`.
+//!      `eps_nat_mean` (in nats) on pinned Gen 0 `GoldenRef` by re-running the exact same rows of
+//!      real traffic in different batch compositions: every real batch of the session that the
+//!      sanitizer's memory holds, each split `B/2 + B/2` twice (even rows against odd rows, and
+//!      the first half of the rows against the second; a `T/2 + T/2` real prefill split when
+//!      `B == 1`). `eps_nat_max` is the largest and `eps_nat_mean` the mean divergence over every
+//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample.
 //!    - Admit candidate iff:
 //!      - `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`
 //!      - `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`
@@ -37,12 +41,22 @@ pub(crate) const CATASTROPHIC_JS_CAP: f64 = 0.25;
 const AGREEMENT_TOP: usize = 5;
 
 /// Natural FP / MoE-routing JSD noise baseline measured on pinned Gen 0 `GoldenRef` via
-/// matched-sample `B/2 + B/2` splitting.
+/// matched-sample bisections of real batches, with the sample it was measured on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CalibrationBaseline {
+    /// Largest per-row JSD (nats) over every scored row of the sample.
     pub(crate) eps_nat_max: f64,
+    /// Mean per-row JSD (nats) over every scored row of the sample.
     pub(crate) eps_nat_mean: f64,
+    /// Scored logits rows compared, summed over every batch, bisection and logit-computing rank.
     pub(crate) rows: usize,
+    /// Real batches replayed. Zero in a reference published by a build that did not record it.
+    #[serde(default)]
+    pub(crate) batches: usize,
+    /// Bisections replayed, summed over the batches. Zero in a reference published by a build
+    /// that did not record it.
+    #[serde(default)]
+    pub(crate) bisections: usize,
     pub(crate) non_finite_rows: usize,
 }
 
@@ -560,12 +574,14 @@ impl GateTally {
         hlse_core::sanitizer::may_skip_calibration(&summary)
     }
 
-    /// Reduces a `GoldenRef` full-vs-half tally into a [`CalibrationBaseline`].
+    /// Reduces a `GoldenRef` full-vs-half tally over `batches` real batches and `bisections`
+    /// bisections into a [`CalibrationBaseline`]: the maximum and the mean of every scored row's
+    /// divergence.
     ///
     /// Never records a 0-row or incomplete calibration as `0.0` noise: missing ranks, truncated
     /// rows, or zero compared rows produce `NaN` so both `Session::ensure_calibrated` and
     /// [`evaluate_gate`] fail cleanly.
-    pub(crate) fn into_calibration(self) -> CalibrationBaseline {
+    pub(crate) fn into_calibration(self, batches: usize, bisections: usize) -> CalibrationBaseline {
         let rows = self.js.len();
         let incomplete =
             rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
@@ -582,6 +598,8 @@ impl GateTally {
             eps_nat_max,
             eps_nat_mean,
             rows,
+            batches,
+            bisections,
             non_finite_rows: self.non_finite_rows,
         }
     }

@@ -1,5 +1,6 @@
-//! Sanitizer replay execution, async page-locked DMA readback, teacher-forcing, and output
-//! projection for `B/2 + B/2` self-calibration and cross-epoch row-prefix comparisons.
+//! Sanitizer replay execution, async page-locked DMA readback, teacher-forcing, output projection
+//! for matched-sample self-calibration and cross-epoch row-prefix comparisons, and the
+//! self-calibration tally over every calibrated batch and bisection.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1259,8 +1260,8 @@ fn slot_full_row(plan: &ReplayPlan, slot: i32) -> Option<usize> {
         .and_then(|idx| plan.slot_to_full_row.get(idx).copied())
 }
 
-/// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so `GoldenRef`'s `B/2 + B/2`
-/// self-calibration follows the exact same token prefixes as `full`.
+/// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so every half of a
+/// bisection follows the exact same token prefixes as `full` during `GoldenRef` self-calibration.
 pub(in crate::process::sanitizer) fn project_forced_for_half(
     full_plan: &ReplayPlan,
     half_plan: &ReplayPlan,
@@ -1538,9 +1539,10 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Merges peer [`CalibrationBaseline`] observations across hosts by taking the conservative
-/// element-wise maximum of `eps_nat_max`, `eps_nat_mean`, and `rows`, summing non-finite rows,
-/// and propagating `NaN`.
+/// Merges [`CalibrationBaseline`] observations (of the hosts of one session, or of a predecessor
+/// epoch and its successor) by taking the conservative element-wise maximum of `eps_nat_max`,
+/// `eps_nat_mean`, and the sample counts `rows`, `batches` and `bisections`, summing non-finite
+/// rows, and propagating `NaN`.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
@@ -1549,6 +1551,8 @@ pub(crate) fn merge_calibration_baselines(
         cal.eps_nat_max = max_propagating_nan(cal.eps_nat_max, part.eps_nat_max);
         cal.eps_nat_mean = max_propagating_nan(cal.eps_nat_mean, part.eps_nat_mean);
         cal.rows = cal.rows.max(part.rows);
+        cal.batches = cal.batches.max(part.batches);
+        cal.bisections = cal.bisections.max(part.bisections);
         cal.non_finite_rows += part.non_finite_rows;
     }
     cal
@@ -1559,7 +1563,7 @@ pub(crate) fn merge_calibration_baselines(
 /// duplication).
 ///
 /// When every hard gate passed with full coverage and exact zero divergence, skips `calibrate`
-/// (`calibration_ran == false`). Otherwise invokes `calibrate` to obtain the matched-sample `B/2`
+/// (`calibration_ran == false`). Otherwise invokes `calibrate` to obtain the matched-sample
 /// [`CalibrationBaseline`] and evaluates [`evaluate_gate`] under `tolerance`.
 pub(in crate::process::sanitizer) fn evaluate_candidate_tally<E>(
     agreed_tally: GateTally,
@@ -1579,8 +1583,8 @@ pub(in crate::process::sanitizer) fn evaluate_candidate_tally<E>(
 
 /// Production `GoldenRef` publish-calibration selector shared by
 /// [`super::session::Session::ensure_calibrated_for_publish`] and behavioral tests: reuses any
-/// valid (`rows > 0`, finite) in-session or published baseline without re-running `B/2`, and
-/// otherwise invokes `calibrate`.
+/// valid (`rows > 0`, finite) in-session or published baseline without replaying any bisection
+/// again, and otherwise invokes `calibrate`.
 pub(in crate::process::sanitizer) fn resolve_publish_baseline<E>(
     in_session: CalibrationBaseline,
     published_existing: Option<CalibrationBaseline>,
@@ -1603,18 +1607,118 @@ pub(in crate::process::sanitizer) fn resolve_publish_baseline<E>(
     Ok((calibrate()?, true))
 }
 
-/// Production `B/2 + B/2` half-batch reassembly and calibration tally shared by
+/// Phase of the free-running full pass that produces the reference outputs of a batch calibrated
+/// beside the pinned one.
+const CALIBRATION_FULL_PHASE: &str = "golden_calibration_full";
+
+/// Local sample and tally of one `GoldenRef` self-calibration: how many real batches and
+/// bisections were replayed, and every scored row's divergence between a full batch and its
+/// halves on this host's ranks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(in crate::process::sanitizer) struct CalibrationTally {
+    pub(in crate::process::sanitizer) batches: usize,
+    pub(in crate::process::sanitizer) bisections: usize,
+    pub(in crate::process::sanitizer) rows: GateTally,
+}
+
+impl CalibrationTally {
+    /// Merges another host's tally of the same batches and bisections in rank order.
+    pub(in crate::process::sanitizer) fn merge(&mut self, later: Self) {
+        self.batches = self.batches.max(later.batches);
+        self.bisections = self.bisections.max(later.bisections);
+        self.rows.merge(later.rows);
+    }
+
+    /// Reduces the tally into the [`CalibrationBaseline`] of its sample.
+    pub(in crate::process::sanitizer) fn into_calibration(self) -> CalibrationBaseline {
+        self.rows.into_calibration(self.batches, self.bisections)
+    }
+}
+
+/// Production `GoldenRef` self-calibration shared by
 /// [`super::session::Session::ensure_calibrated`] and behavioral tests.
-pub(in crate::process::sanitizer) fn calibrate_from_halves(
+///
+/// Replays every bisection of the `pinned` batch, teacher-forced onto `pinned_full` (each rank's
+/// already-computed full-batch outputs), then for each plan of `further` a free-running full pass
+/// followed by every bisection teacher-forced onto that pass. Each bisection's halves are
+/// reassembled in full-batch row order and compared row by row against the full batch, so the
+/// returned tally holds one divergence per scored row of every batch and bisection.
+///
+/// `run` executes one plan on every local rank with the given per-rank teacher-forcing outputs
+/// (`None` entries run free) under a progress phase, and returns each rank's outputs.
+pub(in crate::process::sanitizer) fn calibrate<E>(
+    pinned: &CalibratedPlan,
+    pinned_full: &[Option<SuiteOutputs>],
+    further: &[CalibratedPlan],
+    mut run: impl FnMut(
+        &ReplayPlan,
+        &[Option<SuiteOutputs>],
+        &'static str,
+    ) -> std::result::Result<Vec<Option<SuiteOutputs>>, E>,
+) -> std::result::Result<CalibrationTally, E> {
+    let mut tally = CalibrationTally::default();
+    calibrate_batch(&mut tally, pinned, pinned_full, &mut run)?;
+
+    let free_running: Vec<Option<SuiteOutputs>> = vec![None; pinned_full.len()];
+    for plan in further {
+        let full = run(&plan.full, &free_running, CALIBRATION_FULL_PHASE)?;
+        calibrate_batch(&mut tally, plan, &full, &mut run)?;
+    }
+    Ok(tally)
+}
+
+/// Replays every bisection of `plan` against `full`, its per-rank full-batch outputs, and adds
+/// the batch to `tally`.
+fn calibrate_batch<E>(
+    tally: &mut CalibrationTally,
     plan: &CalibratedPlan,
-    refs: &[Option<&SuiteOutputs>],
-    per_rank_halves: &[Vec<Option<SuiteOutputs>>],
-) -> GateTally {
-    let assembled_halves: Vec<Option<SuiteOutputs>> = per_rank_halves
-        .iter()
-        .map(|halves| plan.reassemble_halves(halves))
-        .collect();
-    GateTally::of(&plan.full, refs, &assembled_halves)
+    full: &[Option<SuiteOutputs>],
+    run: &mut impl FnMut(
+        &ReplayPlan,
+        &[Option<SuiteOutputs>],
+        &'static str,
+    ) -> std::result::Result<Vec<Option<SuiteOutputs>>, E>,
+) -> std::result::Result<(), E> {
+    let references: Vec<Option<&SuiteOutputs>> = full.iter().map(Option::as_ref).collect();
+    let mut batch_rows = GateTally::default();
+
+    for bisection in &plan.bisections {
+        let mut per_rank_halves: Vec<Vec<Option<SuiteOutputs>>> =
+            vec![Vec::with_capacity(bisection.halves.len()); full.len()];
+        for (index, half) in bisection.halves.iter().enumerate() {
+            let forced: Vec<Option<SuiteOutputs>> = full
+                .iter()
+                .map(|full| {
+                    full.as_ref()
+                        .map(|full| project_forced_for_half(&plan.full, half, full))
+                })
+                .collect();
+            let outputs = run(half, &forced, bisection.kind.phase(index))?;
+            for (rank_halves, outputs) in per_rank_halves.iter_mut().zip(outputs) {
+                rank_halves.push(outputs);
+            }
+        }
+
+        let assembled: Vec<Option<SuiteOutputs>> = per_rank_halves
+            .iter()
+            .map(|halves| plan.reassemble(bisection, halves))
+            .collect();
+        batch_rows.merge(GateTally::of(&plan.full, &references, &assembled));
+    }
+
+    tracing::info!(
+        batch_seq = plan.batch.seq,
+        batch_rows = plan.batch.rows.len(),
+        batch_tokens = plan.batch.total_tokens(),
+        bisections = plan.bisections.len(),
+        scored_rows = batch_rows.js.len(),
+        local_eps_nat_max = batch_rows.js.iter().copied().fold(0.0, f64::max),
+        "sanitizer self-calibrated pinned Gen 0 GoldenRef on one real batch"
+    );
+    tally.batches += 1;
+    tally.bisections += plan.bisections.len();
+    tally.rows.merge(batch_rows);
+    Ok(())
 }
 
 fn last_choices(

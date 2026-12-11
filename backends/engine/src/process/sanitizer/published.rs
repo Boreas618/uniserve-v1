@@ -2,10 +2,12 @@
 //!
 //! When an epoch update preserves the checkpoint weights and format (same-layout or cross-layout
 //! such as TP4 -> TP8), the predecessor's sanitizer publishes its pinned Gen 0 `GoldenRef`
-//! outputs and `B/2 + B/2` self-calibration baseline (`eps_nat_max`, `eps_nat_mean`) on the exact
-//! real [`ReplayBatch`] selected from `ReplayBuffer`. The successor epoch's sanitizer replays that
-//! exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and `D = 4` teacher-forced follow-up
-//! decode) and evaluates the exact same [`super::numeric_gate::evaluate_gate`].
+//! outputs on the exact real [`ReplayBatch`] selected from `ReplayBuffer`, and its
+//! self-calibration baseline (`eps_nat_max`, `eps_nat_mean`) with the sample it was measured on:
+//! that batch and the further real batches of the session, each bisected. The successor epoch's
+//! sanitizer replays that exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and `D = 4`
+//! teacher-forced follow-up decode) and evaluates the exact same
+//! [`super::numeric_gate::evaluate_gate`].
 //!
 //! When a new epoch changes the checkpoint weights or format, [`Identity::uncompared`] reports
 //! that the predecessor reference does not apply and the successor rebuilds its own Gen 0
@@ -591,7 +593,9 @@ pub(crate) struct Published {
     pub(crate) batch: ReplayBatch,
     /// Pinned Gen 0 `GoldenRef` full-batch outputs on `batch`.
     pub(crate) outputs: SuiteOutputs,
-    /// Matched-sample `B/2 + B/2` self-calibration baseline measured on `GoldenRef`.
+    /// Matched-sample self-calibration baseline measured on `GoldenRef`, with the batches,
+    /// bisections and rows it was measured on. A later session of the epoch and a successor epoch
+    /// reuse it instead of calibrating again on fewer batches.
     pub(crate) calibration: CalibrationBaseline,
 }
 
@@ -706,6 +710,9 @@ impl Publisher {
             rows = batch.rows.len(),
             eps_nat_max = calibration.eps_nat_max,
             eps_nat_mean = calibration.eps_nat_mean,
+            calibration_batches = calibration.batches,
+            calibration_bisections = calibration.bisections,
+            calibration_rows = calibration.rows,
             "sanitizer published its Gen 0 GoldenRef reference on the host"
         );
         Ok(())
