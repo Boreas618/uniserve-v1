@@ -778,8 +778,8 @@ impl Leader {
         &self.jobs
     }
 
-    /// Pure host-RAM write-ahead log tracking in-flight request commit boundaries and
-    /// `emitted_cursor` visibility.
+    /// Pure host-RAM write-ahead log tracking in-flight request records and untrusted trial
+    /// token emissions per engine epoch.
     pub fn wal(&self) -> &Arc<Wal> {
         &self.wal
     }
