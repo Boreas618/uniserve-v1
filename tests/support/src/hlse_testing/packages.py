@@ -187,8 +187,9 @@ def minimax_h3_ulysses4() -> dict[str, Any]:
 
 def minimax_h3_ulysses4x2_two_host() -> dict[str, Any]:
     """Base options for a two-host, eight-GPU Ulysses-4x2 FastH3 deployment
-    with split ``text`` and ``flow`` worker groups across ``host-0`` and
-    ``host-1``.
+    with two ``model`` worker-group copies, one per host (``host-0`` and
+    ``host-1``), each holding a TP4 text encoder, Ulysses-4 denoiser, and
+    temporal-unit video and audio decoders.
     """  # noqa: D205
     return {
         "model": "FastVideo/FastVideo-FastH3-8-Step-V2",
@@ -196,22 +197,12 @@ def minimax_h3_ulysses4x2_two_host() -> dict[str, Any]:
         "hosts": ["host-0", "host-1"],
         "worker_groups": [
             {
-                "id": "text",
+                "id": "model",
                 "copies": 2,
                 "ranks": ["host-0/cuda:0-3", "host-1/cuda:0-3"],
                 "queue_depth": 6,
-                "mem_fraction_static": 0.26,
                 "blocks": {
                     "text_encoder": {"tensor_parallel_size": 4},
-                },
-            },
-            {
-                "id": "flow",
-                "copies": 2,
-                "ranks": ["host-0/cuda:0-3", "host-1/cuda:0-3"],
-                "queue_depth": 6,
-                "mem_fraction_static": 0.73,
-                "blocks": {
                     "transformer": {
                         "sequence_parallel": {
                             "kind": "ulysses",

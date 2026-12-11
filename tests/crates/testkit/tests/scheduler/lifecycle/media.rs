@@ -9,7 +9,7 @@
 //! a step and `decode_video`; the fake answers the last call with the request's artifact.
 
 use engine::scheduler::Message;
-use proto::request::{Event, FinishReason, MigrationCause, RequestId};
+use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 use storage::runtime::Request;
 
 use crate::harness::{Deployment, Harness, media_request};
@@ -242,4 +242,30 @@ fn a_lending_drain_refuses_lend_for_running_media_request_and_evicts_immediately
             assert_eq!(calls(&harness, id).split_off(ran), planned());
         }
     }
+}
+
+/// When media functions are split across separate worker groups so no single group serves every
+/// function of a request's call plan, the scheduler rejects the media arrival cleanly instead of
+/// routing calls to a group missing blocks.
+#[test]
+fn a_split_group_media_deployment_refuses_requests_when_no_group_serves_every_call() {
+    let mut harness = Deployment::media_split().build();
+    let id = harness.submit_media(media_request(1, STEPS));
+    run_to_end(&mut harness, id, 20);
+
+    let events = harness.events(id);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message,
+            }] if message.contains("no worker group serves every function")
+        ),
+        "expected invalid rejection naming missing coverage, got {events:?}"
+    );
+    assert!(
+        harness.batches_of(id).is_empty(),
+        "no batch should launch for an unservable split-group media request"
+    );
 }

@@ -714,6 +714,10 @@ impl Serving {
                 self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
                 return;
             },
+            RowOutcome::Completed => {
+                self.end_framed(slot, End::Completed, Ghost(pre), Ghost(l), Ghost(request));
+                return;
+            },
             RowOutcome::Done { tokens, named } => (tokens, named),
         };
 
