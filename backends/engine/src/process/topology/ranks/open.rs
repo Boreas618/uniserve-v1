@@ -14,6 +14,7 @@ use super::load::{Loaded, LoadedRank, TextRank, join_hook};
 use super::memory::{fewest_units, plane_segments};
 use super::model::ModelRunner;
 use crate::batch::Capacity;
+#[cfg(test)]
 use crate::executor::Route;
 use crate::executor::peers::Remote;
 use crate::process::topology::binding::{self, Served};
@@ -1267,25 +1268,36 @@ pub(crate) fn spawn(
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
 ) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
-    spawn_with(
+    let (watermarks, workers) = spawn_workers(
         ranks,
         (layout, opened),
         registers,
-        remotes,
+        &remotes,
         None,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
+    )?;
+    let route = Route::new(watermarks, workers.clone(), remotes)?;
+    Ok((Arc::new(route), workers))
 }
 
-/// [`spawn`] with explicit epoch-owned range `markers` and `nvtx_ranges` flag.
-pub(crate) fn spawn_with(
+/// Watermarks and local rank workers produced by [`spawn_workers`] before constructing [`Route`].
+pub(crate) type SpawnedWorkers = (Vec<Arc<Watermark>>, Vec<Arc<Worker>>);
+
+/// Spawns this process's workers and constructs each group's [`Watermark`] without issuing any
+/// peer-link RPCs.
+///
+/// Constructing [`Route`] (which sends `MainProcessRequest::StageColdInstall` to remote peers and
+/// awaits their `Upstream::serve` acknowledgments) is intentionally deferred until after
+/// `warm_up` and `placed_all`, because peers only enter `Upstream::serve` after their own
+/// `warm_up` and `Placed` reply while `warm_up` itself may perform cross-host collectives.
+pub(crate) fn spawn_workers(
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
-    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    remotes: &[(Vec<GroupId>, Arc<Remote>)],
     markers: Option<Arc<crate::profiling::markers::Markers>>,
     nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
+) -> Result<SpawnedWorkers> {
     // The pages of one block of each class: a context class's shapes, and none stated for a
     // class of units, whose block is a page on each rank that backs it.
     let shapes: Vec<usize> = layout
@@ -1435,8 +1447,7 @@ pub(crate) fn spawn_with(
             .map_err(|_| anyhow::anyhow!("the expert union's workers were set already"))?;
     }
 
-    let route = Route::new(watermarks, workers.clone(), remotes)?;
-    Ok((Arc::new(route), workers))
+    Ok((watermarks, workers))
 }
 
 /// The place of each host part `rank` copies with among the host parts its session's group
@@ -1975,5 +1986,119 @@ mod tests {
             rank_write_protection(Some(&dual_region), proto::config::WriteProtection::Off),
             proto::config::WriteProtection::Off
         );
+    }
+
+    #[test]
+    fn spawn_workers_leaves_remote_peers_uncontacted_until_route_handshake() {
+        use std::os::unix::net::UnixStream;
+
+        use crate::executor::messages::{
+            FromPeer, MainProcessRequest, MainProcessResponse, ToPeer,
+        };
+        use crate::executor::peers::Liveness;
+        use storage::runtime::VERSIONS;
+
+        let open = Open {
+            oldest: VERSIONS.newest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: Vec::new(),
+            classes: Vec::new(),
+            trajectory: 0,
+            groups: Vec::new(),
+            schedulers: Vec::new(),
+        };
+        let opened = Opened {
+            version: Some(VERSIONS.newest()),
+            regions: Vec::new(),
+            registers: Vec::new(),
+            segments: Vec::new(),
+            limits: Vec::new(),
+            session: 0,
+            transports: Vec::new(),
+        };
+
+        let make_link = |rank: u32| {
+            let (leader_sock, peer_sock) = UnixStream::pair().expect("unix pair");
+            let leader_conn = service::Connection::new(leader_sock).expect("leader conn");
+            let peer_conn = service::Connection::new(peer_sock).expect("peer conn");
+            let remote = Remote::spawn(rank, leader_conn, Liveness::new(Arc::new(|| {})))
+                .expect("remote spawns");
+            (remote, peer_conn)
+        };
+        let (remote_a, mut peer_a) = make_link(1);
+        let (remote_b, mut peer_b) = make_link(2);
+        let group = GroupId(0);
+        let remotes = vec![
+            (vec![group], Arc::clone(&remote_a)),
+            (vec![group], Arc::clone(&remote_b)),
+        ];
+
+        // Neither peer has started `Upstream::serve` yet (simulating peers still inside their
+        // own `warm_up`). `spawn_workers` must return immediately without sending
+        // `StageColdInstall` or blocking on either peer link.
+        let (watermarks, workers) = spawn_workers(
+            &mut [],
+            (&open, &opened),
+            &|_| Ok(Vec::new()),
+            &remotes,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("spawn_workers must not block on unserved remote peers");
+        assert!(workers.is_empty());
+        assert_eq!(watermarks.len(), 1);
+        assert_eq!(watermarks[0].group(), group);
+        assert_eq!(watermarks[0].ranks(), 2);
+        assert!(
+            peer_a
+                .try_recv::<ToPeer>()
+                .expect("peer A channel readable")
+                .is_none(),
+            "spawn_workers must not send StageColdInstall before peer A finishes warm_up"
+        );
+        assert!(
+            peer_b
+                .try_recv::<ToPeer>()
+                .expect("peer B channel readable")
+                .is_none(),
+            "spawn_workers must not send StageColdInstall before peer B finishes warm_up"
+        );
+
+        // Once both peers finish warm_up and enter their request loops, `Route::new` sends
+        // `StageColdInstall` to both peers and completes cleanly.
+        let serve_stage_ack = |mut conn: service::Connection| {
+            std::thread::spawn(move || {
+                let frame: ToPeer = conn
+                    .recv(std::time::Duration::from_secs(5))
+                    .expect("peer receives StageColdInstall")
+                    .expect("StageColdInstall frame arrives before timeout");
+                assert!(matches!(
+                    frame.request,
+                    MainProcessRequest::StageColdInstall { group: g } if g == group
+                ));
+                conn.deliver(&FromPeer {
+                    id: frame.id,
+                    response: MainProcessResponse::result(
+                        crate::batch::BatchOutput::default(),
+                        &[],
+                        0,
+                    ),
+                })
+                .expect("peer acknowledges StageColdInstall");
+            })
+        };
+        let thread_a = serve_stage_ack(peer_a);
+        let thread_b = serve_stage_ack(peer_b);
+
+        let route = Route::new(watermarks, workers, remotes)
+            .expect("Route::new completes StageColdInstall once peers serve requests");
+        thread_a.join().expect("peer A thread");
+        thread_b.join().expect("peer B thread");
+
+        drop(route);
+        remote_a.close();
+        remote_b.close();
     }
 }

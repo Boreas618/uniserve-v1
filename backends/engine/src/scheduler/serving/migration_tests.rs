@@ -1592,3 +1592,380 @@ fn intra_group_streaming_follow_all_blocks_followed_completes_move_and_returns_l
     );
     assert_eq!(fix.sched.requests.homes.get(&RequestId(1)), Some(&1));
 }
+
+/// Regression for Issue 3 (`admit.rs::dispatch` busy-group `GroupId` compaction):
+/// when Group 1 is busy executing a batch (`groups = [0]` offered to the schedule) while another
+/// ready request is already homed on Group 1, `dispatch()` must preserve real `GroupId`s so the
+/// built-in `Arrival` schedule keeps that request in `running` (skipped because Group 1 is busy)
+/// instead of mistaking it for a waiting arrival (`group == None`) and spuriously migrating it
+/// onto Group 0 (or falsely triggering `Fault::Stalled` while Group 1 is busy).
+#[test]
+fn busy_group_ready_requests_keep_real_group_id_and_do_not_spuriously_migrate() {
+    let mut fix = TwoGroupFixture::new_attention_only(None);
+    // Keep Group 0 at 1 slot (`slots = 1`) and Group 1 at 2 slots so any spurious migration onto
+    // Group 0 would also collide with a full target group, matching the two-host replica failure.
+    fix.sched.groups[0].capacity.slots = 1;
+    fix.sched.groups[0].mapped_slots = 1;
+    fix.sched.groups[1].capacity.slots = 2;
+    fix.sched.groups[1].mapped_slots = 2;
+    fix.sched.policy.config.starvation_timeout = Some(Duration::from_millis(10));
+
+    // Submit 3 requests: R1 -> Group 0, R2 -> Group 1, R3 -> Group 1 (since Group 0 is full).
+    for id in 1..=3 {
+        fix.submit_request(id, (1..=16).map(|t| t + (id as u32) * 100).collect(), 8);
+    }
+
+    let mut group0_batch: Option<ScheduleOutput> = None;
+    let mut group1_batch: Option<ScheduleOutput> = None;
+    for _ in 0..16 {
+        fix.sched.step();
+        let reqs = fix.drain_pool_requests();
+        for (pid, req) in reqs {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Commit { .. } => {
+                    fix.push_completion(pid, Completion::Committed);
+                }
+                PoolRequest::Release { .. } => {
+                    fix.push_completion(pid, Completion::Done);
+                }
+                PoolRequest::Lend { .. } => {
+                    panic!("unexpected cross-group Lend during normal multi-group admission");
+                }
+                other => panic!("unexpected setup pool request: {other:?}"),
+            }
+        }
+        for batch in fix.take_batches() {
+            if batch.group == GroupId(0) {
+                assert!(group0_batch.is_none());
+                group0_batch = Some(batch);
+            } else {
+                assert!(group1_batch.is_none());
+                group1_batch = Some(batch);
+            }
+        }
+        if group0_batch.is_some() && group1_batch.is_some() {
+            break;
+        }
+    }
+
+    let b0 = group0_batch.expect("Group 0 launched a batch");
+    let b1 = group1_batch.expect("Group 1 launched a batch");
+    // Find the request homed on Group 1 that was NOT in `b1` (or complete `b1` for one request
+    // only while keeping Group 1 busy). If both R2 and R3 batched together in `b1`, complete `b1`
+    // once so R2 & R3 are ready on Group 1, then pause/re-launch only one on Group 1.
+    let g1_reqs: Vec<RequestId> = fix
+        .sched
+        .requests
+        .homes
+        .iter()
+        .filter_map(|(&id, &home)| (home == 1).then_some(id))
+        .collect();
+    assert_eq!(g1_reqs.len(), 2, "two requests must be homed on Group 1");
+    assert_eq!(fix.sched.groups[0].held, 1);
+    assert_eq!(fix.sched.groups[1].held, 2);
+
+    // Complete Group 0's batch so Group 0 becomes idle (`groups = [0]`), while Group 1 stays busy
+    // (`in_flight == call_window == 1`). Also mark one Group 1 request idle if both were in `b1`
+    // by completing `b0` first, and if `b1` held both, finish `b1`, launch R2 alone on Group 1 by
+    // limiting step request budget? Simpler: complete `b0` first; if any Group 1 request is ready
+    // right now we can test directly; otherwise finish `b1` with a second arrival on Group 1.
+    let complete_batch = |sched: &mut Scheduler, batch: ScheduleOutput| {
+        let calls = batch
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let samples = batch.columns.rows.logits_rows.get(i).copied().unwrap_or(-1) >= 0;
+                let span = batch
+                    .columns
+                    .rows
+                    .query_offsets
+                    .get(i + 1)
+                    .zip(batch.columns.rows.query_offsets.get(i))
+                    .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: if samples { vec![42] } else { Vec::new() },
+                    committed: span,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                }
+            })
+            .collect();
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls,
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+    };
+
+    // Complete `b0` so Group 0 is idle (`groups = [0]`) while `b1` keeps Group 1 busy.
+    // Ensure a ready request sits on Group 1 by completing `b1` first, setting max_batch = 1
+    // so the next step launches ONLY 1 request on Group 1 (leaving the 2nd Group 1 request ready
+    // while Group 1 is busy!), and then completing Group 0's next batch so `groups = [0]`.
+    fix.sched.policy.config.max_batch = std::num::NonZeroUsize::new(1).unwrap();
+    complete_batch(&mut fix.sched, b0);
+    complete_batch(&mut fix.sched, b1);
+
+    let mut next_g0 = None;
+    let mut next_g1 = None;
+    for _ in 0..8 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Commit { .. } => fix.push_completion(pid, Completion::Committed),
+                PoolRequest::Release { .. } => fix.push_completion(pid, Completion::Done),
+                PoolRequest::Lend { .. } => {
+                    panic!("spurious cross-group Lend emitted while Group 1 was busy");
+                }
+                other => panic!("unexpected pool request: {other:?}"),
+            }
+        }
+        for batch in fix.take_batches() {
+            if batch.group == GroupId(0) {
+                next_g0 = Some(batch);
+            } else {
+                next_g1 = Some(batch);
+            }
+        }
+        if next_g0.is_some() && next_g1.is_some() {
+            break;
+        }
+    }
+    let next_g0 = next_g0.expect("Group 0 ran a step");
+    let _held_g1 = next_g1.expect("Group 1 holds one in-flight batch (call_window=1)");
+    assert_eq!(fix.sched.groups[1].in_flight, 1);
+
+    // Now finish Group 0's batch and advance the clock past `starvation_timeout` while Group 1
+    // remains busy with the second Group 1 request sitting ready!
+    complete_batch(&mut fix.sched, next_g0);
+    fix.sched.clock.advance(Duration::from_millis(50));
+    fix.sched.step();
+    let pool_reqs = fix.drain_pool_requests();
+    assert!(
+        !pool_reqs
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Lend { .. })),
+        "ready request on busy Group 1 must NEVER trigger a cross-group Lend onto Group 0: {pool_reqs:?}"
+    );
+    for &id in &g1_reqs {
+        assert_eq!(
+            fix.sched.requests.homes.get(&id),
+            Some(&1),
+            "Group 1 request {id:?} must stay homed on Group 1 while Group 1 is busy"
+        );
+        assert!(
+            !fix.sched.requests.passed_over.contains_key(&id),
+            "ready request on busy Group 1 must not accumulate starvation time while Group 1 is not lent"
+        );
+    }
+    assert!(
+        fix.drain_outputs().iter().all(|out| !matches!(
+            out,
+            Output::Events(events)
+                if events.iter().any(|(_, e)| matches!(e, Event::Error { .. }))
+        )),
+        "no request may fail with an error when another group is busy"
+    );
+}
+
+/// Regression for Issue 3 (`MoveStage::WaitingSlot`): if `groups[to].mapped_slots` shrinks while
+/// `Request::Lend` is in flight so `held >= mapped_slots` when `move_lent` runs, the migration
+/// must park in `MoveStage::WaitingSlot` without overbooking `Request::Attach`, then attach and
+/// complete once a slot on `to` opens (`flush_waiting_move_slots`).
+#[test]
+fn group_move_parks_in_waiting_slot_when_target_mapped_slots_full_then_resumes() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (1..=32).collect());
+
+    // Start cross-group move Group 0 -> Group 1 (`MoveStage::Lending`).
+    fix.start_move_to_group(1, 1);
+    let move_reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = move_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("group migration submits Request::Lend");
+
+    // Simulate Group 1's mapped slot bound shrinking to 0 while `Lend` was in flight.
+    fix.sched.groups[1].mapped_slots = 0;
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    // Must NOT submit `Attach` or increment `groups[1].held` past `mapped_slots`!
+    let after_lend = fix.flush_stamped_for(GroupId(1));
+    assert!(
+        !after_lend
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Attach { .. })),
+        "move_lent must park in WaitingSlot instead of overbooking Request::Attach: {after_lend:?}"
+    );
+    assert_eq!(fix.sched.groups[1].held, 0);
+    assert_eq!(
+        fix.sched.group_slot_demand(1),
+        1,
+        "WaitingSlot migration must keep reserving target slot demand"
+    );
+    assert!(fix.sched.handoff.has_waiting_move_slots());
+
+    // Open 1 slot on Group 1 and wake via `flush_waiting_move_slots` (the exact path invoked by
+    // `unhold` and `resized`).
+    fix.sched.groups[1].mapped_slots = 1;
+    fix.sched.flush_waiting_move_slots();
+    fix.sched.step();
+
+    let after_wake = fix.flush_stamped_for(GroupId(1));
+    assert_eq!(fix.sched.groups[1].held, 1);
+    assert!(!fix.sched.handoff.has_waiting_move_slots());
+    let mut attached_owner = None;
+    let mut import_id = None;
+    for (pid, req) in after_wake {
+        match req {
+            PoolRequest::Attach { owner, group } => {
+                assert_eq!(group, GroupId(1));
+                attached_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import { owner, lender, .. } => {
+                assert_eq!(lender.owner, from_owner);
+                assert_eq!(Some(owner), attached_owner);
+                import_id = Some(pid);
+            }
+            other => panic!("unexpected pool request after WaitingSlot wake: {other:?}"),
+        }
+    }
+    let import_id = import_id.expect("woken WaitingSlot move must submit Request::Import");
+    fix.push_completion(import_id, Completion::Imported { pages: Vec::new() });
+    fix.sched.step();
+    assert_eq!(fix.sched.groups[0].held, 0);
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(1)), Some(&1));
+}
+
+/// Regression for Issue 3 (`Scheduler::attach_failed`): if `BufferPool` ever answers
+/// `Request::Attach` during a move with `Completion::Shortage` (or `Refused`), the scheduler must
+/// unwind `groups[to].held`, detach the lent source owner `from` on Group 0, fail the request
+/// cleanly, and NEVER emit a doomed `Request::Detach { owner: new_owner }` that would fail with
+/// `Cause::Owner`.
+#[test]
+fn attach_shortage_during_move_unwinds_held_without_doomed_detach() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (1..=32).collect());
+
+    fix.start_move_to_group(1, 1);
+    let move_reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = move_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("group migration submits Request::Lend");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let after_lend = fix.flush_stamped_for(GroupId(1));
+    let (attach_id, new_owner) = after_lend
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Attach { owner, group } if *group == GroupId(1) => Some((*pid, *owner)),
+            _ => None,
+        })
+        .expect("move_lent submits Request::Attach on Group 1");
+    let import_id = after_lend.iter().find_map(|(pid, req)| match req {
+        PoolRequest::Import { owner, .. } if *owner == new_owner => Some(*pid),
+        _ => None,
+    });
+    assert_eq!(fix.sched.groups[1].held, 1);
+
+    // Pool refuses `Attach` with `Shortage` (and any pipelined `Import` with `Cause::Owner`).
+    fix.push_completion(
+        attach_id,
+        Completion::Shortage {
+            owner: Some(new_owner),
+            rollback_pages: Vec::new(),
+        },
+    );
+    if let Some(import_id) = import_id {
+        fix.push_completion(
+            import_id,
+            Completion::Refused {
+                cause: Cause::Owner,
+            },
+        );
+    }
+    fix.sched.step();
+
+    let cleanup_reqs = fix.drain_pool_requests();
+    assert!(
+        !cleanup_reqs.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == new_owner)
+        ),
+        "failed Attach must NEVER submit a doomed Detach for the unattached new_owner: {cleanup_reqs:?}"
+    );
+    let detach_from_id = cleanup_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("failed move Attach must still detach the lent source owner on Group 0");
+
+    assert_eq!(
+        fix.sched.groups[1].held, 0,
+        "target group held count must unwind immediately when Attach fails"
+    );
+    fix.push_completion(detach_from_id, Completion::Done);
+    fix.sched.step();
+    assert_eq!(
+        fix.sched.groups[0].held, 0,
+        "source group held count must unwind when source Detach completes"
+    );
+    assert!(
+        fix.drain_outputs().iter().any(|out| matches!(
+            out,
+            Output::Events(events)
+                if events.iter().any(|(id, e)| *id == RequestId(1) && matches!(e, Event::Error { .. }))
+        )),
+        "request must receive a clean terminal Event::Error on Attach failure"
+    );
+}

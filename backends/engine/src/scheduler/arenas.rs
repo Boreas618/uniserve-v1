@@ -702,8 +702,13 @@ impl Scheduler {
                 group.mapped_slots = next;
             }
         }
-        if slots_grew && !self.handoff.pending_returns.is_empty() {
-            self.flush_pending_returns();
+        if slots_grew {
+            if self.handoff.has_waiting_move_slots() {
+                self.flush_waiting_move_slots();
+            }
+            if !self.handoff.pending_returns.is_empty() {
+                self.flush_pending_returns();
+            }
         }
         let pending = self
             .arenas

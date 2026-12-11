@@ -199,10 +199,23 @@ impl Hierarchical {
         }
     }
 
-    /// The class of `request` in a decision of `groups` groups whose time division, if any, goes
-    /// to `turn`.
-    fn class(&self, request: &Request, groups: usize, turn: Option<usize>) -> Class {
+    /// The class of `request` in a decision over `lent_groups` (within a `total_groups`-wide
+    /// group-ID space) whose time division, if any, goes to `turn`.
+    fn class(
+        &self,
+        request: &Request,
+        lent_groups: &[usize],
+        total_groups: usize,
+        turn: Option<usize>,
+    ) -> Class {
         let kind = self.kind(request);
+        if let Some(held) = request.group()
+            && !lent_groups.contains(&held)
+        {
+            // A running request whose home group is currently busy (absent from the lent groups)
+            // cannot run on another group in this step.
+            return Class::Waits;
+        }
         if let Some(turn) = turn {
             return match kind == turn {
                 true => Class::Part(turn),
@@ -212,16 +225,16 @@ impl Hierarchical {
         match request.group() {
             // A running request is the child's of the group that holds it; one that generated its
             // first token on a prefill group migrates to decode.
-            Some(held) if held < groups => match self.division {
+            Some(held) if held < total_groups => match self.division {
                 Division::Role { prefill_share, .. } => {
-                    let roles = RoleSplit::from_share(groups, prefill_share);
+                    let roles = RoleSplit::from_share(total_groups, prefill_share);
                     if roles.migrates(held, Role::of(request)) {
                         Class::Migrate
                     } else {
                         Class::Part(roles.owner(held).part())
                     }
                 }
-                Division::Tenant { .. } => Class::Part(self.owner(held, groups)),
+                Division::Tenant { .. } => Class::Part(self.owner(held, total_groups)),
             },
             Some(_) => Class::Waits,
             None => Class::Part(kind),
@@ -293,12 +306,27 @@ impl Schedule for Hierarchical {
             .collect();
         let children = paths.len();
         let count = groups.len();
-        self.groups = count;
+        let lent_groups: Vec<usize> = groups.iter().map(Group::id).collect();
+        let total_groups = lent_groups
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |id| id + 1)
+            .max(count);
+        self.groups = total_groups;
 
         // Each request's class, read once: a view's fields cross the module boundary.
         let mut turn = None;
         if self.in_time(count) {
-            let kinds: Vec<usize> = requests.iter().map(|request| self.kind(request)).collect();
+            let kinds: Vec<usize> = requests
+                .iter()
+                .filter(|request| {
+                    request
+                        .group()
+                        .is_none_or(|held| lent_groups.contains(&held))
+                })
+                .map(|request| self.kind(request))
+                .collect();
             turn = self.next_turn(&kinds);
             if turn.is_none() {
                 return Vec::new();
@@ -306,7 +334,12 @@ impl Schedule for Hierarchical {
         }
         let classes: HashMap<u64, Class> = requests
             .iter()
-            .map(|request| (request.id().0, self.class(request, count, turn)))
+            .map(|request| {
+                (
+                    request.id().0,
+                    self.class(request, &lent_groups, total_groups, turn),
+                )
+            })
             .collect();
         let class_of = |request: &Request| classes.get(&request.id().0).copied();
 
@@ -327,7 +360,7 @@ impl Schedule for Hierarchical {
         // Every group goes to the child whose turn it is, or to its owner.
         let groups = divide(groups, children, |group| match turn {
             Some(turn) => Some(turn),
-            None => Some(self.owner(group.id(), count)),
+            None => Some(self.owner(group.id(), total_groups)),
         });
         let weights: Vec<usize> = groups.iter().map(Candidates::len).collect();
         let budgets = shares(budget, &weights);
@@ -544,6 +577,45 @@ mod tests {
         let full = Hierarchical::new(Division::role(1.0));
         let owners: Vec<usize> = (0..4).map(|group| full.owner(group, 4)).collect();
         assert_eq!(owners, [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn partial_lent_groups_keep_real_group_ids_and_park_busy_group_requests() {
+        let mut base = hlse_testing::Base::default();
+        base.record(
+            10,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(0),
+                ..hlse_testing::Record::default()
+            },
+        );
+        base.record(
+            11,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(3),
+                ..hlse_testing::Record::default()
+            },
+        );
+        base.run(|| {
+            let role = Hierarchical::new(Division::role(0.5));
+            // 4-group deployment where Group 0 is busy: lent groups carry real IDs [1, 2, 3].
+            let lent = [1, 2, 3];
+            let total = 4;
+            // Request homed on busy Group 0 must wait rather than route to a child or migrate.
+            let busy_req = Request::new(RequestId(10), Some(0));
+            assert_eq!(role.class(&busy_req, &lent, total, None), Class::Waits);
+            // Request homed on lent Group 3 (`id == 3 >= lent.len()`) must route to Decode
+            // (part 1), not stall in `Class::Waits`.
+            let decode_req = Request::new(RequestId(11), Some(3));
+            assert_eq!(role.class(&decode_req, &lent, total, None), Class::Part(1));
+            // Even in time-division mode (`turn = Some(0)`), a running request on an absent group
+            // must stay in `Class::Waits`.
+            assert_eq!(role.class(&busy_req, &[1], 2, Some(0)), Class::Waits);
+        });
     }
 
     #[test]
