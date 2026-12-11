@@ -10,15 +10,15 @@ use service::Connection;
 use super::ProcessSocket;
 use crate::observation::Store;
 
-/// One engine process on a node, by the engine number its process link is
+/// One engine process on a node, by the launch number its process link is
 /// registered under, which a command names and a report carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochProcess {
     /// The node the engine runs on.
     pub host: String,
-    /// The engine number its process connection is registered under, which a
+    /// The launch number its process connection is registered under, which a
     /// command names and a report carries.
-    pub engine: u64,
+    pub launch: u64,
 }
 
 /// What a ready engine serves, as callers outside `daemon::engine` inspect it.

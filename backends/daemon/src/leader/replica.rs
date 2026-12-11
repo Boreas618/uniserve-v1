@@ -73,9 +73,9 @@ pub(crate) struct Adapter {
 pub(crate) struct Standby {
     /// The standby world's scheduler node client, which holds its peers'.
     client: Arc<EngineClient>,
-    /// Each host's standby engine and the launch generation it was started under, from the
+    /// Each host's standby engine and the launch number it was started under, from the
     /// deployment's one allocator, in the world's order.
-    generations: Vec<(String, u64)>,
+    launches: Vec<(String, u64)>,
     /// The packages this standby's engines serve with, the built-in packages and the
     /// deployment's.
     program: Program,
@@ -91,12 +91,12 @@ pub(crate) struct ReplicaStatus {
     pub(crate) epoch: u64,
     /// The requests the serving engine has in flight.
     pub(crate) in_flight: usize,
-    /// The launch generation of the engine that serves (the scheduler node's, for a world
+    /// The launch number of the engine that serves (the scheduler node's, for a world
     /// over several hosts); `None` while none serves, or for an engine this daemon did not
     /// start.
-    pub(crate) generation: Option<u64>,
-    /// The launch generation of each member of the parked standby beside the serving engine, in
-    /// the world's order: the serving generation a promotion leaves is its first.
+    pub(crate) launch: Option<u64>,
+    /// The launch number of each member of the parked standby beside the serving engine, in
+    /// the world's order: the serving launch a promotion leaves is its first.
     pub(crate) standby: Vec<u64>,
 }
 
@@ -106,7 +106,7 @@ pub(crate) struct EpochTarget {
     pub(crate) control: Arc<EngineControl>,
     /// Each target replica: the arguments it serves with, once it is no
     /// longer an engine that succeeds another, and its world's engines
-    /// by host and launch generation, the scheduler node's first.
+    /// by host and launch number, the scheduler node's first.
     pub(crate) targets: Vec<(proto::config::EngineArgs, Vec<(String, u64)>)>,
     /// The deployment's replicas the update moves, by index (`updates::Sides`):
     /// every replica when the target has another number of replicas, which `targets` then all
@@ -676,7 +676,7 @@ impl Replica {
     /// lock: the engine starts from the arguments this replica keeps, whose
     /// launch file states the epoch's module set.
     ///
-    /// `relaunches` are the generations the failure domain's rules took for the domain's
+    /// `relaunches` are the launch numbers the failure domain's rules took for the domain's
     /// engines, each host's in the world's order, at which the world starts and which the rules
     /// are told of once it serves ([`Standbys::relaunched`]); `None` starts it at fresh numbers.
     pub(crate) async fn recover(
@@ -702,12 +702,9 @@ impl Replica {
             self.recorder.clone(),
             self.ordinal,
         );
-        let numbers: Option<Vec<u64>> = relaunches.as_ref().map(|relaunches| {
-            relaunches
-                .iter()
-                .map(|(_, generation)| *generation)
-                .collect()
-        });
+        let numbers: Option<Vec<u64>> = relaunches
+            .as_ref()
+            .map(|relaunches| relaunches.iter().map(|(_, launch)| *launch).collect());
         // A host whose Storage Server started again with the relaunch (its daemon lost its
         // processes) knows the epoch only from the relaunch's claim, under which it is private
         // until it is published again ([`publish_committed`]).
@@ -728,8 +725,8 @@ impl Replica {
         if let Some(relaunches) = &relaunches
             && let Some(standbys) = service::lock(&self.standby).1.as_mut()
         {
-            for (host, generation) in relaunches {
-                standbys.relaunched(host, *generation);
+            for (host, launch) in relaunches {
+                standbys.relaunched(host, *launch);
             }
         }
         self.reload_adapters(&client).await;
@@ -787,12 +784,12 @@ impl Replica {
                 .domains()
                 .iter()
                 .flatten()
-                .map(|process| process.generation)
+                .map(|process| process.launch)
                 .collect();
             let serving: Vec<u64> = serving
                 .processes()
                 .iter()
-                .map(|process| process.engine)
+                .map(|process| process.launch)
                 .collect();
             members == serving
         });
@@ -819,20 +816,20 @@ impl Replica {
             .flatten();
         if let Some(standby) = ended {
             info!(
-                generations = ?standby.generations,
+                launches = ?standby.launches,
                 "the failure domain's standby epoch is ended"
             );
         }
     }
 
     /// Applies the actions of a replacement round of the rules that end engines, and returns the
-    /// round's relaunches: each host and the generation its serving engine starts again at, in
+    /// round's relaunches: each host and the launch number its serving engine starts again at, in
     /// the domain's order, which is its world's.
     ///
     /// A `Terminate` ends the standby world ([`Self::end_standby_world`]). A `Stop` names a
-    /// serving generation the round replaces, which the daemon's supervision stops: the wait ends
-    /// with its report that the generation's processes ended, or with why the stop failed, which
-    /// is logged; the round goes on either way, since the generation serves nothing more and the
+    /// serving launch the round replaces, which the daemon's supervision stops: the wait ends
+    /// with its report that the launch's processes ended, or with why the stop failed, which
+    /// is logged; the round goes on either way, since the launch serves nothing more and the
     /// Storage Server ends its writes as the next engine claims its storage. A `Relaunch` is the
     /// caller's to start.
     async fn apply_ends(&self, actions: &[Action]) -> Vec<(String, u64)> {
@@ -841,48 +838,46 @@ impl Replica {
             if let Action::Stop {
                 host,
                 group,
-                generation,
+                launch,
             } = action
             {
-                self.stop_generation(host, group, *generation).await;
+                self.stop_launch(host, group, *launch).await;
             }
         }
         actions
             .iter()
             .filter_map(|action| match action {
-                Action::Relaunch {
-                    host, generation, ..
-                } => Some((host.clone(), *generation)),
+                Action::Relaunch { host, launch, .. } => Some((host.clone(), *launch)),
                 _ => None,
             })
             .collect()
     }
 
-    /// Has the daemon's supervision stop launch `generation` of `group` on `host`, and waits for
+    /// Has the daemon's supervision stop launch `launch` of `group` on `host`, and waits for
     /// its report that the launch's processes ended.
-    async fn stop_generation(&self, host: &str, group: &str, generation: u64) {
+    async fn stop_launch(&self, host: &str, group: &str, launch: u64) {
         let Some(control) = self.control() else {
             warn!(
                 host,
-                generation, "no engine control stops the generation the failure domain replaces"
+                launch, "no engine control stops the launch the failure domain replaces"
             );
             return;
         };
         let processes = control.processes().clone();
         let stopping = group.to_owned();
-        match tokio::task::spawn_blocking(move || processes.stop(&stopping, generation)).await {
+        match tokio::task::spawn_blocking(move || processes.stop(&stopping, launch)).await {
             Ok(Ok(())) => info!(
                 host,
-                generation, "the generation the failure domain replaces was stopped"
+                launch, "the launch the failure domain replaces was stopped"
             ),
             Ok(Err(error)) => warn!(
                 host,
-                generation, "the generation the failure domain replaces was not stopped: {error:#}"
+                launch, "the launch the failure domain replaces was not stopped: {error:#}"
             ),
             Err(error) => warn!(
                 host,
-                generation,
-                "the stop of the generation the failure domain replaces did not complete: {error}"
+                launch,
+                "the stop of the launch the failure domain replaces did not complete: {error}"
             ),
         }
     }
@@ -914,12 +909,12 @@ impl Replica {
         if let Some(standby) = dropped {
             if terminated {
                 info!(
-                    generations = ?standby.generations,
+                    launches = ?standby.launches,
                     "the failure domain's standby epoch is ended"
                 );
             } else {
                 info!(
-                    generations = ?standby.generations,
+                    launches = ?standby.launches,
                     "the standby is dropped: its epoch no longer serves"
                 );
             }
@@ -947,7 +942,7 @@ impl Replica {
         };
         if terminated && let Some(standby) = &replaced {
             info!(
-                generations = ?standby.generations,
+                launches = ?standby.launches,
                 "the failure domain's standby epoch is ended"
             );
         }
@@ -1087,10 +1082,10 @@ impl Replica {
                 .filter_map(|action| match action {
                     Action::Spawn {
                         host,
-                        generation,
+                        launch,
                         storage,
                         ..
-                    } => Some((host, generation, storage)),
+                    } => Some((host, launch, storage)),
                     _ => None,
                 })
                 .collect();
@@ -1104,13 +1099,13 @@ impl Replica {
             );
             return Ok(());
         }
-        let generations: Vec<(String, u64)> = members
+        let launches: Vec<(String, u64)> = members
             .iter()
             .filter_map(|member| {
                 spawns
                     .iter()
                     .find(|(host, _, _)| *host == member.host)
-                    .map(|(host, generation, _)| (host.clone(), *generation))
+                    .map(|(host, launch, _)| (host.clone(), *launch))
             })
             .collect();
         let storage = spawns[0].2;
@@ -1131,10 +1126,7 @@ impl Replica {
             self.recorder.clone(),
             self.ordinal,
         );
-        let numbers: Vec<u64> = generations
-            .iter()
-            .map(|(_, generation)| *generation)
-            .collect();
+        let numbers: Vec<u64> = launches.iter().map(|(_, launch)| *launch).collect();
         let program = Program::of(&args.engine_config);
         let started = tokio::task::spawn_blocking(move || {
             control.start(args, LaunchNumbers::Exact(&numbers), sink)
@@ -1143,7 +1135,7 @@ impl Replica {
         let client = match started {
             Ok(client) => Arc::new(client),
             Err(error) => {
-                self.lose_standby(&generations);
+                self.lose_standby(&launches);
                 return Err(error);
             }
         };
@@ -1155,20 +1147,20 @@ impl Replica {
             return Ok(());
         }
         info!(
-            generations = ?generations,
+            launches = ?launches,
             storage = ?storage,
             "the standby epoch of the failure domain is parked"
         );
         let replaced = {
             let mut guard = service::lock(&self.standby);
             if let Some(standbys) = guard.1.as_mut() {
-                for (host, generation) in &generations {
-                    standbys.parked(host, *generation);
+                for (host, launch) in &launches {
+                    standbys.parked(host, *launch);
                 }
             }
             guard.0.replace(Standby {
                 client,
-                generations,
+                launches,
                 program,
             })
         };
@@ -1183,9 +1175,9 @@ impl Replica {
         let standby = guard.0.as_ref()?;
         let launch = standby.client.engine()?;
         let host = standby
-            .generations
+            .launches
             .iter()
-            .find(|(_, generation)| *generation == launch)
+            .find(|(_, standby_launch)| *standby_launch == launch)
             .map(|(host, _)| host.clone())?;
         Some((host, launch, Arc::clone(&standby.client)))
     }
@@ -1214,12 +1206,12 @@ impl Replica {
         self.restart_standby();
     }
 
-    /// Marks the standby of `generations` lost.
-    fn lose_standby(&self, generations: &[(String, u64)]) {
+    /// Marks the standby of `launches` lost.
+    fn lose_standby(&self, launches: &[(String, u64)]) {
         let ended = {
             let mut guard = service::lock(&self.standby);
             let terminates = guard.1.as_mut().is_some_and(|standbys| {
-                generations
+                launches
                     .iter()
                     .flat_map(|(host, _)| standbys.standby_lost(host))
                     .any(|action| matches!(action, Action::Terminate { .. }))
@@ -1228,7 +1220,7 @@ impl Replica {
         };
         if let Some(standby) = ended {
             info!(
-                generations = ?standby.generations,
+                launches = ?standby.launches,
                 "the failure domain's standby epoch is ended"
             );
         }
@@ -1293,7 +1285,7 @@ impl Replica {
         let promotions: Vec<(String, u64)> = actions
             .iter()
             .filter_map(|action| match action {
-                Action::Promote { host, generation } => Some((host.clone(), *generation)),
+                Action::Promote { host, launch } => Some((host.clone(), *launch)),
                 _ => None,
             })
             .collect();
@@ -1334,7 +1326,7 @@ impl Replica {
     }
 
     /// Promotes the parked standby `standby` in place, every member of `promotions` on its host
-    /// at its generation, and returns its client once it serves, with the generation it replaced
+    /// at its launch, and returns its client once it serves, with the launch it replaced
     /// stopped as the rules then decide.
     ///
     /// The requests leave the hold for the promoted standby before that stop, so serving does not
@@ -1361,9 +1353,7 @@ impl Replica {
                 .and_then(|ranks| {
                     promotions
                         .iter()
-                        .map(|(host, generation)| {
-                            Ok((host, *generation, first_rank(&ranks, host)?))
-                        })
+                        .map(|(host, launch)| Ok((host, *launch, first_rank(&ranks, host)?)))
                         .collect::<anyhow::Result<Vec<_>>>()
                 })
                 .map_err(|error| format!("its world places no rank: {error:#}"))?;
@@ -1376,13 +1366,13 @@ impl Replica {
         let reprograms = served
             .as_ref()
             .is_some_and(|served| !standby.program.serves(&served.engine_config));
-        for (host, generation, rank) in placed {
-            let program = reprograms && Some(generation) == head;
+        for (host, launch, rank) in placed {
+            let program = reprograms && Some(launch) == head;
             updater.promote(
                 host,
                 crate::engine::control::ENGINE_GROUP,
                 rank,
-                generation,
+                launch,
                 program,
             );
         }
@@ -1395,7 +1385,7 @@ impl Replica {
         let replaced: Vec<Action> = match service::lock(&self.standby).1.as_mut() {
             Some(standbys) => promotions
                 .iter()
-                .flat_map(|(host, generation)| standbys.promoted(host, *generation))
+                .flat_map(|(host, launch)| standbys.promoted(host, *launch))
                 .collect(),
             None => Vec::new(),
         };
@@ -1422,7 +1412,7 @@ impl Replica {
         service::lock(&self.standby).1 = None;
         self.install_engine(Arc::clone(&standby.client));
         info!(
-            generations = ?standby.generations,
+            launches = ?standby.launches,
             "the failure domain's standby epoch was promoted"
         );
         self.apply_ends(&replaced).await;
@@ -1528,7 +1518,7 @@ impl Replica {
                 client
                     .processes()
                     .into_iter()
-                    .map(|process| (process.host, process.engine))
+                    .map(|process| (process.host, process.launch))
                     .collect()
             })
             .unwrap_or_default();
@@ -1645,17 +1635,11 @@ impl Replica {
             reason,
             epoch,
             in_flight: self.hold.client().map_or(0, |client| client.in_flight()),
-            generation: self.hold.client().and_then(|client| client.engine()),
+            launch: self.hold.client().and_then(|client| client.engine()),
             standby: service::lock(&self.standby)
                 .0
                 .as_ref()
-                .map(|standby| {
-                    standby
-                        .generations
-                        .iter()
-                        .map(|(_, generation)| *generation)
-                        .collect()
-                })
+                .map(|standby| standby.launches.iter().map(|(_, launch)| *launch).collect())
                 .unwrap_or_default(),
         }
     }
@@ -2106,18 +2090,18 @@ pub(crate) fn publish_committed(
 enum Replacement {
     /// The domain's parked standby was promoted in place and serves.
     Promoted(Arc<EngineClient>),
-    /// The domain's engines start again: each host at the generation the rules took for it, in
+    /// The domain's engines start again: each host at the launch number the rules took for it, in
     /// the world's order, or every host at a fresh number when no rules took any.
     Relaunch(Option<Vec<(String, u64)>>),
 }
 
-/// The relaunch of a replacement round whose relaunches are `relaunches`: at their generations,
+/// The relaunch of a replacement round whose relaunches are `relaunches`: at their launch numbers,
 /// or at fresh numbers when the round took none.
 fn relaunch(relaunches: Vec<(String, u64)>) -> Replacement {
     Replacement::Relaunch((!relaunches.is_empty()).then_some(relaunches))
 }
 
-/// The actions of a round of `standbys` once its generations are taken: each `Allocate` among
+/// The actions of a round of `standbys` once its launches are taken: each `Allocate` among
 /// `actions` takes a number from the deployment's one allocator, `control`, which the rules
 /// record, and gives way to what the round goes on with once its last number is recorded
 /// ([`Standbys::allocated`]).
@@ -2188,8 +2172,8 @@ fn domain_processes(
                 rank: first_rank(&ranks, &process.host)?,
                 host: process.host,
                 group: crate::engine::control::ENGINE_GROUP.to_owned(),
-                generation: process.engine,
-                standby_generation: None,
+                launch: process.launch,
+                standby_launch: None,
                 epoch: spans.then(|| serving.epoch()),
             })
         })
@@ -2212,16 +2196,16 @@ mod tests {
                 rank: 0,
                 host: "host-a".to_owned(),
                 group: "g0".to_owned(),
-                generation: 1,
-                standby_generation: Some(2),
+                launch: 1,
+                standby_launch: Some(2),
                 epoch: Some(1),
             },
             RunningProcess {
                 rank: 1,
                 host: "host-b".to_owned(),
                 group: "g0".to_owned(),
-                generation: 3,
-                standby_generation: Some(4),
+                launch: 3,
+                standby_launch: Some(4),
                 epoch: Some(1),
             },
         ]);
@@ -2301,11 +2285,11 @@ mod tests {
             vec![
                 Action::Promote {
                     host: "host-a".to_owned(),
-                    generation: 2,
+                    launch: 2,
                 },
                 Action::Promote {
                     host: "host-b".to_owned(),
-                    generation: 4,
+                    launch: 4,
                 },
             ],
             "expected both parked standbys to promote on fatal Work exit"
@@ -2319,16 +2303,16 @@ mod tests {
                 rank: 0,
                 host: "host-a".to_owned(),
                 group: "g0".to_owned(),
-                generation: 1,
-                standby_generation: None,
+                launch: 1,
+                standby_launch: None,
                 epoch: Some(1),
             },
             RunningProcess {
                 rank: 1,
                 host: "host-b".to_owned(),
                 group: "g0".to_owned(),
-                generation: 2,
-                standby_generation: None,
+                launch: 2,
+                standby_launch: None,
                 epoch: Some(1),
             },
         ]);
@@ -2358,14 +2342,14 @@ mod tests {
         assert!(
             resolved.iter().any(|action| matches!(
                 action,
-                Action::Stop { host, generation: 2, .. } if host == "host-b"
+                Action::Stop { host, launch: 2, .. } if host == "host-b"
             )),
             "expected sibling host-b stop on scheduler fatal exit, got {resolved:?}"
         );
         assert!(
             resolved.iter().any(|action| matches!(
                 action,
-                Action::Relaunch { host, generation: 10, .. } if host == "host-a"
+                Action::Relaunch { host, launch: 10, .. } if host == "host-a"
             )),
             "expected host-a relaunch, got {resolved:?}"
         );
