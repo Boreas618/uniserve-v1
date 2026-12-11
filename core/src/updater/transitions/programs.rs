@@ -145,7 +145,6 @@ impl Updater {
                 &&& final(self).active.unwrap().form == old(self).active.unwrap().form
                 &&& final(self).active.unwrap().switch_began_ns == old(self).active.unwrap().switch_began_ns
                 &&& final(self).active.unwrap().failure == old(self).active.unwrap().failure
-                &&& final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked
                 &&& final(self).active.unwrap().program.is_some() == old(self).active.unwrap().program.is_some()
             },
     {
@@ -207,7 +206,6 @@ impl Updater {
             final(self).active.unwrap().form == old(self).active.unwrap().form,
             final(self).active.unwrap().switch_began_ns.is_some(),
             final(self).active.unwrap().program.is_some() == old(self).active.unwrap().program.is_some(),
-            final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked,
     {
         let (epochs, modules) = match &self.active {
             Some(u) => (self.previous_records(u), clone_string(&u.target_modules)),
@@ -361,7 +359,6 @@ impl Updater {
             if u.failure.is_none() {
                 u.failure = Some(clone_failure(&failure));
             }
-            u.rollback_asked = None;
             u.back = true;
             self.active = Some(u);
         }
@@ -631,17 +628,6 @@ impl Updater {
             return;
         }
         self.mark_swapped(index, true);
-        let asked = match &self.active {
-            Some(u) => match &u.rollback_asked {
-                Some(failure) => Some(clone_failure(failure)),
-                None => None,
-            },
-            None => None,
-        };
-        if let Some(failure) = asked {
-            self.program_roll_back(failure, rest, now_ns);
-            return;
-        }
         if rest.len() == 0 {
             self.continuation = None;
             self.commit_program(now_ns);

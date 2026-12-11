@@ -1710,7 +1710,6 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         back: true,
         failure: None,
         commit_asked: false,
-        rollback_asked: false,
         switch_began_ns: Some(1),
         switched_in_ns: None,
         trial_began_ns: None,

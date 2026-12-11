@@ -580,10 +580,11 @@ impl Supervisor {
         let shared = !use_previous && !is_standby(&launch);
 
         if shared {
+            let now = Instant::now();
             if let Some(process_id) = self
                 .processes
                 .values()
-                .find(|process| process.accepts_shared(&self.build))
+                .find(|process| process.accepts_shared(&self.build, now))
                 .map(|process| process.id)
             {
                 let key = Key {
@@ -756,7 +757,7 @@ impl Supervisor {
         for (id, prev) in reserved {
             self.reservations.insert(id, prev);
         }
-        let retries = self.detach_broken_control(process_id, Instant::now(), false);
+        let retries = self.detach_broken_control(process_id, Instant::now());
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
         let pid = self.start_os_process(key, spawn, &launch, placement, ProcessMode::Shared)?;
@@ -1118,7 +1119,7 @@ impl Supervisor {
         }
         let mut retries = Vec::new();
         for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now, false));
+            retries.extend(self.detach_broken_control(process_id, now));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1204,7 +1205,7 @@ impl Supervisor {
         }
         let mut retries = Vec::new();
         for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now, false));
+            retries.extend(self.detach_broken_control(process_id, now));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1305,44 +1306,20 @@ impl Supervisor {
         // 2. Retry spawns guaranteed not started on the previous process.
         self.retry_spawns(retry_spawns, &mut gpus_changed);
 
-        // 2b. Escalate any shared host process whose hosted `Stopping` epoch did not exit within
-        //     `TERMINATE_GRACE`: quarantine the process (`shared = false`), signal `SIGTERM`, and
-        //     drain it toward `SIGKILL` + OS reap well before `STOP_BOUND` so a wedged CUDA
-        //     context cannot strand `Stop` replies, leak epoch retainers, or accept future epochs.
-        let mut wedged_shared: Vec<(u64, u32, Vec<u64>)> = Vec::new();
-        for (&process_id, process) in &self.processes {
-            if process.draining.is_some() {
-                continue;
-            }
-            let wedged: Vec<u64> = process
-                .epochs
-                .iter()
-                .filter_map(|epoch| match epoch.state {
-                    EpochState::Stopping { started, .. }
-                        if now.saturating_duration_since(started) >= TERMINATE_GRACE =>
-                    {
-                        Some(epoch.key.generation)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !wedged.is_empty() {
-                wedged_shared.push((process_id, process.child.id(), wedged));
+        // 2b. Never kill a shared OS process while any live sibling epoch (`has_live_work()`) is
+        //     still serving or spawning in it, even if a hosted `Stopping` epoch takes longer than
+        //     `TERMINATE_GRACE`. Only processes with no remaining live work enter `Draining`.
+        for process in self.processes.values_mut() {
+            if process.draining.is_none()
+                && !process.has_live_work()
+                && process.epochs.iter().any(Epoch::is_stopping)
+            {
+                if process.control.is_none() {
+                    signal_session(process.child.id(), libc::SIGTERM);
+                }
+                process.draining = Some(Draining::terminating(now, false));
             }
         }
-        let mut wedged_retries = Vec::new();
-        for (process_id, pid, wedged_generations) in wedged_shared {
-            tracing::warn!(
-                process_id,
-                pid,
-                ?wedged_generations,
-                grace_s = TERMINATE_GRACE.as_secs(),
-                "a hosted epoch did not exit within grace on a shared process; quarantining and \
-                 terminating the host process"
-            );
-            wedged_retries.extend(self.detach_broken_control(process_id, now, true));
-        }
-        self.retry_spawns(wedged_retries, &mut gpus_changed);
 
         // 3. Observe OS exits via `pidfd`, escalate draining processes past `TERMINATE_GRACE`,
         //    and reap once sessions are empty — fanning out `ExitKind::ProcessReaped` for every
@@ -1794,20 +1771,15 @@ impl Supervisor {
         }
 
         if closed {
-            retry_spawns.extend(self.detach_broken_control(process_id, now, false));
+            retry_spawns.extend(self.detach_broken_control(process_id, now));
         }
     }
 
-    /// Detaches a broken, unreadable, or wedged `--host-control` channel on `process_id`, safely
+    /// Detaches a broken or unreadable `--host-control` channel on `process_id`, safely
     /// retrying any spawns guaranteed never sent (or after confirmed OS exit) while transitioning
     /// live in-flight `SpawnEpoch` requests to `EpochState::Stopping` with immediate lost replies
     /// and signalling `SIGTERM` so neither in-flight spawns nor stopping epochs can wedge.
-    fn detach_broken_control(
-        &mut self,
-        process_id: u64,
-        now: Instant,
-        sticky_fault: bool,
-    ) -> Vec<RetrySpawn> {
+    fn detach_broken_control(&mut self, process_id: u64, now: Instant) -> Vec<RetrySpawn> {
         let mut retry_spawns = Vec::new();
         let mut orphaned_replies = Vec::new();
         if let Some(process) = self.processes.get_mut(&process_id) {
@@ -1902,11 +1874,11 @@ impl Supervisor {
                 && process.epochs.iter().any(Epoch::is_stopping)
                 && process.draining.is_none()
             {
-                // With `--host-control` gone or a hosted stop wedged, stopping/orphaned epochs can
-                // only settle when the OS process exits; signal `SIGTERM` immediately rather than
-                // waiting out `STOP_BOUND`.
+                // With `--host-control` gone, stopping/orphaned epochs can only settle when the
+                // OS process exits; signal `SIGTERM` immediately rather than waiting out
+                // `STOP_BOUND`.
                 signal_session(process.child.id(), libc::SIGTERM);
-                process.draining = Some(Draining::terminating(now, sticky_fault));
+                process.draining = Some(Draining::terminating(now, false));
             }
         }
         self.spawned_replies.extend(orphaned_replies);
@@ -1922,7 +1894,7 @@ impl Supervisor {
         let outcome = if self
             .processes
             .get(&process_id)
-            .is_some_and(|process| process.accepts_shared(&self.build))
+            .is_some_and(|process| process.accepts_shared(&self.build, Instant::now()))
         {
             match self.check_reservations(queued.key.owner, &queued.spawn) {
                 Ok(()) => {
@@ -2098,11 +2070,6 @@ impl Supervisor {
         }
         for process in self.processes.values() {
             let Some(draining) = process.draining.as_ref() else {
-                for epoch in &process.epochs {
-                    if let EpochState::Stopping { started, .. } = epoch.state {
-                        consider((started + TERMINATE_GRACE).saturating_duration_since(now));
-                    }
-                }
                 continue;
             };
             if draining.exited {
@@ -2399,7 +2366,7 @@ impl ::service::Checkpointable for Supervisor {
                     session_retry_at: None,
                 }
             });
-            let epochs = proc_snap
+            let epochs: Vec<Epoch> = proc_snap
                 .epochs
                 .into_iter()
                 .map(|epoch_snap: EpochSnapshot| {
@@ -2419,6 +2386,16 @@ impl ::service::Checkpointable for Supervisor {
                     }
                 })
                 .collect();
+            let draining = draining.or_else(|| {
+                (!epochs.iter().any(Epoch::is_live) && epochs.iter().any(Epoch::is_stopping)).then(
+                    || {
+                        if control.is_none() {
+                            signal_session(child.id(), libc::SIGTERM);
+                        }
+                        Draining::terminating(now, false)
+                    },
+                )
+            });
             let shared = proc_snap.shared && control.is_some();
             let ready = proc_snap.ready && control.is_some();
             let process_id = supervisor.next_process;

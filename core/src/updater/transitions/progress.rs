@@ -278,7 +278,6 @@ impl Updater {
         };
         let mut target_trial_record: Option<(u64, Option<u64>, Option<String>)> = None;
         let mut switched_target_modules: Option<String> = None;
-        let mut rollback_asked: Option<Failure> = None;
         let mut commit_asked = false;
 
         if let Some(mut u) = self.active.take() {
@@ -299,11 +298,8 @@ impl Updater {
                     target_trial_record = Some((t.plan.epoch, t.generation, clone_opt_string(&t.build)));
                 }
             }
-            rollback_asked = u.rollback_asked.take();
-            if rollback_asked.is_none() {
-                commit_asked = u.commit_asked;
-                u.commit_asked = false;
-            }
+            commit_asked = u.commit_asked;
+            u.commit_asked = false;
             self.active = Some(u);
         }
 
@@ -326,11 +322,6 @@ impl Updater {
 
         self.set_stage_and_emit(Stage::Trial);
 
-        if let Some(failure) = rollback_asked {
-            self.roll_back(failure, None, now_ns);
-            proof { self.lemma_wf_implies_spec_inv(); }
-            return;
-        }
         if commit_asked {
             self.commit_trial(now_ns);
         }

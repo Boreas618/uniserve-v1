@@ -119,6 +119,11 @@ fn report_of(report: &process::Report) -> Value {
         Some(report::Kind::Serving(serving)) => json!({"k": "serving", "g": serving.generation}),
         Some(report::Kind::Drained(drained)) => json!({"k": "drained", "epoch": drained.epoch}),
         Some(report::Kind::Shrunk(shrunk)) => json!({"k": "shrunk", "host": shrunk.host}),
+        Some(report::Kind::Fault(fault))
+            if process::FaultKind::try_from(fault.kind) == Ok(process::FaultKind::Drain) =>
+        {
+            json!({"k": "drain_failed", "epoch": 0})
+        }
         // A wrong value an engine computed is the model's incorrect fault, every other one its
         // fault (`Convergence.tla` `Fault`).
         _ => match Failure::of_report(report) {

@@ -102,8 +102,9 @@ pub(super) enum EpochState {
         report: Asker,
         reason: Option<String>,
         reported_exit: Option<(i32, String)>,
-        /// When this hosted epoch entered `Stopping`: used to quarantine and escalate a shared
-        /// host process if a stopped epoch does not finish within `TERMINATE_GRACE`.
+        /// When this hosted epoch entered `Stopping`: used to avoid multiplexing new shared
+        /// epochs onto a process whose stop has exceeded `TERMINATE_GRACE` while keeping live
+        /// sibling epochs undisturbed.
         started: Instant,
     },
 }
@@ -170,13 +171,29 @@ impl Process {
         !self.has_spawning() && self.control.as_ref().is_none_or(Connection::can_checkpoint)
     }
 
+    /// Whether any hosted `Stopping` epoch has not exited within [`super::TERMINATE_GRACE`].
+    ///
+    /// While a stop is overdue and live sibling epochs still run in this OS process, the process
+    /// is never killed, but new launches avoid multiplexing onto it so a wedged stop cannot trap
+    /// future epochs indefinitely; once the stop finishes, shared eligibility resumes.
+    pub(super) fn has_overdue_stop(&self, now: Instant) -> bool {
+        self.epochs.iter().any(|epoch| {
+            matches!(
+                epoch.state,
+                EpochState::Stopping { started, .. }
+                    if now.saturating_duration_since(started) >= super::TERMINATE_GRACE
+            )
+        })
+    }
+
     /// Whether this process accepts new `ToHost::SpawnEpoch` multiplexing right now.
-    pub(super) fn accepts_shared(&self, build: &str) -> bool {
+    pub(super) fn accepts_shared(&self, build: &str, now: Instant) -> bool {
         self.shared
             && self.build == build
             && self.ready
             && self.draining.is_none()
             && self.control.is_some()
+            && !self.has_overdue_stop(now)
     }
 
     /// Whether this process is a newly spawned shared process awaiting `FromHost::Hello`.
