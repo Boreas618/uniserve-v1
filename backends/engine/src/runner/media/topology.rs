@@ -21,6 +21,20 @@ pub(super) enum Move {
     Receive { buffer: String, from: usize },
 }
 
+/// Pre-collective participation summary for one media call row on this rank.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RowPreparation {
+    pub(super) computes_here: bool,
+    pub(super) round_calls: Vec<(u32, String)>,
+    pub(super) moves_here: bool,
+}
+
+impl RowPreparation {
+    pub(super) fn participates(&self) -> bool {
+        self.computes_here || !self.round_calls.is_empty() || self.moves_here
+    }
+}
+
 /// Multi-rank placement, partitioning, and communicator ownership for a [`super::MediaRunner`].
 pub(super) struct RankTopology {
     partitionings: BTreeMap<String, Partitioning>,
@@ -163,13 +177,14 @@ impl RankTopology {
             .collect()
     }
 
-    /// Plans inter-rank sends/receives for every buffer `function` reads that another rank wrote
-    /// since it was last delivered, updating `progress.delivered`.
-    pub(super) fn plan_moves(
+    /// Computes the inter-rank sends/receives this rank performs for `function` without mutating
+    /// `progress`. Shared by read-only pre-collective preparation checks (`has_pending_move_for`)
+    /// and execution-time `plan_moves`.
+    fn compute_moves(
         &self,
         function: &str,
         row: &MediaRow,
-        progress: &mut Progress,
+        progress: &Progress,
         computing: &[usize],
     ) -> Result<Vec<Move>> {
         let position = self.position;
@@ -211,6 +226,56 @@ impl RankTopology {
                 });
             }
         }
+        Ok(moves)
+    }
+
+    /// Read-only check determining whether this rank sends or receives any inter-rank buffer move
+    /// for `function` without advancing `progress.delivered`.
+    pub(super) fn has_pending_move_for(
+        &self,
+        function: &str,
+        row: &MediaRow,
+        progress: &Progress,
+        computing: &[usize],
+    ) -> Result<bool> {
+        Ok(!self
+            .compute_moves(function, row, progress, computing)?
+            .is_empty())
+    }
+
+    /// Determines whether and how this rank participates in `row`'s call of `function` without
+    /// mutating `progress`, so `MediaRunner::prepare_batch` prepares only participating ranks and
+    /// leaves `progress.delivered` untouched for `MediaRunner::turn`.
+    pub(super) fn row_preparation(
+        &self,
+        function: &str,
+        row: &MediaRow,
+        progress: &Progress,
+    ) -> Result<RowPreparation> {
+        let unit = progress.units.get(row.call as usize).copied().flatten();
+        let computing = self.computing(function, unit);
+        let computes_here =
+            !progress.ahead.contains(&row.call) && computing.contains(&self.position);
+        let round_calls = self.round_calls(function, row, progress);
+        let moves_here =
+            self.has_group() && self.has_pending_move_for(function, row, progress, &computing)?;
+        Ok(RowPreparation {
+            computes_here,
+            round_calls,
+            moves_here,
+        })
+    }
+
+    /// Plans inter-rank sends/receives for every buffer `function` reads that another rank wrote
+    /// since it was last delivered, updating `progress.delivered`.
+    pub(super) fn plan_moves(
+        &self,
+        function: &str,
+        row: &MediaRow,
+        progress: &mut Progress,
+        computing: &[usize],
+    ) -> Result<Vec<Move>> {
+        let moves = self.compute_moves(function, row, progress, computing)?;
         let moved: Vec<String> = progress
             .buffers
             .iter()
@@ -388,5 +453,108 @@ mod tests {
             .plan_moves("decode", &call, &mut progress, &[2])
             .unwrap_err();
         assert!(matches!(err, Error::Invariant(_)), "{err}");
+    }
+
+    #[test]
+    fn has_pending_move_for_is_read_only_and_skips_idle_ranks() {
+        let sender = RankTopology::new(BTreeMap::new(), None, 0, BTreeMap::new());
+        let receiver = RankTopology::new(BTreeMap::new(), None, 2, BTreeMap::new());
+        let idle = RankTopology::new(BTreeMap::new(), None, 3, BTreeMap::new());
+        let call = row(1);
+        let mut progress = progress_for_buffer("latents", vec![0]);
+
+        assert!(
+            sender
+                .has_pending_move_for("decode", &call, &progress, &[1, 2])
+                .unwrap()
+        );
+        assert!(
+            receiver
+                .has_pending_move_for("decode", &call, &progress, &[1, 2])
+                .unwrap()
+        );
+        assert!(
+            !idle
+                .has_pending_move_for("decode", &call, &progress, &[1, 2])
+                .unwrap()
+        );
+        assert!(
+            progress.delivered.is_empty(),
+            "read-only prepare check must not mark buffers delivered"
+        );
+
+        // Execution-time `plan_moves` still plans the real transfer afterwards.
+        let sends = sender
+            .plan_moves("decode", &call, &mut progress, &[1, 2])
+            .unwrap();
+        assert_eq!(sends.len(), 2);
+        assert!(progress.delivered.contains("latents"));
+    }
+
+    #[test]
+    fn row_preparation_skips_non_participating_ranks_in_dealt_and_pipelined_blocks() {
+        let mut placements = BTreeMap::new();
+        placements.insert("encode".to_owned(), Placement::Every(vec![0, 1]));
+        placements.insert(
+            "decode_unit".to_owned(),
+            Placement::Dealt {
+                block: "vae".to_owned(),
+                ranks: vec![0, 1],
+                per_rank: 1,
+            },
+        );
+
+        let rank0 = RankTopology::new(BTreeMap::new(), None, 0, placements.clone());
+        let rank1 = RankTopology::new(BTreeMap::new(), None, 1, placements.clone());
+        let rank2 = RankTopology::new(BTreeMap::new(), None, 2, placements);
+
+        let mut progress = Progress {
+            request: RequestId(42),
+            units: vec![Some(0), Some(1)],
+            functions: vec!["decode_unit".to_owned(), "decode_unit".to_owned()],
+            buffers: Vec::new(),
+            written: HashMap::new(),
+            delivered: HashSet::new(),
+            ahead: BTreeSet::new(),
+        };
+
+        // Call 0 of `encode` (`Placement::Every([0, 1])`): ranks 0 and 1 compute, idle rank 2 skips.
+        let call0 = row(0);
+        assert!(
+            rank0
+                .row_preparation("encode", &call0, &progress)
+                .unwrap()
+                .participates()
+        );
+        assert!(
+            !rank2
+                .row_preparation("encode", &call0, &progress)
+                .unwrap()
+                .participates(),
+            "rank outside Placement::Every must not prepare workspace"
+        );
+
+        // Call 0 of `decode_unit` begins a dealt round (unit 0 on rank 0, unit 1 on rank 1):
+        // both rank 0 and rank 1 receive their own round call, while rank 2 does not participate.
+        let p0 = rank0
+            .row_preparation("decode_unit", &call0, &progress)
+            .unwrap();
+        assert!(p0.computes_here && p0.round_calls == vec![(0, "decode_unit".to_owned())]);
+        let p1 = rank1
+            .row_preparation("decode_unit", &call0, &progress)
+            .unwrap();
+        assert!(!p1.computes_here && p1.round_calls == vec![(1, "decode_unit".to_owned())]);
+        let p2 = rank2
+            .row_preparation("decode_unit", &call0, &progress)
+            .unwrap();
+        assert!(!p2.participates());
+
+        // Once rank 1 computed call 1 ahead of its turn, its turn on call 1 is skipped.
+        progress.ahead.insert(1);
+        let call1 = row(1);
+        let p1_turn = rank1
+            .row_preparation("decode_unit", &call1, &progress)
+            .unwrap();
+        assert!(!p1_turn.participates());
     }
 }

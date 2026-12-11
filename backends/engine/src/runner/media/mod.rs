@@ -681,6 +681,9 @@ impl Runner for MediaRunner {
         let deals = self.topology.deals();
         let has_placement = self.topology.has_placement(function);
         for row in &batch.media {
+            // Retain condition containers carried on a request's first call before any
+            // `ensure_held` / `decode_conditions` runs, matching `MediaRunner::turn`.
+            self.slots.keep_conditions(row);
             let media = row.record.as_ref().ok_or_else(|| {
                 Error::Invalid(format!(
                     "a call of `{function}` of request {} states no media record",
@@ -690,10 +693,21 @@ impl Runner for MediaRunner {
             if !has_placement {
                 continue;
             }
-            self.topology
-                .partition(&self.graphs, &self.model, function)?;
-            let _ = self.slots.ensure_progress(&self.model, deals, row, media)?;
-            {
+            let plan = {
+                let progress = self.slots.ensure_progress(&self.model, deals, row, media)?;
+                self.topology.row_preparation(function, row, progress)?
+            };
+            if !plan.participates() {
+                continue;
+            }
+            if plan.computes_here {
+                self.topology
+                    .partition(&self.graphs, &self.model, function)?;
+            }
+            for (_, named) in &plan.round_calls {
+                self.topology.partition(&self.graphs, &self.model, named)?;
+            }
+            if plan.computes_here || !plan.round_calls.is_empty() {
                 let cache = lock(&self.cache);
                 let _ = live_pages(&cache, self.slots.contexts(), row.slot)?;
             }
