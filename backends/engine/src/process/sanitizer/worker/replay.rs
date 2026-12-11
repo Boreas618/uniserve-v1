@@ -1753,6 +1753,37 @@ pub(in crate::process::sanitizer) fn resolve_publish_baseline<E>(
     Ok((calibrate()?, true))
 }
 
+/// Production cross-epoch tally of one host's ranks against the predecessor epoch's reference,
+/// shared by [`super::session::Session::succeed`] and behavioral tests.
+///
+/// The predecessor's reference is the logits of the replayed batch, one copy on each host the
+/// predecessor published it on; it is not a set of per-rank outputs. Every local rank that
+/// computes logits computes the logits of that same batch, whatever the target's layout and
+/// rank count, and is compared with the host's copy. `candidates` states, for each local rank,
+/// whether it computes logits and what it produced.
+///
+/// A host the predecessor did not span (one the target's layout newly joins) holds no copy
+/// (`reference == None`). Its ranks replay with every other rank, teacher-forced by the
+/// reference's skeleton, and the logits they compute are scored on no host; they are held to
+/// the hard gates alone ([`GateTally::unreferenced`]). The epoch is still compared, by the ranks
+/// of the hosts that hold the reference.
+pub(in crate::process::sanitizer) fn tally_against_predecessor(
+    plan: &ReplayPlan,
+    reference: Option<&SuiteOutputs>,
+    candidates: &[(bool, Option<&SuiteOutputs>)],
+) -> GateTally {
+    let Some(reference) = reference else {
+        return GateTally::unreferenced(plan, candidates);
+    };
+    let references: Vec<Option<&SuiteOutputs>> = candidates
+        .iter()
+        .map(|&(computes_logits, _)| computes_logits.then_some(reference))
+        .collect();
+    let produced: Vec<Option<&SuiteOutputs>> =
+        candidates.iter().map(|&(_, produced)| produced).collect();
+    GateTally::of_refs(plan, &references, &produced)
+}
+
 /// Phase of the free-running full pass that produces the reference outputs of a batch calibrated
 /// beside the pinned one.
 const CALIBRATION_FULL_PHASE: &str = "golden_calibration_full";

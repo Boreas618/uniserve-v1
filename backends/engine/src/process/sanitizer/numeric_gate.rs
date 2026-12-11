@@ -510,6 +510,74 @@ impl GateTally {
         tally
     }
 
+    /// Tallies the ranks of a host that holds no reference to compare their logits with.
+    ///
+    /// Nothing of these ranks is scored: they add no compared and no expected row, so the
+    /// verdict's divergences are those of the hosts that hold the reference. The hard gates still
+    /// apply to them: every rank that computes logits must have produced outputs shaped as
+    /// `plan` states (a suite mismatch otherwise), and every scored logits row must be finite.
+    /// `candidates` states, for each local rank, whether it computes logits and what it produced.
+    pub(crate) fn unreferenced(
+        plan: &ReplayPlan,
+        candidates: &[(bool, Option<&SuiteOutputs>)],
+    ) -> Self {
+        let mut tally = Self::default();
+        let malformed = |tally: &mut Self, index: usize, label: &str| {
+            tally.suite_mismatch = true;
+            tally.l_inf = f64::NAN;
+            tally.note_step((index, label.to_owned(), f64::NAN));
+        };
+
+        for &(computes_logits, candidate) in candidates {
+            let candidate = match (computes_logits, candidate) {
+                (true, Some(candidate)) => candidate,
+                (false, None) => continue,
+                (true, None) | (false, Some(_)) => {
+                    malformed(&mut tally, 0, "missing rank outputs");
+                    continue;
+                }
+            };
+            let matches_plan = candidate.steps.len() == plan.steps.len()
+                && candidate
+                    .steps
+                    .iter()
+                    .zip(&plan.steps)
+                    .all(|(out, step)| out.scored == step.scored);
+            if !matches_plan {
+                malformed(&mut tally, 0, "suite length mismatch");
+                continue;
+            }
+
+            for (index, (step, out)) in plan.steps.iter().zip(&candidate.steps).enumerate() {
+                if !step.scored {
+                    continue;
+                }
+                let expected_rows = step.active_logits_rows(&plan.buckets[step.bucket]);
+                let valid_shape = expected_rows > 0
+                    && out.rows == expected_rows
+                    && !out.logits.is_empty()
+                    && out.logits.len().is_multiple_of(expected_rows);
+                if !valid_shape {
+                    malformed(&mut tally, index, &step.label);
+                    continue;
+                }
+
+                let width = out.logits.len() / expected_rows;
+                let non_finite = out
+                    .logits
+                    .chunks_exact(width)
+                    .filter(|row| row.iter().any(|logit| !logit.is_finite()))
+                    .count();
+                if non_finite > 0 {
+                    tally.non_finite_rows += non_finite;
+                    tally.l_inf = f64::NAN;
+                    tally.note_step((index, step.label.clone(), f64::NAN));
+                }
+            }
+        }
+        tally
+    }
+
     /// Records bystander poison tampering findings from this host's ranks.
     pub(crate) fn record_poison(&mut self, tampering: Option<PoisonTampering>) {
         if let Some(found) = tampering {

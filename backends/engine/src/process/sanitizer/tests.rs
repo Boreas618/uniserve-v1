@@ -36,7 +36,7 @@ use super::replay::{
 use super::worker::{
     HostGpuCandidate, PlacementPlan, ReplaySide, calibrate, choose_sanitizer_devices,
     evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
-    reserve_outside, resolve_publish_baseline, run_replay_steps,
+    reserve_outside, resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
 };
 use super::*;
 
@@ -4752,4 +4752,90 @@ fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
         .expect("the verification must end once the sanitizer closed");
     outcome.expect_err("a closed sanitizer verifies nothing");
     verifying.join().unwrap();
+}
+
+/// A target whose layout spans a host its predecessor did not (a tensor group widened from one
+/// host to two) is compared on the logits of the replayed batch by the host that holds the
+/// predecessor's reference. The host that holds none scores no row, so it neither refuses the
+/// target as a mismatch nor loosens the verdict of the host that compares; its ranks are still
+/// held to the hard gates, and the bounds are those of every other comparison.
+#[test]
+fn a_host_without_the_predecessors_reference_scores_nothing_and_keeps_the_hard_gates() {
+    let shape = test_shape(4);
+    let batch = sample_multi_row_batch(1090, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+    let mut model = SimulatedModel::new(16);
+    let reference = run_replay_steps(&mut model, &plan.full, None)
+        .unwrap()
+        .expect("the predecessor's reference");
+    let calibration = CalibrationBaseline {
+        eps_nat_max: 0.01,
+        eps_nat_mean: 0.005,
+        rows: 16,
+        non_finite_rows: 0,
+        ..CalibrationBaseline::default()
+    };
+    let verdict_of = |hosts: Vec<GateTally>| {
+        let mut hosts = hosts.into_iter();
+        let mut merged = hosts.next().unwrap();
+        for later in hosts {
+            merged.merge(later);
+        }
+        let metrics = merged.into_metrics(calibration, DEFAULT_SANITIZER_TOLERANCE);
+        (
+            evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
+            metrics,
+        )
+    };
+    // Each host of the target: two ranks that compute the logits of the same batch.
+    let host = |outputs: &SuiteOutputs, holds_reference: bool| {
+        tally_against_predecessor(
+            &plan.full,
+            holds_reference.then_some(&reference),
+            &[(true, Some(outputs)), (true, Some(outputs))],
+        )
+    };
+
+    // The same logits on both hosts: the comparing host's rows alone are scored, and admitted.
+    let (_, compared) = verdict_of(vec![host(&reference, true)]);
+    assert!(compared.rows > 0);
+    let joined = host(&reference, false);
+    assert!(!joined.suite_mismatch);
+    let (verdict, metrics) = verdict_of(vec![host(&reference, true), joined]);
+    assert!(matches!(verdict, Verdict::Admitted));
+    assert_eq!(metrics.rows, compared.rows);
+
+    // A divergence the comparing host measures refuses the target as it does on one host.
+    let mut diverged = reference.clone();
+    for step in diverged.steps.iter_mut().filter(|step| step.scored) {
+        for logit in step.logits.iter_mut().step_by(3) {
+            *logit += 4.0;
+        }
+    }
+    let (alone, _) = verdict_of(vec![host(&diverged, true)]);
+    let (widened, _) = verdict_of(vec![host(&diverged, true), host(&reference, false)]);
+    assert!(matches!(alone, Verdict::Refused(_)));
+    assert!(matches!(widened, Verdict::Refused(_)));
+
+    // The host without the reference still fails the hard gates: non-finite logits, and a rank
+    // that computes logits and produced none.
+    let mut non_finite = reference.clone();
+    let scored = non_finite
+        .steps
+        .iter_mut()
+        .find(|step| step.scored)
+        .expect("a scored step");
+    scored.logits[0] = f32::NAN;
+    let (verdict, metrics) = verdict_of(vec![host(&reference, true), host(&non_finite, false)]);
+    assert!(metrics.non_finite_rows > 0);
+    assert!(matches!(verdict, Verdict::Refused(_)));
+
+    let absent = tally_against_predecessor(&plan.full, None, &[(true, None)]);
+    assert!(absent.suite_mismatch);
+    let (verdict, _) = verdict_of(vec![host(&reference, true), absent]);
+    assert!(matches!(verdict, Verdict::Refused(_)));
+
+    // No host holds the reference: nothing was compared, which is refused, never admitted.
+    let (verdict, _) = verdict_of(vec![host(&reference, false), host(&reference, false)]);
+    assert!(matches!(verdict, Verdict::Refused(_)));
 }
