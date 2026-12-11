@@ -293,7 +293,7 @@ pub(super) fn run_epoch(
         }
     };
     main.storage.launch = Some(storage.clone());
-    let lost = main.link_closed();
+    let liveness = Arc::clone(&main.peer_liveness);
     let start_store = Arc::clone(&main.telemetry.store);
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
@@ -327,11 +327,6 @@ pub(super) fn run_epoch(
                     .context("building the packages' device slices")
             })
             .context("starting the device slices' build")?;
-        let liveness = Liveness::with_cancel(
-            lost,
-            Arc::clone(&cancel),
-            launch.engine_config.worker.join_timeout,
-        );
 
         start::start(
             launch,
@@ -515,6 +510,10 @@ pub(crate) struct EpochLoop {
     pub(in crate::process) lifecycle: Lifecycle,
     /// The started epoch; `None` while starting.
     pub(in crate::process) engine: Option<Engine>,
+    /// Shared peer-link liveness tracker installed before startup begins so peer disconnects during
+    /// [`Lifecycle::Starting`] preserve their exact reason and orderly-close state even while
+    /// `self.engine` is still `None`.
+    pub(in crate::process) peer_liveness: Arc<Liveness>,
     /// Daemon request fronts, process interface link, outbound egress relay, reader threads, and
     /// pending handler fetch waiters.
     pub(in crate::process) links: links::ControlLinks,
@@ -557,6 +556,9 @@ pub(crate) struct EpochLoop {
     start_handle: Option<std::thread::JoinHandle<()>>,
     /// One-shot handoff slot carrying the rank-start `Result<Engine>` back to `EpochLoop`.
     start_result: Arc<Mutex<Option<Result<Engine>>>>,
+    /// Completion signal closed by the rank-start thread when it finishes (including on panic) so
+    /// [`Self::end`] can bound `start_handle.join()` by `join_timeout` if startup wedges.
+    start_done: Option<Receiver<()>>,
 }
 
 impl EpochLoop {
@@ -590,6 +592,15 @@ impl EpochLoop {
             None => Arc::new(CancelSignal::new().context("creating epoch cancel signal")?),
         };
         ctx.cancel = Some(Arc::clone(&cancel));
+        let link_inbox = inbox.0.clone();
+        let peer_liveness = Liveness::with_cancel(
+            Arc::new(move || {
+                let reason = "a peer link of this epoch closed".to_owned();
+                let _ = link_inbox.send(Input::LinkClosed(reason));
+            }),
+            Arc::clone(&cancel),
+            launch.engine_config.worker.join_timeout,
+        );
         let (work_threads, query_threads) =
             pool_thread_counts(&launch.engine_config.worker, launch.devices.len());
         let jobs = JobQueue::with_context(ctx, work_threads, query_threads)?;
@@ -618,6 +629,7 @@ impl EpochLoop {
             launch,
             lifecycle: Lifecycle::Starting,
             engine: None,
+            peer_liveness,
             links,
             requests: crate::process::ingress::requests::ServingStreams::new(),
             generations: crate::process::updates::state::GenerationState::initial(options),
@@ -634,6 +646,7 @@ impl EpochLoop {
             start_cancel_rx,
             start_handle: None,
             start_result: Arc::new(Mutex::new(None)),
+            start_done: None,
         })
     }
 
@@ -668,14 +681,6 @@ impl EpochLoop {
     /// Takes the pending exit outcome if shutdown has been triggered.
     pub(in crate::process) fn take_ending(&mut self) -> Option<Result<()>> {
         self.ending.take()
-    }
-
-    fn link_closed(&self) -> crate::worker::completion::Waker {
-        let inbox = self.inbox.0.clone();
-        Arc::new(move || {
-            let reason = "a peer link of this epoch closed".to_owned();
-            let _ = inbox.send(Input::LinkClosed(reason));
-        })
     }
 
     /// Starts `start` on its thread, serves `filed` (commands the claim read first), and then
@@ -717,6 +722,7 @@ impl EpochLoop {
             None => None,
         };
         let start_result = Arc::clone(&self.start_result);
+        let (start_done_tx, start_done_rx) = crossbeam_channel::bounded::<()>(1);
         let start_handle = self
             .jobs
             .submit_detached(
@@ -724,6 +730,15 @@ impl EpochLoop {
                 FnJob::new(
                     Lane::Detached("start"),
                     move || {
+                        struct NotifyOnExit(Option<Sender<()>>);
+                        impl Drop for NotifyOnExit {
+                            fn drop(&mut self) {
+                                if let Some(tx) = self.0.take() {
+                                    let _ = tx.try_send(());
+                                }
+                            }
+                        }
+                        let _notify = NotifyOnExit(Some(start_done_tx));
                         let ctx = host::EpochContext::current();
                         let outcome = std::thread::scope(|scope| {
                             if let Some(modules) = &predecessor {
@@ -736,6 +751,7 @@ impl EpochLoop {
                         *service::lock(&start_result) = Some(outcome);
                     },
                     |(), proc| {
+                        proc.start_done = None;
                         if let Some(handle) = proc.start_handle.take() {
                             let _ = handle.join();
                         }
@@ -748,6 +764,7 @@ impl EpochLoop {
             )
             .map_err(|(_, reason)| anyhow::anyhow!("starting the rank start's thread: {reason}"))?;
         self.start_handle = Some(start_handle);
+        self.start_done = Some(start_done_rx);
         for command in filed {
             self.command(command);
         }
@@ -884,9 +901,9 @@ impl EpochLoop {
                 let liveness = self
                     .engine
                     .as_ref()
-                    .and_then(|engine| engine.peers.liveness.as_ref());
-                if self.is_ending() || liveness.is_some_and(|liveness| liveness.is_shutting_down())
-                {
+                    .and_then(|engine| engine.peers.liveness.as_ref())
+                    .unwrap_or(&self.peer_liveness);
+                if self.is_ending() || liveness.is_shutting_down() {
                     tracing::info!(
                         %reason,
                         "a peer link closed after orderly shutdown began"
@@ -896,7 +913,7 @@ impl EpochLoop {
                 // Cross-host `StopEpoch` skew: the peer received `StopEpoch` first and sent
                 // `MainProcessResponse::Closing` while this scheduler epoch was already drained
                 // (`Parked`) with every request front closed, awaiting its own `StopEpoch`.
-                if liveness.is_some_and(|liveness| liveness.peer_closed_in_order())
+                if liveness.peer_closed_in_order()
                     && self.lifecycle == Lifecycle::Parked
                     && self.links.all_fronts_closed()
                 {
@@ -909,28 +926,28 @@ impl EpochLoop {
                     return;
                 }
                 // The scheduler node's orderly end: this peer ends in order with it.
-                if liveness.is_some_and(|liveness| liveness.closed() && liveness.lost().is_none()) {
+                if liveness.closed() && liveness.lost().is_none() {
                     tracing::warn!("the scheduler node ended the epoch: this peer ends with it");
                     self.request_orderly();
                     return;
                 }
-                let peer_closed_in_order =
-                    liveness.is_some_and(|liveness| liveness.peer_closed_in_order());
-                let reason = liveness
-                    .and_then(|liveness| liveness.lost())
-                    .unwrap_or(reason);
+                let peer_closed_in_order = liveness.peer_closed_in_order();
+                let reason = liveness.lost().unwrap_or(reason);
                 let fault =
                     lifecycle::fault(proto::process::FaultKind::ProcessExit, reason.clone(), None);
                 let full_reason = format!("a main process of this epoch was lost: {reason}");
-                if peer_closed_in_order && self.lifecycle != Lifecycle::Serving {
-                    // Peer closed in order (for example, cross-host `StopEpoch` skew during a
-                    // candidate rollback) while this epoch was not actively serving: fail without
-                    // marking `sticky_fault` so this epoch closes cleanly and keeps sibling epochs
-                    // inside the resident process alive.
+                if self.lifecycle != Lifecycle::Serving || peer_closed_in_order {
+                    // Peer disconnect outside active serving (for example, during candidate
+                    // startup, parked trial, or drain) or an explicit orderly peer close is not a
+                    // device hardware fault: fail without marking `sticky_fault` so this epoch
+                    // unwinds startup / closes cleanly and keeps co-resident healthy serving
+                    // epochs inside the resident process alive. `EpochLoop::end` still escalates
+                    // to `sticky_fault` if a worker fault, unhealthy runtime, failed `Engine::close`,
+                    // or unwound startup timeout is observed.
                     self.fail(full_reason, fault);
-                } else if self.engine.is_some() || self.start_handle.is_some() {
-                    // Abrupt peer loss (or peer exit while actively serving): local workers or
-                    // startup collectives may be wedged waiting on the vanished peer.
+                } else if self.engine.is_some() {
+                    // Abrupt peer loss while actively serving: local workers or NVLS/NCCL
+                    // collectives may be wedged waiting on the vanished peer.
                     self.fail_sticky(full_reason, fault);
                 } else {
                     self.fail(full_reason, fault);
@@ -1092,6 +1109,7 @@ impl EpochLoop {
             });
         }
 
+        self.peer_liveness.begin_shutdown();
         if let Some(liveness) = self
             .engine
             .as_ref()
@@ -1123,7 +1141,36 @@ impl EpochLoop {
         // `Engine` right before shutdown began, install it so `engine.close` tears it down cleanly
         // below.
         if let Some(handle) = self.start_handle.take() {
-            let _ = handle.join();
+            let join_timeout = self.launch.engine_config.worker.join_timeout;
+            let finished = match self.start_done.take() {
+                Some(done_rx) => !matches!(
+                    done_rx.recv_timeout(join_timeout),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                ),
+                None => true,
+            };
+            if finished {
+                let _ = handle.join();
+            } else {
+                tracing::error!(
+                    timeout_ms = join_timeout.as_millis() as u64,
+                    "cancelled rank startup did not unwind within join_timeout; escalating to \
+                     sticky fault"
+                );
+                self.jobs.detach();
+                self.links.shutdown_fault();
+                let error = ending.err().unwrap_or_else(|| {
+                    anyhow::anyhow!(
+                        "cancelled rank startup did not unwind within {} ms",
+                        join_timeout.as_millis()
+                    )
+                });
+                return Err(Failed {
+                    error,
+                    engine: None,
+                    sticky_fault: true,
+                });
+            }
         }
         let start_outcome = service::lock(&self.start_result).take();
         if self.engine.is_none()
@@ -1950,6 +1997,143 @@ mod tests {
             "failed Engine::close teardown must escalate to sticky_fault"
         );
         assert!(failed.engine.is_none());
+    }
+
+    /// Losing a peer link during multi-host candidate startup (`Lifecycle::Starting`) is a
+    /// non-device `FaultKind::ProcessExit` failure: `EpochLoop` must preserve the peer's exact
+    /// disconnect reason, unwind the startup thread cleanly via `CancelSignal`, and return
+    /// `Failed { sticky_fault: false, engine: None }` so co-resident healthy serving epochs inside
+    /// the shared resident process keep serving uninterrupted.
+    #[test]
+    fn peer_link_closed_during_startup_fails_non_sticky_and_unwinds_cleanly() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.epoch = 2;
+        let inbox = crossbeam_channel::unbounded();
+        let main = EpochLoop::new_with_inbox(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch,
+            inbox,
+        )
+        .unwrap();
+        let (local_peer_sock, remote_peer_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        let _peer = crate::executor::peers::Remote::spawn(
+            4,
+            Connection::new(local_peer_sock).unwrap(),
+            Arc::clone(&main.peer_liveness),
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let unwound = Arc::new(AtomicBool::new(false));
+        let unwound_start = Arc::clone(&unwound);
+
+        let mut group = crate::parallel::HostGroup::local(2).unwrap().into_iter();
+        let rank0 = group.next().unwrap();
+        let _stalled_peer1 = group.next().unwrap();
+
+        struct UnwindFlag(Arc<AtomicBool>);
+        impl Drop for UnwindFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let start: Start = Box::new(move |_| {
+            let _guard = UnwindFlag(unwound_start);
+            let _ = entered_tx.send(());
+            let err = rank0
+                .all_gather_bytes(b"start")
+                .expect_err("HostGroup collective must abort when peer loss triggers cancel");
+            Err(err.into())
+        });
+
+        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("startup thread entered collective");
+
+        // Close peer rank 4's real socket during candidate startup; `Peer`'s reader thread
+        // records the disconnect on `peer_liveness` and wakes `EpochLoop` with `Input::LinkClosed`.
+        drop(remote_peer_sock);
+
+        let failed = control
+            .join()
+            .expect("control thread did not panic")
+            .expect_err("peer loss during startup must fail the candidate epoch");
+        assert!(
+            !failed.sticky_fault,
+            "peer disconnect during candidate startup must remain non-sticky so sibling serving \
+             epochs survive"
+        );
+        assert!(failed.engine.is_none());
+        assert!(
+            failed.error.to_string().contains("rank 4"),
+            "expected preserved peer loss reason naming rank 4, got: {}",
+            failed.error
+        );
+        assert!(
+            unwound.load(Ordering::Acquire),
+            "startup RAII guards must drop before EpochLoop::serve returns"
+        );
+    }
+
+    /// If a cancelled startup thread truly wedges past `worker_config.join_timeout` (for example,
+    /// inside an uninterruptible native collective), `EpochLoop::end` must escalate to
+    /// `sticky_fault = true` rather than hanging indefinitely.
+    #[test]
+    fn cancelled_startup_exceeding_join_timeout_escalates_to_sticky_fault() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.epoch = 2;
+        launch.engine_config.worker.join_timeout = std::time::Duration::from_millis(50);
+        let inbox = crossbeam_channel::unbounded();
+        let main = EpochLoop::new_with_inbox(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch,
+            inbox,
+        )
+        .unwrap();
+        let (local_peer_sock, remote_peer_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        let _peer = crate::executor::peers::Remote::spawn(
+            4,
+            Connection::new(local_peer_sock).unwrap(),
+            Arc::clone(&main.peer_liveness),
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let start: Start = Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Err(anyhow::anyhow!("wedged start released"))
+        });
+
+        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("startup thread entered");
+        drop(remote_peer_sock);
+
+        let failed = control
+            .join()
+            .expect("control thread did not panic")
+            .expect_err("wedged startup must fail");
+        assert!(
+            failed.sticky_fault,
+            "startup refusing to unwind within join_timeout must escalate to sticky_fault"
+        );
+        assert!(failed.engine.is_none());
+        let _ = release_tx.send(());
     }
 
     /// `EpochLoop::retune` must push the full tuned `EngineConfig` (including
