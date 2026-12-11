@@ -64,6 +64,9 @@ impl ops::Packages for NoopPackages {
 struct ShutdownRunner {
     functions: Vec<String>,
     graphs: Graphs,
+    /// Optional barrier synchronized inside `Runner::warm`, modeling cross-host lazy P2P setup
+    /// during foreground capture (such as 8-rank Ulysses `start_gather_rows`).
+    warm_barrier: Option<Arc<Barrier>>,
     /// Optional `(entered_tx, unblock_rx)` gate pausing `execute` inside a simulated collective.
     collective_gate: Option<(Sender<()>, Receiver<()>)>,
     /// Optional collective retirement barrier shared across leader & peer workers.
@@ -95,10 +98,16 @@ impl ShutdownRunner {
         Self {
             functions: vec!["decode".to_owned()],
             graphs: Graphs::meta(kernels, 0),
+            warm_barrier: None,
             collective_gate,
             retire_barrier,
             on_retire,
         }
+    }
+
+    fn with_warm_barrier(mut self, barrier: Arc<Barrier>) -> Self {
+        self.warm_barrier = Some(barrier);
+        self
     }
 }
 
@@ -134,6 +143,13 @@ impl Runner for ShutdownRunner {
             graphs,
             Arc::new(NoopPackages),
         )))
+    }
+
+    fn warm(&mut self) -> WorkerResult<()> {
+        if let Some(barrier) = &self.warm_barrier {
+            barrier.wait();
+        }
+        Ok(())
     }
 
     fn prepare_inputs(
@@ -1197,4 +1213,148 @@ fn multi_host_active_traffic_asymmetric_close_aborts_both_sides() {
         peer_pending_b.wait(),
         crate::worker::completion::Status::Cancelled
     ));
+}
+
+#[test]
+fn multi_host_startup_warms_concurrently_before_route_stage_cold_install_handshake() {
+    use crate::executor::messages::{FromPeer, MainProcessResponse};
+    use crate::executor::peers::session as recv_session;
+    use crate::process::topology::start::peer::warm_up;
+    use crate::runner::buckets::WarmupProfile;
+    use storage::runtime::{Open, Opened, VERSIONS};
+
+    let (leader_conn, mut peer_conn) = tcp_pair();
+    let leader_liveness = Liveness::new(Arc::new(|| {}));
+    let peer_liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(1, leader_conn, Arc::clone(&leader_liveness)).expect("remote");
+
+    let open = Open {
+        oldest: VERSIONS.newest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: Vec::new(),
+        trajectory: 0,
+        groups: Vec::new(),
+        schedulers: Vec::new(),
+    };
+    let opened = Opened {
+        version: Some(VERSIONS.newest()),
+        regions: Vec::new(),
+        registers: Vec::new(),
+        segments: Vec::new(),
+        limits: Vec::new(),
+        session: 0,
+        transports: Vec::new(),
+    };
+    let pending_placed = remote.session(&open, &opened).expect("send session");
+
+    // Cross-host collective barrier inside `Runner::warm()`, mirroring 8-rank Ulysses
+    // `start_gather_rows` lazy P2P setup during `MediaRunner::warm_buckets`: neither host can
+    // finish `warm_up` unless the other host enters `warm_up` concurrently.
+    let warm_barrier = Arc::new(Barrier::new(2));
+    let peer_warm_barrier = Arc::clone(&warm_barrier);
+    let (peer_done_tx, peer_done_rx) = crossbeam_channel::bounded::<(Arc<Worker>, Upstream)>(1);
+
+    let peer_thread = std::thread::spawn(move || {
+        let (id, _, _) = recv_session(&mut peer_conn, None).expect("peer receives session");
+        let kernels = Arc::new(crate::modules::kernels::meta_generation(FIRST_GENERATION));
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_runner = ShutdownRunner::new(Arc::clone(&kernels), None, None, None)
+            .with_warm_barrier(peer_warm_barrier);
+        let peer_worker = Arc::new(
+            Worker::spawn(
+                None,
+                vec![Box::new(peer_runner)],
+                kernels,
+                PageTable::new(GROUP, &[(0, 1024)], &[0]),
+                Arc::clone(&peer_wm),
+                0,
+            )
+            .expect("peer worker"),
+        );
+        warm_up(std::slice::from_ref(&peer_worker), WarmupProfile::Cold)
+            .expect("peer warm_up completes concurrently with leader");
+
+        let peer_route = Arc::new(
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new())
+                .expect("peer route"),
+        );
+        peer_conn
+            .deliver(&FromPeer {
+                id,
+                response: MainProcessResponse::Placed {
+                    endpoint: String::new(),
+                    created: Vec::new(),
+                    places: Vec::new(),
+                    capacities: Vec::new(),
+                },
+            })
+            .expect("peer delivers Placed");
+        let upstream =
+            Upstream::serve_jobs(peer_conn, peer_route, peer_liveness).expect("peer upstream");
+        let _ = peer_done_tx.send((peer_worker, upstream));
+    });
+
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(FIRST_GENERATION));
+    let leader_wm = Watermark::new(GROUP, 2, Vec::new());
+    let leader_runner =
+        ShutdownRunner::new(Arc::clone(&kernels), None, None, None).with_warm_barrier(warm_barrier);
+    let leader_worker = Arc::new(
+        Worker::spawn(
+            None,
+            vec![Box::new(leader_runner)],
+            kernels,
+            PageTable::new(GROUP, &[(0, 1024)], &[0]),
+            Arc::clone(&leader_wm),
+            0,
+        )
+        .expect("leader worker"),
+    );
+
+    // Leader enters `warm_up` BEFORE constructing `Route` (which sends `StageColdInstall`), so
+    // both hosts meet at `warm_barrier` without AB-BA deadlocking on `Upstream::serve`.
+    let (warmed_tx, warmed_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+    let leader_worker_for_warm = Arc::clone(&leader_worker);
+    let warm_thread = std::thread::spawn(move || {
+        let _ = warmed_tx.send(warm_up(
+            std::slice::from_ref(&leader_worker_for_warm),
+            WarmupProfile::Cold,
+        ));
+    });
+    warmed_rx
+        .recv_timeout(LONG)
+        .expect("concurrent leader+peer warm_up must not AB-BA deadlock on StageColdInstall")
+        .expect("leader warm_up succeeds");
+    warm_thread.join().expect("warm thread");
+
+    let (_never_tx, cancel_rx) = crossbeam_channel::bounded::<()>(0);
+    let placed = super::placed_all(&[(1, pending_placed)], &cancel_rx).expect("placed_all");
+    assert_eq!(placed.len(), 1);
+
+    // Now that peer replied `Placed` and started `Upstream::serve`, `Route::new` completes
+    // `StageColdInstall` cleanly and can dispatch a real cross-host batch.
+    let route = Route::new(
+        vec![leader_wm],
+        vec![Arc::clone(&leader_worker)],
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    )
+    .expect("Route::new completes StageColdInstall after placed_all");
+
+    let status = route.submit(decode_batch(1)).expect("submit batch").wait();
+    assert!(
+        matches!(status, crate::worker::completion::Status::Success(_)),
+        "post-startup cross-host batch failed: {status:?}"
+    );
+
+    let (peer_worker, upstream) = peer_done_rx.recv_timeout(LONG).expect("peer finished");
+    peer_thread.join().expect("peer thread");
+    drop(route);
+    remote.close();
+    drop(upstream);
+    for worker in [leader_worker, peer_worker] {
+        worker.close_queue();
+        drop(worker);
+    }
 }

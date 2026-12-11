@@ -594,6 +594,20 @@ impl Scheduler {
         true
     }
 
+    /// Advances or completes active cross-layout prefix seeding after a seed owner's
+    /// `Request::Attach` failed and was removed from `self.handoff.imports`.
+    pub(in crate::scheduler) fn advance_prefix_seed_after_attach_failure(&mut self) {
+        if !matches!(
+            self.handoff.prefix_seed.as_ref().map(|s| &s.state),
+            Some(PrefixSeedState::Active { .. })
+        ) {
+            return;
+        }
+        self.poll_prefix_seed_hashing();
+        self.advance_prefix_seed_phase2();
+        self.finish_prefix_seed_if_done();
+    }
+
     /// Phase 1 -> Phase 2 barrier: submits `Request::Commit { after: [] }` once EVERY sibling
     /// `seed_owner`'s `Request::Import` has finished AND the overlapped target-rooted trie commit
     /// plan is ready, guaranteeing `BufferPool::has_inflight_import_reuse` is false across

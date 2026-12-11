@@ -1338,27 +1338,28 @@ impl Scheduler {
                 .filter(|(_, id)| !moving.contains(id))
                 .collect();
             let groups = split(groups);
-            let number = |group: u32| groups.iter().position(|(_, id)| *id == group);
-            // The ready requests at their positions, then the preempted ones and the contending
-            // arrivals after them, holding no group: each waits to be admitted (again), and the
+            // The ready requests carrying their actual home group IDs (even when that group is
+            // currently busy and absent from `groups`, so schedules never misclassify a running
+            // request as a waiting arrival), then the preempted ones and the contending arrivals
+            // after them, holding no group (`None`): each waits to be admitted (again), and the
             // schedule names it as it names any waiting request.
             let ready = requests.len();
             let views: Vec<View> = requests
                 .iter()
-                .map(|(_, id)| View::new(*id, homes.get(id).and_then(|home| number(*home))))
+                .map(|(_, id)| View::new(*id, homes.get(id).map(|&home| home as usize)))
                 .chain(preempted.iter().map(|&id| View::new(id, None)))
                 .chain(arrivals.iter().map(|&id| View::new(id, None)))
                 .collect();
             let lent: Vec<Group> = groups
                 .iter()
-                .enumerate()
-                .map(|(position, (_, id))| {
+                .map(|(_, id)| {
+                    let group_id = *id as usize;
                     let running = requests
                         .iter()
                         .filter(|(_, request)| homes.get(request) == Some(id))
-                        .map(|(_, request)| View::new(*request, Some(position)))
+                        .map(|(_, request)| View::new(*request, Some(group_id)))
                         .collect();
-                    Group::new(position, frees.get(id).copied().unwrap_or(0), running)
+                    Group::new(group_id, frees.get(id).copied().unwrap_or(0), running)
                 })
                 .collect();
             match schedule.pick(views, lent, budget) {
@@ -1440,24 +1441,40 @@ impl Scheduler {
             self.enter_named(entering);
         }
 
-        // A request the decision reserved positions for (or admitted) made progress; one it
-        // passed over keeps the instant since which every decision has.
+        // A request the decision reserved positions for (or admitted) made progress; one whose
+        // home group was offered in this decision and that the decision passed over keeps the
+        // instant since which every eligible decision has. A ready request whose home group was
+        // busy (absent from `groups`) could not be scheduled on its home group in this step and
+        // must neither start a starvation clock nor trip `Fault::Stalled`.
         let now = self.clock.now();
         for (id, reached_before) in before {
             if reached(&self.serving, id) != reached_before {
                 self.requests.mark_record_dirty(id);
                 self.requests.passed_over.remove(&id);
-            } else {
+            } else if homes.get(&id).is_some_and(|home| groups.contains(home)) {
                 self.requests.passed_over.entry(id).or_insert(now);
             }
         }
-        self.judge_starvation(now);
+        self.judge_starvation(now, &groups);
         for (request, group) in moves {
-            if self
+            let to = group as usize;
+            if to >= self.groups.len() {
+                continue;
+            }
+            let can_move = self
                 .requests
                 .get(&request)
-                .is_some_and(|entry| !entry.handoff.moving && entry.handoff.lent.is_none())
-            {
+                .filter(|entry| !entry.handoff.moving && entry.handoff.lent.is_none())
+                .is_some_and(|entry| {
+                    let has_follower = entry.owner.is_some_and(|(from, _)| {
+                        self.handoff
+                            .follower_owner_for(None, self.handoff.session, from.0)
+                            .and_then(|follower| self.handoff.imports.get(&follower))
+                            .is_some_and(|f| f.home == to)
+                    });
+                    has_follower || self.group_slot_demand(to) < self.slots(to)
+                });
+            if can_move {
                 self.take(Input::MoveGroup { request, group });
                 self.perform();
             }
@@ -1466,11 +1483,11 @@ impl Scheduler {
     }
 
     /// The starvation bound (`starvation_timeout`): a ready request every decision has passed
-    /// over, while a group had room, for longer than the bound is the serving schedule's fault
-    /// (`Fault::Stalled`): a schedule on trial rolls back, and a committed one is unregistered, so
-    /// that the schedule it covered (the built-in `arrival`) decides from the next step. Every
-    /// request's clock starts over under it.
-    fn judge_starvation(&mut self, now: Instant) {
+    /// over, while its home group had room, for longer than the bound is the serving schedule's
+    /// fault (`Fault::Stalled`): a schedule on trial rolls back, and a committed one is
+    /// unregistered, so that the schedule it covered (the built-in `arrival`) decides from the
+    /// next step. Every request's clock starts over under it.
+    fn judge_starvation(&mut self, now: Instant, groups: &[u32]) {
         let Some(timeout) = self
             .policy
             .config
@@ -1483,7 +1500,15 @@ impl Scheduler {
             .requests
             .passed_over
             .iter()
-            .filter(|(_, since)| now.saturating_duration_since(**since) > timeout)
+            .filter(|(id, since)| {
+                let home_lent = self
+                    .requests
+                    .homes
+                    .get(id)
+                    .and_then(|&home| u32::try_from(home).ok())
+                    .is_none_or(|home| groups.contains(&home));
+                home_lent && now.saturating_duration_since(**since) > timeout
+            })
             .map(|(id, _)| *id)
             .min_by_key(|id| id.0);
         if let Some(id) = starved {

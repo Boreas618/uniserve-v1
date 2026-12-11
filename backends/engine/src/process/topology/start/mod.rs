@@ -84,10 +84,10 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 use super::binding::{Target as LoadTarget, WeightBinding};
 use super::ranks::{
     Backing, ModelRunner, Place, Placing, beside, bind, capacities, group_numbers, layout,
-    load_ranks_with_hook, open_ranks_with, served, spawn_with, standby,
+    load_ranks_with_hook, open_ranks_with, served, spawn_workers, standby,
 };
 use super::shapes::{lowered, step_budget};
-use crate::executor::{Executor, WorkerExecutor};
+use crate::executor::{Executor, Route, WorkerExecutor};
 use crate::process::updates::epoch;
 use crate::scheduler::ceilings;
 use crate::scheduler::{Message, Output, Scheduler};
@@ -884,11 +884,11 @@ pub(crate) fn start(
         bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);
-        let (route, workers) = spawn_with(
+        let (watermarks, workers) = spawn_workers(
             &mut ranks,
             (&open, &opened),
             &registers,
-            remotes.clone(),
+            &remotes,
             markers.clone(),
             Arc::clone(&nvtx_ranges),
         )?;
@@ -897,8 +897,12 @@ pub(crate) fn start(
         let closing = crate::worker::Closing::new(&workers);
 
         // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
-        // collectives together. Both head and peers derive the exact same foreground warmup profile
-        // from `launch.predecessor`.
+        // collectives together (including cross-host lazy P2P setup during capture, such as
+        // 8-rank Ulysses `start_gather_rows`). `Route::new` sends `StageColdInstall` to each peer's
+        // `Upstream::serve`, which starts only after the peer's own `warm_up` and `Placed` reply,
+        // so constructing `Route` before `warm_up` would serialize or AB-BA deadlock multi-host
+        // startup. Both head and peers derive the exact same foreground warmup profile from
+        // `launch.predecessor`.
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
 
@@ -922,6 +926,12 @@ pub(crate) fn start(
             }
             stated_by_peers.extend(capacities);
         }
+
+        // Every peer has finished `warm_up`, replied `Placed`, and is entering `Upstream::serve`;
+        // now construct `Route` so its `StageColdInstall` handshake completes against live peer
+        // upstream loops before any batch or cold capture can be submitted.
+        let route = Arc::new(Route::new(watermarks, workers.clone(), remotes.clone())?);
+
         for (region, segments) in &created {
             head.grant(region, segments)?;
         }

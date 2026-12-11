@@ -581,8 +581,12 @@ class Deployments:
 # whose fields follow the message, the status (Rust's `ExitStatus` display,
 # which holds spaces) before the reason, which is the line's last field and
 # may be empty.
+# Structured tracing fields follow `status=` as ` <name>=...` (currently
+# `retire_reason=... reason=...`, previously `reason=...`). Rust's
+# `ExitStatus` display never contains `=`, so stop at the next structured
+# field or end of line.
 PROCESS_ENDED = re.compile(
-    r"a process ended .*\bstatus=(?P<status>.+?) reason="
+    r"a process ended .*\bstatus=(?P<status>[^=]+?)(?= [a-z_]+=|$)"
 )
 
 # The status of a process that exited normally.
