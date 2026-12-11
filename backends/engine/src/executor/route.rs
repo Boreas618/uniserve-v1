@@ -290,15 +290,23 @@ struct BatchBarrierState {
 
 impl BatchBarrier {
     fn new(group: GroupId, sequence: u64, parties: usize) -> Arc<Self> {
-        Arc::new(Self {
-            group,
-            sequence,
-            gate: PrepareGate::new(),
-            state: Mutex::new(BatchBarrierState {
-                remaining: parties,
-                dispatched: Vec::new(),
-                decision: None,
-            }),
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_barrier = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(barrier) = weak_barrier.upgrade() {
+                    barrier.abort(reason);
+                }
+            });
+            Self {
+                group,
+                sequence,
+                gate,
+                state: Mutex::new(BatchBarrierState {
+                    remaining: parties,
+                    dispatched: Vec::new(),
+                    decision: None,
+                }),
+            }
         })
     }
 
@@ -317,39 +325,41 @@ impl BatchBarrier {
         }
     }
 
-    fn report_ok(&self) {
+    /// Linearizes the terminal decision on `self.gate` (the single source of truth shared with
+    /// local workers and `Queue::{wait_prepare, begin_close}`), commits that winning decision to
+    /// `self.state`, and broadcasts `ReleaseBatch` to every dispatched remote peer without ever
+    /// nesting `gate.state` and `self.state`.
+    fn settle(&self, proposed: PrepareOutcome) {
+        let (winning, _) = self.gate.settle(proposed);
         let release = {
+            let mut state = lock(&self.state);
+            if state.decision.is_some() {
+                return;
+            }
+            state.decision = Some(winning.clone());
+            std::mem::take(&mut state.dispatched)
+        };
+        for link in release {
+            self.send_release(&link, &winning);
+        }
+    }
+
+    fn report_ok(&self) {
+        let ready = {
             let mut state = lock(&self.state);
             if state.decision.is_some() {
                 return;
             }
             state.remaining = state.remaining.saturating_sub(1);
-            if state.remaining > 0 {
-                return;
-            }
-            state.decision = Some(PrepareOutcome::Proceed);
-            std::mem::take(&mut state.dispatched)
+            state.remaining == 0
         };
-        self.gate.proceed();
-        for link in release {
-            self.send_release(&link, &PrepareOutcome::Proceed);
+        if ready {
+            self.settle(PrepareOutcome::Proceed);
         }
     }
 
     fn abort(&self, reason: String) {
-        let outcome = PrepareOutcome::Abort(reason);
-        let release = {
-            let mut state = lock(&self.state);
-            if state.decision.is_some() {
-                return;
-            }
-            state.decision = Some(outcome.clone());
-            std::mem::take(&mut state.dispatched)
-        };
-        self.gate.decide(outcome.clone());
-        for link in release {
-            self.send_release(&link, &outcome);
-        }
+        self.settle(PrepareOutcome::Abort(reason));
     }
 
     fn send_release(&self, link: &Remote, outcome: &PrepareOutcome) {
@@ -382,18 +392,25 @@ impl HostPrepare {
     fn new(
         prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
         sequence: u64,
-        gate: Arc<PrepareGate>,
         parties: usize,
         on_prepared: PrepareCallback,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            prepared,
-            sequence,
-            gate,
-            state: Mutex::new(HostPrepareState {
-                remaining: parties,
-                on_prepared: Some(on_prepared),
-            }),
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_peer = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(peer) = weak_peer.upgrade() {
+                    peer.abort(reason);
+                }
+            });
+            Self {
+                prepared,
+                sequence,
+                gate,
+                state: Mutex::new(HostPrepareState {
+                    remaining: parties,
+                    on_prepared: Some(on_prepared),
+                }),
+            }
         })
     }
 
@@ -409,7 +426,17 @@ impl HostPrepare {
             }
             state.on_prepared.take()
         };
-        if let Some(callback) = callback {
+        let Some(callback) = callback else {
+            return;
+        };
+        // Re-check `self.gate` after claiming `on_prepared`: if a sibling local worker's
+        // `Queue::{wait_prepare, begin_close}` already aborted the gate before `on_abort`
+        // reached `HostPrepare::abort`, report `ok: false` so the scheduler node never releases
+        // remote hosts into a collective while a local peer worker already exited.
+        if let Some(reason) = self.gate.abort_reason() {
+            lock(&self.prepared).remove(&self.sequence);
+            callback(false, Some(reason));
+        } else {
             callback(true, None);
         }
     }
@@ -1286,15 +1313,14 @@ impl Group {
         // Peer-node Phase-1 aggregator when executing a coordinated batch from the scheduler node.
         let peer_aggregator = match peer_prepare {
             Some(on_prepared) if running_count > 0 && !crate::worker::empty(&batch) => {
-                let gate = PrepareGate::new();
-                lock(&self.prepared).insert(sequence, Arc::clone(&gate));
-                Some(HostPrepare::new(
+                let peer = HostPrepare::new(
                     Arc::clone(&self.prepared),
                     sequence,
-                    gate,
                     running_count,
                     on_prepared,
-                ))
+                );
+                lock(&self.prepared).insert(sequence, Arc::clone(&peer.gate));
+                Some(peer)
             }
             Some(on_prepared) => {
                 // No local worker executes a collective for this batch (all pass or empty);

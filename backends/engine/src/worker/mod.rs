@@ -470,31 +470,81 @@ pub(crate) enum PrepareOutcome {
     Abort(String),
 }
 
+/// Callback invoked at most once (outside [`PrepareGate`]'s mutex) when a gate transitions from
+/// undecided to [`PrepareOutcome::Abort`].
+type PrepareAbortHook = Box<dyn FnOnce(String) + Send>;
+
+#[derive(Default)]
+struct PrepareGateState {
+    decision: Option<PrepareOutcome>,
+    on_abort: Option<PrepareAbortHook>,
+}
+
 /// One-shot decision gate awaited by workers of a cross-host coordinated batch after completing
 /// Phase-1 preparation (`write_tables` + [`Runner::prepare_batch`]) and before launching any
 /// cross-rank collective.
 #[derive(Default)]
 pub(crate) struct PrepareGate {
-    decision: Mutex<Option<PrepareOutcome>>,
+    state: Mutex<PrepareGateState>,
     ready: Condvar,
 }
 
 impl PrepareGate {
     /// Creates an undecided prepare gate.
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Creates an undecided prepare gate that invokes `on_abort` outside its lock if the gate
+    /// settles on [`PrepareOutcome::Abort`].
+    ///
+    /// Coordinators (`BatchBarrier`, `HostPrepare`) install a `Weak`-backed abort hook so a local
+    /// `Queue::{wait_prepare, begin_close}` aborting the gate immediately propagates the abort to
+    /// remote peers or the scheduler node instead of leaving the barrier undecided.
+    pub(crate) fn with_on_abort(on_abort: impl FnOnce(String) + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PrepareGateState {
+                decision: None,
+                on_abort: Some(Box::new(on_abort)),
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    /// Atomically settles the gate with `outcome` if undecided, returning the winning terminal
+    /// [`PrepareOutcome`] and whether this call was the one that settled it.
+    ///
+    /// Any installed `on_abort` hook is dropped on `Proceed` and invoked outside the lock on
+    /// `Abort`, preventing lock nesting or reference cycles.
+    pub(crate) fn settle(&self, outcome: PrepareOutcome) -> (PrepareOutcome, bool) {
+        let (winning, settled, abort_hook) = {
+            let mut state = service::lock(&self.state);
+            if let Some(existing) = state.decision.as_ref() {
+                return (existing.clone(), false);
+            }
+            let hook = state.on_abort.take();
+            state.decision = Some(outcome.clone());
+            self.ready.notify_all();
+            let abort_hook = match &outcome {
+                PrepareOutcome::Proceed => {
+                    drop(hook);
+                    None
+                }
+                PrepareOutcome::Abort(reason) => hook.map(|cb| (cb, reason.clone())),
+            };
+            (outcome, true, abort_hook)
+        };
+        if let Some((cb, reason)) = abort_hook {
+            cb(reason);
+        }
+        (winning, settled)
     }
 
     /// Records the first terminal decision and wakes every waiting worker. Returns `true` if this
     /// call settled the gate, or `false` if a decision was already recorded.
     pub(crate) fn decide(&self, outcome: PrepareOutcome) -> bool {
-        let mut decision = service::lock(&self.decision);
-        if decision.is_some() {
-            return false;
-        }
-        *decision = Some(outcome);
-        self.ready.notify_all();
-        true
+        self.settle(outcome).1
     }
 
     /// Releases all waiting workers to proceed into collective execution.
@@ -507,16 +557,25 @@ impl PrepareGate {
         self.decide(PrepareOutcome::Abort(reason.into()))
     }
 
+    /// Returns the recorded abort reason if this gate has already settled on
+    /// [`PrepareOutcome::Abort`].
+    pub(crate) fn abort_reason(&self) -> Option<String> {
+        match service::lock(&self.state).decision.as_ref() {
+            Some(PrepareOutcome::Abort(reason)) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
     /// Blocks until the gate is decided and returns the terminal [`PrepareOutcome`].
     pub(crate) fn wait(&self) -> PrepareOutcome {
-        let mut decision = service::lock(&self.decision);
+        let mut state = service::lock(&self.state);
         loop {
-            if let Some(outcome) = decision.as_ref() {
+            if let Some(outcome) = state.decision.as_ref() {
                 return outcome.clone();
             }
-            decision = self
+            state = self
                 .ready
-                .wait(decision)
+                .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
@@ -1128,6 +1187,13 @@ impl Worker {
     /// `Thread::retire()`.
     pub(crate) fn finish_close_queue(&self) {
         self.queue.finish_close();
+    }
+
+    /// Blocks until the worker thread has registered its active cross-host prepare gate inside
+    /// `Queue::wait_prepare` (or the queue closes).
+    #[cfg(test)]
+    pub(crate) fn wait_until_waiting_prepare(&self) {
+        self.queue.wait_until_waiting_prepare();
     }
 
     /// Closes the worker's queue in one step so its thread exits after draining queued work,

@@ -534,6 +534,8 @@ impl Queue {
                 return gate.wait();
             }
             state.waiting_prepare = Some(Arc::clone(gate));
+            #[cfg(test)]
+            self.ready.notify_all();
         }
         struct ClearOnDrop<'a> {
             state: &'a Mutex<State>,
@@ -545,6 +547,16 @@ impl Queue {
         }
         let _clear = ClearOnDrop { state: &self.state };
         gate.wait()
+    }
+
+    /// Blocks until the worker thread has registered a prepare gate inside [`Self::wait_prepare`]
+    /// or the queue begins closing.
+    #[cfg(test)]
+    pub(crate) fn wait_until_waiting_prepare(&self) {
+        let mut state = lock(&self.state);
+        while state.waiting_prepare.is_none() && !state.closing && !state.closed {
+            state = service::wait(&self.ready, state);
+        }
     }
 
     /// Phase 1 of queue shutdown: marks the queue closing (refusing further submissions),

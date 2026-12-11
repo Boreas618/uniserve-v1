@@ -1432,6 +1432,7 @@ fn worker_begin_close_wakes_worker_blocked_in_prepare_barrier() {
     prepared_rx
         .recv_timeout(LONG)
         .expect("worker completed prepare_batch and entered barrier wait");
+    worker.wait_until_waiting_prepare();
 
     // `begin_close_queue` must immediately abort the active prepare gate so the worker wakes,
     // calls `abort_prepared`, and finishes without deadlocking.
@@ -1445,4 +1446,181 @@ fn worker_begin_close_wakes_worker_blocked_in_prepare_barrier() {
     assert_eq!(counters.aborted_count.load(Ordering::Acquire), 1);
 
     worker.finish_close_queue();
+}
+
+/// Regression for scheduler-node split-brain: if a local worker already reported `prepare_batch`
+/// success and entered `Queue::wait_prepare` on `BatchBarrier.gate`, and then `begin_close_queue`
+/// aborts the local worker before the remote peer finishes `prepare_batch`, `BatchBarrier` must
+/// propagate `ReleaseBatch { proceed: false }` so the peer never enters collective `execute` solo.
+#[test]
+fn cross_host_begin_close_after_local_report_prepared_aborts_remote_peer_never_proceeds() {
+    use std::sync::atomic::Ordering;
+
+    let (peer_in_prepare_tx, peer_in_prepare_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_release_tx, peer_release_rx) = crossbeam_channel::bounded::<()>(1);
+    let (local_aborted_tx, local_aborted_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_aborted_tx, peer_aborted_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let local = ProbeCounters {
+        on_abort_hook: Some(Arc::new(move || {
+            let _ = local_aborted_tx.send(());
+        })),
+        ..ProbeCounters::default()
+    };
+    let peer = ProbeCounters {
+        on_prepared_hook: Some(Arc::new(move || {
+            let _ = peer_in_prepare_tx.send(());
+            let _ = peer_release_rx.recv();
+        })),
+        on_abort_hook: Some(Arc::new(move || {
+            let _ = peer_aborted_tx.send(());
+        })),
+        ..ProbeCounters::default()
+    };
+
+    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+    let peer_worker = spawn_probe_worker_with(Arc::clone(&peer_wm), 0, &peer);
+    let (remote, upstream, _peer_route) = connect_peer(1, 26, peer_wm, vec![peer_worker]);
+
+    let head_wm = Watermark::new(GROUP, 2, Vec::new());
+    let local_worker = spawn_probe_worker_with(Arc::clone(&head_wm), 0, &local);
+    let head_route = Arc::new(
+        Route::new(
+            vec![head_wm],
+            vec![Arc::clone(&local_worker)],
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+
+    let submission = head_route.submit(decode(1, 1)).expect("submit batch 1");
+    peer_in_prepare_rx
+        .recv_timeout(LONG)
+        .expect("peer entered prepare_batch");
+    local_worker.wait_until_waiting_prepare();
+
+    // Abort the local worker's gate after it already reported prepared; `BatchBarrier` must
+    // linearize `Abort` and transmit `ReleaseBatch { proceed: false }` to the peer instead of
+    // releasing the peer when its `BatchPrepared { ok: true }` arrives afterwards.
+    let report = local_worker.begin_close_queue();
+    assert!(report.in_flight);
+    local_aborted_rx
+        .recv_timeout(LONG)
+        .expect("local worker aborted after begin_close_queue");
+
+    let _ = peer_release_tx.send(());
+    peer_aborted_rx
+        .recv_timeout(LONG)
+        .expect("remote peer must abort via ReleaseBatch instead of entering collective solo");
+
+    let status = submission
+        .wait_timeout(LONG)
+        .expect("submission must fail after prepare gate abort");
+    assert!(matches!(status, Status::Failed(_)), "got {status:?}");
+    assert_eq!(local.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(local.aborted_count.load(Ordering::Acquire), 1);
+    assert_eq!(peer.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(peer.aborted_count.load(Ordering::Acquire), 1);
+
+    local_worker.finish_close_queue();
+    remote.close();
+    upstream.close();
+}
+
+/// Regression for peer-host multi-rank split-brain: if peer rank 0 already finished `prepare_batch`
+/// and entered `Queue::wait_prepare` on `HostPrepare.gate`, and then `begin_close_queue` aborts
+/// peer rank 0 before peer rank 1 finishes `prepare_batch`, `HostPrepare` must immediately report
+/// `BatchPrepared { ok: false }` to the scheduler node so neither the head host nor peer rank 1
+/// ever enters collective `execute`.
+#[test]
+fn cross_host_peer_multi_rank_begin_close_after_rank0_prepared_aborts_head_never_proceeds() {
+    use std::sync::atomic::Ordering;
+
+    let (peer_r1_in_prepare_tx, peer_r1_in_prepare_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_r1_release_tx, peer_r1_release_rx) = crossbeam_channel::bounded::<()>(1);
+    let (head_aborted_tx, head_aborted_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_r0_aborted_tx, peer_r0_aborted_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_r1_aborted_tx, peer_r1_aborted_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let head = ProbeCounters {
+        on_abort_hook: Some(Arc::new(move || {
+            let _ = head_aborted_tx.send(());
+        })),
+        ..ProbeCounters::default()
+    };
+    let peer_r0 = ProbeCounters {
+        on_abort_hook: Some(Arc::new(move || {
+            let _ = peer_r0_aborted_tx.send(());
+        })),
+        ..ProbeCounters::default()
+    };
+    let peer_r1 = ProbeCounters {
+        on_prepared_hook: Some(Arc::new(move || {
+            let _ = peer_r1_in_prepare_tx.send(());
+            let _ = peer_r1_release_rx.recv();
+        })),
+        on_abort_hook: Some(Arc::new(move || {
+            let _ = peer_r1_aborted_tx.send(());
+        })),
+        ..ProbeCounters::default()
+    };
+
+    let peer_wm = Watermark::new(GROUP, 2, Vec::new());
+    let peer_worker_0 = spawn_probe_worker_with(Arc::clone(&peer_wm), 0, &peer_r0);
+    let peer_worker_1 = spawn_probe_worker_with(Arc::clone(&peer_wm), 1, &peer_r1);
+    let (remote, upstream, _peer_route) = connect_peer(
+        1,
+        27,
+        peer_wm,
+        vec![Arc::clone(&peer_worker_0), Arc::clone(&peer_worker_1)],
+    );
+
+    let head_wm = Watermark::new(GROUP, 2, Vec::new());
+    let head_worker = spawn_probe_worker_with(Arc::clone(&head_wm), 0, &head);
+    let head_route = Arc::new(
+        Route::new(
+            vec![head_wm],
+            vec![Arc::clone(&head_worker)],
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+
+    let submission = head_route.submit(decode(1, 1)).expect("submit batch 1");
+    peer_r1_in_prepare_rx
+        .recv_timeout(LONG)
+        .expect("peer rank 1 entered prepare_batch");
+    head_worker.wait_until_waiting_prepare();
+    peer_worker_0.wait_until_waiting_prepare();
+
+    // Abort peer rank 0 after it already reported prepared to `HostPrepare`; `HostPrepare` must
+    // report `BatchPrepared { ok: false }` immediately and abort the scheduler host + peer rank 1.
+    let report = peer_worker_0.begin_close_queue();
+    assert!(report.in_flight);
+    peer_r0_aborted_rx
+        .recv_timeout(LONG)
+        .expect("peer rank 0 aborted after begin_close_queue");
+    head_aborted_rx
+        .recv_timeout(LONG)
+        .expect("scheduler host must abort via BatchPrepared { ok: false }");
+
+    let _ = peer_r1_release_tx.send(());
+    peer_r1_aborted_rx
+        .recv_timeout(LONG)
+        .expect("peer rank 1 must also abort at the shared HostPrepare gate");
+
+    let status = submission
+        .wait_timeout(LONG)
+        .expect("submission must fail after peer prepare abort");
+    assert!(matches!(status, Status::Failed(_)), "got {status:?}");
+    assert_eq!(head.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(head.aborted_count.load(Ordering::Acquire), 1);
+    assert_eq!(peer_r0.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(peer_r0.aborted_count.load(Ordering::Acquire), 1);
+    assert_eq!(peer_r1.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(peer_r1.aborted_count.load(Ordering::Acquire), 1);
+
+    peer_worker_0.finish_close_queue();
+    remote.close();
+    upstream.close();
 }
