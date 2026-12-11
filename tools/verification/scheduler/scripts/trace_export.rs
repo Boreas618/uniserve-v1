@@ -4,7 +4,7 @@ fn json_batches(batches: &[Batch]) -> String {
     let items: Vec<String> = batches
         .iter()
         .map(|b| {
-            let work: Vec<String> = b.work.iter().map(|w| format!("[{},{}]", w.request, w.tokens)).collect();
+            let work: Vec<String> = b.work.iter().map(|w| format!("[{},{}]", w.request.0, w.tokens)).collect();
             format!("[{},[{}]]", b.group, work.join(","))
         })
         .collect();
@@ -17,7 +17,7 @@ fn json_snapshot(s: &Snapshot) -> String {
         .iter()
         .map(|&(id, pending, group, in_flight, idle)| {
             let group = group.map_or("null".to_owned(), |g| g.to_string());
-            format!("[{id},{pending},{group},{in_flight},{idle}]")
+            format!("[{},{pending},{group},{in_flight},{idle}]", id.0)
         })
         .collect();
     let queues: Vec<String> = s
@@ -27,7 +27,7 @@ fn json_snapshot(s: &Snapshot) -> String {
             let batches: Vec<String> = queue
                 .iter()
                 .map(|(step, members)| {
-                    let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+                    let members: Vec<String> = members.iter().map(|m| m.0.to_string()).collect();
                     format!("[{step},[{}]]", members.join(","))
                 })
                 .collect();
@@ -45,8 +45,8 @@ fn json_snapshot(s: &Snapshot) -> String {
 
 fn json_action(action: &Action) -> String {
     match action {
-        Action::Demand(r, p) => format!(r#"{{"name":"Demand","args":[{r},{p}]}}"#),
-        Action::Dropped(r) => format!(r#"{{"name":"Dropped","args":[{r}]}}"#),
+        Action::Demand(r, p) => format!(r#"{{"name":"Demand","args":[{},{p}]}}"#, r.0),
+        Action::Dropped(r) => format!(r#"{{"name":"Dropped","args":[{}]}}"#, r.0),
         Action::Answer(b) => format!(r#"{{"name":"Answer","batches":{}}}"#, json_batches(b)),
         Action::PickRefused(b) => format!(r#"{{"name":"PickRefused","batches":{}}}"#, json_batches(b)),
         Action::Finish(s, g) => format!(r#"{{"name":"Finish","args":[{s},{g}]}}"#),

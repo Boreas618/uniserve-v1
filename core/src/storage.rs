@@ -521,7 +521,7 @@ pub struct TransportCode(pub u8);
 pub(super) const MAX_TRANSPORT_CODE: u8 = 1;
 
 /// Where a copy of a block lies in the buffer pool's memory hierarchy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
@@ -762,7 +762,7 @@ pub type Stamps = Vec<(GroupId, u64)>;
 /// a group's device arena, whose pages the queue pair's allocator places, or a region of the
 /// session layout, whose units a block of the region holds (`offset` is then its first unit
 /// times the region's part bytes). A page grants nothing: it states a place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Page {
@@ -1306,6 +1306,13 @@ impl TryFrom<VersionsWire> for Versions {
         } else {
             Ok(Self::new(wire.oldest, wire.newest))
         }
+    }
+}
+
+impl Page {
+    /// The byte after the page's last.
+    pub const fn end(&self) -> u64 {
+        self.offset + self.bytes
     }
 }
 

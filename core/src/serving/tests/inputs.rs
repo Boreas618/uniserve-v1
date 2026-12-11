@@ -79,7 +79,7 @@ pub(super) fn mapped_prefix(outputs: &[Output]) -> usize {
 #[test]
 fn an_input_reaches_the_step_over_its_rows_and_keys_their_blocks() {
     let mut s = multimodal();
-    let out = arrive_with(&mut s, 1, vec![image(5)]);
+    let out = arrive_with(&mut s, RequestId(1), vec![image(5)]);
     let inputs = out
         .iter()
         .find_map(|output| match output {
@@ -91,7 +91,7 @@ fn an_input_reaches_the_step_over_its_rows_and_keys_their_blocks() {
 
     // The prompt's first chunk stops before the image: its row computes no input.
     let _ = answer_next(&mut s, out, 2);
-    let out = decide(&mut s, &[(1, 2)]);
+    let out = decide(&mut s, &[(RequestId(1), 2)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("launched");
     assert!(launch.rows()[0].encodes.is_empty());
@@ -100,7 +100,7 @@ fn an_input_reaches_the_step_over_its_rows_and_keys_their_blocks() {
     // The rest of the prompt, asked of the model once the first chunk was in flight, reaches the
     // image's rows: its row computes the image.
     let _ = answer_next(&mut s, out, 7);
-    let out = decide(&mut s, &[(1, 7)]);
+    let out = decide(&mut s, &[(RequestId(1), 7)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("launched");
     assert_eq!(launch.rows()[0].base, 2);
@@ -115,11 +115,11 @@ fn an_input_reaches_the_step_over_its_rows_and_keys_their_blocks() {
     }
 
     // The same text with another image shares no block: its first block holds image rows.
-    let out = arrive_with(&mut s, 2, vec![image(6)]);
+    let out = arrive_with(&mut s, RequestId(2), vec![image(6)]);
     assert_eq!(mapped_prefix(&out), 0);
 
     // The same image maps both filled blocks of each context.
-    let out = arrive_with(&mut s, 3, vec![image(5)]);
+    let out = arrive_with(&mut s, RequestId(3), vec![image(5)]);
     assert_eq!(mapped_prefix(&out), 2 * B);
 }
 
@@ -141,9 +141,9 @@ fn an_arrival_whose_inputs_leave_its_prompt_is_refused() {
         ..image(6)
     };
     for (request, inputs) in [
-        (1, vec![empty]),
-        (2, vec![past]),
-        (3, vec![image(5), overlapping]),
+        (RequestId(1), vec![empty]),
+        (RequestId(2), vec![past]),
+        (RequestId(3), vec![image(5), overlapping]),
     ] {
         let out = arrive_with(&mut s, request, inputs);
         assert_eq!(told(&out), vec![(request, &Event::End(End::Refused))]);

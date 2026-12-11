@@ -2,7 +2,7 @@
 use super::*;
 
 pub fn untake(listener: ListenerId) -> Input {
-    Input::Untake(Untaken { listener })
+    Input::Untake(Grant { listener })
 }
 
 pub fn accept(listener: ListenerId, connection: ConnId) -> Input {
@@ -44,15 +44,15 @@ pub fn establish(connection: ConnId) -> Input {
 }
 
 pub fn dial_failed(address: String) -> Input {
-    Input::DialFailed(DialFailure { address })
+    Input::DialFailed(Dial { address })
 }
 
 pub fn exec_finish(exec_count: u64) -> Input {
-    Input::DaemonExecFinish(Finishing { exec_count })
+    Input::DaemonExecFinish(Resumed { exec_count })
 }
 
 pub fn exec_cancel(exec_count: u64) -> Input {
-    Input::DaemonExecCancel(Cancelled { exec_count })
+    Input::DaemonExecCancel(Handover { exec_count })
 }
 
 pub fn grant(listener: ListenerId) -> Output {

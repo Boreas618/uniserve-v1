@@ -333,7 +333,7 @@ pub enum Input {
     /// connection's `Accept` or with `Untake` when it took none.
     Take { listener: ListenerId },
     /// A granted take that took no connection (`Untake(l)`), from [`Grant::untaken`].
-    Untake(Untaken),
+    Untake(Grant),
     /// The exec's first transition (`StopIntake`): no take is granted from here on, so a client
     /// that connects waits in its listener's backlog.
     StopIntake,
@@ -353,7 +353,7 @@ pub enum Input {
     Establish(Establishing),
     /// A dial failed: refused, unreachable or timed out (`DialFailed`), from [`Dial::failed`].
     /// No connection opens.
-    DialFailed(DialFailure),
+    DialFailed(Dial),
     /// OS socket delivered inbound bytes into the daemon's receive buffer (`SocketRead(c, b)`).
     Read {
         connection: ConnId,
@@ -392,22 +392,15 @@ pub enum Input {
     DaemonExecStart,
     /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`),
     /// from [`Resumed::finished`].
-    DaemonExecFinish(Finishing),
+    DaemonExecFinish(Resumed),
     /// An exec whose handover began did not replace this image, which goes on with the machine
     /// it handed over (`DaemonExecCancel`), from [`Handover::failed`]; its intake stays stopped
     /// until `ResumeIntake`.
-    DaemonExecCancel(Cancelled),
+    DaemonExecCancel(Handover),
     /// Engine process crashed or disconnected (`LoseEngine`).
     LoseEngine,
     /// Replacement engine process attached (`RestartEngine`).
     RestartEngine,
-}
-
-/// A granted take's settlement without a connection; only [`Grant::untaken`] makes one.
-#[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-pub struct Untaken {
-    listener: ListenerId,
 }
 
 /// A connection taken under a granted take; only [`Grant::accepted`] makes one.
@@ -423,13 +416,6 @@ pub struct Accepting {
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Establishing {
     connection: ConnId,
-}
-
-/// A dial that failed; only [`Dial::failed`] makes one.
-#[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-pub struct DialFailure {
-    address: String,
 }
 
 /// A handler call that needs more bytes; only [`Call::need_more`] makes one.
@@ -463,20 +449,6 @@ pub struct Written {
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct WriteFailed {
     connection: ConnId,
-}
-
-/// The next image adopted a handover; only [`Resumed::finished`] makes one.
-#[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-pub struct Finishing {
-    exec_count: u64,
-}
-
-/// A handover whose exec did not happen; only [`Handover::failed`] makes one.
-#[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-pub struct Cancelled {
-    exec_count: u64,
 }
 
 /// Every command or observation produced by [`Connections`].
@@ -540,6 +512,7 @@ pub enum Output {
 /// A take of one connection from a listener's backlog; settling it consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Grant {
     listener: ListenerId,
 }
@@ -554,6 +527,7 @@ pub struct Accepted {
 /// A dial the machine asks of the OS backend; settling it consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Dial {
     address: String,
 }
@@ -610,6 +584,7 @@ pub struct Close {
 /// The machine held for an exec's handover; reporting the exec's failure consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Handover {
     exec_count: u64,
 }
@@ -618,6 +593,7 @@ pub struct Handover {
 /// adoption consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Resumed {
     exec_count: u64,
 }
@@ -625,7 +601,7 @@ pub struct Resumed {
 // The specification views of the inputs and outputs whose fields only this module reaches: the
 // public specifications name them through these, so they read the same everywhere.
 
-impl Untaken {
+impl Grant {
     pub closed spec fn spec_listener(&self) -> ListenerId {
         self.listener
     }
@@ -691,13 +667,7 @@ impl WriteFailed {
     }
 }
 
-impl Finishing {
-    pub closed spec fn spec_exec_count(&self) -> u64 {
-        self.exec_count
-    }
-}
-
-impl Cancelled {
+impl Resumed {
     pub closed spec fn spec_exec_count(&self) -> u64 {
         self.exec_count
     }
@@ -1659,9 +1629,7 @@ impl Grant {
 
     /// The OS backend took no connection under this take.
     pub fn untaken(self) -> Input {
-        Input::Untake(Untaken {
-            listener: self.listener,
-        })
+        Input::Untake(self)
     }
 }
 
@@ -1688,9 +1656,7 @@ impl Dial {
 
     /// The dial failed: the peer refused it, it was unreachable, or it timed out.
     pub fn failed(self) -> Input {
-        Input::DialFailed(DialFailure {
-            address: self.address,
-        })
+        Input::DialFailed(self)
     }
 }
 
@@ -1821,9 +1787,7 @@ impl Handover {
 
     /// The exec did not replace this image, which goes on with the machine it handed over.
     pub fn failed(self) -> Input {
-        Input::DaemonExecCancel(Cancelled {
-            exec_count: self.exec_count,
-        })
+        Input::DaemonExecCancel(self)
     }
 }
 
@@ -1835,19 +1799,11 @@ impl Resumed {
 
     /// The next image adopted every descriptor the handover named and goes on with the machine.
     pub fn finished(self) -> Input {
-        Input::DaemonExecFinish(Finishing {
-            exec_count: self.exec_count,
-        })
+        Input::DaemonExecFinish(self)
     }
 }
 
 // What a response states, for the traces that record it; none of these makes one.
-
-impl Untaken {
-    pub fn listener(&self) -> ListenerId {
-        self.listener
-    }
-}
 
 impl Accepting {
     pub fn listener(&self) -> ListenerId {
@@ -1862,12 +1818,6 @@ impl Accepting {
 impl Establishing {
     pub fn connection(&self) -> ConnId {
         self.connection
-    }
-}
-
-impl DialFailure {
-    pub fn address(&self) -> &str {
-        &self.address
     }
 }
 
@@ -1912,18 +1862,6 @@ impl Written {
 impl WriteFailed {
     pub fn connection(&self) -> ConnId {
         self.connection
-    }
-}
-
-impl Finishing {
-    pub fn exec_count(&self) -> u64 {
-        self.exec_count
-    }
-}
-
-impl Cancelled {
-    pub fn exec_count(&self) -> u64 {
-        self.exec_count
     }
 }
 

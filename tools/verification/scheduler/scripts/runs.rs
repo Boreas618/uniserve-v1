@@ -76,14 +76,16 @@ impl Run {
         self.events.push(Event { action, pre, post, outputs });
     }
 
-    fn demand(&mut self, request: RequestId, pending: u32) {
+    fn demand(&mut self, request: u64, pending: u32) {
+        let request = RequestId(request);
         self.record(
             |s| s.take(Input::Demand { request, pending }),
             |_, _, _| Action::Demand(request, pending),
         );
     }
 
-    fn drop(&mut self, request: RequestId) {
+    fn drop(&mut self, request: u64) {
+        let request = RequestId(request);
         self.record(|s| s.take(Input::Dropped { request }), |_, _, _| Action::Dropped(request));
     }
 
@@ -94,12 +96,15 @@ impl Run {
     /// Puts the step `batches` to the decision, `(group, [(request, tokens)])` each, unless the
     /// decision does not lend it; whether it was put. An answer the decision refuses gives a fault
     /// other than `Stalled` and is `PickRefused`; else it is `Answer`.
-    fn decide(&mut self, plan: &[(GroupId, &[(RequestId, u32)])]) -> bool {
+    fn decide(&mut self, plan: &[(GroupId, &[(u64, u32)])]) -> bool {
         let batches: Vec<Batch> = plan
             .iter()
             .map(|&(group, work)| Batch {
                 group,
-                work: work.iter().map(|&(request, tokens)| Work { request, tokens }).collect(),
+                work: work
+                    .iter()
+                    .map(|&(request, tokens)| Work { request: RequestId(request), tokens })
+                    .collect(),
             })
             .collect();
         if !lends(&self.sched, &batches) {

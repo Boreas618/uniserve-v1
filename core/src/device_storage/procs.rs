@@ -1905,7 +1905,7 @@ impl DeviceStorage {
             if doomed {
                 proof {
                     // No tensor lies in a pending allocation: every tensor's storage is retained.
-                    let mem = members_view(self.storages);
+                    let mem = members_view(self.indexes.members);
                     assert forall|x: TensorId| !mem[s].contains(x) by {
                         if mem[s].contains(x) {
                             assert(mem.contains_key(s));

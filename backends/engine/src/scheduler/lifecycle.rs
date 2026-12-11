@@ -29,7 +29,7 @@ pub(super) struct Drain {
     /// Exact fallback deadline when lent requests time out (drives event-loop wakeup).
     pub(super) fallback: Option<Instant>,
     /// Standing lent owners mapped to their `RequestId` forwarded to `Input::LendReturned`.
-    pub(super) lent: HashMap<OwnerId, u64>,
+    pub(super) lent: HashMap<OwnerId, RequestId>,
     /// Whether the drain gives the arenas' memory back.
     pub(super) shrink: bool,
     /// Whether the drain lends running requests to its successor at its deadline.
@@ -498,7 +498,7 @@ impl Scheduler {
                     .prompt
                     .len()
                     .saturating_add(entry.input.max_und_tokens);
-                let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+                let computed = self.serving.view(*id).map_or(0, |view| view.computed);
                 total.saturating_sub(computed).div_ceil(block)
             })
             .sum();

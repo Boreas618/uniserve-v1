@@ -1950,7 +1950,7 @@ impl DeviceStorage {
                 &&& old(self).spec_view().storages[s].owner == _owner
                 &&& old(self).spec_view().storages[s].location == _location
                 &&& old(self).spec_view().storages[s].size <= obs@[k] as nat
-                &&& members_view(old(self).storages)[s].is_empty()
+                &&& members_view(old(self).indexes.members)[s].is_empty()
             },
             old(self).spec_view().storage_bytes(_owner, _location) - _asked_total
                 + seq_u64_sum(obs@, obs@.len() as int) <= u64::MAX,
@@ -1970,7 +1970,7 @@ impl DeviceStorage {
             }),
     {
         let ghost pre = old(self).spec_view();
-        let ghost pre_members = members_view(old(self).storages);
+        let ghost pre_members = members_view(old(self).indexes.members);
         let n = storages.len();
         let ghost obs_total = seq_u64_sum(obs@, n as int);
         let mut granted: Vec<(StorageId, u64)> = Vec::new();
@@ -1996,7 +1996,7 @@ impl DeviceStorage {
                     &&& pre_members[s].is_empty()
                 },
                 pre.storage_bytes(_owner, _location) - _asked_total + obs_total <= u64::MAX,
-                members_view(self.storages) =~= pre_members,
+                members_view(self.indexes.members) =~= pre_members,
                 granted@ == Seq::new(i as nat, |k: int| (storages@[k], obs@[k])),
                 self.spec_view() == (DeviceStorageSpec {
                     storages: granted_storages(pre, holder, storages@, obs@, i as int),
@@ -2137,7 +2137,7 @@ impl DeviceStorage {
         let ghost pre = old(self).spec_view();
         let ghost q0 = self.queued();
         proof {
-            assert forall|k: int| 0 <= k < storages@.len() implies members_view(self.storages)[#[trigger] storages@[k]].is_empty() by {
+            assert forall|k: int| 0 <= k < storages@.len() implies members_view(self.indexes.members)[#[trigger] storages@[k]].is_empty() by {
                 lemma_pending_empty(*self, storages@[k]);
             };
         }

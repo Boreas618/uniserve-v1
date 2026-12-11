@@ -267,7 +267,7 @@ impl Scheduler {
     ) -> Result<ScheduleOutput, usize> {
         let media = rows.iter().position(|row| {
             self.requests
-                .get(&RequestId(row.request))
+                .get(&row.request)
                 .is_some_and(|entry| entry.media.is_some())
         });
         match media {
@@ -291,7 +291,7 @@ impl Scheduler {
         let mut media = Vec::with_capacity(rows.len());
         let mut requests = Vec::with_capacity(rows.len());
         for (position, row) in rows.iter().enumerate() {
-            let request = RequestId(row.request);
+            let request = row.request;
             let stated = self.requests.get(&request).and_then(|entry| {
                 let work = entry.media.as_deref()?;
                 let (owner, _) = entry.owner?;

@@ -1307,22 +1307,23 @@ impl Connections {
             invariant
                 i <= n,
                 n == self.connections@.len(),
-                self.inv(),
+                old(self).inv(),
+                self.outputs.wf(),
                 self.execing == old(self).execing,
                 self.exec_count == old(self).exec_count,
                 self.intake_open == old(self).intake_open,
                 self.taking == old(self).taking,
                 self.dialing == old(self).dialing,
-                self.listeners@ =~= old(self).listeners@,
-                self.connections@ =~= old(self).connections@,
-                self.closed_ranges@ =~= old(self).closed_ranges@,
-                self.ghost_rx_delivered@ =~= old(self).ghost_rx_delivered@,
-                self.ghost_tx_written@ =~= old(self).ghost_tx_written@,
-                self.ghost_closed@ =~= old(self).ghost_closed@,
+                self.listeners == old(self).listeners,
+                self.connections == old(self).connections,
+                self.closed_ranges == old(self).closed_ranges,
+                self.ghost_rx_delivered == old(self).ghost_rx_delivered,
+                self.ghost_tx_written == old(self).ghost_tx_written,
+                self.ghost_closed == old(self).ghost_closed,
                 self.engine_alive == old(self).engine_alive,
                 self.engine_gen == old(self).engine_gen,
                 self.loss_count == old(self).loss_count,
-                self.accept_flight@ =~= old(self).accept_flight@,
+                self.accept_flight == old(self).accept_flight,
                 self.refused == old(self).refused,
                 pre_out_len == old(self).outputs.view().len(),
                 self.outputs.view().len() > pre_out_len,
@@ -1364,7 +1365,7 @@ impl Connections {
                 let bytes = clone_bytes(self.connections[i].1.tx_buf.as_slice());
                 proof {
                     lemma_entries_map_at(self.connections@, i as int);
-                    self.lemma_inv_conn_at(i as int);
+                    old(self).lemma_inv_conn_at(i as int);
                 }
                 self.outputs.push_back(Output::Write(Write {
                     connection: cid,
@@ -1462,7 +1463,7 @@ impl Connections {
                 lemma_entries_dom_index(self.connections@, c);
                 let j = choose|j: int| 0 <= j < self.connections@.len() && self.connections@[j].0 == c;
                 lemma_entries_map_at(self.connections@, j);
-                self.lemma_inv_conn_at(j);
+                old(self).lemma_inv_conn_at(j);
                 assert(self.connections@[j].1.tx_buf@.len() > 0);
             };
         }

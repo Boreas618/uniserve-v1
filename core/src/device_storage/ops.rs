@@ -201,7 +201,7 @@ pub open spec fn derivation_view(d: Option<Derivation>) -> Option<(TensorKey, Se
 }
 
 impl StorageRecord {
-    pub(crate) open spec fn spec_view(&self) -> SpecStorage {
+    pub open spec fn spec_view(&self) -> SpecStorage {
         SpecStorage {
             location: self.location,
             size: self.size as nat,

@@ -126,8 +126,9 @@
 //! A backend that forges the pool's answer to a reservation does not compile:
 //!
 //! ```compile_fail,E0451
+//! use hlse_core::fault::RequestId;
 //! use hlse_core::serving::Grown;
-//! let forged = Grown { request: 1, slot: 0, through: 4, placed: true };
+//! let forged = Grown { request: RequestId(1), slot: 0, through: 4, placed: true };
 //! ```
 //!
 //! Nor does one that answers a question twice:

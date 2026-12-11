@@ -6,6 +6,7 @@ mod support;
 
 use hlse_core::Fault;
 use hlse_core::contexts::{Input, Output};
+use hlse_core::fault::RequestId;
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::key::Key;
 use hlse_core::ledger::Term;
@@ -22,7 +23,7 @@ use support::{
 #[test]
 fn u01_a_step_the_core_refuses_launches_nothing_and_advances_no_progress() {
     let mut machine = serving();
-    let arrived = arrive(&mut machine, 1, &[1, 2, 3]);
+    let arrived = arrive(&mut machine, RequestId(1), &[1, 2, 3]);
     let _ = answer_next(&mut machine, arrived, 3);
     let fresh = RequestView {
         prompt: 3,
@@ -30,31 +31,33 @@ fn u01_a_step_the_core_refuses_launches_nothing_and_advances_no_progress() {
         in_flight: 0,
         generated: 0,
     };
-    assert_eq!(machine.view(1), Some(fresh));
+    assert_eq!(machine.view(RequestId(1)), Some(fresh));
     let candidates = machine.candidates();
 
     // The schedule computes one token more than the model stated: the step is refused.
-    let refused = decide(&mut machine, &[(1, 4)]);
+    let refused = decide(&mut machine, &[(RequestId(1), 4)]);
     assert!(
         matches!(
             refused.as_slice(),
             [ServingOutput::Fault(Fault::BeyondPending {
-                request: 1,
+                request: RequestId(1),
                 ..
             })]
         ),
         "{refused:?}"
     );
     assert!(!machine.deciding());
-    assert_eq!(machine.view(1), Some(fresh));
-    assert_eq!(machine.stated(1), Some(3));
+    assert_eq!(machine.view(RequestId(1)), Some(fresh));
+    assert_eq!(machine.stated(RequestId(1)), Some(3));
     assert_eq!(machine.candidates(), candidates);
 
     // The step the model stated is accepted, placed and launched, and only then in flight.
-    let accepted = decide(&mut machine, &[(1, 3)]);
+    let accepted = decide(&mut machine, &[(RequestId(1), 3)]);
     let mut placed = place(&mut machine, accepted);
     assert_eq!(launches(&mut placed).len(), 1);
-    let in_flight = machine.view(1).map(|view| (view.computed, view.in_flight));
+    let in_flight = machine
+        .view(RequestId(1))
+        .map(|view| (view.computed, view.in_flight));
     assert_eq!(in_flight, Some((0, 3)));
 }
 

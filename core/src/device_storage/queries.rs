@@ -112,7 +112,7 @@ impl Device {
 
 impl DeviceStorage {
     /// Storage `s`, if the ledger holds it.
-    pub fn storage(&self, s: StorageId) -> (res: Option<StorageImage>)
+    pub fn storage(&self, s: StorageId) -> (res: Option<StorageRecord>)
         requires
             self.inv(),
         ensures
@@ -128,7 +128,7 @@ impl DeviceStorage {
             assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
         }
         match self.storages.get(&s) {
-            Some(rec) => Some(StorageImage {
+            Some(rec) => Some(StorageRecord {
                 location: rec.location,
                 size: rec.size,
                 owner: rec.owner,
@@ -456,10 +456,11 @@ impl DeviceStorage {
     /// The tensors that lie in storage `s`, in no particular order; none when the ledger holds
     /// no `s`.
     pub fn storage_tensors(&self, s: StorageId) -> impl Iterator<Item = &TensorId> {
-        self.storages
+        self.indexes
+            .members
             .get(&s)
             .into_iter()
-            .flat_map(|record| record.members.iter().map(|(id, ())| id))
+            .flat_map(|members| members.iter().map(|(id, ())| id))
     }
 
     /// Every deployment the ledger knows, with its record.

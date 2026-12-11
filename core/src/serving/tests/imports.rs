@@ -49,7 +49,7 @@ fn take_import(outputs: Vec<Output>) -> (Import, Vec<Output>) {
 fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
     let mut s = serving(2);
     let prompt: Vec<Token> = (1..=20).collect();
-    let out = arrive_importing(&mut s, 1, &prompt, 20);
+    let out = arrive_importing(&mut s, RequestId(1), &prompt, 20);
     let (import, rest) = take_import(out);
     assert_eq!(import.positions(), (0, 20));
     assert!(
@@ -64,7 +64,7 @@ fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
         &out,
         |o| matches!(o, Output::Publish(p) if p.blocks().len() == 5)
     ));
-    assert_eq!(told(&out), vec![(1, &Event::Tokens(vec![50]))]);
+    assert_eq!(told(&out), vec![(RequestId(1), &Event::Tokens(vec![50]))]);
     let view = out.iter().find_map(|o| match o {
         Output::Next(next) => Some(next.view()),
         _ => None,
@@ -89,10 +89,10 @@ fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
     }
     let mut longer = prompt.clone();
     longer.push(21);
-    let out = arrive(&mut s, 2, &longer, 8);
+    let out = arrive(&mut s, RequestId(2), &longer, 8);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 2 && m.prefix() == 20)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(2) && m.prefix() == 20)
     ));
     assert_eq!(s.refused, 0);
 }
@@ -103,7 +103,7 @@ fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
 #[test]
 fn a_failed_import_computes_the_prompt_here() {
     let mut s = serving(2);
-    let out = arrive_importing(&mut s, 1, &[1, 2, 3, 4, 5, 6], 6);
+    let out = arrive_importing(&mut s, RequestId(1), &[1, 2, 3, 4, 5, 6], 6);
     let (import, _) = take_import(out);
     s.take(import.failed());
     let out = settled(&mut s);
@@ -122,11 +122,16 @@ fn a_failed_import_computes_the_prompt_here() {
 #[test]
 fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() {
     let mut s = serving(2);
-    let out = arrive_importing(&mut s, 1, &[1, 2, 3, 4, 5, 6], 6);
+    let out = arrive_importing(&mut s, RequestId(1), &[1, 2, 3, 4, 5, 6], 6);
     let (import, _) = take_import(out);
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(1, &Event::End(End::Cancelled))]);
+    assert_eq!(
+        told(&out),
+        vec![(RequestId(1), &Event::End(End::Cancelled))]
+    );
     assert!(!contains(&out, |o| matches!(
         o,
         Output::Release(_) | Output::Forget(_)
@@ -137,7 +142,7 @@ fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() 
     assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
 }
 
@@ -148,22 +153,24 @@ fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() 
 #[test]
 fn a_lent_request_ends_handed_once_its_copy_is_taken() {
     let mut s = serving(2);
-    for request in [1, 2] {
+    for request in [RequestId(1), RequestId(2)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 8);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(1, 5), (2, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5), (RequestId(2), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompts launch");
     let next = out;
     // A step in flight is not lent.
-    s.take(Input::Lend { request: 1 });
+    s.take(Input::Lend {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     assert_eq!(s.refused, 1);
     let out = finish(&mut s, launch, &[&[10], &[10]]);
 
     let mut lends = Vec::new();
-    for request in [1, 2] {
+    for request in [RequestId(1), RequestId(2)] {
         s.take(Input::Lend { request });
         for output in settled(&mut s) {
             if let Output::Lend(lend) = output {
@@ -177,21 +184,23 @@ fn a_lent_request_ends_handed_once_its_copy_is_taken() {
     let refused = s.refused;
     let _ = answer_next(&mut s, out, 1);
     let _ = answer_next(&mut s, next, 1);
-    s.take(Input::Preempt { request: 1 });
+    s.take(Input::Preempt {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     assert!(s.refused > refused);
 
     let refused_lend = lends.pop().expect("the second lend");
     s.take(lends.pop().expect("the first lend").taken());
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(1, &Event::End(End::Handed))]);
+    assert_eq!(told(&out), vec![(RequestId(1), &Event::End(End::Handed))]);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 1)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(1))
     ));
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
 
     s.take(refused_lend.refused());
@@ -199,6 +208,6 @@ fn a_lent_request_ends_handed_once_its_copy_is_taken() {
     assert!(told(&out).is_empty());
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Next(n) if n.request() == 2 && n.view().computed == 5)
+        |o| matches!(o, Output::Next(n) if n.request() == RequestId(2) && n.view().computed == 5)
     ));
 }

@@ -312,7 +312,7 @@ impl PendingImport {
         }
     }
 
-    pub(super) fn transfer_request_id(&self) -> Option<u64> {
+    pub(super) fn transfer_request_id(&self) -> Option<RequestId> {
         match &self.phase {
             ImportPhase::Handoff { token, .. } => Some(token.request()),
             ImportPhase::Moving {
@@ -575,7 +575,7 @@ impl HandoffState {
     }
 
     /// Finds the target-group owner of an active intra-engine move for `request`.
-    pub(super) fn move_owner_for_request(&self, request: u64) -> Option<OwnerId> {
+    pub(super) fn move_owner_for_request(&self, request: RequestId) -> Option<OwnerId> {
         self.imports.values().find_map(|entry| match &entry.phase {
             ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
                 Some(entry.owner)

@@ -17,32 +17,6 @@ pub use crate::abi::Level;
 pub use crate::base::log;
 use crate::interface;
 
-mod serde_medium {
-    use hlse_core::storage::Medium;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(remote = "Medium", rename = "Medium", rename_all = "snake_case")]
-    enum Wire {
-        Device,
-        Host,
-        Remote,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        value: &Medium,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        Wire::serialize(value, serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Medium, D::Error> {
-        Wire::deserialize(deserializer)
-    }
-}
-
 /// A transfer implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +47,6 @@ pub struct Transfer {
 /// The leading full pages of a transfer one tier holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
-    #[serde(with = "serde_medium")]
     pub tier: Medium,
     pub pages: u32,
 }
@@ -87,7 +60,7 @@ pub enum Path {
     /// The decode reads the pages from the prefill's device memory, under a lease.
     Read(Transport),
     /// The decode pulls the pages by key from the node's host storage or from Mooncake Store.
-    Pull(#[serde(with = "serde_medium")] Medium),
+    Pull(Medium),
 }
 
 /// The KV connector interface hosted by Storage Server through the registry.

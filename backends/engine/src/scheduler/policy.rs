@@ -160,7 +160,7 @@ impl Scheduler {
         }
         self.perform();
 
-        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
+        let waiting: HashSet<RequestId> = self.serving.preempted().into_iter().collect();
         let refused = self.serving.refusals();
         self.take(Input::Replace {
             computation: self.computation_key(),
@@ -181,7 +181,6 @@ impl Scheduler {
             .preempted()
             .into_iter()
             .filter(|request| !waiting.contains(request))
-            .map(RequestId)
             .collect();
         self.requests.preempted.extend(replaced.iter().copied());
         self.readmit(replaced);

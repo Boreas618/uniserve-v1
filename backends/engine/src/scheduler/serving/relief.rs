@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use hlse::allocator::Vacancy;
-use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::request::Request as View;
 use hlse::schedule::{Block, BlockId, Shortage};
 use hlse_core::serving::{
     ArenaRole, Input, ReliefCandidate, ShortageContext, cache_role_reclaimable,
@@ -198,9 +198,10 @@ impl Scheduler {
 
     /// The loads under way into requests of group `index`.
     pub(super) fn loading_in(&self, index: usize) -> impl Iterator<Item = &Loading> {
-        self.tier.loading.iter().filter(move |loading| {
-            self.requests.homes.get(&RequestId(loading.load.request())) == Some(&index)
-        })
+        self.tier
+            .loading
+            .iter()
+            .filter(move |loading| self.requests.homes.get(&loading.load.request()) == Some(&index))
     }
 
     /// The blocks of `loading` whose pages the pool placed, in its deepest class: those loaded
@@ -241,7 +242,7 @@ impl Scheduler {
     /// The positions of waiting request `id`'s record: its prompt and the tokens it generated.
     pub(super) fn waiting_record(&self, id: RequestId) -> usize {
         let prompt = self.requests.get(&id).map_or(0, |entry| entry.prompt.len());
-        self.record_len(id.0).max(prompt)
+        self.record_len(id).max(prompt)
     }
 
     /// The positions of group `index` a waiting request may start into, a load or a preempted
@@ -254,7 +255,7 @@ impl Scheduler {
         let loading: usize = self
             .loading_in(index)
             .map(|loading| {
-                let id = RequestId(loading.load.request());
+                let id = loading.load.request();
                 self.waiting_record(id)
                     .saturating_sub(self.load_placed(loading).saturating_mul(block))
             })
@@ -272,7 +273,7 @@ impl Scheduler {
             .tier
             .loading
             .iter()
-            .position(|loading| RequestId(loading.load.request()) == id)
+            .position(|loading| loading.load.request() == id)
         else {
             return;
         };
@@ -342,7 +343,7 @@ impl Scheduler {
         // step needs more pages than the group's arenas hold at all.
         let decoding = self
             .serving
-            .view(id.0)
+            .view(id)
             .is_some_and(|view| view.computed >= view.prompt);
         let writes = self
             .requests
@@ -356,14 +357,14 @@ impl Scheduler {
             .tier
             .loading
             .iter()
-            .find(|loading| RequestId(loading.load.request()) == id);
+            .find(|loading| loading.load.request() == id);
         let step = match loading {
             Some(loading) => {
                 let lacking = self.load_lacks(loading).max(1) as u64;
                 self.block_places(index).times(lacking)
             }
             None => {
-                let held = self.serving.view(id.0).map_or(0, |view| view.computed);
+                let held = self.serving.view(id).map_or(0, |view| view.computed);
                 // A request no step of which launched yet (`Entry::seen`) holds no live page.
                 let starts = self
                     .requests
@@ -458,7 +459,7 @@ impl Scheduler {
         let loads: HashMap<RequestId, (Places, bool)> = self
             .loading_in(index)
             .map(|loading| {
-                let request = RequestId(loading.load.request());
+                let request = loading.load.request();
                 let placed = block_places.times(self.load_placed(loading) as u64);
                 (request, (placed, loading.yielding))
             })
@@ -467,7 +468,7 @@ impl Scheduler {
         let held_places = |request: RequestId| {
             let held_pos = self
                 .serving
-                .view(request.0)
+                .view(request)
                 .map_or(0, |view| view.computed.saturating_add(view.in_flight));
             let writes = self
                 .requests
@@ -562,14 +563,14 @@ impl Scheduler {
         for (&request, &home) in &self.requests.homes {
             if home != index
                 || self.exec.yielding.contains(&request)
-                || preempted_now.contains(&request.0)
-                || self.serving.view(request.0).is_none()
+                || preempted_now.contains(&request)
+                || self.serving.view(request).is_none()
             {
                 continue;
             }
             let places = held_places(request);
             let held_rw = places.total_pages();
-            let oversized = self.serving.view(request.0).is_some_and(|view| {
+            let oversized = self.serving.view(request).is_some_and(|view| {
                 let writes = self
                     .requests
                     .get(&request)
@@ -577,11 +578,11 @@ impl Scheduler {
                 view.computed < view.prompt && !self.fits_now(index, view.prompt, writes)
             });
             candidates.push(ReliefCandidate {
-                request: request.0,
+                request,
                 held_rw,
                 held_ro: 0,
                 is_continuation: is_continuation(request),
-                waiting_room: self.serving.is_shortage_waiting(request.0),
+                waiting_room: self.serving.is_shortage_waiting(request),
                 oversized,
             });
             candidate_places.insert(request, places);
@@ -591,17 +592,17 @@ impl Scheduler {
                 continue;
             }
             candidates.push(ReliefCandidate {
-                request: request.0,
+                request,
                 held_rw: placed.total_pages(),
                 held_ro: 0,
                 is_continuation: is_continuation(request),
-                waiting_room: self.serving.is_shortage_waiting(request.0),
+                waiting_room: self.serving.is_shortage_waiting(request),
                 oversized: false,
             });
             candidate_places.insert(request, placed.clone());
         }
         let plan = plan_shortage_relief(&ShortageContext {
-            short_req: id.0,
+            short_req: id,
             short_is_continuation: is_continuation(id),
             shortage_role,
             cache_role: group_cache_role,
@@ -614,10 +615,7 @@ impl Scheduler {
         let mut lent: Vec<(RequestId, Places)> = plan
             .victims
             .into_iter()
-            .filter_map(|req| {
-                let req = RequestId(req);
-                candidate_places.remove(&req).map(|places| (req, places))
-            })
+            .filter_map(|req| candidate_places.remove(&req).map(|places| (req, places)))
             .collect();
         lent.sort_unstable_by_key(|(request, _)| request.0);
         // The blocks lent to the schedule: a bounded window of those no request of the group
@@ -739,7 +737,7 @@ impl Scheduler {
                 // Park `id` inside `Serving` until arena growth, freed pages, or a completed
                 // batch wakes it so doomed shortage retries cannot saturate
                 // `max_num_batched_tokens` and starve ready decodes.
-                self.take(Input::DeferShortage { request: id.0 });
+                self.take(Input::DeferShortage { request: id });
                 self.perform();
             }
             return;
@@ -747,7 +745,7 @@ impl Scheduler {
 
         let views = lent
             .iter()
-            .map(|(request, _)| View::new(ViewId(request.0), Some(index)))
+            .map(|(request, _)| View::new(*request, Some(index)))
             .collect();
         let (ids, lent_blocks): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
         let inputs = self.inputs();
@@ -804,7 +802,7 @@ impl Scheduler {
                         if loads.contains_key(&request) {
                             self.yield_load(request);
                             yielding = true;
-                        } else if self.serving.preemptible().contains(&request.0)
+                        } else if self.serving.preemptible().contains(&request)
                             && !self.has_in_flight_pins(request)
                         {
                             self.preempt(request);
@@ -836,7 +834,7 @@ impl Scheduler {
             self.adjust_credited(index, id, &newly_freed, &consumed);
         }
         if !evicted && !preempted && !yielding {
-            self.take(Input::DeferShortage { request: id.0 });
+            self.take(Input::DeferShortage { request: id });
             // What holds the group's memory when nothing gives way: the arenas' bytes held
             // against their sizes, the requests the group holds and the published blocks.
             let arenas: Vec<(u32, u64, u64)> = self
@@ -971,7 +969,7 @@ impl Scheduler {
             }
             let (base, top) = grow.positions();
             if is_overwritten {
-                let id = RequestId(grow.request());
+                let id = grow.request();
                 let starts = self
                     .requests
                     .get(&id)
@@ -980,7 +978,7 @@ impl Scheduler {
                         .exec
                         .launched
                         .values()
-                        .any(|launched| launched.pending_bound(grow.request(), None) > 0);
+                        .any(|launched| launched.pending_bound(id, None) > 0);
                 let writes_checkpoint = self.checkpoint(id, base, top) > 0;
                 blocks = blocks
                     .saturating_add(u64::from(starts))
@@ -1037,8 +1035,7 @@ impl Scheduler {
             return 0;
         }
 
-        let step_publish = |request: u64, base: usize, top: usize| -> u64 {
-            let id = RequestId(request);
+        let step_publish = |id: RequestId, base: usize, top: usize| -> u64 {
             if !self
                 .requests
                 .get(&id)
@@ -1178,20 +1175,18 @@ impl Scheduler {
         let mut yielding: Vec<RequestId> = self.exec.yielding.iter().copied().collect();
         yielding.sort_unstable_by_key(|request| request.0);
         for request in yielding {
-            if self.serving.view(request.0).is_none()
-                || self.serving.preempted().contains(&request.0)
-            {
+            if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
                 self.exec.yielding.remove(&request);
                 continue;
             }
-            if !preemptible.contains(&request.0) || self.has_in_flight_pins(request) {
+            if !preemptible.contains(&request) || self.has_in_flight_pins(request) {
                 continue;
             }
             self.exec.yielding.remove(&request);
             // The places its pages hold, which its preemption gives back.
             let home = self.requests.homes.get(&request).copied();
             let places = home.map(|home| {
-                let computed = self.serving.view(request.0).map_or(0, |view| view.computed);
+                let computed = self.serving.view(request).map_or(0, |view| view.computed);
                 let writes = self
                     .requests
                     .get(&request)
@@ -1229,7 +1224,6 @@ impl Scheduler {
         let preemptible = self.serving.preemptible();
         let mut victims: Vec<RequestId> = holders
             .into_iter()
-            .map(RequestId)
             .filter(|req| !self.exec.yielding.contains(req))
             .collect();
         if victims.is_empty() {
@@ -1238,7 +1232,7 @@ impl Scheduler {
         victims.sort_unstable_by_key(|req| req.0);
         let mut preempted_any = false;
         for req in victims {
-            if preemptible.contains(&req.0) && !self.has_in_flight_pins(req) {
+            if preemptible.contains(&req) && !self.has_in_flight_pins(req) {
                 self.preempt(req);
                 preempted_any = true;
             } else {
@@ -1269,7 +1263,7 @@ impl Scheduler {
             .exec
             .growing
             .iter()
-            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude.0)
+            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude)
             .map(|(owner, _)| *owner)
             .collect();
         for owner in waiting {
@@ -1285,7 +1279,7 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.delivery.cancelled = Some(FinishReason::CacheCapacity);
         }
-        self.take(Input::Cancelled { request: id.0 });
+        self.take(Input::Cancelled { request: id });
         self.perform();
     }
 
@@ -1577,8 +1571,8 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.delivery.held = None;
         }
-        self.take(Input::Preempt { request: id.0 });
-        if self.serving.preempted().contains(&id.0) {
+        self.take(Input::Preempt { request: id });
+        if self.serving.preempted().contains(&id) {
             self.requests.preempted.insert(id);
             self.count_preempted();
         }
@@ -1610,7 +1604,7 @@ impl Scheduler {
         // head-of-line blocking preempted requests belonging to other groups with spare room.
         let mut blocked_groups = std::collections::HashSet::new();
         for id in named {
-            if !self.requests.preempted.contains(&id) || !self.serving.preempted().contains(&id.0) {
+            if !self.requests.preempted.contains(&id) || !self.serving.preempted().contains(&id) {
                 continue;
             }
             let Some(&home) = self.requests.homes.get(&id) else {
@@ -1621,7 +1615,7 @@ impl Scheduler {
             }
             // A reservation of it withdrawn before the pool answered its `Grow` waits for that
             // answer, which may still change what the pool holds at its positions.
-            if self.serving.unanswered(id.0) {
+            if self.serving.unanswered(id) {
                 blocked_groups.insert(home);
                 continue;
             }
@@ -1641,7 +1635,7 @@ impl Scheduler {
                 continue;
             }
             self.requests.preempted.remove(&id);
-            self.take(Input::Resume { request: id.0 });
+            self.take(Input::Resume { request: id });
             self.perform();
         }
     }
@@ -1662,7 +1656,7 @@ impl Scheduler {
             .requests
             .homes
             .iter()
-            .filter(|&(&req, &home)| home == index && !preempted.contains(&req.0))
+            .filter(|&(&req, &home)| home == index && !preempted.contains(&req))
             .map(|(&req, _)| req)
             .collect();
         if active.is_empty() {
@@ -1697,9 +1691,9 @@ impl Scheduler {
 
             let mut promised_rw_blocks: usize = 0;
             for &req in &active {
-                if let Some(view) = self.serving.view(req.0) {
+                if let Some(view) = self.serving.view(req) {
                     let reserved = view.computed.saturating_add(view.in_flight);
-                    let remaining = self.record_len(req.0).saturating_sub(reserved);
+                    let remaining = self.record_len(req).saturating_sub(reserved);
                     if remaining > 0 {
                         promised_rw_blocks = promised_rw_blocks
                             .saturating_add(remaining.div_ceil(block_size).min(rw_blocks_total));
@@ -1725,7 +1719,7 @@ impl Scheduler {
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.
-    fn record_len(&self, request: u64) -> usize {
+    fn record_len(&self, request: RequestId) -> usize {
         self.serving
             .requests()
             .get(request)
@@ -1742,10 +1736,10 @@ impl Scheduler {
             .homes
             .iter()
             .filter(|(_, home)| **home == index)
-            .filter_map(|(request, _)| {
-                let view = self.serving.view(request.0)?;
+            .filter_map(|(&request, _)| {
+                let view = self.serving.view(request)?;
                 let reserved = view.computed.saturating_add(view.in_flight);
-                Some(self.record_len(request.0).saturating_sub(reserved))
+                Some(self.record_len(request).saturating_sub(reserved))
             })
             .sum();
         let growing: usize = self
