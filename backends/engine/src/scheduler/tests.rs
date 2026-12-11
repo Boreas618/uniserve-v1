@@ -1370,10 +1370,20 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
         "lent request must NOT submit Request::Take while kv_ro exceeds mapped_limit: {reqs:?}"
     );
 
-    // 4. `retry_mapped_shrink` retries `Request::Resize(1, 2*PAGE)` once its 50 ms backoff
-    //    elapses, and once the pool answers `Resized(2*PAGE)` both `bounds` and
-    //    `class_exceeds_mapped(0)` clear cleanly.
+    // 4. Shrinking past `mapped_limit` is strictly event-driven (no 50 ms wall-clock polling):
+    //    advancing the clock alone emits zero `SetTarget` requests, while a peer session release
+    //    (`Message::RegionSessions(1, 1)`) immediately re-submits `SetTarget(1, 2*PAGE)` and
+    //    clears both `bounds` and `class_exceeds_mapped(0)` once `Resized(2*PAGE)` arrives.
     clock.advance(Duration::from_millis(60));
+    sched.step();
+    let timer_reqs = drain_requests(&mut pool);
+    assert!(
+        !timer_reqs
+            .iter()
+            .any(|(_, req)| matches!(req, Request::SetTarget { arena: 1, .. })),
+        "hold_shrink must not poll on a wall-clock timer: {timer_reqs:?}"
+    );
+    sched.apply(Message::RegionSessions(1, 1));
     sched.step();
     let retry_reqs = drain_requests(&mut pool);
     let retry_resize_id = retry_reqs
@@ -1388,7 +1398,7 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
             )
             .then_some(*id)
         })
-        .expect("retry_mapped_shrink must re-submit Resize(1, 2*PAGE)");
+        .expect("peer session release must immediately re-submit SetTarget(1, 2*PAGE)");
     push_completion(
         &mut pool,
         retry_resize_id,
@@ -1397,7 +1407,6 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
     sched.step();
     assert!(sched.arenas.bounds.is_empty());
     assert!(!sched.class_exceeds_mapped(0));
-    assert!(sched.arenas.mapped_shrink_retry_at.is_none());
 }
 
 /// Behavioral test for the Minimal-Copy Dual-Arena Partition (`#897` Pillar 4A): when a
@@ -5189,4 +5198,446 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
     );
     assert_eq!(grow_d1, 3);
     assert_eq!(grow_d16, 3);
+}
+
+/// Verifies incremental schedule-input synchronization (`sync_schedule_inputs`) produces the
+/// exact same `Inputs` snapshot as a full rebuild across arrival, admission, home updates,
+/// emission timestamp updates, live retuning, and request removal.
+#[test]
+fn incremental_schedule_inputs_match_full_snapshot_across_lifecycle() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(8, 8);
+    let clock = Clock::driven();
+    sched.set_clock(clock.clone());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("prefill".to_owned(), 16);
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("decode".to_owned(), 16);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Initial sync matches empty snapshot.
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+
+    // Arrive two requests with distinct extras and isolation keys.
+    for (id, iso, tier) in [(101u64, Some(7u64), "gold"), (102u64, None, "silver")] {
+        let req = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(id),
+            trace: 0,
+            prompt_token_ids: vec![1; 16],
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 4,
+            priority: id as i32,
+            cache: proto::request::CachePolicy {
+                isolation_key: iso,
+                ..Default::default()
+            },
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: std::collections::BTreeMap::from([("tier".to_owned(), tier.to_owned())]),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+    let records = sched.schedule.records();
+    assert_eq!(
+        hlse::objects::Scheduler::request_extra(&records, 101, "tier").as_deref(),
+        Some("gold")
+    );
+    assert_eq!(
+        hlse::objects::Scheduler::request_extra(&records, 101, super::ISOLATION_KEY).as_deref(),
+        Some("7")
+    );
+    assert_eq!(
+        hlse::objects::Scheduler::request_extra(&records, 102, super::ISOLATION_KEY),
+        None
+    );
+
+    // Home assignment, live tuning option update, and request removal stay bit-exact.
+    sched
+        .requests
+        .homes
+        .insert(proto::request::RequestId(101), 0);
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+
+    let mut next_tuning = (**sched.policy.tuning.load()).clone();
+    next_tuning.max_num_batched_tokens = std::num::NonZeroUsize::new(128);
+    sched.retune(&next_tuning);
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+
+    let _ = sched.requests.homes.remove(&proto::request::RequestId(101));
+    let _ = sched.remove_entry(proto::request::RequestId(101));
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+}
+
+/// Verifies client requests attempting to forge `isolation_key` inside `extras` are rejected as
+/// `RejectionKind::Invalid`, and `Scheduler::options()` reflects real TP/DP parallelism rather
+/// than hardcoded `1`.
+#[test]
+fn forged_isolation_key_extra_is_rejected_and_options_reflect_real_topology() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(8, 8);
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("prefill".to_owned(), 16);
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("decode".to_owned(), 16);
+    let rank0 = sched.groups[0].config.ranks[0].clone();
+    sched.groups[0].config.ranks = vec![rank0; 4];
+    sched.policy.data_parallel_size = 2;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let opts = sched.options();
+    assert_eq!(opts.tensor_parallel_size, 4);
+    assert_eq!(opts.data_parallel_size, 2);
+
+    let forged = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(77),
+        trace: 0,
+        prompt_token_ids: vec![1; 16],
+        multimodal_inputs: Default::default(),
+        sampling: Default::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            isolation_key: Some(1),
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: std::collections::BTreeMap::from([(
+            super::ISOLATION_KEY.to_owned(),
+            "999".to_owned(),
+        )]),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(forged)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let output = out_rx
+        .try_recv()
+        .expect("forged request must emit rejection");
+    assert!(
+        matches!(
+            output,
+            super::Output::Events(ref events)
+                if events.iter().any(|(id, ev)| *id == proto::request::RequestId(77)
+                    && matches!(ev, proto::request::Event::Rejected { kind: proto::request::RejectionKind::Invalid, .. }))
+        ),
+        "expected Invalid rejection for forged isolation_key extra, got {output:?}"
+    );
+    assert!(!sched.requests.contains_key(&proto::request::RequestId(77)));
+}
+
+/// Verifies `room_positions` and `free_holds` use the allocator's exact slot-level model rather
+/// than a raw byte sum: when a hybrid arena has enough fragmented free bytes for a large state
+/// page across multiple slabs but zero contiguous cells available in `Slabs`, both report zero
+/// fit.
+#[test]
+fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
+    const SMALL: u64 = 128 * 1024;
+    const LARGE: u64 = 2 * 1024 * 1024;
+    let part = 2 * LARGE;
+    let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+    let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+        .expect("QueuePair::open");
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).expect("drain init") {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: part,
+                part_bytes: part,
+                reserved: 0,
+                units: 1,
+                limit: 1,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(SMALL, SMALL)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(LARGE, LARGE)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 4,
+            regions: vec![vec![0], vec![0], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 1), (1, 4)],
+        segments: vec![Segments::default(), Segments::default()],
+        limits: vec![1, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.call_window = 0;
+    cap.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    cap.cache_groups = vec![
+        (crate::batch::cache::ContextPolicy::append(), 16),
+        (crate::batch::cache::ContextPolicy::overwrite(), 1),
+    ];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = proto::config::WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        1,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        proto::config::SchedulerConfig::default(),
+        proto::request::GenerationLimits {
+            features: proto::request::GenerationFeatures::UNDERSTANDING,
+            ..Default::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("scheduler builds");
+
+    // Arena is 4 MiB (two 2 MiB cells). Pin one 128 KiB small page in EACH 2 MiB cell and mark
+    // both fixed: raw free bytes = 4 MiB - 256 KiB = 3.75 MiB (> 2 MiB LARGE page!), yet ZERO
+    // 2 MiB contiguous cells are available in `Slabs`!
+    let pinned = vec![
+        storage::runtime::Page {
+            arena: 0,
+            offset: 0,
+            bytes: SMALL,
+        },
+        storage::runtime::Page {
+            arena: 0,
+            offset: LARGE,
+            bytes: SMALL,
+        },
+    ];
+    let _ = sched
+        .allocator
+        .answer(
+            (1, false),
+            Some(0),
+            &[],
+            Some(pinned.clone()),
+            |_| None,
+            |_| 0,
+        )
+        .expect("adopt pinned small pages");
+    let _ = sched
+        .allocator
+        .fixed(&pinned, true)
+        .expect("fix small pages");
+
+    assert_eq!(
+        sched.room_positions(0),
+        0,
+        "fragmented cells with pinned small pages cannot place an overwritten LARGE page"
+    );
+    assert!(
+        !sched.free_holds(0, 16, true),
+        "free_holds must reject fragmented arena that lacks contiguous LARGE slots"
+    );
+}
+
+/// Verifies `live_shortage_bytes` reflects active unplaced demand on `kv_rw` and immediately
+/// drops to zero once the demand resolves (no sticky historical high-water mark).
+#[test]
+fn live_shortage_bytes_tracks_waiting_demand_and_clears_when_satisfied() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(4, 4);
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("prefill".to_owned(), 16);
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("decode".to_owned(), 16);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    assert_eq!(sched.live_shortage_bytes(0), 0);
+
+    // Admit a 32-token (2-block) request and hold its Grow unanswered.
+    let req = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(1),
+        trace: 0,
+        prompt_token_ids: vec![1; 32],
+        multimodal_inputs: Default::default(),
+        sampling: Default::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: Default::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    let drained = drain_requests(&mut pool);
+    for &(id, ref r) in &drained {
+        if matches!(r, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+        }
+    }
+    let grow_req = drained
+        .into_iter()
+        .find_map(|(id, r)| match r {
+            Request::Grow { items, .. } => Some((id, items[0].0)),
+            _ => None,
+        })
+        .expect("scheduled batch submits Request::Grow");
+
+    assert!(
+        sched.live_shortage_bytes(0) >= 2 * PAGE,
+        "live_shortage_bytes must reflect currently unplaced 2-block Grow on kv_rw"
+    );
+
+    // Once the Grow completes (placed), live_shortage_bytes drops immediately to 0.
+    push_completion(
+        &mut pool,
+        grow_req.0,
+        Completion::Place {
+            owner: grow_req.1,
+            through: 32,
+            blocks: vec![
+                (
+                    0,
+                    0,
+                    vec![storage::runtime::Page {
+                        arena: 0,
+                        offset: 0,
+                        bytes: PAGE,
+                    }],
+                ),
+                (
+                    0,
+                    1,
+                    vec![storage::runtime::Page {
+                        arena: 0,
+                        offset: PAGE,
+                        bytes: PAGE,
+                    }],
+                ),
+            ],
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    assert_eq!(
+        sched.live_shortage_bytes(0),
+        0,
+        "live_shortage_bytes must drop immediately to 0 once demand is satisfied"
+    );
 }

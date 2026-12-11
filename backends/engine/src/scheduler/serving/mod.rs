@@ -249,6 +249,7 @@ impl Scheduler {
         let forward = self.forward(id, view);
 
         let Some(entry) = self.requests.get_mut(&id) else {
+            self.requests.mark_record_dirty(id);
             self.take(next.answer(forward));
             return;
         };
@@ -276,6 +277,7 @@ impl Scheduler {
             }
             return;
         }
+        self.requests.mark_record_dirty(id);
         self.take(next.answer(forward));
 
         // A model that states no next step of a request with nothing in flight ends it: nothing
@@ -312,10 +314,7 @@ impl Scheduler {
         // A request whose positions are being copied to another group forms no step until the
         // copy ends; one a shortage named to give way forms none until it is preempted; one
         // whose map was a miss forms none over the positions the pool did not pin.
-        if entry.handoff.moving
-            || entry.binding.admission.is_blocking()
-            || self.exec.yielding.contains(&id)
-        {
+        if entry.handoff.moving || entry.binding.admission.is_blocking() || self.is_yielding(id) {
             return true;
         }
         if let Some(holds) = self.media_holds(id, view) {
@@ -439,14 +438,22 @@ impl Scheduler {
         let empty = std::collections::BTreeMap::new();
         let extras: std::borrow::Cow<'_, std::collections::BTreeMap<String, String>> =
             match self.requests.get(&id) {
-                Some(entry) => match entry.input.cache.isolation_key {
-                    Some(key) if !entry.input.extras.contains_key(super::ISOLATION_KEY) => {
-                        let mut owned = entry.input.extras.clone();
-                        owned.insert(super::ISOLATION_KEY.to_owned(), key.to_string());
-                        std::borrow::Cow::Owned(owned)
+                Some(entry) => {
+                    let has_forged = entry.input.extras.contains_key(super::ISOLATION_KEY);
+                    match (entry.input.cache.isolation_key, has_forged) {
+                        (Some(key), _) => {
+                            let mut owned = entry.input.extras.clone();
+                            owned.insert(super::ISOLATION_KEY.to_owned(), key.to_string());
+                            std::borrow::Cow::Owned(owned)
+                        }
+                        (None, true) => {
+                            let mut owned = entry.input.extras.clone();
+                            owned.remove(super::ISOLATION_KEY);
+                            std::borrow::Cow::Owned(owned)
+                        }
+                        (None, false) => std::borrow::Cow::Borrowed(&entry.input.extras),
                     }
-                    _ => std::borrow::Cow::Borrowed(&entry.input.extras),
-                },
+                }
                 None => std::borrow::Cow::Borrowed(&empty),
             };
         let asked = match self.schedule.next(waiting, &extras) {
@@ -735,6 +742,7 @@ impl Scheduler {
 
         self.take(Input::Invalidate);
         for grow in placed {
+            self.requests.mark_record_dirty(RequestId(grow.request()));
             self.take(grow.placed());
         }
         self.perform();
@@ -760,6 +768,7 @@ impl Scheduler {
             }
             return;
         }
+        self.requests.mark_record_dirty(id);
         self.take(next.answer(forward));
         self.perform();
     }
@@ -825,12 +834,10 @@ impl Scheduler {
                 let blocked = match self.requests.get_mut(&id) {
                     Some(entry) => {
                         entry.input.transfer = true;
-                        entry.handoff.moving
-                            || entry.binding.admission.is_blocking()
-                            || self.exec.yielding.contains(&id)
+                        entry.handoff.moving || entry.binding.admission.is_blocking()
                     }
                     None => continue,
-                };
+                } || self.is_yielding(id);
                 if !blocked
                     && idle.contains(&id.0)
                     && !self.serving.unanswered(id.0)
@@ -878,6 +885,7 @@ impl Scheduler {
             let id = RequestId(grow.request());
             let index = grow.group() as usize;
             let Some((owner, group)) = self.requests.get(&id).and_then(|entry| entry.owner) else {
+                self.requests.mark_record_dirty(id);
                 self.take(grow.short());
                 continue;
             };
@@ -950,6 +958,9 @@ impl Scheduler {
         let index = launch.group() as usize;
         let Some(group) = self.groups.get(index).map(|group| group.id()) else {
             let rows = launch.rows().len();
+            for row in launch.rows() {
+                self.requests.mark_record_dirty(RequestId(row.request));
+            }
             self.take(launch.finished((0..rows).map(|_| RowOutcome::Failed).collect()));
             return;
         };
@@ -1021,7 +1032,7 @@ impl Scheduler {
         if submitted == 0 {
             self.finish_launch(launched, None);
         } else {
-            self.exec.launched.insert(key, launched);
+            self.exec.insert_launched(key, launched);
         }
         self.submit_queued(index);
     }
@@ -1164,6 +1175,9 @@ impl Scheduler {
                 _ => None,
             })
             .collect();
+        for &id in &requests {
+            self.requests.mark_record_dirty(id);
+        }
         let taking = service::span::now();
         self.take(launch.finished(outcomes));
         let performing = service::span::now();
@@ -1234,6 +1248,9 @@ impl Scheduler {
         keys: &HashSet<storage::Key, S>,
     ) {
         self.blocks.evicts.clear_retries(keys);
+        for key in keys {
+            self.blocks.reserve.kept(key);
+        }
         self.pair.cancel_held_evicts(|key| keys.contains(key));
     }
 
@@ -1241,6 +1258,7 @@ impl Scheduler {
     /// `Completion::Duplicate`.
     pub(super) fn clear_evict_retry_key(&mut self, key: &storage::Key) {
         self.blocks.evicts.clear_retry_key(key);
+        self.blocks.reserve.kept(key);
         self.pair.cancel_held_evicts(|k| k == key);
     }
 
@@ -1482,7 +1500,20 @@ impl Scheduler {
     /// Group `home` (by index) holds one owner fewer: the request left it.
     pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
         if let Some(group) = home.and_then(|home| self.groups.get_mut(home)) {
-            group.held = group.held.saturating_sub(1);
+            match group.held.checked_sub(1) {
+                Some(next) => group.held = next,
+                None => {
+                    debug_assert!(
+                        false,
+                        "worker group {} held-slot underflow",
+                        group.config.id.0
+                    );
+                    tracing::error!(
+                        group = group.config.id.0,
+                        "worker group held-slot counter underflow"
+                    );
+                }
+            }
         }
     }
 
@@ -1629,6 +1660,7 @@ impl Scheduler {
                         self.exec.deferred_places.push(grow);
                         return;
                     }
+                    self.requests.mark_record_dirty(RequestId(grow.request()));
                     self.take(grow.placed());
                     self.perform();
                 }
@@ -1651,6 +1683,7 @@ impl Scheduler {
                     let (_, top) = grow.positions();
                     let index = grow.group() as usize;
                     let id = RequestId(grow.request());
+                    self.requests.mark_record_dirty(id);
                     self.take(grow.short());
                     self.perform();
                     self.relieve(id, index, top, credited, "shortage");
@@ -1675,6 +1708,7 @@ impl Scheduler {
                         let id = RequestId(grow.request());
                         let (_, top) = grow.positions();
                         let index = grow.group() as usize;
+                        self.requests.mark_record_dirty(id);
                         self.take(grow.short());
                         // The pool refuses pages past what an arena holds now: a context within
                         // the growth the arena has outstanding waits for the room, as a shortage
@@ -1958,11 +1992,19 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
-                // `Serving` forgot every reclaimed key; any key the pool kept while a batch is
-                // still in flight waits behind a stamped `Release`/`Detach` and is evicted once
-                // that batch completes or pages are freed.
+                // `Serving` forgot every reclaimed key; update `Reserve` directly from the pool's
+                // receipt (confirmed evicted keys wait on `Completion::Freed`, kept keys clear
+                // immediately without any batch-count expiry). Any kept key while a batch is in
+                // flight waits behind a stamped `Release`/`Detach` for re-eviction.
                 let evicted: HashSet<storage::Key, crate::scheduler::catalogue::FastBuildHasher> =
                     keys.iter().copied().collect();
+                for key in asked {
+                    if evicted.contains(key) {
+                        self.blocks.reserve.confirm_evicted(key);
+                    } else {
+                        self.blocks.reserve.kept(key);
+                    }
+                }
                 self.count_evicted(keys.len());
                 if !keys.is_empty() {
                     self.wake_short_imports();
@@ -1980,6 +2022,11 @@ impl Scheduler {
                     }
                 }
                 self.respond_to_drain();
+            }
+            (runtime::Request::Evict { keys }, Completion::Refused { .. }) => {
+                for key in keys {
+                    self.blocks.reserve.kept(key);
+                }
             }
             (runtime::Request::SetTarget { arena, .. }, Completion::Resized { bytes }) => {
                 // The bytes the allocator was given before this answer, which a shrink the pool
@@ -2043,8 +2090,7 @@ impl Scheduler {
                         .answer((question, true), arena, &demands, held, |_| None, |_| 0)
                 } else {
                     if !self.allocator.uses_builtin() {
-                        let inputs = self.inputs();
-                        self.schedule.serve(inputs);
+                        self.sync_schedule_inputs();
                     }
                     if demands.is_empty() {
                         self.allocator.answer(
@@ -2069,10 +2115,10 @@ impl Scheduler {
                                 if serving.view(req_id.0).is_some() {
                                     return serving.stated(req_id.0).unwrap_or(0);
                                 }
-                                if let Some(record) = serving
-                                    .requests()
-                                    .get(req_id.0)
-                                    .filter(|_| requests.preempted.contains(&req_id))
+                                if let Some(record) =
+                                    serving.requests().get(req_id.0).filter(|_| {
+                                        requests.get(&req_id).is_some_and(|e| !e.delivery.ended)
+                                    })
                                 {
                                     return count(record.prompt.len() + record.generated.len());
                                 }

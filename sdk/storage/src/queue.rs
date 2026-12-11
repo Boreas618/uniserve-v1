@@ -103,8 +103,11 @@ fn total_bytes(
     rings.checked_add(hot_pair)?.checked_add(cold_pair)
 }
 
-/// The bytes of a record's length word.
-const LENGTH: usize = 8;
+/// The bytes of a record's length word in every queue ring.
+pub const LENGTH_WORD: usize = 8;
+
+/// Internal alias for [`LENGTH_WORD`].
+const LENGTH: usize = LENGTH_WORD;
 
 /// Doorbell end indices.
 const POOL: usize = 0;

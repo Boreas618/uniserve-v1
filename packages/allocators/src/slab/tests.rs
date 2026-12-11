@@ -1508,9 +1508,8 @@ fn evacuate_tail_native_respects_mapped_ceiling() {
     let bound = 2 * CELL;
     let mapped = 3 * CELL;
     slabs.set_arena_quota(0, bound);
-    slabs.set_arena_mapped(0, mapped);
 
-    let moves = slabs.migrate_native(&[], 0);
+    let moves = slabs.migrate_native(&[], 0, &std::collections::BTreeMap::from([(0, mapped)]));
     assert_eq!(
         moves.len(),
         4,
@@ -1526,9 +1525,10 @@ fn evacuate_tail_native_respects_mapped_ceiling() {
 
     // When `mapped <= bound`, zero tail pages lie in `(bound, mapped]` even with pages past `bound`.
     slabs.deallocate_native(&moves.iter().map(|mv| mv.page).collect::<Vec<_>>());
-    slabs.set_arena_mapped(0, bound);
     assert!(
-        slabs.migrate_native(&[], 0).is_empty(),
+        slabs
+            .migrate_native(&[], 0, &std::collections::BTreeMap::from([(0, bound)]))
+            .is_empty(),
         "no pages may evacuate once mapped <= bound"
     );
 }
@@ -1949,4 +1949,75 @@ fn coarse_vmm_granularity_does_not_inflate_cells_or_starve_large_pages() {
         sub_placed.iter().all(Option::is_some),
         "sub-256 MiB quota must place all three page classes cleanly: {sub_placed:?}"
     );
+}
+
+/// `Slabs::room_readonly_native` must match `Slabs::room_native` identically both on a brand-new
+/// uninitialized empty arena (before any allocation materializes its `Mirror`) and after live
+/// mixed-size fragmentation.
+#[test]
+fn room_readonly_native_matches_room_native_on_uninitialized_and_fragmented_arenas() {
+    let small: u64 = 4096;
+    let large: u64 = 4 * small;
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 2 * large,
+        pages: vec![(small, small), (large, small)],
+        granularity: large,
+    };
+    let mut slabs = Slabs::new_native(64, u64::MAX, vec![arena]);
+    let query = [
+        Room {
+            arena: 0,
+            bytes: large,
+            align: small,
+            enough: u64::MAX,
+        },
+        Room {
+            arena: 0,
+            bytes: small,
+            align: small,
+            enough: u64::MAX,
+        },
+    ];
+
+    // Before first allocation: `room_readonly_native` sees the full empty arena without lazily
+    // mutating the mirror, matching `room_native` exactly.
+    let readonly_empty = slabs.room_readonly_native(&query);
+    let native_empty = slabs.room_native(&query);
+    assert_eq!(readonly_empty, native_empty);
+    assert_eq!(readonly_empty[0].now, 2);
+
+    // Fragment both cells with one fixed small page each -> 0 large slots available despite free
+    // bytes; `room_readonly_native` agrees with `room_native`.
+    let placed = slabs.allocate_native(
+        &[
+            Demand {
+                align: small,
+                ..demand(1, 0, small, 0)
+            },
+            Demand {
+                align: small,
+                ..demand(1, 1, large, 0)
+            },
+        ],
+        |_| 0,
+    );
+    let first = Page {
+        arena: 0,
+        offset: placed[0].expect("small page fits"),
+        bytes: small,
+    };
+    let second = Page {
+        arena: 0,
+        offset: placed[1].expect("large page fits"),
+        bytes: large,
+    };
+    slabs.fix_native(&[first], true);
+    slabs.deallocate_native(&[second]);
+
+    let readonly_frag = slabs.room_readonly_native(&[query[0]]);
+    let native_frag = slabs.room_native(&[query[0]]);
+    assert_eq!(readonly_frag, native_frag);
+    assert_eq!(readonly_frag[0].after_moves, 1);
 }

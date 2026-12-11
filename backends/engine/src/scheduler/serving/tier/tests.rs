@@ -957,7 +957,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
         places: class1_page,
         demand: 2,
     }];
-    let evicted = sched.evict_in(0, &wanted, &rooms, 0);
+    let evicted = sched.evict_in(0, &wanted, &rooms);
     assert_eq!(evicted, 2);
     sched.flush_evicts();
     sched.step();

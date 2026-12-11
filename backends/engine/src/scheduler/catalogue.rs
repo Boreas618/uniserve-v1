@@ -1,6 +1,6 @@
 //! Published prefix-cache block catalogue and LRU eviction order per context class.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -95,7 +95,9 @@ struct BlockEntry {
     key: Key,
     class: u8,
     published: Instant,
-    released_seq: u64,
+    /// Unique position key in `Blocks::unheld[class]`: negative for superseded checkpoints
+    /// (front/oldest end), positive for normal blocks (back/newest end).
+    order_key: i64,
     released_at: Instant,
     /// Whether this decode checkpoint was replaced by a later checkpoint of the same request's
     /// decode ([`Blocks::supersede`]): enters the eviction order at its oldest end until reused.
@@ -113,12 +115,15 @@ pub(super) struct Blocks {
     /// Consolidated metadata per published block identity.
     entries: HashMap<usize, BlockEntry, FastBuildHasher>,
     next: usize,
-    /// The eviction order of the published blocks, indexed by `usize::from(class)`: each block by
-    /// the sequence of its last use (its publication, a release of its last holder, or a read that
-    /// found it held), least recent first. Stale entries are dropped as reads pass them so
-    /// releases and reads cost O(1) amortised ([`Blocks::oldest_unheld`]).
-    unheld: Vec<VecDeque<(u64, usize)>>,
-    sequence: u64,
+    /// The eviction order of the published blocks, indexed by `usize::from(class)`: each live
+    /// block holds exactly one `(order_key, id)` slot in this ordered set (negative keys for
+    /// superseded checkpoints at the oldest end, positive keys for ordinary LRU blocks), so
+    /// releases move in place and forgets remove immediately with zero duplicate growth.
+    unheld: Vec<BTreeSet<(i64, usize)>>,
+    /// Monotonically decreasing negative key generator for front/oldest superseded insertions.
+    front_seq: i64,
+    /// Monotonically increasing positive key generator for back/newest LRU insertions.
+    back_seq: i64,
     /// Maps an overwritten snapshot block key to the appended-context block key ending at the same
     /// token boundary so eviction order can protect shared-prefix branch checkpoints while
     /// multiple running requests hold that prefix (`holder_count >= 2`).
@@ -133,11 +138,23 @@ impl Blocks {
     #[inline]
     fn ensure_class_slot(&mut self, idx: usize) {
         if self.unheld.len() <= idx {
-            self.unheld.resize_with(idx + 1, VecDeque::new);
+            self.unheld.resize_with(idx + 1, BTreeSet::new);
         }
         if self.class_counts.len() <= idx {
             self.class_counts.resize(idx + 1, 0);
         }
+    }
+
+    #[inline]
+    fn next_back_seq(&mut self) -> i64 {
+        self.back_seq += 1;
+        self.back_seq
+    }
+
+    #[inline]
+    fn next_front_seq(&mut self) -> i64 {
+        self.front_seq -= 1;
+        self.front_seq
     }
 
     /// The identity of the block published under `key` for context class `class`, given the first
@@ -151,8 +168,7 @@ impl Blocks {
         self.next += 1;
         let idx = usize::from(class);
         self.ensure_class_slot(idx);
-        self.sequence += 1;
-        let seq = self.sequence;
+        let order_key = self.next_back_seq();
         self.ids.insert(key, id);
         self.entries.insert(
             id,
@@ -160,7 +176,7 @@ impl Blocks {
                 key,
                 class,
                 published: now,
-                released_seq: seq,
+                order_key,
                 released_at: now,
                 superseded: false,
                 tail: false,
@@ -169,7 +185,7 @@ impl Blocks {
         self.class_counts[idx] += 1;
         // A block enters the eviction order at its publication, which may come after the request
         // that computed it left.
-        self.unheld[idx].push_back((seq, id));
+        self.unheld[idx].insert((order_key, id));
         id
     }
 
@@ -244,10 +260,14 @@ impl Blocks {
         pairs
     }
 
-    /// Forgets the block `id`, returning its key.
+    /// Forgets the block `id`, returning its key and immediately removing its single slot from
+    /// the class's eviction order.
     pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
         let entry = self.entries.remove(&id)?;
         let idx = usize::from(entry.class);
+        if let Some(order) = self.unheld.get_mut(idx) {
+            order.remove(&(entry.order_key, id));
+        }
         if let Some(count) = self.class_counts.get_mut(idx) {
             *count = count.saturating_sub(1);
         }
@@ -268,16 +288,16 @@ impl Blocks {
     }
 
     /// Read-only iterator over all currently live published blocks of `class` in LRU eviction
-    /// order (superseded checkpoints first, then least-recently-used to most-recently-used),
-    /// skipping stale queue entries without mutating LRU timestamps.
+    /// order (superseded checkpoints first, then least-recently-used to most-recently-used)
+    /// without mutating LRU timestamps.
     pub(super) fn unheld_lru_entries(&self, class: u8) -> impl Iterator<Item = (usize, Key)> + '_ {
         self.unheld
             .get(usize::from(class))
             .into_iter()
             .flat_map(move |order| {
-                order.iter().filter_map(move |&(sequence, id)| {
+                order.iter().filter_map(move |&(_, id)| {
                     let entry = self.entries.get(&id)?;
-                    (entry.released_seq == sequence).then_some((id, entry.key))
+                    Some((id, entry.key))
                 })
             })
     }
@@ -326,24 +346,32 @@ impl Blocks {
     }
 
     /// Block `id` was used at `now`: a cell holding it lost its last holder (or was released),
-    /// or a read found it held. Moves it to the newest end of the eviction order, or to its
-    /// oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
+    /// or a read found it held. Moves its single slot to the newest end of the eviction order, or
+    /// to its oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
     pub(super) fn release_at(&mut self, id: usize, now: Instant) {
-        let Some(entry) = self.entries.get_mut(&id) else {
+        let Some((idx, old_key, superseded)) = self
+            .entries
+            .get(&id)
+            .map(|entry| (usize::from(entry.class), entry.order_key, entry.superseded))
+        else {
             return;
         };
-        self.sequence += 1;
-        let seq = self.sequence;
-        entry.released_seq = seq;
-        let idx = usize::from(entry.class);
-        if entry.superseded {
-            // Its last use is stated as its publication, so a relief lending the block to the
-            // schedule's shortage policy orders it as old as it is placed here.
-            entry.released_at = entry.published;
-            self.unheld[idx].push_front((seq, id));
+        let new_key = if superseded {
+            self.next_front_seq()
         } else {
-            entry.released_at = now;
-            self.unheld[idx].push_back((seq, id));
+            self.next_back_seq()
+        };
+        self.unheld[idx].remove(&(old_key, id));
+        self.unheld[idx].insert((new_key, id));
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.order_key = new_key;
+            if superseded {
+                // Its last use is stated as its publication, so a relief lending the block to the
+                // schedule's shortage policy orders it as old as it is placed here.
+                entry.released_at = entry.published;
+            } else {
+                entry.released_at = now;
+            }
         }
     }
 
@@ -366,17 +394,22 @@ impl Blocks {
     /// of the same decode: it moves to the oldest end of the eviction order and stays there
     /// whenever its holders release it, until another request maps it ([`Blocks::reused`]).
     pub(super) fn supersede(&mut self, id: usize) {
-        let Some(entry) = self.entries.get_mut(&id) else {
+        let Some((idx, old_key, already)) = self
+            .entries
+            .get(&id)
+            .map(|entry| (usize::from(entry.class), entry.order_key, entry.superseded))
+        else {
             return;
         };
-        if !entry.superseded {
-            entry.superseded = true;
-            self.sequence += 1;
-            let seq = self.sequence;
-            entry.released_seq = seq;
-            entry.released_at = entry.published;
-            let idx = usize::from(entry.class);
-            self.unheld[idx].push_front((seq, id));
+        if !already {
+            let new_key = self.next_front_seq();
+            self.unheld[idx].remove(&(old_key, id));
+            self.unheld[idx].insert((new_key, id));
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.superseded = true;
+                entry.order_key = new_key;
+                entry.released_at = entry.published;
+            }
         }
     }
 
@@ -421,43 +454,31 @@ impl Blocks {
             return oldest;
         }
         let idx = usize::from(class);
-        let Some(slot) = self.unheld.get_mut(idx) else {
+        let Some(order) = self.unheld.get(idx) else {
             return oldest;
         };
-        if slot.is_empty() {
+        if order.is_empty() {
             return oldest;
         }
-        let mut order = std::mem::take(slot);
-        // Pop from the front in O(1) so skipping held or stale entries behind kept blocks never
-        // shifts the `VecDeque` (`O(k * N)` -> `O(scanned)`). Each entry present when the read
-        // began is met at most once.
-        let mut unread = order.len();
-        let mut kept = Vec::new();
         let mut skipped = Vec::new();
         let mut deferred = Vec::new();
         let mut used = Vec::new();
-        while unread > 0 && oldest.len() < limit {
-            let Some((sequence, id)) = order.pop_front() else {
+        for &(_, id) in order.iter() {
+            if oldest.len() >= limit {
                 break;
-            };
-            unread -= 1;
+            }
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
-            if entry.released_seq != sequence {
-                continue;
-            }
             let key = entry.key;
             let released = entry.released_at;
             let superseded = entry.superseded;
             if skip(&key) {
-                if superseded {
-                    kept.push((sequence, id));
-                } else {
+                if !superseded {
                     // Rotate currently-demoting blocks to the back without touching their
                     // `released_at` timestamp so subsequent eviction passes do not re-scan every
                     // in-flight demotion at the front of `order` on each scheduler step.
-                    skipped.push((sequence, id));
+                    skipped.push(id);
                 }
             } else if holders(&key) == 0 {
                 let shared_branch = !superseded
@@ -472,11 +493,8 @@ impl Blocks {
                     used.push(id);
                 } else {
                     oldest.push((id, released));
-                    kept.push((sequence, id));
                 }
-            } else if superseded {
-                kept.push((sequence, id));
-            } else {
+            } else if !superseded {
                 used.push(id);
             }
         }
@@ -486,26 +504,34 @@ impl Blocks {
             }
             oldest.push((id, released));
         }
-        // Restore kept entries (unheld and held superseded checkpoints) to the front in their
-        // original relative order, and append skipped non-superseded entries to the back.
-        for entry in kept.into_iter().rev() {
-            order.push_front(entry);
+        for id in skipped {
+            let Some(old_key) = self.entries.get(&id).map(|entry| entry.order_key) else {
+                continue;
+            };
+            let new_key = self.next_back_seq();
+            self.unheld[idx].remove(&(old_key, id));
+            self.unheld[idx].insert((new_key, id));
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.order_key = new_key;
+            }
         }
-        order.extend(skipped);
         if !used.is_empty() {
-            // Re-append held blocks directly into `order` with one clock read, avoiding per-block
+            // Reposition held/protected blocks to the back with one clock read, avoiding per-block
             // `Instant::now()` calls.
             let now = Instant::now();
             for id in used {
+                let Some(old_key) = self.entries.get(&id).map(|entry| entry.order_key) else {
+                    continue;
+                };
+                let new_key = self.next_back_seq();
+                self.unheld[idx].remove(&(old_key, id));
+                self.unheld[idx].insert((new_key, id));
                 if let Some(entry) = self.entries.get_mut(&id) {
-                    self.sequence += 1;
-                    entry.released_seq = self.sequence;
+                    entry.order_key = new_key;
                     entry.released_at = now;
-                    order.push_back((self.sequence, id));
                 }
             }
         }
-        self.unheld[idx] = order;
         oldest
     }
 }
@@ -707,5 +733,52 @@ mod tests {
             2,
             "subsequent pass must not re-scan rotated demoting blocks"
         );
+    }
+
+    #[test]
+    fn eviction_order_keeps_single_slot_per_live_block_without_unbounded_growth() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let class = 0u8;
+        let ids: Vec<usize> = (0u64..64)
+            .map(|n| blocks.identity(key_of(n), class))
+            .collect();
+        let now = Instant::now();
+
+        // Repeatedly release, supersede, reuse, and release without any eviction pass:
+        // each live block must occupy strictly one slot in the eviction order.
+        for round in 0..200 {
+            let id = ids[round % ids.len()];
+            blocks.release_at(id, now);
+            if round % 5 == 0 {
+                blocks.supersede(id);
+                blocks.release_at(id, now);
+                blocks.reused(id);
+                blocks.release_at(id, now);
+            }
+            assert_eq!(
+                blocks.unheld[0].len(),
+                blocks.class_count(class),
+                "eviction order must never accumulate duplicate entries (round {round})"
+            );
+        }
+
+        // Forgetting blocks immediately shrinks the eviction order to zero with no ghost entries.
+        for &id in &ids[..32] {
+            assert!(blocks.forget(id).is_some());
+        }
+        assert_eq!(blocks.class_count(class), 32);
+        assert_eq!(blocks.unheld[0].len(), 32);
+        assert_eq!(blocks.unheld_lru_entries(class).count(), 32);
+
+        for &id in &ids[32..] {
+            assert!(blocks.forget(id).is_some());
+        }
+        assert_eq!(blocks.class_count(class), 0);
+        assert!(blocks.unheld[0].is_empty());
     }
 }

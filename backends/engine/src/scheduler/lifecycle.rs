@@ -152,6 +152,7 @@ impl Scheduler {
         self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.exec.deferred_places) {
+            self.requests.mark_record_dirty(RequestId(grow.request()));
             self.take(grow.placed());
         }
         self.perform();
@@ -386,7 +387,10 @@ impl Scheduler {
             || self.pair.evicting()
             || self.pair.has_moves()
             || !self.exec.pending_carriers.is_empty()
-            || self.groups.iter().any(|group| group.in_flight > 0)
+            || self
+                .groups
+                .iter()
+                .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || drain.retry_shrink.is_empty()
         {
             return;
@@ -421,7 +425,10 @@ impl Scheduler {
         }
         if drain.lend
             && (!self.handoff.lending.is_empty()
-                || self.groups.iter().any(|group| group.in_flight > 0))
+                || self
+                    .groups
+                    .iter()
+                    .any(|group| group.in_flight > 0 || !group.queued.is_empty()))
         {
             return;
         }
