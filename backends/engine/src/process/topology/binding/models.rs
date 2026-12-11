@@ -30,8 +30,8 @@ use weights::WeightKey;
 
 use super::{Target, WeightBinding};
 use crate::runner::GraphOptions;
-use crate::storage::reload::MetaWeights;
 use crate::worker::{Error, Result, Worker};
+use weights::MetaWeights;
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, the
 /// device bytes the weights its load adds to the rank's take

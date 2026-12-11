@@ -1287,7 +1287,7 @@ impl Scheduler {
         self.obs.report_idle(self.requests.is_idle());
         self.sync_live_counters();
         let now = self.clock.now();
-        if self.stats_due().is_some_and(|due| now >= due) && self.block_events_observed() {
+        if now >= self.stats_due() && self.block_events_observed() {
             self.close_block_event(&BlockEvent::Flush);
         }
         if self.obs.stats_dirty {
@@ -1309,7 +1309,7 @@ impl Scheduler {
         let wall_now = Instant::now();
         let clock_now = self.clock.now();
         [
-            self.stats_due(),
+            Some(self.stats_due()),
             self.drain_due(),
             self.bounds_due(),
             self.arenas.mapped_shrink_retry_at,

@@ -926,12 +926,18 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         let host_guard = service::lock(&host);
         let out_tensors = [single_out, a, b, c, padded]
             .map(|h| host_guard.tensor(objects.handles(), h).unwrap().clone());
-        (out_tensors, open_launches)
+        let cloned = host_guard.cloned_from(
+            Files::at(dir.path().to_path_buf()),
+            Vec::new(),
+            hlse::mesh::DeviceMesh::WHOLE,
+            ops::family::ExpertOrder::new(),
+        );
+        (out_tensors, open_launches, cloned)
     };
 
     let store = CacheStore::default();
     // 1. Cold open: 3 derived groups (`single_out`, `{a,b,c}`, `padded`), 0 writable tables.
-    let (first, launches_1) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
+    let (first, launches_1, _) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
     assert_eq!(launches_1.len(), 1, "meta open must record open_keys call");
     let keys_1: std::collections::BTreeSet<ops::LaunchRecord> = launches_1
         .into_iter()
@@ -947,7 +953,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
 
     // 2. Warm open under a different toolchain string (moved sysroot): 100% cache hit.
-    let (second, _) = run_open(&store, "tc-sysroot-2", "void pack_v1() {}");
+    let (second, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v1() {}");
     assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
     assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
     for (one, two) in first.iter().zip(&second) {
@@ -957,9 +963,11 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         );
     }
 
-    // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output.
-    let meta = crate::storage::reload::MetaWeights::new();
-    let _ = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
+    // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output
+    //    AND caches its derived meta tensors so `clone_instance` (`enter_cached_reopen`) leaves
+    //    every derived tensor bound instead of `Slot::Declared` (qwen4-exp MTP-off regression).
+    let meta = weights::MetaWeights::new();
+    let (meta_outs, _, cloned_meta) = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
     let meta_loads = meta.into_loads();
     let meta_derived: Vec<WeightKey> = meta_loads
         .iter()
@@ -971,8 +979,60 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         .collect();
     assert_eq!(meta_derived, *store.derived_keys.lock().unwrap());
 
+    // Replay `Model::open` over `cloned_meta` under `enter_cached_reopen` (matching
+    // `PackageModel::clone_instance` during `generation::measure` when `num_draft_tokens` changes):
+    // open-time kernel launches are no-ops, so every kept `open_tensor_{seq}` must hit the cached
+    // meta tensor and stay readable after `end_lending`.
+    {
+        let stats_store = std::sync::Arc::new(crate::stats::Store::new());
+        let (mut objects, host) = super::runtime_objects(
+            cloned_meta,
+            &stats_store,
+            std::sync::Arc::new(registry::Unreachable),
+        );
+        let instance = objects.instantiate().unwrap();
+        objects.enter(instance);
+        let device = objects.startup("Device").unwrap();
+        let f32_code = code(DType::F32).unwrap();
+        let _reopen = super::enter_cached_reopen();
+        // Match the exact `Device::temporary` sequence from `run_open`:
+        // 0: `tmp` (dead), 1: `single_out` (kept), 2..=4: `a, b, c` (kept), 5: `padded` (kept).
+        let _tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
+            .unwrap()
+            .unwrap();
+        let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            .unwrap()
+            .unwrap();
+        let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            .unwrap()
+            .unwrap();
+        let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            .unwrap()
+            .unwrap();
+        let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            .unwrap()
+            .unwrap();
+        let padded: u32 = call(
+            &mut objects,
+            (device, "Device"),
+            1,
+            &(vec![4u64, 2], f32_code),
+        )
+        .unwrap()
+        .unwrap();
+        service::lock(&host).end_lending(objects.handles_mut());
+        let host_guard = service::lock(&host);
+        for (handle, expected) in [single_out, a, b, c, padded].into_iter().zip(&meta_outs) {
+            let bound = host_guard
+                .tensor(objects.handles(), handle)
+                .expect("cached reopen of meta model must bind derived open tensor");
+            assert_eq!(bound.dims(), expected.dims());
+            assert_eq!(bound.dtype(), expected.dtype());
+        }
+    }
+
     // 4. Editing the packing kernel source invalidates all 3 derived groups cleanly.
-    let (third, _) = run_open(&store, "tc-sysroot-2", "void pack_v2() {}");
+    let (third, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v2() {}");
     assert_eq!(store.derive_misses.load(Ordering::Relaxed), 6);
     for (one, three) in first.iter().zip(&third) {
         assert!(

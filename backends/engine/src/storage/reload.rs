@@ -6,14 +6,14 @@
 //! model's tensors, and a changed weight reaches the Storage Server by the path every weight
 //! takes.
 //!
-//! The second load runs twice. First over [`MetaWeights`], which holds no storage: the model's
-//! load states the weights it would reach, in order, without reading a payload byte, and
+//! The second load runs twice. First over [`weights::MetaWeights`], which holds no storage: the
+//! model's load states the weights it would reach, in order, without reading a payload byte, and
 //! [`paired`] compares that order with the one that serves, so a target that loads other tensors
 //! is refused before any storage is touched. Then over [`Reload`], beside the serving weights: a
 //! key the rank holds already costs nothing, so a redistribution publishes exactly what changed,
 //! and [`WeightStore::rebind`] puts it in place at a boundary where nothing runs.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use weights::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
@@ -21,106 +21,16 @@ use weights::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
 use crate::error::{Error, Result};
 use crate::storage::weights::{WeightStore, refusal};
 
-/// The first address [`MetaWeights`] states a tensor at, and the address of every table a
-/// [`Reload`] states: an address nothing reads, far from zero so that no argument check takes
-/// a weight for a null pointer.
+/// The first address of every table a [`Reload`] states: an address nothing reads, far from zero
+/// so that no argument check takes a weight for a null pointer.
 const META_BASE: u64 = 1 << 47;
-
-/// Retained storage on the meta device: every weight a load asks for is a tensor with a shape
-/// and an element type and no data, and the store records the order the load asked in.
-///
-/// A loader over this store (`weights::CheckpointLoader::new`) runs a model's own load without reading
-/// a weight's payload, because every key is held already; what comes out is the order of a
-/// load of that checkpoint ([`MetaWeights::into_order`]) and a model nothing computes with.
-pub struct MetaWeights {
-    /// The weights the load reached, in its order, each with whether the model writes it after
-    /// the load.
-    order: RefCell<Vec<(WeightKey, bool)>>,
-    /// The bytes of each weight of `order`, in its order.
-    lengths: RefCell<Vec<u64>>,
-    /// The address the next tensor is stated at.
-    next: Cell<u64>,
-}
-
-impl Default for MetaWeights {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MetaWeights {
-    /// A store no load has asked yet.
-    pub fn new() -> Self {
-        Self {
-            order: RefCell::new(Vec::new()),
-            lengths: RefCell::new(Vec::new()),
-            next: Cell::new(META_BASE),
-        }
-    }
-
-    /// The weights the load reached, in its order, each with whether the model writes it after
-    /// the load.
-    pub fn into_order(self) -> Vec<(WeightKey, bool)> {
-        self.order.into_inner()
-    }
-
-    /// The weights the load reached, in its order, each with whether the model writes it after
-    /// the load and its bytes: what a load of them on a device would take.
-    pub fn into_loads(self) -> Vec<(WeightKey, bool, u64)> {
-        self.order
-            .into_inner()
-            .into_iter()
-            .zip(self.lengths.into_inner())
-            .map(|((key, writable), length)| (key, writable, length))
-            .collect()
-    }
-
-    /// Records `key` and states its tensor of `shape` elements at an address of its own.
-    fn tensor(&self, key: &WeightKey, shape: &Shape, writable: bool) -> weights::Result<Tensor> {
-        self.order.borrow_mut().push((key.clone(), writable));
-
-        // Every tensor takes at least one aligned block, so no two share an address.
-        let length = key
-            .dtype
-            .storage_bytes(shape.elem_count())
-            .map_or(u64::MAX, |bytes| bytes as u64);
-        self.lengths.borrow_mut().push(length);
-        let bytes = length.max(1);
-        let address = self.next.get();
-        self.next.set(
-            address.saturating_add(
-                // Two tensors lie a multiple of the allocator's alignment apart, as two
-                // device allocations do.
-                bytes
-                    .div_ceil(ops::allocator::ALIGNMENT)
-                    .saturating_mul(ops::allocator::ALIGNMENT),
-            ),
-        );
-
-        Ok(ops::meta_at(address, shape.clone(), key.dtype)?)
-    }
-}
-
-impl RetainedWeights for MetaWeights {
-    fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
-        self.tensor(key, shape, false).map(Some)
-    }
-
-    fn publish(&self, key: &WeightKey, shape: &Shape, _bytes: &[u8]) -> weights::Result<Tensor> {
-        self.tensor(key, shape, false)
-    }
-
-    fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
-        self.tensor(key, shape, true)
-    }
-}
 
 /// The weights of `target` that replace the ones of `serving`, position by position: each pair
 /// is the key that serves and the key that takes its place.
 ///
 /// Both are the orders of two loads of one model ([`WeightStore::finish`],
-/// [`MetaWeights::into_order`]). A load's order is the identity of its weights, so the two are
-/// compared in step, and whatever differs beside the files is a load of other tensors, except
+/// [`weights::MetaWeights::into_order`]). A load's order is the identity of its weights, so the two
+/// are compared in step, and whatever differs beside the files is a load of other tensors, except
 /// that a stack may hold the same parts in another order (another arrangement of the same
 /// checkpoint, as an expert redistribution loads).
 ///

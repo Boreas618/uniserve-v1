@@ -26,10 +26,10 @@ use crate::runner::step::{self, StepConfig};
 use crate::storage::client::StorageClient;
 use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::{CacheLayout, KvStorage};
-use crate::storage::reload::MetaWeights;
 use crate::storage::weights::WeightStore;
 use crate::storage::weights::convert::Converter;
 use crate::worker::Worker;
+use weights::MetaWeights;
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
 /// target, along with its routed expert layers captured when the model opened.

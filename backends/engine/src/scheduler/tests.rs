@@ -3460,6 +3460,54 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
     );
 }
 
+#[test]
+fn default_report_period_none_publishes_stats_and_copy_stream_time_at_stats_period() {
+    let (mut sched, mut pool, out_rx, _stamped) = make_dual_scheduler_stamped(64, 64);
+    assert_eq!(
+        sched.policy.config.report_period, None,
+        "default SchedulerConfig leaves report_period to the runtime"
+    );
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while out_rx.try_recv().is_ok() {}
+
+    // Record observed host-tier copy stream time as an empty copy carrier batch does.
+    let mut forward = proto::report::ForwardStats::default();
+    let copy_busy = proto::report::StreamTime {
+        stream: "copy".to_owned(),
+        state: "busy".to_owned(),
+    };
+    forward.stream_us.insert(copy_busy.clone(), 1_234);
+    sched.count_observed(&crate::batch::BatchOutput {
+        calls: Vec::new(),
+        timing: crate::batch::TimingCounters::default(),
+        forward_stats: Some(forward),
+    });
+
+    // Before `STATS_PERIOD` elapses, no periodic `Output::Stats` is emitted.
+    sched.obs.published = sched.clock.now();
+    sched.step();
+    assert!(
+        std::iter::from_fn(|| out_rx.try_recv().ok()).all(|out| !matches!(out, Output::Stats(_))),
+        "must not emit periodic stats before STATS_PERIOD"
+    );
+
+    // Once `STATS_PERIOD` elapses with `report_period == None`, periodic stats publish and carry
+    // the accumulated copy stream time.
+    sched.obs.published = sched.clock.now() - crate::scheduler::STATS_PERIOD;
+    sched.step();
+    let published = std::iter::from_fn(|| out_rx.try_recv().ok()).find_map(|out| match out {
+        Output::Stats(stats) => Some(stats),
+        _ => None,
+    });
+    let stats = published.expect("report_period = None must publish Output::Stats at STATS_PERIOD");
+    let copy_us = stats
+        .worker_forward_stats
+        .as_ref()
+        .and_then(|worker| worker.stream_us.get(&copy_busy))
+        .copied();
+    assert_eq!(copy_us, Some(1_234));
+}
+
 /// During an in-place generation trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`):
 /// 1. `SetSchedule` pauses prefix-cache publication on `Contexts` (`publishing() == false`), so
 ///    trial commits keep filled blocks private and never register them in the pool;

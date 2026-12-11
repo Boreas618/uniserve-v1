@@ -27,8 +27,8 @@ use storage::manifest::{Epoch, Manifest, Rank, Request, Storage};
 
 use super::ranks::ModelRunner;
 use crate::storage::manifest;
-use crate::storage::reload::MetaWeights;
 use crate::storage::storage_key;
+use weights::MetaWeights;
 
 /// What placing each rank `describing.launch` places on its host on each GPU the launch gives
 /// those ranks costs ([`Description`]).
