@@ -193,6 +193,205 @@ fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
     assert!(!keeps_a_schedule(&node));
 }
 
+/// When `commit` transitions off `Numerics::trial` (`numerics.is_some()`), it must pause and
+/// drain all in-flight trial batches while `publishing == false`, switch to the committed
+/// `numerics`, and only then send `Message::CommitSchedule` inside the same quiescent boundary
+/// before `Resume`.
+#[test]
+fn commit_with_new_numerics_switches_off_trial_before_re_enabling_publication() {
+    let node = on_trial();
+    let committed_numerics = numerics(2);
+    let (spy_tx, spy_rx) = crossbeam_channel::unbounded::<Message>();
+    let real_tx = node.schedulers[0].clone();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_thread = Arc::clone(&seen);
+
+    let forwarder = std::thread::spawn(move || {
+        while let Ok(msg) = spy_rx.recv() {
+            let label = match &msg {
+                Message::Pause(_) => "Pause".to_owned(),
+                Message::Resume => "Resume".to_owned(),
+                Message::CommitSchedule => "CommitSchedule".to_owned(),
+                Message::Numerics(num, force_preempt, _) => {
+                    let which = if *num == committed_numerics {
+                        "committed"
+                    } else {
+                        "other"
+                    };
+                    format!("Numerics({which}, force_preempt={force_preempt})")
+                }
+                _ => "Other".to_owned(),
+            };
+            seen_thread.lock().unwrap().push(label);
+            let _ = real_tx.send(msg);
+        }
+    });
+
+    commit(
+        &[spy_tx],
+        Some(&node.route),
+        (&node.workers, &node.binding),
+        2,
+        Some(committed_numerics),
+    )
+    .unwrap();
+    forwarder.join().unwrap();
+
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            "Pause",
+            "Numerics(committed, force_preempt=false)",
+            "CommitSchedule",
+            "Resume",
+        ],
+        "commit must drain trial batches under Pause and switch off trial numerics BEFORE \
+         sending CommitSchedule to re-enable publication"
+    );
+    assert_eq!(serving(&node), [2]);
+    assert!(!keeps_a_schedule(&node));
+}
+
+/// When `switch_whole` fails mid-switch (after `SetSchedule`, `route.switch`, and
+/// `Numerics(trial)` already executed on live ranks/schedulers), the entire rollback must run
+/// inside the same quiescent `at_boundary` without ever sending `Resume` in a half-switched state,
+/// and must invoke `Numerics(kept, force_preempt=true)` consistently with `switch`.
+#[test]
+fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_half_switched() {
+    let node = Node::start();
+    assert!(prepares(&node, 2));
+    let kept_numerics = numerics(1);
+    let next_numerics = numerics(2);
+    let trial_numerics = Numerics::trial(kept_numerics, next_numerics);
+
+    let (proxy_tx, proxy_rx) = crossbeam_channel::unbounded::<Message>();
+    let real_tx = node.schedulers[0].clone();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_thread = Arc::clone(&seen);
+    let forwarder = std::thread::spawn(move || {
+        while let Ok(msg) = proxy_rx.recv() {
+            let label = match &msg {
+                Message::Prepare(_) => "Prepare".to_owned(),
+                Message::Pause(_) => "Pause".to_owned(),
+                Message::Resume => "Resume".to_owned(),
+                Message::SetSchedule(_, _) => "SetSchedule".to_owned(),
+                Message::RollbackSchedule(_) => "RollbackSchedule".to_owned(),
+                Message::SetGraphs(_, _) => "SetGraphs".to_owned(),
+                Message::Numerics(num, force_preempt, _) => {
+                    let which = if *num == trial_numerics {
+                        "trial"
+                    } else if *num == kept_numerics {
+                        "kept"
+                    } else {
+                        "other"
+                    };
+                    format!("Numerics({which}, force_preempt={force_preempt})")
+                }
+                _ => "Other".to_owned(),
+            };
+            seen_thread.lock().unwrap().push(label);
+            let _ = real_tx.send(msg);
+        }
+    });
+
+    // Second synthetic scheduler accepts Prepare/Pause/SetSchedule/Numerics(trial), then fails
+    // on SetGraphs(next) so `switch_whole` hits a failure AFTER `route.switch(2)` already ran.
+    let (fail_tx, fail_rx) = crossbeam_channel::unbounded::<Message>();
+    let real_for_prep = node.schedulers[0].clone();
+    let failing = std::thread::spawn(move || {
+        let mut saw_set_graphs = false;
+        while let Ok(msg) = fail_rx.recv() {
+            match msg {
+                Message::Prepare(reply) => {
+                    let _ = real_for_prep.send(Message::Prepare(reply));
+                }
+                Message::Pause(reply) => {
+                    let _ = reply.send(());
+                }
+                Message::SetSchedule(_, reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Message::RollbackSchedule(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Message::Numerics(_, _, reply) => {
+                    let _ = reply.send(());
+                }
+                Message::SetGraphs(_, reply) => {
+                    if !saw_set_graphs {
+                        // Drop the first `SetGraphs` reply to fail `switch_whole` right after
+                        // `route.switch` and `Numerics(trial)`.
+                        saw_set_graphs = true;
+                        drop(reply);
+                    } else {
+                        let _ = reply.send(());
+                    }
+                }
+                Message::Resume => {}
+                _ => {}
+            }
+        }
+    });
+
+    let empty_limits = || {
+        Arc::new(crate::scheduler::GraphLimits {
+            config: proto::config::SchedulerConfig::default(),
+            buckets: Vec::new(),
+            functions: Vec::new(),
+            max_logprobs: 0,
+            model: None,
+        })
+    };
+    let kept_limits = empty_limits();
+    let next_limits = empty_limits();
+    let failed = switch(
+        &[proxy_tx, fail_tx],
+        Some(&node.route),
+        &node.workers,
+        &node.served,
+        (2, Box::new(drop)),
+        &modules(None),
+        Some((&next_limits, &kept_limits)),
+        (kept_numerics, next_numerics),
+    );
+    assert!(failed.is_err(), "failing SetGraphs must fail switch_whole");
+    forwarder.join().unwrap();
+    failing.join().unwrap();
+
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(
+        events.iter().filter(|e| e.as_str() == "Pause").count(),
+        1,
+        "rollback must stay inside the same single Pause boundary: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.as_str() == "Resume").count(),
+        1,
+        "must never send an intermediate Resume in a half-switched state: {events:?}"
+    );
+    assert_eq!(
+        events,
+        vec![
+            "Prepare",
+            "Pause",
+            "SetSchedule",
+            "Numerics(trial, force_preempt=false)",
+            "SetGraphs",
+            "RollbackSchedule",
+            "Numerics(kept, force_preempt=true)",
+            "SetGraphs",
+            "Resume",
+        ],
+        "switch_whole rollback sequence inside one quiescent boundary"
+    );
+    assert_eq!(node.served.kernels(), 1);
+    assert_eq!(node.served.schedule(), 1);
+    assert_eq!(serving(&node), [1]);
+    assert!(holds_one(&node));
+    assert!(!keeps_a_schedule(&node));
+}
+
 #[test]
 fn boundary_reclamation_succeeds_on_meta_workers_without_blocking() {
     let node = Node::start();

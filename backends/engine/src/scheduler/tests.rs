@@ -3300,15 +3300,14 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
     );
 }
 
-/// Regression for Stage 5 in-place generation trial: while an in-place generation update is on
-/// trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`), workers arm
 /// During an in-place generation trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`):
 /// 1. `SetSchedule` pauses prefix-cache publication on `Contexts` (`publishing() == false`), so
 ///    trial commits keep filled blocks private and never register them in the pool;
 /// 2. Any pre-trial `Completion::Move(kv_rw -> kv_ro)` stays deferred without head-of-line
-///    blocking intra-arena `kv_rw -> kv_rw` compaction moves while workers hold `begin_trial`;
-/// 3. `CommitSchedule` and `RollbackSchedule` immediately restore `publishing() == true` and
-///    dispatch deferred `kv_rw -> kv_ro` moves.
+///    blocking intra-arena `kv_rw -> kv_rw` compaction moves while workers hold `begin_trial`,
+///    and does NOT trigger `has_idle_moves()` busy-spinning on idle groups;
+/// 3. `CommitSchedule` and `RollbackSchedule` immediately restore `publishing() == true`,
+///    re-arm `has_idle_moves()`, and dispatch deferred `kv_rw -> kv_ro` moves.
 #[test]
 fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or_rollback() {
     let DualSchedulerFixture {
@@ -3373,6 +3372,21 @@ fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or
         after: Vec::new(),
     };
     push_completion(&mut pool, RequestId(0), publish_move);
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert!(
+        mapped.lock().unwrap().is_empty(),
+        "deferred rw -> ro move must not dispatch during generation trial"
+    );
+    assert!(
+        !sched.has_idle_moves(),
+        "deferred rw -> ro move alone on an idle group must not spin Scheduler::run via idle_moves"
+    );
+    assert!(
+        !sched.has_active_moves(),
+        "deferred rw -> ro move alone must not count as an active move"
+    );
+
     push_completion(&mut pool, RequestId(0), compact_move);
     sched.step();
     let _ = drain_requests(&mut pool);
@@ -3406,13 +3420,21 @@ fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or
         1,
         "deferred rw -> ro publish move must remain held while trial is active"
     );
+    assert!(
+        !sched.has_idle_moves(),
+        "idle group holding only a deferred rw -> ro move must remain quiescent after compaction finishes"
+    );
 
-    // `CommitSchedule` ends the trial: publication resumes immediately and the deferred
-    // `rw -> ro` move dispatches.
+    // `CommitSchedule` ends the trial: publication resumes immediately, `has_idle_moves()` wakes
+    // the idle group, and the deferred `rw -> ro` move dispatches on the next step.
     sched.apply(Message::CommitSchedule);
     assert!(
         sched.serving.contexts().publishing(),
         "CommitSchedule must resume prefix-cache publication"
+    );
+    assert!(
+        sched.has_idle_moves(),
+        "CommitSchedule must make the deferred rw -> ro move immediately runnable on the idle group"
     );
     sched.step();
     {

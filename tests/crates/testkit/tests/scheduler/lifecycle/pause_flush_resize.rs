@@ -496,6 +496,99 @@ fn an_untrusted_rollback_with_unchanged_numerics_publishes_no_trial_blocks_and_r
     assert_eq!(harness.failure(), None);
 }
 
+/// A running request that committed trusted pre-trial blocks (`> 0` full blocks) before entering
+/// an unchanged-numerics generation trial advances across new block boundaries during the trial
+/// without publishing any trial block; on untrusted rollback (`RollbackSchedule`, then
+/// `Message::Numerics(same, true)`), it is preempted and resumes strictly at its pre-trial
+/// trusted block boundary (re-hitting pre-trial blocks and recomputing every trial position).
+#[test]
+fn a_running_request_with_pre_trial_trusted_prefix_resumes_at_its_pre_trial_boundary_after_untrusted_rollback()
+ {
+    let same_numerics = testkit::numerics();
+    let mut harness = Deployment::tokens().numerics(same_numerics).build();
+
+    // Start a request before the trial whose 13-token prompt fills 3 full blocks (`3 * BLOCK = 12`
+    // trusted positions) and keep it running with a 30-token generation budget.
+    let running = harness.submit(token(1, 13, 30));
+    harness.run_until(100, |harness| harness.tokens(running).len() >= 2);
+    let pre_trial_commits = harness
+        .taken()
+        .into_iter()
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .count();
+    assert!(
+        pre_trial_commits >= 3,
+        "pre-trial prefill must commit its 3 full trusted blocks before the trial begins: {pre_trial_commits}"
+    );
+    assert!(
+        harness.terminal(running).is_none(),
+        "request must still be running when the generation trial starts"
+    );
+
+    // Enter a generation trial at a boundary with unchanged numerics (`SetSchedule` pauses
+    // publication).
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (asked, prep_rx) = bounded(1);
+    harness.apply(Message::Prepare(asked));
+    let prepared = prep_rx
+        .try_recv()
+        .unwrap()
+        .prepare(builtins().clone(), None)
+        .unwrap();
+    let (reply, set_rx) = bounded(1);
+    harness.apply(Message::SetSchedule(Box::new(prepared), reply));
+    set_rx.try_recv().unwrap().unwrap();
+    harness.apply(Message::Resume);
+
+    // Advance the same running request across multiple new block boundaries during the trial
+    // (past positions 16 and 20) while asserting ZERO `Request::Commit` are published.
+    let taken_before_trial = harness.taken().len();
+    harness.run_until(100, |harness| harness.tokens(running).len() >= 10);
+    let trial_commits: Vec<_> = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_trial)
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .collect();
+    assert!(
+        trial_commits.is_empty(),
+        "trial steps must not publish any block into the pool: {trial_commits:?}"
+    );
+
+    // Untrusted rollback with unchanged numerics preempts the running request and resumes it.
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (reply, rb_rx) = bounded(1);
+    harness.apply(Message::RollbackSchedule(reply));
+    rb_rx.try_recv().unwrap().unwrap();
+    let batches_before_rollback = harness.batches().len();
+    let (reply, renumbered) = bounded(1);
+    harness.apply(Message::Numerics(same_numerics, true, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(200);
+
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 30);
+    let resumed_prefill = harness
+        .batches()
+        .into_iter()
+        .skip(batches_before_rollback)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&running))
+        .expect("untrusted rollback must preempt and resume the running request");
+    let resume_pos = crate::harness::row_positions(&resumed_prefill, running)[0];
+    assert_eq!(
+        resume_pos,
+        3 * i32::try_from(BLOCK).unwrap(),
+        "running request must resume strictly at its pre-trial trusted block boundary (12), \
+         re-hitting all 3 pre-trial blocks without hitting any unpublished trial block"
+    );
+    assert_eq!(harness.failure(), None);
+}
+
 /// On a trusted rollback with unchanged numerics (`Message::Numerics(same, false)`), running
 /// requests continue without forced preemption and subsequent commits resume publishing.
 #[test]
