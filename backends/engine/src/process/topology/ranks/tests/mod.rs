@@ -91,6 +91,7 @@ fn engine_head(server: &StorageServer, epoch: u64, generation: u64) -> StorageCl
         epoch,
         generation,
         server.claim(epoch),
+        crate::storage::client::StorageContext::default(),
     )
     .unwrap()
 }

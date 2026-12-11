@@ -189,8 +189,14 @@ fn rank(server: &StorageServer) -> (Client, Arc<StorageClient>) {
         .claim(Claimant::Head, EPOCH, vec![scope()], Vec::new())
         .unwrap();
 
-    let client =
-        StorageClient::connect_rank(&launch(server, claim, EPOCH, false), GROUP, 0, 1).unwrap();
+    let client = StorageClient::connect_rank(
+        &launch(server, claim, EPOCH, false),
+        GROUP,
+        0,
+        1,
+        engine::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     (head, client)
 }
 
@@ -667,10 +673,22 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     let next = EPOCH + 1;
     head.claim(Claimant::Head, next, vec![scope()], Vec::new())
         .unwrap();
-    let serving =
-        StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 1).unwrap();
-    let target =
-        StorageClient::connect_rank(&launch(&server, claim, next, false), GROUP, 0, 2).unwrap();
+    let serving = StorageClient::connect_rank(
+        &launch(&server, claim, EPOCH, false),
+        GROUP,
+        0,
+        1,
+        engine::storage::client::StorageContext::default(),
+    )
+    .unwrap();
+    let target = StorageClient::connect_rank(
+        &launch(&server, claim, next, false),
+        GROUP,
+        0,
+        2,
+        engine::storage::client::StorageContext::default(),
+    )
+    .unwrap();
 
     // An appended context of two layers of two heads of 256 BF16 elements in blocks of 64
     // positions: a 128 KiB page a layer, aligned at its size.
@@ -993,8 +1011,14 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
         write_protection: WriteProtection::Always,
     };
 
-    let client1 =
-        StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 1).unwrap();
+    let client1 = StorageClient::connect_rank(
+        &launch(&server, claim, EPOCH, false),
+        GROUP,
+        0,
+        1,
+        engine::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut worker1 =
         KvStorage::open(make_config(), (device, &[], EPOCH), &*client1, &stream).unwrap();
     worker1
@@ -1071,8 +1095,14 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
 
     // Respawned worker 2 opens the same scope/epoch: ImmutableArena re-imports zero-copy with all
     // published data intact; MutableArena allocates 4 fresh zeroed local segments.
-    let client2 =
-        StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 2).unwrap();
+    let client2 = StorageClient::connect_rank(
+        &launch(&server, claim, EPOCH, false),
+        GROUP,
+        0,
+        2,
+        engine::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let worker2 = KvStorage::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
     assert_eq!(worker2.dual_held_segments(), Some((4, 4)));
     let keys2 = worker2.blocks(0).unwrap().field(0, "keys").unwrap().0;

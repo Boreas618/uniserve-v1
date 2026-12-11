@@ -143,6 +143,7 @@ fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeM
         READER,
         READER,
         server.claim(READER),
+        crate::storage::client::StorageContext::default(),
     )
     .unwrap();
     let _pairs = reader.open(open.clone()).unwrap();
@@ -390,8 +391,15 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     successor.epoch = 2;
     let next_ranks = loaded(&successor);
     let next_open = layout(&successor, &next_ranks).unwrap();
-    let next =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let next = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        2,
+        2,
+        server.claim(2),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
@@ -455,6 +463,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         launch.epoch,
         launch.engine,
         storage.claim,
+        crate::storage::client::StorageContext::default(),
     )
     .unwrap();
     let _pairs = again.open(open).unwrap();
@@ -791,8 +800,15 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
     let mut successor = launch.clone();
     successor.epoch = 2;
     let next_open = layout(&successor, &loaded(&successor)).unwrap();
-    let next =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let next = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        2,
+        2,
+        server.claim(2),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[arena].limit;

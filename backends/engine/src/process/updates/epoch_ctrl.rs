@@ -1910,8 +1910,15 @@ mod tests {
         use testkit::serving::{DEPLOYMENT, StorageServer};
 
         let server = StorageServer::start();
-        let head =
-            StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap();
         let unit_bytes = 64u64;
         let seg_units = 16u32;
         let kv_units = 64u32;

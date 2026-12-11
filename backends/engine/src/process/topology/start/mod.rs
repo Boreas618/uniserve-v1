@@ -848,6 +848,7 @@ pub(crate) fn start(
             launch.epoch,
             launch.engine,
             storage.claim,
+            crate::process::control::host::EpochContext::current().storage_context(),
         )?;
         // An epoch update's target holds the transfer contexts of its own and its predecessor's GPUs
         // from here, its weights loaded, until its predecessor's storage is retired: they start

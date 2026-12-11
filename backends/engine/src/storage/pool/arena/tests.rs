@@ -10,7 +10,8 @@ use super::{Arena, ArenaProtection, Extent};
 /// any hardcoded timeout.
 #[test]
 fn a_give_back_waits_for_the_launches_that_lease_its_units() {
-    let extent = Extent::new(64, None);
+    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
+    let extent = Extent::new(64, None, Some(std::sync::Arc::clone(&cancel)));
     let before = extent.lease().unwrap();
 
     // The arena gives back the units from byte 48: the launch issued before still leases
@@ -38,15 +39,11 @@ fn a_give_back_waits_for_the_launches_that_lease_its_units() {
     // The later launch's lease ends at the extent (48): it holds no unit past 48.
     extent.wait_returned(48).unwrap();
 
-    // While `after` (end = 48) is live, waiting from 40 aborts immediately on epoch cancellation.
-    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
-    let mut ctx = crate::process::control::host::EpochContext::default();
-    ctx.cancel = Some(std::sync::Arc::clone(&cancel));
-    let cancel_ctx = ctx.clone();
+    // While `after` (end = 48) is live, waiting from 40 aborts immediately on epoch cancellation,
+    // even on a thread that never entered any `EpochContext` TLS.
     let extent_cancel = extent.clone();
     let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
     let cancel_waiter = std::thread::spawn(move || {
-        let _guard = cancel_ctx.enter();
         let _ = cancel_tx.send(extent_cancel.wait_returned(40));
     });
     assert!(matches!(
@@ -132,7 +129,8 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
 /// immediately on epoch cancellation when a pre-shrink launch still holds the tail.
 #[test]
 fn ro_extent_drains_only_pre_shrink_launches() {
-    let extent = Extent::new(128, None);
+    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
+    let extent = Extent::new(128, None, Some(std::sync::Arc::clone(&cancel)));
     extent.set_ro(64);
     let before = extent.lease().unwrap();
 
@@ -157,14 +155,9 @@ fn ro_extent_drains_only_pre_shrink_launches() {
 
     extent.wait_ro_returned(48).unwrap();
 
-    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
-    let mut ctx = crate::process::control::host::EpochContext::default();
-    ctx.cancel = Some(std::sync::Arc::clone(&cancel));
-    let cancel_ctx = ctx.clone();
     let extent_cancel = extent.clone();
     let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
     let cancel_waiter = std::thread::spawn(move || {
-        let _guard = cancel_ctx.enter();
         let _ = cancel_tx.send(extent_cancel.wait_ro_returned(32));
     });
     assert!(matches!(
@@ -561,16 +554,12 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     // Releasing idle step pages (`Drain` idle) must wait for any live `Extent::lease()` (even when
     // KV extent is `0`) to drop before unmapping, then reset `mapped_chunks` to `0` and
     // `Extent::step_end` to `step_start`, while preserving the VA span for transparent re-mapping.
-    let zero_extent = Extent::new(0, None);
-    let zero_lease = zero_extent.lease().unwrap();
     let zero_cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
-    let mut zero_ctx = crate::process::control::host::EpochContext::default();
-    zero_ctx.cancel = Some(std::sync::Arc::clone(&zero_cancel));
-    let zero_ctx_bg = zero_ctx.clone();
+    let zero_extent = Extent::new(0, None, Some(std::sync::Arc::clone(&zero_cancel)));
+    let zero_lease = zero_extent.lease().unwrap();
     let zero_extent_bg = zero_extent.clone();
     let (zero_tx, zero_rx) = crossbeam_channel::bounded(1);
     let zero_waiter = std::thread::spawn(move || {
-        let _guard = zero_ctx_bg.enter();
         let _ = zero_tx.send(zero_extent_bg.wait_all_returned());
     });
     assert!(
@@ -1643,4 +1632,62 @@ fn dual_arena_unit_offset_aligns_mutable_pages_past_guard_page() {
     let linear =
         Arena::meta(units, unit_bytes, 0, ArenaProtection::default()).expect("linear arena");
     assert_eq!(linear.unit_offset(unit_bytes + 4096), unit_bytes);
+}
+
+/// Verifies that [`Extent`] waits consult only the [`CancelSignal`] explicitly bound at
+/// construction and ignore whatever [`EpochContext`] cancellation signal happens to be entered in
+/// thread-local storage on the waiting thread.
+#[test]
+fn extent_cancellation_uses_explicit_signal_and_ignores_unrelated_tls_context() {
+    use crate::process::control::host::{CancelSignal, EpochContext};
+
+    // Case 1: explicit cancel signal aborts `wait_returned` even while an unrelated non-cancelled
+    // `EpochContext` is active in TLS on the waiting thread.
+    let explicit_cancel = Arc::new(CancelSignal::default());
+    let extent = Extent::new(64, None, Some(Arc::clone(&explicit_cancel)));
+    let held = extent.lease().unwrap();
+    let extent_bg = extent.clone();
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    let t1 = std::thread::spawn(move || {
+        let mut tls = EpochContext::default();
+        tls.cancel = Some(Arc::new(CancelSignal::default()));
+        let _guard = tls.enter();
+        let _ = tx1.send(extent_bg.wait_returned(0));
+    });
+    assert!(matches!(
+        rx1.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    explicit_cancel.trigger();
+    let res = rx1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("explicit cancel must wake waiter regardless of TLS");
+    assert!(res.is_err(), "explicit cancellation must return Err");
+    t1.join().unwrap();
+    drop(held);
+
+    // Case 2: an `Extent` constructed with `cancel = None` must NOT spuriously abort when the
+    // waiting thread has an unrelated already-triggered `CancelSignal` in TLS; it waits cleanly
+    // until the lease drops and returns `Ok(())`.
+    let uncancellable = Extent::new(64, None, None);
+    let held2 = uncancellable.lease().unwrap();
+    let uncancellable_bg = uncancellable.clone();
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    let t2 = std::thread::spawn(move || {
+        let tls_cancel = Arc::new(CancelSignal::default());
+        tls_cancel.trigger();
+        let mut tls = EpochContext::default();
+        tls.cancel = Some(tls_cancel);
+        let _guard = tls.enter();
+        let _ = tx2.send(uncancellable_bg.wait_returned(0));
+    });
+    assert!(matches!(
+        rx2.recv_timeout(Duration::from_millis(30)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    drop(held2);
+    rx2.recv_timeout(Duration::from_secs(2))
+        .expect("lease drop must wake waiter")
+        .expect("unrelated TLS cancel must not fail an uncancellable extent");
+    t2.join().unwrap();
 }

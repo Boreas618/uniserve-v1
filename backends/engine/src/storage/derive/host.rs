@@ -877,7 +877,16 @@ mod tests {
             standby: false,
             standby_storage: proto::request::StandbyStorage::default(),
         };
-        let client = |rank| StorageClient::connect_rank(&launch, GROUP, rank, 1).unwrap();
+        let client = |rank| {
+            StorageClient::connect_rank(
+                &launch,
+                GROUP,
+                rank,
+                1,
+                crate::storage::client::StorageContext::default(),
+            )
+            .unwrap()
+        };
         (head, [client(0), client(1)])
     }
 

@@ -18,7 +18,7 @@ use storage::protocol::{Region, Span};
 use storage::{Key, Location};
 
 use crate::error::{Error, Result};
-use crate::process::control::host::{CancelSignal, EpochContext};
+use crate::process::control::host::CancelSignal;
 use crate::storage::allocation::Storage;
 use crate::storage::pool::arena::{EventWaiters, wait_state_or_cancel};
 
@@ -578,20 +578,11 @@ impl PendingBufferDrain {
 
     /// Blocks OUTSIDE any registry or storage mutex until every active copy lease referencing the
     /// detached registrations has completed (`CopyTicket::wait()` + drop), aborting immediately if
-    /// the current epoch's [`CancelSignal`] fires.
+    /// `cancel` fires.
     ///
     /// Returns `Ok(())` once `active == 0` for every detached entry, or `Err(remaining)` if
     /// cancelled while copies remain active (caller MUST NOT execute `cuMemUnmap` on error).
-    pub(crate) fn wait(self) -> std::result::Result<(), usize> {
-        let cancel = EpochContext::current().cancel;
-        self.wait_or_cancel(cancel.as_deref())
-    }
-
-    /// Like [`Self::wait`], checking an explicit [`CancelSignal`].
-    pub(crate) fn wait_or_cancel(
-        self,
-        cancel: Option<&CancelSignal>,
-    ) -> std::result::Result<(), usize> {
+    pub(crate) fn wait(self, cancel: Option<&CancelSignal>) -> std::result::Result<(), usize> {
         if self.leases.is_empty() {
             return Ok(());
         }
@@ -856,18 +847,12 @@ impl BufferRegistration {
     }
 
     /// Detaches this registration and blocks until every active copy referencing it has finished
-    /// (`CopyTicket::wait()` + lease drop) or the current epoch cancels.
-    pub(crate) fn unregister_and_drain(&self) -> std::result::Result<(), usize> {
-        self.detach().wait()
-    }
-
-    /// Like [`Self::unregister_and_drain`], checking an explicit [`CancelSignal`].
-    #[cfg(test)]
-    pub(crate) fn unregister_and_drain_or_cancel(
+    /// (`CopyTicket::wait()` + lease drop) or `cancel` triggers.
+    pub(crate) fn unregister_and_drain(
         &self,
         cancel: Option<&CancelSignal>,
     ) -> std::result::Result<(), usize> {
-        self.detach().wait_or_cancel(cancel)
+        self.detach().wait(cancel)
     }
 }
 
@@ -1226,7 +1211,7 @@ mod tests {
         let give_back = std::thread::spawn(move || {
             let drain = r_src.detach();
             barrier_bg.wait();
-            drain.wait().expect("active copy drains");
+            drain.wait(None).expect("active copy drains");
             unmapped_bg.store(true, Ordering::Release);
         });
 
@@ -1378,7 +1363,7 @@ mod tests {
                     ),
                 );
                 std::thread::yield_now();
-                r_src.unregister_and_drain().expect("drain completes");
+                r_src.unregister_and_drain(None).expect("drain completes");
                 // Simulates `cuMemUnmap`: must NEVER be observed true by any active copy.
                 seg.unmapped.store(true, Ordering::Release);
             }
@@ -1452,13 +1437,13 @@ mod tests {
         let pinned = reg.get(k_src, gpu0).expect("live sibling resolves");
         assert_eq!(pinned.read_ptr(), 0x1000_0000);
 
-        // With `pinned` still held, cancelling the epoch aborts `unregister_and_drain_or_cancel`
+        // With `pinned` still held, cancelling the epoch aborts `unregister_and_drain`
         // immediately, reporting `Err(1)` active lease rather than returning `Ok(())`.
         let cancel = CancelSignal::default();
         cancel.trigger();
-        assert_eq!(r_live.unregister_and_drain_or_cancel(Some(&cancel)), Err(1));
+        assert_eq!(r_live.unregister_and_drain(Some(&cancel)), Err(1));
         // Second detach is idempotent (already detached).
-        assert_eq!(r_live.unregister_and_drain_or_cancel(Some(&cancel)), Ok(()));
+        assert_eq!(r_live.unregister_and_drain(Some(&cancel)), Ok(()));
         drop(pinned);
     }
 }

@@ -795,7 +795,10 @@ pub(crate) fn load_ranks_with_hook(
     // When the host runtime opened with deferred context retention (after startup OOM), ensure
     // every managed device's context is recorded and symmetric local P2P access is enabled once
     // rank loading has reclaimed room and retained primary contexts.
-    if let Some(runtime) = crate::process::control::host::current_runtime() {
+    if let Some(runtime) = ranks
+        .iter()
+        .find_map(|rank| rank.client.as_deref().and_then(StorageClient::runtime))
+    {
         runtime
             .ensure_peer_access()
             .context("enabling local peer-to-peer access across runtime devices")?;
@@ -1248,6 +1251,7 @@ fn load_rank(
     // Exchange Step 1 readiness across `host` before entering Step 3 (`communicator_over`) so a
     // single-rank storage/context failure never strands peer ranks inside the first collective.
     let step1_local = (|| -> Result<_> {
+        let storage_ctx = crate::process::control::host::EpochContext::current().storage_context();
         let state = match backing {
             Backing::Serving { storage, .. } => {
                 let client = StorageClient::connect_rank(
@@ -1255,6 +1259,7 @@ fn load_rank(
                     model_runner.group(),
                     model_runner.rank(),
                     model_runner.engine_id(),
+                    storage_ctx,
                 )
                 .context("connecting to the Storage Server")?;
                 let (_, fraction) = model_runner.fractions()?;
@@ -1302,6 +1307,7 @@ fn load_rank(
                     model_runner.group(),
                     model_runner.rank(),
                     engine_id,
+                    storage_ctx,
                 )
                 .context("connecting the sanitizer rank to the Storage Server")?;
                 let private = client
@@ -1354,6 +1360,10 @@ fn load_rank(
                 })
                 .context("starting the rank's meta load")?;
             let least_priority = matches!(backing, Backing::Sanitizer { .. });
+            let runtime = client
+                .as_ref()
+                .and_then(|client| client.runtime())
+                .map(Arc::as_ref);
             let (group_idx, group_members) = match model_runner.parallel_groups()? {
                 Some(collective) => {
                     let idx = collective.member.map(|(index, _)| index);
@@ -1361,6 +1371,7 @@ fn load_rank(
                     groups_guard.group = group_over(
                         &host,
                         device,
+                        runtime,
                         &collective,
                         client.is_some(),
                         meet,
@@ -1388,6 +1399,7 @@ fn load_rank(
                 let formed = group_over(
                     &host,
                     device,
+                    runtime,
                     &kind.collective,
                     client.is_some(),
                     None,
@@ -1865,10 +1877,17 @@ fn load_rank(
             // colocated or P2P VMM when offloaded onto an idle GPU), and any other weight (one
             // the model writes after its load) lies in this process's own memory.
             let weight_source = weight_sources.get(host_share.0).copied().unwrap_or(device);
+            let serving = if weight_source == device {
+                crate::process::control::host::serving_weight_stores(device)
+            } else {
+                Vec::new()
+            };
             let store = Arc::new(WeightStore::new_readonly_from(
                 Arc::clone(&client),
                 device,
                 weight_source,
+                &serving,
+                platform::current_stream_scope(),
             )?);
             let (model, _) =
                 load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
@@ -2376,7 +2395,7 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
-    let unit = model_runner.segment_granularity(device)?;
+    let unit = model_runner.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
     let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,
@@ -2986,12 +3005,13 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 pub(crate) fn group_over(
     host: &HostGroup,
     device: DeviceId,
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
     communicates: bool,
     meet: Option<Meet>,
     least_priority: bool,
 ) -> Result<Option<Arc<ops::Group>>> {
-    let communicator = communicator_over(host, device, collective, communicates)?;
+    let communicator = communicator_over(host, device, runtime, collective, communicates)?;
 
     communicator
         .map(|communicator| {
@@ -3093,8 +3113,11 @@ fn meeting_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
 /// Physical reclaim quantum on `device` when a driver op (such as `ncclCommInitRank`) hits OOM
 /// without reporting the failed allocation size: the resident runtime's physical slab size when
 /// installed, else the device's hardware VMM allocation granularity (never a hardcoded byte guess).
-fn nccl_reclaim_quantum(device: DeviceId) -> u64 {
-    if let Some(runtime) = crate::process::control::host::current_runtime()
+fn nccl_reclaim_quantum(
+    device: DeviceId,
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+) -> u64 {
+    if let Some(runtime) = runtime
         && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
         && bytes > 0
     {
@@ -3110,6 +3133,7 @@ fn nccl_reclaim_quantum(device: DeviceId) -> u64 {
 fn communicator_over(
     host: &HostGroup,
     device: DeviceId,
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
     communicates: bool,
 ) -> Result<Option<platform::Communicator>> {
@@ -3149,7 +3173,7 @@ fn communicator_over(
                 let _ = comm.abort();
             },
             request_reclaim: &|attempt| {
-                let quantum = nccl_reclaim_quantum(device);
+                let quantum = nccl_reclaim_quantum(device, runtime);
                 tracing::warn!(
                     device = device.0,
                     attempt,

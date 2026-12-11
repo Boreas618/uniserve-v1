@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
-use platform::runtime::{EpochId, SlabLease};
+use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
     PeerMapping, Protection, Quiet, ReadWrite, SegmentKind,
@@ -25,6 +25,7 @@ use storage::Key;
 use tensor::{DType, Shape, Tensor};
 
 use crate::error::{Error, Result};
+use crate::process::control::host::CancelSignal;
 use crate::storage::pool::local_copy::{
     BufferRegistration, DeviceBufferRegistry, LiveDeviceBuffer, PendingBufferDrain,
 };
@@ -109,8 +110,11 @@ fn install_registration(
 
 /// Detaches every registration in `regs` from `DeviceBufferRegistry` in one batch and blocks
 /// OUTSIDE any storage or registry mutex until all active in-process copies referencing them have
-/// completed or the current epoch cancels.
-fn drain_registrations(regs: Vec<BufferRegistration>) -> Result<Duration> {
+/// completed or `cancel` fires.
+fn drain_registrations(
+    regs: Vec<BufferRegistration>,
+    cancel: Option<&CancelSignal>,
+) -> Result<Duration> {
     if regs.is_empty() {
         return Ok(Duration::ZERO);
     }
@@ -120,7 +124,7 @@ fn drain_registrations(regs: Vec<BufferRegistration>) -> Result<Duration> {
     }
     drop(regs);
     let began = Instant::now();
-    drain.wait().map_err(|active| {
+    drain.wait(cancel).map_err(|active| {
         Error::Invalid(format!(
             "{active} active in-process copies still lease segments being unmapped; refusing \
              cuMemUnmap"
@@ -165,6 +169,12 @@ enum Kind {
         /// VMM slot table carrying per-segment [`SegmentPayload`] (slab leases, private
         /// reservations, and `DeviceBufferRegistry` bindings) directly on each physical handle.
         mapping: Box<Mutex<DualMapping<SegmentPayload>>>,
+        /// Explicit host [`DeviceRuntime`] supplying pooled VMM slabs for
+        /// [`Storage::create_segment_local_pooled`]; `None` outside a hosted `Process`.
+        runtime: Option<Arc<dyn DeviceRuntime>>,
+        /// Explicit epoch [`CancelSignal`] checked while draining in-process copy leases before
+        /// VMM unmaps and inherited by [`Extent`](crate::storage::pool::arena::Extent).
+        cancel: Option<Arc<CancelSignal>>,
     },
 }
 
@@ -657,6 +667,8 @@ impl Storage {
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
+        runtime: Option<Arc<dyn DeviceRuntime>>,
+        cancel: Option<Arc<CancelSignal>>,
     ) -> Result<Arc<Self>> {
         let mapping = DualMapping::<SegmentPayload>::reserve_carrying(device, segments, access)?;
         let range = DeviceRange::from(&mapping);
@@ -668,8 +680,18 @@ impl Storage {
                 range,
                 view,
                 mapping: Box::new(Mutex::new(mapping)),
+                runtime,
+                cancel,
             },
         }))
+    }
+
+    /// Returns the explicit epoch [`CancelSignal`] bound to this storage, if segmented with one.
+    pub(crate) fn cancel(&self) -> Option<&Arc<CancelSignal>> {
+        match &self.kind {
+            Kind::Segmented { cancel, .. } => cancel.as_ref(),
+            _ => None,
+        }
     }
 
     fn segment_slot_info(&self, index: usize) -> Option<(DeviceId, u64, u64, SegmentKind)> {
@@ -790,8 +812,10 @@ impl Storage {
         if indices.is_empty() {
             return Ok(());
         }
-        let (regs, dropped_bindings) = match &self.kind {
-            Kind::Segmented { mapping, .. } => {
+        let (regs, dropped_bindings, cancel) = match &self.kind {
+            Kind::Segmented {
+                mapping, cancel, ..
+            } => {
                 let mut guard = lock(mapping);
                 let mut regs = Vec::new();
                 let mut dropped = Vec::new();
@@ -811,13 +835,13 @@ impl Storage {
                         }
                     }
                 }
-                (regs, dropped)
+                (regs, dropped, cancel.as_deref())
             }
             _ => return Ok(()),
         };
         drop(dropped_bindings);
         let count = regs.len();
-        let waited = drain_registrations(regs)?;
+        let waited = drain_registrations(regs, cancel)?;
         let drain_ms = waited.as_millis() as u64;
         if drain_ms > 0 {
             tracing::info!(
@@ -931,7 +955,10 @@ impl Storage {
         bytes: usize,
     ) -> Result<()> {
         let Kind::Segmented {
-            device, mapping, ..
+            device,
+            mapping,
+            runtime,
+            ..
         } = &self.kind
         else {
             return Err(Error::Invariant(
@@ -939,7 +966,7 @@ impl Storage {
             ));
         };
         if bytes > 0
-            && let Some(runtime) = crate::process::control::host::current_runtime()
+            && let Some(runtime) = runtime
         {
             let pool = runtime.slab_pool();
             let lease = match pool.slab_bytes(*device) {
@@ -1575,7 +1602,7 @@ mod tests {
         use storage::protocol::{Region, Span};
         use storage::{Key, Location};
 
-        use crate::process::control::host::{CancelSignal, EpochContext};
+        use crate::process::control::host::CancelSignal;
         use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
 
         let reg = Arc::new(DeviceBufferRegistry::new());
@@ -1654,7 +1681,7 @@ mod tests {
                 pending.extend(r.detach());
             }
             barrier_bg.wait();
-            pending.wait().expect("drain completes");
+            pending.wait(None).expect("drain completes");
             drained_bg.store(true, Ordering::Release);
         });
 
@@ -1686,13 +1713,8 @@ mod tests {
             .expect("k0 resolves before cancellation check");
         let cancel = Arc::new(CancelSignal::default());
         cancel.trigger();
-        let mut ctx = EpochContext::current();
-        ctx.cancel = Some(cancel);
-        let err = {
-            let _guard = ctx.enter();
-            drain_registrations(vec![r_stuck])
-                .expect_err("active copy on cancelled epoch must refuse cuMemUnmap")
-        };
+        let err = drain_registrations(vec![r_stuck], Some(cancel.as_ref()))
+            .expect_err("active copy on cancelled epoch must refuse cuMemUnmap");
         assert!(err.to_string().contains("refusing cuMemUnmap"));
         drop(stuck_plan);
         assert_eq!(reg.len(), 1);

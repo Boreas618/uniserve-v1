@@ -154,8 +154,12 @@ impl ModelRunner {
     /// # Errors
     ///
     /// When the driver cannot state the device's VMM allocation granularity.
-    pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
-        if let Some(runtime) = crate::process::control::host::current_runtime()
+    pub(crate) fn segment_granularity(
+        &self,
+        device: DeviceId,
+        runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+    ) -> Result<u64> {
+        if let Some(runtime) = runtime
             && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
         {
             return Ok(bytes as u64);
@@ -325,7 +329,7 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        let granularity = self.segment_granularity(device)?;
+        let granularity = self.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
         let (share, _) = self.fractions()?;
         let (_, alone) = unreserved(client, device, share)?;
 
@@ -689,7 +693,8 @@ pub(crate) fn unreserved(
     // Resident free slabs parked in this host's `SlabPool` are unmapped physical memory owned by
     // this process and immediately reusable without driver allocation, so add their exact byte
     // count to `cuMemGetInfo::free`.
-    let slab_free = crate::process::control::host::current_runtime()
+    let slab_free = client
+        .runtime()
         .map_or(0, |runtime| runtime.slab_pool().stats(device).free_bytes);
     let effective_free = memory.free.saturating_add(slab_free);
 

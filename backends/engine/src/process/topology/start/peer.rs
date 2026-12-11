@@ -78,6 +78,7 @@ pub(super) fn start_peer(
             launch.epoch,
             launch.engine,
             storage.claim,
+            crate::process::control::host::EpochContext::current().storage_context(),
         )?;
         hosts.open_hosts(&open)?;
 

@@ -574,7 +574,15 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
         )
         .unwrap();
 
-    let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let head1 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        claim1,
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _ = head1
         .open(dual_open(1, "kv-rw-e1-tp4", "kv-ro-tp4", true))
         .unwrap();
@@ -583,8 +591,15 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
         (opened.regions[0].0, opened.regions[1].0)
     };
 
-    let head2 =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let head2 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        2,
+        2,
+        server.claim(2),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _ = head2
         .open(dual_open(2, "kv-rw-e2-tp2", "kv-ro-tp2", true))
         .unwrap();
@@ -643,13 +658,28 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
         )
         .unwrap();
 
-    let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let head1 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        claim1,
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _ = head1
         .open(dual_open(1, "kv-rw-e1", "kv-ro-shared", true))
         .unwrap();
 
-    let head2 =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let head2 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        2,
+        2,
+        server.claim(2),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let _ = head2
         .open(dual_open(2, "kv-rw-e2", "kv-ro-shared", false))
         .unwrap();
@@ -709,8 +739,15 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
         SEGMENT_UNITS,
     )];
 
-    let head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut pairs = head.open(open).unwrap();
     let mut pair = pairs.remove(0);
     let (rw_num, ro_num) = {
@@ -813,8 +850,15 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     // A second epoch opening the same shared `kv-ro-grow` region (as in `soft-rollback` or
     // `hard-fault` respawn) MUST succeed and produce a gap-free table accepted by
     // `segments::of_table`.
-    let head2 =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 1, server.claim(2)).unwrap();
+    let head2 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        2,
+        1,
+        server.claim(2),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut open2 = dual_open(2, "kv-rw-grow-2", "kv-ro-grow", false);
     open2.regions[0].units = SEGMENT_UNITS - 1;
     open2.regions[1].units = SEGMENT_UNITS - 1;
@@ -856,8 +900,15 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     );
 
     // Verify a third `Open` observes all 4 back-to-back segments cleanly via `of_table`.
-    let head3 =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 3, 1, server.claim(3)).unwrap();
+    let head3 = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        3,
+        1,
+        server.claim(3),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut open3 = dual_open(3, "kv-rw-grow-3", "kv-ro-grow", false);
     open3.regions[0].units = SEGMENT_UNITS - 1;
     open3.regions[1].units = SEGMENT_UNITS - 1;
@@ -1084,8 +1135,15 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
-    let client =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let client = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut pairs = client
         .open(dual_open(1, "kv-rw-park-drain", "kv-ro-park-drain", true))
         .unwrap();
@@ -1328,8 +1386,15 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
-    let client =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let client = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     let mut open = dual_open(1, "kv-rw-cap", "kv-ro-cap", false);
     // Grant only 1 segment (`SEGMENT_UNITS`, usable = `SEGMENT_UNITS - 1` after reserved unit 0)
     // to `BufferPool::segments[kv_ro]`, while the peer reports `ro_held = 2` and `rw_held = 1`
@@ -1526,8 +1591,15 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
 
     const G_REMOTE: GroupId = GroupId(0);
     let server = StorageServer::start();
-    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-        .expect("connect head");
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .expect("connect head");
 
     let open = Open {
         oldest: runtime::VERSIONS.oldest(),
@@ -1706,8 +1778,15 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
     const SEGMENT_UNITS: u32 = 8;
 
     let server = StorageServer::start();
-    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-        .expect("head");
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .expect("head");
     let open = Open {
         oldest: runtime::VERSIONS.oldest(),
         newest: Some(runtime::VERSIONS.newest()),

@@ -544,7 +544,7 @@ fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
 /// The room `rank`'s device has ([`Room::of`]).
 fn room_of(rank: &BoundRank) -> Result<Room> {
     let (quota, _) = rank.client.usage(rank.device)?;
-    let slab_free = crate::process::control::host::current_runtime().map_or(0, |runtime| {
+    let slab_free = rank.client.runtime().map_or(0, |runtime| {
         runtime.slab_pool().stats(rank.device).free_bytes
     });
     let free = rank.device.memory_info()?.free.saturating_add(slab_free);
@@ -613,6 +613,13 @@ fn reload(
 }
 
 impl WeightBinding {
+    /// Whether any bound rank carries a resident host `DeviceRuntime`.
+    pub(crate) fn has_runtime(&self) -> bool {
+        self.ranks
+            .iter()
+            .any(|rank| rank.client.runtime().is_some())
+    }
+
     /// The weight binding over `ranks`, which serve `target`, and the ranks of the peers behind
     /// `remotes`, the links to the epoch's other main processes with the worker groups each holds
     /// ranks of, in the order of their first ranks.

@@ -366,25 +366,20 @@ impl WeightStore {
         client: Arc<StorageClient>,
         device: DeviceId,
         weight_source: DeviceId,
+        serving: &[Arc<Self>],
+        stream_scope: Option<platform::StreamScope>,
     ) -> Result<Self> {
         let mut store = Self::new(client, device)?;
         if weight_source != device {
             store.key_gpu = store.client.gpu(weight_source)?;
-        } else {
-            let serving = crate::process::control::host::serving_weight_stores(device);
-            if !serving.is_empty() {
-                let reused = store.seed_from_serving(
-                    &serving,
-                    crate::process::control::host::current_cancel().as_ref(),
-                    platform::current_stream_scope(),
+        } else if !serving.is_empty() {
+            let reused = store.seed_from_serving(serving, store.client.cancel(), stream_scope);
+            if reused > 0 {
+                tracing::info!(
+                    device = %device,
+                    shared_mappings = reused,
+                    "colocated read-only weight store reused live serving mappings with zero driver remap"
                 );
-                if reused > 0 {
-                    tracing::info!(
-                        device = %device,
-                        shared_mappings = reused,
-                        "colocated read-only weight store reused live serving mappings with zero driver remap"
-                    );
-                }
             }
         }
         let listing = store
@@ -986,12 +981,13 @@ impl WeightStore {
             // Unregister `serving_key` from `DeviceBufferRegistry` and drain any active local
             // copy/derivation lease BEFORE `Storage::rebind` unmaps `target.storage`'s VA.
             if let Some(reg) = target.registration.take() {
-                reg.unregister_and_drain().map_err(|active| {
-                    Error::Invalid(format!(
-                        "{active} active in-process copies still lease weight {serving_key:?} \
-                         being rebound"
-                    ))
-                })?;
+                reg.unregister_and_drain(self.client.cancel().map(Arc::as_ref))
+                    .map_err(|active| {
+                        Error::Invalid(format!(
+                            "{active} active in-process copies still lease weight {serving_key:?} \
+                             being rebound"
+                        ))
+                    })?;
             }
             target.storage.rebind(&source.storage, quiet)?;
             // The mapping the replacement was published through ends with `source`: its address
