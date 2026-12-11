@@ -86,7 +86,9 @@ use tensor::{DType, Tensor};
 
 pub use self::arena::View;
 use self::arena::{Arena, ArenaProtection, StepLayout};
-pub(crate) use self::arena::{Extent, StepGrowHandle, balanced_dual_rw, dual_rw_working_segments};
+pub(crate) use self::arena::{
+    Extent, StepGrowHandle, dual_rw_working_segments, max_dual_rw_segments,
+};
 pub use self::blocks::Blocks;
 pub(crate) use self::host::HostCache;
 pub use self::layout::{CacheLayout, Stored};

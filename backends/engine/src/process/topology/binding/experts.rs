@@ -170,6 +170,11 @@ impl WeightBinding {
         });
         if let Err(error) = &there {
             lock(&self.models.poisoned).get_or_insert_with(|| error.to_string());
+        } else if let Err(error) = &here
+            && !self.mesh.is_empty()
+        {
+            // Local commit failed while at least one peer committed the new expert order.
+            lock(&self.models.poisoned).get_or_insert_with(|| error.to_string());
         }
         let (mut reports, peers) = both(here, there)?;
         reports.extend(peers.into_iter().flatten());

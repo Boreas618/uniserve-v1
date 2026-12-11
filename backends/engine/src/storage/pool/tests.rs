@@ -971,9 +971,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     cache
         .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
         .unwrap();
-    cache
-        .wait_dual_retire_drained(std::time::Duration::from_secs(60))
-        .unwrap();
+    cache.wait_dual_retire_drained().unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
     assert_eq!((ro, rw), (3, 5));
     let mig_rw_off = mut_base + 4 * granularity;
@@ -984,9 +982,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     cache
         .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
         .unwrap();
-    cache
-        .wait_dual_retire_drained(std::time::Duration::from_secs(60))
-        .unwrap();
+    cache.wait_dual_retire_drained().unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
     assert_eq!((ro, rw), (4, 4));
     let mig_ro_dst = Page {
@@ -1005,15 +1001,30 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         gdn_pat
     );
 
-    // Sub-region detach_release + prepare_wake/commit_wake on MutableArena (arena 0).
-    let rel = cache.detach_release(0, 3, 1).unwrap().unwrap();
+    // Sub-region prepare_releases + SplitRelease::run + prepare_wake/commit_wake on MutableArena (arena 0).
+    let cache_cell = std::sync::Arc::new(std::sync::Mutex::new(cache));
+    let rel = super::KvStorage::prepare_releases(&cache_cell, &[0], 3, 1)
+        .unwrap()
+        .unwrap();
+    // `DualPoolInput::Detach` must NOT commit until `SplitRelease::run` observes drain.
+    assert_eq!(
+        cache_cell.lock().unwrap().dual_held_segments(),
+        Some((4, 4))
+    );
+    rel.run(&cache_cell, &storage).unwrap();
+    drop(rel);
+    let Ok(cache_mutex) = std::sync::Arc::try_unwrap(cache_cell) else {
+        panic!("expected unique cache Arc after SplitRelease drop");
+    };
+    let mut cache = cache_mutex.into_inner().unwrap();
     assert_eq!(cache.dual_held_segments(), Some((4, 3)));
-    rel.run(&storage).unwrap();
     let wake = cache.prepare_wake(0, Some(4)).unwrap().unwrap();
     let parked = wake.parked();
     let part_indices = wake.part_indices().to_vec();
     wake.run(&storage, &stream).unwrap();
-    cache.commit_wake(0, wake.count(), parked, Some(&part_indices));
+    cache
+        .commit_wake(0, wake.count(), parked, Some(&part_indices))
+        .unwrap();
     assert_eq!(cache.dual_held_segments(), Some((4, 4)));
     assert!(
         read_arena_bytes(&cache, mut_base + 3 * granularity, 4096, &stream)

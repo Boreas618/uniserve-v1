@@ -2,7 +2,7 @@
 //! serving predecessor, and promotion opening.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
@@ -11,7 +11,8 @@ use proto::request::MigrationCause;
 use storage::runtime::GroupId;
 
 use super::dual_arena::{
-    dual_mutable_regions, dual_pairs, region_segment_table, try_rehome_unmapped_ro_tail,
+    PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, dual_mutable_regions,
+    dual_pairs, region_segment_table, return_peer_borrowed_tail, try_rehome_unmapped_ro_tail,
 };
 use super::growth::{state_growth, withdraw_from};
 use super::rpc::{
@@ -19,8 +20,8 @@ use super::rpc::{
     scheduler_of, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
+use crate::scheduler::Message;
 use crate::scheduler::prefix_seed::PinnedSharedPrefix;
-use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
 
 /// Starts the drain of every scheduler: each admits nothing
@@ -155,62 +156,49 @@ pub(crate) fn release(
                     return Ok((Vec::new(), 0));
                 }
             } else {
-                // Unsegmented `Mutable` (`kv_rw`): first non-preemptively park any unheld borrowed
-                // `Mutable` tail from retained `kv_ro` (`info.peer_region`) into `free_slots`,
-                // then proceed into `DualPool::detach(Mutable)` (which releases `free_slots` +
-                // unborrowed `rw_slots` tail while keeping any still-pinned `ro_slots` intact).
-                let (peer_sched, peer_reserved) = {
+                // Unsegmented `Mutable` (`kv_rw`): non-preemptively park any unheld borrowed
+                // `Mutable` tail from retained `kv_ro` (`info.peer_region`) into `free_slots` via
+                // the unified scheduler-driven peer-return operation (zero empirical timeout),
+                // then proceed into `DualPool::detach(Mutable)`.
+                let (name, fallback_scheduler) = {
                     let (open, opened) = session(head)?;
-                    let sched = scheduler_of(&open, &opened, info.peer_region).ok();
-                    let res = index_of(&opened, info.peer_region)
-                        .ok()
-                        .and_then(|idx| open.regions.get(idx))
-                        .map_or(0, |r| r.reserved);
-                    (sched, res)
+                    let name = open
+                        .regions
+                        .get(index)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_default();
+                    let sched = scheduler_of(&open, &opened, region).unwrap_or(0);
+                    (name, sched)
                 };
-                let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
-                if target_peer_segs < info.peer_mapped
-                    && let Some(peer_inbox) = peer_sched.and_then(|s| schedulers.get(s))
-                {
-                    let target_peer_units = target_peer_segs
-                        .saturating_mul(info.seg_units)
-                        .saturating_sub(peer_reserved);
-                    let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
-                    if peer_inbox
-                        .send(Message::Bound(
-                            info.peer_region,
-                            target_peer_units,
-                            Some(Instant::now() + Duration::from_millis(50)),
-                            false,
-                            bound_tx,
-                        ))
-                        .is_ok()
-                        && let Ok(bounded) = bound_rx.recv()
-                    {
-                        let kept_peer_units = match bounded {
-                            scheduler::Bounded::Reached(u)
-                            | scheduler::Bounded::Held { units: u, .. }
-                            | scheduler::Bounded::Ended(u) => u.saturating_add(peer_reserved),
-                            scheduler::Bounded::Unkept { .. } => {
-                                info.peer_mapped.saturating_mul(info.seg_units)
-                            }
-                        };
-                        let kept_peer_segs = kept_peer_units
-                            .div_ceil(info.seg_units)
-                            .max(target_peer_segs)
-                            .min(info.peer_mapped);
-                        let parkable_peer = info.peer_mapped.saturating_sub(kept_peer_segs);
-                        if parkable_peer > 0 {
-                            let _ = binding.park_dual_segments(
-                                &groups,
-                                info.peer_region,
-                                parkable_peer,
-                            )?;
-                            binding.place_peers(head, Some(&groups))?;
-                            if let Some(updated) = binding.dual_layout(&groups, region)? {
-                                info = updated;
-                            }
+                if schedulers.get(fallback_scheduler).is_some() {
+                    let target = PeerReturnTarget {
+                        index,
+                        region,
+                        reserved,
+                        unsegmented: true,
+                        name: &name,
+                        scheduler: fallback_scheduler,
+                        part_bytes,
+                        groups: &groups,
+                        info,
+                    };
+                    let options = PeerReturnOptions {
+                        protect_writable: false,
+                        restore_writable_headroom: false,
+                        allow_partial_park: true,
+                        is_cancelled: &|| false,
+                        wait: TailWait::Immediate,
+                    };
+                    match return_peer_borrowed_tail(schedulers, head, binding, &target, options)? {
+                        PeerTailReturn::Ready { layout, .. }
+                        | PeerTailReturn::Held { layout, .. }
+                        | PeerTailReturn::Rehomed { layout, .. } => {
+                            info = layout;
                         }
+                        PeerTailReturn::HeldWritable { .. }
+                        | PeerTailReturn::Ended { .. }
+                        | PeerTailReturn::Unkept { .. }
+                        | PeerTailReturn::Cancelled => {}
                     }
                 }
             }

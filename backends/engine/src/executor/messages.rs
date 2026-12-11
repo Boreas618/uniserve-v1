@@ -378,6 +378,15 @@ pub(crate) enum DataOperation {
         region: u8,
         count: u32,
     },
+    /// Exact rollback inverse of [`Self::ParkDualSegments`]: maps the `count` just-parked tail
+    /// handles (at the front of `free_slots` for `Immutable` or back of `free_slots` for
+    /// `Mutable`) back into `region`'s subregion in exact pre-park order without owner-first
+    /// reselection, preserving cross-host `DualPool` ownership and `peer_borrowed` symmetry.
+    UnparkDualSegments {
+        groups: Vec<GroupId>,
+        region: u8,
+        count: u32,
+    },
     /// Atomically transfers ownership of every peer-owned handle currently mapped inside `region`
     /// to `region`'s subregion across every rank of `groups` (`DualPoolInput::Rehome`), driving
     /// `peer_borrowed(peer)` to `0` without moving any slot or VMM mapping.
@@ -457,10 +466,12 @@ pub(crate) enum DataOperation {
     /// `has_other_epoch`) for `gpu` from the peer's local Storage Server head connection.
     ReclaimGpuInfo { gpu: [u8; 16] },
     /// Attaches temporary switch-time host regions on the peer's local Storage Server and maps
-    /// their parts on every local rank (`WeightBinding::attach_temporary_host_parts`).
+    /// their parts on every local rank (`WeightBinding::attach_temporary_host_parts`), rolling
+    /// back only `rollback_names` (regions newly attached in this wave) if any local rank fails.
     AttachHost {
         attachments: Vec<storage::runtime::HostAttachment>,
         entries: Vec<(u8, String, u64, u8)>,
+        rollback_names: Vec<String>,
     },
     /// Detaches temporary switch-time host regions from every local rank and the peer's local
     /// Storage Server (`WeightBinding::detach_temporary_host_parts`).
@@ -592,12 +603,23 @@ pub(crate) enum OperatedReply {
     DeviceRooms(Vec<([u8; 16], Room, u64)>),
     /// Per-GPU quota limit reduction in bytes (`LoweredLimits`).
     LoweredLimits(BTreeMap<[u8; 16], u64>),
+    /// Previous per-rank GPU fractions recorded by a peer before applying `SetFractions`, used
+    /// directly as the authoritative cross-host rollback target on split failure (including the
+    /// very first `SetFractions` call of an epoch).
+    PreviousFractions(BTreeMap<u32, f64>),
     /// Per-rank expert commit reports (`CommitExperts`).
     WeightsUpdated(Vec<WeightsUpdated>),
     /// Per-rank served weight load order (`ServingOrder`).
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across ranks.
     DualPool(Option<(u32, u32, u32, u32)>),
+    /// Result of `MapFreeSegments`: resulting pool capacities plus the exact count of parked
+    /// segments actually mapped (`0` when `free_held == 0`), bounding split-failure rollback so
+    /// active segments are never parked.
+    MappedFree {
+        pool: Option<(u32, u32, u32, u32)>,
+        mapped: u32,
+    },
     /// Per-GPU reclaim context from a peer host's Storage Server (`DataOperation::ReclaimGpuInfo`).
     ReclaimGpuInfo(ReclaimGpuInfo),
     /// Authoritative dual-arena ownership/mapping snapshot for reclaim (`DualLayout`).
@@ -620,9 +642,11 @@ impl OperatedReply {
             Self::Reach(_) => "reach",
             Self::DeviceRooms(_) => "device_rooms",
             Self::LoweredLimits(_) => "lowered_limits",
+            Self::PreviousFractions(_) => "previous_fractions",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
             Self::DualPool(_) => "dual_pool",
+            Self::MappedFree { .. } => "mapped_free",
             Self::ReclaimGpuInfo(_) => "reclaim_gpu_info",
             Self::DualLayout(_) => "dual_layout",
             Self::Rank(_) => "rank",
@@ -1191,6 +1215,11 @@ mod link_tests {
                 region: 6,
                 count: 2,
             },
+            DataOperation::UnparkDualSegments {
+                groups: groups.clone(),
+                region: 6,
+                count: 2,
+            },
             DataOperation::RehomeDualSegments {
                 groups: groups.clone(),
                 region: 6,
@@ -1217,6 +1246,7 @@ mod link_tests {
             DataOperation::AttachHost {
                 attachments: Vec::new(),
                 entries: vec![(0, "host kv 0 deadbeef".to_owned(), 4096, 3)],
+                rollback_names: vec!["host kv 0 deadbeef".to_owned()],
             },
             DataOperation::DetachHost {
                 names: vec!["host kv 0 deadbeef".to_owned()],

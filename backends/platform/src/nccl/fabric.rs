@@ -296,6 +296,26 @@ impl FabricTransport<'_> {
     }
 }
 
+/// Exchanges each rank's local setup readiness across `transport` before entering a subsequent
+/// collective or local rendezvous so a single-rank local error aborts every rank together instead
+/// of stranding sibling ranks inside a broadcast, all-gather, or barrier.
+fn agree_local_setup<T>(
+    transport: &FabricTransport<'_>,
+    local: Result<T>,
+    what: &str,
+) -> Result<T> {
+    let all_ok = transport.all_reduce_min_u64(u64::from(local.is_ok()))?;
+    if all_ok == 0 {
+        return match local {
+            Err(err) => Err(err),
+            Ok(_) => Err(Error::invalid(format!(
+                "{what} failed on at least one peer rank"
+            ))),
+        };
+    }
+    local
+}
+
 /// One local rank's device state inside a [`FabricTeam`].
 struct LocalSlice {
     rank: usize,
@@ -580,24 +600,35 @@ impl FabricTeam {
             LazyLock::new(LocalRendezvous::new);
 
         let max_requested = transport.all_reduce_max_u64(requested_arena_bytes as u64)?;
-        let max_requested_usize = usize::try_from(max_requested).map_err(|_| {
-            Error::invalid("fabric multicast requested arena bytes exceed platform usize")
-        })?;
-        if max_requested_usize == 0 {
+        if max_requested == 0 {
             return Ok(false);
         }
         let global_gran = self.granularity;
-        let arena_bytes = max_requested_usize
-            .checked_next_multiple_of(global_gran)
-            .ok_or_else(|| Error::invalid("fabric multicast arena bytes overflow"))?;
-        let num_granules = arena_bytes / global_gran;
         let size_usize = self.ranks;
-        let driver = driver()?;
-        if !driver.supports_multicast() {
-            return Err(Error::invalid(
-                "CUDA driver does not support fabric multicast materialization",
-            ));
-        }
+
+        // Validate all local prerequisites (arena sizing, CUDA driver multicast support, and
+        // device handle) and exchange readiness across the team BEFORE Phase 2a broadcast and
+        // Phase 2c local rendezvous so a single-rank local failure never strands peers in a
+        // collective wait.
+        let local_prep = (|| -> Result<(usize, usize, &'static Driver, i32)> {
+            let max_requested_usize = usize::try_from(max_requested).map_err(|_| {
+                Error::invalid("fabric multicast requested arena bytes exceed platform usize")
+            })?;
+            let arena_bytes = max_requested_usize
+                .checked_next_multiple_of(global_gran)
+                .ok_or_else(|| Error::invalid("fabric multicast arena bytes overflow"))?;
+            let num_granules = arena_bytes / global_gran;
+            let driver = driver()?;
+            if !driver.supports_multicast() {
+                return Err(Error::invalid(
+                    "CUDA driver does not support fabric multicast materialization",
+                ));
+            }
+            let dev_handle = device.handle()?;
+            Ok((arena_bytes, num_granules, driver, dev_handle))
+        })();
+        let (arena_bytes, num_granules, driver, dev_handle) =
+            agree_local_setup(transport, local_prep, "fabric multicast local setup")?;
 
         // Phase 2a-b: Rank 0 creates the fabric multicast object and broadcasts its 64-byte handle.
         let mut mc_bcast = [0_u8; 8 + FABRIC_HANDLE_BYTES];
@@ -651,8 +682,8 @@ impl FabricTeam {
             .map_err(|_| Error::invalid("truncated fabric multicast handle"))?;
 
         // Phase 2c: Within each process, import `mc_handle` once (or take rank 0's) and add every
-        // local device (`cuMulticastAddDevice`).
-        let dev_handle = device.handle()?;
+        // local device (`cuMulticastAddDevice`). `dev_handle` was already resolved before the
+        // pre-Phase-2 global consensus, so no rank exits early before `PHASE2C_GATHER` or Phase 2d.
         let shared_mc = PHASE2C_GATHER.gather(
             self.id,
             self.local_count,
@@ -1717,7 +1748,15 @@ fn rendezvous_fabric(
                 map: BTreeMap::new(),
             }),
         }))
-    })?;
+    });
+    // Confirm every host completed its local `PHASE1_GATHER` before any host returns a
+    // `SymmetricHeap` or enters `team.materialize` (whose collectives require all ranks).
+    let team = agree_local_setup(
+        transport,
+        team.ok_or_else(|| Error::invalid("local fabric team rendezvous failed")),
+        "fabric team rendezvous",
+    )
+    .ok()?;
 
     if let Some(req) = requested_arena_bytes
         && !matches!(
@@ -1983,5 +2022,45 @@ mod tests {
         assert_eq!(alloc_granule_range(&mut free, 9), None);
         assert_eq!(alloc_granule_range(&mut free, 8), Some(6));
         assert!(free.is_empty());
+    }
+
+    #[test]
+    fn agree_local_setup_aborts_all_ranks_when_one_rank_fails_before_collective() {
+        let size = 4usize;
+        let shared = MemoryExchange::new(size);
+        let handles: Vec<_> = (0..size)
+            .map(|rank| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let exchange = |send: &[u8]| shared.all_gather(rank, send);
+                    let transport = FabricTransport::Host {
+                        exchange: &exchange,
+                        size,
+                    };
+                    let local: Result<usize> = if rank == 2 {
+                        Err(crate::Error::invalid("rank 2 lacks multicast support"))
+                    } else {
+                        Ok(rank + 100)
+                    };
+                    super::agree_local_setup(&transport, local, "fabric multicast local setup")
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (rank, res) in results.into_iter().enumerate() {
+            let err = res.expect_err("all ranks must abort cleanly when one rank fails setup");
+            if rank == 2 {
+                assert!(
+                    err.to_string().contains("rank 2 lacks multicast support"),
+                    "failing rank must preserve its exact error: {err}"
+                );
+            } else {
+                assert!(
+                    err.to_string().contains("failed on at least one peer rank"),
+                    "healthy peer rank must report peer setup failure: {err}"
+                );
+            }
+        }
     }
 }

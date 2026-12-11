@@ -470,9 +470,7 @@ mod tests {
     use super::{
         LocalCopySubmission, finish_local_copy, run_local_copy_pipeline, submit_local_copy_with,
     };
-    use crate::storage::pool::local_copy::{
-        COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
-    };
+    use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
 
     #[test]
     fn in_flight_local_copy_blocks_segment_unmap_drain_until_finished_and_falls_back_cleanly() {
@@ -555,7 +553,7 @@ mod tests {
         let give_back = std::thread::spawn(move || {
             let drain = r_src.detach();
             detached_bg.wait();
-            drain.wait(COPY_DRAIN_BOUND).expect("drain completes");
+            drain.wait().expect("drain completes");
             unmapped_bg.store(true, Ordering::Release);
         });
 
@@ -616,7 +614,7 @@ mod tests {
             assert_eq!(done_rx.recv().expect("item 10 completes"), 10);
 
             r_src2
-                .unregister_and_drain(COPY_DRAIN_BOUND)
+                .unregister_and_drain()
                 .expect("drain after pipeline completion");
 
             tx.send((11, vec![span])).expect("send item 11");
@@ -839,7 +837,7 @@ mod tests {
         // Once the failed submission returns, all `BufferLeaseGuard`s are released and drain
         // completes immediately.
         r_src
-            .unregister_and_drain(COPY_DRAIN_BOUND)
+            .unregister_and_drain()
             .expect("source buffer drains cleanly after partial submission failure");
     }
 }

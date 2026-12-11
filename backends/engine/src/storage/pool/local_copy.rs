@@ -10,8 +10,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use platform::{Access, DeviceId, Lease, Pitched, ReadWrite};
 use service::lock;
@@ -19,14 +18,9 @@ use storage::protocol::{Region, Span};
 use storage::{Key, Location};
 
 use crate::error::{Error, Result};
+use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::storage::allocation::Storage;
-
-/// Maximum time a VMM unmap, park, move, or rebind waits for in-flight in-process copies
-/// referencing a retiring buffer registration to finish (`CopyTicket::wait()` + lease drop).
-///
-/// Matches `SplitRelease`'s `RETURN_BOUND`: if an asynchronous copy stream is wedged past this
-/// bound, the caller refuses `cuMemUnmap` rather than unmapping live DMA memory.
-pub(crate) const COPY_DRAIN_BOUND: Duration = Duration::from_secs(60);
+use crate::storage::pool::arena::{EventWaiters, wait_state_or_cancel};
 
 /// Validated byte layout of one linear (`rows == 0`) or 2D pitched (`rows > 0`) [`Span`] checked
 /// against source and destination buffer byte lengths, shared by in-process KV `LocalCopy` and
@@ -434,45 +428,45 @@ impl LiveDeviceBuffer {
 /// before any device pointer leaves the registry. Unmapping paths detach the entry from `entries`
 /// first (preventing any new acquisition) and then wait on this state OUTSIDE all locks until
 /// `active == 0`.
+struct BufferLeaseInner {
+    active: usize,
+    waiters: EventWaiters,
+}
+
 struct BufferLeaseState {
-    active: Mutex<usize>,
+    inner: Mutex<BufferLeaseInner>,
     drained: Condvar,
 }
 
 impl BufferLeaseState {
     fn new() -> Self {
         Self {
-            active: Mutex::new(0),
+            inner: Mutex::new(BufferLeaseInner {
+                active: 0,
+                waiters: EventWaiters::default(),
+            }),
             drained: Condvar::new(),
         }
     }
 
     fn acquire(self: &Arc<Self>) -> BufferLeaseGuard {
-        let mut active = lock(&self.active);
-        *active = active.saturating_add(1);
-        drop(active);
+        let mut inner = lock(&self.inner);
+        inner.active = inner.active.saturating_add(1);
+        drop(inner);
         BufferLeaseGuard {
             state: Arc::clone(self),
         }
     }
 
-    fn wait_drained(&self, bound: Duration) -> std::result::Result<(), usize> {
-        let deadline = Instant::now() + bound;
-        let mut active = lock(&self.active);
-        loop {
-            if *active == 0 {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(*active);
-            }
-            active = self
-                .drained
-                .wait_timeout(active, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+    fn wait_drained(&self, cancel: Option<&CancelSignal>) -> std::result::Result<(), usize> {
+        wait_state_or_cancel(
+            &self.inner,
+            &self.drained,
+            cancel,
+            |inner| &mut inner.waiters,
+            |inner| inner.active == 0,
+            |inner| inner.active,
+        )
     }
 }
 
@@ -484,11 +478,14 @@ struct BufferLeaseGuard {
 
 impl Drop for BufferLeaseGuard {
     fn drop(&mut self) {
-        let mut active = lock(&self.state.active);
-        debug_assert!(*active > 0);
-        *active = active.saturating_sub(1);
-        let empty = *active == 0;
-        drop(active);
+        let mut inner = lock(&self.state.inner);
+        debug_assert!(inner.active > 0);
+        inner.active = inner.active.saturating_sub(1);
+        let empty = inner.active == 0;
+        if empty {
+            inner.waiters.wake_all();
+        }
+        drop(inner);
         if empty {
             self.state.drained.notify_all();
         }
@@ -580,19 +577,27 @@ impl PendingBufferDrain {
     }
 
     /// Blocks OUTSIDE any registry or storage mutex until every active copy lease referencing the
-    /// detached registrations has completed (`CopyTicket::wait()` + drop), up to `bound`.
+    /// detached registrations has completed (`CopyTicket::wait()` + drop), aborting immediately if
+    /// the current epoch's [`CancelSignal`] fires.
     ///
-    /// Returns `Ok(())` once `active == 0` for every detached entry, or `Err(remaining)` if any
-    /// active copy failed to drain before `bound` (caller MUST NOT execute `cuMemUnmap` on error).
-    pub(crate) fn wait(self, bound: Duration) -> std::result::Result<(), usize> {
+    /// Returns `Ok(())` once `active == 0` for every detached entry, or `Err(remaining)` if
+    /// cancelled while copies remain active (caller MUST NOT execute `cuMemUnmap` on error).
+    pub(crate) fn wait(self) -> std::result::Result<(), usize> {
+        let cancel = EpochContext::current().cancel;
+        self.wait_or_cancel(cancel.as_deref())
+    }
+
+    /// Like [`Self::wait`], checking an explicit [`CancelSignal`].
+    pub(crate) fn wait_or_cancel(
+        self,
+        cancel: Option<&CancelSignal>,
+    ) -> std::result::Result<(), usize> {
         if self.leases.is_empty() {
             return Ok(());
         }
-        let deadline = Instant::now() + bound;
         let mut remaining_total = 0usize;
         for lease in self.leases {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if let Err(rem) = lease.wait_drained(left) {
+            if let Err(rem) = lease.wait_drained(cancel) {
                 remaining_total = remaining_total.saturating_add(rem);
             }
         }
@@ -850,10 +855,19 @@ impl BufferRegistration {
         self.registry.detach_raw(self.key, self.gpu, self.token)
     }
 
-    /// Detaches this registration and blocks up to `bound` until every active copy referencing it
-    /// has finished (`CopyTicket::wait()` + lease drop).
-    pub(crate) fn unregister_and_drain(&self, bound: Duration) -> std::result::Result<(), usize> {
-        self.detach().wait(bound)
+    /// Detaches this registration and blocks until every active copy referencing it has finished
+    /// (`CopyTicket::wait()` + lease drop) or the current epoch cancels.
+    pub(crate) fn unregister_and_drain(&self) -> std::result::Result<(), usize> {
+        self.detach().wait()
+    }
+
+    /// Like [`Self::unregister_and_drain`], checking an explicit [`CancelSignal`].
+    #[cfg(test)]
+    pub(crate) fn unregister_and_drain_or_cancel(
+        &self,
+        cancel: Option<&CancelSignal>,
+    ) -> std::result::Result<(), usize> {
+        self.detach().wait_or_cancel(cancel)
     }
 }
 
@@ -1212,7 +1226,7 @@ mod tests {
         let give_back = std::thread::spawn(move || {
             let drain = r_src.detach();
             barrier_bg.wait();
-            drain.wait(COPY_DRAIN_BOUND).expect("active copy drains");
+            drain.wait().expect("active copy drains");
             unmapped_bg.store(true, Ordering::Release);
         });
 
@@ -1364,9 +1378,7 @@ mod tests {
                     ),
                 );
                 std::thread::yield_now();
-                r_src
-                    .unregister_and_drain(COPY_DRAIN_BOUND)
-                    .expect("drain completes");
+                r_src.unregister_and_drain().expect("drain completes");
                 // Simulates `cuMemUnmap`: must NEVER be observed true by any active copy.
                 seg.unmapped.store(true, Ordering::Release);
             }
@@ -1440,11 +1452,13 @@ mod tests {
         let pinned = reg.get(k_src, gpu0).expect("live sibling resolves");
         assert_eq!(pinned.read_ptr(), 0x1000_0000);
 
-        // With `pinned` still held, `unregister_and_drain` with a zero bound must refuse unmap
-        // reporting `Err(1)` active lease rather than returning `Ok(())`.
-        assert_eq!(r_live.unregister_and_drain(Duration::ZERO), Err(1));
+        // With `pinned` still held, cancelling the epoch aborts `unregister_and_drain_or_cancel`
+        // immediately, reporting `Err(1)` active lease rather than returning `Ok(())`.
+        let cancel = CancelSignal::default();
+        cancel.trigger();
+        assert_eq!(r_live.unregister_and_drain_or_cancel(Some(&cancel)), Err(1));
         // Second detach is idempotent (already detached).
-        assert_eq!(r_live.unregister_and_drain(Duration::ZERO), Ok(()));
+        assert_eq!(r_live.unregister_and_drain_or_cancel(Some(&cancel)), Ok(()));
         drop(pinned);
     }
 }

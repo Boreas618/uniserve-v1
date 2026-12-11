@@ -2369,6 +2369,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
                         DataOperation::AttachHost {
                             attachments,
                             entries,
+                            rollback_names: _,
                         } => {
                             lock(&seen_specs_bg).extend(attachments);
                             let endpoint = if return_bad_endpoint_bg.load(Ordering::Acquire) {
@@ -2599,6 +2600,8 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
 
     let fail_attach = Arc::new(AtomicBool::new(false));
     let fail_attach_bg = Arc::clone(&fail_attach);
+    let return_bad_endpoint = Arc::new(AtomicBool::new(false));
+    let return_bad_endpoint_bg = Arc::clone(&return_bad_endpoint);
     let peer_attached = Arc::new(Mutex::new(Vec::<String>::new()));
     let peer_detached = Arc::new(Mutex::new(Vec::<String>::new()));
     let peer_attached_bg = Arc::clone(&peer_attached);
@@ -2630,11 +2633,24 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
                                     ended: 0,
                                 }
                             } else {
+                                let mut places = Vec::new();
                                 for (_, name, _, _) in entries {
-                                    lock(&peer_attached_bg).push(name);
+                                    lock(&peer_attached_bg).push(name.clone());
+                                    if return_bad_endpoint_bg.load(Ordering::Acquire) {
+                                        places.push((
+                                            String::new(),
+                                            crate::executor::messages::Place {
+                                                region: name,
+                                                memory: "node-b".to_owned(),
+                                                part: 1,
+                                                layout: None,
+                                                runs: Vec::new(),
+                                            },
+                                        ));
+                                    }
                                 }
                                 MainProcessResponse::Operated {
-                                    reply: OperatedReply::Places(Vec::new()),
+                                    reply: OperatedReply::Places(places),
                                 }
                             }
                         }
@@ -2720,7 +2736,9 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
     let class0_name = attached_after_wave1[0].name.clone();
     assert!(class0_name.starts_with("host kv 0 "));
 
-    // Wave 2: class 1 arrives while class 0 is live, and peer fails AttachHost.
+    // Wave 2a: class 1 arrives while class 0 is live, and peer fails AttachHost before
+    // attaching class 1 (no redundant peer/scheduler DetachHost RPCs, class 1 detached from
+    // StorageServer, class 0 stays intact).
     fail_attach.store(true, Ordering::Release);
     let tail_wave2 = crate::scheduler::TailState {
         reach: 32,
@@ -2737,10 +2755,19 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         err.to_string()
             .contains("injected peer host-part attach failure")
     );
-
-    // Scheduler and peer rollback MUST name ONLY class 1, never live class 0.
     assert_eq!(*lock(&sched_attached), vec![vec![0]]);
-    assert_eq!(*lock(&sched_detached), vec![vec![1]]);
+    assert!(lock(&sched_detached).is_empty());
+    assert!(lock(&peer_detached).is_empty());
+
+    // Wave 2b: peer attaches class 1 (while class 0 stays live) but returns an invalid empty
+    // endpoint so `place_remote` fails: peer rollback MUST send `DetachHost` strictly once for
+    // class 1 alone, never touching live class 0.
+    fail_attach.store(false, Ordering::Release);
+    return_bad_endpoint.store(true, Ordering::Release);
+    let err = ensure_switch_host_attached(&ctx, &tail_wave2).unwrap_err();
+    assert!(err.to_string().contains("temporary host part"));
+    assert_eq!(*lock(&sched_attached), vec![vec![0]]);
+    assert!(lock(&sched_detached).is_empty());
     let detached_names = lock(&peer_detached).clone();
     assert_eq!(detached_names.len(), 1);
     assert!(detached_names[0].starts_with("host kv 1 "));
