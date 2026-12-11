@@ -3756,12 +3756,13 @@ pub proof fn lemma_derive_refines(
     key: TensorKey,
     location: LocationId,
     bytes: nat,
+    len: nat,
     sources: Set<TensorId>,
 ) -> (h_post: StorageLedger)
     requires
         pre.spec_inv(),
         track_inv(pre, h_pre),
-        spec_derive(pre, post, proc_id, storage, key, location, bytes, sources),
+        spec_derive(pre, post, proc_id, storage, key, location, bytes, len, sources),
         post.storages.dom().len() <= u64::MAX,
     ensures
         track_inv(post, h_post),
@@ -4555,13 +4556,13 @@ pub proof fn lemma_spec_next_refines(
         let (src, tgt, b) = choose|src: StorageId, tgt: StorageId, b: nat|
             spec_relocate(pre, post, src, tgt, b);
         lemma_relocate_refines(pre, post, h_pre, src, tgt, b)
-    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-        spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+        spec_derive(pre, post, p, sto, k, loc, b, len, srcs)
     {
-        let (p, sto, k, loc, b, srcs) = choose|
-            p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-            spec_derive(pre, post, p, sto, k, loc, b, srcs);
-        lemma_derive_refines(pre, post, h_pre, p, sto, k, loc, b, srcs)
+        let (p, sto, k, loc, b, len, srcs) = choose|
+            p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, len, srcs);
+        lemma_derive_refines(pre, post, h_pre, p, sto, k, loc, b, len, srcs)
     } else if exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b) {
         let (sto, b) = choose|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b);
         lemma_derived_refines(pre, post, h_pre, sto, b)
@@ -4747,10 +4748,10 @@ pub(crate) proof fn lemma_spec_take_implies_next(
                     assert(spec_unallocate(pre, post, m.target));
                 }
             },
-            Input::Derive { proc_id, key, location, bytes, sources, .. } => {
+            Input::Derive { proc_id, key, location, bytes, len, sources, .. } => {
                 let s = choose|s: StorageId|
-                    spec_derive(pre, post, proc_id, s, key, location, bytes as nat, sources@.to_set());
-                assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, sources@.to_set()));
+                    spec_derive(pre, post, proc_id, s, key, location, bytes as nat, len as nat, sources@.to_set());
+                assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, len as nat, sources@.to_set()));
             }
             Input::Derived(dv) => {
                 let obs = match dv.bytes { Some(b) => Some(b as nat), None => None };
@@ -4919,12 +4920,12 @@ proof fn lemma_size_change_requires_allocating(
             h: HeadId, ts: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>|
             spec_move_begin(pre, post, h, ts);
         assert(!ts.contains_key(s));
-    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-        spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+        spec_derive(pre, post, p, sto, k, loc, b, len, srcs)
     {
-        let (_p, sto, _k, _loc, _b, _srcs) = choose|
-            p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-            spec_derive(pre, post, p, sto, k, loc, b, srcs);
+        let (_p, sto, _k, _loc, _b, _len, _srcs) = choose|
+            p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, len, srcs);
         assert(s != sto);
     } else {
         assert(post.storages[s] == pre.storages[s]);
