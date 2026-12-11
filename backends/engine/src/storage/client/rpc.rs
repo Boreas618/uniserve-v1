@@ -924,11 +924,14 @@ impl StorageClient {
                     .1
                     .release_segments(undo_indices)
                     .map_err(|undo| {
-                        Error::Invariant(format!(
-                            "creating a cache plane's segments failed ({error}), and unmapping the \
-                             {} part(s) it created failed too ({undo})",
-                            undo_indices.len()
-                        ))
+                        crate::error::rollback_error(
+                            error.is_partial_unmap() || undo.is_partial_unmap(),
+                            format!(
+                                "creating a cache plane's segments failed ({error}), and \
+                                 unmapping the {} part(s) it created failed too ({undo})",
+                                undo_indices.len()
+                            ),
+                        )
                     })?;
             }
             // Release any storages allocated before the failure (`put-frees-named`) so a mid-batch

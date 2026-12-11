@@ -125,7 +125,7 @@ pub(super) fn collect_replies<T>(
         match value {
             Ok(value) => values.push(value),
             Err(error) => {
-                failure.get_or_insert(error);
+                crate::error::merge_error(&mut failure, error);
             }
         }
     }
@@ -173,9 +173,14 @@ pub(super) fn collect_replies_fail_fast<T>(
                         other.kind()
                     )));
                 }
-                Err(reason) => {
+                Err(error) if error.fatal => {
+                    return Err(Error::Fatal(format!(
+                        "rank {rank}'s engine process suffered a fatal operation fault: {error}"
+                    )));
+                }
+                Err(error) => {
                     return Err(Error::transport(format!(
-                        "rank {rank}'s engine process failed the operation: {reason}"
+                        "rank {rank}'s engine process failed the operation: {error}"
                     )));
                 }
             };
@@ -205,10 +210,16 @@ pub(super) fn expect_unit(responses: Vec<(u32, PendingResponse)>) -> Result<()> 
     .map(drop)
 }
 
-/// `here`, this process's part of an operation, and `there`, the peers', once both ended: the
-/// first failure, or both values.
+/// `here`, this process's part of an operation, and `there`, the peers', once both ended:
+/// preserves any fatal partial-unmap error over a non-fatal error, otherwise returns the first
+/// failure or both values.
 pub(super) fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
-    Ok((here?, there?))
+    match (here, there) {
+        (Ok(here), Ok(there)) => Ok((here, there)),
+        (Err(here), Err(there)) => Err(crate::error::prefer_fatal(here, there)),
+        (Err(here), Ok(_)) => Err(here),
+        (Ok(_), Err(there)) => Err(there),
+    }
 }
 
 /// Every rank's segment table, this process's (`here`) then each peer's (`responses`), in rank

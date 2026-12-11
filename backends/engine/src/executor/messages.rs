@@ -676,6 +676,37 @@ pub(crate) struct MainProcessResponseError {
     pub route: Option<String>,
 }
 
+impl MainProcessResponseError {
+    /// Constructs a recoverable operation error with `fatal = false`.
+    pub(crate) fn non_fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            fatal: false,
+            phase: None,
+            route: None,
+        }
+    }
+
+    /// Constructs an unrecoverable fatal operation error (e.g. partial VMM unmap divergence)
+    /// carrying `fatal = true` so the receiving head fails the engine without rolling back.
+    pub(crate) fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            fatal: true,
+            phase: None,
+            route: None,
+        }
+    }
+}
+
+impl std::fmt::Display for MainProcessResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Worker-to-engine response envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -798,14 +829,22 @@ impl MainProcessResponse {
     /// `Finish { ok: false }` of each copy a failed batch had started, from a process whose ranks
     /// of the job's group have ended every numbered job up to `ended`.
     pub(crate) fn failed(message: String, finished: &[Request], ended: u64) -> Self {
+        Self::failed_error(
+            MainProcessResponseError::non_fatal(message),
+            finished,
+            ended,
+        )
+    }
+
+    /// Constructs the response to a request that failed with structured `error`, preserving its
+    /// `fatal` bit on the wire.
+    pub(crate) fn failed_error(
+        error: MainProcessResponseError,
+        finished: &[Request],
+        ended: u64,
+    ) -> Self {
         Self::Error {
-            error: MainProcessResponseError {
-                message,
-                code: None,
-                fatal: false,
-                phase: None,
-                route: None,
-            },
+            error,
             requests: records(finished),
             ended,
         }

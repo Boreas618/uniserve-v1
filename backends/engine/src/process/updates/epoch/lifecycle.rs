@@ -1047,6 +1047,10 @@ pub(crate) fn promote(
             .reserve_serving()
             .context("reserving what the ranks hold in their devices' quotas")?;
         opening.reserve_ms = elapsed_ms(began);
+
+        binding
+            .grow_step_pages()
+            .context("pre-mapping the promoted engine's step pages")?;
     }
 
     let began = Instant::now();
