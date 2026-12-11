@@ -607,13 +607,15 @@ mod tests {
             tensors,
             transfer: Some(TransferListing {
                 pid: 1,
-                links: links(4),
-                ends: Vec::new(),
+                bandwidths: storage::protocol::Bandwidths {
+                    links: links(4),
+                    ends: Vec::new(),
+                    reads: Vec::new(),
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                },
                 task_ns: None,
-                reads: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 contexts: Vec::new(),
                 tasks: Vec::new(),
             }),
@@ -724,11 +726,14 @@ mod tests {
             source,
             target,
             gpus: vec![gpu(0), gpu(1)],
-            links: links(4),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: links(4),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -737,7 +742,13 @@ mod tests {
 
         // A host whose Transfer Server measured no link maps them all the same.
         let uncalibrated = Request {
-            links: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: Vec::new(),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             ..request
         };
         let manifest = Manifest::compute(&uncalibrated).unwrap();
@@ -795,11 +806,14 @@ mod tests {
             source,
             target,
             gpus: (0..4).map(gpu).collect(),
-            links: links(4),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: links(4),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -882,11 +896,14 @@ mod tests {
             source,
             target,
             gpus: (0..4).map(gpu).collect(),
-            links: links(4),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: links(4),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -938,11 +955,14 @@ mod tests {
                     .collect(),
             },
             gpus: targets.iter().map(|(own, _)| *own).collect(),
-            links: links(4),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: links(4),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         let images: Vec<Vec<Vec<u8>>> = request

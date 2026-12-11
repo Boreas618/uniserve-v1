@@ -41,6 +41,7 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
+use crate::placement;
 
 /// First come first served.
 #[derive(Debug)]
@@ -103,11 +104,16 @@ impl Schedule for Arrival {
             let Some(pending) = NonZeroU32::new(request.pending()) else {
                 continue;
             };
-            let Some(index) = self.least_loaded(&step, pending.get()) else {
+            let Some((index, hit)) = self.select_group(&step, &request, pending.get()) else {
                 break;
             };
             self.turn = index + 1;
-            step.reserve(index, pick, pending.min(chunk), pending.get());
+            step.reserve(
+                index,
+                pick,
+                pending.min(chunk),
+                pending.get().saturating_sub(hit),
+            );
         }
 
         step.finish()
@@ -161,21 +167,33 @@ impl hlse::Checkpointable for Arrival {
 }
 
 impl Arrival {
-    /// The group an admission of `pending` tokens goes to: the fewest requests among the groups
-    /// of `step` whose free positions hold it, or among all groups when none does; equally
-    /// loaded ones from [`Arrival::turn`] on, wrapping around. `None` without a group.
-    fn least_loaded(&self, step: &Packing<'_>, pending: u32) -> Option<usize> {
+    /// Selects a group for an admission of `pending` tokens using the shared cache-aware
+    /// placement rule ([`placement::pick_group`]): considers groups whose free positions hold the
+    /// request's uncached tokens (or all groups when none fits), breaking equal-hit/equal-load
+    /// ties round-robin starting at [`Arrival::turn`]. Returns `None` without a group.
+    fn select_group(
+        &self,
+        step: &Packing<'_>,
+        request: &Request,
+        pending: u32,
+    ) -> Option<(usize, u32)> {
         let count = step.groups().len();
-        let fits = |group: &usize| step.free(*group) >= pending;
-        let candidates: Vec<usize> = match (0..count).any(|group| fits(&group)) {
-            true => (0..count).filter(fits).collect(),
-            false => (0..count).collect(),
+        if count == 0 {
+            return None;
+        }
+        let groups = step.groups();
+        let fits = |group: &usize| {
+            pending.saturating_sub(groups[*group].hit(request)) <= step.free(*group)
         };
-        let turn = self.turn % count.max(1);
-
-        candidates
-            .into_iter()
-            .min_by_key(|&group| (step.load(group), (group + count - turn) % count))
+        let candidates: Vec<usize> = if (0..count).any(|group| fits(&group)) {
+            (0..count).filter(fits).collect()
+        } else {
+            (0..count).collect()
+        };
+        let turn = self.turn % count;
+        placement::pick_group(step, request, &candidates, |group| {
+            (group + count - turn) % count
+        })
     }
 }
 

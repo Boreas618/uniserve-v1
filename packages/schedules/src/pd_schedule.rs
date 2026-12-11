@@ -54,6 +54,7 @@ use hlse::time::{Duration, Instant};
 
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
+use crate::placement;
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -66,7 +67,8 @@ pub const TPOT: &str = "inter_token_latency_seconds";
 pub const PREFILL_GROUPS: &str = "prefill_groups";
 
 /// Explicit configuration for [`LatencySplit`]: latency targets, speculative survival bound,
-/// tuning cadence, cache-aware imbalance thresholds, and initial prefill group share.
+/// tuning cadence, and initial prefill group share. Load-imbalance thresholds are read from
+/// `scheduler_config` (`hlse::schedule::balance_thresholds`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Targets {
     /// The p99 time to first token target.
@@ -79,12 +81,6 @@ pub struct Targets {
     pub period: Duration,
     /// The span of the latencies each reading takes the p99 over.
     pub window: Duration,
-    /// Absolute request-count spread between busiest and quietest prefill group required to
-    /// override prefix affinity with least-loaded routing.
-    pub balance_requests: usize,
-    /// Relative load ratio (`most > balance_factor * least`) required alongside
-    /// `balance_requests` to override prefix affinity with least-loaded routing.
-    pub balance_factor: f64,
     /// Initial fraction of groups assigned to prefill before the first tuning reading, clamped to
     /// `[1, groups - 1]` when `groups >= 2`.
     pub initial_prefill_share: f64,
@@ -111,17 +107,12 @@ impl LatencySplit {
     /// # Panics
     ///
     /// Panics if `targets.keep` or `targets.initial_prefill_share` is non-finite or outside
-    /// `[0.0, 1.0]`, or if `targets.balance_factor` is non-finite or negative.
+    /// `[0.0, 1.0]`.
     pub fn new(targets: Targets, pinned: Option<usize>) -> Self {
         assert!(
             targets.keep.is_finite() && (0.0..=1.0).contains(&targets.keep),
             "LatencySplit targets.keep must be finite and within [0.0, 1.0], got {}",
             targets.keep
-        );
-        assert!(
-            targets.balance_factor.is_finite() && targets.balance_factor >= 0.0,
-            "LatencySplit targets.balance_factor must be finite and >= 0.0, got {}",
-            targets.balance_factor
         );
         assert!(
             targets.initial_prefill_share.is_finite()
@@ -241,34 +232,11 @@ impl PhasePolicy for LatencyPhasePolicy<'_> {
     }
 }
 
-/// The group of `range`, by index among the groups of `step`, a new prompt goes to: the least
-/// loaded while the loads exceed `targets.balance_requests` and `targets.balance_factor`,
-/// otherwise the one holding most of what `request` reads, the least loaded among equals; `None`
-/// for an empty range.
-fn prefill_group(
-    step: &Packing<'_>,
-    range: Range<usize>,
-    targets: &Targets,
-    request: &Request,
-) -> Option<usize> {
-    let least = range
-        .clone()
-        .min_by_key(|&group| (step.load(group), group))?;
-    let most = range
-        .clone()
-        .map(|group| step.load(group))
-        .max()
-        .unwrap_or(0);
-    let least_load = step.load(least);
-
-    let imbalanced = most - least_load > targets.balance_requests
-        && most as f64 > targets.balance_factor * least_load as f64;
-    if imbalanced {
-        return Some(least);
-    }
-
-    let groups = step.groups();
-    range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
+/// The group of `range`, by index among the groups of `step`, a new prompt goes to via the shared
+/// cache-aware placement rule ([`placement::pick_group`]): `None` for an empty range.
+fn prefill_group(step: &Packing<'_>, range: Range<usize>, request: &Request) -> Option<usize> {
+    let candidates: Vec<usize> = range.collect();
+    placement::pick_group(step, request, &candidates, |group| group).map(|(group, _)| group)
 }
 
 /// Magic tag for [`LatencySplit`] checkpoint snapshots; wire version is derived automatically
@@ -380,7 +348,7 @@ impl Schedule for LatencySplit {
                     .clone()
                     .min_by_key(|&index| (step.load(index), index))
             } else {
-                prefill_group(&step, prefills.clone(), &self.targets, &request)
+                prefill_group(&step, prefills.clone(), &request)
             }) else {
                 break;
             };
@@ -437,8 +405,6 @@ mod tests {
         keep: 0.6,
         period: secs(5),
         window: secs(10),
-        balance_requests: 32,
-        balance_factor: 1.5,
         initial_prefill_share: 0.5,
     };
 
@@ -1129,7 +1095,6 @@ mod tests {
         let mut zero_share = LatencySplit::new(
             Targets {
                 keep: 0.0,
-                balance_factor: 0.0,
                 initial_prefill_share: 0.0,
                 ..TARGETS
             },
@@ -1170,30 +1135,6 @@ mod tests {
         let _ = LatencySplit::new(
             Targets {
                 keep: 1.1,
-                ..TARGETS
-            },
-            None,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "targets.balance_factor")]
-    fn rejects_infinite_balance_factor() {
-        let _ = LatencySplit::new(
-            Targets {
-                balance_factor: f64::INFINITY,
-                ..TARGETS
-            },
-            None,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "targets.balance_factor")]
-    fn rejects_negative_balance_factor() {
-        let _ = LatencySplit::new(
-            Targets {
-                balance_factor: -1.0,
                 ..TARGETS
             },
             None,

@@ -87,13 +87,12 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkBandwidth, LinkDemand, LinkEnd, LinkShare, Move, Priority, Region, Registration, Response,
-    Role, Rounds, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
+    LinkDemand, LinkEnd, LinkShare, Move, Priority, Region, Registration, Response, Role, Rounds,
+    Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
-pub(super) use super::exposures::Exposing;
-use super::exposures::{self, Bytes, Exposures, RegisteredOutcome};
+use super::exposures::{self, Bytes, Exposure, Exposures, RegisteredOutcome};
 use super::{Attachment, Handling, Server, StorageId, invalid, stale_claim};
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
@@ -170,17 +169,10 @@ pub(super) struct PendingLocalCopy {
 /// timed task overhead, and persistent CUDA context / VMM granularity tables.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct HostCalibration {
-    /// Measured bandwidth of every host-local link and timed links from other hosts.
-    links: Vec<LinkBandwidth>,
-    /// Aggregate bandwidth each host end sustains over all of its links at once.
-    ends: Vec<EndBandwidth>,
-    /// Timed remote READ rates into each end of this host.
-    reads: Vec<::storage::protocol::ReadBandwidth>,
-    /// Host platform topology, shared-rate host-link pools, and pitched-copy row rates
-    /// (`storage::hardware`).
+    /// Measured host-local link, end, remote-read, shared-pool, and pitched-row bandwidths.
+    bandwidths: Bandwidths,
+    /// Host platform topology (`storage::hardware`).
     platform: Option<::storage::protocol::Platform>,
-    pools: Vec<::storage::protocol::PoolBandwidth>,
-    rows: Vec<::storage::protocol::RowBandwidth>,
     /// Fixed per-task overhead in nanoseconds timed once host links arrive ([`Server::time_task`]).
     task_ns: Option<u64>,
     /// Whether the connected Transfer Server's task cost was timed, or is being timed.
@@ -194,34 +186,11 @@ pub(super) struct HostCalibration {
     measured: bool,
 }
 
-/// Borrowed view of a Transfer Server `Request::Measured` report.
-struct MeasuredReport<'a> {
-    links: &'a [LinkBandwidth],
-    ends: &'a [EndBandwidth],
-    reads: &'a [::storage::protocol::ReadBandwidth],
-    contexts: &'a [ContextBytes],
-    platform: &'a Option<::storage::protocol::Platform>,
-    pools: &'a [::storage::protocol::PoolBandwidth],
-    rows: &'a [::storage::protocol::RowBandwidth],
-    granularities: &'a [([u8; 16], u64)],
-}
-
 impl HostCalibration {
     fn with_contexts(contexts: Vec<ContextBytes>) -> Self {
         Self {
             contexts,
             ..Self::default()
-        }
-    }
-
-    fn as_session_calibration(&self) -> super::sessions::Calibration<'_> {
-        super::sessions::Calibration {
-            links: &self.links,
-            ends: &self.ends,
-            reads: &self.reads,
-            pools: &self.pools,
-            rows: &self.rows,
-            task_ns: self.task_ns.unwrap_or(0),
         }
     }
 
@@ -238,7 +207,8 @@ impl HostCalibration {
             source: LinkEnd::Host,
             destination: LinkEnd::Device { gpu },
         };
-        self.links
+        self.bandwidths
+            .links
             .iter()
             .find(|measured| measured.link == link)
             .map(|measured| measured.bytes_per_second)
@@ -246,65 +216,70 @@ impl HostCalibration {
 
     /// Merges a Transfer Server `Request::Measured` report; returns `true` if the host-to-host
     /// link arrived for the first time and the server should time fixed task overhead now.
-    fn record_measured(&mut self, report: MeasuredReport<'_>) -> bool {
-        let MeasuredReport {
-            links,
-            ends,
-            reads,
-            contexts,
-            platform,
-            pools,
-            rows,
-            granularities,
-        } = report;
+    fn record_measured(
+        &mut self,
+        bandwidths: &Bandwidths,
+        contexts: &[ContextBytes],
+        platform: &Option<::storage::protocol::Platform>,
+        granularities: &[([u8; 16], u64)],
+    ) -> bool {
         self.measured = true;
-        for measured in links {
+        for measured in &bandwidths.links {
             match self
+                .bandwidths
                 .links
                 .iter_mut()
                 .find(|entry| entry.link == measured.link)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.links.push(measured.clone()),
+                None => self.bandwidths.links.push(measured.clone()),
             }
         }
-        for measured in ends {
-            match self.ends.iter_mut().find(|entry| entry.end == measured.end) {
-                Some(entry) => entry.clone_from(measured),
-                None => self.ends.push(measured.clone()),
-            }
-        }
-        for measured in reads {
+        for measured in &bandwidths.ends {
             match self
+                .bandwidths
+                .ends
+                .iter_mut()
+                .find(|entry| entry.end == measured.end)
+            {
+                Some(entry) => entry.clone_from(measured),
+                None => self.bandwidths.ends.push(measured.clone()),
+            }
+        }
+        for measured in &bandwidths.reads {
+            match self
+                .bandwidths
                 .reads
                 .iter_mut()
                 .find(|entry| entry.destination == measured.destination)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.reads.push(measured.clone()),
+                None => self.bandwidths.reads.push(measured.clone()),
             }
         }
         if platform.is_some() {
             self.platform.clone_from(platform);
         }
-        for measured in pools {
+        for measured in &bandwidths.pools {
             match self
+                .bandwidths
                 .pools
                 .iter_mut()
                 .find(|entry| entry.pool.kind == measured.pool.kind)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.pools.push(measured.clone()),
+                None => self.bandwidths.pools.push(measured.clone()),
             }
         }
-        for measured in rows {
+        for measured in &bandwidths.rows {
             match self
+                .bandwidths
                 .rows
                 .iter_mut()
                 .find(|entry| entry.class == measured.class)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.rows.push(measured.clone()),
+                None => self.bandwidths.rows.push(measured.clone()),
             }
         }
         for context in contexts {
@@ -331,7 +306,12 @@ impl HostCalibration {
             source: LinkEnd::Host,
             destination: LinkEnd::Host,
         };
-        if !self.timed && links.iter().any(|measured| measured.link == host) {
+        if !self.timed
+            && bandwidths
+                .links
+                .iter()
+                .any(|measured| measured.link == host)
+        {
             self.timed = true;
             true
         } else {
@@ -342,12 +322,8 @@ impl HostCalibration {
     /// Clears per-process link/pool measurements on disconnect while preserving host-level CUDA
     /// context sizes and VMM granularities across Transfer Server restarts.
     fn clear_on_disconnect(&mut self) {
-        self.links.clear();
-        self.ends.clear();
-        self.reads.clear();
+        self.bandwidths = Bandwidths::default();
         self.platform = None;
-        self.pools.clear();
-        self.rows.clear();
         self.task_ns = None;
         self.timed = false;
         self.measured = false;
@@ -487,7 +463,10 @@ impl Transfers {
     /// What the connected Transfer Server measured and the task cost the server timed, which an
     /// import's copy manifest plans by; a task of no timed cost counts nothing.
     pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
-        self.calibration.as_session_calibration()
+        super::sessions::Calibration {
+            bandwidths: &self.calibration.bandwidths,
+            task_ns: self.calibration.task_ns.unwrap_or(0),
+        }
     }
 
     pub(super) fn new(process: Process) -> Self {
@@ -813,25 +792,17 @@ impl Server {
 
         match request {
             Request::Measured {
-                links,
-                ends,
-                reads,
+                bandwidths,
                 contexts,
                 platform,
-                pools,
-                rows,
                 granularities,
             } => {
-                if self.transfers.calibration.record_measured(MeasuredReport {
-                    links,
-                    ends,
-                    reads,
+                if self.transfers.calibration.record_measured(
+                    bandwidths,
                     contexts,
                     platform,
-                    pools,
-                    rows,
                     granularities,
-                }) {
+                ) {
                     self.time_task();
                 }
                 // Wake any `ReclaimQueue` waiters (`Allocate`, `AllocateBatch`, `Derive`,
@@ -875,6 +846,7 @@ impl Server {
     pub(super) fn expose(
         &mut self,
         peer: ClientId,
+        request: u64,
         deployment: &str,
         ranges: &[Extent],
         transport: hlse::kv::Transport,
@@ -951,19 +923,30 @@ impl Server {
         for (allocation, mapping) in needed {
             self.give(transfer_server, allocation, &mapping);
         }
-        Ok(Handling::Exposing(Exposing::new(
-            deployment.to_owned(),
-            exposed,
-            bytes,
-            fabric,
+        Ok(Handling::Exposing {
+            exposure: Exposure {
+                client: peer,
+                request,
+                deployment: deployment.to_owned(),
+                ranges: bytes,
+                fabric,
+            },
+            ranges: exposed,
             transport,
-        )))
+        })
     }
 
     /// Have the Transfer Server register an exposure's ranges with its agent of its transport,
-    /// and hold the connection of `client`, the peer, until it reports them and `request` gets
-    /// its response: requests get their responses in order.
-    pub(super) fn begin_exposure(&mut self, client: ClientId, request: u64, exposing: Exposing) {
+    /// and hold the connection of `exposure.client`, the peer, until it reports them and
+    /// `exposure.request` gets its response: requests get their responses in order.
+    pub(super) fn begin_exposure(
+        &mut self,
+        exposure: Exposure,
+        ranges: Vec<Exposed>,
+        transport: hlse::kv::Transport,
+    ) {
+        let client = exposure.client;
+        let request = exposure.request;
         let Some(transfer_server) = self.transfers.client else {
             self.respond(client, request, error_reply(unavailable()), &[]);
             return;
@@ -973,7 +956,7 @@ impl Server {
         {
             entry.held = true;
         }
-        let (number, ranges, transport) = self.transfers.exposures.begin(client, request, exposing);
+        let number = self.transfers.exposures.begin(exposure);
         let mut gpus = BTreeSet::new();
         for range in &ranges {
             if let Allocation::Storage { storage } = range.allocation
@@ -1572,7 +1555,7 @@ impl Server {
         round_demands: &BTreeMap<u32, BTreeMap<Link, u64>>,
         task_links: &BTreeSet<Link>,
     ) -> Vec<LinkShare> {
-        if round_demands.is_empty() || self.transfers.calibration.links.is_empty() {
+        if round_demands.is_empty() || self.transfers.calibration.bandwidths.links.is_empty() {
             return Vec::new();
         }
         let concurrent_links: Vec<Link> = self
@@ -1608,9 +1591,9 @@ impl Server {
             }
             for share in ::storage::manifest::budget::allocate(
                 &list,
-                &self.transfers.calibration.links,
-                &self.transfers.calibration.ends,
-                &self.transfers.calibration.pools,
+                &self.transfers.calibration.bandwidths.links,
+                &self.transfers.calibration.bandwidths.ends,
+                &self.transfers.calibration.bandwidths.pools,
             ) {
                 if share.share_ppm < LinkShare::FULL && task_links.contains(&share.link) {
                     shares
@@ -2263,13 +2246,9 @@ impl Server {
         let cal = &self.transfers.calibration;
         Some(TransferListing {
             pid: client.pid,
-            links: cal.links.clone(),
-            ends: cal.ends.clone(),
+            bandwidths: cal.bandwidths.clone(),
             task_ns: cal.task_ns,
-            reads: cal.reads.clone(),
             platform: cal.platform.clone(),
-            pools: cal.pools.clone(),
-            rows: cal.rows.clone(),
             contexts: cal.contexts.clone(),
             tasks: self
                 .transfers

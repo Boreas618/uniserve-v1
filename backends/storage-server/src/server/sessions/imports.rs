@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use storage::Location;
 use storage::client::Wait;
-use storage::protocol::{Event, Lent, LentRank, LinkEnd, Priority, Region, Span};
+use storage::protocol::{Bandwidths, Event, Lent, LentRank, LinkEnd, Priority, Region, Span};
 use storage::runtime::{Lender, OwnerId, TransportCode};
 use storage::{Client, Result};
 
@@ -37,9 +37,7 @@ use super::arena;
 use super::hosts::{self, Here};
 use super::placement::Rank;
 use super::polling::{Notice, Notifier};
-use super::{
-    Calibration, Dispatch, OwnedCalibration, PeerCalibration, PoolTask, Running, Session, Sessions,
-};
+use super::{Calibration, Dispatch, OwnedCalibration, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
 use crate::Secrets;
 use crate::buffer_pool::{ImportWork, NamedPage};
@@ -749,7 +747,7 @@ impl Sessions {
     pub(super) fn peer_calibrated(
         &mut self,
         endpoint: String,
-        result: std::result::Result<PeerCalibration, String>,
+        result: std::result::Result<Bandwidths, String>,
     ) {
         self.measuring_peers.remove(&endpoint);
         let err_msg = match result {
@@ -1253,11 +1251,11 @@ fn unmeasured_remote_endpoints(
             }) else {
                 continue;
             };
-            let has_read = calibration.reads.iter().any(|read| {
+            let has_read = calibration.bandwidths.reads.iter().any(|read| {
                 read.destination == LinkEnd::Device { gpu: dst_gpu } && read.bytes_per_second > 0
             });
             let covered = source_gpus.iter().all(|&src_gpu| {
-                let has_link = calibration.links.iter().any(|measured| {
+                let has_link = calibration.bandwidths.links.iter().any(|measured| {
                     if measured.bytes_per_second == 0 {
                         return false;
                     }
@@ -1300,13 +1298,7 @@ fn measure_peer_at(
                 .and_then(|mut client| client.list())
                 .map_err(|error| format!("measuring peer calibration at {endpoint}: {error}"))
                 .and_then(|listing| match listing.transfer {
-                    Some(transfer) => Ok(PeerCalibration {
-                        links: transfer.links,
-                        ends: transfer.ends,
-                        reads: transfer.reads,
-                        pools: transfer.pools,
-                        rows: transfer.rows,
-                    }),
+                    Some(transfer) => Ok(transfer.bandwidths),
                     None => Err(format!(
                         "the peer Storage Server at {endpoint} has no calibrated Transfer Server"
                     )),
@@ -1660,22 +1652,24 @@ mod tests {
         let (resp, _) = peer_transfer
             .call(
                 &ServerRequest::Measured {
-                    links: vec![LinkBandwidth {
-                        link: Link {
-                            source: LinkEnd::Device { gpu: remote_gpu },
+                    bandwidths: storage::protocol::Bandwidths {
+                        links: vec![LinkBandwidth {
+                            link: Link {
+                                source: LinkEnd::Device { gpu: remote_gpu },
+                                destination: LinkEnd::Device { gpu: remote_gpu },
+                            },
+                            bytes_per_second: 100_000_000_000,
+                        }],
+                        ends: Vec::new(),
+                        reads: vec![ReadBandwidth {
                             destination: LinkEnd::Device { gpu: remote_gpu },
-                        },
-                        bytes_per_second: 100_000_000_000,
-                    }],
-                    ends: Vec::new(),
-                    reads: vec![ReadBandwidth {
-                        destination: LinkEnd::Device { gpu: remote_gpu },
-                        bytes_per_second: 12_500_000_000,
-                    }],
+                            bytes_per_second: 12_500_000_000,
+                        }],
+                        pools: Vec::new(),
+                        rows: Vec::new(),
+                    },
                     contexts: Vec::new(),
                     platform: None,
-                    pools: Vec::new(),
-                    rows: Vec::new(),
                     granularities: vec![(remote_gpu, 1024)],
                 },
                 &[],
@@ -1779,23 +1773,22 @@ mod tests {
         sessions.secrets.set("model", secret);
 
         // Local calibration only knows `local_gpu`, NOT `remote_gpu`.
-        let local_links = [LinkBandwidth {
-            link: Link {
-                source: LinkEnd::Device { gpu: local_gpu },
+        let local_bandwidths = Bandwidths {
+            links: vec![LinkBandwidth {
+                link: Link {
+                    source: LinkEnd::Device { gpu: local_gpu },
+                    destination: LinkEnd::Device { gpu: local_gpu },
+                },
+                bytes_per_second: 100_000_000_000,
+            }],
+            reads: vec![ReadBandwidth {
                 destination: LinkEnd::Device { gpu: local_gpu },
-            },
-            bytes_per_second: 100_000_000_000,
-        }];
-        let local_reads = [ReadBandwidth {
-            destination: LinkEnd::Device { gpu: local_gpu },
-            bytes_per_second: 5_000_000_000,
-        }];
+                bytes_per_second: 5_000_000_000,
+            }],
+            ..Bandwidths::default()
+        };
         let local_cal = Calibration {
-            links: &local_links,
-            ends: &[],
-            reads: &local_reads,
-            pools: &[],
-            rows: &[],
+            bandwidths: &local_bandwidths,
             task_ns: 0,
         };
 

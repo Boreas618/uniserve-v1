@@ -106,7 +106,71 @@ message FromEngine {
     // BufferPool (`Completion::Attached`), guaranteeing `(session, owner)` is
     // live for streaming KV follow without racing `Attach`.
     FollowReady follow_ready = 15;
+    // Per-step cache block delta batch emitted by a scheduler when multi-scheduler
+    // cache-aware routing is active (at most one batch per step).
+    CacheDelta cache_delta = 16;
   }
+}
+
+// One context declaration of a scheduler's block-key scope (`hlse_core::contexts::ContextDecl`).
+message CacheContextDecl {
+  // `false` = `Append`, `true` = `Overwrite`.
+  bool overwrite = 1;
+  // Sliding window in tokens (`0` = unbounded).
+  uint32 window = 2;
+}
+
+// Block-key hashing domain of one scheduler so the daemon and router derive byte-identical
+// block keys with `hlse_core::contexts::Chained` and `prefix_hit_depth`.
+message CacheKeyScope {
+  // 32-byte computation digest of the serving declaration (`Contexts::computation`), which
+  // every block key covers.
+  bytes computation = 1;
+  // `Contexts::block_size()` tokens per cache block.
+  uint32 block_size = 3;
+  // Context declarations matching `Contexts::decls()`.
+  repeated CacheContextDecl contexts = 4;
+}
+
+// One cached block's 64-bit key prefix and live tier bitmask.
+message CacheEntry {
+  // Little-endian first 8 bytes of the 32-byte block key.
+  uint64 key_prefix = 1;
+  // Bit 0 = device tier, bit 1 = host tier, bit 2 = expected in-flight, 0 = evicted/absent.
+  uint32 tiers = 2;
+}
+
+// Per-step cache delta batch emitted by a scheduler to the leader daemon.
+message CacheDelta {
+  uint32 scheduler = 1;
+  // When true, replaces this scheduler's confirmed block set with `entries`.
+  bool reset = 2;
+  // Present on initial report or whenever the scheduler's key scope changes.
+  optional CacheKeyScope scope = 3;
+  repeated CacheEntry entries = 4;
+}
+
+// One scheduler's cache update pushed from the leader daemon to a routing engine's read-only
+// cache mirror.
+message CacheSlotUpdate {
+  uint32 replica = 1;
+  uint32 scheduler = 2;
+  // When true, replaces this slot's mirrored block set with `entries`.
+  bool reset = 3;
+  // When true, removes this slot from the mirror (departed replica/scheduler).
+  bool remove = 4;
+  // Present on initial snapshot or whenever the slot's key scope changes.
+  optional CacheKeyScope scope = 5;
+  repeated CacheEntry entries = 6;
+}
+
+// Leader daemon -> engine cache mirror update and scheduler reporting toggle.
+message CacheSync {
+  // When true, clears all previously mirrored slots before applying `slots`.
+  bool full_reset = 1;
+  // When set, toggles whether this engine's schedulers emit `CacheDelta` reports.
+  optional bool reporting = 2;
+  repeated CacheSlotUpdate slots = 3;
 }
 
 // The events one scheduler output produced for one request, in the order
@@ -253,6 +317,9 @@ message ToEngine {
     Follow follow = 5;
     // Cancel an in-flight streaming KV follow on a decode replica.
     CancelFollow cancel_follow = 6;
+    // Push daemon-owned truthful cache view (snapshot or incremental deltas) and
+    // scheduler cache-event reporting toggle to this engine.
+    CacheSync cache_sync = 7;
   }
 }
 
@@ -592,6 +659,11 @@ message EngineCommand {
     // swap (`SetTransfer`); responded with no reports. Sent on a connection
     // whose agreed version is `proto::LIVE_TRANSFER` or later.
     SetTransfer set_transfer = 44;
+    // Sequentially re-evaluate a batch of active generation requests against the
+    // installed `Schedule::pick` in one call, accumulating load changes between items
+    // so requests never stampede onto one replica or double-count their own slot;
+    // responded with `RoutedBatch`.
+    RouteBatch route_batch = 45;
   }
 }
 
@@ -671,6 +743,10 @@ message Tune {
   optional uint32 checkpoint_interval = 32;
   // Pre-switch colocated sanitizer configuration (`sanitizer_config`); unset uses defaults.
   optional SanitizerConfig sanitizer = 33;
+  // Cache-aware load-imbalance absolute threshold (`scheduler_config.balance_abs_threshold`).
+  optional uint32 balance_abs_threshold = 34;
+  // Cache-aware load-imbalance relative threshold (`scheduler_config.balance_rel_threshold`).
+  optional double balance_rel_threshold = 35;
 }
 
 // Pre-switch colocated sanitizer configuration (`proto::config::SanitizerConfig`).
@@ -858,6 +934,37 @@ message Route {
 message Routed {
   optional uint32 prefill_slot = 1;
   optional uint32 decode_slot = 2;
+}
+
+// One active generation request evaluated sequentially in `RouteBatch`, carrying only
+// lightweight routing metadata (no prompt or generated token vectors).
+message HeldRouteItem {
+  uint64 request_id = 1;
+  int32 priority = 2;
+  uint32 prompt_len = 3;
+  uint32 generated_len = 4;
+  optional uint64 isolation_key = 5;
+  map<string, string> extras = 6;
+  // Index into `RouteBatch.slots` currently holding this request.
+  uint32 held = 7;
+}
+
+// Sequentially re-evaluate a batch of active generation requests against `Schedule::pick` in
+// one call, accumulating load changes across items without double-counting the held slot.
+message RouteBatch {
+  uint64 id = 1;
+  repeated ReplicaSlot slots = 2;
+  repeated HeldRouteItem items = 3;
+}
+
+// One item's outcome in `RoutedBatch`.
+message RoutedSlot {
+  optional uint32 decode_slot = 1;
+}
+
+// Sequential routing outcomes corresponding 1:1 to `RouteBatch.items`.
+message RoutedBatch {
+  repeated RoutedSlot results = 1;
 }
 
 // One further choice of a compute response: its engine request and its route.
@@ -1171,6 +1278,8 @@ message Operated {
     TargetLostStated target_lost_stated = 19;
     // `HandleBytes`' handler waits for the media its request names by URL.
     FetchMedia fetch_media = 20;
+    // Sequential held-request routing outcomes for `RouteBatch`.
+    RoutedBatch routed_batch = 21;
   }
 }
 

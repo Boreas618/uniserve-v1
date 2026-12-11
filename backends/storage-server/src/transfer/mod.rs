@@ -352,13 +352,15 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         granularities.push((gpu.uuid, gran as u64));
     }
     let measured = Request::Measured {
-        links: calibration.bandwidths(),
-        ends: calibration.ends.clone(),
-        reads: calibration.reads(),
+        bandwidths: ::storage::protocol::Bandwidths {
+            links: calibration.bandwidths(),
+            ends: calibration.ends.clone(),
+            reads: calibration.reads(),
+            pools: calibration.pools.clone(),
+            rows: calibration.rows.clone(),
+        },
         contexts: calibration.gpus.clone(),
         platform: calibration.platform.clone(),
-        pools: calibration.pools.clone(),
-        rows: calibration.rows.clone(),
         granularities,
     };
     server.send(&mut client, &measured)?;
@@ -410,13 +412,12 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         let links = server.threads.remote_links();
         if !links.is_empty() {
             let measured = Request::Measured {
-                links,
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links,
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: Vec::new(),
             };
             server.send(&mut client, &measured)?;

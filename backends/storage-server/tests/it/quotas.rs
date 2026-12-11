@@ -2418,13 +2418,9 @@ fn allocate_batch_reclaims_on_settlement_quota_refusal() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -2735,16 +2731,15 @@ fn transfer_server_held_staging_quota_does_not_block_subsequent_reports() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: host_link,
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: host_link,
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -2859,16 +2854,15 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: host_link,
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: host_link,
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3102,16 +3096,18 @@ fn device_allocations_and_derive_refuse_gpu_without_startup_granularity() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: host_link,
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: host_link,
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ends: Vec::new(),
+                    reads: Vec::new(),
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: Vec::new(),
             },
             &[],
@@ -3255,13 +3251,9 @@ fn high_priority_allocate_with_lower_client_id_wakes_on_measured_without_time_ta
     let meas_id = transfer_2
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3319,13 +3311,9 @@ fn reclaim_queue_derive_wakes_on_transfer_measured() {
     let meas_1 = transfer_1
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3444,13 +3432,9 @@ fn reclaim_queue_derive_wakes_on_transfer_measured() {
     let meas_2 = transfer_2
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3526,13 +3510,9 @@ fn restore_guards_disconnected_transfer_and_startup_measurement() {
     let meas_1 = transfer_1
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3694,13 +3674,9 @@ fn restore_guards_disconnected_transfer_and_startup_measurement() {
     let meas_2 = transfer_2
         .submit(
             &ServerRequest::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -3903,16 +3879,15 @@ fn transfer_server_overrun_does_not_poison_starting_successor_private_reserve() 
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: host_link,
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: host_link,
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -4096,16 +4071,15 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: host_link,
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: host_link,
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 10)],
             },
             &[],
@@ -5094,22 +5068,21 @@ fn quota_pressure_emits_reclaim_to_transfer_server_and_admits_once_context_relea
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: vec![ContextBytes {
                     gpu: GPU,
                     bytes: 400,
                 }],
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -5241,22 +5214,21 @@ fn non_fabric_sequential_allocations_keep_context_warm_and_release_when_gpu_empt
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: vec![ContextBytes {
                     gpu: GPU,
                     bytes: 400,
                 }],
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -5450,19 +5422,18 @@ fn physical_release_barrier_holds_allocate_batch_until_transfer_reports_released
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -5924,19 +5895,18 @@ fn control_plane_reclaim_targets_oldest_epoch_before_cache_segment_preference() 
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -6116,19 +6086,18 @@ fn physical_release_barrier_bounds_only_device_room_not_deployment_quota_limit()
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -6463,19 +6432,18 @@ fn exhausted_reclaim_report_during_in_flight_physical_release_waits_for_released
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -6757,19 +6725,18 @@ fn mid_pass_partial_free_suppresses_storm_and_overrun_reclaimed_emits_single_eve
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -7148,22 +7115,21 @@ fn pending_reclaim_converges_immediately_without_deadline_on_target_release_and_
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: vec![ContextBytes {
                     gpu: GPU,
                     bytes: 400,
                 }],
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -7415,22 +7381,21 @@ fn pinned_transfer_context_converges_immediately_without_hanging() {
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
                 contexts: vec![ContextBytes {
                     gpu: GPU,
                     bytes: 400,
                 }],
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],
@@ -7785,22 +7750,24 @@ fn request_reclaim_releases_transfer_context_while_fabric_storage_remains_live()
     let meas_id = transfer
         .submit(
             &ServerRequest::Measured {
-                links: vec![LinkBandwidth {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    bytes_per_second: 1 << 30,
-                }],
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ends: Vec::new(),
+                    reads: Vec::new(),
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                },
                 contexts: vec![ContextBytes {
                     gpu: GPU,
                     bytes: 400,
                 }],
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(GPU, 1)],
             },
             &[],

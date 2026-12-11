@@ -20,8 +20,6 @@ fn main() {
             keep: 1.0,
             period: secs(5),
             window: secs(10),
-            balance_requests: 32,
-            balance_factor: 1.5,
             initial_prefill_share: 0.5,
         },
         None,

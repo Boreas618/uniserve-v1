@@ -324,13 +324,9 @@ fn a_storage_allocated_during_the_copy_travels_with_the_boundary() {
     let (noted, _) = transfer
         .call(
             &::storage::protocol::Request::Measured {
-                links: Vec::new(),
-                ends: Vec::new(),
-                reads: Vec::new(),
+                bandwidths: ::storage::protocol::Bandwidths::default(),
                 contexts: Vec::new(),
                 platform: None,
-                pools: Vec::new(),
-                rows: Vec::new(),
                 granularities: vec![(gpu, 64)],
             },
             &[],

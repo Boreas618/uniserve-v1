@@ -766,7 +766,7 @@ fn scripted_units(
                         let last = u32::try_from(route.slots.len())
                             .ok()
                             .and_then(|slots| slots.checked_sub(1));
-                        let routed = wire::Operated {
+                        let operated = wire::Operated {
                             id: route.id,
                             error: String::new(),
                             reports: Some(wire::operated::Reports::Routed(wire::Routed {
@@ -774,7 +774,27 @@ fn scripted_units(
                                 decode_slot: last,
                             })),
                         };
-                        write(&mut engine, wire::from_engine::Kind::Operated(routed))
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::RouteBatch(batch)),
+                    })) => {
+                        let last = u32::try_from(batch.slots.len())
+                            .ok()
+                            .and_then(|slots| slots.checked_sub(1));
+                        let results = batch
+                            .items
+                            .iter()
+                            .map(|_| wire::RoutedSlot { decode_slot: last })
+                            .collect();
+                        let operated = wire::Operated {
+                            id: batch.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::RoutedBatch(
+                                wire::RoutedBatch { results },
+                            )),
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     // A batch of a subscription's events, which the engine's handler answers as
                     // `sql-query` answers `SELECT * FROM events`: one message of the batch's
@@ -909,7 +929,8 @@ fn scripted_units(
                         wire::to_engine::Kind::Engine(_)
                         | wire::to_engine::Kind::ConditionPart(_)
                         | wire::to_engine::Kind::Follow(_)
-                        | wire::to_engine::Kind::CancelFollow(_),
+                        | wire::to_engine::Kind::CancelFollow(_)
+                        | wire::to_engine::Kind::CacheSync(_),
                     )
                     | None => Ok(()),
                 };

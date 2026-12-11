@@ -1303,11 +1303,6 @@ pub(crate) struct LeaderService {
     in_doubt: Vec<InDoubt>,
     /// The requests awaiting the join of the node they name, in arrival order.
     held: Vec<Held>,
-    /// The requests for another node that name this node's Storage Server as that node's cluster
-    /// directory ([`LeaderService::directs`]), each with whom it is served for and who asked,
-    /// awaiting the server's start, in arrival order. Empty but while the server starts, which no
-    /// exec of the daemon passes.
-    directing: Vec<(storage::Claimant, Asker, Request)>,
     updater: Updater,
     /// Active planned leader switchover, if one is in progress.
     switchover: Option<ActiveSwitchover>,

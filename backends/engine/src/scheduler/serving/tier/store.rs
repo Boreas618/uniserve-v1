@@ -223,7 +223,10 @@ impl Scheduler {
                 self.class_block_bytes(class)
             };
             match effective_end {
-                StoreEnd::Held => self.take(store.stored()),
+                StoreEnd::Held => {
+                    self.note_cache_key(hlse_core::key::Key(key.0));
+                    self.take(store.stored());
+                }
                 StoreEnd::Skipped => {}
                 StoreEnd::Failed => {
                     self.tier.offered.remove(&key);

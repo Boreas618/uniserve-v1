@@ -1364,6 +1364,7 @@ impl Scheduler {
                 .host_hits
                 .saturating_add(u64::from(host_tokens));
         }
+        self.note_cache_blocks(&ids);
         self.take(loading.load.loaded(ids));
         self.perform();
         // The loads waiting behind this one may start now that it holds no room unfilled.

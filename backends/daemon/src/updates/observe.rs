@@ -307,6 +307,8 @@ pub(crate) fn controller_options(
             .map_or(u32::MAX, |s| count(s.get())),
         tensor_parallel_size: count(config.placement.tensor_parallel_size.get()),
         data_parallel_size: count(config.placement.data_parallel_size.get()),
+        balance_abs_threshold: count(config.engine.scheduler.balance_abs_threshold),
+        balance_rel_threshold: config.engine.scheduler.balance_rel_threshold,
         extra,
     }
 }
@@ -366,6 +368,18 @@ pub(crate) fn tuned_config(
     if proposed.data_parallel_size != read.data_parallel_size {
         next.placement.data_parallel_size =
             stated("data_parallel_size", proposed.data_parallel_size)?;
+    }
+    if proposed.balance_abs_threshold != read.balance_abs_threshold {
+        next.engine.scheduler.balance_abs_threshold = proposed.balance_abs_threshold as usize;
+    }
+    if proposed.balance_rel_threshold.to_bits() != read.balance_rel_threshold.to_bits() {
+        let value = proposed.balance_rel_threshold;
+        if !value.is_finite() || value < 0.0 {
+            return Err(format!(
+                "`balance_rel_threshold` of {value}: must be finite and non-negative"
+            ));
+        }
+        next.engine.scheduler.balance_rel_threshold = value;
     }
 
     fn named<T: serde::de::DeserializeOwned>(key: &str, value: &str) -> Result<T, String> {

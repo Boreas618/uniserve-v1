@@ -168,6 +168,7 @@ impl Scheduler {
                 .into_iter()
                 .filter_map(|block| block.4.flatten())
                 .collect();
+            self.note_cache_blocks(&ids);
             self.take(publish.learned(ids));
             return;
         }
@@ -330,6 +331,7 @@ impl Scheduler {
                     .map(|((context, index, key), id)| (*context, *index, Key(key.digest.0), *id))
                     .collect(),
             };
+            self.note_cache_blocks(&ids);
             self.take(waiting.publish.learned(ids));
             self.perform();
             self.offer(request, offered);
@@ -2161,6 +2163,7 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.handoff.moving = false;
         }
+        self.note_cache_blocks(&ids);
         self.take(migrate.migrated(ids));
         self.perform();
         self.release_held(id);

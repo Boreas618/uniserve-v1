@@ -954,6 +954,8 @@ impl Deployment {
             // Each step takes the bound of its step values, so they state the deployment's.
             starvation_timeout: Some(Duration::from_secs(30)),
             prefetch_min_tokens: None,
+            balance_abs_threshold: proto::config::DEFAULT_BALANCE_ABS_THRESHOLD,
+            balance_rel_threshold: proto::config::DEFAULT_BALANCE_REL_THRESHOLD,
             schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
             prefetch_timeout_base: Some(Duration::from_millis(500)),
             prefetch_timeout_per_ki_token: Some(Duration::from_millis(50)),

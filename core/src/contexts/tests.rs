@@ -2648,3 +2648,65 @@ fn set_publishing_false_keeps_filled_blocks_private_and_blocks_snapshots_and_kee
     );
     m_tail.check().unwrap();
 }
+
+#[test]
+fn prefix_hit_depth_matches_append_sliding_window_and_hybrid_overwrite() {
+    // 1. Unbounded append: prompt len 9, block_size 2 -> depths = 5 (blocks 0..4, max depth 8).
+    let decls_kv = vec![kv()];
+    assert_eq!(
+        prefix_hit_depth(&decls_kv, 2, 9, &[vec![true, true, false, true]]),
+        4
+    );
+    assert_eq!(
+        prefix_hit_depth(&decls_kv, 2, 9, &[vec![true, true, true, true]]),
+        8
+    );
+    // Exact block-multiple prompt (len 8 -> depths = 4, leaves at least 1 token to compute -> max 6).
+    assert_eq!(
+        prefix_hit_depth(&decls_kv, 2, 8, &[vec![true, true, true, true]]),
+        6
+    );
+
+    // 2. Sliding-window append (window = 4 tokens = 2 blocks): missing block 0 does NOT block
+    //    depth 6 or 8 because `[0..2)` lies completely before `depth - window`.
+    let swa = ContextDecl { window: 4, ..kv() };
+    assert_eq!(
+        prefix_hit_depth(
+            std::slice::from_ref(&swa),
+            2,
+            9,
+            &[vec![false, true, true, true]]
+        ),
+        8
+    );
+    assert_eq!(
+        prefix_hit_depth(&[swa], 2, 9, &[vec![false, true, false, true]]),
+        0
+    );
+
+    // 3. Hybrid append + overwrite: deepest depth BOTH contexts reach.
+    let hybrid = vec![kv(), recurrent()];
+    // KV hits blocks 0, 1, 2 (depth 6), overwrite snapshot present only at depth 4 (j=2).
+    assert_eq!(
+        prefix_hit_depth(
+            &hybrid,
+            2,
+            9,
+            &[
+                vec![true, true, true, false],
+                vec![false, false, true, false, false],
+            ]
+        ),
+        4
+    );
+    // Overwrite snapshot missing everywhere -> depth 0.
+    assert_eq!(
+        prefix_hit_depth(
+            &hybrid,
+            2,
+            9,
+            &[vec![true, true, true, true], vec![false; 5]]
+        ),
+        0
+    );
+}

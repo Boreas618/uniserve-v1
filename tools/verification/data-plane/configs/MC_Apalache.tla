@@ -91,7 +91,7 @@ Next15 == \E m \in moves : FinishMove(m)
 Next16 == \/ \E f \in Frames : EvictFrame(f)
           \/ \E h \in Slots : EvictSlot(h)
           \/ \E k \in Keys, l \in Layouts : EvictStore(k, l)
-Next17 == \/ \E n \in Nodes : Report(n) \/ Restart(n)
+Next17 == \/ \E r \in Replicas : Report(r) \/ Restart(r)
           \/ Events
           \/ Environment
 =============================================================================

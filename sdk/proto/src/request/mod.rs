@@ -134,3 +134,42 @@ pub mod wire {
 /// A worker group's prefix cache index, as the process interface carries it too
 /// (`process::Drained`, `process::Inherit`).
 pub use wire::GroupIndex;
+
+/// Encodes a [`storage::key::CacheKeyScope`] into its request-interface wire representation.
+#[must_use]
+pub fn cache_scope_to_wire(scope: &storage::key::CacheKeyScope) -> wire::CacheKeyScope {
+    wire::CacheKeyScope {
+        computation: scope.computation.to_vec(),
+        block_size: scope.block_size,
+        contexts: scope
+            .contexts
+            .iter()
+            .map(|decl| wire::CacheContextDecl {
+                overwrite: decl.overwrite,
+                window: decl.window,
+            })
+            .collect(),
+    }
+}
+
+/// Decodes a request-interface [`wire::CacheKeyScope`] into [`storage::key::CacheKeyScope`],
+/// returning `None` if `computation` is not 32 bytes or `block_size == 0`.
+#[must_use]
+pub fn cache_scope_from_wire(scope: &wire::CacheKeyScope) -> Option<storage::key::CacheKeyScope> {
+    let computation: [u8; 32] = scope.computation.as_slice().try_into().ok()?;
+    if scope.block_size == 0 {
+        return None;
+    }
+    Some(storage::key::CacheKeyScope {
+        computation,
+        block_size: scope.block_size,
+        contexts: scope
+            .contexts
+            .iter()
+            .map(|decl| storage::key::CacheContextDecl {
+                overwrite: decl.overwrite,
+                window: decl.window,
+            })
+            .collect(),
+    })
+}

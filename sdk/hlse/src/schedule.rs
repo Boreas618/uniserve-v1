@@ -477,6 +477,16 @@ pub fn chunk() -> NonZeroU32 {
     NonZeroU32::new(options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN)
 }
 
+/// The cache-aware load-imbalance bounds `(balance_abs_threshold, balance_rel_threshold)` from
+/// `scheduler_config`.
+pub fn balance_thresholds() -> (usize, f64) {
+    let opts = options();
+    (
+        opts.balance_abs_threshold as usize,
+        opts.balance_rel_threshold,
+    )
+}
+
 /// The capacity of a step: the most tokens and the most requests of one batch, and the shapes
 /// the runner prepared.
 #[derive(Clone, Debug, Serialize, Deserialize)]

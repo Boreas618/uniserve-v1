@@ -889,41 +889,50 @@ pub use hlse_core::storage::{
     BlockCount, BlockState, BufferPoolListing, CopyListing, GroupListing, Waiting,
 };
 
+/// Measured link, endpoint, remote-read, shared-pool, and pitched-row bandwidths of a host.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bandwidths {
+    /// The links a host's calibration states, and those from other hosts a task copied over;
+    /// empty until reported.
+    #[serde(default)]
+    pub links: Vec<LinkBandwidth>,
+    /// What each end of the host sustains over all of its links at once, as its calibration
+    /// states it; empty until reported.
+    #[serde(default)]
+    pub ends: Vec<EndBandwidth>,
+    /// The rate of remote READs from another host into each end of the host, as its calibration
+    /// states it; empty until reported, and for a host whose deployment spans no other host.
+    #[serde(default)]
+    pub reads: Vec<ReadBandwidth>,
+    /// The rate of each pool of links of the host that share one rate across ends, as its
+    /// calibration measured it; empty until reported.
+    #[serde(default)]
+    pub pools: Vec<PoolBandwidth>,
+    /// The rate pitched copies reach on each class of links of the host, by row width, as its
+    /// calibration timed them; empty until reported.
+    #[serde(default)]
+    pub rows: Vec<RowBandwidth>,
+}
+
 /// The Transfer Server in a [`Listing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferListing {
     /// Its process id.
     pub pid: i32,
-    /// The links its host's calibration states, and those from other hosts a task copied over;
-    /// empty until it reported them.
-    pub links: Vec<LinkBandwidth>,
-    /// What each end of its host sustains over all of its links at once, as its host's
-    /// calibration states it; empty until it reported them (from version 46).
+    /// The host's measured link, end, remote-read, pool, and pitched-row bandwidths; empty until
+    /// reported.
     #[serde(default)]
-    pub ends: Vec<EndBandwidth>,
+    pub bandwidths: Bandwidths,
     /// The fixed cost of one task, in nanoseconds: the time from a task's hand-off to the
     /// Transfer Server to the server's handling of its end, of a one-page copy between host
     /// storages the server timed once this Transfer Server reported its links; `None` until
     /// it did (from version 46). A task pays it once however many links it copies over.
     #[serde(default)]
     pub task_ns: Option<u64>,
-    /// The rate of NIXL READs from another host into each end of its host, as its host's
-    /// calibration states it; empty until it reported them, and for a host whose deployment
-    /// spans no other host (from version 47).
-    #[serde(default)]
-    pub reads: Vec<ReadBandwidth>,
     /// The platform its host's hardware plugin describes; `None` for a host whose GPUs no
     /// plugin describes, and until it reported its links (from version 49).
     #[serde(default)]
     pub platform: Option<Platform>,
-    /// The rate of each pool of links of its host that share one rate across ends, as its
-    /// host's calibration measured it; empty until it reported them (from version 49).
-    #[serde(default)]
-    pub pools: Vec<PoolBandwidth>,
-    /// The rate pitched copies reach on each class of links of its host, by row width, as its
-    /// host's calibration timed them; empty until it reported them (from version 49).
-    #[serde(default)]
-    pub rows: Vec<RowBandwidth>,
     /// The device storage its CUDA context takes on each GPU it uses.
     pub contexts: Vec<ContextBytes>,
     /// The tasks it runs.

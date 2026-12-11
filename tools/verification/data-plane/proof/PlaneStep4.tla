@@ -170,7 +170,7 @@ THEOREM StepStartGet ==
              sources ==
                IF via[q][i] = "pull_store" THEN {<<STORE, x, TRUE>> : x \in Objects(k, l)}
                ELSE IF "StaleAddress" \in Hazards THEN
-                   {<<e.at, NONE, FALSE>> : e \in {x \in dir[n] : x.tier = "host" /\ x.k = k}}
+                   {<<e.at, NONE, FALSE>> : e \in {x \in dir[rd[q]] : x.tier = "host" /\ x.k = k}}
                ELSE {<<h, NONE, TRUE>> : h \in Answers(n, k, l)}
   <1>1. /\ phase[q] = "handoff" /\ via[q][i] \in {"pull_host", "pull_store"} /\ fill[q][i] = "wait"
         /\ IF sources = {}

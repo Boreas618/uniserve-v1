@@ -1105,6 +1105,7 @@ async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_rec
     let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
+        0,
         64,
         64,
     );
@@ -1747,10 +1748,13 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
 
     let (fault_trigger_tx, fault_trigger_rx) = std::sync::mpsc::channel::<()>();
     let engine0_thread = std::thread::spawn(move || {
-        let msg: wire::ToEngine = engine0.recv_next().unwrap();
-        let submit = match msg.kind {
-            Some(to_engine::Kind::Submit(submit)) => submit,
-            other => panic!("unexpected frame on replica 0: {other:?}"),
+        let submit = loop {
+            let msg: wire::ToEngine = engine0.recv_next().unwrap();
+            match msg.kind {
+                Some(to_engine::Kind::Submit(submit)) => break submit,
+                Some(to_engine::Kind::CacheSync(_)) => continue,
+                other => panic!("unexpected frame on replica 0: {other:?}"),
+            }
         };
         let req_id = submit.requests[0].id;
         engine0
@@ -2607,4 +2611,1145 @@ async fn handoff_rerouted_to_different_decode_cancels_original_follow() {
     let _ = p_thread.join();
     let _ = d_a_thread.join();
     let _ = d_b_thread.join();
+}
+
+/// End-to-end daemon `CacheView` test (`HANDOFF.md:453-456`):
+/// 1. Connecting two replicas enables scheduler cache reporting (`CacheSync { reporting: Some(true) }`).
+/// 2. A `FromEngine::CacheDelta` emitted by replica 0 is immediately synced to replica 1's router.
+/// 3. Submitting a generation request to replica 0 pushes `CACHE_TIER_EXPECTED` blocks to replica 1
+///    ahead of prefill completion, and finishing/dropping the request deterministically clears
+///    unconfirmed expected keys (`tiers == 0`).
+#[tokio::test]
+async fn cache_view_syncs_deltas_and_expected_blocks_across_multi_replica_engines() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+    use storage::key::{
+        CACHE_TIER_DEVICE, CACHE_TIER_EXPECTED, CacheContextDecl, CacheKeyScope, PromptCacheKeys,
+    };
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_id: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let engine_read = Connection::new(engine_sock.try_clone().unwrap()).unwrap();
+        let engine_write = Arc::new(Mutex::new(Connection::new(engine_sock).unwrap()));
+        let client = Arc::new(
+            EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_id,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, engine_read, engine_write)
+    };
+
+    let (client0, mut conn0, writer0) = make_client(1);
+    let (client1, mut conn1, _writer1) = make_client(2);
+
+    let (sync0_tx, sync0_rx) = std::sync::mpsc::channel();
+    let (delta0_tx, delta0_rx) = std::sync::mpsc::channel::<wire::CacheDelta>();
+    let delta_writer0 = Arc::clone(&writer0);
+    let t0_delta = std::thread::spawn(move || {
+        while let Ok(delta) = delta0_rx.recv() {
+            let _ = delta_writer0.lock().unwrap().deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::CacheDelta(delta)),
+            });
+        }
+    });
+    let t0 = std::thread::spawn(move || {
+        while let Ok(frame) = conn0.recv_next::<wire::ToEngine>() {
+            match frame.kind {
+                Some(to_engine::Kind::CacheSync(sync)) => {
+                    let _ = sync0_tx.send(sync);
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = writer0.lock().unwrap().deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 500,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (sync1_tx, sync1_rx) = std::sync::mpsc::channel();
+    let t1 = std::thread::spawn(move || {
+        while let Ok(frame) = conn1.recv_next::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::CacheSync(sync)) = frame.kind {
+                let _ = sync1_tx.send(sync);
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "cache-sync-model".into(),
+        vec![Arc::clone(&client0), Arc::clone(&client1)],
+    );
+
+    // 1. Both replicas must receive `reporting = Some(true)` because `total_schedulers == 2 > 1`.
+    let recv_reporting = |rx: &std::sync::mpsc::Receiver<wire::CacheSync>| {
+        for _ in 0..8 {
+            let sync = rx.recv_timeout(Duration::from_secs(2)).expect("CacheSync");
+            if sync.reporting == Some(true) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(
+        recv_reporting(&sync0_rx),
+        "replica 0 must enable cache reporting"
+    );
+    assert!(
+        recv_reporting(&sync1_rx),
+        "replica 1 must enable cache reporting"
+    );
+
+    // 2. Replica 0 emits a `CacheDelta` with scope + confirmed block 0.
+    let scope = CacheKeyScope {
+        computation: [0x5A; 32],
+        block_size: 16,
+        contexts: vec![CacheContextDecl {
+            overwrite: false,
+            window: 0,
+        }],
+    };
+    let mut gen_req = request(32);
+    gen_req.prompt_token_ids = (0..32).collect();
+    let keys = PromptCacheKeys::compute(&scope, &gen_req.prompt_token_ids, None, 0)
+        .expect("prompt keys")
+        .context_keys(0)
+        .to_vec();
+    assert_eq!(keys.len(), 2);
+
+    delta0_tx
+        .send(wire::CacheDelta {
+            scheduler: 0,
+            reset: true,
+            scope: Some(proto::request::cache_scope_to_wire(&scope)),
+            entries: vec![wire::CacheEntry {
+                key_prefix: keys[0],
+                tiers: u32::from(CACHE_TIER_DEVICE),
+            }],
+        })
+        .unwrap();
+
+    let mut saw_confirmed = false;
+    for _ in 0..8 {
+        let sync = sync1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("confirmed CacheSync on replica 1");
+        if sync.slots.iter().any(|slot| {
+            slot.replica == 0
+                && slot.scheduler == 0
+                && slot
+                    .entries
+                    .iter()
+                    .any(|e| e.key_prefix == keys[0] && e.tiers == u32::from(CACHE_TIER_DEVICE))
+        }) {
+            saw_confirmed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_confirmed,
+        "replica 1 must receive confirmed block 0 from replica 0"
+    );
+
+    // 3. Submitting `gen_req` to replica 0 must push `CACHE_TIER_EXPECTED` for unconfirmed block 1
+    //    (and NOT re-emit already confirmed block 0) to replica 1.
+    let (events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(gen_req)), Some(0), None)
+        .await
+        .unwrap();
+
+    let mut saw_expected = false;
+    for _ in 0..8 {
+        let sync = sync1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected CacheSync on replica 1");
+        if sync.slots.iter().any(|slot| {
+            slot.replica == 0
+                && slot.scheduler == 0
+                && slot
+                    .entries
+                    .iter()
+                    .any(|e| e.key_prefix == keys[1] && e.tiers == u32::from(CACHE_TIER_EXPECTED))
+        }) {
+            saw_expected = true;
+            break;
+        }
+    }
+    assert!(
+        saw_expected,
+        "replica 1 must receive expected block 1 immediately on submission"
+    );
+
+    // 4. Dropping the request stream before block 1 commits must clear block 1 (`tiers == 0`).
+    drop(events);
+    let mut saw_cleared = false;
+    for _ in 0..8 {
+        let sync = sync1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("clear CacheSync on replica 1");
+        if sync.slots.iter().any(|slot| {
+            slot.replica == 0
+                && slot.scheduler == 0
+                && slot
+                    .entries
+                    .iter()
+                    .any(|e| e.key_prefix == keys[1] && e.tiers == 0)
+        }) {
+            saw_cleared = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cleared,
+        "dropping an unconfirmed request must deterministically clear its expected blocks"
+    );
+
+    drop(delta0_tx);
+    client0.detach();
+    client1.detach();
+    let _ = t0_delta.join();
+    let _ = t0.join();
+    let _ = t1.join();
+}
+
+/// Behavioral test for `HANDOFF.md:1429-1434`:
+/// 1. When `SetTransfer` fails on the source engine, WAL state (`transfer`, `decode`) is never
+///    mutated ahead of engine confirmation.
+/// 2. When `SetTransfer` succeeds, `confirm_transfer_if_placed` commits `decode = Some(dest)`
+///    once so the subsequent `MigrationCause::Handoff` migrates directly to `dest` without a
+///    second `Route` RPC.
+#[tokio::test]
+async fn confirmed_transfer_commits_single_decode_target_and_failed_rpc_leaves_wal_untouched() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_id: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let engine_end = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_id,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, engine_end)
+    };
+
+    let (p_client, mut p_conn) = make_client(1);
+    let (d1_client, mut d1_conn) = make_client(2);
+    let (d2_client, mut d2_conn) = make_client(3);
+
+    let extra_routes = Arc::new(AtomicUsize::new(0));
+    let extra_routes_p = Arc::clone(&extra_routes);
+    let extra_routes_d1 = Arc::clone(&extra_routes);
+    let extra_routes_d2 = Arc::clone(&extra_routes);
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<()>();
+
+    // Prefill replica 0: fails the first `SetTransfer`, succeeds the second; counts any unexpected
+    // `Route` calls and answers `RouteBatch` by picking replica 2 (slot 2).
+    let p_thread = std::thread::spawn(move || {
+        let mut set_transfer_calls = 0usize;
+        let mut active_req_id = None;
+        while let Ok(msg) = p_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    active_req_id = Some(req_id);
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 701,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::RouteBatch(batch)),
+                })) => {
+                    let d2_slot = batch
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 2)
+                        .expect("replica 2 present") as u32;
+                    let results = batch
+                        .items
+                        .iter()
+                        .map(|_| wire::RoutedSlot {
+                            decode_slot: Some(d2_slot),
+                        })
+                        .collect();
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: batch.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::RoutedBatch(
+                                wire::RoutedBatch { results },
+                            )),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::SetTransfer(st)),
+                })) => {
+                    set_transfer_calls += 1;
+                    let error = if set_transfer_calls == 1 {
+                        "injected set_transfer failure".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: st.id,
+                            error,
+                            reports: None,
+                        })),
+                    });
+                    if set_transfer_calls == 2
+                        && handoff_rx.recv().is_ok()
+                        && let Some(req_id) = active_req_id
+                    {
+                        let (ev, _) =
+                            migratable(MigrationCause::Handoff, 0, &[]).to_wire(RequestId(req_id));
+                        let _ = p_conn.deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Events(wire::Events {
+                                events: vec![ev],
+                            })),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                })) => {
+                    extra_routes_p.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let d1_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d1_conn.recv_next::<wire::ToEngine>() {
+            if matches!(
+                msg.kind,
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                }))
+            ) {
+                extra_routes_d1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let d2_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d2_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = d2_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 702,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let (tok, _) = Event::TextToken {
+                        id: 99,
+                        logprob: None,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let (fin, _) = Event::Finished {
+                        reason: proto::request::FinishReason::Stop,
+                        stop_reason: None,
+                        prompt_tokens: 16,
+                        completion_tokens: 1,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let _ = d2_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events {
+                            events: vec![tok, fin],
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                })) => {
+                    extra_routes_d2.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "single-target-model".into(),
+        vec![
+            Arc::clone(&p_client),
+            Arc::clone(&d1_client),
+            Arc::clone(&d2_client),
+        ],
+    );
+    let (mut events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(request(16))), Some(0), None)
+        .await
+        .unwrap();
+
+    // 1. First re-evaluation fails `SetTransfer`: WAL must remain completely untouched
+    //    (`transfer == false`, `decode == None`).
+    let epoch1 = leader.replicas.advance_program_epoch();
+    let active1 = leader.wal().clear_decodes_and_snapshot_active();
+    assert_eq!(active1.len(), 1);
+    assert_eq!(active1[0].prompt_len, 4);
+    assert_eq!(active1[0].generated_len, 0);
+    leader
+        .replicas
+        .reevaluate_transfers(epoch1, leader.wal(), active1)
+        .await;
+    {
+        let entry = leader
+            .wal()
+            .lock()
+            .entries
+            .get(&events.wal_id)
+            .cloned()
+            .unwrap();
+        let guard = lock_entry(&entry);
+        assert_eq!(
+            guard.decode, None,
+            "failed SetTransfer must not set WAL decode"
+        );
+        let Some(Request::Generation(gen_req)) = &guard.request else {
+            panic!("generation request present");
+        };
+        assert!(
+            !gen_req.transfer,
+            "failed SetTransfer must not mutate WAL transfer"
+        );
+    }
+
+    // 2. Second re-evaluation succeeds: WAL commits `transfer == true` AND `decode == Some((2, 0))`
+    //    so Handoff migrates straight to replica 2 with ZERO extra `Route` RPC calls.
+    let epoch2 = leader.replicas.advance_program_epoch();
+    let active2 = leader.wal().clear_decodes_and_snapshot_active();
+    leader
+        .replicas
+        .reevaluate_transfers(epoch2, leader.wal(), active2)
+        .await;
+    {
+        let entry = leader
+            .wal()
+            .lock()
+            .entries
+            .get(&events.wal_id)
+            .cloned()
+            .unwrap();
+        let guard = lock_entry(&entry);
+        assert_eq!(
+            guard.decode,
+            Some((2, 0)),
+            "confirmed SetTransfer must record the single chosen decode target"
+        );
+    }
+
+    handoff_tx.send(()).unwrap();
+    let mut got_token = false;
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, Event::TextToken { id: 99, .. }) {
+            got_token = true;
+        }
+    }
+    assert!(got_token, "handoff must complete on replica 2");
+    assert_eq!(
+        extra_routes.load(Ordering::SeqCst),
+        0,
+        "Handoff must reuse the single chosen decode target without re-running Route"
+    );
+
+    p_client.detach();
+    d1_client.detach();
+    d2_client.detach();
+    let _ = p_thread.join();
+    let _ = d1_thread.join();
+    let _ = d2_thread.join();
+}
+
+/// Regression tests for `#2248` P1-1:
+/// 1. Single-scheduler `Replica::install_engine` replaces the existing client count instead of
+///    double-counting old + new, keeping `reporting == false` with zero `CacheSync` frames.
+/// 2. Scaling down `2 -> 1` when no cached slots exist still broadcasts `reporting: Some(false)`
+///    so the surviving engine turns off `cache_reporting`.
+#[tokio::test]
+async fn single_scheduler_install_engine_keeps_reporting_off_and_empty_scale_down_sends_false() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_id: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let mut engine_conn = Connection::new(engine_sock).unwrap();
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel::<wire::CacheSync>();
+        let thread = std::thread::spawn(move || {
+            while let Ok(frame) = engine_conn.recv_next::<wire::ToEngine>() {
+                if let Some(to_engine::Kind::CacheSync(sync)) = frame.kind {
+                    let _ = sync_tx.send(sync);
+                }
+            }
+        });
+        let client = Arc::new(
+            EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_id,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, sync_rx, thread)
+    };
+
+    // 1. Start single-replica single-scheduler deployment: reporting stays false, zero frames.
+    let (c0_old, rx0_old, t0_old) = make_client(1);
+    let leader = crate::test_support::leader_over("single-sched".into(), vec![Arc::clone(&c0_old)]);
+    assert!(!leader.replicas.cache_view.reporting());
+
+    // Replace replica 0's engine via `Replica::install_engine` (simulating relaunch / standby
+    // promotion where `replica.client()` still holds `c0_old` during `on_client_installed`).
+    let (c0_new, rx0_new, t0_new) = make_client(2);
+    leader.replicas()[0].install_engine(Arc::clone(&c0_new));
+    assert!(
+        !leader.replicas.cache_view.reporting(),
+        "replacing a single-scheduler client must not double-count schedulers or enable reporting"
+    );
+    assert!(
+        rx0_old.try_recv().is_err(),
+        "old single-scheduler client must receive zero CacheSync frames"
+    );
+    assert!(
+        rx0_new.try_recv().is_err(),
+        "new single-scheduler client must receive zero CacheSync frames"
+    );
+
+    // 2. Scale up to 2 replicas (still with empty cache slots): reporting flips true.
+    let (c1, rx1, t1) = make_client(3);
+    let r0 = Arc::clone(&leader.replicas()[0]);
+    let r1 = leader.replicas.create_replica_optional(
+        &crate::config::Config::default(),
+        Some(Arc::clone(&c1)),
+        Arc::new(crate::updates::observe::Observer::new(Duration::from_secs(
+            60,
+        ))),
+        crate::test_support::recorder(),
+        1,
+    );
+    leader
+        .replicas
+        .replace_serving(vec![Arc::clone(&r0), Arc::clone(&r1)]);
+    assert!(leader.replicas.cache_view.reporting());
+    let wait_reporting = |rx: &std::sync::mpsc::Receiver<wire::CacheSync>, want: bool| {
+        for _ in 0..8 {
+            let sync = rx.recv_timeout(Duration::from_secs(2)).expect("CacheSync");
+            if sync.reporting == Some(want) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(wait_reporting(&rx0_new, true));
+    assert!(wait_reporting(&rx1, true));
+
+    // 3. Scale back down 2 -> 1 while `CacheView` slots are completely empty: surviving replica 0
+    //    MUST still receive `reporting: Some(false)` to disable `cache_reporting`.
+    assert!(
+        leader
+            .replicas
+            .cache_view
+            .full_snapshot(false)
+            .slots
+            .is_empty()
+    );
+    leader.replicas.replace_serving(vec![Arc::clone(&r0)]);
+    assert!(!leader.replicas.cache_view.reporting());
+    assert!(
+        wait_reporting(&rx0_new, false),
+        "2 -> 1 scale-down with empty cache slots must still broadcast reporting: Some(false)"
+    );
+
+    c0_old.detach();
+    c0_new.detach();
+    c1.detach();
+    let _ = t0_old.join();
+    let _ = t0_new.join();
+    let _ = t1.join();
+}
+
+/// Regression tests for `#2248` P1-2:
+/// 1. Dropping a pending `Migrator::submit` future while awaiting `hold.submit` deterministically
+///    clears provisional `CACHE_TIER_EXPECTED` keys from `CacheView` and sibling mirrors.
+/// 2. `RequestEvents::migrate` rebinds `CACHE_TIER_EXPECTED` when the target engine returns an
+///    `accepted_scheduler` different from the initially requested scheduler.
+#[tokio::test]
+async fn dropped_submit_future_clears_expected_blocks_and_migrate_rebinds_accepted_scheduler() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+    use storage::key::{CACHE_TIER_EXPECTED, CacheContextDecl, CacheKeyScope, PromptCacheKeys};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_id: u64, schedulers: u32| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let engine_read = Connection::new(engine_sock.try_clone().unwrap()).unwrap();
+        let engine_write = Arc::new(Mutex::new(Connection::new(engine_sock).unwrap()));
+        let mut info = crate::test_support::engine_info();
+        info.schedulers = schedulers;
+        let client = Arc::new(
+            EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                info,
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_id,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, engine_read, engine_write)
+    };
+
+    let (client0, mut conn0, writer0) = make_client(1, 1);
+    let (client1, mut conn1, writer1) = make_client(2, 2);
+
+    let (sync0_tx, sync0_rx) = std::sync::mpsc::channel();
+    let (sync1_tx, sync1_rx) = std::sync::mpsc::channel();
+    let (submit0_seen_tx, submit0_seen_rx) = std::sync::mpsc::channel::<u64>();
+    let (release_handoff_tx, release_handoff_rx) = std::sync::mpsc::channel::<()>();
+
+    // Engine 0: holds the first Submit without replying `Accepted` (cancelled by test), accepts
+    // the second Submit and immediately triggers `MigrationCause::Handoff`.
+    let w0 = Arc::clone(&writer0);
+    let t0 = std::thread::spawn(move || {
+        let mut submit_count = 0usize;
+        while let Ok(frame) = conn0.recv_next::<wire::ToEngine>() {
+            match frame.kind {
+                Some(to_engine::Kind::CacheSync(sync)) => {
+                    let _ = sync0_tx.send(sync);
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    submit_count += 1;
+                    let req_id = sub.requests[0].id;
+                    let _ = submit0_seen_tx.send(req_id);
+                    if submit_count == 2 {
+                        let _ = w0.lock().unwrap().deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                                request: req_id,
+                                scheduler: 0,
+                                engine_request: 801,
+                                session: None,
+                                owner: None,
+                                endpoint: None,
+                            })),
+                        });
+                        if release_handoff_rx.recv().is_ok() {
+                            let (ev, _) = migratable(MigrationCause::Handoff, 0, &[])
+                                .to_wire(RequestId(req_id));
+                            let _ = w0.lock().unwrap().deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Events(wire::Events {
+                                    events: vec![ev],
+                                })),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Engine 1 (2 schedulers): accepts migrated Submit on scheduler 1 even when requested on
+    // scheduler 0.
+    let w1 = Arc::clone(&writer1);
+    let t1 = std::thread::spawn(move || {
+        while let Ok(frame) = conn1.recv_next::<wire::ToEngine>() {
+            match frame.kind {
+                Some(to_engine::Kind::CacheSync(sync)) => {
+                    let _ = sync1_tx.send(sync);
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = w1.lock().unwrap().deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 1,
+                            engine_request: 802,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "cancel-and-rebind".into(),
+        vec![Arc::clone(&client0), Arc::clone(&client1)],
+    );
+
+    let scope = CacheKeyScope {
+        computation: [0x33; 32],
+        block_size: 16,
+        contexts: vec![CacheContextDecl {
+            overwrite: false,
+            window: 0,
+        }],
+    };
+    let wire_scope = proto::request::cache_scope_to_wire(&scope);
+    let init_delta = |writer: &Arc<Mutex<Connection>>, scheduler: u32| {
+        writer
+            .lock()
+            .unwrap()
+            .deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::CacheDelta(wire::CacheDelta {
+                    scheduler,
+                    reset: true,
+                    scope: Some(wire_scope.clone()),
+                    entries: Vec::new(),
+                })),
+            })
+            .unwrap();
+    };
+    init_delta(&writer0, 0);
+    init_delta(&writer1, 0);
+    init_delta(&writer1, 1);
+
+    let wait_slot = |rx: &std::sync::mpsc::Receiver<wire::CacheSync>,
+                     replica: u32,
+                     scheduler: u32,
+                     key: Option<(u64, u32)>| {
+        for _ in 0..32 {
+            let sync = rx.recv_timeout(Duration::from_secs(2)).expect("CacheSync");
+            if sync.slots.iter().any(|s| {
+                s.replica == replica
+                    && s.scheduler == scheduler
+                    && match key {
+                        None => s.reset,
+                        Some((k, tiers)) => s
+                            .entries
+                            .iter()
+                            .any(|e| e.key_prefix == k && e.tiers == tiers),
+                    }
+            }) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(wait_slot(&sync1_rx, 0, 0, None));
+    assert!(wait_slot(&sync0_rx, 1, 0, None));
+    assert!(wait_slot(&sync0_rx, 1, 1, None));
+
+    let mut req1 = request(32);
+    req1.prompt_token_ids = (0..32).collect();
+    let keys = PromptCacheKeys::compute(&scope, &req1.prompt_token_ids, None, 0)
+        .expect("prompt keys")
+        .context_keys(0)
+        .to_vec();
+    assert_eq!(keys.len(), 2);
+
+    // Part A: Start submit future on replica 0, wait until engine 0 receives Submit and engine 1
+    // sees `CACHE_TIER_EXPECTED`, then drop the pending future before `Accepted` arrives.
+    {
+        let replica0 = Arc::clone(&leader.replicas()[0]);
+        let req1_clone = req1.clone();
+        let mut pending = Box::pin(async move {
+            replica0
+                .submit(Request::Generation(Box::new(req1_clone)), Some(0), None)
+                .await
+        });
+        tokio::select! {
+            _ = &mut pending => panic!("first submit must remain pending without Accepted"),
+            _ = tokio::task::spawn_blocking(move || {
+                submit0_seen_rx.recv_timeout(Duration::from_secs(2)).expect("submit 1 seen");
+            }) => {}
+        }
+        assert!(
+            wait_slot(
+                &sync1_rx,
+                0,
+                0,
+                Some((keys[0], u32::from(CACHE_TIER_EXPECTED)))
+            ),
+            "pending submit must publish provisional expected keys"
+        );
+        // Drop the in-flight submit future!
+        drop(pending);
+    }
+    assert!(
+        wait_slot(&sync1_rx, 0, 0, Some((keys[0], 0))),
+        "dropping a pending submit future must clear provisional expected keys with zero leak"
+    );
+    let snap = leader.replicas.cache_view.full_snapshot(true);
+    assert!(
+        snap.slots.iter().all(|s| s.entries.is_empty()),
+        "CacheView must hold zero leaked expected entries after dropped submit"
+    );
+
+    // Part B: Submit second request on replica 0 targeting decode `(1, 0)`, trigger Handoff, and
+    // verify `migrate` rebinds `CACHE_TIER_EXPECTED` onto actual `accepted_scheduler = 1`.
+    let next = leader.replicas()[1].next_target(0);
+    let (mut events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(req1)), Some(0), Some(next))
+        .await
+        .unwrap();
+    release_handoff_tx.send(()).unwrap();
+    // Drive `events.recv()` until the handoff submits and rebinds onto `(1, 1)`.
+    let recv_task = tokio::spawn(async move {
+        let _ = events.recv().await;
+    });
+    let expected_key = keys[0];
+    let rebound = tokio::task::spawn_blocking(move || {
+        wait_slot(
+            &sync0_rx,
+            1,
+            1,
+            Some((expected_key, u32::from(CACHE_TIER_EXPECTED))),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        rebound,
+        "migrate must rebind expected blocks to actual accepted_scheduler (1, 1)"
+    );
+    let snap = leader.replicas.cache_view.full_snapshot(true);
+    let has_on = |replica: u32, scheduler: u32| {
+        snap.slots.iter().any(|s| {
+            s.replica == replica
+                && s.scheduler == scheduler
+                && s.entries.iter().any(|e| {
+                    e.key_prefix == expected_key && e.tiers == u32::from(CACHE_TIER_EXPECTED)
+                })
+        })
+    };
+    assert!(
+        !has_on(1, 0),
+        "old requested scheduler (1, 0) must not retain provisional expected blocks after rebind"
+    );
+    assert!(
+        has_on(1, 1),
+        "accepted scheduler (1, 1) must hold provisional expected blocks after rebind"
+    );
+    recv_task.abort();
+
+    client0.detach();
+    client1.detach();
+    let _ = t0.join();
+    let _ = t1.join();
+}
+
+/// Regression test for `#2248` P1-3: when `Event::End(Migratable(Handoff))` arrives from the
+/// source engine BEFORE `EngineReply::Operated` for `SetTransfer`, pre-staging `guard.decode`
+/// guarantees `RequestEvents::migrate` still lands on the single chosen `confirm.dest` with zero
+/// extra `Route` RPCs.
+#[tokio::test]
+async fn handoff_racing_ahead_of_set_transfer_reply_hits_staged_decode_target() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_id: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let engine_end = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_id,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, engine_end)
+    };
+
+    let (p_client, mut p_conn) = make_client(1);
+    let (d1_client, mut d1_conn) = make_client(2);
+    let (d2_client, mut d2_conn) = make_client(3);
+
+    let extra_routes = Arc::new(AtomicUsize::new(0));
+    let extra_routes_p = Arc::clone(&extra_routes);
+    let extra_routes_d1 = Arc::clone(&extra_routes);
+    let extra_routes_d2 = Arc::clone(&extra_routes);
+    let (release_operated_tx, release_operated_rx) = std::sync::mpsc::channel::<()>();
+
+    // Source replica 0: upon receiving `SetTransfer`, emits `Event::End(Migratable(Handoff))`
+    // FIRST and holds back `EngineReply::Operated` until the test confirms migration completed on
+    // replica 2!
+    let p_thread = std::thread::spawn(move || {
+        let mut active_req_id = None;
+        while let Ok(msg) = p_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    active_req_id = Some(req_id);
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 901,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::RouteBatch(batch)),
+                })) => {
+                    let d2_slot = batch
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 2)
+                        .expect("replica 2 present") as u32;
+                    let results = batch
+                        .items
+                        .iter()
+                        .map(|_| wire::RoutedSlot {
+                            decode_slot: Some(d2_slot),
+                        })
+                        .collect();
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: batch.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::RoutedBatch(
+                                wire::RoutedBatch { results },
+                            )),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::SetTransfer(st)),
+                })) => {
+                    // Send Handoff event BEFORE replying Operated!
+                    if let Some(req_id) = active_req_id {
+                        let (ev, _) =
+                            migratable(MigrationCause::Handoff, 0, &[]).to_wire(RequestId(req_id));
+                        let _ = p_conn.deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Events(wire::Events {
+                                events: vec![ev],
+                            })),
+                        });
+                    }
+                    let _ = release_operated_rx.recv();
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: st.id,
+                            error: String::new(),
+                            reports: None,
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                })) => {
+                    extra_routes_p.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let d1_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d1_conn.recv_next::<wire::ToEngine>() {
+            if matches!(
+                msg.kind,
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                }))
+            ) {
+                extra_routes_d1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let d2_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d2_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = d2_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 902,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let (tok, _) = Event::TextToken {
+                        id: 77,
+                        logprob: None,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let (fin, _) = Event::Finished {
+                        reason: proto::request::FinishReason::Stop,
+                        stop_reason: None,
+                        prompt_tokens: 16,
+                        completion_tokens: 1,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let _ = d2_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events {
+                            events: vec![tok, fin],
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(_)),
+                })) => {
+                    extra_routes_d2.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "early-handoff-race".into(),
+        vec![
+            Arc::clone(&p_client),
+            Arc::clone(&d1_client),
+            Arc::clone(&d2_client),
+        ],
+    );
+    let (mut events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(request(16))), Some(0), None)
+        .await
+        .unwrap();
+
+    let epoch = leader.replicas.advance_program_epoch();
+    let active = leader.wal().clear_decodes_and_snapshot_active();
+    let replicas = Arc::clone(&leader.replicas);
+    let wal = Arc::clone(leader.wal());
+    let reeval = tokio::spawn(async move {
+        replicas.reevaluate_transfers(epoch, &wal, active).await;
+    });
+
+    // While `SetTransfer` Operated is still blocked, the early Handoff event must already migrate
+    // straight to replica 2 using the pre-staged `guard.decode == Some((2, 0))`!
+    let mut got_token = false;
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, Event::TextToken { id: 77, .. }) {
+            got_token = true;
+        }
+    }
+    assert!(got_token, "early Handoff must complete on staged replica 2");
+    assert_eq!(
+        extra_routes.load(Ordering::SeqCst),
+        0,
+        "early Handoff ahead of SetTransfer reply must hit pre-staged decode without extra Route"
+    );
+
+    // Now unblock `SetTransfer` Operated and ensure `reevaluate_transfers` exits cleanly.
+    release_operated_tx.send(()).unwrap();
+    reeval.await.unwrap();
+
+    p_client.detach();
+    d1_client.detach();
+    d2_client.detach();
+    let _ = p_thread.join();
+    let _ = d1_thread.join();
+    let _ = d2_thread.join();
 }

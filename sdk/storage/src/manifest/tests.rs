@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::records::{Location, Sharing};
 use crate::transfer::{
-    EndBandwidth, Link, LinkEnd, Listing, ReadBandwidth, Region, Retainer, TensorListing,
-    TransferListing,
+    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, ReadBandwidth, Region, Retainer,
+    TensorListing, TransferListing,
 };
 
 use super::*;
@@ -537,13 +537,16 @@ fn tensor_parallel_replicas_become_expert_parallel_ranks() {
     let target = epoch((0..4).map(|rank| (None, moe_rank(1, 0, 4, rank))).collect());
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty());
@@ -662,13 +665,16 @@ fn ranks_take_the_gpus_that_hold_their_experts() {
     );
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty());
@@ -705,13 +711,16 @@ fn running_target_ranks_keep_their_gpus() {
     );
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_eq!(manifest.gpus, (0..4).map(gpu).collect::<Vec<_>>());
@@ -758,16 +767,19 @@ fn a_tie_of_local_bytes_goes_to_the_gpu_the_sources_reach_fastest() {
     for (slow, fast) in [(1, 2), (2, 1)] {
         let request = Request {
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
-            ends: Vec::new(),
             source: source.clone(),
             target: target.clone(),
             gpus: vec![gpu(1), gpu(2)],
-            links: vec![
-                link(0, slow, 100_000_000_000),
-                link(0, fast, 400_000_000_000),
-            ],
+            bandwidths: Bandwidths {
+                links: vec![
+                    link(0, slow, 100_000_000_000),
+                    link(0, fast, 400_000_000_000),
+                ],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert_eq!(manifest.gpus, [gpu(fast)]);
@@ -818,13 +830,16 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
     }
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
-        links: measured.clone(),
+        bandwidths: Bandwidths {
+            links: measured.clone(),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty());
@@ -851,7 +866,7 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
     // The fabric's bandwidth stands for a pair also measured by READ.
     let mut fabric = request.clone();
     for destination in [2, 3] {
-        fabric.links.push(LinkBandwidth {
+        fabric.bandwidths.links.push(LinkBandwidth {
             link: Link {
                 source: LinkEnd::Device { gpu: gpu(1) },
                 destination: LinkEnd::Device {
@@ -882,6 +897,7 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
     // only they hold is missing, for the target to load.
     let mut unmeasured = request;
     unmeasured
+        .bandwidths
         .links
         .retain(|measured| !matches!(measured.link.source, LinkEnd::Remote { .. }));
     let manifest = Manifest::compute(&unmeasured).unwrap();
@@ -968,16 +984,19 @@ fn position_mod_n_and_strided_indices_redistribute() {
     }
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), contiguous(0)),
             (Some(gpu(1)), contiguous(1)),
         ]),
         target: epoch(target_ranks),
         gpus: (0..2).map(gpu).collect(),
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty());
@@ -1010,9 +1029,6 @@ fn column_views_with_gaps_between_rows_redistribute() {
     // whole matrix, become halves; the gaps are no field's bytes.
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(
             (0..4)
                 .map(|rank| {
@@ -1029,7 +1045,13 @@ fn column_views_with_gaps_between_rows_redistribute() {
                 .collect(),
         ),
         gpus: (0..4).map(gpu).collect(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty());
@@ -1045,13 +1067,16 @@ fn borrowed_regions_copy_between_offsets_of_the_same_allocation() {
     target.chunks[0].storage_offset = 512;
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![source])]),
         target: epoch(vec![(Some(gpu(0)), vec![target])]),
         gpus: vec![gpu(0)],
-        links: links(1),
+        bandwidths: Bandwidths {
+            links: links(1),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     let mut allocation = vec![0_u8; 1_024];
@@ -1079,28 +1104,31 @@ fn mixed_host_and_device_chunks_use_their_physical_links() {
     };
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![source])]),
         target: epoch(vec![(Some(gpu(1)), vec![target])]),
         gpus: vec![gpu(1)],
-        links: vec![
-            LinkBandwidth {
-                link: Link {
-                    source: LinkEnd::Host,
-                    destination: LinkEnd::Device { gpu: gpu(1) },
+        bandwidths: Bandwidths {
+            links: vec![
+                LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Device { gpu: gpu(1) },
+                    },
+                    bytes_per_second: 128,
                 },
-                bytes_per_second: 128,
-            },
-            LinkBandwidth {
-                link: Link {
-                    source: LinkEnd::Device { gpu: gpu(0) },
-                    destination: LinkEnd::Device { gpu: gpu(1) },
+                LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu(0) },
+                        destination: LinkEnd::Device { gpu: gpu(1) },
+                    },
+                    bytes_per_second: 256,
                 },
-                bytes_per_second: 256,
-            },
-        ],
+            ],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -1156,19 +1184,22 @@ fn host_staging_round_trip_preserves_borrowed_region_offsets() {
     ] {
         let request = Request {
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
-            ends: Vec::new(),
             source: epoch(vec![(Some(gpu(0)), vec![source])]),
             target: epoch(vec![(Some(gpu(0)), vec![target])]),
             gpus: vec![gpu(0)],
-            links: vec![LinkBandwidth {
-                link: Link {
-                    source: from.clone(),
-                    destination: into.clone(),
-                },
-                bytes_per_second: 256,
-            }],
+            bandwidths: Bandwidths {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: from.clone(),
+                        destination: into.clone(),
+                    },
+                    bytes_per_second: 256,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert_eq!(manifest.copied_bytes(), 256);
@@ -1243,13 +1274,16 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
     }
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(sources),
         target: epoch(vec![(Some(gpu(0)), vec![page])]),
         gpus: vec![gpu(0)],
-        links: measured,
+        bandwidths: Bandwidths {
+            links: measured,
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     // Each host carries its share of the page at its bandwidth: 256 bytes over 128 + 256 bytes
     // per second finish in 2/3 s, up to a row of four bytes on the slower READ.
@@ -1339,13 +1373,16 @@ fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     let page = storage(vec![field("page", 0, &[64], vec![whole(64)], vec![0])]);
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![page.clone()])]),
         target: epoch(vec![(Some(gpu(1)), vec![page])]),
         gpus: vec![gpu(1)],
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let mut remote = request.source.clone();
     for chunk in &mut remote.ranks[0].storages[0].chunks {
@@ -1404,13 +1441,16 @@ fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     // computing host describes its transport as remote.
     let local_target = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: remote,
         target: request.source.clone(),
         gpus: vec![gpu(0)],
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     assert_eq!(Manifest::compute(&local_target).unwrap().copied_bytes(), 0);
 }
@@ -1452,16 +1492,19 @@ fn encoded_fields_move_in_canonical_form() {
     };
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), vec![storage(vec![rows(0, 32)])]),
             (Some(gpu(1)), vec![storage(vec![rows(32, 32)])]),
         ]),
         target: epoch(vec![(None, vec![storage(vec![rows(0, 64)])])]),
         gpus: vec![gpu(0)],
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_eq!(manifest.encodes.len(), 2);
@@ -1481,13 +1524,16 @@ fn encoded_fields_move_in_canonical_form() {
     // The same encoded region on another GPU moves as it is stored.
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(1)), vec![storage(vec![rows(0, 64)])])]),
         target: epoch(vec![(None, vec![storage(vec![rows(0, 64)])])]),
         gpus: vec![gpu(0)],
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.encodes.is_empty() && manifest.decodes.is_empty());
@@ -1525,11 +1571,14 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
             source: epoch(vec![(Some(gpu(0)), vec![stack(0, 64)])]),
             target: epoch(vec![(None, vec![stack(start, 32)])]),
             gpus: vec![gpu(1)],
-            links: links(2),
-            ends: Vec::new(),
+            bandwidths: Bandwidths {
+                links: links(2),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -1546,11 +1595,14 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
         ]),
         target: epoch(vec![(None, vec![stack(0, 64)])]),
         gpus: vec![gpu(2)],
-        links: links(3),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(3),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -1622,11 +1674,14 @@ fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
         source: epoch(vec![(Some(gpu(0)), vec![qkv(true)])]),
         target: epoch(vec![(Some(gpu(1)), vec![qkv(true)])]),
         gpus: vec![gpu(1)],
-        links: links(2),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     manifest.verify(&request).unwrap();
@@ -1654,11 +1709,14 @@ fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
         source: epoch(vec![(Some(gpu(0)), vec![qkv(false)])]),
         target: epoch(vec![(Some(gpu(1)), vec![qkv(false)])]),
         gpus: vec![gpu(1)],
-        links: links(2),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let opaque = Manifest::compute(&opaque_request).unwrap();
     opaque.verify(&opaque_request).unwrap();
@@ -1676,11 +1734,14 @@ fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
         ]),
         target: epoch(vec![(Some(gpu(2)), vec![qkv(true)])]),
         gpus: vec![gpu(2)],
-        links: links(3),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(3),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&mixed).unwrap();
     manifest.verify(&mixed).unwrap();
@@ -1706,11 +1767,14 @@ fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
         ]),
         target: epoch(vec![(Some(gpu(2)), vec![qkv(true)])]),
         gpus: vec![gpu(2)],
-        links: links(3),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(3),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let fallback = Manifest::compute(&split_fallback).unwrap();
     fallback.verify(&split_fallback).unwrap();
@@ -1815,13 +1879,15 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
         tensors,
         transfer: Some(TransferListing {
             pid: 1,
-            links: links(2),
-            ends: Vec::new(),
+            bandwidths: Bandwidths {
+                links: links(2),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: None,
-            reads: Vec::new(),
             platform: None,
-            pools: Vec::new(),
-            rows: Vec::new(),
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1850,7 +1916,7 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
             ]
         }
     );
-    assert_eq!(sources.links, links(2));
+    assert_eq!(sources.bandwidths.links, links(2));
 
     // A coupled reshape can read multiple predecessor epochs. Storage
     // described by the second epoch then becomes an eligible source too.
@@ -1875,7 +1941,7 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
         .unwrap()
         .unwrap();
     assert_eq!(uncalibrated.epoch, sources.epoch);
-    assert!(uncalibrated.links.is_empty());
+    assert!(uncalibrated.bandwidths.links.is_empty());
 }
 
 #[test]
@@ -1944,13 +2010,15 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
         tensors,
         transfer: Some(TransferListing {
             pid: 1,
-            links: links(2),
-            ends: Vec::new(),
+            bandwidths: Bandwidths {
+                links: links(2),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: None,
-            reads: Vec::new(),
             platform: None,
-            pools: Vec::new(),
-            rows: Vec::new(),
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1965,9 +2033,6 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
     .epoch;
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
-        ends: Vec::new(),
         source,
         target: epoch(vec![(
             None,
@@ -1980,7 +2045,13 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
             )])],
         )]),
         gpus: vec![gpu(1)],
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2117,11 +2188,14 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
             )])],
         )]),
         gpus: vec![gpu(1)],
-        links: measured,
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: measured,
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -2192,13 +2266,16 @@ fn a_block_several_gpus_hold_is_divided_so_its_links_finish_together() {
     let holder = || vec![storage(vec![matrix("w", 1000)])];
     let mut request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
         target: epoch(vec![(Some(gpu(2)), holder())]),
         gpus: vec![gpu(2)],
-        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2221,7 +2298,7 @@ fn a_block_several_gpus_hold_is_divided_so_its_links_finish_together() {
         ])
     );
 
-    request.ends = vec![shared(2, 1_000, 200)];
+    request.bandwidths.ends = vec![shared(2, 1_000, 200)];
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
     assert!(
@@ -2243,8 +2320,6 @@ fn the_links_of_one_gpu_share_its_egress() {
     let b = || matrix("b", 250);
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), vec![storage(vec![a()]), storage(vec![b()])]),
             (Some(gpu(1)), vec![storage(vec![a()])]),
@@ -2254,13 +2329,18 @@ fn the_links_of_one_gpu_share_its_egress() {
             (Some(gpu(3)), vec![storage(vec![b()])]),
         ]),
         gpus: (0..4).map(gpu).collect(),
-        links: vec![
-            peer(0, 2, 100),
-            peer(0, 3, 100),
-            peer(1, 2, 100),
-            peer(1, 3, 100),
-        ],
-        ends: vec![shared(0, 100, 1_000), shared(1, 100, 1_000)],
+        bandwidths: Bandwidths {
+            links: vec![
+                peer(0, 2, 100),
+                peer(0, 3, 100),
+                peer(1, 2, 100),
+                peer(1, 3, 100),
+            ],
+            ends: vec![shared(0, 100, 1_000), shared(1, 100, 1_000)],
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2304,6 +2384,7 @@ impl Random {
 fn makespan_of(request: &Request, loads: &BTreeMap<(LinkEnd, LinkEnd), u64>) -> f64 {
     let rate = |pair: &(LinkEnd, LinkEnd)| {
         request
+            .bandwidths
             .links
             .iter()
             .find(|measured| measured.link.source == pair.0 && measured.link.destination == pair.1)
@@ -2314,7 +2395,7 @@ fn makespan_of(request: &Request, loads: &BTreeMap<(LinkEnd, LinkEnd), u64>) -> 
     for (pair, bytes) in loads {
         longest = longest.max(*bytes as f64 / rate(pair));
     }
-    for stated in &request.ends {
+    for stated in &request.bandwidths.ends {
         let leaving: u64 = loads
             .iter()
             .filter(|((from, into), _)| *from == stated.end && from != into)
@@ -2427,13 +2508,16 @@ fn the_division_is_feasible_and_no_whole_assignment_finishes_earlier() {
         }
         let request = Request {
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
             source: sources,
             target: epoch(targets),
             gpus: (0..4).map(gpu).collect(),
-            links,
-            ends,
+            bandwidths: Bandwidths {
+                links,
+                ends,
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty());
@@ -2504,8 +2588,6 @@ fn the_division_is_feasible_and_no_whole_assignment_finishes_earlier() {
 fn a_gpu_sending_and_receiving_at_once_shares_its_duplex() {
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), vec![storage(vec![matrix("p", 250)])]),
             (Some(gpu(1)), vec![storage(vec![matrix("q", 250)])]),
@@ -2517,13 +2599,18 @@ fn a_gpu_sending_and_receiving_at_once_shares_its_duplex() {
             (Some(gpu(2)), vec![storage(vec![matrix("q", 250)])]),
         ]),
         gpus: (0..4).map(gpu).collect(),
-        links: vec![
-            peer(0, 1, 100),
-            peer(2, 1, 100),
-            peer(1, 2, 100),
-            peer(3, 2, 100),
-        ],
-        ends: (0..4).map(|index| duplexed(index, 100, 100, 100)).collect(),
+        bandwidths: Bandwidths {
+            links: vec![
+                peer(0, 1, 100),
+                peer(2, 1, 100),
+                peer(1, 2, 100),
+                peer(3, 2, 100),
+            ],
+            ends: (0..4).map(|index| duplexed(index, 100, 100, 100)).collect(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2570,16 +2657,19 @@ fn ties_of_equal_rates_and_full_replicas_reach_the_lower_bound() {
         };
         let request = Request {
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
             source: epoch((0..4).map(|index| (Some(gpu(index)), all())).collect()),
             target: epoch(vec![
                 (Some(gpu(0)), vec![packed.clone()]),
                 (Some(gpu(1)), vec![packed]),
             ]),
             gpus: (0..4).map(gpu).collect(),
-            links,
-            ends,
+            bandwidths: Bandwidths {
+                links,
+                ends,
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2601,13 +2691,16 @@ fn many_blocks_of_one_set_of_links_make_one_demand() {
     let holder = || vec![storage(tensors.clone())];
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
         target: epoch(vec![(Some(gpu(2)), holder())]),
         gpus: vec![gpu(2)],
-        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2654,8 +2747,6 @@ fn bytes_a_gpu_holds_stay_on_it_when_the_makespan_allows() {
     }
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), half(0)),
             (Some(gpu(1)), half(64)),
@@ -2668,10 +2759,15 @@ fn bytes_a_gpu_holds_stay_on_it_when_the_makespan_allows() {
                 .collect(),
         ),
         gpus: (0..4).map(gpu).collect(),
-        links,
-        ends: (0..4)
-            .map(|index| duplexed(index, 810, 778, 1_410))
-            .collect(),
+        bandwidths: Bandwidths {
+            links,
+            ends: (0..4)
+                .map(|index| duplexed(index, 810, 778, 1_410))
+                .collect(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2712,8 +2808,6 @@ fn the_same_request_divides_the_same_way() {
     }
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), half(0)),
             (Some(gpu(1)), half(64)),
@@ -2722,10 +2816,15 @@ fn the_same_request_divides_the_same_way() {
         ]),
         target: epoch(vec![(None, whole_on(0).1), (None, whole_on(1).1)]),
         gpus: (0..4).map(gpu).collect(),
-        links,
-        ends: (0..4)
-            .map(|index| duplexed(index, 810, 778, 1_410))
-            .collect(),
+        bandwidths: Bandwidths {
+            links,
+            ends: (0..4)
+                .map(|index| duplexed(index, 810, 778, 1_410))
+                .collect(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     // Everything the manifest directs and estimates, but the time computing it took here.
     let divided = |request: &Request| Manifest {
@@ -2746,13 +2845,16 @@ fn the_makespan_counts_one_tasks_fixed_cost() {
     let holder = || vec![storage(vec![matrix("w", 1000)])];
     let request = Request {
         task_ns: 500_000_000,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
         target: epoch(vec![(Some(gpu(2)), holder())]),
         gpus: vec![gpu(2)],
-        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(
@@ -2787,8 +2889,6 @@ fn a_gpu_sending_and_receiving_at_once_runs_in_phases() {
     }
     let mut request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), held("p", 250)),
             (Some(gpu(1)), held("q", 200)),
@@ -2798,8 +2898,13 @@ fn a_gpu_sending_and_receiving_at_once_runs_in_phases() {
             (Some(gpu(2)), held("q", 200)),
         ]),
         gpus: (0..4).map(gpu).collect(),
-        links,
-        ends: (0..4).map(|index| duplexed(index, 100, 100, 160)).collect(),
+        bandwidths: Bandwidths {
+            links,
+            ends: (0..4).map(|index| duplexed(index, 100, 100, 160)).collect(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2844,13 +2949,16 @@ fn rounding_opens_no_link_for_less_than_a_row() {
     let holder = || vec![storage(vec![matrix("w", 100)])];
     let request = Request {
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
         target: epoch(vec![(Some(gpu(2)), holder())]),
         gpus: vec![gpu(2)],
-        links: vec![peer(0, 2, 1_000_000), peer(1, 2, 6_036)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![peer(0, 2, 1_000_000), peer(1, 2, 6_036)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -2945,9 +3053,6 @@ fn a_change_of_tensor_degree_places_the_ranks_on_the_gpus_holding_their_rows() {
 
     let change = |from: u64, to: u64, shuffled: [usize; 4]| Request {
         task_ns: 0,
-        ends: Vec::new(),
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(
             (0..from as usize)
                 .map(|rank| (Some(gpu(on(shuffled, rank))), dense_rank(from, rank as u64)))
@@ -2955,7 +3060,13 @@ fn a_change_of_tensor_degree_places_the_ranks_on_the_gpus_holding_their_rows() {
         ),
         target: epoch((0..4).map(|rank| (None, dense_rank(to, rank))).collect()),
         gpus: host.clone(),
-        links: links(from.max(4) as usize),
+        bandwidths: Bandwidths {
+            links: links(from.max(4) as usize),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
 
     // Four serving ranks on this host to the first four of eight; eight serving ranks, the
@@ -2996,9 +3107,6 @@ fn a_change_of_tensor_degree_over_stacked_experts_places_the_ranks_on_their_rows
     };
     let request = Request {
         task_ns: 0,
-        ends: Vec::new(),
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(
             (0..4)
                 .map(|rank| (Some(gpu(shuffled[rank])), stacked_rank(4, rank as u64)))
@@ -3006,7 +3114,13 @@ fn a_change_of_tensor_degree_over_stacked_experts_places_the_ranks_on_their_rows
         ),
         target: epoch((0..4).map(|rank| (None, stacked_rank(8, rank))).collect()),
         gpus: host.clone(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
 
     let costs = Manifest::costs(&request).unwrap();
@@ -3118,16 +3232,19 @@ fn a_host_node_pool_bounds_the_host_copies_of_both_its_gpus() {
             (Some(gpu(1)), vec![storage(vec![matrix("b", 1_000)])]),
         ]),
         gpus: vec![gpu(0), gpu(1)],
-        links: host_links.clone(),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: host_links.clone(),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let alone = Manifest::compute(&request).unwrap();
     assert!((alone.makespan - 80.0).abs() < 1e-9, "{}", alone.makespan);
 
-    request.pools = vec![host_node_pool(&[0, 1], 320)];
+    request.bandwidths.pools = vec![host_node_pool(&[0, 1], 320)];
     let pooled = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &pooled));
     assert!(
@@ -3144,9 +3261,12 @@ fn a_host_node_pool_bounds_the_host_copies_of_both_its_gpus() {
             storage(vec![matrix("b", 1_000)]),
         ],
     });
-    request.links = host_links;
-    request.links.extend([peer(2, 0, 100), peer(2, 1, 100)]);
-    request.ends = vec![shared(2, 100, 1_000)];
+    request.bandwidths.links = host_links;
+    request
+        .bandwidths
+        .links
+        .extend([peer(2, 0, 100), peer(2, 1, 100)]);
+    request.bandwidths.ends = vec![shared(2, 100, 1_000)];
     let routed = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &routed));
     let bound = 32_000.0 / 420.0;
@@ -3225,15 +3345,18 @@ fn short_rows_hold_their_link_longer_and_the_division_avoids_them() {
         ]),
         target: epoch(vec![(Some(gpu(2)), vec![compact()])]),
         gpus: vec![gpu(2)],
-        links: vec![peer(0, 2, 400), peer(1, 2, 400)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![peer(0, 2, 400), peer(1, 2, 400)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: vec![crate::transfer::RowBandwidth {
+                class: crate::transfer::LinkClass::Peer,
+                contiguous: 1_000,
+                rows: vec![(64, 250), (4096, 1_000)],
+            }],
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: vec![crate::transfer::RowBandwidth {
-            class: crate::transfer::LinkClass::Peer,
-            contiguous: 1_000,
-            rows: vec![(64, 250), (4096, 1_000)],
-        }],
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -3266,16 +3389,19 @@ fn a_placement_costs_the_time_through_the_pools_of_its_inbound_links() {
         source: epoch(vec![(Some(gpu(5)), vec![hosted("a", 1_000)])]),
         target: epoch(vec![(None, vec![storage(vec![matrix("a", 1_000)])])]),
         gpus: vec![gpu(0)],
-        links: vec![link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }, 200)],
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: vec![link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }, 200)],
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let alone = Manifest::costs(&request).unwrap();
     assert!((alone.seconds[0][0] - 80.0).abs() < 1e-9, "{alone:?}");
 
-    request.pools = vec![host_node_pool(&[0], 100)];
+    request.bandwidths.pools = vec![host_node_pool(&[0], 100)];
     let pooled = Manifest::costs(&request).unwrap();
     assert!((pooled.seconds[0][0] - 160.0).abs() < 1e-9, "{pooled:?}");
 }
@@ -3309,9 +3435,6 @@ fn spans_between_gpus_carry_permutation_rounds() {
     };
     let request = Request {
         task_ns: 0,
-        ends: Vec::new(),
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(
             (0..4)
                 .map(|rank| (Some(gpu(rank)), by_rows(rank as u64)))
@@ -3323,7 +3446,13 @@ fn spans_between_gpus_carry_permutation_rounds() {
                 .collect(),
         ),
         gpus: (0..4).map(gpu).collect(),
-        links: links(4),
+        bandwidths: Bandwidths {
+            links: links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
@@ -3392,9 +3521,6 @@ fn verified_plan_checker_rejects_corrupted_manifests() {
     };
     let request = Request {
         task_ns: 0,
-        ends: Vec::new(),
-        pools: Vec::new(),
-        rows: Vec::new(),
         source: epoch(
             (0..2)
                 .map(|rank| (Some(gpu(rank)), by_rows(rank as u64)))
@@ -3406,7 +3532,13 @@ fn verified_plan_checker_rejects_corrupted_manifests() {
                 .collect(),
         ),
         gpus: (0..2).map(gpu).collect(),
-        links: links(2),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     manifest.verify(&request).unwrap();
@@ -3548,11 +3680,14 @@ fn kv_request(from: (u64, u64, bool), to: (u64, u64, bool)) -> Request {
                 .collect(),
         ),
         gpus: (0..gpus).map(gpu).collect(),
-        links: links(gpus),
+        bandwidths: Bandwidths {
+            links: links(gpus),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        ends: Vec::new(),
-        pools: Vec::new(),
-        rows: Vec::new(),
     }
 }
 
@@ -4344,11 +4479,14 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
                         source: source.clone(),
                         target,
                         gpus: vec![gpu(g)],
-                        links: sample_links(),
-                        ends: sample_ends(),
+                        bandwidths: Bandwidths {
+                            links: sample_links(),
+                            ends: sample_ends(),
+                            reads: Vec::new(),
+                            pools: Vec::new(),
+                            rows: Vec::new(),
+                        },
                         task_ns: 0,
-                        pools: Vec::new(),
-                        rows: Vec::new(),
                     };
                     let manifest = Manifest::compute(&req)
                         .unwrap_or_else(|err| panic!("edge {src:?} -> DP4(gpu={g}) failed: {err}"));
@@ -4374,11 +4512,14 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
                     source: source.clone(),
                     target,
                     gpus: (0..4).map(gpu).collect(),
-                    links: sample_links(),
-                    ends: sample_ends(),
+                    bandwidths: Bandwidths {
+                        links: sample_links(),
+                        ends: sample_ends(),
+                        reads: Vec::new(),
+                        pools: Vec::new(),
+                        rows: Vec::new(),
+                    },
                     task_ns: 0,
-                    pools: Vec::new(),
-                    rows: Vec::new(),
                 };
                 let manifest = Manifest::compute(&req)
                     .unwrap_or_else(|err| panic!("edge {src:?} -> {dst:?} failed: {err}"));
@@ -4458,11 +4599,14 @@ fn strided_coalescing_and_interleaved_mappings_preserve_plan_verification() {
         )]),
         target: epoch(vec![(Some(gpu(1)), vec![storage(vec![target_field])])]),
         gpus: vec![gpu(1)],
-        links: links(2),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest_3d = Manifest::compute(&req_3d).unwrap();
     manifest_3d.verify(&req_3d).unwrap();
@@ -4523,11 +4667,14 @@ fn strided_coalescing_and_interleaved_mappings_preserve_plan_verification() {
         )]),
         target: epoch(vec![(Some(gpu(1)), vec![storage(vec![padded_target])])]),
         gpus: vec![gpu(1)],
-        links: links(2),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest_pad = Manifest::compute(&req_pad).unwrap();
     manifest_pad.verify(&req_pad).unwrap();
@@ -4608,11 +4755,14 @@ fn strided_coalescing_and_interleaved_mappings_preserve_plan_verification() {
         source: epoch(vec![(Some(gpu(0)), vec![source_storage])]),
         target: epoch(vec![(Some(gpu(0)), vec![target_storage])]),
         gpus: vec![gpu(0)],
-        links: links(1),
-        ends: Vec::new(),
+        bandwidths: Bandwidths {
+            links: links(1),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest_interleaved = Manifest::compute(&req_interleaved).unwrap();
     manifest_interleaved.verify(&req_interleaved).unwrap();

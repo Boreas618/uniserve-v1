@@ -131,7 +131,7 @@ pub(crate) fn transfer_pid(socket: &Path, not: Option<i32>) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(transfer) = operator.list().unwrap().transfer
-            && !transfer.links.is_empty()
+            && !transfer.bandwidths.links.is_empty()
             && Some(transfer.pid) != not
         {
             return transfer.pid;
@@ -402,6 +402,7 @@ fn a_transfer_copies_host_regions_and_ends_complete() {
     };
     assert!(
         transfer
+            .bandwidths
             .links
             .iter()
             .any(|measured| measured.link == host_link && measured.bytes_per_second > 0)
@@ -791,7 +792,11 @@ fn host_bandwidth(head: &mut Client) -> f64 {
         destination: LinkEnd::Host,
     };
     let transfer = head.list().unwrap().transfer.unwrap();
-    let measured = transfer.links.iter().find(|measured| measured.link == host);
+    let measured = transfer
+        .bandwidths
+        .links
+        .iter()
+        .find(|measured| measured.link == host);
     measured.unwrap().bytes_per_second as f64
 }
 
