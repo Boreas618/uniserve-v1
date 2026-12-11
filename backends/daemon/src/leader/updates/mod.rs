@@ -888,7 +888,12 @@ impl Leader {
             .max()
             .unwrap_or(0);
         let target_epoch = self.epochs.allocate_epoch(floor);
-        let launches = epoch_launches(&engine_config, target_epoch, revision).map_err(refused)?;
+        let policy_states = self.policy_states_snapshot();
+        let mut launches =
+            epoch_launches(&engine_config, target_epoch, revision).map_err(refused)?;
+        for launch in &mut launches {
+            launch.policy_states = policy_states.clone();
+        }
         if launches.len() != replicas.len() {
             return Err(UpdateError::Refused(format!(
                 "cannot recover {} closed replica(s) into {} target replica(s)",
@@ -1547,10 +1552,10 @@ impl Leader {
         // What a target lost once the switch began makes of the update is the serving engine's
         // controllers' statement (`Controller::target_lost`), read now: at the loss no package
         // code can run, the target's engine being gone and the previous epoch possibly stopped.
-        let relaunch = match moved
+        let serving_client = moved
             .iter()
-            .find_map(|index| replicas.get(*index).and_then(|replica| replica.client()))
-        {
+            .find_map(|index| replicas.get(*index).and_then(|replica| replica.client()));
+        let relaunch = match serving_client.as_ref() {
             Some(client) => match client.operate(EngineOp::ReadTargetLost).await {
                 Ok(EngineReply::TargetLostStated(stated)) => {
                     stated == proto::request::wire::TargetLost::Relaunch
@@ -1573,6 +1578,22 @@ impl Leader {
             },
             None => false,
         };
+
+        // Snapshot the serving epoch's live `Checkpointable` policy soft states (`Controller`,
+        // `Schedule`, `Allocator`, `KvConnector`) and hand them to every target epoch launch so
+        // the new engines restore them before their first scheduling step or controller call.
+        let policy_states = self
+            .snapshot_live_policy_states(serving_client.as_deref())
+            .await;
+        let mut launches = launches;
+        if !policy_states.is_empty() {
+            for (launch, _) in &mut launches {
+                launch.policy_states = policy_states.clone();
+            }
+            for (target_args, _) in &mut targets {
+                target_args.policy_states = policy_states.clone();
+            }
+        }
 
         let update = Update::epoch(
             number,

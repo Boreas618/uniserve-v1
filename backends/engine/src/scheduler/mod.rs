@@ -242,6 +242,13 @@ pub enum Message {
         keep: Vec<RequestId>,
         reply: Sender<()>,
     },
+    /// Saves opaque [`hlse::Checkpointable`] soft state of this scheduler's `Schedule` and
+    /// `Allocator` policies for persistence in the leader daemon across epoch updates, faults,
+    /// and daemon restarts.
+    SavePolicies(Sender<Vec<proto::config::PolicyState>>),
+    /// Restores opaque [`hlse::Checkpointable`] soft state into this scheduler's `Schedule` and
+    /// `Allocator` policies before the first step of a new epoch.
+    RestorePolicies(Vec<proto::config::PolicyState>, Sender<()>),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -1039,6 +1046,45 @@ impl Scheduler {
                 keep,
                 reply,
             } => self.set_transfer(handoff, keep, reply),
+            Message::SavePolicies(reply) => {
+                let mut states = Vec::new();
+                match self.schedule.save_state() {
+                    Ok(state) if !state.is_empty() => states.push(proto::config::PolicyState {
+                        interface: registry::PolicyKind::Schedule.interface().to_owned(),
+                        key: "schedule".to_owned(),
+                        state,
+                    }),
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "saving schedule soft state failed");
+                    }
+                }
+                let alloc_state = self.allocator.save_state();
+                if !alloc_state.is_empty() {
+                    states.push(proto::config::PolicyState {
+                        interface: registry::PolicyKind::Allocator.interface().to_owned(),
+                        key: "allocator".to_owned(),
+                        state: alloc_state,
+                    });
+                }
+                let _ = reply.send(states);
+            }
+            Message::RestorePolicies(states, reply) => {
+                for policy in states {
+                    match registry::PolicyKind::from_interface(&policy.interface) {
+                        Some(registry::PolicyKind::Schedule) if policy.key == "schedule" => {
+                            if let Err(error) = self.schedule.restore_state(policy.state) {
+                                tracing::warn!(%error, "restoring schedule soft state failed");
+                            }
+                        }
+                        Some(registry::PolicyKind::Allocator) if policy.key == "allocator" => {
+                            self.allocator.restore_state(&policy.state);
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = reply.send(());
+            }
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());

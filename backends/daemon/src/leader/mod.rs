@@ -85,6 +85,11 @@ pub struct Leader {
     /// Pure host-RAM real-batch replay ring consumed by `Sanitizer` (strictly real batches, no
     /// synthetic fallback).
     replay_buffer: Arc<replay_buffer::ReplayBuffer>,
+    /// Authoritative persisted [`hlse::Checkpointable`] soft state for all four policy interfaces
+    /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`), keyed by `(interface, key)`.
+    /// Owned by the leader daemon so soft state survives epoch updates, engine faults, in-place
+    /// daemon restarts, and cross-host leader switchovers.
+    policy_states: std::sync::Mutex<BTreeMap<(String, String), Vec<u8>>>,
 }
 
 impl Leader {
@@ -658,7 +663,98 @@ impl Leader {
             jobs: Arc::default(),
             wal,
             replay_buffer,
+            policy_states: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Returns a sorted snapshot of all daemon-owned `hlse::Checkpointable` policy soft states
+    /// across all four policy interfaces (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
+    pub(crate) fn policy_states_snapshot(&self) -> Vec<proto::config::PolicyState> {
+        service::lock(&self.policy_states)
+            .iter()
+            .map(|((interface, key), state)| proto::config::PolicyState {
+                interface: interface.clone(),
+                key: key.clone(),
+                state: state.clone(),
+            })
+            .collect()
+    }
+
+    /// Merges updated `hlse::Checkpointable` policy soft states reported by an engine into the
+    /// daemon's authoritative store (clearing a key when its policy reports empty state).
+    pub(crate) fn record_policy_states(&self, states: Vec<proto::config::PolicyState>) {
+        if states.is_empty() {
+            return;
+        }
+        let mut stored = service::lock(&self.policy_states);
+        for policy in states {
+            let id = (policy.interface, policy.key);
+            if policy.state.is_empty() {
+                stored.remove(&id);
+            } else {
+                stored.insert(id, policy.state);
+            }
+        }
+    }
+
+    /// Replaces the daemon's policy state store from a restored daemon checkpoint or cross-host
+    /// leader switchover payload.
+    pub(crate) fn restore_policy_states(&self, states: Vec<proto::config::PolicyState>) {
+        let mut stored = service::lock(&self.policy_states);
+        stored.clear();
+        for policy in states {
+            if !policy.state.is_empty() {
+                stored.insert((policy.interface, policy.key), policy.state);
+            }
+        }
+    }
+
+    /// Snapshots live `Checkpointable` policy soft states (`Controller`, `Schedule`, `Allocator`,
+    /// `KvConnector`) from `client` (or any serving replica when `None`), merges them into the
+    /// daemon's authoritative store, and returns the full persisted snapshot.
+    pub(crate) async fn snapshot_live_policy_states(
+        &self,
+        client: Option<&EngineClient>,
+    ) -> Vec<proto::config::PolicyState> {
+        let owned;
+        let target = match client {
+            Some(client) => Some(client),
+            None => {
+                owned = self.any_client();
+                owned.as_deref()
+            }
+        };
+        if let Some(client) = target {
+            let op = crate::engine::client::EngineOp::TuneControllers {
+                options: Vec::new(),
+                trial: None,
+                now_ns: crate::clock::now_unix_nanos(),
+                events: Vec::new(),
+                policy_states: Vec::new(),
+                snapshot_only: true,
+            };
+            match client.operate(op).await {
+                Ok(crate::engine::client::EngineReply::ControllerDecision {
+                    policy_states,
+                    ..
+                }) => {
+                    self.record_policy_states(policy_states);
+                }
+                Ok(other) => {
+                    tracing::debug!(
+                        ?other,
+                        "policy snapshot returned unexpected engine reply; using cached states"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "policy snapshot failed; using cached policy states"
+                    );
+                }
+            }
+        }
+        self.policy_states_snapshot()
     }
 
     /// The deployment's writer of the observation store, which counts its inference requests.

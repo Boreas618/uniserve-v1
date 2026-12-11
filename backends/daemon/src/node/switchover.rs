@@ -17,10 +17,11 @@ use crate::updates::observe::{Observer, span as observe_span};
 
 /// The checkpoint/switchover formats this build writes and reads. Format 6 carries CRIU-style
 /// [`service::Checkpointable`] snapshots with explicit [`service::FdTable`] descriptor slot
-/// indices, unified [`service::HandoverReply`] responses, and unified [`JobSnapshot`] job media
-/// (`Descriptor` for in-place succession, `Bytes` for cross-host leader switchover) under a
-/// supervisor shell (`service::shell`). A daemon of an earlier format cannot cross directly into
-/// this format: a node enters format 6 by a fresh start.
+/// indices, unified [`service::HandoverReply`] responses, unified [`JobSnapshot`] job media
+/// (`Descriptor` for in-place succession, `Bytes` for cross-host leader switchover), and
+/// daemon-owned [`proto::config::PolicyState`] soft states across all `hlse::Checkpointable`
+/// policy interfaces under a supervisor shell (`service::shell`). A daemon of an earlier format
+/// cannot cross directly into this format: a node enters format 6 by a fresh start.
 pub(crate) const FORMATS: service::Versions = service::Versions::new(6, 6);
 
 /// Wire payload sent from the old leader to the target member during a planned leader switchover
@@ -54,6 +55,10 @@ pub(crate) struct SwitchoverPayload {
     /// leader's retention of a closed epoch still proves the engines the old leader saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) launches: Vec<crate::supervision::processes::LaunchRecord>,
+    /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
+    /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) policy_states: Vec<proto::config::PolicyState>,
 }
 
 /// One replica's state inside [`SwitchoverPayload`].

@@ -1,0 +1,14 @@
+[package]
+name = "deployment-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose layout controller measures and switches between (TP=2, DP=1) and (TP=1, DP=2) by running request count, used by unit and end-to-end tests."
+
+[dependencies]
+controllers.workspace = true
+hlse.workspace = true
+
+[lints]
+workspace = true
