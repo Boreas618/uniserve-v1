@@ -201,6 +201,8 @@ pub(crate) fn shrink_for_limits(
             let kept = start.saturating_sub(stated.reserved);
             releases.push((
                 index,
+                stated.name.clone(),
+                stated.part_bytes,
                 number,
                 scheduler,
                 first,
@@ -223,7 +225,20 @@ pub(crate) fn shrink_for_limits(
         }
     }
 
-    for (index, number, scheduler, first, kept, reserved, table, groups, unsegmented) in releases {
+    for (
+        index,
+        name,
+        part_bytes,
+        number,
+        scheduler,
+        first,
+        kept,
+        reserved,
+        table,
+        groups,
+        unsegmented,
+    ) in releases
+    {
         // The region gives back its units from the segment's first on; the requests that hold
         // some of them run on, and the scheduler responds once the region reached the units it
         // keeps, which it does as they let them go.
@@ -236,68 +251,80 @@ pub(crate) fn shrink_for_limits(
             && info.peer_borrowed > 0
             && info.seg_units > 0
         {
-            let (peer_scheduler, peer_reserved) = {
-                let (open, opened) = epoch::session(head)?;
-                let peer_sched =
-                    epoch::scheduler_of(&open, &opened, info.peer_region).unwrap_or(scheduler);
-                let peer_res = opened
-                    .regions
-                    .iter()
-                    .position(|&(num, _)| num == info.peer_region)
-                    .and_then(|idx| open.regions.get(idx))
-                    .map_or(0, |r| r.reserved);
-                (peer_sched, peer_res)
-            };
-            let peer_inbox = schedulers
-                .get(peer_scheduler)
-                .ok_or_else(|| stopped(peer_scheduler))?;
-            let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
-            let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
-            let target_peer_units = target_peer_segs
-                .saturating_mul(info.seg_units)
-                .saturating_sub(peer_reserved);
-            if demote {
-                let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
-                    Message::Demote(info.peer_region, target_peer_units, reply)
-                })?;
-            }
             let peer_deadline = Instant::now() + wait;
-            let peer_bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
-                Message::Bound(
-                    info.peer_region,
-                    target_peer_units,
-                    Some(peer_deadline),
+            let ask_peer_bound = |peer_inbox: &Sender<Message>,
+                                  _peer_sched: usize,
+                                  peer_region: u8,
+                                  target_units: u32,
+                                  deadline: Option<Instant>,
+                                  yields: bool| {
+                let bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
+                    Message::Bound(peer_region, target_units, deadline, yields, reply)
+                })?;
+                Ok(bounded.into_iter().next())
+            };
+            let target = epoch::PeerReturnTarget {
+                index,
+                region: number,
+                reserved,
+                unsegmented,
+                name: &name,
+                scheduler,
+                part_bytes,
+                groups: &groups,
+                info,
+            };
+            let options = epoch::PeerReturnOptions {
+                protect_writable: false,
+                restore_writable_headroom: false,
+                allow_partial_park: false,
+                is_cancelled: &|| false,
+                wait: epoch::TailWait::Bound {
+                    deadline: Some(peer_deadline),
+                    yields: demote,
                     demote,
-                    reply,
-                )
-            })?;
-            match peer_bounded.first() {
-                Some(Bounded::Reached(_)) | None => {
-                    if park_count > 0 {
-                        binding.park_dual_segments(&groups, info.peer_region, park_count)?;
-                    }
-                    binding.place_peers(head, Some(&groups))?;
-                    dual_info = binding.dual_layout(&groups, number)?;
+                    ask_bound: &ask_peer_bound,
+                },
+            };
+            match epoch::return_peer_borrowed_tail(schedulers, head, binding, &target, options)? {
+                epoch::PeerTailReturn::Ready { layout, .. }
+                | epoch::PeerTailReturn::Rehomed { layout, .. } => {
+                    dual_info = Some(layout);
                 }
-                Some(Bounded::Held {
+                epoch::PeerTailReturn::Held {
                     units,
                     reach,
                     requests,
-                }) => bail!(
+                    ..
+                } => bail!(
                     "peer region {} still borrows {} segments from region {number} (holds {units} \
                      units after {} s, pages reach unit {reach}, {requests} running requests)",
                     info.peer_region,
                     info.peer_borrowed,
                     wait.as_secs()
                 ),
-                Some(Bounded::Ended(units)) => bail!(
+                epoch::PeerTailReturn::HeldWritable {
+                    running_reach,
+                    target_units,
+                } => bail!(
+                    "peer region {} still borrows {} segments from region {number} (running reach \
+                     {running_reach} past {target_units})",
+                    info.peer_region,
+                    info.peer_borrowed
+                ),
+                epoch::PeerTailReturn::Ended { units } => bail!(
                     "peer region {} holds {units} units while returning borrowed segments of \
                      region {number}: a drain or new quota ended its bound",
                     info.peer_region
                 ),
-                Some(Bounded::Unkept { requests }) => bail!(
+                epoch::PeerTailReturn::Unkept { requests } => bail!(
                     "{requests} running requests hold peer region {}'s borrowed pages from region \
                      {number}, and the host tier cannot keep their KV while they give way",
+                    info.peer_region
+                ),
+                epoch::PeerTailReturn::Cancelled => bail!(
+                    "returning peer region {}'s borrowed segments from region {number} was \
+                     cancelled",
                     info.peer_region
                 ),
             }
@@ -631,7 +658,9 @@ fn operate(
         Operation::AttachHost {
             attachments,
             entries,
+            rollback_names,
         } => {
+            let mut peer_attached: Vec<String> = Vec::new();
             for attach in &attachments {
                 // Peer Storage Server holds a host-only session (`open_hosts`) that preserves
                 // the deployment's class table without scheduler groups, so forward class
@@ -641,10 +670,26 @@ fn operate(
                     bindings: attach.bindings.clone(),
                     parts: Vec::new(),
                 };
-                hosts.attach_host_with_limit(peer_attach)?;
+                if let Err(error) = hosts.attach_host_with_limit(peer_attach) {
+                    for name in peer_attached {
+                        if rollback_names.contains(&name) {
+                            let _ = hosts.detach_host(name);
+                        }
+                    }
+                    return Err(error);
+                }
+                peer_attached.push(attach.region.name.clone());
             }
-            let places = binding.attach_temporary_host_parts_here(&attachments, &entries)?;
-            OperatedReply::Places(places)
+            match binding.attach_temporary_host_parts_here(&attachments, &entries, &rollback_names)
+            {
+                Ok(places) => OperatedReply::Places(places),
+                Err(error) => {
+                    for name in &rollback_names {
+                        let _ = hosts.detach_host(name.clone());
+                    }
+                    return Err(error.into());
+                }
+            }
         }
         Operation::DetachHost { names } => {
             binding.detach_temporary_host_parts_here(&names);

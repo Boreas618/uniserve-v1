@@ -806,31 +806,95 @@ impl WeightBinding {
     /// The quota's refusal of a rank's reservation under the new limit, or a rank whose device
     /// cannot be read, here or on a peer's host.
     pub(crate) fn set_fractions(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::SetFractions {
-            fractions: fractions.clone(),
-        })?;
-        let here = self.set_fractions_here(fractions);
-        both(here, expect_unit(responses))?;
+        self.mesh.run_with_undo(
+            None,
+            (
+                || DataOperation::SetFractions {
+                    fractions: fractions.clone(),
+                },
+                |reply| match reply {
+                    OperatedReply::PreviousFractions(prev) => Ok(prev),
+                    other => Err(other),
+                },
+            ),
+            || self.set_fractions_here(fractions),
+            |_, _| Ok(()),
+            (
+                |prev_local: &Vec<_>| self.rollback_fractions_here(prev_local),
+                |prev_peer: &BTreeMap<u32, f64>| {
+                    (!prev_peer.is_empty()).then(|| DataOperation::SetFractions {
+                        fractions: prev_peer.clone(),
+                    })
+                },
+            ),
+        )?;
         Ok(())
     }
 
-    /// [`Self::set_fractions`] of this process's ranks.
+    /// [`Self::set_fractions`] of this process's ranks. Validates all local rank entries before
+    /// mutating any rank, commits each Storage Server quota reservation before updating local
+    /// state, and rolls back previously updated local ranks if any later rank fails.
     ///
     /// # Errors
     ///
     /// As [`Self::set_fractions`].
-    pub(super) fn set_fractions_here(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
-        for rank in &self.ranks {
-            let fraction = share(fractions, rank.rank)?.min(1.0);
-            rank.set_fraction(fraction);
+    pub(super) fn set_fractions_here(
+        &self,
+        fractions: &BTreeMap<u32, f64>,
+    ) -> Result<Vec<(usize, f64, u64, u64)>> {
+        let mut plan = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let new_fraction = share(fractions, rank.rank)?.min(1.0);
+            let old_fraction = rank.fraction();
             let total = rank.device.memory_info()?.total;
-            let limit = quota_limit(total, fraction);
-            lock(&rank.graphs).set_limit(limit);
+            let old_limit = quota_limit(total, old_fraction);
+            let new_limit = quota_limit(total, new_fraction);
+            plan.push((
+                index,
+                old_fraction,
+                new_fraction,
+                total,
+                old_limit,
+                new_limit,
+            ));
+        }
+
+        let mut applied = Vec::with_capacity(plan.len());
+        for (index, old_fraction, new_fraction, total, old_limit, new_limit) in plan {
+            let rank = &self.ranks[index];
             // Restate the quota limit without touching `Item::Process` on the main rank
             // connection (the dedicated window connection owns `Item::Process`).
-            rank.client.reserve(rank.device, total, limit, Vec::new())?;
+            if let Err(error) = rank
+                .client
+                .reserve(rank.device, total, new_limit, Vec::new())
+            {
+                let _ = self.rollback_fractions_here(&applied);
+                return Err(error);
+            }
+            rank.set_fraction(new_fraction);
+            lock(&rank.graphs).set_limit(new_limit);
+            applied.push((index, old_fraction, total, old_limit));
         }
-        Ok(())
+        Ok(applied)
+    }
+
+    /// Reverts local rank fractions, graph-pool limits, and Storage Server quota reservations
+    /// recorded by [`Self::set_fractions_here`] after a local or peer failure.
+    fn rollback_fractions_here(&self, applied: &[(usize, f64, u64, u64)]) -> Result<()> {
+        let mut first = Ok(());
+        for &(index, old_fraction, total, old_limit) in applied.iter().rev() {
+            let rank = &self.ranks[index];
+            rank.set_fraction(old_fraction);
+            lock(&rank.graphs).set_limit(old_limit);
+            if let Err(error) = rank
+                .client
+                .reserve(rank.device, total, old_limit, Vec::new())
+                && first.is_ok()
+            {
+                first = Err(error);
+            }
+        }
+        first
     }
 
     /// Runs `operation`, which the daemon commands on every rank, on every peer's ranks
@@ -1055,18 +1119,39 @@ impl WeightBinding {
     }
 
     /// Suspends the graph pools of every rank between two of its worker's jobs.
+    ///
+    /// If local suspension fails after any peer succeeded, or any peer fails after local
+    /// suspension succeeded, rolls back every succeeded side via `RestoreGraphs` /
+    /// [`Self::restore_here`] so no host is left suspended asymmetrically.
     pub(crate) fn suspend_graphs(&self) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
-        let here = self.suspend_here();
-        both(here, expect_unit(responses)).map(drop)
+        self.mesh
+            .run_with_undo(
+                None,
+                (
+                    || DataOperation::SuspendGraphs,
+                    |reply| match reply {
+                        OperatedReply::Unit => Ok(()),
+                        other => Err(other),
+                    },
+                ),
+                || self.suspend_here(),
+                |_, _| Ok(()),
+                (
+                    |&did_suspend| {
+                        if did_suspend {
+                            self.restore_here().map(drop)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| Some(DataOperation::RestoreGraphs),
+                ),
+            )
+            .map(drop)
     }
 
-    /// [`Self::suspend_graphs`] on this process's ranks.
-    fn suspend_here(&self) -> Result<()> {
-        if self.graphs_suspended.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-
+    /// Suspends this process's local graph pools on every rank's worker.
+    fn suspend_local_ranks(&self) -> Result<()> {
         self.each("suspending the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |_: &mut [Box<dyn Runner>]| {
@@ -1076,27 +1161,13 @@ impl WeightBinding {
                 crate::profiling::storage_remapped();
                 Ok(())
             })
-        })?;
-
-        tracing::info!("the graph pools gave their storage back at unchanged addresses");
-        Ok(())
+        })
+        .map(drop)
     }
 
-    /// Restores what [`Self::suspend_graphs`] gave back, at the addresses the graphs hold, and
-    /// has the runners recompute what they derive from weights that changed meanwhile.
-    pub(crate) fn restore_graphs(&self) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
-        let here = self.restore_here();
-        both(here, expect_unit(responses)).map(drop)
-    }
-
-    /// [`Self::restore_graphs`] on this process's ranks.
-    fn restore_here(&self) -> Result<()> {
-        if !self.graphs_suspended.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        let stale = self.derived_stale.load(Ordering::Acquire);
+    /// Restores this process's local graph pools on every rank's worker (a no-op on pools that are
+    /// not suspended), recomputing derived weight tables when `stale` is true.
+    fn restore_local_ranks(&self, stale: bool) -> Result<()> {
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
@@ -1114,12 +1185,92 @@ impl WeightBinding {
                 }
                 Ok(())
             })
-        })?;
+        })
+        .map(drop)
+    }
+
+    /// [`Self::suspend_graphs`] on this process's ranks. Flips `graphs_suspended` to `true` ONLY
+    /// after every rank completes suspension, and restores any partially suspended local rank on
+    /// error. Returns `true` when this call transitioned from active to suspended.
+    fn suspend_here(&self) -> Result<bool> {
+        if self.graphs_suspended.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        if let Err(error) = self.suspend_local_ranks() {
+            if let Err(undo_error) = self.restore_local_ranks(false) {
+                tracing::warn!(
+                    %undo_error,
+                    "restoring partially suspended local graph pools after suspend failure failed"
+                );
+            }
+            return Err(error);
+        }
+
+        self.graphs_suspended.store(true, Ordering::Release);
+        tracing::info!("the graph pools gave their storage back at unchanged addresses");
+        Ok(true)
+    }
+
+    /// Restores what [`Self::suspend_graphs`] gave back, at the addresses the graphs hold, and
+    /// has the runners recompute what they derive from weights that changed meanwhile.
+    ///
+    /// On split local/peer failure, re-suspends every host that restored so graph-pool state stays
+    /// consistent across all hosts.
+    pub(crate) fn restore_graphs(&self) -> Result<()> {
+        self.mesh
+            .run_with_undo(
+                None,
+                (
+                    || DataOperation::RestoreGraphs,
+                    |reply| match reply {
+                        OperatedReply::Unit => Ok(()),
+                        other => Err(other),
+                    },
+                ),
+                || self.restore_here(),
+                |_, _| Ok(()),
+                (
+                    |prev_stale| {
+                        let Some(stale) = *prev_stale else {
+                            return Ok(());
+                        };
+                        let res = self.suspend_here().map(drop);
+                        if stale {
+                            self.derived_stale.store(true, Ordering::Release);
+                        }
+                        res
+                    },
+                    |_| Some(DataOperation::SuspendGraphs),
+                ),
+            )
+            .map(drop)
+    }
+
+    /// [`Self::restore_graphs`] on this process's ranks. Clears `graphs_suspended` and
+    /// `derived_stale` ONLY after every rank completes restoration, re-suspending any
+    /// partially restored local rank on error. Returns `Some(prev_stale)` when this call
+    /// transitioned from suspended to restored, or `None` when already active.
+    fn restore_here(&self) -> Result<Option<bool>> {
+        if !self.graphs_suspended.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let stale = self.derived_stale.load(Ordering::Acquire);
+        if let Err(error) = self.restore_local_ranks(stale) {
+            if let Err(undo_error) = self.suspend_local_ranks() {
+                tracing::warn!(
+                    %undo_error,
+                    "re-suspending partially restored local graph pools after restore failure failed"
+                );
+            }
+            return Err(error);
+        }
 
         self.derived_stale.store(false, Ordering::Release);
         self.graphs_suspended.store(false, Ordering::Release);
         tracing::info!("the graph pools took their storage back at the addresses the graphs hold");
-        Ok(())
+        Ok(Some(stale))
     }
 
     /// Instantiates every graph of the warm-up, on every rank, the peers' included
@@ -1362,7 +1513,13 @@ impl WeightBinding {
                 groups,
                 region,
                 count,
-            } => OperatedReply::DualPool(self.map_free_segments(&groups, region, count)?),
+            } => {
+                let (pool, mapped) = match self.map_free_segments_here(&groups, region, count)? {
+                    Some((pool, mapped)) => (Some(pool), mapped),
+                    None => (None, 0),
+                };
+                OperatedReply::MappedFree { pool, mapped }
+            }
             Op::MigrateDualSegments {
                 groups,
                 target_region,
@@ -1380,6 +1537,11 @@ impl WeightBinding {
                 region,
                 count,
             } => OperatedReply::DualPool(self.park_dual_segments(&groups, region, count)?),
+            Op::UnparkDualSegments {
+                groups,
+                region,
+                count,
+            } => OperatedReply::DualPool(self.unpark_dual_segments_here(&groups, region, count)?),
             Op::RehomeDualSegments { groups, region } => {
                 OperatedReply::DualPool(self.rehome_dual_segments(&groups, region)?)
             }
@@ -1403,8 +1565,12 @@ impl WeightBinding {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }
             Op::SetFractions { fractions } => {
-                self.set_fractions_here(&fractions)?;
-                OperatedReply::Unit
+                let applied = self.set_fractions_here(&fractions)?;
+                let previous: BTreeMap<u32, f64> = applied
+                    .into_iter()
+                    .map(|(index, old_fraction, _, _)| (self.ranks[index].rank, old_fraction))
+                    .collect();
+                OperatedReply::PreviousFractions(previous)
             }
             Op::Sleep => OperatedReply::Tables(self.sleep()?),
             Op::SuspendGraphs => {

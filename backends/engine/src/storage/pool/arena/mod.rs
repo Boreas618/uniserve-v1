@@ -70,9 +70,11 @@ use proto::config::WriteProtection;
 use storage::runtime::Page;
 
 pub(crate) use extent::Extent;
+pub(super) use extent::{EventWaiters, wait_state_or_cancel};
+pub(super) use split::{CommittedSubregionRelease, PlannedSubregionRelease};
 pub(crate) use split::{
-    SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, balanced_dual_rw,
-    dual_rw_working_segments,
+    SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout,
+    dual_rw_working_segments, max_dual_rw_segments,
 };
 pub(crate) use view::Spare;
 pub use view::View;
@@ -98,7 +100,7 @@ pub(crate) struct ArenaProtection {
     pub initial_rw_segments: Option<u32>,
     /// Optional layout-derived steady working-set target (in segments) for `MutableArena`
     /// (`kv_rw`). When `None` (synthetic tests without a `CacheLayout`), falls back to
-    /// `balanced_dual_rw(total_segments)`.
+    /// `max_dual_rw_segments(total_segments)` (no hardcoded 50% cap).
     pub rw_warm_segments: Option<u32>,
     /// Optional prefix cap on predecessor-owned retained segments mapped immediately during
     /// `Arena::open`. When `Some(prefix)`, segments `prefix..` owned by an earlier epoch stay

@@ -26,8 +26,7 @@ use tensor::{DType, Shape, Tensor};
 
 use crate::error::{Error, Result};
 use crate::storage::pool::local_copy::{
-    BufferRegistration, COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
-    PendingBufferDrain,
+    BufferRegistration, DeviceBufferRegistry, LiveDeviceBuffer, PendingBufferDrain,
 };
 
 use service::lock;
@@ -110,8 +109,8 @@ fn install_registration(
 
 /// Detaches every registration in `regs` from `DeviceBufferRegistry` in one batch and blocks
 /// OUTSIDE any storage or registry mutex until all active in-process copies referencing them have
-/// completed, up to `bound`.
-fn drain_registrations(regs: Vec<BufferRegistration>, bound: Duration) -> Result<Duration> {
+/// completed or the current epoch cancels.
+fn drain_registrations(regs: Vec<BufferRegistration>) -> Result<Duration> {
     if regs.is_empty() {
         return Ok(Duration::ZERO);
     }
@@ -121,7 +120,7 @@ fn drain_registrations(regs: Vec<BufferRegistration>, bound: Duration) -> Result
     }
     drop(regs);
     let began = Instant::now();
-    drain.wait(bound).map_err(|active| {
+    drain.wait().map_err(|active| {
         Error::Invalid(format!(
             "{active} active in-process copies still lease segments being unmapped; refusing \
              cuMemUnmap"
@@ -550,7 +549,7 @@ impl Storage {
         };
         drop(dropped_bindings);
         let count = regs.len();
-        let waited = drain_registrations(regs, COPY_DRAIN_BOUND)?;
+        let waited = drain_registrations(regs)?;
         let drain_ms = waited.as_millis() as u64;
         if drain_ms > 0 {
             tracing::info!(
@@ -1260,15 +1259,13 @@ mod tests {
     fn drain_registrations_detaches_immediately_and_blocks_until_active_copy_finishes() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Barrier};
-        use std::time::Duration;
 
         use platform::DeviceId;
         use storage::protocol::{Region, Span};
         use storage::{Key, Location};
 
-        use crate::storage::pool::local_copy::{
-            COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
-        };
+        use crate::process::control::host::{CancelSignal, EpochContext};
+        use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
 
         let reg = Arc::new(DeviceBufferRegistry::new());
         let gpu0 = [0xA1; 16];
@@ -1346,7 +1343,7 @@ mod tests {
                 pending.extend(r.detach());
             }
             barrier_bg.wait();
-            pending.wait(COPY_DRAIN_BOUND).expect("drain completes");
+            pending.wait().expect("drain completes");
             drained_bg.store(true, Ordering::Release);
         });
 
@@ -1360,7 +1357,8 @@ mod tests {
         drain_thread.join().expect("drain thread joins");
         assert!(drained.load(Ordering::Acquire));
 
-        // A lease that outlives `bound` causes `drain_registrations` to refuse `cuMemUnmap`.
+        // A lease that remains active when the epoch cancels causes `drain_registrations` to
+        // refuse `cuMemUnmap`.
         let r_stuck = reg.register(
             k0,
             LiveDeviceBuffer::new_weak(
@@ -1374,9 +1372,16 @@ mod tests {
         );
         let stuck_plan = reg
             .resolve_spans(&[make_span(k0)])
-            .expect("k0 resolves before timeout check");
-        let err = drain_registrations(vec![r_stuck], Duration::ZERO)
-            .expect_err("active copy past bound must refuse cuMemUnmap");
+            .expect("k0 resolves before cancellation check");
+        let cancel = Arc::new(CancelSignal::default());
+        cancel.trigger();
+        let mut ctx = EpochContext::current();
+        ctx.cancel = Some(cancel);
+        let err = {
+            let _guard = ctx.enter();
+            drain_registrations(vec![r_stuck])
+                .expect_err("active copy on cancelled epoch must refuse cuMemUnmap")
+        };
         assert!(err.to_string().contains("refusing cuMemUnmap"));
         drop(stuck_plan);
         assert_eq!(reg.len(), 1);

@@ -5,9 +5,8 @@
 //! serving steps.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
@@ -62,46 +61,77 @@ pub(super) enum ReleaseMode {
 }
 
 /// Extent-drain target awaited by [`SplitRelease::run`] before unmapping physical segments.
+#[derive(Clone)]
 pub(super) struct ExtentWait {
     pub(super) extent: Extent,
     pub(super) held: u64,
     pub(super) wait_ro: bool,
 }
 
-/// Detached segment-release work returned by [`super::Arena::detach_release_subregion`].
-pub(crate) struct SplitRelease {
+/// One subregion's prepared release plan (extent already shrunk; `DualPoolInput::Detach` NOT yet
+/// committed until real stream/lease drains and physical VMM teardown succeed).
+#[derive(Clone)]
+pub(in crate::storage::pool) struct PlannedSubregionRelease {
+    pub(super) subregion: Option<Subregion>,
+    pub(super) first: u32,
+    pub(super) bounded_mapped: u32,
+    /// The arena's extent, already shrunk to `held` bytes: launches issued before it shrank may
+    /// still lease the units given back.
+    pub(super) wait: ExtentWait,
+}
+
+/// Physical VMM teardown and Storage Server key-release payload previewed AFTER real launch
+/// leases and publish events have drained, executed outside `Mutex<KvStorage>`, and committed
+/// into [`hlse_core::DualPool`] / `released_from` ONLY AFTER physical VMM + Storage Server
+/// teardown succeeds (or reconciled from actual observed `DualMapping` state on mid-VMM error).
+pub(in crate::storage::pool) struct CommittedSubregionRelease {
+    pub(super) plan: PlannedSubregionRelease,
+    pub(super) publish_drained: bool,
     pub(super) target: SegmentTarget,
     pub(super) mode: ReleaseMode,
     /// Mapped VA segment indices to unmap paired 1-to-1 with each slot's retained Storage Server
     /// `parts` index (`Some(part_index)` when retained, `None` when unretained).
-    ///
-    /// Keeping each mapped VA slot paired directly with its `part_index` preserves strict
-    /// unmap-before-unretain ordering per chunk even after dual-arena migrations where a handle's
-    /// original `part_index` differs from its current VA slot index.
     pub(super) mapped_segments: Vec<(usize, Option<usize>)>,
     /// Retained Storage Server `parts` indices for already-parked free-pool handles released in
-    /// Step 1 (`ReleaseMode::Dual::release_parked_indices`), unretained in bounded chunks after
-    /// their local handles are dropped.
+    /// Step 1 (`ReleaseMode::Dual::release_parked_indices`).
     pub(super) parked_key_parts: Vec<usize>,
     pub(super) first: u32,
     pub(super) units: u32,
-    /// The arena's extent, already shrunk to `held` bytes: the launches issued before it shrank
-    /// may still lease the units given back.
-    pub(super) wait: ExtentWait,
-    /// In-flight GPU publish/fill/copy `Event<Pending>` handles detached from `KvStorage` so
-    /// [`Self::run`] awaits and releases their leases outside `KvStorage`'s mutex before
-    /// `Extent::wait_returned` / `wait_ro_returned`.
-    pub(super) pending_work: Mutex<Vec<platform::Event<platform::Pending>>>,
 }
 
-/// How long a give-back waits for the launches that still lease its units: a replay or an eager
-/// forward ends in milliseconds, so one that has not ended by then is stuck, and the give-back is
-/// refused rather than unmap memory it may still write.
-const RETURN_BOUND: Duration = Duration::from_secs(60);
+/// Detached, RAII-guarded segment-release work returned by
+/// [`super::Arena::prepare_release_subregions`] / [`super::super::KvStorage::prepare_releases`].
+///
+/// Phase 1 shrinks live [`Extent`] bounds and detaches in-flight GPU work without mutating
+/// [`DualPool`] or `released_from`. Phase 2 ([`Self::run`]) observes real GPU event and launch
+/// lease drainage outside `Mutex<KvStorage>`, then commits `DualPoolInput::Detach` with the actual
+/// observed `(lease_drained, publish_drained)` flags before unmapping physical segments.
+///
+/// If dropped before `DualPoolInput::Detach` commits (e.g. a sibling rank failed Phase 1, an event
+/// failed, or the epoch cancelled during drain), [`Drop`] automatically rolls back the shrunk
+/// extents cleanly so zero segments leak and `DualPool` stays untouched.
+pub(crate) struct SplitRelease {
+    pub(super) planned: Vec<PlannedSubregionRelease>,
+    pub(super) pending_work: Mutex<Vec<platform::Event<platform::Pending>>>,
+    pub(super) rollback_cache: Option<Weak<Mutex<super::super::KvStorage>>>,
+    pub(super) settled: AtomicBool,
+}
+
+impl Drop for SplitRelease {
+    fn drop(&mut self) {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(cache) = self.rollback_cache.as_ref().and_then(Weak::upgrade) {
+            let mut guard = lock(&cache);
+            guard.cancel_prepared_release();
+        }
+    }
+}
 
 impl SplitRelease {
     /// Attaches in-flight GPU work whose `Extent` and storage leases must be awaited and dropped
-    /// before [`Self::run`] waits for `Extent` lease drainage.
+    /// before observing `lease_drained` and `publish_drained`.
     pub(crate) fn with_pending_work(&mut self, work: Vec<platform::Event<platform::Pending>>) {
         self.pending_work
             .get_mut()
@@ -109,13 +139,110 @@ impl SplitRelease {
             .extend(work);
     }
 
-    /// Waits for every launch that still leases the units given back, then executes the ordered
-    /// `DualPool::detach` physical teardown (parked free handles -> borrowed peer tail park ->
-    /// owned mapped segments unmap & key drop).
-    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
+    /// Attaches the owning [`KvStorage`] mutex for automatic RAII rollback on unexecuted drop.
+    pub(crate) fn attach_rollback(&mut self, cache: &Arc<Mutex<super::super::KvStorage>>) {
+        self.rollback_cache = Some(Arc::downgrade(cache));
+    }
+
+    /// Observes real GPU event, launch-lease, and `LocalCopy`-buffer drains outside `cache`
+    /// BEFORE any physical VMM mutation, then executes each subregion's VMM + Storage Server
+    /// teardown and commits `DualPoolInput::Detach` / `released_from` ONLY AFTER physical teardown
+    /// succeeds (reconciling against actual observed `DualMapping` residency if VMM/RPC fails
+    /// mid-way so `DualPool` and `DualMapping` never diverge).
+    pub(crate) fn run(
+        &self,
+        cache: &Mutex<super::super::KvStorage>,
+        owner: &dyn ExclusiveStorage,
+    ) -> Result<()> {
         let began = std::time::Instant::now();
-        // Wait and drop detached in-flight GPU fills/copies outside `KvStorage`'s mutex so their
-        // `Extent` leases return before `wait_returned` / `wait_ro_returned`.
+        let prepared: Vec<CommittedSubregionRelease> = loop {
+            self.drain_outside_lock()?;
+            let mut guard = lock(cache);
+            if !guard.in_flight_work_empty() {
+                let extra = guard.take_in_flight_work();
+                drop(guard);
+                lock(&self.pending_work).extend(extra);
+                continue;
+            }
+            match guard.preview_prepared_release(&self.planned) {
+                Ok(ops) => break ops,
+                Err(error) => {
+                    guard.cancel_prepared_release();
+                    self.settled.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        };
+
+        // Pre-drain ALL active `LocalCopy` buffer leases BEFORE mutating any VMM mapping or
+        // committing `DualPoolInput::Detach`: if an active copy is cancelled here, ZERO physical
+        // segments have been unmapped and `SplitRelease::drop` rolls back shrunk extents cleanly.
+        for op in &prepared {
+            if let ReleaseMode::Dual {
+                park_tail: Some((start, count, _)),
+                ..
+            } = op.mode
+            {
+                let range_indices: Vec<usize> = (start..start + count).collect();
+                op.target
+                    .storage
+                    .prepare_unmap_segments(&range_indices, false)?;
+            }
+            if !op.mapped_segments.is_empty() {
+                let segs: Vec<usize> = op.mapped_segments.iter().map(|&(idx, _)| idx).collect();
+                op.target.storage.prepare_unmap_segments(&segs, true)?;
+            }
+        }
+
+        // Execute and commit one subregion at a time so each subregion records its exact
+        // `pre_detach` snapshot before VMM mutations and reconciles from observed `DualMapping`
+        // state on any mid-VMM or Storage Server failure.
+        for op in &prepared {
+            {
+                let mut guard = lock(cache);
+                if let Err(error) =
+                    guard.begin_subregion_release_commit(&op.plan, op.publish_drained)
+                {
+                    guard.cancel_prepared_release();
+                    self.settled.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+            match execute_single_release(op, owner, began) {
+                Ok(()) => {
+                    let mut guard = lock(cache);
+                    if let Err(error) =
+                        guard.commit_single_prepared_release(&op.plan, op.publish_drained)
+                    {
+                        let _ = guard.reconcile_released();
+                        self.settled.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    // Never reconcile/re-expand `DualPool` over partially unmapped VA: leave the
+                    // fatal `PartialUnmap` intact so `EpochLoop` fails the engine immediately.
+                    if !error.is_partial_unmap() {
+                        let mut guard = lock(cache);
+                        if let Err(reconcile_err) = guard.reconcile_released() {
+                            tracing::warn!(
+                                %reconcile_err,
+                                "reconciling dual-arena pool state after release failure failed"
+                            );
+                        }
+                    }
+                    self.settled.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
+
+        lock(cache).finish_release_vmm();
+        self.settled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn drain_outside_lock(&self) -> Result<()> {
         let pending = std::mem::take(
             &mut *self
                 .pending_work
@@ -125,73 +252,72 @@ impl SplitRelease {
         for work in pending {
             work.wait()?;
         }
-        if self.wait.wait_ro {
-            self.wait
-                .extent
-                .wait_ro_returned(self.wait.held, RETURN_BOUND)?;
-        } else {
-            self.wait
-                .extent
-                .wait_returned(self.wait.held, RETURN_BOUND)?;
+        for entry in &self.planned {
+            if entry.wait.wait_ro {
+                entry.wait.extent.wait_ro_returned(entry.wait.held)?;
+            } else {
+                entry.wait.extent.wait_returned(entry.wait.held)?;
+            }
         }
-        let (parked_count, parked_back) = match &self.mode {
-            ReleaseMode::Single => (0usize, 0usize),
-            ReleaseMode::Dual {
-                park_tail,
-                release_parked_indices,
-            } => {
-                // Step 1 (matching `DualPool::detach`): release subregion-owned parked handles first.
-                if !release_parked_indices.is_empty() {
-                    self.target
-                        .storage
-                        .release_parked_indices(release_parked_indices)?;
-                }
-                // Step 2: drain active `LocalCopy` leases and park borrowed peer tail handles back
-                // into `DualMapping::parked` in one batched VMM call.
-                let mut parked_back = 0usize;
-                if let Some((start, count, park_front)) = *park_tail {
-                    let range_indices: Vec<usize> = (start..start + count).collect();
-                    self.target
-                        .storage
-                        .prepare_unmap_segments(&range_indices, false)?;
-                    self.target
-                        .storage
-                        .park_range(start, count, park_front, true)?;
-                    parked_back = count;
-                }
-                (release_parked_indices.len(), parked_back)
-            }
-        };
-        // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
-        // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
-        if !self.mapped_segments.is_empty() || !self.parked_key_parts.is_empty() {
-            let config = self.target.segmented_config();
-            let segs: Vec<usize> = self.mapped_segments.iter().map(|&(idx, _)| idx).collect();
-            let mut keys: Vec<usize> =
-                Vec::with_capacity(self.parked_key_parts.len() + self.mapped_segments.len());
-            keys.extend_from_slice(&self.parked_key_parts);
-            for &(_, key_part) in &self.mapped_segments {
-                if let Some(key_idx) = key_part {
-                    keys.push(key_idx);
-                }
-            }
-            if !segs.is_empty() {
-                self.target.storage.prepare_unmap_segments(&segs, true)?;
-            }
-            owner.release_segments_with_keys(&config, &self.target.storage, &segs, &keys)?;
-        }
-
-        tracing::info!(
-            first = self.first,
-            segments = self.mapped_segments.len(),
-            parked = parked_count,
-            parked_back,
-            units = self.units,
-            elapsed_ms = began.elapsed().as_millis() as u64,
-            "gave back segments of the arena"
-        );
         Ok(())
     }
+}
+
+fn execute_single_release(
+    op: &CommittedSubregionRelease,
+    owner: &dyn ExclusiveStorage,
+    began: std::time::Instant,
+) -> Result<()> {
+    let (parked_count, parked_back) = match &op.mode {
+        ReleaseMode::Single => (0usize, 0usize),
+        ReleaseMode::Dual {
+            park_tail,
+            release_parked_indices,
+        } => {
+            // Step 1 (matching `DualPool::detach`): release subregion-owned parked handles first.
+            if !release_parked_indices.is_empty() {
+                op.target
+                    .storage
+                    .release_parked_indices(release_parked_indices)?;
+            }
+            // Step 2: park borrowed peer tail handles back into `DualMapping::parked` in one
+            // batched VMM call (`LocalCopy` leases already drained before Step 1).
+            let mut parked_back = 0usize;
+            if let Some((start, count, park_front)) = *park_tail {
+                op.target
+                    .storage
+                    .park_range(start, count, park_front, true)?;
+                parked_back = count;
+            }
+            (release_parked_indices.len(), parked_back)
+        }
+    };
+    // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
+    // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
+    if !op.mapped_segments.is_empty() || !op.parked_key_parts.is_empty() {
+        let config = op.target.segmented_config();
+        let segs: Vec<usize> = op.mapped_segments.iter().map(|&(idx, _)| idx).collect();
+        let mut keys: Vec<usize> =
+            Vec::with_capacity(op.parked_key_parts.len() + op.mapped_segments.len());
+        keys.extend_from_slice(&op.parked_key_parts);
+        for &(_, key_part) in &op.mapped_segments {
+            if let Some(key_idx) = key_part {
+                keys.push(key_idx);
+            }
+        }
+        owner.release_segments_with_keys(&config, &op.target.storage, &segs, &keys)?;
+    }
+
+    tracing::info!(
+        first = op.first,
+        segments = op.mapped_segments.len(),
+        parked = parked_count,
+        parked_back,
+        units = op.units,
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "gave back segments of the arena"
+    );
+    Ok(())
 }
 
 /// Mode-specific segment restoration behavior for [`SplitRestore`].
@@ -371,6 +497,20 @@ impl SplitRestore {
                 .release_parked(self.indices.len(), park_front)?;
         }
         owner.release_segments(&config, &self.target.storage, &self.indices)
+    }
+
+    /// Rolls back a subset of directly imported segment indices (e.g. when
+    /// `KvStorage::commit_wake` rejects a restore commit after `run_import`).
+    pub(crate) fn rollback_indices(
+        &self,
+        owner: &dyn ExclusiveStorage,
+        indices: &[usize],
+    ) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let config = self.target.segmented_config();
+        owner.release_segments(&config, &self.target.storage, indices)
     }
 
     /// Zero-copy imports existing retained predecessor segments in `[from, count)` without
@@ -588,16 +728,10 @@ impl StepGrowHandle {
     ///
     /// Callers must ensure no forward batch or GPU kernel on this rank is accessing step pages
     /// (`running == 0 && in_flight == 0` and worker stream drained) before calling. Any blocking
-    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate`.
+    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` and aborts
+    /// immediately if the current epoch cancels.
     pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
-        self.release_all_within(RETURN_BOUND)
-    }
-
-    /// [`Self::release_all`] with an explicit lease-drain timeout bound (used by deterministic
-    /// unit tests without 60-second waits).
-    pub(crate) fn release_all_within(&self, bound: std::time::Duration) -> Result<(usize, u64)> {
         let _releasing = AtomicCounterGuard::enter(&self.state.releasing);
-        let deadline = std::time::Instant::now() + bound;
 
         loop {
             let guard = lock(&self.state.gate);
@@ -623,14 +757,12 @@ impl StepGrowHandle {
             // `ledger` mutex (the same mutex held by `Extent::lease`) before zeroing `state.mapped`.
             // When any launch lease is still live, neither `extent.step_end` nor `state.mapped` is
             // modified; drop `state.gate` immediately and await `wait_all_returned` completely
-            // outside the mutex so concurrent steps and `map_to` never see a transient zero bound
-            // or stall for `RETURN_BOUND`.
+            // outside the mutex so concurrent steps and `map_to` never see a transient zero bound.
             if !self.extent.try_clear_step_end_if_idle(self.step_va_start) {
                 let _waiting = AtomicCounterGuard::enter(&self.state.waiting_leases);
                 drop(guard);
 
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                self.extent.wait_all_returned(remaining)?;
+                self.extent.wait_all_returned()?;
                 continue;
             }
             self.state.mapped.store(0, Ordering::SeqCst);
@@ -721,32 +853,27 @@ pub(super) type Split = (
     (usize, usize),
 );
 
-/// Symmetric 1:1 bisection target for `MutableArena` (`kv_rw`) within `total` physical segments:
-/// `0` when empty, `1` when `total == 1` (writable workspace takes precedence over read-only
-/// prefix cache for a single segment), and `total / 2` otherwise so `ImmutableArena` (`ro`) and
-/// `MutableArena` (`rw`) split capacity equally.
-pub(crate) const fn balanced_dual_rw(total: u32) -> u32 {
-    if total == 0 {
-        0
-    } else if total == 1 {
-        1
-    } else {
-        total / 2
-    }
+/// Maximum physical segments allocatable to `MutableArena` (`kv_rw`) within `total` dual-arena
+/// segments: `0` when empty, `1` when `total == 1`, and `total - 1` otherwise (reserving segment
+/// 0 at `VA_ARENA_BASE + 0` for `ImmutableArena`'s padding-gather page). Derived strictly from
+/// the padding-page layout invariant — never a hardcoded percentage split.
+pub(crate) const fn max_dual_rw_segments(total: u32) -> u32 {
+    if total <= 1 { total } else { total - 1 }
 }
 
 /// Computes the physical segment count for `MutableArena` (`kv_rw`) derived purely from the
 /// rank's [`CacheLayout`], active `slots`, pipeline `queue_depth`, physical segment size
-/// `seg_bytes`, and total dual-arena capacity `total_segments` (zero magic numbers, zero model or
-/// hardware special cases).
+/// `seg_bytes`, and total dual-arena capacity `total_segments` (zero magic numbers, zero fixed
+/// ratio split, zero model or hardware special cases).
 ///
 /// `MutableArena` holds only active in-flight mutable working pages — not long-lived prefix cache
 /// (which publishes into zero-copy shareable `ImmutableArena`). Each active request slot holds up
 /// to `1 + queue_depth.max(1)` concurrent pages per context class (its live page plus in-flight
 /// newly grown and retiring checkpoint/tail pages awaiting async GPU completion). Grouping by
 /// distinct slab page size and adding one spare headroom segment per distinct page size accounts
-/// for per-size slab-cell isolation without hoarding 50% of a large GPU in idle `kv_rw`. Clamped
-/// to `[1, balanced_dual_rw(total_segments)]` so small pools never starve `ImmutableArena`.
+/// for per-size slab-cell isolation without hoarding GPU memory in idle `kv_rw`. Clamped only to
+/// `[1, max_dual_rw_segments(total_segments)]` (reserving segment 0 for `ImmutableArena`'s
+/// padding-gather page when `total_segments >= 2`).
 pub(crate) fn dual_rw_working_segments(
     layout: &crate::storage::pool::CacheLayout,
     slots: u32,
@@ -757,7 +884,7 @@ pub(crate) fn dual_rw_working_segments(
     if total_segments == 0 {
         return 0;
     }
-    let ceiling = balanced_dual_rw(total_segments);
+    let ceiling = max_dual_rw_segments(total_segments);
     if total_segments == 1 || seg_bytes == 0 {
         return ceiling;
     }
@@ -814,10 +941,10 @@ pub(super) fn dual_ro_create_cap(
             let rw_cap = protection
                 .rw_warm_segments
                 .map(|warm| {
-                    warm.min(balanced_dual_rw(requested_total))
+                    warm.min(max_dual_rw_segments(requested_total))
                         .max(u32::from(requested_total > 0))
                 })
-                .unwrap_or_else(|| balanced_dual_rw(requested_total));
+                .unwrap_or_else(|| u32::from(requested_total > 0));
             requested_total.saturating_sub(rw_cap)
         }
         (WriteProtection::Off, _) => count,
@@ -1097,9 +1224,9 @@ pub(super) fn split(
             .rw_warm_segments
             .map(|warm| {
                 warm.max(u32::from(total_segs > 0))
-                    .min(balanced_dual_rw(total_segs))
+                    .min(max_dual_rw_segments(total_segs))
             })
-            .unwrap_or_else(|| balanced_dual_rw(total_segs));
+            .unwrap_or_else(|| u32::from(total_segs > 0));
         let mut shell = DualShell {
             pool: DualPool::new(count),
             mut_va_start: region_bytes + guard_bytes,

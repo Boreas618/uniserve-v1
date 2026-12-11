@@ -273,6 +273,8 @@ pub(super) fn ensure_switch_host_attached(
     let mut mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
     let mut committed_records: Vec<AttachedSwitchHost> = Vec::new();
     let mut new_classes: Vec<u8> = Vec::new();
+    let mut parts_attached = false;
+    let mut scheduler_attempted = false;
 
     let attach_result: Result<()> = (|| {
         for plan in plans {
@@ -318,10 +320,17 @@ pub(super) fn ensure_switch_host_attached(
         }
 
         ctx.binding
-            .attach_temporary_host_parts(ctx.head, &attached_specs, &mapped_entries)
+            .attach_temporary_host_parts(
+                ctx.head,
+                &attached_specs,
+                &mapped_entries,
+                &newly_server_attached,
+            )
             .map_err(anyhow::Error::from)?;
+        parts_attached = true;
 
         if !new_classes.is_empty() {
+            scheduler_attempted = true;
             let _ = ask(ctx.schedulers, |reply| {
                 Message::AttachHost(new_classes.clone(), ctx.host_link_bps, reply)
             })?;
@@ -330,17 +339,17 @@ pub(super) fn ensure_switch_host_attached(
     })();
 
     if let Err(error) = attach_result {
-        if !new_classes.is_empty() {
+        if scheduler_attempted && !new_classes.is_empty() {
             let _ = ask(ctx.schedulers, |reply| {
                 Message::DetachHost(new_classes.clone(), reply)
             });
         }
-        if !newly_server_attached.is_empty() {
+        if parts_attached && !newly_server_attached.is_empty() {
             ctx.binding
                 .detach_temporary_host_parts(&newly_server_attached);
-            for name in newly_server_attached {
-                let _ = ctx.head.detach_host(name);
-            }
+        }
+        for name in newly_server_attached {
+            let _ = ctx.head.detach_host(name);
         }
         return Err(error);
     }

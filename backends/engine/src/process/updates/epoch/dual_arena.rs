@@ -2,7 +2,7 @@
 //! recycling, and single-session tail rehoming.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use crossbeam_channel::Sender;
@@ -10,10 +10,11 @@ use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::growth::{grant_held_with_blocked, withdraw_from};
-use super::rpc::{ask, groups_of, index_of, mapped_units, scheduler_of, session};
+use super::rpc::{ask, groups_of, index_of, mapped_units, scheduler_of, session, stopped};
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
+use crate::storage::pool::info::DualLayout;
 
 /// Queries each scheduler for exact live `kv_rw` occupancy plus queued import/shortage demand
 /// (`TailState::running_reach` + `TailState::pending_demand`) and updates every rank's
@@ -373,13 +374,15 @@ pub(in crate::process::updates) fn dual_pair_sessions(
 ///   pair, cancels the in-flight expansion locally via `Message::CancelExpand` (zero `BufferPool`
 ///   round-trip and zero `Request::Lease`, so a peer epoch's concurrent `Promote` never loses its
 ///   shared `kv_ro` ledger lease).
-/// - Otherwise, bounds `donor` via `Message::Bound` (`yields = false`, 150 ms deadline, zero
-///   request preemption), shifts whole freed tail segments across the frontier via non-blocking
-///   off-worker `migrate_dual_segments` (one coalesced `move_segments_range`, 0 `fill_u8`, 0
-///   stream wait), refreshes `Place`, and updates both regions via `Message::Resize`. If pinned
-///   pages or the 1-segment floor prevent freeing a whole segment, settles locally via
+/// - Otherwise, inspects `donor` and shrinks any unpinned tail immediately via [`bound_region_tail`]
+///   (zero empirical wait or minimum batch constant, driven solely by scheduler replies), shifts
+///   whole freed tail segments across the frontier via non-blocking off-worker
+///   `migrate_dual_segments` (one coalesced `move_segments_range`, 0 `fill_u8`, 0 stream wait),
+///   refreshes `Place`, and updates both regions via `Message::Resize`. If pinned pages or the
+///   1-segment floor prevent freeing a whole segment, settles locally via
 ///   `Message::CancelExpand { donor_pinned: true }` so [`hlse_core::dual_pool::DualExpandPolicy`]
-///   marks the donor pinned cleanly without issuing a no-op `Request::Lease`.
+///   marks the donor pinned cleanly until `DonorFreed` arrives without issuing a no-op
+///   `Request::Lease`.
 pub(crate) fn expand_arena(
     inbox: &Sender<Message>,
     head: &StorageClient,
@@ -655,17 +658,14 @@ pub(crate) fn expand_arena(
         return Ok(());
     }
 
-    // Free pool is empty: shrink `donor` non-preemptively (`yields = false`), migrate whole freed
-    // tail segments across the frontier off the worker step thread, refresh `Place`, then resize
-    // `target`. Keep the bound deadline tight (150 ms) so pinned tails fail fast and the verified
-    // `DualExpandPolicy` marks `donor_pinned` until `DonorFreed` arrives.
-    // Keep at least 1 segment mapped in both `ImmutableArena` (segment 0 at `VA_ARENA_BASE + 0`
-    // is the padding-gather page read whenever a bucket's padding row gathers `NO_PAGE -> 0`, and
-    // is also required to keep publishing blocks) and `MutableArena` (active token writes).
+    // Free pool is empty: shrink `donor` non-preemptively via the unified scheduler-driven tail
+    // bound (`TailWait::Immediate` — zero empirical timeout or minimum-batch constant), migrate
+    // whole freed tail segments across the frontier off the worker step thread, refresh `Place`,
+    // then resize `target`. Keep at least 1 segment mapped in both `ImmutableArena` (segment 0 at
+    // `VA_ARENA_BASE + 0` is the padding-gather page read whenever a bucket's padding row gathers
+    // `NO_PAGE -> 0`, and is also required to keep publishing blocks) and `MutableArena` (active
+    // token writes).
     const MIN_DONOR_SEGS: u32 = 1;
-    // Minimum coarse batch size for non-urgent `RwToRo` prefix-cache expansion so a pinned
-    // `kv_rw` tail never triggers 1-2 segment VMM migration storms.
-    const MIN_RO_MIGRATE_BATCH: u32 = 16;
     let cur_donor_segs = cur_donor / seg_units;
     if cur_donor_segs <= MIN_DONOR_SEGS {
         cancel_local(0, true);
@@ -690,7 +690,7 @@ pub(crate) fn expand_arena(
     // 2. Otherwise, if the dual-arena pool is still below `max_dual` (post-switch grow rounds
     //    still creating real `column = 0` segments), defer without touching `kv_rw` so `Grow`
     //    creates and grants every `kv_ro` segment cleanly.
-    // 3. Otherwise (full steady-state pool), bound `kv_rw` non-preemptively, release idle tail
+    // 3. Otherwise (full steady-state pool), shrink `kv_rw` non-preemptively, release idle tail
     //    `Mutable` segments to Storage Server, and create/grant real `column = 0` segments for
     //    `kv_ro` in the freed quota.
     let ro_reclaim_info = if target_is_ro {
@@ -724,37 +724,35 @@ pub(crate) fn expand_arena(
     let bound_segs = cur_donor_segs
         .saturating_sub(effective_want_segs)
         .max(MIN_DONOR_SEGS);
-    let bound_units = bound_segs
-        .saturating_mul(seg_units)
-        .saturating_sub(donor_reserved);
-    let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
-    inbox
-        .send(Message::Bound(
-            donor,
-            bound_units,
-            Some(Instant::now() + Duration::from_millis(150)),
-            false,
-            bound_tx,
-        ))
-        .map_err(|_| anyhow!("scheduler stopped during dual-arena frontier bound"))?;
-    let bounded = bound_rx
-        .recv()
-        .map_err(|_| anyhow!("scheduler dropped Bound reply during dual-arena frontier shift"))?;
-    let new_donor_units = match bounded {
-        scheduler::Bounded::Reached(u)
-        | scheduler::Bounded::Held { units: u, .. }
-        | scheduler::Bounded::Ended(u) => u.saturating_add(donor_reserved),
-        scheduler::Bounded::Unkept { .. } => cur_donor,
+    let bounded = bound_region_tail(
+        inbox,
+        0,
+        (donor, donor_reserved, seg_units),
+        (cur_donor_segs, bound_segs),
+        TailWait::Immediate,
+    )?;
+    let (keep_donor_segs, new_donor_units, donor_resized) = match bounded {
+        TailBound::Reached { kept_segs, units } => (
+            kept_segs.max(MIN_DONOR_SEGS),
+            units.saturating_add(donor_reserved),
+            true,
+        ),
+        TailBound::Held {
+            kept_segs,
+            units,
+            resized,
+            ..
+        } => (
+            kept_segs.max(MIN_DONOR_SEGS),
+            units.saturating_add(donor_reserved),
+            resized,
+        ),
+        TailBound::Ended { units } => (cur_donor_segs, units.saturating_add(donor_reserved), false),
+        TailBound::Unkept { .. } => (cur_donor_segs, cur_donor, false),
     };
 
-    let keep_donor_segs = new_donor_units.div_ceil(seg_units).max(MIN_DONOR_SEGS);
     let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
-    let min_batch = if target_is_ro {
-        effective_want_segs.min(MIN_RO_MIGRATE_BATCH)
-    } else {
-        1
-    };
-    if freed_segs >= min_batch && ro_convert_via_release {
+    if freed_segs > 0 && ro_convert_via_release {
         // Full-pool `RwToRo` conversion: shrink `kv_rw`, release idle `Mutable` (`column = 3`)
         // tail segments back to GPU quota, then grow/grant/map real `Immutable` (`column = 0`)
         // segments for `kv_ro` so `BufferPool::mapped[(client, kv_ro)]` stays exact.
@@ -819,7 +817,7 @@ pub(crate) fn expand_arena(
             new_free,
             "converted idle Mutable segments into granted Immutable kv_ro segments"
         );
-    } else if freed_segs >= min_batch {
+    } else if freed_segs > 0 {
         let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
             Ok(migrated) => migrated,
             Err(error) => {
@@ -828,7 +826,8 @@ pub(crate) fn expand_arena(
                 if error.is_partial_unmap() {
                     return Err(error.into());
                 }
-                if new_donor_units != cur_donor
+                if donor_resized
+                    && new_donor_units != cur_donor
                     && let Err(restore_error) =
                         send_resize(donor, cur_donor.saturating_sub(donor_reserved))
                 {
@@ -844,7 +843,7 @@ pub(crate) fn expand_arena(
             }
         };
         let Some((new_ro, new_rw, new_free, _)) = migrated else {
-            if new_donor_units != cur_donor {
+            if donor_resized && new_donor_units != cur_donor {
                 send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
             }
             cancel_local(0, false);
@@ -897,9 +896,9 @@ pub(crate) fn expand_arena(
             "migrated physical segments across dual-arena frontier"
         );
     } else {
-        // Donor pages pinned (or freed fewer than `MIN_RO_MIGRATE_BATCH` for non-urgent `RwToRo`):
-        // restore any partial shrink on `donor` and mark `donor_pinned` until `DonorFreed`.
-        if new_donor_units != cur_donor {
+        // Donor pages pinned: restore any partial shrink on `donor` and mark `donor_pinned` until
+        // `DonorFreed`.
+        if donor_resized && new_donor_units != cur_donor {
             let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
         }
         cancel_local(0, true);
@@ -909,11 +908,487 @@ pub(crate) fn expand_arena(
             cur_donor,
             new_donor_units,
             freed_segs,
-            min_batch,
             "dual-arena frontier shift deferred on pinned donor tail; kept current bounds"
         );
     }
     Ok(())
+}
+
+/// Callback that submits a `Message::Bound` to a scheduler and awaits its [`scheduler::Bounded`]
+/// reply (optionally multiplexed with an event-driven cancellation channel).
+pub(in crate::process::updates) type AskBoundFn<'a> =
+    &'a dyn Fn(
+        &Sender<Message>,
+        usize,
+        u8,
+        u32,
+        Option<Instant>,
+        bool,
+    ) -> Result<Option<scheduler::Bounded>>;
+
+/// How [`bound_region_tail`] negotiates tail shrinkage with the scheduler.
+pub(in crate::process::updates) enum TailWait<'a> {
+    /// Immediate scheduler-driven shrink with zero empirical wait: inspects live `running_reach`
+    /// via `Message::InspectTail` and shrinks only the unpinned tail via `Message::Resize`.
+    Immediate,
+    /// Caller-governed `Message::Bound` wait (with explicit operator/watchdog deadline and
+    /// optional `Message::Demote` / yielding preemption).
+    Bound {
+        deadline: Option<Instant>,
+        yields: bool,
+        demote: bool,
+        ask_bound: AskBoundFn<'a>,
+    },
+}
+
+/// Outcome of asking a scheduler to shrink a region's tail to a target segment ceiling.
+pub(in crate::process::updates) enum TailBound {
+    /// The scheduler shrunk the region down to `kept_segs <= target_segs`.
+    Reached { kept_segs: u32, units: u32 },
+    /// Live requests or pinned blocks held the region above `target_segs`; `kept_segs` is the
+    /// achievable segment ceiling (`kept_segs <= current_segs`). `resized` indicates whether
+    /// `Message::Resize` actually ran on the region during this call.
+    Held {
+        kept_segs: u32,
+        units: u32,
+        reach: u32,
+        requests: usize,
+        resized: bool,
+    },
+    /// A drain, lift, or cancellation ended the bound before completion.
+    Ended { units: u32 },
+    /// A yielding bound could not offload running requests' pages to the host tier.
+    Unkept { requests: usize },
+}
+
+/// Shrinks `region`'s tail toward `target_segs` (from `current_segs`, with `seg_units` per
+/// segment and `reserved` leading reserved units), driven strictly by the scheduler's replies with
+/// zero hardcoded empirical deadlines.
+pub(in crate::process::updates) fn bound_region_tail(
+    inbox: &Sender<Message>,
+    scheduler: usize,
+    (region, reserved, seg_units): (u8, u32, u32),
+    (current_segs, target_segs): (u32, u32),
+    wait: TailWait<'_>,
+) -> Result<TailBound> {
+    if seg_units == 0 || target_segs >= current_segs {
+        let units = current_segs
+            .saturating_mul(seg_units)
+            .saturating_sub(reserved);
+        return Ok(TailBound::Reached {
+            kept_segs: current_segs,
+            units,
+        });
+    }
+    let target_units = target_segs
+        .saturating_mul(seg_units)
+        .saturating_sub(reserved);
+
+    match wait {
+        TailWait::Immediate => {
+            let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::InspectTail(region, target_units, inspect_tx))
+                .map_err(|_| stopped(scheduler))?;
+            let tail = inspect_rx.recv().map_err(|_| stopped(scheduler))?;
+            let pinned_segs = reserved
+                .saturating_add(tail.running_reach)
+                .div_ceil(seg_units);
+            let achievable_segs = target_segs.max(pinned_segs).min(current_segs);
+            if achievable_segs >= current_segs {
+                let current_units = current_segs
+                    .saturating_mul(seg_units)
+                    .saturating_sub(reserved);
+                return Ok(TailBound::Held {
+                    kept_segs: current_segs,
+                    units: current_units,
+                    reach: tail.reach,
+                    requests: tail.past_running,
+                    resized: false,
+                });
+            }
+
+            let achievable_units = achievable_segs
+                .saturating_mul(seg_units)
+                .saturating_sub(reserved);
+            let (resize_tx, resize_rx) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::Resize(region, achievable_units, resize_tx))
+                .map_err(|_| stopped(scheduler))?;
+            let mut reached = resize_rx.recv().map_err(|_| stopped(scheduler))?;
+            let kept_segs = reserved
+                .saturating_add(reached)
+                .div_ceil(seg_units)
+                .max(target_segs)
+                .min(current_segs);
+            // If a concurrent allocation pushed `reached` past `achievable_units`, the scheduler
+            // installed `hold_shrink(achievable_units)`. Align `Resize` back up to `kept_segs` so
+            // no dangling `hold_shrink` remains below the actually kept segment boundary.
+            if reached > achievable_units {
+                let aligned_units = kept_segs.saturating_mul(seg_units).saturating_sub(reserved);
+                let (align_tx, align_rx) = crossbeam_channel::bounded(1);
+                inbox
+                    .send(Message::Resize(region, aligned_units, align_tx))
+                    .map_err(|_| stopped(scheduler))?;
+                reached = align_rx.recv().map_err(|_| stopped(scheduler))?;
+            }
+            if kept_segs <= target_segs {
+                Ok(TailBound::Reached {
+                    kept_segs,
+                    units: reached,
+                })
+            } else {
+                Ok(TailBound::Held {
+                    kept_segs,
+                    units: reached,
+                    reach: tail.reach.max(reached),
+                    requests: tail.past_running,
+                    resized: true,
+                })
+            }
+        }
+        TailWait::Bound {
+            deadline,
+            yields,
+            demote,
+            ask_bound,
+        } => {
+            if demote {
+                let _ = ask(std::slice::from_ref(inbox), |reply| {
+                    Message::Demote(region, target_units, reply)
+                })?;
+            }
+            let outcome = ask_bound(inbox, scheduler, region, target_units, deadline, yields)?;
+            match outcome {
+                Some(scheduler::Bounded::Reached(units)) => {
+                    let kept_segs = reserved
+                        .saturating_add(units)
+                        .div_ceil(seg_units)
+                        .max(target_segs)
+                        .min(current_segs);
+                    Ok(TailBound::Reached { kept_segs, units })
+                }
+                None => Ok(TailBound::Reached {
+                    kept_segs: target_segs,
+                    units: target_units,
+                }),
+                Some(scheduler::Bounded::Held {
+                    units,
+                    reach,
+                    requests,
+                }) => {
+                    let kept_segs = reserved
+                        .saturating_add(reach)
+                        .div_ceil(seg_units)
+                        .max(target_segs)
+                        .min(current_segs);
+                    Ok(TailBound::Held {
+                        kept_segs,
+                        units,
+                        reach,
+                        requests,
+                        resized: false,
+                    })
+                }
+                Some(scheduler::Bounded::Ended(units)) => Ok(TailBound::Ended { units }),
+                Some(scheduler::Bounded::Unkept { requests }) => Ok(TailBound::Unkept { requests }),
+            }
+        }
+    }
+}
+
+/// Target region metadata passed to [`return_peer_borrowed_tail`].
+pub(in crate::process::updates) struct PeerReturnTarget<'a> {
+    pub(in crate::process::updates) index: usize,
+    pub(in crate::process::updates) region: u8,
+    pub(in crate::process::updates) reserved: u32,
+    pub(in crate::process::updates) unsegmented: bool,
+    pub(in crate::process::updates) name: &'a str,
+    pub(in crate::process::updates) scheduler: usize,
+    pub(in crate::process::updates) part_bytes: u64,
+    pub(in crate::process::updates) groups: &'a [GroupId],
+    pub(in crate::process::updates) info: DualLayout,
+}
+
+/// Caller policy controlling writable-peer protection, partial parking, and cancellation inside
+/// [`return_peer_borrowed_tail`].
+pub(in crate::process::updates) struct PeerReturnOptions<'a> {
+    /// Enforce `NoStarveWriteArena` (never bound writable `kv_rw` below live `running_reach`),
+    /// trying `try_rehome_unmapped_ro_tail` on segmented `kv_ro` before reporting `HeldWritable`.
+    pub(in crate::process::updates) protect_writable: bool,
+    /// When clearing buried `kv_ro` handles beneath writable `kv_rw`'s own handles, immediately
+    /// restore the parked `kv_rw`-owned handles via `map_free_segments` so decode keeps headroom.
+    pub(in crate::process::updates) restore_writable_headroom: bool,
+    /// When the bound ends as `Held` above `target_peer_segs`, park any already-unpinned suffix
+    /// above `kept_segs` if safe (`peer_retained || kept_segs <= target_peer_segs`).
+    pub(in crate::process::updates) allow_partial_park: bool,
+    /// Optional cancellation predicate polled around scheduler round-trips.
+    pub(in crate::process::updates) is_cancelled: &'a dyn Fn() -> bool,
+    /// Scheduler wait strategy ([`TailWait::Immediate`] or [`TailWait::Bound`]).
+    pub(in crate::process::updates) wait: TailWait<'a>,
+}
+
+/// Outcome of the single shared dual-arena peer-borrowed tail return operation
+/// ([`return_peer_borrowed_tail`]).
+pub(in crate::process::updates) enum PeerTailReturn {
+    /// All peer-borrowed handles have been returned (`layout.peer_borrowed == 0`).
+    Ready {
+        layout: DualLayout,
+        peer_scheduler: usize,
+        parked: u32,
+        restored_peer_owned: u32,
+    },
+    /// Under `NoStarveWriteArena`, segmented `kv_ro` withdrew its already-unmapped tail from
+    /// `from` and rehomed the borrowed handles to `Mutable` (`layout.peer_borrowed == 0`).
+    Rehomed { from: usize, layout: DualLayout },
+    /// Writable peer (`kv_rw`) holds borrowed handles at or below `running_reach`; not bounded.
+    HeldWritable {
+        running_reach: u32,
+        target_units: u32,
+    },
+    /// Peer still holds borrowed handles past `target_peer_segs` (`layout` reflects any partial
+    /// parking already completed).
+    Held {
+        layout: DualLayout,
+        peer_scheduler: usize,
+        peer_retained: bool,
+        parked: u32,
+        units: u32,
+        reach: u32,
+        requests: usize,
+    },
+    /// A drain, lift, or cancellation ended the peer bound before completion.
+    Ended { units: u32 },
+    /// A yielding bound could not offload peer requests' pages to the host tier.
+    Unkept { requests: usize },
+    /// Cancelled via `options.is_cancelled`.
+    Cancelled,
+}
+
+/// Single shared operation for returning handles owned by `target.region` that are currently
+/// borrowed by its opposite dual-arena subregion (`target.info.peer_region`).
+///
+/// Unifies all dual-arena peer-return paths (`lifecycle::release`, `operations::shrink_for_limits`,
+/// and `operations::reclaim::return_peer_borrowed_segments`) behind [`bound_region_tail`].
+pub(in crate::process::updates) fn return_peer_borrowed_tail(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    target: &PeerReturnTarget<'_>,
+    options: PeerReturnOptions<'_>,
+) -> Result<PeerTailReturn> {
+    if (options.is_cancelled)() {
+        return Ok(PeerTailReturn::Cancelled);
+    }
+    let mut info = target.info;
+    if info.peer_borrowed == 0 || info.seg_units == 0 {
+        return Ok(PeerTailReturn::Ready {
+            layout: info,
+            peer_scheduler: target.scheduler,
+            parked: 0,
+            restored_peer_owned: 0,
+        });
+    }
+
+    let (peer_scheduler, peer_reserved, peer_part_bytes, peer_retained) = {
+        let (open, opened) = session(head)?;
+        let peer_sched = scheduler_of(&open, &opened, info.peer_region).unwrap_or(target.scheduler);
+        let dual_mutable = dual_mutable_regions(&open);
+        let peer_idx = opened
+            .regions
+            .iter()
+            .position(|&(num, _)| num == info.peer_region);
+        let (peer_res, peer_part) = peer_idx
+            .and_then(|idx| open.regions.get(idx))
+            .map_or((0, target.part_bytes), |region| {
+                (region.reserved, region.part_bytes)
+            });
+        let peer_ret = peer_idx.map_or(target.unsegmented, |idx| !dual_mutable.contains(&idx));
+        (peer_sched, peer_res, peer_part.max(1), peer_ret)
+    };
+    let peer_inbox = schedulers
+        .get(peer_scheduler)
+        .ok_or_else(|| stopped(peer_scheduler))?;
+    let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
+    let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
+    if park_count == 0 {
+        return Ok(PeerTailReturn::Ready {
+            layout: info,
+            peer_scheduler,
+            parked: 0,
+            restored_peer_owned: 0,
+        });
+    }
+    let target_peer_units = target_peer_segs
+        .saturating_mul(info.seg_units)
+        .saturating_sub(peer_reserved);
+
+    if (options.is_cancelled)() {
+        return Ok(PeerTailReturn::Cancelled);
+    }
+
+    if options.protect_writable {
+        let peer_tail = ask(std::slice::from_ref(peer_inbox), |reply| {
+            Message::InspectTail(info.peer_region, target_peer_units, reply)
+        })?
+        .into_iter()
+        .next();
+        if (options.is_cancelled)() {
+            return Ok(PeerTailReturn::Cancelled);
+        }
+        if let Some(ref tail) = peer_tail {
+            let peer_running_reach_bytes =
+                u64::from(tail.running_reach).saturating_mul(peer_part_bytes);
+            let target_peer_bytes = u64::from(target_peer_units).saturating_mul(peer_part_bytes);
+            if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                peer_retained,
+                false,
+                peer_running_reach_bytes,
+                target_peer_bytes,
+            ) {
+                if !target.unsegmented
+                    && let Some((from, updated)) = try_rehome_unmapped_ro_tail(
+                        head,
+                        binding,
+                        schedulers.get(target.scheduler),
+                        target.name,
+                        (target.index, target.region, target.reserved),
+                        target.groups,
+                        &info,
+                    )?
+                {
+                    info = updated;
+                    if info.peer_borrowed == 0 {
+                        return Ok(PeerTailReturn::Rehomed { from, layout: info });
+                    }
+                }
+                return Ok(PeerTailReturn::HeldWritable {
+                    running_reach: tail.running_reach,
+                    target_units: target_peer_units,
+                });
+            }
+        }
+    }
+
+    let outcome = bound_region_tail(
+        peer_inbox,
+        peer_scheduler,
+        (info.peer_region, peer_reserved, info.seg_units),
+        (info.peer_mapped, target_peer_segs),
+        options.wait,
+    )?;
+    if (options.is_cancelled)() {
+        return Ok(PeerTailReturn::Cancelled);
+    }
+
+    match outcome {
+        TailBound::Reached { .. } => {
+            binding.park_dual_segments(target.groups, info.peer_region, park_count)?;
+            let mut updated = binding
+                .dual_layout(target.groups, target.region)?
+                .unwrap_or(info);
+            let mut restored_peer_owned = 0_u32;
+            if options.restore_writable_headroom && !peer_retained && updated.peer_borrowed == 0 {
+                let extra_peer_owned = park_count.saturating_sub(info.peer_borrowed);
+                let restore_segs = extra_peer_owned.min(updated.peer_parked_owned);
+                if restore_segs > 0
+                    && let Some((new_ro, new_rw, _, _)) =
+                        binding.map_free_segments(target.groups, info.peer_region, restore_segs)?
+                {
+                    restored_peer_owned = restore_segs;
+                    binding.place_peers(head, Some(target.groups))?;
+                    let restored_units = (if target.unsegmented { new_ro } else { new_rw })
+                        .saturating_sub(peer_reserved);
+                    let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
+                        Message::Resize(info.peer_region, restored_units, reply)
+                    })?;
+                    updated = binding
+                        .dual_layout(target.groups, target.region)?
+                        .unwrap_or(updated);
+                }
+            }
+            if restored_peer_owned == 0 {
+                binding.place_peers(head, Some(target.groups))?;
+            }
+            if updated.peer_borrowed > 0 {
+                Ok(PeerTailReturn::Held {
+                    layout: updated,
+                    peer_scheduler,
+                    peer_retained,
+                    parked: park_count,
+                    units: target_peer_units,
+                    reach: target_peer_units,
+                    requests: 0,
+                })
+            } else {
+                Ok(PeerTailReturn::Ready {
+                    layout: updated,
+                    peer_scheduler,
+                    parked: park_count,
+                    restored_peer_owned,
+                })
+            }
+        }
+        TailBound::Held {
+            kept_segs,
+            units,
+            reach,
+            requests,
+            resized,
+        } => {
+            let mut parked = 0_u32;
+            if options.allow_partial_park
+                && kept_segs < info.peer_mapped
+                && (peer_retained || kept_segs <= target_peer_segs)
+            {
+                let partial_kept = kept_segs
+                    .saturating_mul(info.seg_units)
+                    .saturating_sub(peer_reserved);
+                let actual_units = if !resized && units > partial_kept {
+                    ask(std::slice::from_ref(peer_inbox), |reply| {
+                        Message::Resize(info.peer_region, partial_kept, reply)
+                    })?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(units)
+                } else {
+                    units
+                };
+                let actual_segs = peer_reserved
+                    .saturating_add(actual_units.max(partial_kept))
+                    .div_ceil(info.seg_units)
+                    .max(target_peer_segs);
+                let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
+                if parkable > 0 && !(options.is_cancelled)() {
+                    binding.park_dual_segments(target.groups, info.peer_region, parkable)?;
+                    binding.place_peers(head, Some(target.groups))?;
+                    parked = parkable;
+                    if let Some(updated) = binding.dual_layout(target.groups, target.region)? {
+                        info = updated;
+                        if info.peer_borrowed == 0 {
+                            return Ok(PeerTailReturn::Ready {
+                                layout: info,
+                                peer_scheduler,
+                                parked,
+                                restored_peer_owned: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(PeerTailReturn::Held {
+                layout: info,
+                peer_scheduler,
+                peer_retained,
+                parked,
+                units,
+                reach,
+                requests,
+            })
+        }
+        TailBound::Ended { units } => Ok(PeerTailReturn::Ended { units }),
+        TailBound::Unkept { requests } => Ok(PeerTailReturn::Unkept { requests }),
+    }
 }
 
 /// Under `ExpandSingleSession` (`sessions <= 1`), shrinks `kv_ro` to `info.mapped`, withdraws the
@@ -1598,6 +2073,8 @@ mod tests {
     /// `has_partial_unmap(&err) == true` so `EpochLoop` fails the engine immediately.
     #[test]
     fn expand_arena_partial_unmap_skips_donor_restore_and_surfaces_fatal_error() {
+        use crate::scheduler::TailState;
+
         const SEG_UNITS: u32 = 8;
         const MAX_SEGS: u32 = 4;
         const UNIT_BYTES: u64 = 1024;
@@ -1762,8 +2239,6 @@ mod tests {
             vec![(vec![G0], Arc::clone(&remote))],
         );
         let (tx, rx) = crossbeam_channel::unbounded();
-        let bounds = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
-        let bounds_bg = Arc::clone(&bounds);
         let resizes = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
         let resizes_bg = Arc::clone(&resizes);
         let cancels = Arc::new(AtomicU32::new(0));
@@ -1771,9 +2246,17 @@ mod tests {
         let scheduler_thread = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    Message::Bound(region, units, _deadline, _demote, reply) => {
-                        bounds_bg.lock().unwrap().push((region, units));
-                        let _ = reply.send(crate::scheduler::Bounded::Reached(units));
+                    Message::InspectTail(_region, _target, reply) => {
+                        let _ = reply.send(TailState {
+                            reach: 3 * SEG_UNITS - 1,
+                            running_reach: 0,
+                            past_unowned: 1,
+                            past_running: 0,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
                     }
                     Message::Resize(region, units, reply) => {
                         resizes_bg.lock().unwrap().push((region, units));
@@ -1796,16 +2279,14 @@ mod tests {
             crate::error::has_partial_unmap(&err),
             "peer fatal partial unmap must preserve has_partial_unmap(&err): {err:#}"
         );
-        // Donor was shrunk via `Bound` before migration; NEVER restored via `Resize` after
+        // Donor was shrunk via `TailWait::Immediate` (`InspectTail` + `Resize(2*SEG_UNITS - 1)`)
+        // before migration, and NEVER restored via a second `Resize(3*SEG_UNITS - 1)` after
         // partial VMM unmap divergence!
         assert_eq!(
-            *bounds.lock().unwrap(),
+            *resizes.lock().unwrap(),
             vec![(ro_num, 2 * SEG_UNITS - 1)],
-            "donor must be bounded down before migration"
-        );
-        assert!(
-            resizes.lock().unwrap().is_empty(),
-            "donor resize must NOT be restored after partial VMM unmap divergence: {:?}",
+            "donor resize must ONLY shrink before migration and NEVER restore after partial VMM \
+             unmap divergence: {:?}",
             *resizes.lock().unwrap()
         );
         assert_eq!(
@@ -1819,5 +2300,165 @@ mod tests {
         peer_thread.join().unwrap();
         drop(head);
         drop(server);
+    }
+
+    #[test]
+    fn bound_region_tail_immediate_shrinks_unpinned_tail_without_timeout_and_returns_held_when_pinned()
+     {
+        use super::{TailBound, TailWait, bound_region_tail};
+        use crate::scheduler::TailState;
+
+        let seg_units = 16u32;
+        let reserved = 1u32;
+
+        // Case 1: `running_reach` pins the top segment (segment 4, units 64..79) -> must return
+        // `TailBound::Held { resized: false }` immediately after `InspectTail` with zero `Resize`
+        // or `Bound` messages and zero timer wait.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sched = std::thread::spawn(move || {
+            let mut saw_resize_or_bound = false;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::InspectTail(region, _target, reply) => {
+                        assert_eq!(region, 1);
+                        let _ = reply.send(TailState {
+                            reach: 70,
+                            running_reach: 70,
+                            past_unowned: 0,
+                            past_running: 1,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Resize(..) | Message::Bound(..) => {
+                        saw_resize_or_bound = true;
+                    }
+                    _ => {}
+                }
+            }
+            saw_resize_or_bound
+        });
+        let started = std::time::Instant::now();
+        let outcome = bound_region_tail(
+            &tx,
+            0,
+            (1, reserved, seg_units),
+            (5, 2),
+            TailWait::Immediate,
+        )
+        .expect("immediate pinned tail bound");
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+        assert!(matches!(
+            outcome,
+            TailBound::Held {
+                kept_segs: 5,
+                requests: 1,
+                resized: false,
+                ..
+            }
+        ));
+        drop(tx);
+        assert!(
+            !sched.join().unwrap(),
+            "fully pinned tail must not send Message::Resize or Message::Bound"
+        );
+
+        // Case 2: unpinned tail (`running_reach == 20` -> segment 2) shrinks cleanly via `Resize`
+        // down to target 2 segments (`2 * 16 - 1 = 31` usable units) -> `TailBound::Reached`.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sched = std::thread::spawn(move || {
+            let mut resizes = Vec::new();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::InspectTail(1, _, reply) => {
+                        let _ = reply.send(TailState {
+                            reach: 70,
+                            running_reach: 20,
+                            past_unowned: 5,
+                            past_running: 0,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Resize(1, units, reply) => {
+                        resizes.push(units);
+                        let _ = reply.send(units);
+                    }
+                    other => panic!("unexpected scheduler message: {other:?}"),
+                }
+            }
+            resizes
+        });
+        let outcome = bound_region_tail(
+            &tx,
+            0,
+            (1, reserved, seg_units),
+            (5, 2),
+            TailWait::Immediate,
+        )
+        .expect("immediate unpinned tail bound");
+        assert!(matches!(
+            outcome,
+            TailBound::Reached {
+                kept_segs: 2,
+                units: 31
+            }
+        ));
+        drop(tx);
+        assert_eq!(sched.join().unwrap(), vec![31]);
+
+        // Case 3: concurrent allocation pushes `Resize` result past `achievable_units` (31 -> 50,
+        // segment 4): `bound_region_tail` must send a second aligning `Resize(4 * 16 - 1 = 63)` so
+        // no `hold_shrink` stays dangling below segment 4, and report `Held { kept_segs: 4 }`.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sched = std::thread::spawn(move || {
+            let mut resizes = Vec::new();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::InspectTail(1, _, reply) => {
+                        let _ = reply.send(TailState {
+                            reach: 70,
+                            running_reach: 20,
+                            past_unowned: 3,
+                            past_running: 0,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Resize(1, units, reply) => {
+                        resizes.push(units);
+                        let answered = if resizes.len() == 1 { 50 } else { units };
+                        let _ = reply.send(answered);
+                    }
+                    other => panic!("unexpected scheduler message: {other:?}"),
+                }
+            }
+            resizes
+        });
+        let outcome = bound_region_tail(
+            &tx,
+            0,
+            (1, reserved, seg_units),
+            (5, 2),
+            TailWait::Immediate,
+        )
+        .expect("immediate contested tail bound");
+        assert!(matches!(
+            outcome,
+            TailBound::Held {
+                kept_segs: 4,
+                units: 63,
+                resized: true,
+                ..
+            }
+        ));
+        drop(tx);
+        assert_eq!(sched.join().unwrap(), vec![31, 63]);
     }
 }

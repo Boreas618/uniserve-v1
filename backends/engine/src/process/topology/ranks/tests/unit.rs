@@ -524,3 +524,218 @@ mod fabric_layout_digest_unit {
         }
     }
 }
+
+mod communicator_consensus_unit {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::super::blocks::Collective;
+    use crate::parallel::HostGroup;
+    use crate::process::topology::ranks::load::{
+        CommunicatorOps, agree_host_step, communicator_over_with,
+    };
+
+    fn make_collective(size: usize, rank: usize) -> Collective {
+        Collective {
+            groups: vec![(0..size).collect()],
+            member: Some((0, rank)),
+        }
+    }
+
+    #[test]
+    fn agree_host_step_aborts_all_ranks_when_one_rank_fails_before_collective() {
+        let members = HostGroup::local(4).unwrap();
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    scope.spawn(move || {
+                        let local = if host.rank() == 3 {
+                            Err(anyhow::anyhow!("rank 3 storage connect failed"))
+                        } else {
+                            Ok(host.rank())
+                        };
+                        agree_host_step(&host, local, "initializing rank storage")
+                            .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (rank, outcome) in outcomes.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort cleanly when rank 3 fails");
+            if rank == 3 {
+                assert!(err.contains("rank 3 storage connect failed"), "{err}");
+            } else {
+                assert!(err.contains("peer rank(s) [3]"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn communicator_over_with_aborts_all_ranks_without_hang_on_single_rank_local_failures() {
+        // Case 1: single rank fails pre-collective liveness check -> all 4 ranks abort together.
+        let members = HostGroup::local(4).unwrap();
+        let res1: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let check_alive = || {
+                            if host.rank() == 1 {
+                                anyhow::bail!("rank 1 slot cancelled");
+                            }
+                            Ok(())
+                        };
+                        let new_uid = || Ok(platform::UniqueId([7u8; 128]));
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            Ok::<usize, platform::Error>(host.rank())
+                        };
+                        let abort_comm = |_: usize| {};
+                        let req_reclaim = |_: usize, _: u64| Ok(true);
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [1u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (rank, outcome) in res1.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort when rank 1 fails check_alive");
+            if rank == 1 {
+                assert!(err.contains("rank 1 slot cancelled"), "{err}");
+            } else {
+                assert!(err.contains("peer rank"), "{err}");
+            }
+        }
+
+        // Case 2: root rank 0 fails `UniqueId::new()` -> broadcast empty sentinel wakes all peers.
+        let members = HostGroup::local(4).unwrap();
+        let res2: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let check_alive = || Ok(());
+                        let new_uid = || {
+                            Err(platform::Error::InvalidArgument(
+                                "ncclGetUniqueId failed on root".into(),
+                            ))
+                        };
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            Ok::<usize, platform::Error>(host.rank())
+                        };
+                        let abort_comm = |_: usize| {};
+                        let req_reclaim = |_: usize, _: u64| Ok(true);
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [2u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (rank, outcome) in res2.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort when root UniqueId::new fails");
+            if rank == 0 {
+                assert!(err.contains("ncclGetUniqueId failed on root"), "{err}");
+            } else {
+                assert!(err.contains("root rank 0 failed"), "{err}");
+            }
+        }
+
+        // Case 3: rank 2 hits OOM during init and its `request_reclaim` returns `Err` ->
+        // consensus all-gather wakes all peers without hanging and preserves rank 2's error.
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let members = HostGroup::local(4).unwrap();
+        let res3: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    let aborted = Arc::clone(&aborted);
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let check_alive = || Ok(());
+                        let new_uid = || Ok(platform::UniqueId([9u8; 128]));
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            if host.rank() == 2 {
+                                Err(platform::Error::Driver {
+                                    call: "ncclCommInitRank",
+                                    code: 2,
+                                    name: "CUDA_ERROR_OUT_OF_MEMORY",
+                                    message: "simulated nccl oom",
+                                })
+                            } else {
+                                Ok::<usize, platform::Error>(host.rank())
+                            }
+                        };
+                        let abort_comm = |_: usize| {
+                            aborted.fetch_add(1, Ordering::Relaxed);
+                        };
+                        let req_reclaim =
+                            |_: usize, _: u64| anyhow::bail!("rank 2 reclaim channel broken");
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [3u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            aborted.load(Ordering::Relaxed),
+            3,
+            "all 3 succeeded ranks must abort their partial communicators before reclaim"
+        );
+        for (rank, outcome) in res3.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort when rank 2 reclaim errors");
+            if rank == 2 {
+                assert!(err.contains("rank 2 reclaim channel broken"), "{err}");
+            } else {
+                assert!(err.contains("peer GPU reclaim failed"), "{err}");
+            }
+        }
+    }
+}

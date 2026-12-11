@@ -324,12 +324,10 @@ fn cross_layout_seed_units(units: u32, least: u32, first: u32, unit_bytes: u64, 
         .div_ceil(per_segment)
         .max(1)
         .saturating_mul(per_segment);
-    // In dual-arena mode `initial_dual_targets` caps `rw` by `balanced_dual_rw(target_total)`, so
-    // seeding `2 * min_rw` ensures `MutableArena` (`rw`) still receives at least `min_rw` writable
-    // units alongside an equal `ImmutableArena` (`ro`) prefix (e.g., `1 ro + 1 rw = 2` when
-    // `least = 1`).
+    // In dual-arena mode only 1 segment (`per_segment` units) is reserved for `ImmutableArena`'s
+    // padding unit 0 alongside `min_rw` writable units (no hardcoded 50% split cap).
     let seed = if dual {
-        min_rw.saturating_mul(2)
+        min_rw.saturating_add(per_segment)
     } else {
         min_rw
     };
@@ -338,7 +336,8 @@ fn cross_layout_seed_units(units: u32, least: u32, first: u32, unit_bytes: u64, 
 
 /// Computes initial `(target_ro, target_rw)` unit counts for a dual-arena (`ro_spec.is_some()`)
 /// rank in [`open_rank`], using the layout-derived working-set `warm_rw` units for
-/// `MutableArena` (`kv_rw`).
+/// `MutableArena` (`kv_rw`), bounded only by the physical 1-segment `ImmutableArena` padding
+/// reservation (`max_dual_rw_segments`, zero fixed-ratio split cap).
 fn initial_dual_targets(
     units: u32,
     least: u32,
@@ -351,8 +350,15 @@ fn initial_dual_targets(
     let per_segment = crate::storage::pool::segments::segment_units(unit_bytes, unit_bytes)
         .unwrap_or(1)
         .max(1);
-    let balanced_cap = crate::storage::pool::balanced_dual_rw(units);
-    let warm_rw = warm_rw.min(balanced_cap).max(u32::from(units > 0));
+    let max_rw_units = |total_units: u32| -> u32 {
+        let segs = total_units / per_segment;
+        if segs > 0 {
+            crate::storage::pool::max_dual_rw_segments(segs).saturating_mul(per_segment)
+        } else {
+            total_units
+        }
+    };
+    let warm_rw = warm_rw.min(max_rw_units(units)).max(u32::from(units > 0));
     let min_rw = least
         .div_ceil(per_segment)
         .max(1)
@@ -371,7 +377,7 @@ fn initial_dual_targets(
             return (0, 0);
         }
         let rw = warm_rw
-            .min(crate::storage::pool::balanced_dual_rw(target_total))
+            .min(max_rw_units(target_total))
             .max(min_rw.min(target_total))
             .min(target_total);
         (target_total.saturating_sub(rw), rw)
@@ -1822,10 +1828,16 @@ mod tests {
         const SLAB_16M: u64 = 16 << 20;
 
         // Cold start (`coexisting = false`, `replaces = false`, `existing_ro = 0`): allocates
-        // `warm_rw` up to `balanced_dual_rw(first)` into `rw` and the rest into `ro`.
+        // `warm_rw` bounded only by `max_dual_rw_segments(first)` into `rw` and the rest into `ro`
+        // (no artificial 50% ceiling: e.g. heavy recurrent `warm_rw = 50` on `first = 63` gets all
+        // 50 writable segments beside 13 RO segments).
         assert_eq!(
             initial_dual_targets(805, 1, 63, 31, SLAB_128M, 0, (false, false, false)),
             (32, 31)
+        );
+        assert_eq!(
+            initial_dual_targets(805, 1, 63, 50, SLAB_128M, 0, (false, false, false)),
+            (13, 50)
         );
         // Cold start with a lean layout working set (`warm_rw = 17 < first / 2 = 31`): avoids
         // over-allocating idle `kv_rw` segments and routes remaining initial units into `kv_ro`.
@@ -1842,11 +1854,11 @@ mod tests {
             (1, 1)
         );
 
-        // Smaller slab granularity where `least = 4` units: seeds `4 ro + 4 rw = 8` segments so
-        // warm-up and initial live state keep `rw >= least` under the 1:1 bisection invariant.
+        // Smaller slab granularity where `least = 4` units: seeds only `1 ro + 4 rw = 5` segments
+        // (reserving 1 RO padding segment without hoarding an equal 50% RO mirror).
         assert_eq!(
             initial_dual_targets(400, 4, 63, 17, SLAB_16M, 0, (false, false, true)),
-            (4, 4)
+            (1, 4)
         );
 
         // Tiny 1-unit arena stays within `units` (`ro = 0, rw = 1`).

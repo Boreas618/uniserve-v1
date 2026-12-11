@@ -1123,3 +1123,372 @@ fn cross_host_and_rollback_errors_preserve_fatal_partial_unmap_over_non_fatal() 
         },
     );
 }
+
+/// A peer link that can return either `Operated` or `Error` responses per operation.
+fn peer_fallible(
+    rank: u32,
+    held: Vec<GroupId>,
+    response: impl Fn(&DataOperation) -> std::result::Result<OperatedReply, String> + Send + 'static,
+) -> Peer {
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let thread = std::thread::spawn(move || {
+        let mut channel = register(&address, rank, 1, LONG).unwrap();
+        let mut operated = Vec::new();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = response(&operation);
+                    operated.push(operation);
+                    let response = match reply {
+                        Ok(reply) => MainProcessResponse::Operated { reply },
+                        Err(message) => MainProcessResponse::Error {
+                            error: crate::executor::messages::MainProcessResponseError {
+                                message,
+                                code: None,
+                                fatal: false,
+                                phase: None,
+                                route: None,
+                            },
+                            requests: Vec::new(),
+                            ended: 0,
+                        },
+                    };
+                    channel.deliver(&FromPeer { id, response }).unwrap();
+                }
+                MainProcessRequest::Close => return operated,
+                other => panic!("the scheduler node sent {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(accepted, channel, liveness).unwrap();
+    ((held, remote), thread)
+}
+
+#[test]
+fn suspend_and_restore_graphs_roll_back_succeeded_peers_and_preserve_flag_on_split_failure() {
+    // 1. `suspend_graphs`: Peer 1 succeeds, Peer 2 fails -> Peer 1 must automatically receive
+    //    `RestoreGraphs`, and local `graphs.suspended` must remain `false`.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GroupId(0)], |op| match op {
+                DataOperation::SuspendGraphs | DataOperation::RestoreGraphs => {
+                    Ok(OperatedReply::Unit)
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![GroupId(0)], |op| match op {
+                DataOperation::SuspendGraphs => Err("peer 2 suspend failed".to_owned()),
+                other => panic!("peer 2 failed suspend and must not receive undo: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.suspend_graphs().unwrap_err();
+            assert!(err.to_string().contains("peer 2 suspend failed"), "{err}");
+            assert!(
+                !binding.graphs_suspended.load(Ordering::Acquire),
+                "local suspended flag must remain false after split suspend failure"
+            );
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![DataOperation::SuspendGraphs, DataOperation::RestoreGraphs],
+        "succeeded peer 1 must be rolled back via RestoreGraphs"
+    );
+    assert_eq!(operated[1], vec![DataOperation::SuspendGraphs]);
+
+    // 2. `restore_graphs`: Peer 1 succeeds, Peer 2 fails -> Peer 1 must automatically receive
+    //    `SuspendGraphs`, and local `graphs.suspended` + `derived_stale` must stay restored to
+    //    their pre-call values.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GroupId(0)], |op| match op {
+                DataOperation::RestoreGraphs | DataOperation::SuspendGraphs => {
+                    Ok(OperatedReply::Unit)
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![GroupId(0)], |op| match op {
+                DataOperation::RestoreGraphs => Err("peer 2 restore failed".to_owned()),
+                other => panic!("peer 2 failed restore and must not receive undo: {other:?}"),
+            }),
+        ],
+        |binding| {
+            binding.graphs_suspended.store(true, Ordering::Release);
+            binding.derived_stale.store(true, Ordering::Release);
+            let err = binding.restore_graphs().unwrap_err();
+            assert!(err.to_string().contains("peer 2 restore failed"), "{err}");
+            assert!(
+                binding.graphs_suspended.load(Ordering::Acquire),
+                "local suspended flag must roll back to true on split restore failure"
+            );
+            assert!(
+                binding.derived_stale.load(Ordering::Acquire),
+                "derived_stale flag must roll back to true on split restore failure"
+            );
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![DataOperation::RestoreGraphs, DataOperation::SuspendGraphs],
+        "succeeded peer 1 must be rolled back via SuspendGraphs"
+    );
+    assert_eq!(operated[1], vec![DataOperation::RestoreGraphs]);
+}
+
+#[test]
+fn map_free_and_park_dual_segments_roll_back_succeeded_peers_on_split_failure_or_disagreement() {
+    const G0: GroupId = GroupId(0);
+
+    // 1. `map_free_segments`: Peer 1 maps 2 segments, Peer 2 fails -> Peer 1 rolled back via
+    //    `ParkDualSegments { count: 2 }`.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                    pool: Some((64, 32, 0, 16)),
+                    mapped: 2,
+                }),
+                DataOperation::ParkDualSegments { .. } => {
+                    Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.map_free_segments(&[G0], 0, 2).unwrap_err();
+            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![
+            DataOperation::MapFreeSegments {
+                groups: vec![G0],
+                region: 0,
+                count: 2,
+            },
+            DataOperation::ParkDualSegments {
+                groups: vec![G0],
+                region: 0,
+                count: 2,
+            },
+        ]
+    );
+
+    // 2. `map_free_segments`: Peer 1 and Peer 2 both return `Ok` with disagreeing pool states ->
+    //    BOTH peers rolled back via `ParkDualSegments` for their exact mapped count.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                    pool: Some((64, 32, 0, 16)),
+                    mapped: 2,
+                }),
+                DataOperation::ParkDualSegments { .. } => {
+                    Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                    pool: Some((48, 48, 0, 16)),
+                    mapped: 2,
+                }),
+                DataOperation::ParkDualSegments { .. } => {
+                    Ok(OperatedReply::DualPool(Some((48, 16, 32, 16))))
+                }
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.map_free_segments(&[G0], 0, 2).unwrap_err();
+            assert!(err.to_string().contains("hosts disagree"), "{err}");
+        },
+    );
+    assert_eq!(operated[0].len(), 2);
+    assert_eq!(operated[1].len(), 2);
+    assert!(matches!(
+        operated[0][1],
+        DataOperation::ParkDualSegments { count: 2, .. }
+    ));
+    assert!(matches!(
+        operated[1][1],
+        DataOperation::ParkDualSegments { count: 2, .. }
+    ));
+
+    // 3. `map_free_segments` with `free_held == 0` (`mapped: 0`): Peer 1 maps 0, Peer 2 fails ->
+    //    Peer 1 MUST NOT receive any `ParkDualSegments` (must never park active segments).
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                    pool: Some((64, 32, 0, 16)),
+                    mapped: 0,
+                }),
+                other => panic!("peer 1 with mapped=0 must not be rolled back: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.map_free_segments(&[G0], 0, 3).unwrap_err();
+            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![DataOperation::MapFreeSegments {
+            groups: vec![G0],
+            region: 0,
+            count: 3,
+        }]
+    );
+
+    // 4. `map_free_segments` with `free_held == 1 < count == 3` (`mapped: 1`): Peer 2 fails ->
+    //    Peer 1 rolls back ONLY `count: 1`, never `count: 3`.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                    pool: Some((64, 48, 0, 16)),
+                    mapped: 1,
+                }),
+                DataOperation::ParkDualSegments { count: 1, .. } => {
+                    Ok(OperatedReply::DualPool(Some((64, 32, 16, 16))))
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.map_free_segments(&[G0], 0, 3).unwrap_err();
+            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![
+            DataOperation::MapFreeSegments {
+                groups: vec![G0],
+                region: 0,
+                count: 3,
+            },
+            DataOperation::ParkDualSegments {
+                groups: vec![G0],
+                region: 0,
+                count: 1,
+            },
+        ]
+    );
+
+    // 5. `park_dual_segments`: Peer 1 succeeds, Peer 2 fails -> Peer 1 rolled back via exact
+    //    `UnparkDualSegments` (NOT owner-first `MapFreeSegments`).
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], |op| match op {
+                DataOperation::ParkDualSegments { .. } => {
+                    Ok(OperatedReply::DualPool(Some((32, 32, 32, 16))))
+                }
+                DataOperation::UnparkDualSegments { .. } => {
+                    Ok(OperatedReply::DualPool(Some((64, 32, 0, 16))))
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::ParkDualSegments { .. } => Err("peer 2 park failed".to_owned()),
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.park_dual_segments(&[G0], 1, 2).unwrap_err();
+            assert!(err.to_string().contains("peer 2 park failed"), "{err}");
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![
+            DataOperation::ParkDualSegments {
+                groups: vec![G0],
+                region: 1,
+                count: 2,
+            },
+            DataOperation::UnparkDualSegments {
+                groups: vec![G0],
+                region: 1,
+                count: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn set_fractions_first_call_rolls_back_succeeded_peer_on_split_failure() {
+    use std::collections::BTreeMap;
+
+    const G0: GroupId = GroupId(0);
+    let initial_peer1 = BTreeMap::from([(1u32, 0.70_f64)]);
+    let requested = BTreeMap::from([(1u32, 0.45_f64), (2u32, 0.45_f64)]);
+
+    // On the very first `set_fractions` call of an epoch (no prior cluster cache), Peer 1
+    // succeeds and reports its authoritative pre-update fractions `{1: 0.70}` while Peer 2 fails:
+    // Peer 1 MUST receive an immediate rollback `SetFractions({1: 0.70})`.
+    let initial_for_peer1 = initial_peer1.clone();
+    let peer1_calls = std::sync::atomic::AtomicUsize::new(0);
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![G0], move |op| match op {
+                DataOperation::SetFractions { .. } => {
+                    if peer1_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Ok(OperatedReply::PreviousFractions(initial_for_peer1.clone()))
+                    } else {
+                        Ok(OperatedReply::PreviousFractions(BTreeMap::from([(
+                            1u32, 0.45_f64,
+                        )])))
+                    }
+                }
+                other => panic!("unexpected op on peer 1: {other:?}"),
+            }),
+            peer_fallible(2, vec![G0], |op| match op {
+                DataOperation::SetFractions { .. } => {
+                    Err("peer 2 quota reservation refused".to_owned())
+                }
+                other => panic!("unexpected op on peer 2: {other:?}"),
+            }),
+        ],
+        |binding| {
+            let err = binding.set_fractions(&requested).unwrap_err();
+            assert!(
+                err.to_string().contains("peer 2 quota reservation refused"),
+                "{err}"
+            );
+        },
+    );
+    assert_eq!(
+        operated[0],
+        vec![
+            DataOperation::SetFractions {
+                fractions: requested,
+            },
+            DataOperation::SetFractions {
+                fractions: initial_peer1,
+            },
+        ]
+    );
+}

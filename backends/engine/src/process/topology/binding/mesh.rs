@@ -58,6 +58,139 @@ impl PeerMesh {
             .collect()
     }
 
+    /// Runs `peer_op.0` on every peer matching `groups` concurrently with `local` on this process.
+    ///
+    /// If sending to any peer fails, `local` fails, any peer returns an error, or `validate` fails,
+    /// invokes `undo.0` (when `local` succeeded) and sends `undo.1` to every peer that succeeded,
+    /// awaiting all undo replies before returning the primary failure.
+    pub(super) fn run_with_undo<T, P>(
+        &self,
+        groups: Option<&[GroupId]>,
+        (operation, extract): (
+            impl Fn() -> DataOperation,
+            impl Fn(OperatedReply) -> std::result::Result<P, OperatedReply>,
+        ),
+        local: impl FnOnce() -> Result<T>,
+        validate: impl FnOnce(&T, &[P]) -> Result<()>,
+        (undo_local, undo_peer): (
+            impl FnOnce(&T) -> Result<()>,
+            impl Fn(&P) -> Option<DataOperation>,
+        ),
+    ) -> Result<(T, Vec<P>)> {
+        let mut sent: Vec<(Arc<Remote>, PendingResponse)> = Vec::new();
+        let mut send_failure: Option<Error> = None;
+        for (held, remote) in &self.remotes {
+            if !groups.is_none_or(|groups| held.iter().any(|group| groups.contains(group))) {
+                continue;
+            }
+            match remote.operate(operation()) {
+                Ok(pending) => sent.push((Arc::clone(remote), pending)),
+                Err(error) => {
+                    send_failure = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let here = if send_failure.is_none() {
+            Some(local())
+        } else {
+            None
+        };
+
+        let mut peer_ok: Vec<(Arc<Remote>, P)> = Vec::with_capacity(sent.len());
+        let mut peer_failure: Option<Error> = None;
+        for (remote, pending) in sent {
+            let rank = remote.rank();
+            let value = operated(rank, &pending).and_then(|reply| {
+                extract(reply).map_err(|other| {
+                    Error::Invalid(format!(
+                        "rank {rank}'s engine process responded to an operation with unexpected \
+                         reply kind `{}`",
+                        other.kind_name()
+                    ))
+                })
+            });
+            match value {
+                Ok(val) => peer_ok.push((remote, val)),
+                Err(error) => {
+                    crate::error::merge_error(&mut peer_failure, error);
+                }
+            }
+        }
+
+        let (mut primary, here_val) = match (send_failure, here, peer_failure) {
+            (None, Some(Ok(here_val)), None) => {
+                let (remotes, vals): (Vec<_>, Vec<_>) = peer_ok.into_iter().unzip();
+                match validate(&here_val, &vals) {
+                    Ok(()) => return Ok((here_val, vals)),
+                    Err(error) => {
+                        peer_ok = remotes.into_iter().zip(vals).collect();
+                        (error, Some(here_val))
+                    }
+                }
+            }
+            (send_err, here_res, peer_err) => {
+                let (here_ok, here_err) = match here_res {
+                    Some(Ok(val)) => (Some(val), None),
+                    Some(Err(err)) => (None, Some(err)),
+                    None => (None, None),
+                };
+                let mut combined = None;
+                for err in [send_err, here_err, peer_err].into_iter().flatten() {
+                    crate::error::merge_error(&mut combined, err);
+                }
+                let primary = combined.unwrap_or_else(|| {
+                    Error::Invariant("peer operation failed without error".into())
+                });
+                (primary, here_ok)
+            }
+        };
+
+        // Never roll back over partially unmapped / diverged VMM mappings: return the fatal
+        // error immediately so the caller fails the engine cleanly.
+        if primary.is_partial_unmap() {
+            return Err(primary);
+        }
+
+        let mut undo_responses: Vec<(u32, PendingResponse)> = Vec::new();
+        for (remote, val) in &peer_ok {
+            if let Some(undo_op) = undo_peer(val) {
+                match remote.operate(undo_op) {
+                    Ok(pending) => undo_responses.push((remote.rank(), pending)),
+                    Err(error) => {
+                        tracing::warn!(
+                            rank = remote.rank(),
+                            %error,
+                            "sending rollback operation to peer after split failure failed"
+                        );
+                        primary = crate::error::prefer_fatal(primary, error);
+                    }
+                }
+            }
+        }
+        if let Some(ref val) = here_val
+            && let Err(error) = undo_local(val)
+        {
+            tracing::warn!(
+                %error,
+                "local rollback after split peer operation failure failed"
+            );
+            primary = crate::error::prefer_fatal(primary, error);
+        }
+        for (rank, pending) in undo_responses {
+            if let Err(error) = operated(rank, &pending) {
+                tracing::warn!(
+                    rank,
+                    %error,
+                    "peer rollback after split failure failed"
+                );
+                primary = crate::error::prefer_fatal(primary, error);
+            }
+        }
+        Err(primary)
+    }
+
     /// Broadcasts a non-blocking one-way notification frame (such as
     /// [`MainProcessRequest::CancelPrepare`]) to every peer link without awaiting a response.
     pub(super) fn notify_peers(&self, request: impl Fn() -> MainProcessRequest) {

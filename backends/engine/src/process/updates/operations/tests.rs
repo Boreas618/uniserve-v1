@@ -2344,16 +2344,21 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                     count: *count as usize,
                                 });
                                 let out = p.next().expect("MapFree must emit output");
-                                assert!(
-                                    matches!(out, DualPoolOutput::MapFree { .. }),
-                                    "MapFreeSegments unexpectedly refused: {out:?}"
-                                );
-                                OperatedReply::DualPool(Some((
-                                    (p.ro_held() as u32) * SEGMENT_UNITS,
-                                    (p.rw_held() as u32) * SEGMENT_UNITS,
-                                    (p.free_held() as u32) * SEGMENT_UNITS,
-                                    SEGMENT_UNITS,
-                                )))
+                                let mapped = match out {
+                                    DualPoolOutput::MapFree { count, .. } => count as u32,
+                                    other => {
+                                        panic!("MapFreeSegments unexpectedly refused: {other:?}")
+                                    }
+                                };
+                                OperatedReply::MappedFree {
+                                    pool: Some((
+                                        (p.ro_held() as u32) * SEGMENT_UNITS,
+                                        (p.rw_held() as u32) * SEGMENT_UNITS,
+                                        (p.free_held() as u32) * SEGMENT_UNITS,
+                                        SEGMENT_UNITS,
+                                    )),
+                                    mapped,
+                                }
                             }
                             DataOperation::ReleaseSegments {
                                 region,

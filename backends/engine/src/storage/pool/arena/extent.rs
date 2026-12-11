@@ -5,14 +5,160 @@
 //! released tail to return before unmapping physical memory.
 
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
 
 use platform::{DeviceRange, Lease};
 
 use crate::error::{Error, Result};
+use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::storage::allocation::Storage;
+
+/// Per-waiter Linux `eventfd` registry used alongside a `Condvar` so event-driven lease drains
+/// wake immediately on EITHER lease return OR an epoch's [`CancelSignal`] without polling or
+/// arbitrary timeout bounds.
+#[derive(Debug, Default)]
+pub(crate) struct EventWaiters {
+    next_id: u64,
+    fds: Vec<(u64, Arc<OwnedFd>)>,
+}
+
+impl EventWaiters {
+    /// Signals every registered waiter `eventfd` (non-blocking 8-byte write).
+    pub(crate) fn wake_all(&self) {
+        let one: u64 = 1;
+        for (_, fd) in &self.fds {
+            // SAFETY: `fd` is a valid non-blocking eventfd owned by the `Arc<OwnedFd>` and `&one`
+            // is an initialized 8-byte increment per `eventfd(2)`.
+            let _ = unsafe {
+                libc::write(
+                    fd.as_raw_fd(),
+                    std::ptr::from_ref(&one).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+    }
+
+    fn register(&mut self, fd: Arc<OwnedFd>) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.fds.push((id, fd));
+        id
+    }
+
+    fn unregister(&mut self, id: u64) {
+        if let Some(pos) = self.fds.iter().position(|&(entry, _)| entry == id) {
+            self.fds.swap_remove(pos);
+        }
+    }
+}
+
+fn new_wait_eventfd() -> Option<Arc<OwnedFd>> {
+    // SAFETY: `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` is a valid Linux syscall.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    (fd >= 0).then(|| {
+        // SAFETY: `fd >= 0` is a newly created valid file descriptor owned exclusively here.
+        Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })
+    })
+}
+
+fn drain_wait_eventfd(fd: &OwnedFd) {
+    let mut counter: u64 = 0;
+    // SAFETY: `fd` is a valid non-blocking eventfd and `&mut counter` is 8 writable bytes.
+    let _ = unsafe {
+        libc::read(
+            fd.as_raw_fd(),
+            std::ptr::from_mut(&mut counter).cast::<libc::c_void>(),
+            std::mem::size_of::<u64>(),
+        )
+    };
+}
+
+fn poll_wait_or_cancel(wait_fd: &OwnedFd, cancel_fd: i32) {
+    let mut fds = [
+        libc::pollfd {
+            fd: wait_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cancel_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` points to 2 initialized `pollfd` entries for the duration of the syscall.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return;
+    }
+}
+
+/// Blocks until `is_ready(&state)` returns `true` or `cancel` triggers, using a per-waiter
+/// `eventfd` polled alongside `cancel.wake_fd()` (zero polling, zero arbitrary deadlines).
+///
+/// Returns `Ok(())` once `is_ready` holds, or `Err(on_cancel(&state))` if `cancel` fired before
+/// `is_ready` became true.
+pub(crate) fn wait_state_or_cancel<S, E>(
+    mutex: &Mutex<S>,
+    condvar: &Condvar,
+    cancel: Option<&CancelSignal>,
+    mut waiters_of: impl FnMut(&mut S) -> &mut EventWaiters,
+    mut is_ready: impl FnMut(&S) -> bool,
+    on_cancel: impl FnOnce(&S) -> E,
+) -> std::result::Result<(), E> {
+    let mut state = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_ready(&state) {
+        return Ok(());
+    }
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(on_cancel(&state));
+    }
+
+    let Some(cancel_sig) = cancel else {
+        while !is_ready(&state) {
+            state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        return Ok(());
+    };
+
+    let Some((wait_fd, cancel_fd)) = cancel_sig
+        .wake_fd()
+        .and_then(|cfd| new_wait_eventfd().map(|wfd| (wfd, cfd)))
+    else {
+        while !is_ready(&state) {
+            if cancel_sig.is_cancelled() {
+                return Err(on_cancel(&state));
+            }
+            state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        return Ok(());
+    };
+
+    let id = waiters_of(&mut state).register(Arc::clone(&wait_fd));
+    loop {
+        if is_ready(&state) {
+            waiters_of(&mut state).unregister(id);
+            return Ok(());
+        }
+        if cancel_sig.is_cancelled() {
+            waiters_of(&mut state).unregister(id);
+            return Err(on_cancel(&state));
+        }
+        // Drain `wait_fd` while STILL holding `mutex`: any `Drop` that updates `state` and calls
+        // `waiters.wake_all()` after we unlock MUST happen strictly after this drain, so `poll`
+        // can never miss a wakeup.
+        drain_wait_eventfd(&wait_fd);
+        drop(state);
+        poll_wait_or_cancel(&wait_fd, cancel_fd);
+        state = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
 /// The bytes of the region's memory the arena holds now, from its start (module documentation,
 /// "The held extent"): the units of the segments it has not given back, all of them for an arena
@@ -52,6 +198,7 @@ struct Ledger {
     ro_bytes: u64,
     live: BTreeMap<u64, usize>,
     ro_live: BTreeMap<u64, usize>,
+    waiters: EventWaiters,
 }
 
 /// A launch's share of the region, returned to the ledger when its lease drops.
@@ -83,6 +230,7 @@ impl Drop for Launched {
                 ledger.ro_live.remove(&self.ro_end);
             }
         }
+        ledger.waiters.wake_all();
         drop(ledger);
         self.held.returned.notify_all();
     }
@@ -97,6 +245,7 @@ impl Extent {
                 ro_bytes: bytes,
                 live: BTreeMap::new(),
                 ro_live: BTreeMap::new(),
+                waiters: EventWaiters::default(),
             }),
             returned: Condvar::new(),
             storage: storage.map(Arc::downgrade),
@@ -206,91 +355,96 @@ impl Extent {
             .all(|(_, &count)| count == 0)
     }
 
-    /// Waits, for at most `bound`, until no launch holds a lease that reaches past byte `from`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::State`]-like refusal naming the leases still live when `bound` passed.
-    pub(crate) fn wait_returned(&self, from: u64, bound: Duration) -> Result<()> {
-        let deadline = Instant::now() + bound;
-        let mut ledger = self.ledger();
-        loop {
-            let reaching: usize = ledger.live.range(from + 1..).map(|(_, count)| count).sum();
-            if reaching == 0 {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::Invalid(format!(
-                    "{reaching} launches in flight still lease the arena past byte {from}: its \
-                     segments from there are not given back"
-                )));
-            }
-            ledger = self
-                .0
-                .returned
-                .wait_timeout(ledger, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+    /// Waits until no launch holds a lease that reaches past byte `from`, aborting immediately if
+    /// the current epoch's [`CancelSignal`] fires.
+    pub(crate) fn wait_returned(&self, from: u64) -> Result<()> {
+        let cancel = EpochContext::current().cancel;
+        self.wait_returned_or_cancel(from, cancel.as_deref())
     }
 
-    /// Waits, for at most `bound`, until every live launch lease on this arena has returned
-    /// (including leases whose KV extent was `0`), so `column = 1` step pages can be unmapped
-    /// without racing a finishing forward launch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] naming the remaining live leases if `bound` elapses.
-    pub(crate) fn wait_all_returned(&self, bound: Duration) -> Result<()> {
-        let deadline = Instant::now() + bound;
-        let mut ledger = self.ledger();
-        loop {
-            let live: usize = ledger.live.values().sum();
-            if live == 0 {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::Invalid(format!(
-                    "{live} launches in flight still lease the arena: step pages are not released"
-                )));
-            }
-            ledger = self
-                .0
-                .returned
-                .wait_timeout(ledger, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+    /// Waits until no launch holds a lease that reaches past byte `from`, or until `cancel` fires.
+    pub(crate) fn wait_returned_or_cancel(
+        &self,
+        from: u64,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<()> {
+        wait_state_or_cancel(
+            &self.0.ledger,
+            &self.0.returned,
+            cancel,
+            |ledger| &mut ledger.waiters,
+            |ledger| ledger.live.range(from + 1..).all(|(_, &count)| count == 0),
+            |ledger| {
+                let reaching: usize = ledger.live.range(from + 1..).map(|(_, count)| count).sum();
+                Error::Invalid(format!(
+                    "epoch cancelled while {reaching} launches in flight still lease the arena \
+                     past byte {from}: its segments from there are not given back"
+                ))
+            },
+        )
     }
 
-    /// Waits, for at most `bound`, until no launch issued before `ImmutableArena` shrank past byte
-    /// `from` still holds a lease.
-    pub(crate) fn wait_ro_returned(&self, from: u64, bound: Duration) -> Result<()> {
-        let deadline = Instant::now() + bound;
-        let mut ledger = self.ledger();
-        loop {
-            let reaching: usize = ledger
-                .ro_live
-                .range(from + 1..)
-                .map(|(_, count)| count)
-                .sum();
-            if reaching == 0 {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::Invalid(format!(
-                    "{reaching} launches in flight still lease ImmutableArena past byte {from}"
-                )));
-            }
-            ledger = self
-                .0
-                .returned
-                .wait_timeout(ledger, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+    /// Waits until every live launch lease on this arena has returned (including leases whose KV
+    /// extent was `0`), aborting immediately if the current epoch's [`CancelSignal`] fires.
+    pub(crate) fn wait_all_returned(&self) -> Result<()> {
+        let cancel = EpochContext::current().cancel;
+        self.wait_all_returned_or_cancel(cancel.as_deref())
+    }
+
+    /// Waits until every live launch lease on this arena has returned, or until `cancel` fires.
+    pub(crate) fn wait_all_returned_or_cancel(&self, cancel: Option<&CancelSignal>) -> Result<()> {
+        wait_state_or_cancel(
+            &self.0.ledger,
+            &self.0.returned,
+            cancel,
+            |ledger| &mut ledger.waiters,
+            |ledger| ledger.live.values().all(|&count| count == 0),
+            |ledger| {
+                let live: usize = ledger.live.values().sum();
+                Error::Invalid(format!(
+                    "epoch cancelled while {live} launches in flight still lease the arena: step \
+                     pages are not released"
+                ))
+            },
+        )
+    }
+
+    /// Waits until no launch issued before `ImmutableArena` shrank past byte `from` still holds a
+    /// lease, aborting immediately if the current epoch's [`CancelSignal`] fires.
+    pub(crate) fn wait_ro_returned(&self, from: u64) -> Result<()> {
+        let cancel = EpochContext::current().cancel;
+        self.wait_ro_returned_or_cancel(from, cancel.as_deref())
+    }
+
+    /// Waits until no launch issued before `ImmutableArena` shrank past byte `from` still holds a
+    /// lease, or until `cancel` fires.
+    pub(crate) fn wait_ro_returned_or_cancel(
+        &self,
+        from: u64,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<()> {
+        wait_state_or_cancel(
+            &self.0.ledger,
+            &self.0.returned,
+            cancel,
+            |ledger| &mut ledger.waiters,
+            |ledger| {
+                ledger
+                    .ro_live
+                    .range(from + 1..)
+                    .all(|(_, &count)| count == 0)
+            },
+            |ledger| {
+                let reaching: usize = ledger
+                    .ro_live
+                    .range(from + 1..)
+                    .map(|(_, count)| count)
+                    .sum();
+                Error::Invalid(format!(
+                    "epoch cancelled while {reaching} launches in flight still lease \
+                     ImmutableArena past byte {from}"
+                ))
+            },
+        )
     }
 }
