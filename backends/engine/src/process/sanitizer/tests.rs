@@ -4668,3 +4668,48 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         }
     );
 }
+
+/// Abandoning the handle, as an epoch ending on a sticky device fault does, cancels the active
+/// run and admits no further one, and returns without waiting for the run or the pre-publisher
+/// to unwind: their threads may wait for a device kernel that never completes.
+#[test]
+fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
+    let mut launch = testkit::serving::launch();
+    let timeout = Duration::from_secs(20);
+    launch.engine_config.sanitizer.timeout = timeout;
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-abandon-test.sock".to_owned(),
+        deployment: "abandon-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let sanitizer = Sanitizer::spawn(launch, storage, default_graph_options(), None);
+
+    // A run and a pre-publisher that do not unwind.
+    let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
+    service::lock(&sanitizer.core).pre_publishing = true;
+
+    let began = Instant::now();
+    sanitizer.abandon();
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < timeout,
+        "abandon waited {elapsed:?} for a run that never unwinds"
+    );
+    assert!(run_cancel.is_cancelled());
+
+    // The handle admits no further publish: it returns without starting one, where an open
+    // handle would refuse to start a run beside the live one.
+    sanitizer
+        .publish_reference(vec![sample_multi_row_batch(950, 2)])
+        .expect("an abandoned handle starts no publish");
+    assert!(!sanitizer.has_published());
+
+    // Let the handle's drop, which closes it, find nothing to wait for.
+    sanitizer.complete_run(false, false, false);
+    service::lock(&sanitizer.core).pre_publishing = false;
+}

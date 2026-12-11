@@ -64,11 +64,18 @@ struct ClusterOverlapPlan {
     token: u64,
 }
 
+/// How one sanitizer GPU step is launched, decided once for all ranks of every host.
 enum HostDispatchOutcome {
+    /// No live serving route shares a GPU with the sanitizer on any host (idle or offloaded
+    /// GPUs): no serving step exists to order the step against, so each rank launches on its own
+    /// thread under the step's host-shared hold.
     Direct {
         actions: Vec<Option<SanitizerSlotAction>>,
         hold: Option<Arc<StepHold>>,
     },
+    /// A live serving route shares at least one GPU with the sanitizer: the step is committed
+    /// under `token` and every overlapping serving worker launches it in its place between two
+    /// serving batches, fenced on the device by `Job::SanitizerSlot`.
     Slot {
         slots: Arc<SanitizerSlotRegistry>,
         token: u64,
@@ -86,10 +93,15 @@ struct StepSyncState {
 }
 
 /// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
-/// atomically — directly under one host-shared [`StepHold`] when cluster-wide serving overlap is
-/// `<= 1` GPU, or hardware-fenced through overlapping serving workers via `Job::SanitizerSlot`
-/// when overlap is `>= 2` GPUs — and aborting in microseconds when [`CancelSignal`] triggers or
-/// any sibling rank fails.
+/// atomically — hardware-fenced through the overlapping serving workers via `Job::SanitizerSlot`
+/// whenever a live serving route shares a GPU with the sanitizer, whatever the topology (a
+/// one-GPU replica included), or directly under one host-shared [`StepHold`] when none does — and
+/// aborting in microseconds when [`CancelSignal`] triggers or any sibling rank fails.
+///
+/// The fence orders the step on the device against the serving steps of the same GPU: the step
+/// starts once the serving work issued before it has completed, and serving work issued after it
+/// starts once the step has completed, so a sanitizer step and a serving step are never resident
+/// on one GPU together.
 pub(super) struct StepSync {
     ranks: usize,
     cancel: Arc<CancelSignal>,
@@ -175,9 +187,9 @@ impl StepSync {
     }
 
     /// Rendezvous all local sanitizer ranks and dispatches each rank's pre-staged GPU step
-    /// `launch` either directly under one host-shared [`StepHold`] (when cluster-wide serving
-    /// overlap is `<= 1` GPU) or hardware-fenced through overlapping serving workers via
-    /// `Job::SanitizerSlot` (when cluster-wide serving overlap is `>= 2` GPUs).
+    /// `launch` hardware-fenced through overlapping serving workers via `Job::SanitizerSlot`
+    /// (when a live serving route shares any GPU with the sanitizer cluster-wide), or directly
+    /// under one host-shared [`StepHold`] (when none does).
     pub(super) fn dispatch_step(
         &self,
         device: DeviceId,
@@ -418,7 +430,9 @@ fn dispatch_host_step(
                         .collect();
                     all_peer_groups.sort();
                     all_peer_groups.dedup();
-                    let token = if all_have_slots && total_overlap_gpus >= 2 {
+                    // Any shared GPU orders the step through its serving workers: one GPU of
+                    // a single-rank replica as much as the GPUs of a multi-rank collective.
+                    let token = if all_have_slots && total_overlap_gpus > 0 {
                         leader_slots.map_or(0, |registry| registry.next_token())
                     } else {
                         0
@@ -433,8 +447,9 @@ fn dispatch_host_step(
             .map_err(|failure| anyhow!(failure.reason))?;
 
         if plan.token == 0 {
-            // One launch permit for the whole step, then its shared driver-gate hold
-            // ([`StepHold`]): never a permit per rank under an already held gate.
+            // No serving route shares a GPU with the step. One launch permit for the whole step,
+            // then its shared driver-gate hold ([`StepHold`]): never a permit per rank under an
+            // already held gate.
             let hold = (staged.len() > 1).then(|| {
                 let gate = staged.iter().find_map(|(_, action)| action.remap_gate());
                 Arc::new(StepHold::acquire(gate, combined_mode(&staged)))
@@ -445,7 +460,7 @@ fn dispatch_host_step(
 
         let registry = slots
             .as_ref()
-            .ok_or_else(|| anyhow!("sanitizer slot registry absent for multi-GPU overlap"))?;
+            .ok_or_else(|| anyhow!("sanitizer slot registry absent for a serving overlap"))?;
         let token = plan.token;
         let extra_peer_groups: Vec<((String, u64, u64), GroupId)> = plan
             .all_peer_groups

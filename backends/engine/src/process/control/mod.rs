@@ -1115,9 +1115,6 @@ impl EpochLoop {
         self.cancel.trigger();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
-        // Stop the head reclaim watcher before closing the engine so it releases its weak ref
-        // and socket fd cleanly before `Engine::close` tears down the session.
-        self.storage.stop_reclaim_watch();
 
         // Catch any sticky worker or host-runtime fault that arrived right behind a non-sticky
         // failure before attempting in-process teardown.
@@ -1133,13 +1130,30 @@ impl EpochLoop {
         }
 
         if self.sticky_fault {
-            self.sanitizer.close();
+            // A sticky fault may leave a device kernel that never completes, and with it every
+            // thread that waits for the device. The control thread waits for none of them: it
+            // cancels what it can, and whatever would join such a thread when closed or dropped
+            // stays undropped for the rest of the process, as the engine does ([`Failed::engine`]).
+            //
+            // The reclaim watch joins its copy thread, which first drains the device copies in
+            // flight, and asks the Storage Server to stop delegating copies.
+            if let Some(watch) = self.storage.reclaim_watch.take() {
+                let _ = std::mem::ManuallyDrop::new(watch);
+            }
+            // The sanitizer waits for its run and its pre-publisher, whose threads synchronize
+            // the sanitizer streams, for up to `sanitizer_config.timeout`, then joins them.
+            if let Some(sanitizer) = self.sanitizer.handle.take() {
+                sanitizer.abandon();
+                let _ = std::mem::ManuallyDrop::new(sanitizer);
+            }
+            // A peer's member of the scheduler node's sanitizer joins its thread likewise; it
+            // stays held by the engine.
             if let Some(member) = self
                 .engine
                 .as_ref()
                 .and_then(|engine| engine.peers.sanitizer_member.as_ref())
             {
-                member.close();
+                member.abandon();
             }
             // Avoid blocking on potentially wedged operations, worker, or collective threads when
             // unwinding a sticky fault.
@@ -1154,6 +1168,10 @@ impl EpochLoop {
                 sticky_fault: true,
             });
         }
+
+        // Stop the head reclaim watcher before closing the engine so it releases its weak ref
+        // and socket fd cleanly before `Engine::close` tears down the session.
+        self.storage.stop_reclaim_watch();
 
         self.peer_liveness.begin_shutdown();
         if let Some(liveness) = self
@@ -1687,6 +1705,63 @@ mod tests {
                 .error
                 .to_string()
                 .contains("simulated sticky device fault")
+        );
+    }
+
+    /// A sticky fault ends the control thread without waiting for a sanitizer run that does not
+    /// unwind, as one whose thread waits for a device kernel that never completes: the run is
+    /// cancelled and the end returns at once, where an orderly close waits for the run for up to
+    /// `sanitizer_config.timeout`.
+    #[test]
+    fn end_on_sticky_fault_cancels_a_live_sanitizer_run_without_waiting_for_it() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        let sanitizer_timeout = std::time::Duration::from_secs(20);
+        launch.engine_config.sanitizer.timeout = sanitizer_timeout;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let storage = crate::storage::client::StorageLaunch {
+            socket: "/tmp/test-storage.sock".to_owned(),
+            deployment: launch.deployment.clone(),
+            claim: [0; 16],
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: proto::request::StandbyStorage::Auto,
+        };
+        let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
+            launch.clone(),
+            storage,
+            launch.engine_config.graph_options(),
+            None,
+        );
+        let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
+        main.sanitizer.handle = Some(Arc::clone(&sanitizer));
+        main.sticky_fault = true;
+
+        let began = std::time::Instant::now();
+        let failed = main
+            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
+            .expect_err("fault end returns Err(Failed)");
+        let elapsed = began.elapsed();
+
+        assert!(failed.sticky_fault);
+        assert!(
+            run_cancel.is_cancelled(),
+            "the sticky end cancels the sanitizer's live run"
+        );
+        assert!(
+            elapsed < sanitizer_timeout,
+            "the sticky end waited {elapsed:?} for a sanitizer run that never unwinds"
         );
     }
 
