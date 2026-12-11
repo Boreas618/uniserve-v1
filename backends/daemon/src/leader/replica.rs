@@ -527,8 +527,6 @@ impl Replica {
                 Arc::clone(&wal),
                 Arc::clone(&replay_buffer),
                 u32::try_from(ordinal).unwrap_or(u32::MAX),
-                options.engine.kv_cache.block_tokens(),
-                options.engine.kv_cache.checkpoint_interval.get(),
             ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
@@ -594,11 +592,6 @@ impl Replica {
     /// Updates the live per-request migration ceiling applied by this replica's migrator.
     pub(super) fn set_max_migrations(&self, max_migrations: u32) {
         self.migrator.set_max_migrations(max_migrations);
-    }
-
-    /// Updates the step-reloaded recurrent-state checkpoint interval tracked by the WAL.
-    pub(super) fn set_checkpoint_interval(&self, checkpoint_interval: u32) {
-        self.migrator.set_checkpoint_interval(checkpoint_interval);
     }
 
     /// Retains at least `span` of scheduler reports on this replica's observer.

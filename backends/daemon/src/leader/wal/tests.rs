@@ -139,15 +139,9 @@ fn across_exec(
 ) -> RequestEvents {
     use crate::node::choices::ChoiceSnapshot;
 
-    let saved = events.checkpoint().expect("an open request checkpoints");
-    let snapshot = ChoiceSnapshot {
-        replica,
-        engine_request: saved.engine_request.map_or(0, |id| id.0),
-        consumed: saved.consumed,
-        record: saved.record,
-        ended: false,
-        continuity: saved.continuity,
-    };
+    let snapshot = events
+        .checkpoint(replica)
+        .expect("an open request checkpoints");
     let encoded = service::msgpack::encode(&snapshot).unwrap();
     let snapshot: ChoiceSnapshot = service::msgpack::decode_lenient(&encoded).unwrap();
     let record = snapshot
@@ -193,125 +187,881 @@ async fn read_to_end(events: &mut RequestEvents, tokens: &mut Vec<u32>) -> Event
     }
 }
 
-#[test]
-fn wal_tracks_committed_blocks_checkpoints_and_sub_block_tail() {
-    let wal = Wal::new();
-    let req = RequestId(1);
-    let prompt: Vec<u32> = (0..130).collect();
-    wal.open_request(req, prompt, Vec::new(), 64, 64);
+/// Regression test (`HANDOFF.md:351`, misjudgment 1): during an epoch update that routes only
+/// part of traffic to the target epoch, an untrusted rollback of the target epoch must terminate
+/// ONLY streams that emitted untrusted tokens on the target epoch — never requests staying on
+/// the previous epoch (whether pre-trial or post-trial arrivals) and never target-epoch streams
+/// that emitted zero tokens before migrating back. A late buffered token arriving from the
+/// rolled-back target epoch must also be intercepted as an error instead of escaping.
+#[tokio::test]
+async fn epoch_trial_rollback_preserves_streams_running_on_previous_epoch() {
+    use std::sync::mpsc;
 
-    // Cached 128 prompt tokens -> 2 full committed blocks + checkpoint at 128 + 2-token tail.
-    wal.record_scheduled(req, 128);
-    let cursor = wal.cursor(req).unwrap();
-    assert_eq!(cursor.committed_len, 128);
-    assert_eq!(cursor.committed_blocks().count(), 2);
-    assert_eq!(
-        cursor.latest_checkpoint(),
-        Some(CheckpointRef {
-            column: 2,
-            token_len: 128,
-        })
-    );
-    assert_eq!(wal.uncommitted_tail(req).unwrap(), vec![128, 129]);
-    assert_eq!(cursor.emitted_cursor, 0);
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
 
-    // Generate 3 tokens outside a trial -> still inside block 2 (tokens 128..133).
-    for tok in [500, 501, 502] {
-        wal.record_token(req, tok, true);
+    struct InteractiveEngine {
+        client: Arc<EngineClient>,
+        tx: mpsc::Sender<(u64, Vec<Event>)>,
+        accepted: tokio::sync::mpsc::UnboundedReceiver<u64>,
+        reader_thread: std::thread::JoinHandle<()>,
+        writer_thread: std::thread::JoinHandle<()>,
     }
-    let cursor = wal.cursor(req).unwrap();
-    assert_eq!(cursor.emitted_cursor, 3);
-    assert_eq!(cursor.committed_blocks().count(), 2);
+
+    // Scripted interactive engine helper: delivers tokens on demand per submitted request using
+    // separate blocking reader/writer threads over a Unix socket pair.
+    fn interactive_engine(epoch: u64) -> InteractiveEngine {
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+
+        use proto::request::wire::{self, from_engine, to_engine};
+        use service::Connection;
+
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let reader = Connection::new(daemon_sock.try_clone().unwrap()).unwrap();
+        let writer = Connection::new(daemon_sock).unwrap();
+        let mut engine_reader = Connection::new(engine_sock.try_clone().unwrap()).unwrap();
+        let engine_writer = Arc::new(Mutex::new(Connection::new(engine_sock).unwrap()));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<(u64, Vec<Event>)>();
+        let (acc_tx, acc_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let writer_for_reader = Arc::clone(&engine_writer);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok(msg) = engine_reader.recv_next::<wire::ToEngine>() {
+                if let Some(to_engine::Kind::Submit(sub)) = msg.kind {
+                    for req in sub.requests {
+                        let id = req.id;
+                        let delivered = writer_for_reader
+                            .lock()
+                            .unwrap()
+                            .deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                                    request: id,
+                                    scheduler: 0,
+                                    engine_request: id,
+                                    session: None,
+                                    owner: None,
+                                    endpoint: None,
+                                })),
+                            })
+                            .is_ok();
+                        if !delivered {
+                            return;
+                        }
+                        let _ = acc_tx.send(id);
+                    }
+                }
+            }
+        });
+        let writer_thread = std::thread::spawn(move || {
+            while let Ok((req_id, evs)) = cmd_rx.recv() {
+                let wire_evs = evs
+                    .into_iter()
+                    .map(|e| e.to_wire(RequestId(req_id)).0)
+                    .collect();
+                if engine_writer
+                    .lock()
+                    .unwrap()
+                    .deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events { events: wire_evs })),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = Arc::new(
+            crate::engine::client::EngineClient::new(
+                reader,
+                writer,
+                epoch,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: epoch,
+                    processes: crate::engine::ProcessSocket::new(
+                        service::Endpoint::unix(Path::new("/nonexistent/test.sock")),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        InteractiveEngine {
+            client,
+            tx: cmd_tx,
+            accepted: acc_rx,
+            reader_thread,
+            writer_thread,
+        }
+    }
+
+    let InteractiveEngine {
+        client: old_engine,
+        tx: old_tx,
+        accepted: mut old_acc,
+        reader_thread: old_reader,
+        writer_thread: old_writer,
+    } = interactive_engine(1);
+    let InteractiveEngine {
+        client: trial_engine,
+        tx: trial_tx,
+        accepted: mut trial_acc,
+        reader_thread: trial_reader,
+        writer_thread: trial_writer,
+    } = interactive_engine(2);
+
+    let old_hold = Arc::new(RequestHold::new());
+    old_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    let trial_hold = Arc::new(RequestHold::new());
+    trial_hold.set_target(HoldTarget::Engine(Arc::clone(&trial_engine)));
+
+    let old_migrator = Migrator::new(Arc::clone(&old_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        0,
+    );
+    let trial_migrator = Migrator::new(Arc::clone(&trial_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        1,
+    );
+
+    // 1. Existing stream on previous epoch 1 emits a pre-trial token.
+    let (mut old_pre, _) = old_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    let old_pre_id = tokio::time::timeout(Duration::from_secs(2), old_acc.recv())
+        .await
+        .expect("old_pre accepted")
+        .unwrap();
+    old_tx
+        .send((
+            old_pre_id,
+            vec![
+                scheduling(),
+                Event::TextToken {
+                    id: 101,
+                    logprob: None,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(matches!(
+        old_pre.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        old_pre.recv().await,
+        Some(Event::TextToken { id: 101, .. })
+    ));
+
+    // 2. Enter split-traffic epoch 2 trial.
+    wal.enter_trial(10, TrialScope::Epoch { epoch: 2 });
+
+    // 3. During epoch 2 trial:
+    //    - `old_pre` (still on epoch 1) emits token 102.
+    //    - `old_post` arrives on epoch 1 during split traffic and emits token 301.
+    //    - `trial_emitted` arrives on epoch 2 and emits untrusted token 201.
+    //    - `trial_zero` arrives on epoch 2, only receives `Scheduled` (0 tokens emitted).
+    //    - `trial_late` arrives on epoch 2, receives `Scheduled`, then gets a late buffered token
+    //      after rollback settles.
+    old_tx
+        .send((
+            old_pre_id,
+            vec![Event::TextToken {
+                id: 102,
+                logprob: None,
+            }],
+        ))
+        .unwrap();
+    assert!(matches!(
+        old_pre.recv().await,
+        Some(Event::TextToken { id: 102, .. })
+    ));
+
+    let (mut old_post, _) = old_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    let old_post_id = tokio::time::timeout(Duration::from_secs(2), old_acc.recv())
+        .await
+        .expect("old_post accepted")
+        .unwrap();
+    old_tx
+        .send((
+            old_post_id,
+            vec![
+                scheduling(),
+                Event::TextToken {
+                    id: 301,
+                    logprob: None,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(matches!(
+        old_post.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        old_post.recv().await,
+        Some(Event::TextToken { id: 301, .. })
+    ));
+
+    let (mut trial_emitted, _) = trial_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    let trial_emitted_id = tokio::time::timeout(Duration::from_secs(2), trial_acc.recv())
+        .await
+        .expect("trial_emitted accepted")
+        .unwrap();
+    trial_tx
+        .send((
+            trial_emitted_id,
+            vec![
+                scheduling(),
+                Event::TextToken {
+                    id: 201,
+                    logprob: None,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(matches!(
+        trial_emitted.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        trial_emitted.recv().await,
+        Some(Event::TextToken { id: 201, .. })
+    ));
+
+    let (mut trial_zero, _) = trial_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    let trial_zero_id = tokio::time::timeout(Duration::from_secs(2), trial_acc.recv())
+        .await
+        .expect("trial_zero accepted")
+        .unwrap();
+    trial_tx.send((trial_zero_id, vec![scheduling()])).unwrap();
+    assert!(matches!(
+        trial_zero.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+
+    let (mut trial_late, _) = trial_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    let trial_late_id = tokio::time::timeout(Duration::from_secs(2), trial_acc.recv())
+        .await
+        .expect("trial_late accepted")
+        .unwrap();
+    trial_tx.send((trial_late_id, vec![scheduling()])).unwrap();
+    assert!(matches!(
+        trial_late.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+
+    // 4. Untrusted rollback of epoch 2 terminates ONLY `trial_emitted`.
+    let terminated =
+        wal.terminate_untrusted_streams(10, TrialScope::Epoch { epoch: 2 }, "epoch 2 NaN");
+    assert_eq!(terminated, vec![trial_emitted.wal_id()]);
+    assert_eq!(wal.active_trial(), None);
+
+    match tokio::time::timeout(Duration::from_secs(2), trial_emitted.recv())
+        .await
+        .expect("trial_emitted terminates")
+    {
+        Some(Event::Error { message }) => {
+            assert!(
+                message.contains("epoch 2") && message.contains("epoch 2 NaN"),
+                "{message}"
+            );
+        }
+        other => panic!("expected terminal Event::Error for trial_emitted, got {other:?}"),
+    }
+
+    // Both streams on previous epoch 1 continue uninterrupted to completion.
+    old_tx
+        .send((
+            old_pre_id,
+            vec![
+                Event::TextToken {
+                    id: 103,
+                    logprob: None,
+                },
+                finished(3),
+            ],
+        ))
+        .unwrap();
+    old_tx
+        .send((
+            old_post_id,
+            vec![
+                Event::TextToken {
+                    id: 302,
+                    logprob: None,
+                },
+                finished(2),
+            ],
+        ))
+        .unwrap();
+    assert!(matches!(
+        old_pre.recv().await,
+        Some(Event::TextToken { id: 103, .. })
+    ));
+    assert!(matches!(old_pre.recv().await, Some(Event::Finished { .. })));
+    assert!(matches!(
+        old_post.recv().await,
+        Some(Event::TextToken { id: 302, .. })
+    ));
+    assert!(matches!(
+        old_post.recv().await,
+        Some(Event::Finished { .. })
+    ));
+
+    // `trial_zero` emitted zero tokens on epoch 2, so draining back to epoch 1 succeeds cleanly.
+    trial_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    trial_tx
+        .send((
+            trial_zero_id,
+            vec![migratable(MigrationCause::Drain, 0, &[])],
+        ))
+        .unwrap();
+    let migrated_zero_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        while let Some(ev) = trial_zero.recv().await {
+            let terminal = ev.is_terminal();
+            out.push(ev);
+            if terminal {
+                break;
+            }
+        }
+        out
+    });
+    let zero_on_old = tokio::time::timeout(Duration::from_secs(2), old_acc.recv())
+        .await
+        .expect("trial_zero migrated onto old_engine")
+        .unwrap();
+    old_tx
+        .send((
+            zero_on_old,
+            vec![
+                scheduling(),
+                Event::TextToken {
+                    id: 401,
+                    logprob: None,
+                },
+                finished(1),
+            ],
+        ))
+        .unwrap();
+    let zero_events = tokio::time::timeout(Duration::from_secs(2), migrated_zero_task)
+        .await
+        .expect("trial_zero finished")
+        .unwrap();
+    assert!(matches!(
+        zero_events.as_slice(),
+        [Event::TextToken { id: 401, .. }, Event::Finished { .. }]
+    ));
+
+    // A late socket-buffered token arriving from rolled-back epoch 2 is rejected as an error
+    // rather than delivered to the client.
+    trial_tx
+        .send((
+            trial_late_id,
+            vec![Event::TextToken {
+                id: 999,
+                logprob: None,
+            }],
+        ))
+        .unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), trial_late.recv())
+        .await
+        .expect("late epoch 2 token intercepted")
+    {
+        Some(Event::Error { message }) => {
+            assert!(message.contains("epoch 2"), "{message}");
+        }
+        other => panic!("expected Event::Error intercepting late epoch 2 token, got {other:?}"),
+    }
+
+    assert_eq!(wal.active_count(), 0);
+    drop(old_tx);
+    drop(trial_tx);
+    old_engine.detach();
+    trial_engine.detach();
+    let _ = old_reader.join();
+    let _ = old_writer.join();
+    let _ = trial_reader.join();
+    let _ = trial_writer.join();
+}
+
+/// Regression test (`HANDOFF.md:351`, misjudgment 2): requests arriving *after* `enter_trial`
+/// (in both generation and epoch trials), as well as target-epoch requests that emitted a token
+/// between target activation and `enter_trial` (or rolled back before `enter_trial`), must all be
+/// terminated on an untrusted rollback, while streams with zero untrusted tokens survive.
+#[tokio::test]
+async fn post_trial_arrivals_and_pre_enter_epoch_tokens_terminate_on_untrusted_rollback() {
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
+
+    // --- Part A: Generation trial on epoch 1 ---
+    let (gen_engine, _) = scripted_client(1, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 11,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 12,
+                logprob: None,
+            },
+            finished(2),
+        ]
+    });
+    let gen_hold = Arc::new(RequestHold::new());
+    gen_hold.set_target(HoldTarget::Engine(Arc::new(gen_engine)));
+    let gen_migrator = Migrator::new(Arc::clone(&gen_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        0,
+    );
+
+    // Pre-trial request consumes token 11 before `enter_trial`, then emits nothing during trial.
+    let (mut pre_clean, _) = gen_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        pre_clean.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        pre_clean.recv().await,
+        Some(Event::TextToken { id: 11, .. })
+    ));
+
+    wal.enter_trial(20, TrialScope::Generation { epoch: 1 });
+
+    // Post-trial arrival #1 emits a trial token on epoch 1 -> MUST be terminated.
+    let (mut post_emitted, _) = gen_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        post_emitted.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        post_emitted.recv().await,
+        Some(Event::TextToken { id: 11, .. })
+    ));
+
+    // Post-trial arrival #2 receives only `Scheduled` (0 tokens emitted) -> MUST survive.
+    let (mut post_zero, _) = gen_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        post_zero.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+
+    let terminated =
+        wal.terminate_untrusted_streams(20, TrialScope::Generation { epoch: 1 }, "gen trial NaN");
+    assert_eq!(terminated, vec![post_emitted.wal_id()]);
+
+    assert!(matches!(
+        post_emitted.recv().await,
+        Some(Event::Error { .. })
+    ));
+    // `pre_clean` and `post_zero` finish cleanly on the kept generation.
+    assert!(matches!(
+        pre_clean.recv().await,
+        Some(Event::TextToken { id: 12, .. })
+    ));
+    assert!(matches!(
+        pre_clean.recv().await,
+        Some(Event::Finished { .. })
+    ));
+    assert!(matches!(
+        post_zero.recv().await,
+        Some(Event::TextToken { id: 11, .. })
+    ));
+    assert!(matches!(
+        post_zero.recv().await,
+        Some(Event::TextToken { id: 12, .. })
+    ));
+    assert!(matches!(
+        post_zero.recv().await,
+        Some(Event::Finished { .. })
+    ));
+
+    // --- Part B: Epoch 2 trial catches BOTH pre-`enter_trial` and post-`enter_trial` emissions ---
+    let (epoch2_engine, _) = scripted_client(2, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 41,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 42,
+                logprob: None,
+            },
+            finished(2),
+        ]
+    });
+    let epoch2_hold = Arc::new(RequestHold::new());
+    epoch2_hold.set_target(HoldTarget::Engine(Arc::new(epoch2_engine)));
+    let epoch2_migrator = Migrator::new(Arc::clone(&epoch2_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        1,
+    );
+
+    // Emitted on epoch 2 after target activation, BEFORE `enter_trial`.
+    let (mut early_epoch2, _) = epoch2_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        early_epoch2.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        early_epoch2.recv().await,
+        Some(Event::TextToken { id: 41, .. })
+    ));
+
+    wal.enter_trial(21, TrialScope::Epoch { epoch: 2 });
+
+    // Arrived AFTER `enter_trial` on epoch 2 and emitted token 41.
+    let (mut late_epoch2, _) = epoch2_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        late_epoch2.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        late_epoch2.recv().await,
+        Some(Event::TextToken { id: 41, .. })
+    ));
+
+    let terminated_epoch2 =
+        wal.terminate_untrusted_streams(21, TrialScope::Epoch { epoch: 2 }, "epoch 2 fault");
+    assert_eq!(terminated_epoch2.len(), 2);
+    assert!(terminated_epoch2.contains(&early_epoch2.wal_id()));
+    assert!(terminated_epoch2.contains(&late_epoch2.wal_id()));
+    assert!(matches!(
+        early_epoch2.recv().await,
+        Some(Event::Error { .. })
+    ));
+    assert!(matches!(
+        late_epoch2.recv().await,
+        Some(Event::Error { .. })
+    ));
+
+    // --- Part C: Epoch 3 rolls back BEFORE `enter_trial` ever runs ---
+    let (epoch3_engine, _) = scripted_client(3, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 51,
+                logprob: None,
+            },
+            finished(1),
+        ]
+    });
+    let epoch3_hold = Arc::new(RequestHold::new());
+    epoch3_hold.set_target(HoldTarget::Engine(Arc::new(epoch3_engine)));
+    let epoch3_migrator = Migrator::new(Arc::clone(&epoch3_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        2,
+    );
+    let (mut pre_trial_epoch3, _) = epoch3_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        pre_trial_epoch3.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        pre_trial_epoch3.recv().await,
+        Some(Event::TextToken { id: 51, .. })
+    ));
+
+    let terminated_epoch3 =
+        wal.terminate_untrusted_streams(22, TrialScope::Epoch { epoch: 3 }, "epoch 3 early fault");
+    assert_eq!(terminated_epoch3, vec![pre_trial_epoch3.wal_id()]);
+    assert!(matches!(
+        pre_trial_epoch3.recv().await,
+        Some(Event::Error { .. })
+    ));
+    assert_eq!(wal.active_count(), 0);
+}
+
+/// Regression test (`#2384` P1-1): `keep()` closes the TOCTOU window between `pends()` and
+/// delivering an `Event::TextToken` for both `TrialScope::Generation` (entry already marked
+/// `terminated_reason` after passing `take_wal_termination`) and `TrialScope::Epoch` (zero-token
+/// stream whose serving target epoch rolled back before `keep()` acquired `entry`).
+#[tokio::test]
+async fn keep_intercepts_text_token_racing_with_untrusted_rollback_without_leaking() {
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        true,
+    ));
+
+    // Path B (`TrialScope::Generation`): stream already emitted a trial token on epoch 1, then
+    // `terminate_untrusted_streams` marks `terminated_reason` before `deliver(TextToken)` runs.
+    let (gen_engine, _) = scripted_client(1, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 11,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 12,
+                logprob: None,
+            },
+        ]
+    });
+    let gen_hold = Arc::new(RequestHold::new());
+    gen_hold.set_target(HoldTarget::Engine(Arc::new(gen_engine)));
+    let gen_migrator = Migrator::new(Arc::clone(&gen_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        0,
+    );
+    let (mut gen_events, _) = gen_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        gen_events.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    wal.enter_trial(30, TrialScope::Generation { epoch: 1 });
+    assert!(matches!(
+        gen_events.recv().await,
+        Some(Event::TextToken { id: 11, .. })
+    ));
+
+    let terminated =
+        wal.terminate_untrusted_streams(30, TrialScope::Generation { epoch: 1 }, "race gen NaN");
+    assert_eq!(terminated, vec![gen_events.wal_id()]);
+
+    // Simulate a `TextToken` that already passed `take_wal_termination()` / `pends()` before
+    // `terminate_untrusted_streams` ran: `deliver()` must intercept it as `Event::Error` without
+    // appending token 777 or leaking it to the consumer.
+    match gen_events.deliver(Some(Event::TextToken {
+        id: 777,
+        logprob: None,
+    })) {
+        Some(Event::Error { message }) => {
+            assert!(
+                message.contains("epoch 1") && message.contains("race gen NaN"),
+                "{message}"
+            );
+        }
+        other => {
+            panic!("expected Event::Error intercepting racing generation token, got {other:?}")
+        }
+    }
+    assert_eq!(wal.active_count(), 0);
+
+    // Path A (`TrialScope::Epoch`): zero-token stream on target epoch 2; rollback completes first
+    // (leaving `terminated_reason == None` because 0 tokens were emitted), and a `TextToken` that
+    // already passed `pends()` enters `deliver()` -> `keep()`. The post-unlock re-check of
+    // `rolled_back_epoch_reason()` must intercept it as `Event::Error` without leaking or
+    // recording replay rows.
+    let epoch_replay = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        true,
+    ));
+    let (epoch2_engine, _) = scripted_client(2, |_| vec![scheduling()]);
+    let epoch2_hold = Arc::new(RequestHold::new());
+    epoch2_hold.set_target(HoldTarget::Engine(Arc::new(epoch2_engine)));
+    let epoch2_migrator = Migrator::new(Arc::clone(&epoch2_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&epoch_replay),
+        1,
+    );
+    let (mut epoch_events, _) = epoch2_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        epoch_events.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+
+    let terminated_epoch =
+        wal.terminate_untrusted_streams(31, TrialScope::Epoch { epoch: 2 }, "race epoch NaN");
+    assert!(
+        terminated_epoch.is_empty(),
+        "zero-token stream was not yet marked during scan"
+    );
     assert_eq!(
-        wal.uncommitted_tail(req).unwrap(),
-        vec![128, 129, 500, 501, 502]
+        wal.cursor(epoch_events.wal_id()).unwrap().terminated_reason,
+        None
+    );
+
+    match epoch_events.deliver(Some(Event::TextToken {
+        id: 888,
+        logprob: None,
+    })) {
+        Some(Event::Error { message }) => {
+            assert!(
+                message.contains("epoch 2") && message.contains("race epoch NaN"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Event::Error intercepting racing epoch-2 token, got {other:?}"),
+    }
+    assert_eq!(wal.active_count(), 0);
+    assert!(
+        epoch_replay.is_empty(),
+        "intercepted token from rolled-back untrusted epoch must not pollute ReplayBuffer"
     );
 }
 
-#[test]
-fn soft_fault_terminates_emitted_trial_stream_and_restores_clean_stream() {
-    let wal = Wal::new();
-    let emitted_req = RequestId(10);
-    let clean_req = RequestId(20);
+/// Regression test (`#2384` P1-2): a stream that emits a token on target epoch 2 before
+/// `enter_trial` and then migrates back to previous epoch 1 and emits another token before
+/// `terminate_untrusted_streams(Epoch { epoch: 2 })` runs must keep `highest_emitted_epoch == 2`
+/// and still terminate cleanly, while a sibling stream that stayed on epoch 1 continues intact.
+#[tokio::test]
+async fn pre_enter_trial_epoch_token_survives_migration_back_to_previous_epoch_and_terminates() {
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
 
-    wal.open_request(emitted_req, (0..70).collect(), Vec::new(), 64, 64);
-    wal.record_scheduled(emitted_req, 64);
-    wal.record_token(emitted_req, 1001, true);
+    let (old_engine, _) = scripted_client(1, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 101,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 102,
+                logprob: None,
+            },
+            finished(2),
+        ]
+    });
+    let old_engine = Arc::new(old_engine);
+    let (target_engine, _) = scripted_client(2, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 201,
+                logprob: None,
+            },
+            migratable(MigrationCause::Drain, 0, &[]),
+        ]
+    });
+    let target_engine = Arc::new(target_engine);
 
-    wal.open_request(clean_req, (0..70).collect(), Vec::new(), 64, 64);
-    wal.record_scheduled(clean_req, 64);
-    wal.record_token(clean_req, 2001, true);
+    let old_hold = Arc::new(RequestHold::new());
+    old_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    let target_hold = Arc::new(RequestHold::new());
+    target_hold.set_target(HoldTarget::Engine(Arc::clone(&target_engine)));
 
-    // Enter trial generation 7: trial blocks stay uncommitted.
-    wal.enter_trial(7);
-    // emitted_req emits a trial-tainted token past emitted_cursor!
-    wal.record_token(emitted_req, 9999, true);
-    // clean_req generates a trial token that has NOT crossed emitted_cursor yet.
-    wal.record_token(clean_req, 8888, false);
-
-    // Trial blocks must NOT have advanced committed_len.
-    assert_eq!(wal.cursor(emitted_req).unwrap().committed_len, 64);
-    assert_eq!(wal.cursor(clean_req).unwrap().committed_len, 64);
-
-    let plan = wal.plan_soft_fault_recovery("NaN detected in trial generation");
-    assert_eq!(plan.rolled_back_trial, Some(7));
-    assert_eq!(plan.terminated_count(), 1);
-    assert_eq!(plan.restored_count(), 1);
-
-    // emitted_req MUST be terminated cleanly instead of stitching contradictory text.
-    assert!(matches!(
-        &plan.actions[0],
-        RecoveryAction::TerminateStream {
-            request_id,
-            emitted_cursor: 2,
-            trial_start_emitted: 1,
-            ..
-        } if *request_id == emitted_req
-    ));
-    assert!(wal.termination_reason(emitted_req).is_some());
-
-    // clean_req restores from ImmutableArena block 0 + checkpoint at 64 + recomputes only
-    // its clean uncommitted tail [64..70, 2001] (excluding unemitted trial token 8888).
-    assert!(matches!(
-        &plan.actions[1],
-        RecoveryAction::RestoreAndRecomputeTail {
-            request_id,
-            committed_len: 64,
-            latest_checkpoint: Some(CheckpointRef { column: 1, token_len: 64 }),
-            recompute_tail_tokens,
-            ..
-        } if *request_id == clean_req && recompute_tail_tokens == &vec![64, 65, 66, 67, 68, 69, 2001]
-    ));
-    assert!(wal.termination_reason(clean_req).is_none());
-}
-
-#[test]
-fn trial_commit_promotes_accumulated_full_blocks_to_committed() {
-    let wal = Wal::new();
-    let req = RequestId(3);
-    wal.open_request(req, (0..64).collect(), Vec::new(), 64, 64);
-    wal.record_scheduled(req, 64);
-    wal.enter_trial(2);
-    // Generate 65 tokens during trial (crossing block boundary at 128).
-    for tok in 0..65 {
-        wal.record_token(req, 1000 + tok, true);
-    }
-    // Still uncommitted before commit_trial.
-    assert_eq!(wal.cursor(req).unwrap().committed_len, 64);
-    assert_eq!(wal.cursor(req).unwrap().committed_blocks().count(), 1);
-
-    wal.commit_trial(2);
-    let cursor = wal.cursor(req).unwrap();
-    assert_eq!(cursor.committed_len, 128);
-    assert_eq!(cursor.committed_blocks().count(), 2);
-    assert_eq!(
-        cursor.latest_checkpoint(),
-        Some(CheckpointRef {
-            column: 2,
-            token_len: 128,
-        })
+    let old_migrator = Migrator::new(Arc::clone(&old_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        0,
     );
-    assert!(!cursor.trial_tainted);
+    let target_migrator = Migrator::new(Arc::clone(&target_hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        1,
+    );
+
+    // Sibling stream staying exclusively on previous epoch 1.
+    let (mut old_only, _) = old_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        old_only.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        old_only.recv().await,
+        Some(Event::TextToken { id: 101, .. })
+    ));
+
+    // Target stream emits token 201 on epoch 2 BEFORE `enter_trial` (`active_trial == None`).
+    let (mut migrated_back, _) = target_migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        migrated_back.recv().await,
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        migrated_back.recv().await,
+        Some(Event::TextToken { id: 201, .. })
+    ));
+    assert_eq!(wal.active_trial(), None);
+
+    // Target epoch 2 drains back to epoch 1, and the stream emits token 101 on epoch 1 BEFORE
+    // `settle_rolled_back_trial` runs.
+    target_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    assert!(matches!(
+        migrated_back.recv().await,
+        Some(Event::TextToken { id: 101, .. })
+    ));
+    assert_eq!(
+        wal.cursor(migrated_back.wal_id())
+            .unwrap()
+            .highest_emitted_epoch,
+        Some(2),
+        "emitting on older epoch 1 must not overwrite highest_emitted_epoch == 2"
+    );
+
+    // Untrusted rollback of epoch 2 still catches `migrated_back` and spares `old_only`.
+    let terminated =
+        wal.terminate_untrusted_streams(40, TrialScope::Epoch { epoch: 2 }, "early epoch 2 fault");
+    assert_eq!(terminated, vec![migrated_back.wal_id()]);
+
+    match migrated_back.recv().await {
+        Some(Event::Error { message }) => {
+            assert!(
+                message.contains("epoch 2") && message.contains("early epoch 2 fault"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Event::Error terminating migrated_back, got {other:?}"),
+    }
+
+    assert!(matches!(
+        old_only.recv().await,
+        Some(Event::TextToken { id: 102, .. })
+    ));
+    assert!(matches!(
+        old_only.recv().await,
+        Some(Event::Finished { .. })
+    ));
+    assert_eq!(wal.active_count(), 0);
 }
 
 #[tokio::test]
@@ -1075,7 +1825,7 @@ fn a_media_request_continues_from_the_calls_it_computed() {
 }
 
 #[tokio::test]
-async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_records_replay() {
+async fn wal_terminates_stream_after_untrusted_trial_token_and_records_replay() {
     let wal = Arc::new(Wal::new());
     let replay = Arc::new(ReplayBuffer::default());
     let (engine, _script) = scripted_client(1, |_| {
@@ -1106,8 +1856,6 @@ async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_rec
         Arc::clone(&wal),
         Arc::clone(&replay),
         0,
-        64,
-        64,
     );
 
     let (mut events, _) = migrator
@@ -1123,8 +1871,8 @@ async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_rec
     ));
     assert_eq!(wal.active_count(), 1);
 
-    // Enter trial generation 9 and deliver a trial-tainted token past emitted_cursor.
-    wal.enter_trial(9);
+    // Enter generation trial on epoch 1 and deliver an untrusted trial token.
+    wal.enter_trial(9, TrialScope::Generation { epoch: 1 });
     assert!(matches!(
         events.recv().await,
         Some(Event::TextToken { id: 102, .. })
@@ -1134,22 +1882,26 @@ async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_rec
     let batches = replay.snapshot(&proto::replay::ReplayFilter::default());
     assert!(!batches.is_empty(), "real traffic populated ReplayBuffer");
 
-    // Soft-fault rollback detects emitted trial token and terminates stream cleanly.
-    let plan = wal.plan_soft_fault_recovery("trial NaN");
-    assert_eq!(plan.terminated_count(), 1);
+    // Untrusted rollback detects the emitted trial token and terminates the stream cleanly.
+    let terminated =
+        wal.terminate_untrusted_streams(9, TrialScope::Generation { epoch: 1 }, "trial NaN");
+    assert_eq!(terminated, vec![events.wal_id()]);
     match events.recv().await {
         Some(Event::Error { message }) => {
-            assert!(message.contains("emitted past cursor"), "{message}");
+            assert!(
+                message.contains("untrusted trial tokens") && message.contains("trial NaN"),
+                "{message}"
+            );
         }
         other => panic!("expected clean WAL termination Event::Error, got {other:?}"),
     }
     assert_eq!(wal.active_count(), 0);
 }
 
-/// `RecoveryCursor` (committed block watermark, `emitted_cursor`, and active trial taint)
-/// crosses a daemon `exec` inside `Continuity`: dropping the old handed-over stream does not
-/// evict the taken-over WAL entry, and soft-fault rollback after the upgrade still terminates
-/// a stream whose trial token crossed `emitted_cursor` before the upgrade.
+/// `RecoveryCursor` (last emitted epoch and untrusted trial epoch) crosses a daemon `exec` inside
+/// `Continuity`: dropping the old handed-over stream does not evict the taken-over WAL entry, and
+/// untrusted rollback after the upgrade still terminates a stream that emitted a trial token
+/// before the upgrade.
 #[tokio::test]
 async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgrade() {
     let (engine, _) = scripted_client(1, |arrival| match arrival {
@@ -1192,8 +1944,10 @@ async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgr
         Some(Event::TextToken { id: 1001, .. })
     ));
 
-    leader.wal().enter_trial(5);
-    // Emit one trial-tainted token before daemon exec.
+    leader
+        .wal()
+        .enter_trial(5, TrialScope::Generation { epoch: 1 });
+    // Emit one untrusted trial token before daemon exec.
     assert!(matches!(
         events.recv().await,
         Some(Event::TextToken { id: 1002, .. })
@@ -1209,30 +1963,36 @@ async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgr
         .wal()
         .cursor(next.wal_id)
         .expect("taken-over request registered in WAL");
-    assert_eq!(cursor.committed_len, 64);
-    assert_eq!(cursor.emitted_cursor, 2);
-    assert_eq!(cursor.trial_start_emitted, Some(1));
-    assert!(cursor.trial_tainted);
-    assert!(cursor.crossed_emitted_cursor());
+    assert_eq!(cursor.highest_emitted_epoch, Some(1));
+    assert_eq!(cursor.untrusted_epoch, Some(1));
+    assert_eq!(cursor.terminated_reason, None);
 
-    // Soft-fault rollback after the upgrade cleanly terminates the stream instead of stitching.
-    let plan = leader.wal().plan_soft_fault_recovery("post-exec trial NaN");
-    assert_eq!(plan.terminated_count(), 1);
+    // Untrusted rollback after the upgrade cleanly terminates the stream instead of stitching.
+    let terminated = leader.wal().terminate_untrusted_streams(
+        5,
+        TrialScope::Generation { epoch: 1 },
+        "post-exec trial NaN",
+    );
+    assert_eq!(terminated, vec![next.wal_id()]);
     match next.recv().await {
         Some(Event::Error { message }) => {
-            assert!(message.contains("emitted past cursor"), "{message}");
+            assert!(
+                message.contains("untrusted trial tokens")
+                    && message.contains("post-exec trial NaN"),
+                "{message}"
+            );
         }
         other => panic!("expected post-exec WAL termination Event::Error, got {other:?}"),
     }
     assert_eq!(leader.wal().active_count(), 0);
 }
 
-#[test]
-fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
+#[tokio::test]
+async fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
     use proto::admin::{Failure, FailureKind};
     use proto::process::FaultKind;
 
-    // Healthy rollback kinds must not trigger destructive soft-fault stream termination.
+    // Healthy rollback kinds must not trigger untrusted stream termination.
     for kind in [
         FailureKind::Decision,
         FailureKind::Deadline,
@@ -1244,13 +2004,13 @@ fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
     ] {
         let failure = Failure::new(kind, "healthy rollback".to_owned());
         assert!(
-            !requires_soft_fault_recovery(Some(&failure)),
+            !is_untrusted_rollback(Some(&failure)),
             "expected healthy rollback for {kind:?}"
         );
     }
-    assert!(!requires_soft_fault_recovery(None));
+    assert!(!is_untrusted_rollback(None));
 
-    // Soft-fault and engine-failure rollback kinds must trigger WAL soft-fault recovery.
+    // Untrusted fault and engine-failure rollback kinds must trigger untrusted stream termination.
     for kind in [
         FailureKind::NonFiniteLogits,
         FailureKind::Fault(FaultKind::Device),
@@ -1264,35 +2024,70 @@ fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
     ] {
         let failure = Failure::new(kind, "fault rollback".to_owned());
         assert!(
-            requires_soft_fault_recovery(Some(&failure)),
-            "expected soft-fault recovery for {kind:?}"
+            is_untrusted_rollback(Some(&failure)),
+            "expected untrusted rollback for {kind:?}"
         );
     }
 
-    // Healthy cancellation clears trial bookkeeping without terminating streams that emitted
-    // valid trial tokens, and without promoting uncommitted trial blocks to committed_len.
-    let wal = Wal::new();
-    let req = RequestId(99);
-    wal.open_request(req, (0..70).collect(), Vec::new(), 64, 64);
-    wal.record_scheduled(req, 64);
-    wal.record_token(req, 100, true);
-    assert_eq!(wal.cursor(req).unwrap().committed_len, 64);
+    // Healthy cancellation clears untrusted-token marks without terminating live streams.
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
+    let (engine, _) = scripted_client(1, |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: 100,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 101,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 102,
+                logprob: None,
+            },
+            finished(3),
+        ]
+    });
+    let hold = Arc::new(RequestHold::new());
+    hold.set_target(HoldTarget::Engine(Arc::new(engine)));
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        0,
+    );
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 100, .. })
+    ));
 
-    wal.enter_trial(11);
+    wal.enter_trial(11, TrialScope::Generation { epoch: 1 });
     assert_eq!(wal.active_trial(), Some(11));
-    wal.record_token(req, 101, true);
-    let during = wal.cursor(req).unwrap();
-    assert!(during.crossed_emitted_cursor());
-    assert!(during.trial_tainted);
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 101, .. })
+    ));
+    let during = wal.cursor(events.wal_id()).unwrap();
+    assert_eq!(during.untrusted_epoch, Some(1));
 
     wal.cancel_trial(11);
     assert_eq!(wal.active_trial(), None);
-    let after = wal.cursor(req).unwrap();
-    assert_eq!(after.committed_len, 64);
-    assert_eq!(after.emitted_cursor, 2);
-    assert_eq!(after.trial_start_emitted, None);
-    assert!(!after.trial_tainted);
+    let after = wal.cursor(events.wal_id()).unwrap();
+    assert_eq!(after.untrusted_epoch, None);
     assert_eq!(after.terminated_reason, None);
+
+    // Stream continues cleanly to completion after healthy cancellation.
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 102, .. })
+    ));
+    assert!(matches!(events.recv().await, Some(Event::Finished { .. })));
 }
 
 /// When two replicas sharing a resident host suffer simultaneous engine loss
@@ -1411,8 +2206,8 @@ async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessl
 }
 
 /// Regression test (`S4-002`): a stream actively awaiting `events.recv()` on an idle or stalled
-/// trial engine must wake immediately when `Wal::plan_soft_fault_recovery` terminates it, without
-/// waiting for another frame from the engine.
+/// trial engine must wake immediately when `Wal::terminate_untrusted_streams` terminates it,
+/// without waiting for another frame from the engine.
 #[tokio::test]
 async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame() {
     use std::os::unix::net::UnixStream;
@@ -1515,7 +2310,7 @@ async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame(
         events.recv().await,
         Some(Event::TextToken { id: 11, .. })
     ));
-    wal.enter_trial(7);
+    wal.enter_trial(7, TrialScope::Generation { epoch: 1 });
     let _ = trial_ready_tx.send(());
     assert!(matches!(
         events.recv().await,
@@ -1526,19 +2321,27 @@ async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame(
     let wal_clone = Arc::clone(wal);
     let trigger = tokio::spawn(async move {
         tokio::task::yield_now().await;
-        wal_clone.plan_soft_fault_recovery("trial NaN while stream idle")
+        wal_clone.terminate_untrusted_streams(
+            7,
+            TrialScope::Generation { epoch: 1 },
+            "trial NaN while stream idle",
+        )
     });
     let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
         .await
-        .expect("blocked stream must wake immediately on soft-fault recovery");
+        .expect("blocked stream must wake immediately on untrusted rollback");
     match event {
         Some(Event::Error { message }) => {
-            assert!(message.contains("emitted past cursor"), "{message}");
+            assert!(
+                message.contains("untrusted trial tokens")
+                    && message.contains("trial NaN while stream idle"),
+                "{message}"
+            );
         }
         other => panic!("expected terminal Event::Error, got {other:?}"),
     }
-    let plan = trigger.await.unwrap();
-    assert_eq!(plan.terminated_count(), 1);
+    let terminated = trigger.await.unwrap();
+    assert_eq!(terminated.len(), 1);
     assert_eq!(wal.active_count(), 0);
 
     let _ = done_tx.send(());
@@ -3794,8 +4597,6 @@ async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_
         Arc::new(Wal::new()),
         Arc::clone(&disabled_replay),
         0,
-        64,
-        64,
     );
     let mut big_prompt = request(1);
     big_prompt.prompt_token_ids = (1..=2048u32).collect();
@@ -3839,8 +4640,6 @@ async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_
         Arc::clone(&wal),
         Arc::clone(&enabled_replay),
         0,
-        64,
-        64,
     );
     let prompt_tokens: Vec<u32> = (1..=32_768u32).collect();
     let mut req = request(2);
@@ -3926,8 +4725,6 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         Arc::new(Wal::new()),
         Arc::clone(&replay),
         0,
-        64,
-        64,
     );
     let mut req_fin = request(10);
     req_fin.prompt_token_ids = prompt_tokens.clone();
@@ -3988,8 +4785,6 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         Arc::new(Wal::new()),
         Arc::clone(&replay_ckpt),
         0,
-        64,
-        64,
     );
     let mut req_ckpt = request(11);
     req_ckpt.prompt_token_ids = prompt_tokens.clone();
@@ -4005,7 +4800,7 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         }
     }
     let log_ref = Arc::clone(stream_ckpt.replay_log.as_ref().expect("live replay_log"));
-    let _snap = stream_ckpt.checkpoint().expect("checkpoint live stream");
+    let _snap = stream_ckpt.checkpoint(0).expect("checkpoint live stream");
     assert_eq!(
         log_ref.total_len(),
         expected_cap,

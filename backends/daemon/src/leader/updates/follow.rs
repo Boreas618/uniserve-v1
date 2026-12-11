@@ -6,77 +6,48 @@ use super::*;
 
 /// Settles the WAL's active trial state when a generation or epoch update ends without committing.
 ///
-/// Fault-driven rollbacks (non-finite logits, engine/device faults, stalls, crashes, or engine
-/// self-rollbacks) invoke [`crate::leader::wal::Wal::plan_soft_fault_recovery`] so streams that
-/// emitted untrusted trial tokens terminate cleanly instead of stitching contradictory text.
-/// Healthy rollbacks (operator `SIGINT`, controller returning to kept options, or deadline
-/// expiration) clear trial tracking via [`crate::leader::wal::Wal::cancel_trial`] so healthy
-/// in-flight streams continue uninterrupted on the kept generation or epoch.
+/// Untrusted rollbacks (non-finite logits, engine/device faults, stalls, crashes, or engine
+/// self-rollbacks) invoke [`crate::leader::wal::Wal::terminate_untrusted_streams`] so streams
+/// that already emitted untrusted tokens on `scope.epoch()` terminate cleanly instead of
+/// stitching contradictory text, while streams on other epochs or without untrusted emissions
+/// continue uninterrupted. Healthy rollbacks (operator `SIGINT`, controller returning to kept
+/// options, or deadline expiration) clear trial tracking via
+/// [`crate::leader::wal::Wal::cancel_trial`].
 fn settle_rolled_back_trial(
     wal: &crate::leader::wal::Wal,
     updater: &crate::updates::Updater,
     number: u64,
-    scope: &str,
+    scope: crate::leader::wal::TrialScope,
 ) {
+    let scope_name = match scope {
+        crate::leader::wal::TrialScope::Generation { .. } => "generation",
+        crate::leader::wal::TrialScope::Epoch { .. } => "epoch",
+    };
     let failure = updater.failure_of(number);
-    if crate::leader::wal::requires_soft_fault_recovery(failure.as_ref()) {
+    if crate::leader::wal::is_untrusted_rollback(failure.as_ref()) {
         let reason = failure.as_ref().map_or_else(
-            || format!("{scope} update {number} rolled back after fault"),
+            || format!("{scope_name} update {number} rolled back after fault"),
             |f| {
                 format!(
-                    "{scope} update {number} rolled back ({}): {}",
+                    "{scope_name} update {number} rolled back ({}): {}",
                     f.kind, f.reason
                 )
             },
         );
-        let plan = wal.plan_soft_fault_recovery(reason);
-        for action in &plan.actions {
-            match action {
-                crate::leader::wal::RecoveryAction::TerminateStream {
-                    request_id,
-                    emitted_cursor,
-                    trial_start_emitted,
-                    reason,
-                } => {
-                    tracing::debug!(
-                        update = number,
-                        scope,
-                        request = request_id.0,
-                        emitted_cursor,
-                        trial_start_emitted,
-                        reason,
-                        "soft-fault rollback terminated and woke tainted stream"
-                    );
-                }
-                crate::leader::wal::RecoveryAction::RestoreAndRecomputeTail {
-                    request_id,
-                    committed_len,
-                    recompute_tail_tokens,
-                    ..
-                } => {
-                    tracing::debug!(
-                        update = number,
-                        scope,
-                        request = request_id.0,
-                        committed_len,
-                        tail_tokens = recompute_tail_tokens.len(),
-                        "soft-fault rollback rewound untainted stream to committed checkpoint tail"
-                    );
-                }
-            }
-        }
+        let terminated = wal.terminate_untrusted_streams(number, scope, reason);
         info!(
             update = number,
-            scope,
-            terminated_streams = plan.terminated_count(),
-            restored_streams = plan.restored_count(),
-            "settled soft-fault WAL recovery after fault rollback"
+            scope = scope_name,
+            epoch = scope.epoch(),
+            terminated_streams = terminated.len(),
+            "settled untrusted WAL rollback"
         );
     } else {
         wal.cancel_trial(number);
         info!(
             update = number,
-            scope,
+            scope = scope_name,
+            epoch = scope.epoch(),
             failure = failure.as_ref().map(|f| f.kind.name()),
             "cleared WAL trial state after healthy rollback without terminating streams"
         );
@@ -201,10 +172,6 @@ impl Replica {
         if current.service.migration.max_migrations != target.service.migration.max_migrations {
             self.set_max_migrations(target.service.migration.max_migrations);
         }
-        if current.engine.kv_cache.checkpoint_interval != target.engine.kv_cache.checkpoint_interval
-        {
-            self.set_checkpoint_interval(target.engine.kv_cache.checkpoint_interval.get());
-        }
         let shares = |config: &EngineConfig| {
             let groups: BTreeMap<String, f64> = config
                 .parallel
@@ -322,6 +289,7 @@ impl Replica {
         let mut phases = updater.watch();
         let mut phase = updater.phase_of(number);
         let kept_config = self.config();
+        let mut trial_epoch: Option<u64> = None;
         loop {
             match phase {
                 Some(Stage::Trial) if !updater.trial_began(number) => {
@@ -349,7 +317,14 @@ impl Replica {
                         .over(self.recorder.clone())
                     });
                     if began_trial {
-                        self.wal.enter_trial(number);
+                        let serving_epoch = epoch.unwrap_or(0);
+                        trial_epoch = Some(serving_epoch);
+                        self.wal.enter_trial(
+                            number,
+                            crate::leader::wal::TrialScope::Generation {
+                                epoch: serving_epoch,
+                            },
+                        );
                     }
                 }
                 Some(Stage::Committed) => {
@@ -371,7 +346,17 @@ impl Replica {
                 }
                 Some(Stage::RolledBack | Stage::Abandoned) => {
                     if updater.trial_began(number) {
-                        settle_rolled_back_trial(&self.wal, updater, number, "generation");
+                        let serving_epoch = trial_epoch
+                            .or_else(|| self.hold.client().map(|client| client.epoch()))
+                            .unwrap_or(0);
+                        settle_rolled_back_trial(
+                            &self.wal,
+                            updater,
+                            number,
+                            crate::leader::wal::TrialScope::Generation {
+                                epoch: serving_epoch,
+                            },
+                        );
                     }
                     return;
                 }
@@ -936,7 +921,10 @@ impl EpochFollow {
             .over(self.recorder.clone())
         });
         if began_trial {
-            first.wal.enter_trial(number);
+            first.wal.enter_trial(
+                number,
+                crate::leader::wal::TrialScope::Epoch { epoch: self.epoch },
+            );
         }
     }
 
@@ -1131,8 +1119,13 @@ impl EpochFollow {
                 self.retire_beside(&self.routed);
             }
         } else {
-            if updater.trial_began(number) && !self.wal_settled {
-                settle_rolled_back_trial(&first.wal, updater, number, "epoch");
+            if !self.wal_settled {
+                settle_rolled_back_trial(
+                    &first.wal,
+                    updater,
+                    number,
+                    crate::leader::wal::TrialScope::Epoch { epoch: self.epoch },
+                );
             }
             let snap = updater.snapshot_of(number);
             if !self.returned {
@@ -1235,8 +1228,15 @@ impl Replicas {
             }
             if !follow.returned && *served.borrow_and_update() < follow.epoch {
                 follow.returned = true;
-                if updater.trial_began(number) && !follow.wal_settled {
-                    settle_rolled_back_trial(&first.wal, updater, number, "epoch");
+                if !follow.wal_settled {
+                    settle_rolled_back_trial(
+                        &first.wal,
+                        updater,
+                        number,
+                        crate::leader::wal::TrialScope::Epoch {
+                            epoch: follow.epoch,
+                        },
+                    );
                     follow.wal_settled = true;
                 }
                 let snap = updater.snapshot_of(number);

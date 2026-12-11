@@ -14,7 +14,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use super::checkpoint::StreamSnapshot;
-use super::choices::{ChoiceSnapshot, Choices};
+use super::choices::Choices;
 use crate::clock;
 use crate::connections::ConnectionManager;
 use crate::leader::Leader;
@@ -943,23 +943,10 @@ pub(super) async fn resume_compute_request(
 
     let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
 
-    // A response of one choice states its stream in the snapshot's own fields.
-    let snapshots = if stream.choices.is_empty() {
-        vec![ChoiceSnapshot {
-            replica: stream.replica,
-            engine_request: stream.engine_request,
-            consumed: stream.consumed,
-            record: stream.record.clone(),
-            ended: false,
-            continuity: stream.continuity.clone(),
-        }]
-    } else {
-        stream.choices.clone()
-    };
-    let mut streams = Vec::with_capacity(snapshots.len());
+    let mut streams = Vec::with_capacity(stream.choices.len());
     // The trace id the response's requests carry, as their records state it.
     let mut trace = 0;
-    for choice in snapshots {
+    for choice in stream.choices {
         if choice.ended {
             streams.push((None, choice.replica, None));
             continue;
@@ -1087,28 +1074,17 @@ async fn run_compute_loop(
         event: Some(ev.to_wire(RequestId(0)).0),
         choice,
     };
-    // The checkpoint of the response at an exec's pause: its choices' streams, its session, and
-    // the events read but not formatted yet. A response of several choices states every choice;
-    // one of one states its stream in the snapshot's own fields.
+    // The checkpoint of the response at an exec's pause: every choice's stream, its session, and
+    // the events read but not formatted yet.
     let build_snapshot = |choices: &mut Choices,
                           session: Vec<u8>,
                           pending: Vec<wire::TimedEvent>|
      -> Option<StreamSnapshot> {
-        let mut snapshots = choices.checkpoint()?;
+        let snapshots = choices.checkpoint()?;
         let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
-        let first = if snapshots.len() == 1 {
-            snapshots.pop().unwrap_or_default()
-        } else {
-            ChoiceSnapshot::default()
-        };
         Some(StreamSnapshot {
             conn_id,
             arrival: clock::unix_nanos(arrived),
-            replica: first.replica,
-            engine_request: first.engine_request,
-            consumed: first.consumed,
-            record: first.record,
-            continuity: first.continuity,
             session,
             streamed,
             return_logprobs,
@@ -1421,16 +1397,18 @@ mod tests {
         StreamSnapshot {
             conn_id,
             arrival: 0,
-            replica: 0,
-            engine_request: 7,
-            consumed: 3,
-            record: None,
-            continuity: Default::default(),
             session: b"session".to_vec(),
             streamed: true,
             return_logprobs: false,
             buffered_events: Vec::new(),
-            choices: Vec::new(),
+            choices: vec![super::super::choices::ChoiceSnapshot {
+                replica: 0,
+                engine_request: 7,
+                consumed: 3,
+                record: None,
+                ended: false,
+                continuity: Default::default(),
+            }],
         }
     }
 
