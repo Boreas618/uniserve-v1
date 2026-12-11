@@ -586,6 +586,66 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     retained.protect(&quiet, Protection::ReadOnly).unwrap();
 }
 
+/// Multi-granularity single `cuMemCreate`/`cuMemMap` allocations (`4 * granularity`) must pass
+/// `cuMemSetAccess` intact on both initial grant and subsequent `protect` transitions without
+/// sub-slicing a single mapping (`cuda.h`: `cuMemSetAccess` requires whole mapped allocations).
+#[test]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
+fn multi_granularity_vmm_mappings_grant_and_reprotect_whole_spans() {
+    let _driver = exclusive_driver();
+    let granularity = DeviceAllocation::granularity(DEVICE).unwrap();
+    let bytes = 4 * granularity;
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
+    let exportable = DeviceAllocation::exportable(DEVICE, bytes, &[]).unwrap();
+    let retainable = DeviceAllocation::retainable(DEVICE, bytes, &[]).unwrap();
+    assert_eq!(exportable.len(), bytes);
+    assert_eq!(retainable.len(), bytes);
+
+    let host = PinnedBuffer::new(DEVICE, 64).unwrap();
+    let tail_offset = bytes - 64;
+    // SAFETY: both device ranges and `host` remain mapped until `stream.synchronize()` completes.
+    unsafe {
+        platform::fill_u8(&at(&exportable, 0, 64), 0x3c, &stream)
+            .map(drop)
+            .unwrap();
+        platform::fill_u8(&at(&exportable, tail_offset, 64), 0xa5, &stream)
+            .map(drop)
+            .unwrap();
+        platform::fill_u8(&at(&retainable, tail_offset, 64), 0x5a, &stream)
+            .map(drop)
+            .unwrap();
+        platform::copy(
+            &locked(&host, 0, 64),
+            &at(&exportable, tail_offset, 64),
+            &stream,
+        )
+        .map(drop)
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), vec![0xa5; 64]);
+
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    exportable.protect(&quiet, Protection::ReadOnly).unwrap();
+    retainable.protect(&quiet, Protection::ReadOnly).unwrap();
+    // SAFETY: reading from a read-only protected allocation into `host`.
+    unsafe {
+        platform::copy(
+            &locked(&host, 0, 64),
+            &at(&retainable, tail_offset, 64),
+            &stream,
+        )
+        .map(drop)
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), vec![0x5a; 64]);
+
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    exportable.protect(&quiet, Protection::ReadWrite).unwrap();
+    retainable.protect(&quiet, Protection::ReadWrite).unwrap();
+}
+
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn exportable_storage_maps_through_imports_and_aliases() {
