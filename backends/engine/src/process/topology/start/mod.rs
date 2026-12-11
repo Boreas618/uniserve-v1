@@ -1078,6 +1078,9 @@ pub(crate) fn start(
             .iter()
             .flat_map(|(groups, _)| groups.iter().copied())
             .collect();
+        // A sanitizer on a peer's host that this node takes no part in asks this route for its
+        // slots over the peer's link, from the moment the peer sees the route serve.
+        route.serve_peer_slot_asks();
         crate::process::control::host::publish_serving_route(
             &route,
             true,

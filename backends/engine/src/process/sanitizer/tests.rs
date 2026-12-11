@@ -4713,3 +4713,43 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     sanitizer.complete_run(false, false, false);
     service::lock(&sanitizer.core).pre_publishing = false;
 }
+
+/// A verification that waits for a generation to finish resolving ends when the sanitizer
+/// closes: the epoch may end before that generation reports its resolution.
+#[test]
+fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-resolving-test.sock".to_owned(),
+        deployment: "resolving-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let gen0 = default_graph_options();
+    let sanitizer = Sanitizer::spawn(launch, storage, gen0.clone(), None);
+    sanitizer.committing(1);
+
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    let verifying = {
+        let sanitizer = Arc::clone(&sanitizer);
+        std::thread::spawn(move || {
+            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)]);
+            let _ = ended_tx.send(outcome.map(|_| ()));
+        })
+    };
+    assert!(
+        ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the verification started beside a resolving generation"
+    );
+
+    sanitizer.close();
+    let outcome = ended_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the verification must end once the sanitizer closed");
+    outcome.expect_err("a closed sanitizer verifies nothing");
+    verifying.join().unwrap();
+}

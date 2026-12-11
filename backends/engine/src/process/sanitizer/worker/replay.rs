@@ -55,13 +55,58 @@ struct HostOverlapReport {
     has_slots: bool,
     overlapping_gpus: usize,
     peer_driven_groups: Vec<(String, u64, u64, u8)>,
+    /// The serving epochs whose scheduler node this host is.
+    scheduler_epochs: Vec<(String, u64, u64)>,
+    /// This host's name among the session's hosts (`SanitizerSlotRegistry::identity`).
+    host: u64,
+}
+
+/// One overlapping serving epoch whose scheduler node takes no part in the sanitizer session:
+/// the session's host that asks that scheduler node for the slot over the epoch's peer link, and
+/// the groups to ask it across, which are those of every host of the session.
+#[derive(Serialize, Deserialize)]
+struct PeerAsk {
+    epoch: (String, u64, u64),
+    host: u64,
+    groups: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ClusterOverlapPlan {
     total_overlap_gpus: usize,
     all_peer_groups: Vec<(String, u64, u64, u8)>,
+    /// A serving epoch whose scheduler node is a host of this sanitizer session has that host
+    /// enqueue the slot across the epoch's peer-driven groups. Every other overlapping
+    /// peer-driven epoch is listed here, with the one host that asks its scheduler node.
+    asks: Vec<PeerAsk>,
     token: u64,
+}
+
+/// The asks of a step ([`PeerAsk`]): for each peer-driven epoch none of `parts` is the scheduler
+/// node of, the lowest-named host that overlaps it asks, across the groups every host overlaps.
+fn peer_asks(parts: &[HostOverlapReport]) -> Vec<PeerAsk> {
+    let mut asks: BTreeMap<(String, u64, u64), (u64, BTreeSet<u8>)> = BTreeMap::new();
+    for part in parts {
+        for (deployment, epoch, engine, group) in &part.peer_driven_groups {
+            let key = (deployment.clone(), *epoch, *engine);
+            if parts
+                .iter()
+                .any(|part| part.scheduler_epochs.contains(&key))
+            {
+                continue;
+            }
+            let (host, groups) = asks.entry(key).or_insert((part.host, BTreeSet::new()));
+            *host = (*host).min(part.host);
+            groups.insert(*group);
+        }
+    }
+    asks.into_iter()
+        .map(|(epoch, (host, groups))| PeerAsk {
+            epoch,
+            host,
+            groups: groups.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// How one sanitizer GPU step is launched, decided once for all ranks of every host.
@@ -90,6 +135,12 @@ struct StepSyncState {
     staged: Vec<(DeviceId, SanitizerSlotAction)>,
     dispatched: Option<HostDispatchOutcome>,
     aborted: Option<String>,
+    /// The committed slot of the step in progress, when every rank of the step is on this host:
+    /// a cancellation withdraws it while no serving worker has claimed a launch of it
+    /// ([`SanitizerSlotRegistry::withdraw_unclaimed`]), so the ranks waiting for the serving
+    /// workers stop waiting. A step that spans hosts is not withdrawn: ranks of it on another
+    /// host may have launched, and their collective completes only once every rank launched.
+    withdrawable: Option<(Arc<SanitizerSlotRegistry>, u64)>,
 }
 
 /// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
@@ -151,6 +202,7 @@ impl StepSync {
                 staged: Vec::new(),
                 dispatched: None,
                 aborted: None,
+                withdrawable: None,
             }),
             cv: Condvar::new(),
         });
@@ -172,7 +224,18 @@ impl StepSync {
         self.cv.notify_all();
     }
 
+    /// Withdraws the committed slot of the step in progress, if it may be
+    /// ([`StepSyncState::withdrawable`]).
+    fn withdraw_committed(&self, reason: &str) {
+        let committed = service::lock(&self.state).withdrawable.take();
+        if let Some((slots, token)) = committed {
+            let _ = slots.withdraw_unclaimed(token, reason);
+        }
+    }
+
     fn abort_from_cancel(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.withdraw_committed(&reason);
         let mut state = service::lock(&self.state);
         if state.in_host_dispatch {
             // The host dispatch coordinator monitors `cancel` directly before commit and must let
@@ -180,7 +243,7 @@ impl StepSync {
             return;
         }
         if state.aborted.is_none() {
-            state.aborted = Some(reason.into());
+            state.aborted = Some(reason);
         }
         state.staged.clear();
         self.cv.notify_all();
@@ -215,6 +278,7 @@ impl StepSync {
             if state.arrived == self.ranks {
                 let staged = std::mem::take(&mut state.staged);
                 state.in_host_dispatch = true;
+                state.withdrawable = None;
                 (my_round, my_index, Some(staged))
             } else {
                 (my_round, my_index, None)
@@ -312,7 +376,15 @@ impl StepSync {
                         }
                         state.round += 1;
                         state.arrived = 0;
+                        if !peers.spans_hosts() {
+                            state.withdrawable = Some((Arc::clone(&slots), token));
+                        }
                         self.cv.notify_all();
+                    }
+                    // A cancellation that fired while the step was being committed found
+                    // nothing to withdraw yet.
+                    if self.cancel.is_cancelled() {
+                        self.withdraw_committed("sanitizer replay cancelled");
                     }
                     return wait_slot_outcome(&slots, device, token);
                 }
@@ -380,7 +452,7 @@ fn wait_slot_outcome(slots: &SanitizerSlotRegistry, device: DeviceId, token: u64
             action.execute_direct_under(hold).map_err(Into::into)
         }
         SlotWaitOutcome::Aborted(_, reason) => {
-            bail!("committed sanitizer slot aborted unexpectedly: {reason}")
+            bail!("the committed sanitizer slot was withdrawn: {reason}")
         }
     }
 }
@@ -398,7 +470,7 @@ fn dispatch_host_step(
             bail!("sanitizer replay cancelled");
         }
         let local_devices: Vec<DeviceId> = staged.iter().map(|(device, _)| *device).collect();
-        let (overlapping_gpus, peer_driven_groups) = match slots.as_ref() {
+        let (overlapping_gpus, peer_driven_groups, scheduler_epochs) = match slots.as_ref() {
             Some(_) => {
                 let snap = overlapping_serving_routes(&local_devices, &[]);
                 let count = snap.expected_routes.len();
@@ -407,9 +479,9 @@ fn dispatch_host_step(
                     .into_iter()
                     .map(|((dep, epoch, eng), group)| (dep, epoch, eng, group.0))
                     .collect();
-                (count, peer_groups)
+                (count, peer_groups, snap.scheduler_epochs)
             }
-            None => (0, Vec::new()),
+            None => (0, Vec::new(), Vec::new()),
         };
 
         let leader_slots = slots.as_ref();
@@ -419,11 +491,14 @@ fn dispatch_host_step(
                     has_slots: slots.is_some(),
                     overlapping_gpus,
                     peer_driven_groups,
+                    scheduler_epochs,
+                    host: leader_slots.map_or(0, |registry| registry.identity()),
                 },
                 |parts| {
                     let all_have_slots = parts.iter().all(|part| part.has_slots);
                     let total_overlap_gpus: usize =
                         parts.iter().map(|part| part.overlapping_gpus).sum();
+                    let asks = peer_asks(&parts);
                     let mut all_peer_groups: Vec<(String, u64, u64, u8)> = parts
                         .into_iter()
                         .flat_map(|part| part.peer_driven_groups)
@@ -440,6 +515,7 @@ fn dispatch_host_step(
                     ClusterOverlapPlan {
                         total_overlap_gpus,
                         all_peer_groups,
+                        asks,
                         token,
                     }
                 },
@@ -486,11 +562,19 @@ fn dispatch_host_step(
             return Err(anyhow!(failure.reason));
         }
 
-        // Dispatch `SanitizerSlot` synchronously onto every overlapping scheduler-node `Route` on
-        // this host, dropping every `RouteDispatchLease` before Phase-1 wait. Comparing
-        // `snap.expected_routes != expected_map` closes the microsecond window where a route
-        // starts or closes between `register` and dispatch.
+        // Every overlapping serving route must have a party that enqueues the slot among its
+        // batches, or the registered step would wait for a worker that never comes:
+        // - a route whose scheduler node is this host is dispatched to synchronously here,
+        //   dropping every `RouteDispatchLease` before the Phase-1 wait;
+        // - a peer-driven route whose scheduler node is another host of this session is
+        //   dispatched to by that host, which was told its groups (`extra_peer_groups`);
+        // - a peer-driven route whose scheduler node takes no part in this session is asked for
+        //   the slot over the epoch's own peer link (`SlotAsks`), by the one host of the session
+        //   the agreement named for it.
+        // Comparing `snap.expected_routes != expected_map` closes the microsecond window where a
+        // route starts or closes between `register` and dispatch.
         let mut prepared_slots = Vec::new();
+        let mut asked_slots = Vec::new();
         let mut dispatch_err: Option<String> = None;
         {
             let snap = overlapping_serving_routes(&local_devices, &extra_peer_groups);
@@ -508,6 +592,32 @@ fn dispatch_host_step(
                         }
                     }
                 }
+                for ask in &plan.asks {
+                    if dispatch_err.is_some() || ask.host != registry.identity() {
+                        continue;
+                    }
+                    let epoch = &ask.epoch;
+                    let groups = ask.groups.iter().map(|&group| GroupId(group)).collect();
+                    let slot_asks = snap
+                        .peer_asks
+                        .iter()
+                        .find(|(asked, _)| asked == epoch)
+                        .and_then(|(_, slot_asks)| slot_asks.as_ref());
+                    let asked = match slot_asks {
+                        Some(slot_asks) => slot_asks.want(groups, token),
+                        None => Err("its peer link does not serve here".to_owned()),
+                    };
+                    match asked {
+                        Ok(asked) => asked_slots.push(asked),
+                        Err(reason) => {
+                            dispatch_err = Some(format!(
+                                "asking the scheduler node of epoch {} of {} for the sanitizer \
+                                 slot failed: {reason}",
+                                epoch.1, epoch.0
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -522,12 +632,24 @@ fn dispatch_host_step(
                 }
             }
         }
+        if local_ok {
+            for asked in &mut asked_slots {
+                if let Err(reason) = asked.wait_phase1(&cancel_rx) {
+                    dispatch_err = Some(reason);
+                    local_ok = false;
+                    break;
+                }
+            }
+        }
         if !local_ok {
             let reason = dispatch_err
                 .clone()
                 .unwrap_or_else(|| "sanitizer slot Phase-1 aborted".to_owned());
             for prepared in prepared_slots.drain(..) {
                 prepared.abort(reason.clone());
+            }
+            for asked in asked_slots.drain(..) {
+                asked.abort(reason.clone());
             }
         }
 
@@ -536,6 +658,9 @@ fn dispatch_host_step(
             Err(failure) => {
                 for prepared in prepared_slots.drain(..) {
                     prepared.abort(failure.reason.clone());
+                }
+                for asked in asked_slots.drain(..) {
+                    asked.abort(failure.reason.clone());
                 }
                 for &device in &local_devices {
                     registry.remove_if_unclaimed(device, token);
@@ -550,6 +675,9 @@ fn dispatch_host_step(
             for prepared in prepared_slots {
                 prepared.proceed();
             }
+            for asked in asked_slots {
+                asked.proceed();
+            }
             return Ok(HostDispatchOutcome::Slot {
                 slots: Arc::clone(registry),
                 token,
@@ -560,6 +688,9 @@ fn dispatch_host_step(
             dispatch_err.unwrap_or_else(|| "peer host aborted sanitizer slot Phase-1".to_owned());
         for prepared in prepared_slots.drain(..) {
             prepared.abort(abort_reason.clone());
+        }
+        for asked in asked_slots.drain(..) {
+            asked.abort(abort_reason.clone());
         }
         for &device in &local_devices {
             registry.abort_before_commit(device, token, abort_reason.clone());

@@ -267,6 +267,9 @@ pub(super) fn start_peer(
             return Err(error.into());
         }
     };
+    // A sanitizer on this host whose session the scheduler node takes no part in asks it, over
+    // this link, for the slots of its steps on the route that drives these ranks.
+    crate::process::control::host::publish_slot_asks(upstream.slot_asks());
 
     let peer_hosts = hosts.clone();
     let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());

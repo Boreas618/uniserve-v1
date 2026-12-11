@@ -51,6 +51,7 @@ use storage::runtime::GroupId;
 use super::sanitizer_slot::SanitizerSlotRegistry;
 use super::{Input, state_shared_memory};
 use crate::executor::route::Route;
+use crate::executor::upstream::SlotAsks;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 use crate::storage::weights::WeightStore;
 
@@ -396,6 +397,10 @@ struct ServingRouteInfo {
     local_devices: BTreeMap<DeviceId, GroupId>,
     /// Worker groups in this route that span remote peer hosts.
     remote_groups: BTreeSet<GroupId>,
+    /// On a peer host, how a sanitizer of this process asks the epoch's scheduler node for a
+    /// sanitizer slot on the route that drives these workers, once the peer link serves
+    /// ([`ActiveEpochs::publish_slot_asks`]); `None` on the scheduler node.
+    slot_asks: Option<Arc<SlotAsks>>,
 }
 
 /// Snapshot of live serving routes overlapping a set of sanitizer GPUs on this host.
@@ -411,6 +416,12 @@ pub(crate) struct ServingOverlapSnapshot {
     /// Local scheduler-node serving routes overlapping local sanitizer GPUs or any remote
     /// `extra_peer_groups`, paired with their sorted overlapping `GroupId`s and dispatch leases.
     pub(crate) scheduler_routes: Vec<(RouteDispatchLease, Vec<GroupId>)>,
+    /// The epochs whose scheduler node this host is, overlapping or not: a sanitizer session
+    /// that spans this host has it enqueue the slots of those epochs' peer-driven groups.
+    pub(crate) scheduler_epochs: Vec<EpochKey>,
+    /// For each peer-driven serving epoch overlapping local sanitizer GPUs, how to ask its
+    /// scheduler node for a slot (`None` while the peer link does not serve yet).
+    pub(crate) peer_asks: Vec<(EpochKey, Option<Arc<SlotAsks>>)>,
 }
 
 struct ActiveEpochEntry {
@@ -476,7 +487,19 @@ impl ActiveEpochs {
                 is_scheduler_node,
                 local_devices,
                 remote_groups,
+                slot_asks: None,
             });
+        }
+    }
+
+    /// States how a sanitizer of this process asks the scheduler node of peer epoch `key` for
+    /// sanitizer slots, once the epoch's peer link serves.
+    pub(crate) fn publish_slot_asks(&self, key: &EpochKey, slot_asks: Arc<SlotAsks>) {
+        if let Some(info) = lock(&self.entries)
+            .get_mut(key)
+            .and_then(|entry| entry.serving_route.as_mut())
+        {
+            info.slot_asks = Some(slot_asks);
         }
     }
 
@@ -501,6 +524,8 @@ impl ActiveEpochs {
         Some(info.route_id)
     }
 
+    /// Waits until no sanitizer of this process dispatches a slot on the unpublished route, and
+    /// until no peer's ask for one is handled on it ([`Route::stop_peer_slot_asks`]).
     fn drain_route_dispatches(info: &ServingRouteInfo) {
         let (counter, cv) = &*info.in_dispatch;
         let mut count = lock(counter);
@@ -508,6 +533,11 @@ impl ActiveEpochs {
             count = cv
                 .wait(count)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(count);
+
+        if let Some(route) = info.route.upgrade() {
+            route.stop_peer_slot_asks();
         }
     }
 
@@ -546,6 +576,9 @@ impl ActiveEpochs {
             let Some(route) = info.route.upgrade() else {
                 continue;
             };
+            if info.is_scheduler_node {
+                snapshot.scheduler_epochs.push(key.clone());
+            }
 
             let mut matched_groups: BTreeSet<GroupId> = BTreeSet::new();
             for &device in local_devices {
@@ -560,6 +593,11 @@ impl ActiveEpochs {
             }
 
             if !info.is_scheduler_node {
+                if !matched_groups.is_empty() {
+                    snapshot
+                        .peer_asks
+                        .push((key.clone(), info.slot_asks.clone()));
+                }
                 for group_id in matched_groups {
                     snapshot.peer_driven_groups.push((key.clone(), group_id));
                 }
@@ -840,6 +878,17 @@ pub(crate) fn publish_serving_route(
         let ctx = cell.borrow();
         if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
             active.publish_route(key, route, is_scheduler_node, local_devices, remote_groups);
+        }
+    });
+}
+
+/// States how a sanitizer of this process asks the calling peer epoch's scheduler node for
+/// sanitizer slots on the route that drives the epoch's ranks here ([`SlotAsks`]).
+pub(crate) fn publish_slot_asks(slot_asks: Arc<SlotAsks>) {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.publish_slot_asks(key, slot_asks);
         }
     });
 }
