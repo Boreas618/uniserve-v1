@@ -615,23 +615,25 @@ mod tests {
             stop.clone(),
         ));
 
-        async fn next_call(engine: &crate::test_support::ScriptedEngine) -> wire::TuneControllers {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Ok(call) = engine.tuned.try_recv() {
-                    return call;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for TuneControllers"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        async fn next_call(
+            rx: std::sync::mpsc::Receiver<wire::TuneControllers>,
+        ) -> (
+            wire::TuneControllers,
+            std::sync::mpsc::Receiver<wire::TuneControllers>,
+        ) {
+            tokio::task::spawn_blocking(move || {
+                let call = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("timed out waiting for TuneControllers");
+                (call, rx)
+            })
+            .await
+            .expect("next_call blocking task did not panic")
         }
 
-        let first = next_call(&engine1).await;
+        let (first, rx) = next_call(engine1.tuned).await;
         assert!(first.policy_states.is_empty(), "{first:?}");
-        let second = next_call(&engine1).await;
+        let (second, rx) = next_call(rx).await;
         let state_after_first = second
             .policy_states
             .iter()
@@ -639,7 +641,7 @@ mod tests {
             .expect("second call carries state saved from first call");
         assert_eq!(state_after_first.state, 1_u64.to_le_bytes());
 
-        let third = next_call(&engine1).await;
+        let (third, _rx) = next_call(rx).await;
         let state_after_second = third
             .policy_states
             .iter()
@@ -685,7 +687,7 @@ mod tests {
             stop2.clone(),
         ));
 
-        let first_on_new_engine = next_call(&engine2).await;
+        let (first_on_new_engine, _rx2) = next_call(engine2.tuned).await;
         let restored = first_on_new_engine
             .policy_states
             .iter()

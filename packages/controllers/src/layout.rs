@@ -284,9 +284,10 @@ impl Controller for Layout {
             return None;
         };
 
-        // The range the running requests fall in; with nothing measured there is none.
+        // The range the running requests fall in; an idle server emits `running == 0.0` and
+        // `rate == 0.0` every second and must neither record 0.0 throughput nor explore layouts.
         let running = stats(RUNNING).window(self.bounds.window).p50();
-        if !running.is_finite() || running < 0.0 {
+        if !running.is_finite() || running <= 0.0 {
             self.publish_metrics();
             return None;
         }
@@ -668,5 +669,36 @@ mod tests {
         assert_eq!(layout.tried.len(), 1);
         assert!(layout.records.contains_key(&(0, 1)));
         assert!(layout.tried.contains(&(0, 1)));
+    }
+
+    /// Regression test (P0-2): an idle server continuously emits `running == 0.0` and
+    /// `rate == 0.0`; across multiple full windows it must record zero samples, mark zero tried
+    /// entries, and never trigger a spurious epoch switch.
+    #[test]
+    fn idle_server_with_zero_running_requests_records_nothing_and_never_switches() {
+        let mut base = Base::default();
+        let mut layout = Layout::new(bounds());
+        base.series(RUNNING, 0.0);
+        base.series(TOKENS, 0.0);
+
+        for _ in 0..5 {
+            assert_eq!(tune_layout(&mut base, &mut layout, 2, 1), None);
+        }
+        assert!(
+            layout.records.is_empty(),
+            "idle windows must not pollute throughput records: {:?}",
+            layout.records
+        );
+        assert!(
+            layout.tried.is_empty(),
+            "idle windows must not mark layouts tried: {:?}",
+            layout.tried
+        );
+
+        // Once active traffic arrives (`running > 0.0`), normal measurement and exploration resume.
+        base.series(RUNNING, 4.0);
+        base.series(TOKENS, 120.0);
+        assert_eq!(tune_layout(&mut base, &mut layout, 2, 1), Some((1, 2)));
+        assert_eq!(layout.records.get(&(0, 0)).map(|r| r.mean), Some(120.0));
     }
 }
