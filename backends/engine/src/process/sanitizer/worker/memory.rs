@@ -47,6 +47,32 @@ pub(crate) struct PlacementPlan {
     pub(crate) offloaded: bool,
 }
 
+impl PlacementPlan {
+    /// Places the ranks `launch` holds on this host on the plan's devices: the process serves
+    /// those devices, and the rank the deployment places on the `i`-th device the process
+    /// served is placed on the plan's `i`-th device. The deployment's rank numbers, groups and
+    /// positions are kept, so a rank computes what it computes in the serving engine, on the
+    /// device the sanitizer serves it from. Ranks of other hosts keep their devices.
+    pub(crate) fn place(&self, launch: &mut proto::config::EngineArgs) {
+        let served = std::mem::replace(&mut launch.devices, self.devices.clone());
+
+        for group in &mut launch.engine_config.parallel.worker_groups {
+            for rank in &mut group.ranks {
+                if rank.host != launch.host {
+                    continue;
+                }
+                let position = rank
+                    .device
+                    .cuda_ordinal()
+                    .and_then(|ordinal| served.iter().position(|&device| device == ordinal));
+                if let Some(&device) = position.and_then(|position| self.devices.get(position)) {
+                    rank.device = proto::config::RankDevice::cuda(device);
+                }
+            }
+        }
+    }
+}
+
 /// Dynamically chooses whether to offload sanitizer ranks onto idle GPUs not occupied by the
 /// current deployment or run colocated in-process on `serving_devices` (zero hardcoding).
 ///
