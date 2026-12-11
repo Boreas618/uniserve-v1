@@ -724,7 +724,7 @@ impl<const N: usize> Lending<N> {
     }
 }
 
-pub(crate) const PAGES: Lending<11> = Lending {
+pub(crate) const PAGES: Lending<10> = Lending {
     access: [
         Access::Write,
         Access::Write,
@@ -734,7 +734,6 @@ pub(crate) const PAGES: Lending<11> = Lending {
         Access::Read,
         Access::Read,
         Access::Read,
-        Access::Write,
         Access::Read,
         Access::Write,
     ],

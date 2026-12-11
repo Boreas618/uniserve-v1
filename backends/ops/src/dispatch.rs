@@ -319,12 +319,16 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
     launch_on_stream(&context, module, grid, arguments, stream)
 }
 
-/// Hands a native call to its module's plan entry under a planning context ([`crate::plan`]),
-/// in place of the launch a meta context skips; any other meta context plans nothing.
+/// Hands a native call to its module's plan entry under a full planning context ([`crate::plan`]),
+/// in place of the launch a meta context skips; a workspace-only sizing context and any other
+/// meta context run no planning entries.
 fn plan(context: &context::Context, module: &Module, arguments: &mut [Arg<'_>]) -> Result<()> {
     let (Some(planner), Some(image)) = (context.planner(), module.image.as_ref()) else {
         return Ok(());
     };
+    if !planner.has_scratch() {
+        return Ok(());
+    }
     image.plan(planner, arguments)
 }
 
