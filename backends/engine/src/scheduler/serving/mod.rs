@@ -114,6 +114,8 @@ pub(in crate::scheduler::serving) enum StoreEnd {
 pub(super) struct Loading {
     pub(in crate::scheduler::serving) load: Load,
     pub(in crate::scheduler::serving) owner: OwnerId,
+    /// Group index in [`Scheduler::groups`] hosting this load.
+    pub(in crate::scheduler::serving) group: usize,
     pub(in crate::scheduler::serving) blocks: Vec<(u8, u32, Key, Option<bool>)>,
     /// The blocks, by index into `blocks`, whose load the pool found no room for: each is asked
     /// again once room returns ([`Scheduler::load_room`]).
@@ -126,6 +128,13 @@ pub(super) struct Loading {
     /// group's device holds the key already, and the owner's pages do not. The machine learns
     /// them as loaded, and the admission's map pins them as any shared block it finds.
     pub(in crate::scheduler::serving) unfilled: Vec<usize>,
+    /// Resident device shared-block keys in `group` that this waiting request's prefix relies on
+    /// alongside `blocks` to reach its target prefix-hit depth on admission. Protected from
+    /// unheld-cache eviction and demotion while the load is non-yielding so loading suffix blocks
+    /// from the host tier cannot self-evict the request's own resident prefix.
+    pub(in crate::scheduler::serving) protected_keys: HashSet<Key>,
+    /// `(context_index, key)` entries matching `protected_keys` for per-context evictable counts.
+    pub(in crate::scheduler::serving) protected_by_ctx: Vec<(usize, Key)>,
     /// When the load began, for measuring the host-to-device `load` phase against its calibrated
     /// lower bound.
     pub(in crate::scheduler::serving) started: Instant,

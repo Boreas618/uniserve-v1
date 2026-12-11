@@ -2,11 +2,14 @@
 
 use std::collections::HashSet;
 
+use hlse_core::contexts::{Chained, Kind, passes, prefix_hit_depth};
 use hlse_core::serving::Load;
+use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use crate::scheduler::Scheduler;
+use crate::scheduler::serving::admit::isolation_salt;
 use crate::scheduler::serving::{Loading, Places};
 
 impl Scheduler {
@@ -107,15 +110,199 @@ impl Scheduler {
             self.perform();
             return;
         }
+        let id = load.request();
+        let group = usize::try_from(load.group())
+            .ok()
+            .filter(|&g| g < self.groups.len())
+            .or_else(|| self.requests.homes.get(&id).copied())
+            .unwrap_or(0);
+        let (protected_keys, protected_by_ctx) = self.loading_resident_prefix(group, id);
+        for key in &protected_keys {
+            if let Some(block_id) = self.blocks.catalogue.id_of(key) {
+                self.blocks.catalogue.reused(block_id);
+            }
+        }
         self.tier.loading.push(Loading {
             load,
             owner,
+            group,
             blocks,
             short: Vec::new(),
             yielding: false,
             unfilled: Vec::new(),
+            protected_keys,
+            protected_by_ctx,
             started: self.clock.now(),
         });
+    }
+
+    /// Computes every resident shared block in `group` that waiting request `id` relies on
+    /// alongside its host-tier `Load` to reach its target prefix-hit depth on admission.
+    ///
+    /// Uses the exact reachability rule ([`prefix_hit_depth`] + [`passes`]) shared with
+    /// [`hlse_core::contexts::Contexts::tier_hits`], covering unbounded `Append`, sliding-window
+    /// `Append`, and `Overwrite` snapshot contexts uniformly.
+    fn loading_resident_prefix(
+        &self,
+        group: usize,
+        id: RequestId,
+    ) -> (HashSet<Key>, Vec<(usize, Key)>) {
+        let mut keys = HashSet::new();
+        let mut by_ctx = Vec::new();
+        let (Some(slot), Some(entry)) = (self.serving.slot(id), self.requests.get(&id)) else {
+            return (keys, by_ctx);
+        };
+        let contexts = self.serving.contexts();
+        let Some(req) = contexts.requests().get(slot) else {
+            return (keys, by_ctx);
+        };
+        let b = contexts.block_size();
+        let decls = contexts.decls();
+        let computation = contexts.computation();
+        let len = req.rec.len();
+        if len == 0 || b == 0 || decls.is_empty() {
+            return (keys, by_ctx);
+        }
+        let depths = (len - 1) / b + 1;
+        if depths <= 1 {
+            return (keys, by_ctx);
+        }
+        let Some(chained) = Chained::new(
+            isolation_salt(entry.input.cache.isolation_key, entry.input.adapter),
+            req.rec.clone(),
+            req.inputs.clone(),
+            b,
+            computation,
+            decls,
+        ) else {
+            return (keys, by_ctx);
+        };
+
+        let mut present: Vec<Vec<bool>> = Vec::with_capacity(decls.len());
+        for (c, decl) in decls.iter().enumerate() {
+            if matches!(decl.kind, Kind::Append) {
+                let mut row = Vec::with_capacity(depths - 1);
+                for k in 0..(depths - 1) {
+                    let found = chained.block_digests()[c].get(k).is_some_and(|d| {
+                        contexts.shared_entry(group, d).is_some() || contexts.has_tier_block(d)
+                    });
+                    row.push(found);
+                }
+                present.push(row);
+            } else {
+                let mut row = Vec::with_capacity(depths);
+                row.push(true);
+                for j in 1..depths {
+                    let found = chained.snapshot_digest(computation, c, j).is_some_and(|d| {
+                        contexts.shared_entry(group, &d).is_some() || contexts.has_tier_block(&d)
+                    });
+                    row.push(found);
+                }
+                present.push(row);
+            }
+        }
+        let depth = prefix_hit_depth(decls, b, len, &present);
+        let target = depth / b;
+        if target == 0 {
+            return (keys, by_ctx);
+        }
+
+        for (c, decl) in decls.iter().enumerate() {
+            if matches!(decl.kind, Kind::Append) {
+                for k in 0..target {
+                    if passes(Some(k), depth, decl.window, b) {
+                        continue;
+                    }
+                    if let Some(d) = chained.block_digests()[c].get(k)
+                        && contexts.shared_entry(group, d).is_some()
+                    {
+                        let key = Key(d.0);
+                        if keys.insert(key) {
+                            by_ctx.push((c, key));
+                        }
+                    }
+                }
+            } else if let Some(d) = chained.snapshot_digest(computation, c, target)
+                && contexts.shared_entry(group, &d).is_some()
+            {
+                let key = Key(d.0);
+                if keys.insert(key) {
+                    by_ctx.push((c, key));
+                }
+            }
+        }
+        (keys, by_ctx)
+    }
+
+    /// Exact count of named unheld shared blocks in `(group, ctx)` eligible for cache eviction or
+    /// host demotion, excluding resident prefix blocks pinned by active non-yielding host-tier
+    /// [`Loading`] operations on `group`.
+    pub(in crate::scheduler::serving) fn evictable_unheld_named_count(
+        &self,
+        group: usize,
+        ctx: usize,
+    ) -> usize {
+        let base = self.effective_unheld_named_count(group, ctx);
+        if base == 0 || self.tier.loading.is_empty() {
+            return base;
+        }
+        let contexts = self.serving.contexts();
+        let active_loads: Vec<&Loading> = self
+            .tier
+            .loading
+            .iter()
+            .filter(|l| !l.yielding && l.group == group && !l.protected_by_ctx.is_empty())
+            .collect();
+        if active_loads.is_empty() {
+            return base;
+        }
+        let mut protected = 0usize;
+        if active_loads.len() == 1 {
+            for &(c, key) in &active_loads[0].protected_by_ctx {
+                if c != ctx {
+                    continue;
+                }
+                let core_key = hlse_core::key::Key(key.0);
+                if contexts
+                    .shared_entry(group, &core_key)
+                    .is_some_and(|e| e.id.is_some())
+                    && self.effective_holder_count(group, &key) == 0
+                {
+                    protected += 1;
+                }
+            }
+        } else {
+            let mut seen = HashSet::new();
+            for load in active_loads {
+                for &(c, key) in &load.protected_by_ctx {
+                    if c != ctx || !seen.insert(key) {
+                        continue;
+                    }
+                    let core_key = hlse_core::key::Key(key.0);
+                    if contexts
+                        .shared_entry(group, &core_key)
+                        .is_some_and(|e| e.id.is_some())
+                        && self.effective_holder_count(group, &key) == 0
+                    {
+                        protected += 1;
+                    }
+                }
+            }
+        }
+        base.saturating_sub(protected)
+    }
+
+    /// Whether `(group, ctx)` holds at least one named unheld shared block eligible for eviction
+    /// or host demotion (excluding active non-yielding host-tier load prefixes).
+    pub(in crate::scheduler::serving) fn has_evictable_unheld_named(
+        &self,
+        group: usize,
+        ctx: usize,
+    ) -> bool {
+        if self.tier.loading.is_empty() {
+            return self.has_effective_unheld_named(group, ctx);
+        }
+        self.evictable_unheld_named_count(group, ctx) > 0
     }
 
     /// The pool found no room for the pages of `owner`'s block at `(class, at)` that a `Load`

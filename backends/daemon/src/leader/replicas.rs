@@ -900,6 +900,7 @@ impl Replicas {
         // The request's waiter number, the same in each ask while this call holds it; taken at
         // its first ask, so a request whose route stands takes none.
         let mut waiter = None;
+        let mut route_wait_started: Option<tokio::time::Instant> = None;
         loop {
             self.wait_ready().await?;
             let mut serving = self.serving_now();
@@ -932,11 +933,32 @@ impl Replicas {
             (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter).await?;
             if prefill_slot.is_none() {
                 // Wait event-driven for any scheduler stats report (free KV positions), request
-                // completion, or replica/engine status change before re-routing.
+                // completion, replica/engine status change, or the configured `starvation_timeout`
+                // bound (so `Router::starved_at` runs promptly even on an idle/quiet cluster;
+                // sleeps purely event-driven with zero timer when unset).
+                let started = *route_wait_started.get_or_insert_with(tokio::time::Instant::now);
+                let starvation_bound = serving
+                    .first()
+                    .and_then(|replica| replica.config().engine.scheduler.starvation_timeout)
+                    .filter(|duration| !duration.is_zero());
+                let starvation_sleep = async {
+                    match starvation_bound {
+                        Some(bound) => {
+                            let deadline = started + bound + Duration::from_millis(1);
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     () = crate::updates::observe::next_record(&mut records) => {}
                     () = crate::updates::observe::next_record(&mut completions) => {}
                     () = status.changed() => {}
+                    () = starvation_sleep => {
+                        // Reset so if routing still defers (e.g. every slot genuinely lacks room),
+                        // the next wait sleeps a fresh bound instead of spinning at 0ns.
+                        route_wait_started = None;
+                    }
                 }
             }
         }
