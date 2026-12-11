@@ -2328,3 +2328,577 @@ fn sanitizer_slot_co_resident_two_routes_fence_and_mid_switch_close_hands_off() 
     }
     assert_eq!(runs3.load(Ordering::Acquire), 1);
 }
+
+/// Test `Runner` backed by a real expert-union [`Member`] (`HostGroup::local`) so `Route` and
+/// `Worker` threads exercise the exact production `Job::SanitizerSlot -> Runner::quiesce_union ->
+/// Member::agree_barrier` rendezvous on pure CPU without CUDA hardware.
+struct UnionProbeRunner {
+    functions: Vec<String>,
+    graphs: Graphs,
+    member: crate::runner::step::plan::experts::Member,
+    /// Optional one-shot `(enter_tx, release_rx)` hook fired right before `Member::enter` on the
+    /// first real batch so tests can deterministically land `Job::SanitizerSlot` ahead of
+    /// `expert_join` on an idle peer.
+    enter_gate: Option<(
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    )>,
+    /// Optional signal fired the instant `quiesce_union` begins on this worker.
+    quiesce_started: Option<crossbeam_channel::Sender<()>>,
+    /// Counter of pre-slot union rounds drained inside `quiesce_union`.
+    quiesce_joins: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Forward for UnionProbeRunner {
+    fn buckets(&self) -> Vec<Bucket> {
+        Vec::new()
+    }
+
+    fn forward(&self, _: &Bucket) -> crate::worker::Result<Vec<Tensor>> {
+        Err(crate::worker::Error::Unsupported(
+            "union probe runner holds no model".to_owned(),
+        ))
+    }
+
+    fn idle_inputs(&self, _: &Bucket, _: &mut [u8]) -> crate::worker::Result<()> {
+        Ok(())
+    }
+
+    fn graphs(&self) -> &Graphs {
+        &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        crate::runner::graphs::tests::packages()
+    }
+}
+
+impl Runner for UnionProbeRunner {
+    fn functions(&self) -> &[String] {
+        &self.functions
+    }
+
+    fn capturer(&self, graphs: Graphs) -> crate::worker::Result<Box<dyn Forward>> {
+        Ok(Box::new(crate::runner::HostForward::new(
+            graphs,
+            crate::runner::graphs::tests::packages(),
+        )))
+    }
+
+    fn prepare_inputs(
+        &mut self,
+        batch: &ScheduleOutput,
+        _: &PageTable,
+    ) -> crate::worker::Result<Bucket> {
+        Ok(Bucket::decode(
+            batch.shape.rows,
+            batch.shape.mode.is_greedy(),
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        batch: &ScheduleOutput,
+        _: &PageTable,
+    ) -> crate::worker::Result<platform::Event<platform::Completed, BatchOutput>> {
+        if batch.shape.is_expert_join() {
+            let _ = self.member.join(batch)?;
+            return Ok(
+                platform::Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?,
+            );
+        }
+        if let Some((entered, release)) = self.enter_gate.take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        let tokens = u32::try_from(batch.requests.len().max(1)).unwrap_or(1);
+        let _agreed = self.member.enter(tokens, 1, batch)?;
+        let output = BatchOutput {
+            calls: batch.requests.iter().map(|_| sampled(batch.id.0)).collect(),
+            ..BatchOutput::default()
+        };
+        Ok(platform::Event::pending(output, Vec::new(), Vec::new()).wait()?)
+    }
+
+    fn quiesce_union(&mut self) -> crate::worker::Result<()> {
+        if let Some(tx) = self.quiesce_started.take() {
+            let _ = tx.send(());
+        }
+        while let Some(_agreed) = self.member.agree_barrier()? {
+            self.quiesce_joins
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn copy(
+        &mut self,
+        _: &[BlockCopy],
+    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
+        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    }
+
+    fn maps(&mut self, region: u8) -> bool {
+        [DEVICE, HOST].contains(&region)
+    }
+}
+
+/// One-shot test gate `(entered_tx, release_rx)` synchronizing a worker thread before `Member::enter`.
+type UnionGate = (
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+);
+
+/// Handles for a spawned 4-group DEP4 expert-union test route.
+struct Dep4UnionFixture {
+    route: Arc<Route>,
+    workers: Vec<Arc<crate::worker::Worker>>,
+    host_groups: Vec<Arc<crate::parallel::HostGroup>>,
+    quiesce_joins: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+/// Spawns 4 independent DP groups (`GroupId(0..4)`) coupled via one real 4-rank `HostGroup`
+/// expert union (`Member` + `worker.join` hook).
+fn spawn_dep4_union_route(
+    mut enter_gates: Vec<Option<UnionGate>>,
+    mut quiesce_signals: Vec<Option<crossbeam_channel::Sender<()>>>,
+    base_device: i32,
+) -> Dep4UnionFixture {
+    use std::collections::BTreeSet;
+    use std::sync::{OnceLock, Weak};
+
+    use platform::DeviceId;
+
+    use crate::parallel::HostGroup;
+    use crate::runner::step::plan::experts::{JoinHook, Member};
+
+    let host_groups: Vec<Arc<HostGroup>> = HostGroup::local(4)
+        .expect("local 4-rank HostGroup")
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let targets: Arc<OnceLock<Vec<Weak<crate::worker::Worker>>>> = Arc::default();
+
+    let mut watermarks = Vec::with_capacity(4);
+    let mut workers = Vec::with_capacity(4);
+    let mut quiesce_joins = Vec::with_capacity(4);
+    for (rank, host_group) in host_groups.iter().enumerate() {
+        let group_id = GroupId(rank as u8);
+        let wm = Watermark::new(group_id, 1, Vec::new());
+        let hook_group = Arc::clone(host_group);
+        let hook_targets = Arc::clone(&targets);
+        let hook: JoinHook = Arc::new(move |batch: ScheduleOutput| {
+            let members = hook_targets
+                .get()
+                .ok_or(crate::worker::Error::State("union workers unset"))?;
+            let round = batch.id.0;
+            for (peer, weak) in members.iter().enumerate() {
+                if peer == rank || !hook_group.claim_peer_join(peer, round) {
+                    continue;
+                }
+                let worker = weak
+                    .upgrade()
+                    .ok_or(crate::worker::Error::State("union worker closed"))?;
+                let mut join = batch.clone();
+                join.group = worker.group();
+                worker.join(join)?;
+            }
+            Ok(())
+        });
+        let shape = ops::moe::exchange::TransportShape {
+            ranks: 4,
+            rank: rank as u32,
+            experts: 4,
+            hidden: 16,
+            max_tokens: 32,
+            top: 2,
+            dtype: tensor::DType::BF16,
+            device: base_device + rank as i32,
+            multiprocessors: 8,
+            attention_ranks: 0,
+        };
+        let member = Member::new(Arc::clone(host_group), shape, hook, 2).expect("union member");
+        let joins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kernels = Arc::new(ops::Generation::new(1));
+        let runner = UnionProbeRunner {
+            functions: vec!["decode".to_owned()],
+            graphs: Graphs::meta(Arc::clone(&kernels), 0),
+            member,
+            enter_gate: enter_gates[rank].take(),
+            quiesce_started: quiesce_signals[rank].take(),
+            quiesce_joins: Arc::clone(&joins),
+        };
+        let worker = Arc::new(
+            crate::worker::Worker::spawn(
+                None,
+                vec![Box::new(runner)],
+                kernels,
+                PageTable::new(group_id, &[(DEVICE, 64), (HOST, 64)], &[1]),
+                Arc::clone(&wm),
+                0,
+            )
+            .expect("spawn DEP4 worker"),
+        );
+        worker.set_slot_device(DeviceId(base_device + rank as i32));
+        watermarks.push(wm);
+        workers.push(worker);
+        quiesce_joins.push(joins);
+    }
+
+    targets
+        .set(workers.iter().map(Arc::downgrade).collect())
+        .expect("set union targets");
+
+    let mut route = Route::new(watermarks, workers.clone(), Vec::new()).expect("DEP4 route");
+    route.add_coupled_groups((0..4).map(GroupId).collect::<BTreeSet<_>>());
+    Dep4UnionFixture {
+        route: Arc::new(route),
+        workers,
+        host_groups,
+        quiesce_joins,
+    }
+}
+
+/// Regression for `#2387` (`topo-03-evidence` DEP4 150s watchdog deadlock):
+/// When 4 independent DP groups share one expert union and `DeviceId(3)` dequeues
+/// `Job::SanitizerSlot` ahead of its peers' pre-slot decode batches (`3906`, etc.) and ahead of
+/// `expert_join`, `Thread::sanitizer_slot` MUST drain all pre-slot union rounds via
+/// `Runner::quiesce_union` (`Member::agree_barrier`) before entering Phase-1 `wait_prepare`,
+/// eliminating the AB-BA deadlock while preserving full post-slot serving and idle-peer wakeups.
+#[test]
+fn dep4_sanitizer_slot_quiesces_asymmetric_expert_union_without_abba_deadlock() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+    let _entered = ctx.enter();
+
+    let (g0_entered_tx, g0_entered_rx) = crossbeam_channel::bounded(1);
+    let (g0_release_tx, g0_release_rx) = crossbeam_channel::bounded(1);
+    let (g1_entered_tx, g1_entered_rx) = crossbeam_channel::bounded(1);
+    let (g1_release_tx, g1_release_rx) = crossbeam_channel::bounded(1);
+    let (g2_entered_tx, g2_entered_rx) = crossbeam_channel::bounded(1);
+    let (g2_release_tx, g2_release_rx) = crossbeam_channel::bounded(1);
+    let (g3_quiesce_tx, g3_quiesce_rx) = crossbeam_channel::bounded(1);
+
+    let base_dev = 700;
+    let Dep4UnionFixture {
+        route,
+        workers: _workers,
+        host_groups: _host_groups,
+        quiesce_joins,
+    } = spawn_dep4_union_route(
+        vec![
+            Some((g0_entered_tx, g0_release_rx)),
+            Some((g1_entered_tx, g1_release_rx)),
+            Some((g2_entered_tx, g2_release_rx)),
+            None,
+        ],
+        vec![None, None, None, Some(g3_quiesce_tx)],
+        base_dev,
+    );
+
+    let decode_in_group = |group: u8, id: u64, rows: u32| {
+        let mut batch = decode(id, rows);
+        batch.group = GroupId(group);
+        batch
+    };
+
+    // Enqueue asymmetric pre-slot serving batches: G0 has 2 batches, G1 has 1, G2 has 1, G3 has 0.
+    let sub_g0_1 = route.submit(decode_in_group(0, 10, 2)).expect("g0 batch 1");
+    let sub_g0_2 = route.submit(decode_in_group(0, 11, 1)).expect("g0 batch 2");
+    let sub_g1_1 = route.submit(decode_in_group(1, 20, 3)).expect("g1 batch 1");
+    let sub_g2_1 = route.submit(decode_in_group(2, 30, 1)).expect("g2 batch 1");
+
+    // Wait until G0, G1, G2 are all executing their first pre-slot batch (just before `Member::enter`).
+    g0_entered_rx.recv_timeout(LONG).expect("g0 entered");
+    g1_entered_rx.recv_timeout(LONG).expect("g1 entered");
+    g2_entered_rx.recv_timeout(LONG).expect("g2 entered");
+
+    // Register sanitizer actions on all 4 devices and dispatch `Job::SanitizerSlot`.
+    let token = slots.next_token();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let devices: Vec<DeviceId> = (0..4).map(|i| DeviceId(base_dev + i)).collect();
+    for &dev in &devices {
+        let count = Arc::clone(&executed);
+        slots.register(
+            dev,
+            token,
+            BTreeSet::from([route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+
+    let mut prepared = route
+        .prepare_sanitizer_slot(&[GroupId(0), GroupId(1), GroupId(2), GroupId(3)], token)
+        .expect("prepare sanitizer slot");
+
+    // Confirm G3 (which had 0 pre-slot batches) dequeued `Job::SanitizerSlot` FIRST and entered
+    // `quiesce_union` BEFORE G0/G1/G2 entered `Member::enter` — the exact ordering that previously
+    // deadlocked G3 inside `wait_prepare` while G0/G1/G2 blocked in `all_gather_fixed`.
+    g3_quiesce_rx
+        .recv_timeout(LONG)
+        .expect("g3 entered quiesce_union ahead of peers' pre-slot batches");
+
+    // Queue a post-slot serving batch on G3 behind `Job::SanitizerSlot`, then release G0/G1/G2.
+    let sub_g3_post = route
+        .submit(decode_in_group(3, 40, 1))
+        .expect("g3 post-slot batch");
+    let _ = g0_release_tx.send(());
+    let _ = g1_release_tx.send(());
+    let _ = g2_release_tx.send(());
+
+    // All pre-slot batches drain cleanly through `quiesce_union`, and Phase-1 reaches consensus.
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    prepared
+        .wait_phase1(&cancel_rx)
+        .expect("DEP4 sanitizer slot Phase-1 must complete without AB-BA deadlock");
+
+    assert!(matches!(
+        sub_g0_1.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert!(matches!(
+        sub_g0_2.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert!(matches!(
+        sub_g1_1.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert!(matches!(
+        sub_g2_1.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert_eq!(
+        quiesce_joins[3].load(Ordering::Acquire),
+        2,
+        "G3 must have drained both pre-slot rounds inside quiesce_union"
+    );
+    assert_eq!(quiesce_joins[1].load(Ordering::Acquire), 1);
+    assert_eq!(quiesce_joins[2].load(Ordering::Acquire), 1);
+    assert_eq!(quiesce_joins[0].load(Ordering::Acquire), 0);
+
+    // Commit and release Phase-2: every device runs its sanitizer action once.
+    slots.mark_committed(&devices, token);
+    prepared.proceed();
+    for &dev in &devices {
+        assert!(matches!(
+            slots.wait_or_take(dev, token),
+            SlotWaitOutcome::Completed(Ok(()))
+        ));
+    }
+    assert_eq!(executed.load(Ordering::Acquire), 4);
+
+    // Post-slot serving on G3 (which wakes idle G0..G2) and a subsequent solo batch on G0 (which
+    // wakes idle G1..G3) must both complete cleanly with aligned union rounds.
+    assert!(matches!(
+        sub_g3_post.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    let sub_g0_post = route
+        .submit(decode_in_group(0, 50, 2))
+        .expect("g0 post-slot solo batch");
+    assert!(matches!(
+        sub_g0_post.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+}
+
+/// Regression for partial-GPU overlap over an expert union (e.g., TP2 sanitizer overlapping GPUs
+/// 0..1 of a 4-GPU DEP4 route): `Route::prepare_sanitizer_slot(&[GroupId(0), GroupId(1)], token)`
+/// must expand via `coupled_groups` to include non-overlapping sibling groups `GroupId(2..3)` as
+/// `SlotRole::Bystander` so an active pre-slot batch on `GroupId(3)` drains cleanly through
+/// `quiesce_union` instead of stranding the union.
+#[test]
+fn dep4_partial_overlap_sanitizer_slot_closes_over_coupled_expert_union() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+    let _entered = ctx.enter();
+
+    let (g3_entered_tx, g3_entered_rx) = crossbeam_channel::bounded(1);
+    let (g3_release_tx, g3_release_rx) = crossbeam_channel::bounded(1);
+    let (g0_quiesce_tx, g0_quiesce_rx) = crossbeam_channel::bounded(1);
+
+    let base_dev = 710;
+    let Dep4UnionFixture {
+        route,
+        workers: _workers,
+        host_groups: _host_groups,
+        quiesce_joins,
+    } = spawn_dep4_union_route(
+        vec![None, None, None, Some((g3_entered_tx, g3_release_rx))],
+        vec![Some(g0_quiesce_tx), None, None, None],
+        base_dev,
+    );
+
+    // Start a pre-slot batch ONLY on non-overlapping Group 3.
+    let mut batch_g3 = decode(101, 2);
+    batch_g3.group = GroupId(3);
+    let sub_g3 = route.submit(batch_g3).expect("g3 pre-slot batch");
+    g3_entered_rx.recv_timeout(LONG).expect("g3 entered");
+
+    // Sanitizer only overlaps GPUs 0 and 1 (`GroupId(0)` and `GroupId(1)`).
+    let token = slots.next_token();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let overlap_devices = [DeviceId(base_dev), DeviceId(base_dev + 1)];
+    for &dev in &overlap_devices {
+        let count = Arc::clone(&executed);
+        slots.register(
+            dev,
+            token,
+            BTreeSet::from([route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+    }
+
+    // Call `prepare_sanitizer_slot` with ONLY the two overlapping groups `[G0, G1]`.
+    let mut prepared = route
+        .prepare_sanitizer_slot(&[GroupId(0), GroupId(1)], token)
+        .expect("prepare partial-overlap sanitizer slot");
+    g0_quiesce_rx
+        .recv_timeout(LONG)
+        .expect("g0 entered quiesce_union");
+    let _ = g3_release_tx.send(());
+
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    prepared
+        .wait_phase1(&cancel_rx)
+        .expect("coupled union closure lets bystander G3 drain and reach Phase-1");
+    assert!(matches!(
+        sub_g3.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert_eq!(quiesce_joins[0].load(Ordering::Acquire), 1);
+    assert_eq!(quiesce_joins[1].load(Ordering::Acquire), 1);
+    assert_eq!(quiesce_joins[2].load(Ordering::Acquire), 1);
+    assert_eq!(quiesce_joins[3].load(Ordering::Acquire), 0);
+
+    slots.mark_committed(&overlap_devices, token);
+    prepared.proceed();
+    for &dev in &overlap_devices {
+        assert!(matches!(
+            slots.wait_or_take(dev, token),
+            SlotWaitOutcome::Completed(Ok(()))
+        ));
+    }
+    assert_eq!(executed.load(Ordering::Acquire), 2);
+
+    // Serving continues cleanly across all 4 groups after partial-overlap slot.
+    let mut after = decode(102, 1);
+    after.group = GroupId(2);
+    let sub_after = route.submit(after).expect("post-slot batch on G2");
+    assert!(matches!(
+        sub_after.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+}
+
+/// Verifies that aborting the expert-union `HostGroup` during shutdown while a member is blocked
+/// inside `Thread::sanitizer_slot -> Runner::quiesce_union` immediately fails Phase-1 and unblocks
+/// both the sanitizer caller and every worker thread without hanging.
+#[test]
+fn dep4_sanitizer_slot_quiesce_aborts_cleanly_on_host_group_shutdown() {
+    use std::collections::BTreeSet;
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::host::EpochContext;
+    use crate::process::control::sanitizer_slot::{SanitizerSlotAction, SanitizerSlotRegistry};
+
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+    let _entered = ctx.enter();
+
+    let (g0_entered_tx, g0_entered_rx) = crossbeam_channel::bounded(1);
+    let (g0_release_tx, g0_release_rx) = crossbeam_channel::bounded(1);
+    let (g3_quiesce_tx, g3_quiesce_rx) = crossbeam_channel::bounded(1);
+
+    let base_dev = 720;
+    let Dep4UnionFixture {
+        route,
+        workers,
+        host_groups,
+        quiesce_joins: _joins,
+    } = spawn_dep4_union_route(
+        vec![Some((g0_entered_tx, g0_release_rx)), None, None, None],
+        vec![None, None, None, Some(g3_quiesce_tx)],
+        base_dev,
+    );
+
+    let mut batch_g0 = decode(201, 1);
+    batch_g0.group = GroupId(0);
+    let _sub_g0 = route.submit(batch_g0).expect("g0 held batch");
+    g0_entered_rx.recv_timeout(LONG).expect("g0 entered");
+
+    let token = slots.next_token();
+    for i in 0..4 {
+        slots.register(
+            DeviceId(base_dev + i),
+            token,
+            BTreeSet::from([route.id()]),
+            SanitizerSlotAction::new(None, GroupMode::GraphSubmit, || Ok(())),
+        );
+    }
+    let mut prepared = route
+        .prepare_sanitizer_slot(&[GroupId(0), GroupId(1), GroupId(2), GroupId(3)], token)
+        .expect("prepare sanitizer slot");
+    g3_quiesce_rx
+        .recv_timeout(LONG)
+        .expect("g3 blocked inside quiesce_union");
+
+    // Simulate orderly epoch shutdown: abort `HostGroup`, release G0's test gate, and close queues.
+    for hg in &host_groups {
+        hg.abort();
+    }
+    let _ = g0_release_tx.send(());
+    for worker in &workers {
+        let _ = worker.begin_close_queue();
+    }
+
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(1);
+    let err = prepared
+        .wait_phase1(&cancel_rx)
+        .expect_err("aborted host group must fail sanitizer Phase-1 promptly");
+    assert!(
+        err.contains("expert-union quiesce failed") || err.contains("closed"),
+        "unexpected Phase-1 abort reason: {err}"
+    );
+    prepared.abort(err);
+
+    for worker in &workers {
+        worker.finish_close_queue();
+    }
+    drop(route);
+    drop(workers);
+}

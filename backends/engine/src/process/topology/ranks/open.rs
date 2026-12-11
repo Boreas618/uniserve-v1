@@ -1268,7 +1268,11 @@ pub(crate) fn spawn(
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
 ) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
-    let (watermarks, workers) = spawn_workers(
+    let SpawnedWorkers {
+        watermarks,
+        workers,
+        coupled_groups,
+    } = spawn_workers(
         ranks,
         (layout, opened),
         registers,
@@ -1276,12 +1280,20 @@ pub(crate) fn spawn(
         None,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )?;
-    let route = Route::new(watermarks, workers.clone(), remotes)?;
+    let mut route = Route::new(watermarks, workers.clone(), remotes)?;
+    for coupled in coupled_groups {
+        route.add_coupled_groups(coupled);
+    }
     Ok((Arc::new(route), workers))
 }
 
-/// Watermarks and local rank workers produced by [`spawn_workers`] before constructing [`Route`].
-pub(crate) type SpawnedWorkers = (Vec<Arc<Watermark>>, Vec<Arc<Worker>>);
+/// Watermarks, local rank workers, and coupled expert-union group sets produced by
+/// [`spawn_workers`] before constructing [`Route`].
+pub(crate) struct SpawnedWorkers {
+    pub(crate) watermarks: Vec<Arc<Watermark>>,
+    pub(crate) workers: Vec<Arc<Worker>>,
+    pub(crate) coupled_groups: Vec<std::collections::BTreeSet<GroupId>>,
+}
 
 /// Spawns this process's workers and constructs each group's [`Watermark`] without issuing any
 /// peer-link RPCs.
@@ -1447,7 +1459,24 @@ pub(crate) fn spawn_workers(
             .map_err(|_| anyhow::anyhow!("the expert union's workers were set already"))?;
     }
 
-    Ok((watermarks, workers))
+    let union_groups: std::collections::BTreeSet<GroupId> = ranks
+        .iter()
+        .zip(&placed)
+        .filter_map(|(rank, &(group_id, _))| {
+            let Loaded::Text(text) = &rank.loaded;
+            text.union.is_some().then_some(group_id)
+        })
+        .collect();
+    let coupled_groups = if union_groups.len() > 1 {
+        vec![union_groups]
+    } else {
+        Vec::new()
+    };
+    Ok(SpawnedWorkers {
+        watermarks,
+        workers,
+        coupled_groups,
+    })
 }
 
 /// The place of each host part `rank` copies with among the host parts its session's group
@@ -2038,7 +2067,11 @@ mod tests {
         // Neither peer has started `Upstream::serve` yet (simulating peers still inside their
         // own `warm_up`). `spawn_workers` must return immediately without sending
         // `StageColdInstall` or blocking on either peer link.
-        let (watermarks, workers) = spawn_workers(
+        let SpawnedWorkers {
+            watermarks,
+            workers,
+            coupled_groups,
+        } = spawn_workers(
             &mut [],
             (&open, &opened),
             &|_| Ok(Vec::new()),
@@ -2047,6 +2080,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .expect("spawn_workers must not block on unserved remote peers");
+        assert!(coupled_groups.is_empty());
         assert!(workers.is_empty());
         assert_eq!(watermarks.len(), 1);
         assert_eq!(watermarks[0].group(), group);

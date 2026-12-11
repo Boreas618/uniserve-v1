@@ -770,6 +770,20 @@ impl Thread {
         let Some(prepare) = ticket.prepare.take() else {
             return Ok(());
         };
+        // In an expert union (e.g., DEP4/DEP8/PD+EP), independent DP worker queues can hold
+        // asymmetric serving batches ahead of `Job::SanitizerSlot`. Drain every pre-slot union
+        // round through `Runner::quiesce_union` BEFORE entering Phase-1 `report_prepared` /
+        // `wait_prepare` so no member parks while sibling members wait in `Member::enter` for an
+        // `expert_join` queued behind this slot, and no active join races with `StepHold`.
+        for runner in &mut self.runners {
+            if let Err(error) = runner.quiesce_union() {
+                prepare.fail(format!(
+                    "expert-union quiesce failed for sanitizer slot {}: {error}",
+                    ticket.token
+                ));
+                return Err(error);
+            }
+        }
         let slots = ticket
             .registry()
             .cloned()

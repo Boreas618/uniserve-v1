@@ -649,6 +649,13 @@ pub trait Runner: Forward {
         let _ = batch;
     }
 
+    /// Drains any in-flight expert-union steps initiated by sibling groups ahead of a coordinated
+    /// cross-group barrier (`Job::SanitizerSlot`) until every member of the union reaches the
+    /// barrier together. No-op for runners outside an expert union.
+    fn quiesce_union(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. Returns the outputs with the observed end of the step's work on every stream of
     /// the runner it was issued on: the outputs are read on the host only once the device
