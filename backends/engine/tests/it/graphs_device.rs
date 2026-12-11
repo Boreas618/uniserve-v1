@@ -608,7 +608,7 @@ impl Runner for Copies {
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
     let stream = Stream::with_least_priority(DEVICE)?;
     let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, 1 << 20)?);
@@ -654,7 +654,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> TestResult {
     let mut bench = Bench::open()?;
 
@@ -698,7 +698,7 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
 /// region stays allocated while the graphs captured over it exist, and is freed after they are
 /// dropped and the device passed their last replay.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_region_outlives_its_graphs() -> TestResult {
     let bench = Bench::open()?;
     let Bench {
@@ -737,7 +737,7 @@ fn a_region_outlives_its_graphs() -> TestResult {
 /// its capture (the product, a native entry of the generation, runs its first use there) and the
 /// second captured at once, and the steps replayed meanwhile compute what they computed.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolled_back()
 -> TestResult {
     let mut bench = Bench::open()?;
@@ -846,7 +846,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 /// use when the serving buckets were planned, so the bucket is captured without a planning walk,
 /// and the capture succeeds.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_generation_captures_a_bucket_it_adds_without_a_planning_walk() -> TestResult {
     let mut bench = Bench::open()?;
     let next = Arc::new(bench.serving.next(2));

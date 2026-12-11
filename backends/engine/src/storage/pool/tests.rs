@@ -330,7 +330,7 @@ fn a_change_of_a_page_past_the_held_extent_is_refused_and_writes_nothing() {
 /// (`DualMapping`) and `PerPage`: verifies exact mapped bytes, `sync_entries` flag resets,
 /// `move_pages` metadata copy, and `poison_arena`.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
     let device = platform::DeviceId(0);
     let stream = platform::Stream::with_least_priority(device).unwrap();
@@ -837,7 +837,7 @@ fn write_arena_bytes(
 /// Live `StorageServer` zero-copy hard-fault re-import across worker respawn is verified in
 /// `tests/it/memory.rs::dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu`.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     use proto::config::WriteProtection;
 
@@ -1068,7 +1068,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
 /// 1. Stray GPU store to `ImmutableArena` kernel VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700);
 /// 2. Stray GPU store to `GuardPage` VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
     use proto::config::WriteProtection;
 
@@ -1117,7 +1117,7 @@ fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
 /// `write_protection = "off"` disables both KV dual-arena mapping and hardware-RO `TableRing`
 /// while keeping normal `apply`, `move_pages`, `copy_states`, and `reset_arena` working.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
     use proto::config::WriteProtection;
 

@@ -334,7 +334,7 @@ fn print_capture(
 }
 
 #[test]
-#[ignore = "requires a GPU; a measurement"]
+#[ignore = "[hw:benchmark] requires a GPU; a measurement"]
 fn capture_costs_beside_serving_steps() -> TestResult {
     // The profile run states the keys and the region before anything touches the device, under
     // the base keyed for it.
@@ -522,7 +522,7 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
 /// planning graphs a later generation makes allocate device memory beside the serving graphs
 /// (the planning region of the standing update room).
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_runner_s_planning_walks_share_one_region_made_with_the_first() -> TestResult {
     let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {

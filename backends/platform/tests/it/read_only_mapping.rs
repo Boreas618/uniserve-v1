@@ -69,7 +69,7 @@ fn spawn_child_with_fd(
 /// imports the inherited POSIX VMM descriptor read-only, launches `write` against it, and asserts
 /// the device context reports an illegal memory access without altering the shared bytes.
 #[test]
-#[ignore = "child helper invoked by writing_a_read_only_shared_block_faults_and_keeps_bytes"]
+#[ignore = "[hw:helper] child helper invoked by writing_a_read_only_shared_block_faults_and_keeps_bytes"]
 fn fault_writer_child() {
     let Ok(raw_fd_str) = std::env::var("HLSE_FAULT_WRITER_FD") else {
         return;
@@ -127,7 +127,7 @@ fn fault_writer_child() {
 /// (`cuMemSetAccess`), a kernel writing to that mapping faults its context with an illegal
 /// address, and the physical bytes stay bit-identical when read back in an unpoisoned context.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     let _driver = exclusive_driver();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
@@ -182,7 +182,7 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
 /// tests both mapping orders), then writes via `ro` to check independent hardware fault and
 /// context poisoning.
 #[test]
-#[ignore = "child helper invoked by same_process_dual_mapping_read_only_faults_and_keeps_bytes"]
+#[ignore = "[hw:helper] child helper invoked by same_process_dual_mapping_read_only_faults_and_keeps_bytes"]
 fn same_process_dual_mapping_child() {
     let Ok(raw_fd_str) = std::env::var("HLSE_DUAL_MAP_FD") else {
         return;
@@ -310,7 +310,7 @@ fn same_process_dual_mapping_child() {
 /// `CUDA_ERROR_ILLEGAL_ADDRESS` (700), and verifies in the parent's unpoisoned context that every
 /// physical byte remains bit-identical.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
     let _driver = exclusive_driver();
     let granularity = PhysicalAllocation::granularity(DEVICE).unwrap();
@@ -373,7 +373,7 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
 /// readback via `segment_ro_lease`, and then executes the requested fault case (`ro_write`,
 /// `inline_lead_guard`, `inline_trail_guard`, `standalone_guard_read`, `standalone_guard_write`).
 #[test]
-#[ignore = "child helper invoked by dual_mapping_and_guard_page_enforce_hardware_isolation"]
+#[ignore = "[hw:helper] child helper invoked by dual_mapping_and_guard_page_enforce_hardware_isolation"]
 fn dual_mapping_guard_fault_child() {
     let Ok(case) = std::env::var("HLSE_DUAL_FAULT_CASE") else {
         return;
@@ -510,7 +510,7 @@ fn dual_mapping_guard_fault_child() {
 ///    ReadWrite]`): verifies cross-segment `write_lease_at` and `move_segment` (`ReadWrite <->
 ///    DualReadOnly` preserving physical bytes and exact `mapped_bytes`).
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let _driver = exclusive_driver();
     let g = DualMapping::granularity(DEVICE).unwrap();
@@ -645,7 +645,7 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
 /// and confirms the live device checker refuses with `Rule::ReadOnly` before any CUDA fault so
 /// the stream stays healthy and physical bytes stay untouched.
 #[test]
-#[ignore = "child helper invoked by device_checker_refuses_copy_to_read_only_alias_before_cuda_fault"]
+#[ignore = "[hw:helper] child helper invoked by device_checker_refuses_copy_to_read_only_alias_before_cuda_fault"]
 fn checker_refuses_read_only_copy_child() {
     let Ok(bytes_str) = std::env::var("HLSE_RO_CHECKER_BYTES") else {
         return;
@@ -694,7 +694,7 @@ fn checker_refuses_read_only_copy_child() {
 /// live device checker resolves a `DualMapping` `ReadOnly` sub-slice through `PermissionMap` and
 /// refuses platform-level writes with `Rule::ReadOnly` before any CUDA driver call.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn device_checker_refuses_copy_to_read_only_alias_before_cuda_fault() {
     let _driver = exclusive_driver();
     let g = DualMapping::granularity(DEVICE).unwrap();

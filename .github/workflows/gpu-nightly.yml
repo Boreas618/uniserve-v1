@@ -1,15 +1,17 @@
 name: Nightly GPU suites
 
-# The justfile's GPU suites on the self-hosted GPU runner: the end-to-end tests
-# (`just test-python-gpu`) and the cases marked `missing_state` with every main
-# process under compute-sanitizer's memcheck (`just test-python-sanitizer`),
-# so that code assuming an optional derived state is present fails there first.
-# The runner host provides what the README's requirements name: the driver,
-# NCCL and CUPTI on the default loader path, the CUDA toolkit and cuDNN NVIDIA's
-# packages register, rustup, and nasm for the media component's build, which
-# the environment installs (`--extra media`) for the video cases. The cases
-# serve released checkpoints by Hugging Face repository and pinned revision
-# from the runner's Hugging Face cache (tests/support/src/hlse_testing/assets.py).
+# The justfile's GPU suites on the self-hosted GPU runners:
+# 1. Python kernel, e2e, and compute-sanitizer memcheck suites (`test-python-kernels`,
+#    `test-python-gpu`, `test-python-sanitizer`).
+# 2. Hardware-tagged Rust `#[ignore]` suites grouped explicitly by hardware capability
+#    (`test-rust-gpu-1`, `test-rust-gpu-1-rdma`, `test-rust-gpu-4`, `test-rust-checkpoints`,
+#    and two-host `test-rust-mnnvl-2node`), giving `platform`, `storage-server`, `engine`,
+#    and `hlse-cli` automatic hardware regression coverage.
+#
+# Each runner host provides what the README's requirements name: the driver, NCCL and CUPTI
+# on the default loader path, the CUDA toolkit and cuDNN NVIDIA's packages register, rustup,
+# nasm for the media component's build, and the Hugging Face cache for released checkpoints
+# (tests/support/src/hlse_testing/assets.py).
 
 on:
   schedule:
@@ -49,4 +51,80 @@ jobs:
         if: always()
         with:
           name: ${{ matrix.suite }}
+          path: ${{ env.E2E }}
+
+  # Single-host hardware-tiered Rust `#[ignore]` suites (`[hw:gpu1]`, `[hw:gpu1-rdma]`,
+  # `[hw:gpu4]`, `[hw:checkpoint]`), routed to runners matching each tier's hardware labels.
+  rust-gpu:
+    concurrency:
+      group: gpu-nightly-${{ matrix.suite }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: test-rust-gpu-1
+            tier: gpu1
+            runner_labels: [self-hosted, linux, gpu]
+            timeout: 120
+          - suite: test-rust-gpu-1-rdma
+            tier: gpu1-rdma
+            runner_labels: [self-hosted, linux, gpu, rdma]
+            timeout: 120
+          - suite: test-rust-gpu-4
+            tier: gpu4
+            runner_labels: [self-hosted, linux, gpu4]
+            timeout: 240
+          - suite: test-rust-checkpoints
+            tier: checkpoint
+            runner_labels: [self-hosted, linux, gpu]
+            timeout: 120
+    runs-on: ${{ matrix.runner_labels }}
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      E2E: artifacts/e2e/${{ matrix.suite }}-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@v2
+      - run: just verify-rust-gpu-tags
+      - run: just e2e="$E2E" ${{ matrix.suite }}
+      - name: Append Rust hardware suite summary
+        if: always()
+        run: |
+          if [ -f "$E2E/rust-${{ matrix.tier }}/summary.md" ]; then
+            cat "$E2E/rust-${{ matrix.tier }}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.suite }}
+          path: ${{ env.E2E }}
+
+  # Two-host MNNVL / RDMA Rust handoff suite (`[hw:mnnvl-2node]`, requires `HLSE_PEER_HOST`).
+  rust-mnnvl-2node:
+    concurrency:
+      group: gpu-nightly-test-rust-mnnvl-2node
+      cancel-in-progress: false
+    runs-on: [self-hosted, linux, mnnvl-2node]
+    timeout-minutes: 120
+    env:
+      E2E: artifacts/e2e/test-rust-mnnvl-2node-${{ github.run_id }}
+      HLSE_PEER_HOST: ${{ vars.HLSE_PEER_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@v2
+      - run: just verify-rust-gpu-tags
+      - run: just e2e="$E2E" test-rust-mnnvl-2node
+      - name: Append two-host MNNVL summary
+        if: always()
+        run: |
+          if [ -f "$E2E/rust-mnnvl-2node/summary.md" ]; then
+            cat "$E2E/rust-mnnvl-2node/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-rust-mnnvl-2node
           path: ${{ env.E2E }}

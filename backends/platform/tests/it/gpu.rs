@@ -55,7 +55,7 @@ fn block(stream: &Stream) -> mpsc::Sender<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn device_queries_report_the_device() {
     let _driver = exclusive_driver();
     assert!(DeviceId::count().unwrap() > DEVICE.0);
@@ -72,7 +72,7 @@ fn device_queries_report_the_device() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn fills_and_copies_round_trip_through_device_storage() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -124,7 +124,7 @@ fn fills_and_copies_round_trip_through_device_storage() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn operations_need_no_current_context_on_the_calling_thread() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -150,7 +150,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn pageable_batches_read_host_sources_before_returning() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -178,7 +178,7 @@ fn pageable_batches_read_host_sources_before_returning() {
 /// until the device passed the copy, so the bytes that land are the buffer's, and the buffer is
 /// freed only after that.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_page_locked_source_its_owner_dropped_lands_its_bytes() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -221,7 +221,7 @@ fn a_page_locked_source_its_owner_dropped_lands_its_bytes() {
 /// One batch holds copies between device memory, which go through the batched call, and copies
 /// with a page-locked end, which go one call each: every entry lands.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_batch_of_device_and_page_locked_copies_lands_every_entry() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -270,7 +270,7 @@ fn a_batch_of_device_and_page_locked_copies_lands_every_entry() {
 /// A copy to pageable memory returns with the bytes there, and a copy from pageable memory has
 /// read them when it returns: a round trip through device memory gives the bytes back.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn pageable_copies_round_trip_through_device_memory() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -297,7 +297,7 @@ fn pageable_copies_round_trip_through_device_memory() {
 /// its pages unmapped, before the stream reaches the copies: what the device copies is still
 /// what the rows held when each call returned, and the device reads no host page after it.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn pageable_batches_copy_rows_of_a_freed_buffer() {
     const ROW: usize = 61_680;
     // 640 rows, 39.5 MB: above glibc's largest mmap threshold, so every round's buffer is a
@@ -351,7 +351,7 @@ fn pageable_batches_copy_rows_of_a_freed_buffer() {
 /// the writer's write landed, and the two conditions exercised release on the
 /// value they name.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     let _driver = exclusive_driver();
     let writing = Stream::with_least_priority(DEVICE).unwrap();
@@ -436,7 +436,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn events_order_streams_and_measure_time() {
     let _driver = exclusive_driver();
     let producer = Stream::with_least_priority(DEVICE).unwrap();
@@ -482,7 +482,7 @@ fn events_order_streams_and_measure_time() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
     let _driver = exclusive_driver();
     let created = Stream::with_least_priority(DEVICE).unwrap();
@@ -514,7 +514,7 @@ fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
 /// creator exits: later mappings of the descriptor read the contents and
 /// change their access in place, at an unchanged address.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -587,7 +587,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn exportable_storage_maps_through_imports_and_aliases() {
     let _driver = exclusive_driver();
     let granularity = DeviceAllocation::granularity(DEVICE).unwrap();
@@ -679,7 +679,7 @@ fn linear_cannot_export() -> bool {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn capturing_streams_report_capture_and_reject_storage_operations() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -731,7 +731,7 @@ fn capturing_streams_report_capture_and_reject_storage_operations() {
 /// A graph executable instantiated from a captured graph runs its captured
 /// work on a stream that did not capture it, after the graph is destroyed.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn graph_executables_launch_on_another_stream() {
     let _driver = exclusive_driver();
     let source = Stream::with_least_priority(DEVICE).unwrap();
@@ -770,7 +770,7 @@ fn graph_executables_launch_on_another_stream() {
 /// the branch captured first, so the first branch's copy reads the second branch's fill on every
 /// launch.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -818,7 +818,7 @@ fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device and NVML"]
+#[ignore = "[hw:gpu1] requires a CUDA device and NVML"]
 fn nvml_attributes_device_storage_to_this_process() {
     let _driver = exclusive_driver();
     let _allocation = DeviceAllocation::linear(DEVICE, 1 << 20).unwrap();
@@ -840,7 +840,7 @@ fn nvml_attributes_device_storage_to_this_process() {
 /// created again at another size. A size of no whole granularity, past the reserved length, or
 /// of a segment already mapped is refused.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another_size() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -921,7 +921,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
 /// and fills of one row each succeed. Cache planes given back in part
 /// reset their units column by column for this reason.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_pitched_fill_across_a_released_segment_is_refused() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -977,7 +977,7 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
 /// bytes apart with layers four rows apart, written into a device buffer at a
 /// pitch of 80 bytes with layers three rows apart, and read back.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
     const WIDTH: usize = 48;
     const ROWS: usize = 3;
@@ -1065,7 +1065,7 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
 /// it, and one contiguous copy per row, each inside its segment, is
 /// served.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_pitched_copy_across_a_released_segment_is_refused() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -1161,7 +1161,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
 /// meanwhile, as `created_bytes` counts it for capacity planning, which
 /// reserves it apart from the process's own, and to no process once released.
 #[test]
-#[ignore = "requires a CUDA device and NVML"]
+#[ignore = "[hw:gpu1] requires a CUDA device and NVML"]
 fn a_created_segment_is_counted_as_created_until_it_is_released() {
     let _driver = exclusive_driver();
     let nvml = Nvml::init().unwrap();
@@ -1207,7 +1207,7 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device and NCCL"]
+#[ignore = "[hw:gpu1] requires a CUDA device and NCCL"]
 fn single_rank_communicators_run_collectives() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -1273,7 +1273,7 @@ fn single_rank_communicators_run_collectives() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_released_segment_is_mapped_again_at_its_address() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -1359,7 +1359,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     let _driver = exclusive_driver();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
@@ -1586,7 +1586,7 @@ fn cubin(device: &Device, source: &str, name: &std::ffi::CStr) -> Vec<u8> {
 /// contains NUL bytes, which the driver reads by the image's own headers; it
 /// loads and its kernel runs.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn libraries_load_a_binary_image_and_launch_its_kernel() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -1631,7 +1631,7 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
 /// scheduling policy, programmatic dependent launch and cooperative launch;
 /// the kernel sees each of them.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -1771,7 +1771,7 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
 /// count changed gets a new executable; the previous one keeps replaying what
 /// it captured.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn recapture_builds_an_executable_of_the_new_capture() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -1858,7 +1858,7 @@ const EDITED_WRITE: &str = ".version 8.0
 /// arguments, with the block the copy states, while the template's executable,
 /// instantiated before the copy was made, keeps launching what it captured.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -1924,7 +1924,7 @@ fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
 /// An executable takes a new capture of its own topology in place: its next
 /// launch runs the new capture's arguments, with no instantiation.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn an_executable_takes_a_capture_of_its_topology_in_place() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -1974,7 +1974,7 @@ fn an_executable_takes_a_capture_of_its_topology_in_place() {
 /// instantiation takes, for graphs of 64 to 8192 kernel nodes. Printed as one
 /// JSON line per size; the update holds because both graphs are one topology.
 #[test]
-#[ignore = "requires a CUDA device; a measurement"]
+#[ignore = "[hw:benchmark] requires a CUDA device; a measurement"]
 fn instantiation_and_update_costs_by_node_count() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();
@@ -2059,7 +2059,7 @@ fn instantiation_and_update_costs_by_node_count() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn the_sticky_error_probe_returns_from_another_thread() {
     let _driver = exclusive_driver();
     let context = PrimaryContext::retain(DEVICE).unwrap();
@@ -2156,7 +2156,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
 /// workers of one process run a world's groups in, and the only test here that would catch a
 /// collective's per-peer count being confused with a buffer's element count.
 #[test]
-#[ignore = "requires two CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires two CUDA devices and NCCL"]
 fn two_ranks_exchange_blocks_and_reduce_across_their_group() {
     let _driver = exclusive_driver();
     let devices = Device::count().unwrap();
@@ -2426,7 +2426,7 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
 /// mixed-size FP32/BF16 `ncclAllReduce` (eager, non-Sum/unaligned, and 80-call CUDA graph replay)
 /// on up to 4 GPUs.
 #[test]
-#[ignore = "requires at least two CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires at least two CUDA devices and NCCL"]
 fn local_communicator_reduces_mixed_sizes_eager_and_captured() {
     let _driver = exclusive_driver();
     let devices = Device::count().unwrap();
@@ -2610,7 +2610,7 @@ fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Res
 /// rank's own at `unicast`, and a kernel of each rank stores into every peer's
 /// memory through it.
 #[test]
-#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires at least two NVSwitch-connected CUDA devices and NCCL"]
 fn every_rank_stores_into_every_peer_through_a_symmetric_buffer() {
     on_local_ranks(peer_store_rank);
 }
@@ -2737,7 +2737,7 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
 /// `multicast`) reduces exactly across eager calls and replays of a captured
 /// graph.
 #[test]
-#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires at least two NVSwitch-connected CUDA devices and NCCL"]
 fn a_barrier_free_two_shot_sum_reduces_through_a_symmetric_buffer() {
     on_local_ranks(two_shot_rank);
 }
@@ -2746,7 +2746,7 @@ fn a_barrier_free_two_shot_sum_reduces_through_a_symmetric_buffer() {
 /// stream before the work was dropped: a launch's memory stays leased while the launch may still
 /// run, however soon the host call that issued it returned.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
@@ -2951,7 +2951,7 @@ fn filled_buffers_rank(
 /// memory; a reservation of a made name that states another buffer makes one of its own beside
 /// it.
 #[test]
-#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires at least two NVSwitch-connected CUDA devices and NCCL"]
 fn every_rank_reaches_one_filled_buffer_per_name() {
     on_local_ranks(filled_buffers_rank);
 }
@@ -2960,7 +2960,7 @@ fn every_rank_reaches_one_filled_buffer_per_name() {
 /// passed the point recorded behind it: until then the owner stays leased, whatever the dropping
 /// thread does next.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     let _driver = exclusive_driver();
     let held = Stream::with_least_priority(DEVICE).unwrap();
@@ -3217,7 +3217,7 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
 }
 
 #[test]
-#[ignore = "requires at least two MNNVL fabric-capable CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires at least two MNNVL fabric-capable CUDA devices and NCCL"]
 fn fabric_communicator_carves_multicast_and_peer_buffers() {
     let _driver = exclusive_driver();
     let devices = Device::count().unwrap();
@@ -3316,7 +3316,7 @@ fn wait_for_hex_id_file(path: &str, timeout: std::time::Duration) -> String {
 }
 
 #[test]
-#[ignore = "child helper invoked by fabric_communicator_works_across_processes"]
+#[ignore = "[hw:helper] child helper invoked by fabric_communicator_works_across_processes"]
 fn fabric_communicator_child_worker() {
     let Ok(rank_raw) = std::env::var("HLSE_FABRIC_TEST_RANK") else {
         return;
@@ -3361,7 +3361,7 @@ fn fabric_communicator_child_worker() {
 }
 
 #[test]
-#[ignore = "requires two MNNVL fabric-capable CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires two MNNVL fabric-capable CUDA devices and NCCL"]
 fn fabric_communicator_works_across_processes() {
     let _driver = exclusive_driver();
     let id = UniqueId::new().unwrap();
@@ -3392,7 +3392,7 @@ fn fabric_communicator_works_across_processes() {
 /// process drives remote rank 2 on GPU 2, verifying `local_gather`, mixed local/remote physical
 /// fabric handles, direct NVLink `peers`, `multimem` broadcast, `two_shot_sum`, and clean teardown.
 #[test]
-#[ignore = "requires three MNNVL fabric-capable CUDA devices and NCCL"]
+#[ignore = "[hw:gpu4] requires three MNNVL fabric-capable CUDA devices and NCCL"]
 fn fabric_communicator_mixes_local_and_remote_ranks() {
     let _driver = exclusive_driver();
     let devices = Device::count().unwrap();

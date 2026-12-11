@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn only_a_watched_thread_counts_its_waits_on_the_device() -> Result<()> {
         let _serial = lock(&crate::cupti::tests::SERIAL);
         let watch = BlockingWatch::start()?;
@@ -240,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn a_stopped_watch_counts_nothing_until_a_new_one_starts() -> Result<()> {
         let _serial = lock(&crate::cupti::tests::SERIAL);
         let stream = Stream::with_least_priority(DeviceId(0))?;

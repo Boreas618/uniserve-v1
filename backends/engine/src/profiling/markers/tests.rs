@@ -474,7 +474,7 @@ fn installed(device: DeviceId, table: &[ops::LaunchRecord]) -> ops::Generation {
 /// device, within the step, named by the step's batch, though the graph was captured on another
 /// stream than the one it replays on. A generation that places no point captures no stamp.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     use tensor::DType;
 

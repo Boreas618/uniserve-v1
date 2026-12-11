@@ -406,7 +406,7 @@ fn a_prompt_naming_a_special_token_the_tokenizer_lacks_is_refused() {
 /// to `/v1/chat/completions` as a client posts it and tokenized with the checkpoint's
 /// `tokenizer.json`.
 #[test]
-#[ignore = "reads the released Ergo checkpoint's tokenizer"]
+#[ignore = "[hw:checkpoint] reads the released Ergo checkpoint's tokenizer"]
 fn ergo_s_prompts_are_its_reference_serving_s_token_ids() {
     #[derive(Deserialize)]
     struct Case {

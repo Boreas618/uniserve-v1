@@ -360,7 +360,7 @@ fn compare(case: &Case) -> TestResult<f32> {
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_frame_is_resized_normalized_and_patched_as_the_reference_processor_does() -> TestResult {
     for case in cases() {
         let largest = compare(&case)?;

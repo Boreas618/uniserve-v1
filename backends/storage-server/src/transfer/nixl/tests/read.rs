@@ -92,13 +92,13 @@ fn expected_destination() -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_read_moves_device_storage_into_device_storage_of_another_agent() {
     exchange(Source::Device, Destination::Device, Transports::Selected);
 }
 
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_read_moves_host_storage_into_device_storage_of_another_agent() {
     exchange(Source::Host, Destination::Device, Transports::Selected);
 }
@@ -106,7 +106,7 @@ fn a_read_moves_host_storage_into_device_storage_of_another_agent() {
 /// As [`a_read_moves_device_storage_into_device_storage_of_another_agent`], through the network
 /// adapter.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_moves_device_storage_into_device_storage_of_another_agent() {
     exchange(Source::Device, Destination::Device, Transports::Rdma);
 }
@@ -114,7 +114,7 @@ fn an_rdma_read_moves_device_storage_into_device_storage_of_another_agent() {
 /// As [`a_read_moves_host_storage_into_device_storage_of_another_agent`], through the network
 /// adapter.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_moves_host_storage_into_device_storage_of_another_agent() {
     exchange(Source::Host, Destination::Device, Transports::Rdma);
 }
@@ -127,7 +127,7 @@ fn an_rdma_read_moves_host_storage_into_device_storage_of_another_agent() {
 /// pinned pages, and the READ would land there, leaving the new storage
 /// unwritten while it reports success.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_into_host_storage_mapped_again_at_a_released_address_lands_there() {
     exchange(Source::Host, Destination::HostRemap, Transports::Rdma);
 }
@@ -136,7 +136,7 @@ fn an_rdma_read_into_host_storage_mapped_again_at_a_released_address_lands_there
 /// for device storage: one segment of a reserved range is unmapped and
 /// released, and another allocation is mapped in its place.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_into_device_storage_mapped_again_at_a_released_address_lands_there() {
     exchange(Source::Host, Destination::DeviceRemap, Transports::Rdma);
 }
@@ -147,7 +147,7 @@ fn an_rdma_read_into_device_storage_mapped_again_at_a_released_address_lands_the
 /// so a registration that asked for write access would leave this READ
 /// without a response rather than fail.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
 fn an_rdma_read_moves_read_only_host_storage_into_device_storage_of_another_agent() {
     exchange(Source::HostReadOnly, Destination::Device, Transports::Rdma);
 }
@@ -430,7 +430,7 @@ impl Drop for HostMapping {
 /// rank's device storage: another agent READs it through the network adapter, and its WRITE of
 /// the same bytes is refused by this agent's adapter, the bytes unchanged.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
 fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
     let device = device();
     let backend = Backend::of_host(Transports::Rdma).unwrap();
@@ -487,7 +487,7 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
 /// registrations, another agent that loaded the registration's metadata reaches it no more: its
 /// READ fails, and its destination keeps its bytes.
 #[test]
-#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_deregistered_region_is_read_no_more() {
     let device = device();
     let backend = Backend::of_host(Transports::Rdma).unwrap();

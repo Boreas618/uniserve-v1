@@ -1139,7 +1139,7 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
 /// `completed` word pass the batch only once the device has copied the page, so the moved page
 /// holds the source's bytes whatever is written into the source after that.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
     let mut empty = batch(1, "decode", 0);
     empty.requests.clear();
@@ -1167,7 +1167,7 @@ fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
 /// A batch that fails after it carried a move reports the move carried out, and its failure ends
 /// the batch, only once the device has copied the page.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
     let (submission, passed, bytes) = carry_a_held_move(batch(REFUSED, "decode", 1));
     assert!(

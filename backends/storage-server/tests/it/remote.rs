@@ -468,7 +468,7 @@ mod device {
     /// which the staging's hold keeps: an exposure's end leaves both, and the end of the peer's
     /// connection ends both.
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_peer_s_staging_counts_in_the_gpu_s_quotas_while_the_peer_is_connected() {
         let host = rdma_host(false);
         let [gpu] = gpus::<1>();
@@ -554,7 +554,7 @@ mod device {
     /// READ is refused, naming the path, and writes nothing. A server of a deployment over two
     /// hosts times the READs into the GPU and host storage at its start, and lists their rates.
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_server_naming_no_calibration_measures_the_paths_its_deployment_copies_over() {
         let source_host = rdma_host(false);
         // The server's children as `serve` makes them from settings that name no calibration.
@@ -692,7 +692,7 @@ mod device {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_read_from_another_host_moves_device_and_host_storage_into_device_storage() {
         let source_host = rdma_host(false);
         let destination_host = rdma_host(false);
@@ -860,7 +860,7 @@ mod device {
     /// written range, so the range holds them as the task's end is reported, and no byte
     /// beside it changed. A second task finds the staging registered and lands its bytes too.
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_write_into_another_host_lands_its_bytes_before_the_task_ends() {
         let source_host = rdma_host(false);
         let destination_host = rdma_host(false);
@@ -925,7 +925,7 @@ mod device {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_source_host_whose_transfer_server_restarted_is_read_again() {
         let source_host = rdma_host(false);
         let destination_host = rdma_host(false);
@@ -1009,7 +1009,7 @@ mod device {
     /// Transfer Server releases its GPU context while keeping the storage's creating handle: NVML
     /// lists it on no GPU, and the handle imports still.
     #[test]
-    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_source_is_copied_over_the_fabric_by_the_handle_its_transfer_server_exported() {
         let source_host = rdma_host(true);
         let destination_host = rdma_host(true);
@@ -1126,7 +1126,7 @@ mod device {
     /// host, its span READs the other host's tensor (over the NVLink fabric, by the handle the
     /// exposure names), and the weight is published, read-only and whole, once the copy landed.
     #[test]
-    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_weight_is_derived_from_another_hosts_copy() {
         let source_host = rdma_host(true);
         let destination_host = rdma_host(true);
@@ -1196,7 +1196,7 @@ mod device {
     /// handle, and the destination READs the source through NIXL, which reports the link from
     /// the source host.
     #[test]
-    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_source_whose_transfer_server_restarted_is_read_as_its_fabric_handle_ended() {
         let source_host = rdma_host(true);
         let destination_host = rdma_host(true);
@@ -1281,7 +1281,7 @@ mod device {
     /// its source pitch to its destination pitch, and nothing between: from
     /// host storage and from device storage READ through NIXL.
     #[test]
-    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_strided_span_from_another_host_copies_each_row_to_its_pitch() {
         let source_host = rdma_host(false);
         let destination_host = rdma_host(false);
@@ -1404,7 +1404,7 @@ mod device {
     /// into the source host's storage, as a handoff's push writes. Every byte arrives, and the
     /// destination host lists the link from the source host at its calibrated rate.
     #[test]
-    #[ignore = "requires two CUDA devices, a usable RDMA port and Mooncake Transfer Engine"]
+    #[ignore = "[hw:gpu4] requires two CUDA devices, a usable RDMA port and Mooncake Transfer Engine"]
     fn spans_over_the_transfer_engine_read_and_write_another_host_s_device_storage() {
         use crate::transfer::remote_region_over;
         use hlse::kv::Transport;
