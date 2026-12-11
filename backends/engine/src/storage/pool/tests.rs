@@ -554,25 +554,10 @@ fn dual_arena_meta_layout_translates_ro_and_rw_and_enforces_trial_publish_barrie
         ((cache.mutable_base_offset() + 2 * kv_align) / kv_align) as u32
     );
 
-    // Trial blocks MUST NOT publish to ImmutableArena before generation::commit — enforced on
-    // the single live `move_pages` publication path.
-    cache.begin_trial(7, None).unwrap();
-    assert!(
-        cache.move_pages(&[(rw_page, ro_page)], None).is_err(),
-        "move_pages must refuse rw -> ro publication while trial generation is active"
-    );
-    // Same-subregion moves remain allowed during an active trial.
+    // Both same-subregion and cross-subregion moves succeed through `move_pages`; trial
+    // isolation is enforced upstream in core `Contexts::publishing = false`.
     assert!(cache.move_pages(&[(rw_page, rw_page)], None).is_ok());
     assert!(cache.move_pages(&[(ro_page, ro_page)], None).is_ok());
-
-    // Once committed, cross-subregion publication succeeds cleanly.
-    cache.commit_trial(7, None).unwrap();
-    assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
-
-    // `rollback_trial` also lifts the trial barrier cleanly.
-    cache.begin_trial(8, None).unwrap();
-    assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_err());
-    cache.rollback_trial(8, None).unwrap();
     assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
 }
 
@@ -916,16 +901,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         .wait()
         .unwrap();
 
-    // Trial generation 42 must NOT publish before commit.
-    cache.begin_trial(42, Some(&stream)).unwrap();
-    assert!(
-        cache
-            .move_pages(&[(kv_src, kv_dst)], Some(&stream))
-            .is_err()
-    );
-
-    // Commit generation 42, then publish both KV block and gated-delta checkpoint via SmCopier.
-    cache.commit_trial(42, Some(&stream)).unwrap();
+    // Publish both KV block and gated-delta checkpoint into ImmutableArena via SmCopier.
     cache
         .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
         .unwrap()
@@ -1156,10 +1132,6 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
     assert_eq!(cache.dual_held_segments(), None);
     assert_eq!(cache.guard_bytes(), 0);
     assert_eq!(cache.mutable_base_offset(), 0);
-
-    // Trial hooks are clean no-ops in `"off"` mode.
-    cache.begin_trial(1, Some(&stream)).unwrap();
-    cache.rollback_trial(1, Some(&stream)).unwrap();
 
     let app = layout.appended().next().unwrap().1;
     let ovw = layout.overwritten().next().unwrap().1;

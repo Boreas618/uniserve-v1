@@ -55,34 +55,26 @@ pub(in crate::process) struct Prepared {
     pub(super) opens: u64,
 }
 
-/// The engine's controller runtime in `slot`, opened over `builtins` and the deployment's
-/// `package` when it holds none yet (the first `TuneControllers` or `ReadTargetLost`, and the
-/// first after a program swap emptied it).
+/// Builds and opens a fresh [`controllers::ControllerHost`] over `builtins` and optional
+/// deployment `package` without holding any controller lock.
 ///
 /// # Errors
 ///
 /// When a module does not build or the runtime does not open.
-pub(super) fn open_controllers<'slot>(
-    slot: &'slot mut Option<controllers::ControllerHost>,
+pub(super) fn build_controllers(
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
     store: &Arc<crate::stats::Store>,
     egress: &Arc<dyn registry::Egress>,
-) -> Result<&'slot mut controllers::ControllerHost> {
-    if slot.is_none() {
-        let built = crate::package::module(builtins)
-            .map_err(|error| anyhow::anyhow!("building builtins module: {error}"))?;
-        let pkg = package
-            .map(crate::package::module)
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
-        let host =
-            controllers::ControllerHost::open_with(&built, pkg.as_ref(), store, Arc::clone(egress))
-                .map_err(anyhow::Error::msg)?;
-        *slot = Some(host);
-    }
-    slot.as_mut()
-        .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))
+) -> Result<controllers::ControllerHost> {
+    let built = crate::package::module(builtins)
+        .map_err(|error| anyhow::anyhow!("building builtins module: {error}"))?;
+    let pkg = package
+        .map(crate::package::module)
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
+    controllers::ControllerHost::open_with(&built, pkg.as_ref(), store, Arc::clone(egress))
+        .map_err(anyhow::Error::msg)
 }
 
 impl EpochLoop {
@@ -471,7 +463,7 @@ impl EpochLoop {
                 self.generations.options.package.as_ref(),
             );
         }
-        *service::lock(&self.services.controller) = None;
+        let _ = self.services.controller.invalidate();
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
         // When the reply left: the daemon's `program` phase ends once its updater takes it.
         service::logging::phase("replied", std::time::Instant::now());
@@ -485,21 +477,25 @@ impl EpochLoop {
         let builtins = self.generations.options.builtins.clone();
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
+        let version = slot.version();
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
         let launch_states = self.launch.policy_states.clone();
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
-            let mut guard = service::lock(&slot);
-            let fresh = guard.is_none();
-            let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
-            if fresh && !launch_states.is_empty() {
-                host.restore_policies(&launch_states);
-            }
-            let target_lost = match host.target_lost() {
-                hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
-                hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
-            };
+            let target_lost = slot.with_host(
+                version,
+                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                |host, fresh| {
+                    if fresh && !launch_states.is_empty() {
+                        host.restore_policies(&launch_states);
+                    }
+                    match host.target_lost() {
+                        hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
+                        hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
+                    }
+                },
+            )?;
             Ok(Some(wire::operated::Reports::TargetLostStated(
                 wire::TargetLostStated {
                     target_lost: target_lost as i32,
@@ -522,6 +518,7 @@ impl EpochLoop {
         let builtins = self.generations.options.builtins.clone();
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
+        let version = slot.version();
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
@@ -547,12 +544,9 @@ impl EpochLoop {
             };
 
             if req.snapshot_only {
-                let mut states = {
-                    let mut guard = service::lock(&slot);
-                    guard
-                        .as_mut()
-                        .map_or_else(Vec::new, controllers::ControllerHost::save_synced_policies)
-                };
+                let mut states = slot
+                    .with_loaded(version, controllers::ControllerHost::save_synced_policies)
+                    .unwrap_or_default();
                 states.extend(snapshot_scheduler());
                 let decision = wire::ControllerDecision {
                     policy_states: states.into_iter().map(Into::into).collect(),
@@ -592,11 +586,12 @@ impl EpochLoop {
                 events,
                 ..controllers::ControllerContext::default()
             };
-            let mut guard = service::lock(&slot);
-            let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
             let asked = controllers::Asked::of(&ctx);
-            let tuned = host.tune_with_policies(&options, ctx, asked, &incoming_states);
-            drop(guard);
+            let tuned = slot.with_host(
+                version,
+                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                |host, _| host.tune_with_policies(&options, ctx, asked, &incoming_states),
+            )?;
 
             let mut policy_states = tuned.policy_states;
             policy_states.extend(snapshot_scheduler());
@@ -799,6 +794,8 @@ impl EpochLoop {
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
         if let (Some(shaped), Some(engine)) = (shaped, self.engine.as_mut()) {
+            let packages_changed = shaped.options.builtins != self.generations.options.builtins
+                || shaped.options.package != self.generations.options.package;
             let kept = Shaped {
                 options: std::mem::replace(&mut self.generations.options, shaped.options),
                 bounds: engine.bounds(),
@@ -814,6 +811,9 @@ impl EpochLoop {
                 );
             }
             self.services.reset_packages();
+            if packages_changed {
+                let _ = self.services.controller.invalidate();
+            }
         }
         // What the engine serves from its switch on, to its daemons: the page seeds follow the
         // generation's numerics, whose blocks the schedulers key from now on, and the bounds its
@@ -1135,6 +1135,8 @@ impl EpochLoop {
         if let (Some(kept), Some(engine)) =
             (self.generations.kept_options.take(), self.engine.as_mut())
         {
+            let packages_changed = kept.options.builtins != self.generations.options.builtins
+                || kept.options.package != self.generations.options.package;
             self.generations.options = kept.options;
             engine.set_bounds(kept.bounds);
             if let Some(probing) = engine.observability.probing.as_ref() {
@@ -1144,6 +1146,9 @@ impl EpochLoop {
                 );
             }
             self.services.reset_packages();
+            if packages_changed {
+                let _ = self.services.controller.invalidate();
+            }
         }
         // What the engine serves again, to its daemons: the kept generation's page seeds and
         // bounds.

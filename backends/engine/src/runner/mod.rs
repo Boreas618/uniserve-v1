@@ -162,6 +162,240 @@ pub struct Measure {
     pub storage: u64,
 }
 
+/// What two-phase hot-swappable resource a runner prepares alongside its serving state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    /// A replacement model/policy sharing the serving shape's graphs.
+    Model,
+    /// A replacement graph shape (graphs, buckets, slot layout, and model).
+    Shape,
+}
+
+/// Input required to prepare one two-phase [`Resource`] for a generation.
+pub enum PrepareSpec<'a> {
+    /// Replacement model loaded over the serving weights (`Change::Model`).
+    Model(&'a model::Model),
+    /// Replacement graph shape (`Change::Shape`): options, optional model, kernels, and
+    /// `(region lease, input value bytes, planning region bytes)`.
+    Shape {
+        options: &'a GraphOptions,
+        model: Option<&'a model::Model>,
+        kernels: std::sync::Arc<ops::Generation>,
+        region: (Option<platform::Lease>, u64, u64),
+    },
+}
+
+/// Superseded runner state handed off from the serving worker thread after a generation commits
+/// so Wasmtime stores and auxiliary device handles drop off the batch hot path.
+pub struct Retired {
+    _inner: RetiredInner,
+}
+
+enum RetiredInner {
+    Model {
+        _runner: Box<step::ModelRunner>,
+    },
+    Form {
+        _form: Box<step::Form>,
+    },
+    #[cfg(test)]
+    Guard {
+        _hook: DropHook,
+    },
+}
+
+#[cfg(test)]
+struct DropHook(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(test)]
+impl Drop for DropHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            hook();
+        }
+    }
+}
+
+impl Retired {
+    pub(in crate::runner) fn model(runner: Box<step::ModelRunner>) -> Self {
+        Self {
+            _inner: RetiredInner::Model { _runner: runner },
+        }
+    }
+
+    pub(in crate::runner) fn form(form: Box<step::Form>) -> Self {
+        Self {
+            _inner: RetiredInner::Form { _form: form },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_drop(hook: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            _inner: RetiredInner::Guard {
+                _hook: DropHook(Some(Box::new(hook))),
+            },
+        }
+    }
+}
+
+/// Outcome of committing one two-phase [`Resource`] on a runner.
+pub struct Committed {
+    /// Whether the runner held and committed a replacement for the requested generation.
+    pub committed: bool,
+    /// Superseded state to drop off the serving worker thread.
+    pub retired: Option<Retired>,
+}
+
+impl Committed {
+    /// No replacement was held for the requested generation.
+    pub const NONE: Self = Self {
+        committed: false,
+        retired: None,
+    };
+
+    /// Replacement committed with optional superseded state to drop off the hot path.
+    pub const fn new(committed: bool, retired: Option<Retired>) -> Self {
+        Self { committed, retired }
+    }
+}
+
+/// Generic two-phase hot-update slot backed by [`hlse_core::registry::Binding`].
+///
+/// Owns at most one in-flight candidate `(generation, T)` across the full two-phase lifecycle:
+/// `prepare` -> `switch` (exchanging active state into the kept trial slot) -> `commit` (taking
+/// the kept superseded value for off-worker teardown) or `rollback` (discarding an unswitched
+/// candidate or restoring the kept value after a switch). Both model updates and shape updates
+/// instantiate this single state machine.
+pub(crate) struct Staged<T> {
+    kind: &'static str,
+    binding: hlse_core::registry::Binding<Option<(u64, T)>>,
+}
+
+impl<T> Staged<T> {
+    /// Creates an idle two-phase slot for the named resource `kind` (e.g. `"model"` or `"shape"`).
+    pub(crate) fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            binding: hlse_core::registry::Binding::new(None),
+        }
+    }
+
+    /// Whether a candidate is currently prepared or serving on trial.
+    pub(crate) fn is_active(&self) -> bool {
+        self.binding.prepared().is_some() || self.binding.on_trial()
+    }
+
+    /// The prepared `(generation, &T)` awaiting a switch, if any.
+    pub(crate) fn prepared(&self) -> Option<(u64, &T)> {
+        self.binding
+            .prepared()
+            .and_then(Option::as_ref)
+            .map(|(number, value)| (*number, value))
+    }
+
+    /// The superseded `(generation, &T)` kept on trial awaiting commit or rollback, if any.
+    pub(crate) fn kept(&self) -> Option<(u64, &T)> {
+        self.binding
+            .on_trial()
+            .then(|| self.binding.serving().as_ref())
+            .flatten()
+            .map(|(number, value)| (*number, value))
+    }
+
+    /// Stages `value` as the prepared candidate for `generation`. Refuses when another candidate
+    /// is already prepared or on trial.
+    pub(crate) fn prepare(&mut self, generation: u64, value: T) -> Result<()> {
+        if self.is_active() {
+            return Err(crate::error::Error::Invalid(format!(
+                "a runner prepares one {} at a time: a generation's {} is held",
+                self.kind, self.kind
+            )));
+        }
+        let _ = self.binding.prepare(Some((generation, value)));
+        Ok(())
+    }
+
+    /// Transitions a prepared candidate for `generation` into the trial slot.
+    ///
+    /// Returns `Ok(false)` if nothing is prepared, `Err(Invariant)` if a different generation is
+    /// prepared. `apply` receives `&mut T` once moved into the trial slot so the caller can
+    /// exchange it with live serving state.
+    pub(crate) fn switch(
+        &mut self,
+        generation: u64,
+        apply: impl FnOnce(&mut T) -> Result<()>,
+    ) -> Result<bool> {
+        match self.prepared() {
+            None => return Ok(false),
+            Some((prepared, _)) if prepared != generation => {
+                return Err(crate::error::Error::Invariant(format!(
+                    "generation {generation} switches, and the runner prepared the {} of \
+                     generation {prepared}",
+                    self.kind
+                )));
+            }
+            Some(_) => {}
+        }
+        if !self.binding.switch() {
+            return Err(crate::error::Error::Invariant(format!(
+                "generation {generation}'s prepared {} left the runner during its switch",
+                self.kind
+            )));
+        }
+        if let Some((_, slot)) = self.binding.serving_mut().as_mut() {
+            apply(slot)?;
+        }
+        Ok(true)
+    }
+
+    /// Commits the trial of `generation`, returning the superseded value for off-worker drop, or
+    /// `None` if `generation` is not on trial in this slot.
+    pub(crate) fn commit(&mut self, generation: u64) -> Option<T> {
+        if !self.kept().is_some_and(|(kept, _)| kept == generation) {
+            return None;
+        }
+        let _ = self.binding.commit();
+        self.binding.serving_mut().take().map(|(_, kept)| kept)
+    }
+
+    /// Rolls back `generation`:
+    /// - If `generation` is prepared (never switched), pops it and invokes `discard_prepared`,
+    ///   returning `Ok(false)`.
+    /// - If `generation` is on trial, runs `before_restore` (leaving the kept slot intact on
+    ///   failure), pops the kept value, and invokes `restore_kept`, returning `Ok(true)`.
+    /// - Otherwise returns `Ok(false)`.
+    pub(crate) fn rollback(
+        &mut self,
+        generation: u64,
+        discard_prepared: impl FnOnce(T) -> Result<()>,
+        before_restore: impl FnOnce() -> Result<()>,
+        restore_kept: impl FnOnce(T) -> Result<()>,
+    ) -> Result<bool> {
+        if self
+            .prepared()
+            .is_some_and(|(prepared, _)| prepared == generation)
+        {
+            if let Some((_, candidate)) = self.binding.rollback().flatten() {
+                discard_prepared(candidate)?;
+            }
+            return Ok(false);
+        }
+        if !self.kept().is_some_and(|(kept, _)| kept == generation) {
+            return Ok(false);
+        }
+        before_restore()?;
+        let Some((_, kept)) = self.binding.rollback().flatten() else {
+            return Err(crate::error::Error::Invariant(format!(
+                "the {} generation {generation} kept left the runner during its rollback",
+                self.kind
+            )));
+        };
+        restore_kept(kept)?;
+        Ok(true)
+    }
+}
+
 /// A runner's member of an expert union as it leaves its runner ([`Runner::leave_union`]): what
 /// the runner's worker releases once the runner is gone.
 pub struct UnionMember(step::plan::Member);
@@ -285,33 +519,8 @@ pub trait Runner: Forward {
         Ok(None)
     }
 
-    /// Prepares the runner's shape under `options` for kernel generation `number`, whose
-    /// kernels are `kernels`, beside the serving shape: its graphs over the given region (the
-    /// runner's own for `None`) with input slots of the given value bytes, planning in a
-    /// planning region of the given bytes ([`Graphs::over`]), and what else of it differs,
-    /// allocated. Every bucket of the shape is
-    /// then captured for its graphs ([`Runner::reshaped`], [`Runner::reshaped_capturer`]).
-    /// Returns whether the runner prepared a shape: `false` for one whose computation no option
-    /// shapes, which takes the generation in its graphs ([`Graphs::prepare`]). The options come
-    /// with the model the generation loaded for the shape, as [`Runner::measure`] takes it.
-    ///
-    /// # Errors
-    ///
-    /// Options the runner cannot serve in place, another shape held, or an allocation refused.
-    /// The default prepares nothing.
-    fn reshape(
-        &mut self,
-        number: u64,
-        options: (&GraphOptions, Option<&model::Model>),
-        kernels: std::sync::Arc<ops::Generation>,
-        region: (Option<platform::Lease>, u64, u64),
-    ) -> Result<bool> {
-        let _ = (number, options, kernels, region);
-        Ok(false)
-    }
-
-    /// The number of the generation whose shape [`Runner::reshape`] prepared, and the shape's
-    /// graphs, which its captures are installed in; `None` while none is prepared.
+    /// The number of the generation whose shape [`Runner::prepare_resource`] prepared, and the
+    /// shape's graphs, which its captures are installed in; `None` while none is prepared.
     fn reshaped(&self) -> Option<(u64, &Graphs)> {
         None
     }
@@ -363,130 +572,52 @@ pub trait Runner: Forward {
         Ok(None)
     }
 
-    /// Begins computing generation `number` with `model` beside the serving model, in the
-    /// serving shape's graphs: a step of a bucket that computes at the generation writes its host
-    /// values with it (`Graphs::computes_at`), and its switch makes it the model that serves
-    /// ([`Runner::switch_model`]). Returns whether the runner computes with it: `false` for one
-    /// [`Runner::instances`] gives none.
+    /// Prepares one two-phase hot-update resource (`spec`, either a replacement model or a
+    /// replacement graph shape) for generation `number` alongside the runner's serving state.
+    /// Returns whether this runner prepared the resource (`false` when the resource does not
+    /// apply to this runner).
     ///
     /// # Errors
     ///
-    /// Another model held, or what making the model's forward fails with.
-    fn prepare_model(&mut self, number: u64, model: &model::Model) -> Result<bool> {
-        let _ = (number, model);
+    /// Another resource of the same kind is already held, options cannot be served in place, or
+    /// allocation/instantiation fails.
+    fn prepare_resource(&mut self, number: u64, spec: PrepareSpec<'_>) -> Result<bool> {
+        let _ = (number, spec);
         Ok(false)
     }
 
-    /// Serves the model generation `number` prepared from the runner's next step on, with its
-    /// runner policy, and keeps the model that served for the steps that still compute at the
-    /// kept generation until the generation commits or rolls back. Returns whether the runner
-    /// prepared one.
+    /// Switches `resource` to the candidate prepared for generation `number`, retaining the
+    /// superseded serving state in the trial slot until commit or rollback. Returns `Ok(false)`
+    /// when no candidate of `resource` was prepared.
     ///
     /// # Errors
     ///
-    /// A model prepared for another generation.
-    fn switch_model(&mut self, number: u64) -> Result<bool> {
-        let _ = number;
+    /// A candidate was prepared for a different generation, or pre-switch device work failed.
+    fn switch_resource(&mut self, resource: Resource, number: u64) -> Result<bool> {
+        let _ = (resource, number);
         Ok(false)
     }
 
-    /// Releases the model the switch to generation `number` kept, once no step computes at the
-    /// kept generation. Returns whether the runner kept one.
-    fn commit_model(&mut self, number: u64) -> bool {
-        let _ = number;
-        false
-    }
-
-    /// Releases the model the switch to generation `number` kept and returns it as an opaque
-    /// `Send` teardown handle so the serving worker thread can drop its Wasmtime store and
-    /// auxiliary streams off the batch hot path.
-    fn take_committed_model(
-        &mut self,
-        number: u64,
-    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
-        (self.commit_model(number), None)
-    }
-
-    /// Gives back the model of generation `number`: one prepared and never switched to is
-    /// released, and after a switch to it the kept model serves again from the next step on.
-    fn rollback_model(&mut self, number: u64) {
-        let _ = number;
-    }
-
-    /// Switches to the shape generation `number` prepared, whole: the serving graphs end their
-    /// pairing with the generation, which switched nothing of theirs ([`Graphs::rollback`]), the
-    /// runner serves the shape from its next step on, its graphs counting what the serving graphs
-    /// counted ([`Graphs::take_over`]), and it keeps the shape that served until the generation
-    /// commits or rolls back. Returns whether it switched: `false` for a runner that prepared no
-    /// shape.
-    ///
-    /// A switch that fails before the shape serves leaves the runner as it was: the shape stays
-    /// prepared and the serving graphs paired with the generation, so a rollback of the
-    /// generation ([`Runner::rollback_shape`], then [`Graphs::rollback`]) gives it back.
+    /// Commits `resource` for generation `number`, returning whether the runner committed a
+    /// replacement together with any superseded [`Retired`] state to drop off the worker thread.
     ///
     /// # Errors
     ///
-    /// A shape prepared for another generation, what the serving shape's work before the switch
-    /// fails with, or a device that cannot be waited for.
-    fn switch_shape(&mut self, number: u64) -> Result<bool> {
-        let _ = number;
+    /// A device wait failed while releasing superseded state.
+    fn commit_resource(&mut self, resource: Resource, number: u64) -> Result<Committed> {
+        let _ = (resource, number);
+        Ok(Committed::NONE)
+    }
+
+    /// Rolls back `resource` for generation `number`: releases an unswitched candidate (returning
+    /// `Ok(false)`), or restores the kept serving state after a switch (returning `Ok(true)`).
+    ///
+    /// # Errors
+    ///
+    /// A device wait failed while restoring or discarding state.
+    fn rollback_resource(&mut self, resource: Resource, number: u64) -> Result<bool> {
+        let _ = (resource, number);
         Ok(false)
-    }
-
-    /// Releases the shape the switch to generation `number` kept, once the device passed its
-    /// last replay. Returns whether the runner kept one.
-    ///
-    /// # Errors
-    ///
-    /// A device that cannot be waited for.
-    fn commit_shape(&mut self, number: u64) -> Result<bool> {
-        let _ = number;
-        Ok(false)
-    }
-
-    /// Commits generation `number`'s reshaped state, returning `(reshaped, dropped_off_worker)` so
-    /// the caller can drop the replaced shape's host/CUDA handles off the serving worker thread.
-    ///
-    /// # Errors
-    ///
-    /// A device that cannot be waited for.
-    fn take_committed_shape(
-        &mut self,
-        number: u64,
-    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
-        self.commit_shape(number).map(|reshaped| (reshaped, None))
-    }
-
-    /// Gives back the shape of generation `number`: one prepared and never switched to is
-    /// released, and after a switch to it the kept shape serves again from the next step on and
-    /// the generation's is released. Returns whether the kept shape serves again.
-    ///
-    /// # Errors
-    ///
-    /// A device that cannot be waited for.
-    fn rollback_shape(&mut self, number: u64) -> Result<bool> {
-        let _ = number;
-        Ok(false)
-    }
-
-    /// Arms KV-cache hardware write-protection when kernel generation `number` enters trial
-    /// (`"always"` blocks trial publication; `"trial"` evacuates active tail/live state to spare
-    /// and freezes main arena read-only; `"off"` is a no-op).
-    fn begin_trial_protection(&mut self, number: u64) -> Result<()> {
-        let _ = number;
-        Ok(())
-    }
-
-    /// Commits KV-cache hardware write-protection once kernel generation `number` commits.
-    fn commit_trial_protection(&mut self, number: u64) -> Result<()> {
-        let _ = number;
-        Ok(())
-    }
-
-    /// Rolls back KV-cache hardware write-protection once kernel generation `number` rolls back.
-    fn rollback_trial_protection(&mut self, number: u64) -> Result<()> {
-        let _ = number;
-        Ok(())
     }
 
     /// Chooses the smallest bucket that holds `batch`, fills the input tensors from the batch's
@@ -847,5 +978,89 @@ mod tests {
             }
         }
         assert_eq!(*service::lock(&seen), (0..32_u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn staged_two_phase_lifecycle_commit_and_rollback() {
+        let mut active = 10_u32;
+        let mut slot = super::Staged::new("model");
+        assert!(!slot.is_active());
+
+        // Prepare -> duplicate prepare refused -> wrong-gen switch refused.
+        slot.prepare(2, 20).expect("prepare gen 2");
+        assert!(slot.is_active());
+        assert_eq!(slot.prepared(), Some((2, &20)));
+        assert!(slot.prepare(3, 30).is_err());
+        assert!(slot.switch(3, |_| Ok(())).is_err());
+        assert_eq!(slot.prepared(), Some((2, &20)));
+
+        // Switch exchanges active <-> candidate and keeps superseded value in trial slot.
+        let switched = slot
+            .switch(2, |entry| {
+                assert_eq!(*entry, 20);
+                std::mem::swap(&mut active, entry);
+                Ok(())
+            })
+            .expect("switch gen 2");
+        assert!(switched);
+        assert_eq!(active, 20);
+        assert_eq!(slot.kept(), Some((2, &10)));
+
+        // Commit returns the superseded value and clears the slot.
+        assert_eq!(slot.commit(99), None);
+        assert_eq!(slot.commit(2), Some(10));
+        assert!(!slot.is_active());
+
+        // Rollback from prepared discards without restoring active.
+        slot.prepare(3, 30).expect("prepare gen 3");
+        let mut discarded = None;
+        let restored = slot
+            .rollback(
+                3,
+                |cand| {
+                    discarded = Some(cand);
+                    Ok(())
+                },
+                || Ok(()),
+                |_| panic!("unswitched candidate must not restore"),
+            )
+            .expect("rollback prepared");
+        assert!(!restored);
+        assert_eq!(discarded, Some(30));
+        assert!(!slot.is_active());
+
+        // Rollback from trial: pre-restore failure preserves kept; retry restores active.
+        slot.prepare(4, 40).expect("prepare gen 4");
+        slot.switch(4, |entry| {
+            std::mem::swap(&mut active, entry);
+            Ok(())
+        })
+        .expect("switch gen 4");
+        assert_eq!(active, 40);
+        assert!(
+            slot.rollback(
+                4,
+                |_| Ok(()),
+                || Err(crate::error::Error::State("settle failed")),
+                |_| panic!("restore must not run on settle failure"),
+            )
+            .is_err()
+        );
+        assert_eq!(slot.kept(), Some((4, &20)));
+        let restored = slot
+            .rollback(
+                4,
+                |_| Ok(()),
+                || Ok(()),
+                |mut kept| {
+                    std::mem::swap(&mut active, &mut kept);
+                    assert_eq!(kept, 40);
+                    Ok(())
+                },
+            )
+            .expect("rollback trial");
+        assert!(restored);
+        assert_eq!(active, 20);
+        assert!(!slot.is_active());
     }
 }

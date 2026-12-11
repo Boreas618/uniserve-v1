@@ -13,31 +13,26 @@ use crate::context::{self, Context};
 pub use crate::kernel::Arg;
 use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join};
 pub use crate::sources::request;
-use crate::sources::{forget_requests, remember_once};
+use crate::sources::{KernelHandle, remember_once};
 use crate::{Args, Error, Op, Result};
 
 // ---------------------------------------------------------------------------
 // Module loading and launch
 // ---------------------------------------------------------------------------
 
-/// A kernel's source compiled for the context's device with one set of constants: its key and,
-/// under a launching context, the loaded module.
+/// A kernel's source compiled for the context's device with one set of constants: its key,
+/// catalog pin, and, under a launching context, the loaded module.
 #[derive(Clone, Debug)]
 pub struct Module {
     key: Key,
     image: Option<Arc<Image>>,
+    _pin: Option<KernelHandle>,
 }
 
 impl Module {
     /// The key the module is stored under.
     pub fn key(&self) -> &Key {
         &self.key
-    }
-
-    /// Drops remembered compile requests for `keys` whose loaded images have been evicted from
-    /// every device cache. A future profile run reaching any of these keys re-records its request.
-    pub fn forget_requests(keys: &[Key]) -> usize {
-        forget_requests(keys)
     }
 }
 
@@ -178,8 +173,8 @@ pub(crate) fn module_named(
     let context = context::current("a module")?;
     let generation = generation_of(&context, &source.name())?;
     let key = generation.named_key(source, constants)?;
-    remember_once(&generation, &key, source, constants)?;
-    reached(&context, generation, key, source.name())
+    let pin = remember_once(&generation, &key, source, constants)?;
+    reached(&context, generation, key, pin, source.name())
 }
 
 /// Resolves the source and constants `message` names: the bytes a package's kernel
@@ -213,8 +208,14 @@ pub fn module_message(
         return Err(no_generation(&source.name()));
     };
     let named = generation.message_key(message, decode)?;
-    remember_once(&generation, &named.key, &named.source, &named.constants)?;
-    reached(&context, generation, named.key.clone(), named.source.name())
+    let pin = remember_once(&generation, &named.key, &named.source, &named.constants)?;
+    reached(
+        &context,
+        generation,
+        named.key.clone(),
+        pin,
+        named.source.name(),
+    )
 }
 
 /// The generation the installed `context` launches, which keys a module of the source `name`.
@@ -240,23 +241,25 @@ fn reached(
     context: &Context,
     generation: Arc<crate::Generation>,
     key: Key,
+    pin: KernelHandle,
     name: String,
 ) -> Result<Module> {
     let mut state = context.state();
     if let Some(reached) = state.reached.last_mut() {
-        reached.push(key.clone());
+        reached.push((key.clone(), pin.clone()));
     } else if state.launches.is_some() {
         let range = crate::base::path(&state.paths);
         let entry = format!("launch module {}", key.as_str());
         if let Some(launches) = state.launches.as_mut() {
             // The launch of the module that follows folds into this entry's fingerprint.
-            launches.push(crate::LaunchRecord {
-                operator: Cow::Borrowed("launch"),
-                key: entry,
-                path: range,
-                shadow_bytes: 0,
-                fingerprint: crate::fingerprint::SEED,
-            });
+            launches.push(crate::LaunchRecord::recorded(
+                Cow::Borrowed("launch"),
+                entry,
+                range,
+                0,
+                crate::fingerprint::SEED,
+                vec![pin.clone()],
+            ));
         }
     }
     drop(state);
@@ -264,7 +267,11 @@ fn reached(
     // A planning context hands native calls to their modules' plan entries, so it takes the
     // images a launching context takes.
     if context.is_meta() && context.planner().is_none() {
-        return Ok(Module { key, image: None });
+        return Ok(Module {
+            key,
+            image: None,
+            _pin: Some(pin),
+        });
     }
     let image = generation
         .module(&key)
@@ -275,6 +282,7 @@ fn reached(
     Ok(Module {
         key,
         image: Some(image),
+        _pin: Some(pin),
     })
 }
 
@@ -786,9 +794,11 @@ fn record(
     let range = crate::base::path(&state.paths);
 
     let mut entry = format!("{path} {identity}");
-    for key in &reached {
+    let mut pins = Vec::with_capacity(reached.len());
+    for (key, pin) in reached {
         entry.push(' ');
         entry.push_str(key.as_str());
+        pins.push(pin);
     }
     // The call's fingerprint is its own and its nested calls': an inner call folds into its
     // enclosing call's too, so the outer entry states every launch it caused.
@@ -797,13 +807,9 @@ fn record(
         *top = crate::fingerprint::fold(outer, print);
     }
     if let Some(launches) = state.launches.as_mut() {
-        launches.push(crate::LaunchRecord {
-            operator,
-            key: entry,
-            path: range,
-            shadow_bytes: shadow,
-            fingerprint: print,
-        });
+        launches.push(crate::LaunchRecord::recorded(
+            operator, entry, range, shadow, print, pins,
+        ));
     }
 }
 
@@ -1063,7 +1069,7 @@ pub(crate) mod dispatch_tests {
     }
 
     #[test]
-    fn forget_requests_reclaims_evicted_compile_keys() {
+    fn catalog_reclaims_compile_keys_only_after_handles_drop() {
         let build = builder::Build::new("tc", "sm_100a", "NVIDIA GB200");
         let sources = crate::sources::Sources::of([(
             "ephemeral",
@@ -1090,9 +1096,24 @@ pub(crate) mod dispatch_tests {
         let module = super::module_named(&source, &[]).unwrap();
         let key = module.key().clone();
         assert!(super::request(&key).is_some());
-        assert_eq!(Module::forget_requests(std::slice::from_ref(&key)), 1);
+        // Live `Module` handle keeps the entry pinned against reclamation.
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&key)),
+            0
+        );
+        assert!(super::request(&key).is_some());
+
+        // Dropping the last handle allows atomic reclamation.
+        drop(module);
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&key)),
+            1
+        );
         assert!(super::request(&key).is_none());
-        assert_eq!(Module::forget_requests(std::slice::from_ref(&key)), 0);
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&key)),
+            0
+        );
     }
 }
 
@@ -1189,6 +1210,7 @@ mod started_tests {
         Module {
             key: Key::new(&source, &[], &build).unwrap(),
             image: None,
+            _pin: None,
         }
     }
 
