@@ -31,21 +31,71 @@ impl Scheduler {
             // The batch may be the stamp a detached owner's slot row waited for.
             self.retire(index);
         }
-        // A batch that completed may be the stamp a kept block's release waited for.
-        self.evict_kept();
         let Some((key, positions)) = self.exec.batches.remove(&batch.id) else {
+            // Submit the next queued batch immediately so the device never idles behind host
+            // observation or kept-block eviction work.
+            if !self.lifecycle.stopped
+                && let Some(index) = group_index
+            {
+                self.submit_queued(index);
+            }
             // A carrier of copies alone: what its workers observed is all its output holds.
             if let Ok(output) = &output {
                 self.count_observed(output);
             }
+            // A batch that completed may be the stamp a kept block's release waited for.
+            self.evict_kept();
             if !self.lifecycle.stopped {
-                if let Some(index) = group_index {
-                    self.submit_queued(index);
-                }
                 self.settle_drain_if_idle();
             }
             return;
         };
+
+        // Validate fatal executor contract violations (mismatched row count or fatal worker
+        // invariant error) before dispatching any queued work, then immediately submit the next
+        // queued batch BEFORE output accounting, logprob formatting, client event emission, and
+        // launch settlement so the device never waits on host-side output processing.
+        if let Ok(output) = &output {
+            if output.calls.len() != batch.requests.len() {
+                return self.fail(Error::Executor(format!(
+                    "batch {} was answered with {} calls for its {} rows",
+                    batch.id.0,
+                    output.calls.len(),
+                    batch.requests.len()
+                )));
+            }
+            if let Some((row, call)) = output.calls.iter().enumerate().find(|(_, call)| {
+                call.status != CallStatus::Ok && call.error_code.is_some_and(ErrorCode::fatal)
+            }) {
+                let message = call.error_message.as_deref().unwrap_or("no message");
+                return self.fail(Error::Executor(format!(
+                    "a worker's control-plane invariant failed in batch {}, call {row}: \
+                     {message}",
+                    batch.id.0
+                )));
+            }
+        }
+        // Early-submit any front queued batch that is independent of the landing launch BEFORE
+        // output accounting, logprob formatting, client event emission, and launch settlement so
+        // the device never waits on host-side output processing. Batches containing any request
+        // from this landing launch MUST wait for `finish_launch` so invariant A4 (`restate` with
+        // updated `view.computed`, `exec.launched`, and flushed block releases) holds strictly.
+        if !self.lifecycle.stopped
+            && let Some(index) = group_index
+        {
+            let mut landing_requests: Vec<RequestId> = batch.requests.clone();
+            if let Some(launched) = self.exec.launched.get(&key) {
+                landing_requests.extend(launched.rows().iter().map(|row| row.request));
+            }
+            self.submit_queued_while(index, |queued| {
+                !queued
+                    .requests
+                    .iter()
+                    .any(|id| landing_requests.contains(id))
+            });
+        }
+        // A batch that completed may be the stamp a kept block's release waited for.
+        self.evict_kept();
 
         let mut outcomes: Vec<RowOutcome> = Vec::with_capacity(positions.len());
         match output {
@@ -59,17 +109,6 @@ impl Scheduler {
                     }
                     outcomes.push(RowOutcome::Failed);
                 }
-            }
-            // An output of other calls than the batch's rows breaks the executor's contract (the
-            // architecture's errors: a broken invariant is fatal): the scheduler stops, and every
-            // request it holds leaves to be served again.
-            Ok(output) if output.calls.len() != batch.requests.len() => {
-                return self.fail(Error::Executor(format!(
-                    "batch {} was answered with {} calls for its {} rows",
-                    batch.id.0,
-                    output.calls.len(),
-                    batch.requests.len()
-                )));
             }
             Ok(output) => {
                 self.count_batch(&batch, &output);
@@ -106,14 +145,6 @@ impl Scheduler {
                             named: BTreeMap::new(),
                         });
                         continue;
-                    }
-                    if call.error_code.is_some_and(ErrorCode::fatal) {
-                        let message = call.error_message.as_deref().unwrap_or("no message");
-                        return self.fail(Error::Executor(format!(
-                            "a worker's control-plane invariant failed in batch {}, call {row}: \
-                             {message}",
-                            batch.id.0
-                        )));
                     }
                     // A failed call ends its request: the engine's log states why, as the
                     // client's terminal does.
@@ -160,13 +191,13 @@ impl Scheduler {
 
         if let Some(launched) = self.exec.launched.get_mut(&key)
             && launched.record_part(positions, outcomes)
-            && let Some(launched) = self.exec.launched.remove(&key)
+            && let Some(launched) = self.exec.remove_launched(&key)
         {
             self.finish_launch(launched, Some(batch.id.0));
         }
-        // Submit queued batches only after output validation and launch completion succeed, and
-        // check drain idleness only after queued dispatch so a pending queued batch never races
-        // with deferred lend flushing, arena give-back, or `respond_to_drain`.
+        // Check drain idleness only after output processing and launch completion, requiring both
+        // `in_flight == 0` and `queued.is_empty()` so a pending queued batch never races with
+        // deferred lend flushing, arena give-back, or `respond_to_drain`.
         if !self.lifecycle.stopped {
             if let Some(index) = group_index {
                 self.submit_queued(index);
@@ -244,6 +275,7 @@ impl Scheduler {
             entry.delivery.sent = entry.delivery.sent.saturating_add(1);
         }
         entry.timing.emitted = self.clock.now();
+        self.requests.mark_record_dirty(id);
         events
     }
 
@@ -494,7 +526,14 @@ mod tests {
         fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
     }
 
-    fn make_scheduler() -> (Scheduler, QueuePair, Arc<Mutex<Vec<ScheduleOutput>>>) {
+    type SchedulerHarness = (
+        Scheduler,
+        QueuePair,
+        Arc<Mutex<Vec<ScheduleOutput>>>,
+        crossbeam_channel::Receiver<crate::scheduler::Output>,
+    );
+
+    fn make_scheduler() -> SchedulerHarness {
         let mut pool = QueuePair::create(1 << 20, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let mut scratch = Vec::new();
@@ -598,7 +637,7 @@ mod tests {
 
         let executor = RecordingExecutor::default();
         let submitted = Arc::clone(&executor.submitted);
-        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let (out_tx, out_rx) = crossbeam_channel::unbounded();
         let sched = Scheduler::new(
             SchedulerConfig::default(),
             GenerationLimits {
@@ -617,7 +656,7 @@ mod tests {
             tuned(),
         )
         .expect("scheduler builds on CPU");
-        (sched, pool, submitted)
+        (sched, pool, submitted, out_rx)
     }
 
     fn carrier_batch(id: u64) -> ScheduleOutput {
@@ -648,7 +687,7 @@ mod tests {
     /// prematurely settling `give_back` / `respond_to_drain` before `group.queued` empties.
     #[test]
     fn drain_does_not_settle_before_queued_batch_dispatches_and_completes() {
-        let (mut sched, _pool, submitted) = make_scheduler();
+        let (mut sched, _pool, submitted, _out_rx) = make_scheduler();
         let first = carrier_batch(10);
         let second = carrier_batch(11);
         sched.groups[0].in_flight = 1;
@@ -703,7 +742,7 @@ mod tests {
     #[test]
     fn fatal_batch_output_and_stopped_carrier_never_submit_queued_batches() {
         // Case 1: carrier arriving after scheduler stopped must not dispatch queued batches.
-        let (mut sched, _pool, submitted) = make_scheduler();
+        let (mut sched, _pool, submitted, _out_rx) = make_scheduler();
         sched.groups[0].in_flight = 1;
         sched.groups[0].queued.push_back(carrier_batch(21));
         sched.lifecycle.stopped = true;
@@ -714,7 +753,7 @@ mod tests {
         );
 
         // Case 2: fatal call error in a tracked batch calls `self.fail()` and must not dispatch.
-        let (mut sched, _pool, submitted) = make_scheduler();
+        let (mut sched, _pool, submitted, _out_rx) = make_scheduler();
         let mut failing = carrier_batch(30);
         failing.requests.push(proto::request::RequestId(1));
         sched.exec.batches.insert(BatchId(30), ((0, 0), vec![0]));
@@ -739,6 +778,157 @@ mod tests {
         assert!(
             submitted.lock().unwrap().is_empty(),
             "fatal batch output must fail scheduler without submitting queued batches"
+        );
+    }
+
+    /// Regression test: on a non-fatal tracked batch completion with another batch queued, the
+    /// queued batch must be submitted to the executor BEFORE output processing emits events from
+    /// the completed batch (fails if `submit_queued` is deferred until after output processing).
+    #[test]
+    fn queued_batch_submits_before_output_processing_emits_events() {
+        struct OrderCheckingExecutor {
+            submitted: Arc<Mutex<Vec<(BatchId, bool)>>>,
+            out_rx: crossbeam_channel::Receiver<super::super::super::Output>,
+        }
+        impl Executor for OrderCheckingExecutor {
+            fn submit(&self, batch: ScheduleOutput) {
+                let output_already_emitted = !self.out_rx.is_empty();
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((batch.id, output_already_emitted));
+            }
+
+            fn map(
+                &self,
+                _: GroupId,
+                _: u32,
+                _: PoolRequestId,
+                _: Option<PoolRequest>,
+                _: Completion,
+            ) {
+            }
+
+            fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
+        }
+
+        let (mut sched, _pool, _submitted, out_rx) = make_scheduler();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        sched.executor = Box::new(OrderCheckingExecutor {
+            submitted: Arc::clone(&observed),
+            out_rx: out_rx.clone(),
+        });
+
+        let mut completed = carrier_batch(40);
+        completed.requests.push(proto::request::RequestId(9));
+        sched.exec.batches.insert(BatchId(40), ((0, 0), vec![0]));
+        sched.groups[0].in_flight = 1;
+        sched.groups[0].queued.push_back(carrier_batch(41));
+
+        // Non-fatal NumericalFault causes output processing to emit `Output::NumericalFault`.
+        let non_fatal_output = BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::NumericalFault),
+                error_message: Some("nan logits".to_owned()),
+                tokens: Vec::new(),
+                committed: 0,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            ..BatchOutput::default()
+        };
+        sched.update(completed, Ok(non_fatal_output));
+
+        let submissions = observed.lock().unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].0, BatchId(41));
+        assert!(
+            !submissions[0].1,
+            "queued batch must be submitted BEFORE output processing emits events from the \
+             completed batch"
+        );
+        // Output processing still ran afterwards and emitted the NumericalFault event.
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(super::super::super::Output::NumericalFault(BatchId(40), ref reqs))
+                if reqs == &[proto::request::RequestId(9)]
+        ));
+    }
+
+    /// Verifies that a queued batch sharing a request with the completing batch is NOT submitted
+    /// before output processing / `finish_launch` (preserving A4 restate ordering), whereas an
+    /// independent queued batch still submits early before output events are emitted.
+    #[test]
+    fn dependent_queued_batch_waits_for_finish_launch_while_independent_submits_early() {
+        struct OrderCheckingExecutor {
+            submitted: Arc<Mutex<Vec<(BatchId, bool)>>>,
+            out_rx: crossbeam_channel::Receiver<super::super::super::Output>,
+        }
+        impl Executor for OrderCheckingExecutor {
+            fn submit(&self, batch: ScheduleOutput) {
+                let output_already_emitted = !self.out_rx.is_empty();
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((batch.id, output_already_emitted));
+            }
+
+            fn map(
+                &self,
+                _: GroupId,
+                _: u32,
+                _: PoolRequestId,
+                _: Option<PoolRequest>,
+                _: Completion,
+            ) {
+            }
+
+            fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
+        }
+
+        let (mut sched, _pool, _submitted, out_rx) = make_scheduler();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        sched.executor = Box::new(OrderCheckingExecutor {
+            submitted: Arc::clone(&observed),
+            out_rx: out_rx.clone(),
+        });
+
+        let mut completed = carrier_batch(50);
+        completed.requests.push(proto::request::RequestId(9));
+        sched.exec.batches.insert(BatchId(50), ((0, 0), vec![0]));
+        sched.groups[0].in_flight = 1;
+
+        // Dependent queued batch contains the same request (RequestId(9)) as the completing batch.
+        let mut dependent = carrier_batch(51);
+        dependent.requests.push(proto::request::RequestId(9));
+        sched.groups[0].queued.push_back(dependent);
+
+        let non_fatal_output = BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::NumericalFault),
+                error_message: Some("nan logits".to_owned()),
+                tokens: Vec::new(),
+                committed: 0,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            ..BatchOutput::default()
+        };
+        sched.update(completed, Ok(non_fatal_output));
+
+        let submissions = observed.lock().unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].0, BatchId(51));
+        assert!(
+            submissions[0].1,
+            "queued batch overlapping the landing request MUST wait until after output processing \
+             and finish_launch so invariant A4 restate sees settled state"
         );
     }
 }

@@ -278,9 +278,9 @@ pub enum Message {
     Shutdown,
 }
 
-/// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
-/// `max_record()` bytes of record holds that many more.
-const LENGTH_WORD: usize = 8;
+/// The bytes of a record's length word in a ring of a queue pair, sourced directly from
+/// [`storage::queue::LENGTH_WORD`].
+const LENGTH_WORD: usize = storage::queue::LENGTH_WORD;
 
 /// The scheduler state for one data-parallel rank, composed from nine domain owners and its
 /// core runtime handles.
@@ -597,6 +597,9 @@ impl Scheduler {
         let clock = Clock::default();
         let published = clock.now();
         let served_shapes = Self::compute_served_shapes(&workers);
+        let data_parallel_size = u32::try_from(layout.schedulers.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
         let policy = StepPolicy {
             config,
             stated: given,
@@ -609,7 +612,9 @@ impl Scheduler {
             generations,
             numerics,
             index,
+            data_parallel_size,
             ordinal: index,
+            options_dirty: true,
         };
         let mut scheduler = Self {
             policy,
@@ -1051,8 +1056,11 @@ impl Scheduler {
             }
             Message::RegionSessions(region, sessions) => {
                 let arena = u32::from(region);
-                self.arenas.region_sessions.insert(arena, sessions);
+                let prev = self.arenas.region_sessions.insert(arena, sessions);
                 self.expand_take(ExpandInput::SetSessions { arena, sessions });
+                if prev.map_or(sessions <= 1, |old| sessions < old) {
+                    self.trigger_hold_shrink(&[]);
+                }
             }
             Message::Demote(_, _, reply) => self.demote(reply),
             Message::PrecopyDemand(reply) => self.start_precopy_demand(reply),
@@ -1206,6 +1214,8 @@ impl Scheduler {
             self.policy.config.prefetch_timeout_per_ki_token,
         );
         let mut coalesced = CoalescedCompletions::default();
+        let mut saw_hold_shrink_progress = false;
+        let mut stalled_resize_arenas: Vec<u32> = Vec::new();
         loop {
             let read = service::span::now();
             let response = match self.pair.next_completion(self.executor.as_ref()) {
@@ -1217,6 +1227,37 @@ impl Scheduler {
                 }
             };
             let (number, request, completion) = response;
+            match (&request, &completion) {
+                (
+                    Some(runtime::Request::SetTarget { arena, .. }),
+                    runtime::Completion::Resized { bytes },
+                ) => {
+                    if *bytes < self.allocator.bytes(*arena) {
+                        saw_hold_shrink_progress = true;
+                        stalled_resize_arenas.retain(|&a| a != *arena);
+                    } else if !stalled_resize_arenas.contains(arena) {
+                        stalled_resize_arenas.push(*arena);
+                    }
+                }
+                (None, runtime::Completion::Freed { pages }) if !pages.is_empty() => {
+                    saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
+                }
+                (Some(runtime::Request::Evict { .. }), runtime::Completion::Evicted { keys })
+                    if !keys.is_empty() =>
+                {
+                    saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
+                }
+                (
+                    Some(runtime::Request::Detach { .. } | runtime::Request::Release { .. }),
+                    runtime::Completion::Done,
+                ) => {
+                    saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
+                }
+                _ => {}
+            }
             let applied = service::span::now();
             self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
             spans::completion(number.0, read, applied);
@@ -1227,6 +1268,9 @@ impl Scheduler {
         coalesced.flush(self);
         if self.lifecycle.stopped {
             return false;
+        }
+        if saw_hold_shrink_progress {
+            self.trigger_hold_shrink(&stalled_resize_arenas);
         }
 
         self.flush_evicts();
@@ -1242,7 +1286,6 @@ impl Scheduler {
         self.flush_deferred_lends();
         self.respond_to_drain();
         self.give_back();
-        self.retry_mapped_shrink();
 
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.exec.pending_carriers;
@@ -1341,7 +1384,6 @@ impl Scheduler {
             Some(self.stats_due()),
             self.drain_due(),
             self.bounds_due(),
-            self.arenas.mapped_shrink_retry_at,
             self.withheld_due(),
             self.pair.copy_due(),
         ]
@@ -1370,6 +1412,52 @@ impl Scheduler {
 
     /// Gives `input` to the serving machine, its cost accounted.
     pub(super) fn take(&mut self, input: Input) {
+        match &input {
+            Input::Arrived(arrival) => {
+                self.requests.mark_record_dirty(arrival.request);
+            }
+            Input::Cancelled { request }
+            | Input::Preempt { request }
+            | Input::Resume { request }
+            | Input::Defer { request }
+            | Input::DeferShortage { request }
+            | Input::Lend { request, .. }
+            | Input::LendReturned { request }
+            | Input::ImportSubmitted { request, .. } => {
+                self.requests.mark_record_dirty(*request);
+            }
+            Input::MoveGroup { request, .. } => {
+                self.requests.mark_record_dirty(*request);
+                self.requests.moving.insert(*request);
+            }
+            Input::Replace { .. }
+            | Input::Drain { .. }
+            | Input::Uncordon
+            | Input::Withdraw
+            | Input::Invalidate
+            | Input::WakeShortage { .. }
+            | Input::Lent(_)
+            | Input::Imported(_)
+            | Input::Migrated(_)
+            | Input::Loaded(_)
+            | Input::Lost(_) => {
+                self.requests.mark_records_full_resync();
+            }
+            Input::Tick { .. }
+            | Input::Reclaim { .. }
+            | Input::ForgetTier { .. }
+            | Input::Nexted(_)
+            | Input::Grown(_)
+            | Input::Finished(_)
+            | Input::Learned(_)
+            | Input::Listed(_)
+            | Input::Catalogued(_)
+            | Input::Store { .. }
+            | Input::Demote { .. }
+            | Input::Stored(_)
+            | Input::Prefetch { .. }
+            | Input::SetPublishing { .. } => {}
+        }
         let operation = match &input {
             Input::Arrived(_) => cost::Operation::Arrive,
             Input::Cancelled { .. } => cost::Operation::Cancel,

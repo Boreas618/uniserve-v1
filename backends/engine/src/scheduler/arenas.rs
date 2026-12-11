@@ -2,7 +2,6 @@
 //! and resize/bound tracking.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
@@ -48,11 +47,6 @@ pub(super) struct ArenaState {
     /// The bytes each region's numbering spans, by number (`limit - reserved` units of its part
     /// bytes): the most its arena ever holds in this epoch.
     pub(super) numbered_bytes: HashMap<u32, u64>,
-    /// Physical rank-mapped byte ceiling per segmented device KV arena.
-    pub(super) mapped_limit: HashMap<u32, u64>,
-    /// Next wall-clock retry for an active `hold_shrink` bound whose arena still exceeds
-    /// `mapped_limit`.
-    pub(super) mapped_shrink_retry_at: Option<Instant>,
     /// Active session count per region number reported via `Message::RegionSessions`.
     pub(super) region_sessions: HashMap<u32, u32>,
     /// Bytes each arena with growth outstanding reaches through it (`Message::Growing`).
@@ -66,8 +60,6 @@ pub(super) struct ArenaState {
     /// hit quota exhaustion while `ro_sessions > 1`; cleared deterministically on any
     /// `SetSessions`, `SetPoolCapacity`, `Resized`, or `DonorFreed` event so no spin loop occurs.
     pub(super) rw_quota_grow_exhausted: HashSet<u32>,
-    /// Exact most-recent unsatisfied byte demand observed for each writable dual-arena (`kv_rw`).
-    pub(super) rw_shortage_bytes: HashMap<u32, u64>,
     /// Each `SetTarget` the pool has not answered, in submission FIFO order.
     pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
@@ -126,7 +118,6 @@ impl ArenaState {
                 )
             })
             .collect();
-        let mut mapped_limit = HashMap::new();
         for (index, region) in layout.regions.iter().enumerate() {
             if region.tier != runtime::Medium::Device {
                 continue;
@@ -145,7 +136,6 @@ impl ArenaState {
                 .saturating_sub(region.reserved);
             let bytes = u64::from(mapped_units).saturating_mul(region.part_bytes);
             let arena = number(index as u8);
-            mapped_limit.insert(arena, bytes);
             allocator.set_mapped_limit(arena, bytes);
         }
         let mut expand = DualExpandPolicy::new();
@@ -199,14 +189,11 @@ impl ArenaState {
             region_numbers,
             part_bytes,
             numbered_bytes,
-            mapped_limit,
-            mapped_shrink_retry_at: None,
             region_sessions: HashMap::new(),
             growth: HashMap::new(),
             expand,
             rw_quota_grow_in_flight: HashSet::new(),
             rw_quota_grow_exhausted: HashSet::new(),
-            rw_shortage_bytes: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
         }
@@ -276,16 +263,6 @@ impl ArenaState {
         }
         self.expand.take(input);
         while self.expand.next().is_some() {}
-    }
-
-    /// Reduces recorded unsatisfied writable-arena demand after `arena` grows by `gained` bytes.
-    pub(super) fn consume_rw_shortage_gain(&mut self, arena: u32, gained: u64) {
-        if let Some(shortage) = self.rw_shortage_bytes.get_mut(&arena) {
-            *shortage = shortage.saturating_sub(gained);
-            if *shortage == 0 {
-                self.rw_shortage_bytes.remove(&arena);
-            }
-        }
     }
 }
 
@@ -441,13 +418,6 @@ impl Scheduler {
         let Some((rw, ro)) = self.dual_pair(target) else {
             return false;
         };
-        if target == rw && missing_bytes > 0 {
-            self.arenas
-                .rw_shortage_bytes
-                .entry(rw)
-                .and_modify(|current| *current = (*current).max(missing_bytes))
-                .or_insert(missing_bytes);
-        }
         let target_part = self
             .arenas
             .part_bytes
@@ -540,17 +510,16 @@ impl Scheduler {
     }
 
     /// Whether any segmented device KV arena of `class` currently holds active `BufferPool` bytes
-    /// exceeding what this engine's ranks actually map (`mapped_limit`).
+    /// exceeding what this engine's ranks actually map (stored authoritatively in `allocator`).
     pub(super) fn class_exceeds_mapped(&self, class: u8) -> bool {
         for worker in &self.groups {
             for &region in worker.regions(class) {
                 if let Some(&num) = self.arenas.region_numbers.get(usize::from(region)) {
                     let arena = u32::from(num);
                     if self
-                        .arenas
-                        .mapped_limit
-                        .get(&arena)
-                        .is_some_and(|&limit| self.allocator.bytes(arena) > limit)
+                        .allocator
+                        .mapped_limit(arena)
+                        .is_some_and(|limit| self.allocator.bytes(arena) > limit)
                     {
                         return true;
                     }
@@ -560,45 +529,17 @@ impl Scheduler {
         false
     }
 
-    /// Periodically retries an active `hold_shrink` bound whose shared arena still exceeds this
-    /// engine's `mapped_limit`.
-    pub(super) fn retry_mapped_shrink(&mut self) {
-        const MAPPED_SHRINK_RETRY: Duration = Duration::from_millis(50);
-
-        let needs_shrink = !self.arenas.bounds.is_empty()
-            && self
-                .arenas
-                .mapped_limit
-                .iter()
-                .any(|(&arena, &lim)| self.allocator.bytes(arena) > lim);
-        if !needs_shrink {
-            self.arenas.mapped_shrink_retry_at = None;
-            return;
-        }
-        let now = self.clock.now();
-        match self.arenas.mapped_shrink_retry_at {
-            None => {
-                self.arenas.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
-                return;
-            }
-            Some(due) if now < due => return,
-            Some(_) => {
-                self.arenas.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
-            }
-        }
-        self.approach_bounds(None);
-    }
-
     /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
     /// reached, at its `Resized`.
     pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         let arena = u32::from(region);
         let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
         let bytes = u64::from(units).saturating_mul(part);
-        if let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
-            && bytes > *limit
+        if self
+            .allocator
+            .mapped_limit(arena)
+            .is_some_and(|limit| bytes > limit)
         {
-            *limit = bytes;
             self.allocator.set_mapped_limit(arena, bytes);
         }
         if self.context_arenas().contains(&arena) {
@@ -765,9 +706,6 @@ impl Scheduler {
             units,
             given_units,
         });
-        if bytes > given {
-            self.arenas.consume_rw_shortage_gain(arena, bytes - given);
-        }
         if bytes > given || (was_expanding && !self.arenas.is_expanding(arena)) {
             self.wake_short_imports();
         }
@@ -798,12 +736,7 @@ impl Scheduler {
         }
 
         if is_reply {
-            let mapped = self
-                .arenas
-                .mapped_limit
-                .get(&arena)
-                .copied()
-                .unwrap_or(u64::MAX);
+            let mapped = self.allocator.mapped_limit(arena).unwrap_or(u64::MAX);
             let kept = asked.max(given).min(mapped);
             if bytes > kept && is_context {
                 self.hold_shrink(arena, kept);
@@ -811,10 +744,11 @@ impl Scheduler {
             }
             if asked < given
                 && bytes <= asked
-                && let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
-                && bytes < *limit
+                && self
+                    .allocator
+                    .mapped_limit(arena)
+                    .is_some_and(|limit| bytes < limit)
             {
-                *limit = bytes;
                 self.allocator.set_mapped_limit(arena, bytes);
             }
         }

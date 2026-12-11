@@ -11,10 +11,11 @@
 //! request computes next.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proto::request::{
-    CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId, TokenLogprob,
+    CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, TokenLogprob,
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
@@ -392,6 +393,9 @@ pub(super) struct Entry {
     /// What the daemon submitted: prompt, sampling, limits, priority, cache policy, and what a
     /// resumed request generated. Immutable.
     pub(super) input: GenerationRequest,
+    /// Pre-normalized opaque request extras shared immutably with the schedule/allocator host
+    /// (`ISOLATION_KEY` is excluded and served strictly from the typed `cache.isolation_key`).
+    pub(super) extras: Arc<[(String, String)]>,
     /// The prompt as the machine records it: the prompt's tokens with the rows of each image's
     /// block at its place ([`super::images`]), then those a resumed request generated before it
     /// came here.
@@ -436,8 +440,15 @@ impl Entry {
         prompt.extend_from_slice(&input.generated_token_ids);
         let prompt_counted = !input.generated_token_ids.is_empty();
         let writes = input.cache.write;
+        let extras: Arc<[(String, String)]> = input
+            .extras
+            .iter()
+            .filter(|(k, _)| k.as_str() != super::package::ISOLATION_KEY)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Self {
             input,
+            extras,
             prompt,
             images: Vec::new(),
             owner: None,
@@ -448,11 +459,6 @@ impl Entry {
             handoff: RequestHandoff::default(),
             media: None,
         }
-    }
-
-    /// The request's id.
-    pub(super) fn id(&self) -> RequestId {
-        self.input.request_id
     }
 
     /// The events one token may add: the token, and its scores when the request asks for them.

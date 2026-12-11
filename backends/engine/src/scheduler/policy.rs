@@ -42,15 +42,24 @@ pub(super) struct StepPolicy {
     pub(super) numerics: Numerics,
     /// The scheduler's data-parallel rank, its index in the session.
     pub(super) index: u32,
+    /// Total number of data-parallel schedulers declared in the session layout.
+    pub(super) data_parallel_size: u32,
     /// Its number across the deployment.
     pub(super) ordinal: u32,
+    /// Whether the encoded `hlse::options::Options` cached in schedule `Records` must be
+    /// refreshed before the next schedule/allocator call.
+    pub(super) options_dirty: bool,
 }
 
 impl StepPolicy {
     /// Refreshes the step budget and live-tuned config fields (`report_period`,
     /// `starvation_timeout`, `schedule_fuel`), returning the updated `kv_events` endpoint config.
     pub(super) fn apply_tuning(&mut self, tuning: &Tuning) -> Option<KvEventsConfig> {
-        self.budget = Budget::of(tuning, &self.ceilings, &self.config);
+        let next_budget = Budget::of(tuning, &self.ceilings, &self.config);
+        if next_budget.tokens != self.budget.tokens || next_budget.chunk != self.budget.chunk {
+            self.options_dirty = true;
+        }
+        self.budget = next_budget;
         self.config.report_period = tuning.report_period;
         self.config.starvation_timeout = tuning.starvation_timeout;
         self.config.schedule_fuel = tuning.schedule_fuel;
@@ -94,6 +103,7 @@ impl StepPolicy {
         }
         self.ceilings = ceilings(groups.iter().map(|group| &group.capacity));
         self.limits.max_logprobs = limits.max_logprobs;
+        self.options_dirty = true;
     }
 }
 
@@ -111,6 +121,7 @@ impl Scheduler {
         let drafts = u32::try_from(self.policy.config.draft_tokens).unwrap_or(u32::MAX);
         let checkpoint = limits.model.as_ref().map(|model| &model.0);
         self.schedule.follow_model(checkpoint, drafts);
+        self.policy.options_dirty = true;
 
         // The answers given before name the functions and widths of the graphs replaced: none
         // launches from here on, and each request is asked again over the graphs now.
@@ -187,7 +198,6 @@ impl Scheduler {
             .into_iter()
             .filter(|request| !waiting.contains(request))
             .collect();
-        self.requests.preempted.extend(replaced.iter().copied());
         self.readmit(replaced);
     }
 }

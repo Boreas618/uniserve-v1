@@ -78,6 +78,7 @@ impl Scheduler {
                 if self.tier.load_copies.contains_key(&copy.0) =>
             {
                 if let Some((_, owner, class, at)) = self.tier.load_copies.remove(&copy.0) {
+                    self.evict_kept();
                     let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
                     self.loaded(owner, class, at, ok.then_some(true));
                 }
@@ -139,6 +140,7 @@ impl Scheduler {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`.
                 if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
+                    self.evict_kept();
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
                     } else {
@@ -164,7 +166,7 @@ impl Scheduler {
         ended: impl IntoIterator<Item = (Key, StoreEnd)>,
     ) {
         let mut offload_drained = false;
-        let mut completed_eviction_demotes: Vec<(usize, usize, u8)> = Vec::new();
+        let mut completed_eviction_demotes: Vec<(usize, usize, Key, u8)> = Vec::new();
         let mut failed_buckets: HashSet<(runtime::GroupId, u8)> = HashSet::new();
         let mut queue: VecDeque<(Key, StoreEnd)> = ended.into_iter().collect();
         while let Some((key, end)) = queue.pop_front() {
@@ -280,7 +282,7 @@ impl Scheduler {
                 }
             }
             if was_eviction_demote && let Some(index) = group_index {
-                completed_eviction_demotes.push((index, block, class));
+                completed_eviction_demotes.push((index, block, key, class));
             }
             if let Some((_, pending, demoted)) = self.tier.demoting.as_mut()
                 && pending.remove(&key)
@@ -321,19 +323,12 @@ impl Scheduler {
             }
         }
         self.perform();
-        for (index, block, class) in completed_eviction_demotes {
+        for (index, block, key, class) in completed_eviction_demotes {
             if self.blocks.catalogue.key_of(block).is_some() {
                 continue;
             }
-            let Some(completed) = self
-                .groups
-                .get(index)
-                .map(|group| group.submitted.saturating_sub(u64::from(group.in_flight)))
-            else {
-                continue;
-            };
             if let Some(places) = self.eviction_places_for_class(index, class) {
-                self.blocks.reserve.evicted(index, completed, &places);
+                self.blocks.reserve.evicted(index, key, &places);
             }
         }
         self.flush_stores();
