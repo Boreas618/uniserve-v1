@@ -66,7 +66,7 @@ use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
 pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo};
-use accounting::{DeviceAccounting, ServingAccounting, ShadowAccounting};
+use accounting::{DeltaLedger, DeviceAccounting, ServingAccounting, ShadowAccounting};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
@@ -352,7 +352,7 @@ impl StorageClient {
                 Ok(Arc::new(ShadowAccounting {
                     gpu,
                     total,
-                    private_bytes: AtomicU64::new(0),
+                    ledger: Mutex::new(DeltaLedger::default()),
                     driver_bytes: AtomicU64::new(0),
                     client: dedicated,
                 }) as Arc<dyn StorageAccounting>)

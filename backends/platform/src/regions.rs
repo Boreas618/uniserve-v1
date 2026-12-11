@@ -311,7 +311,6 @@ impl Region {
     ///
     /// As [`Region::retire`] and [`Region::unmap`].
     pub(crate) fn release_owned(mut self) -> std::result::Result<(), (Self, Error)> {
-        let _drained = Drained::of_dropped_owner();
         let granted = {
             let mut permissions = lock(&PERMISSIONS);
             let region = permissions
@@ -543,7 +542,10 @@ mod tests {
         // Addresses a held region covers are refused.
         assert!(Region::map(DEVICE, 0x10_0800, 0x1000, RegionAccess::ReadWrite).is_err());
 
-        let (region, error) = region.unmap(Drained::of_dropped_owner()).unwrap_err();
+        let lender = crate::Lender::new();
+        let (region, error) = region
+            .unmap(lender.drained().unwrap().expect("idle lender"))
+            .unwrap_err();
         assert!(matches!(
             error,
             Error::Refused {
@@ -553,7 +555,9 @@ mod tests {
         ));
 
         region.retire().unwrap();
-        region.unmap(Drained::of_dropped_owner()).unwrap();
+        region
+            .unmap(lender.drained().unwrap().expect("idle lender"))
+            .unwrap();
         // The addresses are free once the region was unmapped.
         Region::map(DEVICE, 0x10_0800, 0x1000, RegionAccess::ReadWrite)
             .unwrap()
@@ -633,7 +637,9 @@ mod tests {
             Some((0x400_0000, 0x20_0000, RegionAccess::ReadWrite))
         );
         a.release_owned().unwrap();
-        b.unmap(Drained::of_dropped_owner()).unwrap();
+        let lender = crate::Lender::new();
+        b.unmap(lender.drained().unwrap().expect("idle lender"))
+            .unwrap();
     }
 
     #[test]
