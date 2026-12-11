@@ -8,9 +8,9 @@
 //! Detached from any worker CUDA context and never persisted to disk, this state survives:
 //! - transparent engine migrations (drains, handoffs, losses, failed transfers),
 //! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`Continuity`]),
-//! - soft-fault generation/epoch rollbacks (cleanly terminating streams whose trial tokens
-//!   crossed `emitted_cursor`, and computing checkpoint + sub-block tail recovery for clean
-//!   streams without ever cloning token vectors on the hot path), and
+//! - untrusted trial generation/epoch rollbacks (cleanly terminating only streams that already
+//!   emitted untrusted tokens on the rolled-back engine epoch, while leaving unrelated epochs
+//!   and streams with no untrusted emitted tokens uninterrupted), and
 //! - hard GPU faults, which follow the same ordinary engine-loss continuation path so in-flight
 //!   requests resume cleanly on healthy or replacement replicas without terminating unrelated
 //!   replicas.
@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
@@ -26,7 +26,7 @@ use std::time::Instant;
 use proto::replay::ReplayKind;
 use proto::request::{
     CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
-    SamplingParams, wire,
+    wire,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,208 +35,54 @@ use crate::engine::client::{
     EngineClient, EventStream, StateSeeds, StreamCancelCause, SubmitError,
 };
 use crate::engine::hold::RequestHold;
+use crate::node::choices::ChoiceSnapshot;
 
 #[cfg(test)]
 mod tests;
 
-/// One committed full KV block whose pages live in `ImmutableArena`.
+/// Which engine epoch and update kind a WAL trial covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockRef {
-    /// Block ordinal (0-indexed) within the request sequence.
-    pub block_index: u32,
-    /// Exclusive token position covered by this full block (`(block_index + 1) * block_size`).
-    pub token_end: u32,
+pub enum TrialScope {
+    /// In-place generation trial on serving engine `epoch`: only tokens emitted on `epoch`
+    /// after [`Wal::enter_trial`] are untrusted; pre-trial tokens on `epoch` came from the
+    /// trusted kept generation.
+    Generation { epoch: u64 },
+    /// New-epoch trial targeting engine `epoch`: any token emitted on `epoch` (including
+    /// between target activation and `enter_trial`, or by post-trial arrivals) is untrusted;
+    /// requests remaining on any other epoch are unaffected.
+    Epoch { epoch: u64 },
 }
 
-/// Latest committed recurrent / gated-delta checkpoint whose state pages live in `ImmutableArena`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckpointRef {
-    /// Block ordinal / state-table column (`>= 1`) of the checkpoint.
-    pub column: u32,
-    /// Sequence token length represented by the checkpointed recurrent state.
-    pub token_len: u32,
+impl TrialScope {
+    /// Engine epoch governed by this trial scope.
+    pub const fn epoch(self) -> u64 {
+        match self {
+            Self::Generation { epoch } | Self::Epoch { epoch } => epoch,
+        }
+    }
 }
 
-/// Lightweight per-request recovery cursor embedded inside [`Wal`] and serialized across daemon
-/// `exec` upgrades inside [`Continuity`].
+/// Lightweight per-request untrusted-token state embedded inside [`Wal`] and serialized across
+/// daemon `exec` upgrades inside [`Continuity`].
 ///
-/// Stores only scalar watermarks and trial/termination state; committed blocks, latest
-/// checkpoint, and uncommitted tail slices are derived lazily from this cursor and the single
-/// authoritative `Request` token slices (zero token-vector duplication).
+/// Tracks only the highest engine epoch that has emitted a token to the consumer stream, whether
+/// any token was emitted while an uncommitted trial was active on an epoch, and any terminal
+/// rollback error — never KV block sizes, checkpoint intervals, or cache positions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCursor {
-    /// KV block size in tokens used for committed-block boundary tracking.
-    #[serde(default)]
-    pub block_size: u32,
-    /// Periodic recurrent-state checkpoint interval in tokens (`kv_cache_config.checkpoint_interval`).
-    #[serde(default)]
-    pub checkpoint_interval: u32,
-    /// Total sequence length (prompt + generated) durably committed in `ImmutableArena`.
-    #[serde(default)]
-    pub committed_len: u32,
-    /// Number of generated tokens already emitted to the HTTP/SSE consumer stream.
-    #[serde(default)]
-    pub emitted_cursor: u32,
-    /// Value of `emitted_cursor` when an active trial generation started; `Some(c)` means any
-    /// generated token emitted beyond `c` originated from the uncommitted trial.
+    /// Highest engine epoch (`EventStream::epoch()`) that has ever emitted a generated token to
+    /// the consumer stream (`None` if no generated token has been emitted yet). Monotonic so
+    /// migrating back to an older epoch never erases an emission on a newer target epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trial_start_emitted: Option<u32>,
-    /// Whether any event or token was observed while an uncommitted trial generation was active.
-    #[serde(default)]
-    pub trial_tainted: bool,
-    /// If non-`None`, this stream MUST be terminated cleanly with this error message instead of
-    /// migrating or stitching contradictory text.
+    pub highest_emitted_epoch: Option<u64>,
+    /// Engine epoch on which this stream emitted at least one token during an uncommitted trial
+    /// (`Some(epoch)` until that trial commits or cancels cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_epoch: Option<u64>,
+    /// If non-`None`, this stream MUST terminate cleanly with this error message instead of
+    /// migrating or stitching contradictory text after an untrusted trial rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminated_reason: Option<String>,
-}
-
-impl RecoveryCursor {
-    /// Whether this request is currently observing an uncommitted trial generation.
-    pub const fn in_trial(&self) -> bool {
-        self.trial_start_emitted.is_some()
-    }
-
-    /// Whether corrupted or uncommitted trial tokens have already crossed `emitted_cursor` to the
-    /// client stream.
-    pub const fn crossed_emitted_cursor(&self) -> bool {
-        if !self.trial_tainted {
-            return false;
-        }
-        match self.trial_start_emitted {
-            Some(start) => self.emitted_cursor > start,
-            None => self.emitted_cursor > 0,
-        }
-    }
-
-    /// Number of full blocks durably committed in `ImmutableArena`.
-    pub const fn committed_block_count(&self) -> u32 {
-        let block = if self.block_size == 0 {
-            1
-        } else {
-            self.block_size
-        };
-        self.committed_len / block
-    }
-
-    /// Exclusive token position covered by the last committed full block.
-    pub const fn durable_prefix_len(&self) -> usize {
-        let block = if self.block_size == 0 {
-            1
-        } else {
-            self.block_size
-        };
-        (self.committed_block_count() as usize).saturating_mul(block as usize)
-    }
-
-    /// Lazy iterator over all committed full KV blocks (`token_end <= committed_len`).
-    pub fn committed_blocks(&self) -> impl Iterator<Item = BlockRef> + '_ {
-        let block = self.block_size.max(1);
-        (0..self.committed_block_count()).map(move |block_index| BlockRef {
-            block_index,
-            token_end: (block_index + 1).saturating_mul(block),
-        })
-    }
-
-    /// Latest durably committed recurrent/gated-delta checkpoint aligned on a committed block
-    /// boundary.
-    pub fn latest_checkpoint(&self) -> Option<CheckpointRef> {
-        let block = self.block_size.max(1);
-        let ckpt_step = self.checkpoint_interval.max(block);
-        let ckpt_tokens = (self.committed_len / ckpt_step).saturating_mul(ckpt_step);
-        (ckpt_tokens > 0).then(|| CheckpointRef {
-            column: (ckpt_tokens / block).max(1),
-            token_len: ckpt_tokens,
-        })
-    }
-
-    /// Zero-copy view of the uncommitted sub-block tail strictly beyond [`Self::durable_prefix_len`],
-    /// borrowed directly from the request's single authoritative `prompt` and `generated` slices.
-    pub fn uncommitted_tail<'a>(
-        &self,
-        prompt: &'a [u32],
-        generated: &'a [u32],
-    ) -> (&'a [u32], &'a [u32]) {
-        let durable = self.durable_prefix_len();
-        if durable < prompt.len() {
-            (&prompt[durable..], generated)
-        } else {
-            let gen_start = durable.saturating_sub(prompt.len()).min(generated.len());
-            (&[], &generated[gen_start..])
-        }
-    }
-
-    fn advance_committed(&mut self, committed_len: u32, total_tokens: u32) {
-        let clamped = committed_len.min(total_tokens);
-        if clamped > self.committed_len {
-            self.committed_len = clamped;
-        }
-    }
-
-    fn promote_full_blocks(&mut self, total_tokens: u32) {
-        let computed = total_tokens.saturating_sub(1);
-        let block = self.block_size.max(1);
-        let full_committed = (computed / block).saturating_mul(block);
-        self.advance_committed(full_committed, total_tokens);
-    }
-
-    fn normalize_bounds(&mut self, fallback_block: u32, fallback_checkpoint: u32) {
-        if self.block_size == 0 {
-            self.block_size = fallback_block.max(1);
-        }
-        if self.checkpoint_interval == 0 {
-            self.checkpoint_interval = fallback_checkpoint.max(1);
-        }
-    }
-}
-
-/// Per-request recovery action computed by [`Wal::plan_soft_fault_recovery`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryAction {
-    /// Cleanly terminate the HTTP/SSE stream with an explicit error rather than stitching
-    /// contradictory text because corrupted/trial tokens already crossed `emitted_cursor`.
-    TerminateStream {
-        request_id: RequestId,
-        emitted_cursor: u32,
-        trial_start_emitted: u32,
-        reason: String,
-    },
-    /// Keep the stream alive cleanly: discard `MutableState`, O(1) `table_rw` remap to
-    /// `ImmutableArena` (`committed_blocks`), restore `latest_checkpoint` via
-    /// `KvStorage::copy_states`, and recompute only `recompute_tail_tokens`.
-    RestoreAndRecomputeTail {
-        request_id: RequestId,
-        committed_len: u32,
-        committed_blocks: Vec<BlockRef>,
-        latest_checkpoint: Option<CheckpointRef>,
-        recompute_tail_tokens: Vec<u32>,
-    },
-}
-
-/// Complete honest soft-fault recovery plan produced on trial degradation, NaN, or explicit
-/// generation rollback while the worker CUDA context remains healthy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SoftFaultRecovery {
-    pub reason: String,
-    pub rolled_back_trial: Option<u64>,
-    pub actions: Vec<RecoveryAction>,
-}
-
-impl SoftFaultRecovery {
-    /// Number of streams cleanly terminated because corrupted/trial tokens crossed `emitted_cursor`.
-    pub fn terminated_count(&self) -> usize {
-        self.actions
-            .iter()
-            .filter(|a| matches!(a, RecoveryAction::TerminateStream { .. }))
-            .count()
-    }
-
-    /// Number of streams restored cleanly from `ImmutableArena` + checkpoint + tail recompute.
-    pub fn restored_count(&self) -> usize {
-        self.actions
-            .iter()
-            .filter(|a| matches!(a, RecoveryAction::RestoreAndRecomputeTail { .. }))
-            .count()
-    }
 }
 
 /// Where an active generation request is currently executing on a replica engine.
@@ -343,8 +189,8 @@ fn arm_streaming_follow(
 ///
 /// Lock order invariant: whenever both locks are needed, [`Wal::state`] is ALWAYS acquired before
 /// [`WalEntry`]; [`RequestEvents`] NEVER acquires [`Wal::state`] while holding a [`WalEntry`]
-/// lock. Because `cursor.trial_start_emitted.is_some()` reflects the serialized trial state of
-/// each entry, the per-token hot path locks ONLY this uncontended per-request entry.
+/// lock. On the per-token hot path, [`RequestEvents`] reads [`Wal::active_trial_epoch`] via a
+/// lock-free atomic load and locks ONLY this uncontended per-request entry.
 struct WalEntry {
     request_id: RequestId,
     /// Authoritative request record kept for migration, replay, and recovery; `None` for a
@@ -362,10 +208,10 @@ struct WalEntry {
     evaluated_epoch: u64,
     /// Highest context position stated by any engine serving this request (`CacheResume`).
     num_computed_tokens: u32,
-    /// Authoritative recovery cursor (`committed_len`, `emitted_cursor`, trial/termination state).
+    /// Authoritative untrusted-token and rollback-termination state persisted across daemon exec.
     cursor: RecoveryCursor,
-    /// Wakes [`RequestEvents::next_event`] immediately when soft-fault or hard-fault recovery
-    /// marks `cursor.terminated_reason`, so blocked streams terminate without waiting for another
+    /// Wakes [`RequestEvents::next_event`] immediately when an untrusted trial rollback marks
+    /// `cursor.terminated_reason`, so blocked streams terminate without waiting for another
     /// engine frame.
     terminated: Arc<tokio::sync::Notify>,
     /// True from the moment a `MigrationCause::Handoff` boundary is received until the
@@ -407,42 +253,17 @@ impl WalEntry {
         }
     }
 
-    fn total_tokens(&self) -> u32 {
-        match &self.request {
-            Some(Request::Generation(generation)) => u32::try_from(
-                generation
-                    .prompt_token_ids
-                    .len()
-                    .saturating_add(generation.generated_token_ids.len()),
-            )
-            .unwrap_or(u32::MAX),
-            _ => 0,
-        }
-    }
-
     fn record_scheduled(&mut self, cached_tokens: u32) {
         self.num_computed_tokens = self.num_computed_tokens.max(cached_tokens);
-        let total = self.total_tokens();
-        self.cursor.advance_committed(cached_tokens, total);
     }
 
     fn record_commit(&mut self, num_computed_tokens: u32) {
         self.num_computed_tokens = self.num_computed_tokens.max(num_computed_tokens);
-        if !self.cursor.in_trial() {
-            let total = self.total_tokens();
-            self.cursor.advance_committed(num_computed_tokens, total);
-        } else {
-            self.cursor.trial_tainted = true;
-        }
     }
 
-    fn record_tokens(&mut self, ids: &[u32], emitted: bool) {
+    fn record_tokens(&mut self, ids: &[u32], stream_epoch: u64, active_trial_epoch: u64) {
         if let Some(Request::Generation(generation)) = &mut self.request {
             generation.generated_token_ids.extend_from_slice(ids);
-            let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-            if emitted {
-                self.cursor.emitted_cursor = self.cursor.emitted_cursor.saturating_add(count);
-            }
             let total = u32::try_from(
                 generation
                     .prompt_token_ids
@@ -453,26 +274,17 @@ impl WalEntry {
             // A committed token's every position before it is computed.
             let position = total.saturating_sub(1);
             self.num_computed_tokens = self.num_computed_tokens.max(position);
-            if self.cursor.in_trial() {
-                self.cursor.trial_tainted = true;
-            } else {
-                self.cursor.promote_full_blocks(total);
+        }
+        if !ids.is_empty() && stream_epoch != 0 {
+            self.cursor.highest_emitted_epoch = Some(
+                self.cursor
+                    .highest_emitted_epoch
+                    .map_or(stream_epoch, |prev| prev.max(stream_epoch)),
+            );
+            if active_trial_epoch == stream_epoch {
+                self.cursor.untrusted_epoch = Some(stream_epoch);
             }
         }
-    }
-
-    fn collect_uncommitted_tail(&self) -> Vec<u32> {
-        let Some(Request::Generation(generation)) = &self.request else {
-            return Vec::new();
-        };
-        let (prompt_tail, gen_tail) = self.cursor.uncommitted_tail(
-            &generation.prompt_token_ids,
-            &generation.generated_token_ids,
-        );
-        let mut out = Vec::with_capacity(prompt_tail.len().saturating_add(gen_tail.len()));
-        out.extend_from_slice(prompt_tail);
-        out.extend_from_slice(gen_tail);
-        out
     }
 
     /// Consumes `self.request` for daemon exec handover and encodes it to protobuf wire bytes
@@ -489,9 +301,19 @@ fn lock_entry(entry: &Mutex<WalEntry>) -> MutexGuard<'_, WalEntry> {
     entry.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy)]
+struct ActiveTrial {
+    update: u64,
+    scope: TrialScope,
+}
+
 #[derive(Default)]
 struct WalState {
-    active_trial: Option<u64>,
+    active_trial: Option<ActiveTrial>,
+    /// Untrusted target epochs already rolled back (`TrialScope::Epoch` only), retaining their
+    /// terminal error message so late socket-buffered tokens from a rolled-back target epoch are
+    /// never delivered to the consumer. Bounded to the most recent 64 epochs.
+    rolled_back_epochs: BTreeMap<u64, String>,
     entries: BTreeMap<RequestId, Arc<Mutex<WalEntry>>>,
 }
 
@@ -499,6 +321,11 @@ struct WalState {
 /// independently of worker CUDA contexts with zero duplicate token storage.
 pub struct Wal {
     state: Mutex<WalState>,
+    /// Lock-free mirror of `state.active_trial.map(|t| t.scope.epoch()).unwrap_or(0)` so the
+    /// per-token hot path checks trial epoch membership without acquiring `Wal::state`.
+    active_trial_epoch: AtomicU64,
+    /// Lock-free fast-path flag indicating whether `state.rolled_back_epochs` is non-empty.
+    has_rolled_back_epochs: AtomicBool,
     /// Leader-wide monotonic WAL entry identifier so multiple replicas whose `EngineClient`
     /// connection-local IDs each start at 1 never collide in [`WalState::entries`].
     next_id: AtomicU64,
@@ -511,6 +338,8 @@ impl Default for Wal {
     fn default() -> Self {
         Self {
             state: Mutex::new(WalState::default()),
+            active_trial_epoch: AtomicU64::new(0),
+            has_rolled_back_epochs: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             handoff_settled: tokio::sync::Notify::new(),
         }
@@ -537,9 +366,23 @@ impl Wal {
         self.lock().entries.len()
     }
 
-    /// Active trial generation, if any.
+    /// Active trial update number, if any.
     pub fn active_trial(&self) -> Option<u64> {
-        self.lock().active_trial
+        self.lock().active_trial.map(|active| active.update)
+    }
+
+    /// Lock-free read of the engine epoch currently in an uncommitted trial (`0` when none).
+    fn active_trial_epoch(&self) -> u64 {
+        self.active_trial_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the rollback error if `epoch` is an untrusted target epoch that has already rolled
+    /// back (`TrialScope::Epoch` only). Avoids locking `Wal::state` when no epoch has rolled back.
+    fn rolled_back_epoch_reason(&self, epoch: u64) -> Option<String> {
+        if epoch == 0 || !self.has_rolled_back_epochs.load(Ordering::Acquire) {
+            return None;
+        }
+        self.lock().rolled_back_epochs.get(&epoch).cloned()
     }
 
     /// Clears every active request's pre-planned `decode` target (preventing
@@ -725,18 +568,9 @@ impl Wal {
         }
     }
 
-    /// Attaches an existing [`WalEntry`] (shared with [`RequestEvents`]) into the leader's index,
-    /// syncing `trial_start_emitted` atomically if a trial is already active and the entry did
-    /// not carry an inherited trial cursor across daemon exec.
+    /// Attaches an existing [`WalEntry`] (shared with [`RequestEvents`]) into the leader's index.
     fn register_entry(&self, request_id: RequestId, entry: Arc<Mutex<WalEntry>>) {
-        let mut state = self.lock();
-        {
-            let mut guard = lock_entry(&entry);
-            if state.active_trial.is_some() && guard.cursor.trial_start_emitted.is_none() {
-                guard.cursor.trial_start_emitted = Some(guard.cursor.emitted_cursor);
-            }
-        }
-        state.entries.insert(request_id, entry);
+        self.lock().entries.insert(request_id, entry);
     }
 
     /// Returns a future that resolves when any tracked handoff settles (first token generated on
@@ -790,243 +624,172 @@ impl Wal {
         }
     }
 
-    /// Registers a standalone generation request directly in host RAM (moving `prompt_tokens` and
-    /// `generated_tokens` without cloning).
-    pub fn open_request(
-        &self,
-        request_id: RequestId,
-        prompt_tokens: Vec<u32>,
-        generated_tokens: Vec<u32>,
-        block_size: u32,
-        checkpoint_interval: u32,
-    ) {
-        let emitted_cursor = u32::try_from(generated_tokens.len()).unwrap_or(u32::MAX);
-        let request = Request::Generation(Box::new(GenerationRequest {
-            request_id,
-            trace: 0,
-            prompt_token_ids: prompt_tokens,
-            multimodal_inputs: Default::default(),
-            sampling: SamplingParams::default(),
-            max_und_tokens: 0,
-            priority: 0,
-            cache: CachePolicy::default(),
-            generated_token_ids: generated_tokens,
-            adapter: 0,
-            transfer: false,
-            lend: None,
-            extras: Default::default(),
-        }));
-        let cursor = RecoveryCursor {
-            block_size: block_size.max(1),
-            checkpoint_interval: checkpoint_interval.max(1),
-            committed_len: 0,
-            emitted_cursor,
-            trial_start_emitted: None,
-            trial_tainted: false,
-            terminated_reason: None,
-        };
-        let entry = Arc::new(Mutex::new(WalEntry::new(
-            request_id,
-            Some(request),
-            None,
-            None,
-            0,
-            0,
-            cursor,
-        )));
-        self.next_id
-            .fetch_max(request_id.0.saturating_add(1), Ordering::Relaxed);
-        self.register_entry(request_id, entry);
-    }
-
-    /// Records `Event::Scheduled { cached_tokens }` for `request_id`: cached prefix tokens are
-    /// already backed by `ImmutableArena`.
-    pub fn record_scheduled(&self, request_id: RequestId, cached_tokens: u32) {
-        let entry = self.lock().entries.get(&request_id).cloned();
-        if let Some(entry) = entry {
-            lock_entry(&entry).record_scheduled(cached_tokens);
-        }
-    }
-
-    /// Records `Event::Commit { num_computed_tokens }` for `request_id`.
+    /// Marks the start of a trial on `scope` so generated tokens emitted on `scope.epoch()` are
+    /// recorded as untrusted until the trial commits or cancels cleanly.
     ///
-    /// While an uncommitted trial generation is active, trial blocks stay in `MutableArena` and
-    /// never publish into `ImmutableArena` before [`Self::commit_trial`], so `committed_len` does
-    /// not advance past the pre-trial durable watermark.
-    pub fn record_commit(&self, request_id: RequestId, num_computed_tokens: u32) {
-        let entry = self.lock().entries.get(&request_id).cloned();
-        if let Some(entry) = entry {
-            lock_entry(&entry).record_commit(num_computed_tokens);
-        }
-    }
-
-    /// Records a newly generated token (`Event::TextToken`) and advances `emitted_cursor` if
-    /// `emitted` is `true` (token delivered to the HTTP/SSE client).
-    pub fn record_token(&self, request_id: RequestId, token_id: u32, emitted: bool) {
-        let entry = self.lock().entries.get(&request_id).cloned();
-        if let Some(entry) = entry {
-            lock_entry(&entry).record_tokens(&[token_id], emitted);
-        }
-    }
-
-    /// Advances `emitted_cursor` when `count` tokens have been flushed to the client stream.
-    pub fn advance_emitted_cursor(&self, request_id: RequestId, count: u32) {
-        let entry = self.lock().entries.get(&request_id).cloned();
-        if let Some(entry) = entry {
-            let mut guard = lock_entry(&entry);
-            guard.cursor.emitted_cursor = guard.cursor.emitted_cursor.saturating_add(count);
-        }
-    }
-
-    /// Marks the start of a trial generation, recording each active request's pre-trial
-    /// `emitted_cursor` so rollback can tell with certainty whether any trial token escaped to the
-    /// client stream.
-    pub fn enter_trial(&self, generation: u64) {
+    /// - For [`TrialScope::Generation`], only tokens emitted *after* this call on `epoch` are
+    ///   untrusted (pre-trial tokens on `epoch` came from the trusted kept generation).
+    /// - For [`TrialScope::Epoch`], any token already emitted on `epoch` between target
+    ///   activation and this call is also marked untrusted, while requests staying on any other
+    ///   epoch are never marked.
+    pub fn enter_trial(&self, update: u64, scope: TrialScope) {
         let mut state = self.lock();
-        state.active_trial = Some(generation);
-        for entry in state.entries.values() {
-            let mut guard = lock_entry(entry);
-            guard.cursor.trial_start_emitted = Some(guard.cursor.emitted_cursor);
-            guard.cursor.trial_tainted = false;
+        state.active_trial = Some(ActiveTrial { update, scope });
+        match scope {
+            TrialScope::Generation { epoch } => {
+                // Clear any stale non-terminal untrusted mark from a prior trial on `epoch`
+                // BEFORE publishing `active_trial_epoch` so no concurrent token emitted after
+                // `enter_trial` can be wiped.
+                if epoch != 0 {
+                    for entry in state.entries.values() {
+                        let mut guard = lock_entry(entry);
+                        if guard.cursor.terminated_reason.is_none()
+                            && guard.cursor.untrusted_epoch == Some(epoch)
+                        {
+                            guard.cursor.untrusted_epoch = None;
+                        }
+                    }
+                }
+                self.active_trial_epoch.store(epoch, Ordering::Release);
+            }
+            TrialScope::Epoch { epoch } => {
+                // Publish `active_trial_epoch` BEFORE scanning existing entries so tokens emitted
+                // concurrently with the scan are guaranteed to be marked either by `keep()` or by
+                // promoting `highest_emitted_epoch >= Some(epoch)`.
+                self.active_trial_epoch.store(epoch, Ordering::Release);
+                if epoch != 0 {
+                    for entry in state.entries.values() {
+                        let mut guard = lock_entry(entry);
+                        if guard
+                            .cursor
+                            .highest_emitted_epoch
+                            .is_some_and(|highest| highest >= epoch)
+                        {
+                            guard.cursor.untrusted_epoch = Some(epoch);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Commits the active trial generation: trial-generated full blocks become eligible for
-    /// `ImmutableArena` publication and trial taint clears across all live requests.
-    pub fn commit_trial(&self, generation: u64) {
-        let mut state = self.lock();
-        if state.active_trial != Some(generation) {
-            return;
-        }
-        state.active_trial = None;
-        for entry in state.entries.values() {
-            let mut guard = lock_entry(entry);
-            guard.cursor.trial_start_emitted = None;
-            guard.cursor.trial_tainted = false;
-            let total = guard.total_tokens();
-            guard.cursor.promote_full_blocks(total);
-        }
+    /// Commits the active trial update, clearing untrusted-token marks for that trial's epoch.
+    pub fn commit_trial(&self, update: u64) {
+        self.clear_trial(update);
     }
 
     /// Cancels the active trial after a healthy (non-fault) rollback — such as operator `SIGINT`,
-    /// controller selection of kept options, or trial deadline expiration. Clears the WAL's trial
-    /// tracking state without terminating healthy in-flight streams or promoting uncommitted trial
-    /// blocks to `ImmutableArena`.
-    pub fn cancel_trial(&self, generation: u64) {
+    /// controller selection of kept options, or trial deadline expiration — without terminating
+    /// any live stream.
+    pub fn cancel_trial(&self, update: u64) {
+        self.clear_trial(update);
+    }
+
+    fn clear_trial(&self, update: u64) {
         let mut state = self.lock();
-        if state.active_trial != Some(generation) {
+        if !state
+            .active_trial
+            .is_some_and(|active| active.update == update)
+        {
             return;
         }
-        state.active_trial = None;
+        let Some(trial) = state.active_trial.take() else {
+            return;
+        };
+        let target_epoch = trial.scope.epoch();
+        // Clear the hot-path atomic BEFORE clearing per-entry marks so any token racing ahead of
+        // the atomic store is cleaned up by the loop below.
+        self.active_trial_epoch.store(0, Ordering::Release);
         for entry in state.entries.values() {
             let mut guard = lock_entry(entry);
-            guard.cursor.trial_start_emitted = None;
-            guard.cursor.trial_tainted = false;
-        }
-    }
-
-    /// Computes an honest soft-fault recovery plan (trial degradation, NaN, or explicit rollback
-    /// with healthy worker CUDA context) and updates in-memory WAL entries accordingly:
-    ///
-    /// - Requests whose trial/corrupted tokens already crossed `emitted_cursor` are marked for
-    ///   clean stream termination with an explicit error (never stitching contradictory text).
-    /// - Untainted requests (or requests whose trial tokens never crossed `emitted_cursor`) roll
-    ///   back their uncommitted trial tokens cleanly to `committed_blocks`, `latest_checkpoint`,
-    ///   and `recompute_tail_tokens` for checkpoint restore (`KvStorage::copy_states`) and
-    ///   tail recomputation on the promoted `kept` predecessor.
-    pub fn plan_soft_fault_recovery(&self, reason: impl Into<String>) -> SoftFaultRecovery {
-        let reason = reason.into();
-        let mut state = self.lock();
-        let rolled_back_trial = state.active_trial.take();
-        let mut actions = Vec::with_capacity(state.entries.len());
-
-        for entry in state.entries.values() {
-            let mut guard = lock_entry(entry);
-            if guard.cursor.crossed_emitted_cursor() {
-                let start = guard.cursor.trial_start_emitted.unwrap_or(0);
-                let msg = format!(
-                    "stream terminated after soft-fault rollback ({reason}): \
-                     trial tokens were already emitted past cursor {start} (emitted {})",
-                    guard.cursor.emitted_cursor
-                );
-                guard.cursor.terminated_reason = Some(msg.clone());
-                guard.terminated.notify_waiters();
-                actions.push(RecoveryAction::TerminateStream {
-                    request_id: guard.request_id,
-                    emitted_cursor: guard.cursor.emitted_cursor,
-                    trial_start_emitted: start,
-                    reason: msg,
-                });
-            } else {
-                // Trim any unemitted trial-generated tokens back to the pre-trial emitted cursor
-                // so recomputation continues seamlessly from the last clean token.
-                if let Some(start) = guard.cursor.trial_start_emitted {
-                    if let Some(Request::Generation(generation)) = &mut guard.request {
-                        generation.generated_token_ids.truncate(start as usize);
-                    }
-                    let clean_pos = guard
-                        .total_tokens()
-                        .saturating_sub(1)
-                        .max(guard.cursor.committed_len);
-                    guard.num_computed_tokens = guard.num_computed_tokens.min(clean_pos);
-                }
-                guard.cursor.trial_start_emitted = None;
-                guard.cursor.trial_tainted = false;
-                let committed_blocks: Vec<BlockRef> = guard.cursor.committed_blocks().collect();
-                let latest_checkpoint = guard.cursor.latest_checkpoint();
-                let recompute_tail_tokens = guard.collect_uncommitted_tail();
-                actions.push(RecoveryAction::RestoreAndRecomputeTail {
-                    request_id: guard.request_id,
-                    committed_len: guard.cursor.committed_len,
-                    committed_blocks,
-                    latest_checkpoint,
-                    recompute_tail_tokens,
-                });
+            if guard.cursor.untrusted_epoch == Some(target_epoch) {
+                guard.cursor.untrusted_epoch = None;
             }
         }
-
-        SoftFaultRecovery {
-            reason,
-            rolled_back_trial,
-            actions,
-        }
     }
 
-    /// Returns the termination error if `request_id` was terminated by soft-fault recovery.
-    pub fn termination_reason(&self, request_id: RequestId) -> Option<String> {
-        let entry = self.lock().entries.get(&request_id).cloned()?;
-        lock_entry(&entry).cursor.terminated_reason.clone()
+    /// Terminates and wakes every live stream that emitted at least one untrusted token on
+    /// `scope.epoch()`, returning the terminated WAL request IDs.
+    ///
+    /// Streams running on another epoch during a split-traffic epoch update, pre-trial generation
+    /// streams that emitted no token during the trial, and post-trial arrivals that emitted zero
+    /// tokens are left untouched to continue normally.
+    pub fn terminate_untrusted_streams(
+        &self,
+        update: u64,
+        scope: TrialScope,
+        reason: impl Into<String>,
+    ) -> Vec<RequestId> {
+        let reason = reason.into();
+        let target_epoch = scope.epoch();
+        let msg = format!(
+            "stream terminated after untrusted trial rollback ({reason}): \
+             untrusted trial tokens were already emitted on epoch {target_epoch}"
+        );
+        let mut state = self.lock();
+        if state
+            .active_trial
+            .is_some_and(|active| active.update == update)
+        {
+            state.active_trial = None;
+        }
+        if matches!(scope, TrialScope::Epoch { .. }) && target_epoch != 0 {
+            state.rolled_back_epochs.insert(target_epoch, msg.clone());
+            if state.rolled_back_epochs.len() > 64
+                && let Some(&oldest) = state.rolled_back_epochs.keys().next()
+            {
+                state.rolled_back_epochs.remove(&oldest);
+            }
+            self.has_rolled_back_epochs.store(true, Ordering::Release);
+        }
+
+        let mut terminated = Vec::new();
+        for entry in state.entries.values() {
+            let mut guard = lock_entry(entry);
+            let emitted_untrusted = match scope {
+                TrialScope::Generation { epoch } => {
+                    epoch != 0 && guard.cursor.untrusted_epoch == Some(epoch)
+                }
+                TrialScope::Epoch { epoch } => {
+                    epoch != 0
+                        && (guard.cursor.untrusted_epoch == Some(epoch)
+                            || guard
+                                .cursor
+                                .highest_emitted_epoch
+                                .is_some_and(|highest| highest >= epoch))
+                }
+            };
+            if emitted_untrusted {
+                guard.cursor.terminated_reason = Some(msg.clone());
+                guard.terminated.notify_waiters();
+                terminated.push(guard.request_id);
+            }
+        }
+        // Clear the hot-path atomic AFTER scanning entries so no concurrent `keep()` racing before
+        // the scan can miss the active trial epoch.
+        if state.active_trial.is_none() {
+            self.active_trial_epoch.store(0, Ordering::Release);
+        }
+        terminated
     }
 
     /// Returns a lightweight copy of `request_id`'s [`RecoveryCursor`] (zero token cloning).
+    #[cfg(test)]
     pub fn cursor(&self, request_id: RequestId) -> Option<RecoveryCursor> {
         let entry = self.lock().entries.get(&request_id).cloned()?;
         Some(lock_entry(&entry).cursor.clone())
     }
-
-    /// Materializes `request_id`'s current uncommitted sub-block tail on demand.
-    pub fn uncommitted_tail(&self, request_id: RequestId) -> Option<Vec<u32>> {
-        let entry = self.lock().entries.get(&request_id).cloned()?;
-        Some(lock_entry(&entry).collect_uncommitted_tail())
-    }
-
-    /// Removes a completed or cancelled request from host RAM so memory stays strictly bounded to
-    /// live requests.
-    pub fn finish_request(&self, request_id: RequestId) {
-        self.lock().entries.remove(&request_id);
-    }
 }
 
-/// Returns `true` when an update rollback failure indicates a soft fault or untrustworthy trial
-/// execution (non-finite logits, engine/device/weights fault, stall, schedule fault, target
-/// process crash, or autonomous engine rollback) that requires
-/// [`Wal::plan_soft_fault_recovery`].
+/// Returns `true` when an update rollback failure indicates untrustworthy trial execution
+/// (non-finite logits, engine/device/weights fault, stall, schedule fault, target process crash,
+/// or autonomous engine rollback) that requires [`Wal::terminate_untrusted_streams`].
 ///
-/// Healthy rollbacks — operator/submitter `Decision` (e.g. `SIGINT` or controller selecting the
-/// kept configuration), trial `Deadline` expiration, and pre-serving setup refusals — keep
-/// in-flight streams alive via [`Wal::cancel_trial`] because trial tokens already passed
-/// sanitizer admission and computed cleanly.
-pub fn requires_soft_fault_recovery(failure: Option<&proto::admin::Failure>) -> bool {
+/// Classification uses solely the typed [`proto::admin::FailureKind`] reported by the engine and
+/// updater — never error-text matching. Healthy rollbacks — operator/submitter `Decision` (e.g.
+/// `SIGINT` or controller selecting the kept configuration), trial `Deadline` expiration, and
+/// pre-serving setup refusals — keep in-flight streams alive via [`Wal::cancel_trial`].
+pub fn is_untrusted_rollback(failure: Option<&proto::admin::Failure>) -> bool {
     use proto::admin::FailureKind;
     matches!(
         failure.map(|f| f.kind),
@@ -1113,10 +876,6 @@ pub struct Migrator {
     replay_buffer: Option<Arc<ReplayBuffer>>,
     /// Replica ordinal that owns this migrator (used for expected-block slot coordinates).
     replica: u32,
-    /// KV block size in tokens for WAL block-boundary tracking.
-    block_size: AtomicU32,
-    /// Periodic recurrent-state checkpoint interval in tokens for WAL checkpoint tracking.
-    checkpoint_interval: AtomicU32,
 }
 
 impl Migrator {
@@ -1135,34 +894,21 @@ impl Migrator {
             wal: None,
             replay_buffer: None,
             replica: 0,
-            block_size: AtomicU32::new(proto::config::DEFAULT_BLOCK_SIZE),
-            checkpoint_interval: AtomicU32::new(proto::config::DEFAULT_CHECKPOINT_INTERVAL.get()),
         }
     }
 
-    /// Attaches the leader's host-RAM [`Wal`], [`ReplayBuffer`], replica ordinal, and KV boundary
-    /// sizing to this migrator.
+    /// Attaches the leader's host-RAM [`Wal`], [`ReplayBuffer`], and replica ordinal to this
+    /// migrator.
     pub(crate) fn with_wal_and_replay(
         mut self,
         wal: Arc<Wal>,
         replay_buffer: Arc<ReplayBuffer>,
         replica: u32,
-        block_size: u32,
-        checkpoint_interval: u32,
     ) -> Self {
         self.wal = Some(wal);
         self.replay_buffer = Some(replay_buffer);
         self.replica = replica;
-        self.block_size.store(block_size.max(1), Ordering::Relaxed);
-        self.checkpoint_interval
-            .store(checkpoint_interval.max(1), Ordering::Relaxed);
         self
-    }
-
-    /// Updates the step-reloaded checkpoint interval tracked in newly opened WAL entries.
-    pub(crate) fn set_checkpoint_interval(&self, checkpoint_interval: u32) {
-        self.checkpoint_interval
-            .store(checkpoint_interval.max(1), Ordering::Relaxed);
     }
 
     /// Updates the migration limit applied to newly submitted requests from the next request on.
@@ -1234,21 +980,6 @@ impl Migrator {
         });
         let decode_coords = decode.as_ref().map(|next| (next.replica, next.scheduler));
         let is_generation = matches!(&record, Request::Generation(_));
-        let emitted_cursor = match &record {
-            Request::Generation(generation) => {
-                u32::try_from(generation.generated_token_ids.len()).unwrap_or(u32::MAX)
-            }
-            Request::Media(_) => 0,
-        };
-        let cursor = RecoveryCursor {
-            block_size: self.block_size.load(Ordering::Relaxed).max(1),
-            checkpoint_interval: self.checkpoint_interval.load(Ordering::Relaxed).max(1),
-            committed_len: 0,
-            emitted_cursor,
-            trial_start_emitted: None,
-            trial_tainted: false,
-            terminated_reason: None,
-        };
         let wal_entry = WalEntry::new(
             wal_id,
             Some(record.clone()),
@@ -1256,7 +987,7 @@ impl Migrator {
             decode_coords,
             evaluated_epoch,
             0,
-            cursor,
+            RecoveryCursor::default(),
         );
         let terminated = Arc::clone(&wal_entry.terminated);
         let entry = Arc::new(Mutex::new(wal_entry));
@@ -1343,44 +1074,7 @@ impl Migrator {
             })
             .flatten();
         let is_generation = matches!(&record, Some(Request::Generation(_)));
-        let fallback_block = self.block_size.load(Ordering::Relaxed).max(1);
-        let fallback_checkpoint = self.checkpoint_interval.load(Ordering::Relaxed).max(1);
-        let mut cursor = match &continuity.recovery {
-            Some(inherited) => {
-                let mut restored = inherited.clone();
-                restored.normalize_bounds(fallback_block, fallback_checkpoint);
-                restored
-            }
-            None => {
-                let emitted_cursor = match &record {
-                    Some(Request::Generation(generation)) => {
-                        u32::try_from(generation.generated_token_ids.len()).unwrap_or(u32::MAX)
-                    }
-                    _ => 0,
-                };
-                RecoveryCursor {
-                    block_size: fallback_block,
-                    checkpoint_interval: fallback_checkpoint,
-                    committed_len: 0,
-                    emitted_cursor,
-                    trial_start_emitted: None,
-                    trial_tainted: false,
-                    terminated_reason: None,
-                }
-            }
-        };
-        if let Some(Request::Generation(generation)) = &record {
-            let total = u32::try_from(
-                generation
-                    .prompt_token_ids
-                    .len()
-                    .saturating_add(generation.generated_token_ids.len()),
-            )
-            .unwrap_or(u32::MAX);
-            if !cursor.in_trial() && num_computed_tokens > 0 {
-                cursor.advance_committed(num_computed_tokens, total);
-            }
-        }
+        let cursor = continuity.recovery.clone().unwrap_or_default();
         let wal_entry = WalEntry::new(
             wal_id,
             record,
@@ -1594,8 +1288,7 @@ pub(crate) struct Continuity {
     /// among them until its continuation is submitted.
     #[serde(default)]
     pub(crate) counted: u32,
-    /// Authoritative WAL recovery cursor persisted across daemon upgrades so committed-block
-    /// watermarks, `emitted_cursor`, and trial/termination state survive `exec` intact.
+    /// Authoritative untrusted-token and rollback-termination state persisted across daemon exec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery: Option<RecoveryCursor>,
 }
@@ -1620,18 +1313,6 @@ impl Continuity {
             .map(Some)
             .ok_or_else(|| refused("not a migratable event".to_owned()))
     }
-}
-
-/// A request's events checkpointed for the next daemon image ([`RequestEvents::checkpoint`]).
-pub(crate) struct RequestSnapshot {
-    /// The engine's identity of the request whose stream the next image takes over; `None` while
-    /// a migration is pending, whose continuation the next image submits instead.
-    pub(crate) engine_request: Option<RequestId>,
-    /// The events the consumer took from that stream.
-    pub(crate) consumed: u64,
-    /// The request's record, the request interface's message (`hlse.request.Request`).
-    pub(crate) record: Option<Vec<u8>>,
-    pub(crate) continuity: Continuity,
 }
 
 /// Shared backing token log for one request referenced by [`ReplayBuffer`].
@@ -1818,13 +1499,21 @@ impl RequestEvents {
         self.wal_id
     }
 
-    /// Checks whether soft-fault rollback (`emitted_cursor` crossed) or a hard GPU fault
-    /// terminated this stream in [`Wal`]; when so, closes the stream and returns the terminal
-    /// `Event::Error` cleanly without stitching contradictory text.
+    /// Checks whether an untrusted trial rollback terminated this stream in [`Wal`]; when so,
+    /// closes the stream and returns the terminal `Event::Error` cleanly without stitching
+    /// contradictory text.
     fn take_wal_termination(&mut self) -> Option<Event> {
         let message = lock_entry(&self.entry).cursor.terminated_reason.clone()?;
         self.close(StreamCancelCause::DroppedStream);
         Some(Event::Error { message })
+    }
+
+    /// Returns the rollback error when this stream's current engine epoch is an untrusted target
+    /// epoch that has already rolled back, preventing late buffered tokens from escaping.
+    fn rolled_back_epoch_reason(&self) -> Option<String> {
+        let wal = self.wal.as_deref()?;
+        let epoch = self.stream.as_ref().map_or(0, EventStream::epoch);
+        wal.rolled_back_epoch_reason(epoch)
     }
 
     /// Receives the next event, carrying out any migration on the way;
@@ -1957,35 +1646,55 @@ impl RequestEvents {
         self.repeated_positions = self.prompt_positions;
     }
 
-    /// Hands `event` to the consumer, keeping the tokens it carries.
+    /// Hands `event` to the consumer, keeping the tokens it carries or converting an untrusted
+    /// token from a terminated or rolled-back trial into a clean terminal `Event::Error`.
     fn deliver(&mut self, event: Option<Event>) -> Option<Event> {
-        match &event {
-            Some(event) => self.observe(event),
-            None => self.finish(),
+        match event {
+            Some(event) => Some(self.observe(event)),
+            None => {
+                self.finish();
+                None
+            }
         }
-        event
     }
 
     /// Keeps the tokens of `event` and counts the prompt positions it scores,
-    /// and finishes on a terminal event.
-    fn observe(&mut self, event: &Event) {
+    /// finishes on a terminal event, and intercepts untrusted `Event::TextToken`s under rollback
+    /// without a TOCTOU gap.
+    fn observe(&mut self, event: Event) -> Event {
         match event {
             Event::Scheduled { cached_tokens, .. } => {
                 self.scheduled = true;
-                let cached = u32::try_from(*cached_tokens).unwrap_or(u32::MAX);
+                let cached = u32::try_from(cached_tokens).unwrap_or(u32::MAX);
                 lock_entry(&self.entry).record_scheduled(cached);
+                event
             }
-            Event::PromptLogprobs { positions } => self.prompt_positions += positions.len(),
-            Event::TextToken { id, .. } => self.keep(&[*id]),
-            event if event.is_terminal() => self.finish(),
-            _ => {}
+            Event::PromptLogprobs { ref positions } => {
+                self.prompt_positions += positions.len();
+                event
+            }
+            Event::TextToken { id, .. } => {
+                if let Some(error) = self.keep(&[id]) {
+                    return error;
+                }
+                event
+            }
+            event if event.is_terminal() => {
+                self.finish();
+                event
+            }
+            event => event,
         }
     }
 
     /// Appends generated tokens once to the single authoritative [`WalEntry`], lazily registers
     /// zero-copy [`WalRowRef`] ranges into [`ReplayBuffer`] when recording is enabled, and
     /// advances the recovery cursor.
-    fn keep(&mut self, ids: &[u32]) {
+    ///
+    /// Returns `Some(Event::Error)` if this stream was already terminated in [`Wal`] or if its
+    /// serving engine epoch rolled back as untrusted before returning the token to the consumer,
+    /// closing the stream immediately so no untrusted token leaks across the rollback boundary.
+    fn keep(&mut self, ids: &[u32]) -> Option<Event> {
         let migrated = self.migrated_at.take();
         if let Some(migrated_at) = migrated {
             tracing::info!(
@@ -2000,8 +1709,18 @@ impl RequestEvents {
         let need_prefill = recording_epoch != 0 && self.prefill_epoch != recording_epoch;
         let need_decode = recording_epoch != 0 && self.decode_epoch != recording_epoch;
 
+        let stream_epoch = self.stream.as_ref().map_or(0, EventStream::epoch);
         let (settled_handoff, replay_meta) = {
             let mut entry = lock_entry(&self.entry);
+            // Check `terminated_reason` under `entry` lock BEFORE recording `ids` so a concurrent
+            // `terminate_untrusted_streams` that already marked this entry never leaks one more
+            // untrusted token to the consumer.
+            if let Some(message) = entry.cursor.terminated_reason.clone() {
+                drop(entry);
+                self.close(StreamCancelCause::DroppedStream);
+                return Some(Event::Error { message });
+            }
+            let active_trial_epoch = self.wal.as_deref().map_or(0, Wal::active_trial_epoch);
             let settled = migrated.is_some() && std::mem::take(&mut entry.resuming_handoff);
             let meta = if (need_prefill || need_decode)
                 && let Some(Request::Generation(request)) = &entry.request
@@ -2015,9 +1734,21 @@ impl RequestEvents {
             } else {
                 None
             };
-            entry.record_tokens(ids, true);
+            entry.record_tokens(ids, stream_epoch, active_trial_epoch);
             (settled, meta)
         };
+
+        // Re-check rolled-back untrusted target epochs AFTER releasing `entry` (preserving the
+        // strict lock order `Wal::state -> WalEntry`) and BEFORE exposing the token to the
+        // consumer or `ReplayBuffer`. Because `terminate_untrusted_streams(Epoch)` records
+        // `rolled_back_epochs` + `has_rolled_back_epochs.store(true, Release)` BEFORE scanning
+        // `entry`, any rollback that scanned `entry` ahead of this `keep()` is guaranteed to be
+        // observed here and intercepted cleanly.
+        if let Some(message) = self.rolled_back_epoch_reason() {
+            lock_entry(&self.entry).cursor.terminated_reason = Some(message.clone());
+            self.close(StreamCancelCause::DroppedStream);
+            return Some(Event::Error { message });
+        }
 
         // Acquire `ReplayBuffer` only after releasing `WalEntry` (strict lock DAG:
         // `ReplayBuffer::state` -> `WalTokenLog::backing` -> `WalEntry`), at most once per
@@ -2064,6 +1795,7 @@ impl RequestEvents {
         if settled_handoff && let Some(wal) = &self.wal {
             wal.notify_handoff_settled();
         }
+        None
     }
 
     /// Clears the live [`WalEntry`] payload while transferring ownership of `prompt_token_ids` and
@@ -2415,7 +2147,7 @@ impl RequestEvents {
                         return Poll::Ready(Step::Event(error));
                     }
                     if let Some(event) = self.pends(event) {
-                        self.observe(&event);
+                        let event = self.observe(event);
                         return Poll::Ready(Step::Event(event));
                     }
                 }
@@ -2450,8 +2182,7 @@ impl RequestEvents {
             }
             let event = self.stream.as_mut()?.same_step()?;
             if let Some(event) = self.pends(event) {
-                self.observe(&event);
-                return Some(event);
+                return Some(self.observe(event));
             }
         }
     }
@@ -2466,12 +2197,12 @@ impl RequestEvents {
         self.close(StreamCancelCause::DroppedStream);
     }
 
-    /// Checkpoints and detaches the request for a daemon exec, returning what the next image goes
-    /// on from ([`Migrator::take_over`]): the engine stream it takes over, at the events the
-    /// consumer took, the request's record, and what its events carry (including
-    /// [`RecoveryCursor`]); `None` for a request that ended, or that an engine dropped before
-    /// admitting it.
-    pub(crate) fn checkpoint(&mut self) -> Option<RequestSnapshot> {
+    /// Checkpoints and detaches the request for a daemon exec, returning the choice's unified
+    /// [`ChoiceSnapshot`] for the next image ([`Migrator::take_over`]): the engine stream it
+    /// takes over, at the events the consumer took, the request's record, and what its events
+    /// carry (including [`RecoveryCursor`]); `None` for a request that ended, or that an engine
+    /// dropped before admitting it.
+    pub(crate) fn checkpoint(&mut self, replica: usize) -> Option<ChoiceSnapshot> {
         if !self.open {
             return None;
         }
@@ -2522,10 +2253,12 @@ impl RequestEvents {
             entry.placement = None;
             (record, recovery, decode)
         };
-        let snapshot = RequestSnapshot {
-            engine_request,
+        let snapshot = ChoiceSnapshot {
+            replica,
+            engine_request: engine_request.map_or(0, |id| id.0),
             consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
             record,
+            ended: false,
             continuity: Continuity {
                 migratable,
                 epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
