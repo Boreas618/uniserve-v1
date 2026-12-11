@@ -63,6 +63,9 @@ pub enum Error {
     /// than rolling back or continuing.
     #[error("{0}")]
     Fatal(String),
+    /// A Storage Server or peer-relayed GPU quota refusal (`storage::protocol::ErrorKind::Quota`).
+    #[error("{0}")]
+    Quota(String),
     /// A library, module or value does not satisfy the interface it is used
     /// under: a missing descriptor, a kernel whose metadata contradicts its
     /// launch, a module path that names no file.
@@ -149,6 +152,23 @@ impl Error {
         }
     }
 
+    /// Whether this error represents a typed Storage Server (`storage::protocol::ErrorKind::Quota`),
+    /// platform (`platform::Error::Quota`), or peer-relayed (`Error::Quota`) GPU quota refusal.
+    /// Never matches substrings of human-readable messages.
+    pub(crate) fn is_quota(&self) -> bool {
+        match self {
+            Self::Quota(_) => true,
+            Self::Cuda(error) => error.is_quota(),
+            Self::Transport {
+                source: Some(source),
+                ..
+            } => quota_cause(source.as_ref()),
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_quota(),
+            Self::Shared(shared) => quota_cause(shared.as_ref()),
+            _ => false,
+        }
+    }
+
     /// A transport failure `source` caused while the worker was doing
     /// `what`.
     pub fn transport_source(
@@ -170,10 +190,15 @@ impl Error {
     /// incompatibilities that write a per-generation tombstone.
     pub fn is_transient_memory_pressure(&self) -> bool {
         match self {
+            Self::Quota(_) => true,
             Self::Cuda(err) => platform_error_is_transient_memory_pressure(err),
             Self::Ops(err) => ops_error_is_transient_memory_pressure(err),
             Self::Weights(err) => weights_error_is_transient_memory_pressure(err),
             Self::Resource(_) => true,
+            Self::Transport {
+                source: Some(source),
+                ..
+            } => quota_cause(source.as_ref()),
             Self::InFlight { error, .. } | Self::Copies { error, .. } => {
                 error.is_transient_memory_pressure()
             }
@@ -303,6 +328,36 @@ pub(crate) fn has_partial_unmap(error: &anyhow::Error) -> bool {
                 .downcast_ref::<platform::Error>()
                 .is_some_and(platform::Error::is_partial_unmap)
     })
+}
+
+/// Whether `error`'s causal chain carries a typed [`Error::is_quota`],
+/// [`platform::Error::is_quota`], or [`storage::protocol::ErrorKind::Quota`] refusal.
+pub(crate) fn has_quota(error: &anyhow::Error) -> bool {
+    quota_cause(error.as_ref())
+}
+
+fn quota_cause(mut cause: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(engine) = cause.downcast_ref::<Error>() {
+            return engine.is_quota();
+        }
+        if let Some(platform) = cause.downcast_ref::<platform::Error>() {
+            return platform.is_quota();
+        }
+        if matches!(
+            cause.downcast_ref::<storage::Error>(),
+            Some(storage::Error::Server {
+                kind: storage::protocol::ErrorKind::Quota,
+                ..
+            })
+        ) {
+            return true;
+        }
+        let Some(source) = cause.source() else {
+            return false;
+        };
+        cause = source;
+    }
 }
 
 /// `error` and each of its sources, joined by `: `: the message of a failure
@@ -512,6 +567,7 @@ mod tests {
 
         let quota = Error::Cuda(platform::Error::Quota("headroom exhausted".into()));
         assert!(quota.is_transient_memory_pressure());
+        assert!(Error::Quota("peer quota refusal".into()).is_transient_memory_pressure());
 
         let ops_oom = Error::Ops(ops::Error::Platform(platform::Error::Quota(
             "workspace quota".into(),
@@ -604,5 +660,41 @@ mod tests {
             })
             .is_transient_memory_pressure()
         );
+    }
+
+    #[test]
+    fn quota_classification_is_strictly_typed_and_never_matches_substrings() {
+        let local_storage_quota = Error::transport_source(
+            "allocating segment",
+            storage::Error::Server {
+                kind: storage::protocol::ErrorKind::Quota,
+                message: "opaque deferral reason".to_owned(),
+            },
+        );
+        assert!(local_storage_quota.is_quota());
+        assert!(has_quota(&anyhow::Error::new(local_storage_quota)));
+
+        let peer_quota = Error::Quota("opaque peer deferral".to_owned());
+        assert!(peer_quota.is_quota());
+        assert!(has_quota(&anyhow::Error::new(peer_quota)));
+
+        let platform_quota = Error::Cuda(platform::Error::Quota("opaque platform limit".into()));
+        assert!(platform_quota.is_quota());
+        assert!(has_quota(&anyhow::Error::new(platform_quota)));
+
+        // Untyped transport errors containing "quota"/"Quota"/"deferred while" MUST NOT be
+        // misclassified as quota refusals.
+        let untyped_text = Error::transport("peer quota Quota deferred while measurement window");
+        assert!(!untyped_text.is_quota());
+        assert!(!has_quota(&anyhow::Error::new(untyped_text)));
+
+        let non_quota_storage = Error::transport_source(
+            "allocating segment",
+            storage::Error::Server {
+                kind: storage::protocol::ErrorKind::Invalid,
+                message: "quota text in invalid error".to_owned(),
+            },
+        );
+        assert!(!non_quota_storage.is_quota());
     }
 }

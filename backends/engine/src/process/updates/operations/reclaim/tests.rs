@@ -2663,14 +2663,10 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
                         DataOperation::AttachHost { entries, .. } => {
                             if fail_attach_bg.load(Ordering::Acquire) {
                                 MainProcessResponse::Error {
-                                    error: crate::executor::messages::MainProcessResponseError {
-                                        message: "injected peer host-part attach failure"
-                                            .to_owned(),
-                                        code: None,
-                                        fatal: false,
-                                        phase: None,
-                                        route: None,
-                                    },
+                                    error:
+                                        crate::executor::messages::MainProcessResponseError::non_fatal(
+                                            "injected peer host-part attach failure",
+                                        ),
                                     requests: Vec::new(),
                                     ended: 0,
                                 }

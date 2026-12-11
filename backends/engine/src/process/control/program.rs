@@ -111,19 +111,13 @@ impl EpochLoop {
     /// generation that follows. Either reply hands back the target's modules for the siblings.
     pub(in crate::process) fn apply_program(&mut self, front: usize, req: wire::ApplyProgram) {
         let id = req.id;
-        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+        if let Err(refusal) =
+            super::lifecycle::begin_program(self.lifecycle, &mut self.generations.update)
+        {
             return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
         }
-        if self.generations.update != super::lifecycle::Update::Steady {
-            return self.operated(
-                front,
-                id,
-                Err(anyhow::anyhow!(
-                    "a generation update is already in progress"
-                )),
-            );
-        }
         let Some(engine) = self.engine.as_ref() else {
+            self.end_program_update();
             return self.operated(front, id, Err(starting()));
         };
         let binding = Arc::clone(&engine.execution.binding);
@@ -245,9 +239,13 @@ impl EpochLoop {
             move |prepared, proc| match prepared {
                 Ok(Program::Swap(program)) => proc.install_program(front, id, program),
                 Ok(Program::Generation(built)) => {
+                    proc.end_program_update();
                     proc.operated(front, id, Ok(Some(program_applied(false, built))));
                 }
-                Err(error) => proc.operated(front, id, Err(error)),
+                Err(error) => {
+                    proc.end_program_update();
+                    proc.operated(front, id, Err(error));
+                }
             },
         ));
     }

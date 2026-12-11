@@ -340,29 +340,44 @@ impl WeightBinding {
         region: u8,
         limit: Option<u32>,
     ) -> Result<Option<Vec<Option<CacheTable>>>> {
-        let Some(reach) = self.fitting_segments(groups, region)? else {
-            return Ok(None);
-        };
-        let to = limit.map_or(reach.reach, |limit| {
-            reach.reach.min(reach.most.saturating_add(limit))
-        });
-        if reach.fewest == to && reach.most == to {
-            return Ok(None);
-        }
+        // Another allocation can consume quota between sizing and creation. Change
+        // the request only if a fresh measurement proves that a shorter prefix fits.
+        // A strictly decreasing prefix bounds this work by the segment table itself.
+        let mut refused = None;
+        loop {
+            let Some(reach) = self.fitting_segments(groups, region)? else {
+                return Ok(None);
+            };
+            let to = limit.map_or(reach.reach, |limit| {
+                reach.reach.min(reach.most.saturating_add(limit))
+            });
+            if let Some((previous, error)) = refused.take()
+                && to >= previous
+            {
+                return Err(error);
+            }
+            if reach.fewest == to && reach.most == to {
+                return Ok(None);
+            }
 
-        // Only ranks that diverged hold more than every rank has room for.
-        if reach.most > to {
-            tracing::warn!(
-                region,
-                fewest = reach.fewest,
-                most = reach.most,
-                to,
-                "the ranks of a region hold different segments; those holding more give back \
-                 the segments the others have no room for"
-            );
-            self.release_segments(groups, region, to)?;
+            // Only ranks that diverged hold more than every rank has room for.
+            if reach.most > to {
+                tracing::warn!(
+                    region,
+                    fewest = reach.fewest,
+                    most = reach.most,
+                    to,
+                    "the ranks of a region hold different segments; those holding more give back \
+                     the segments the others have no room for"
+                );
+                self.release_segments(groups, region, to)?;
+            }
+            match self.create_segments(groups, region, Some(to)) {
+                Ok(tables) => return Ok(Some(tables)),
+                Err(error) if error.is_quota() => refused = Some((to, error)),
+                Err(error) => return Err(error),
+            }
         }
-        self.create_segments(groups, region, Some(to)).map(Some)
     }
 
     /// The ranks' side of creating given-back segments (module documentation): every rank of the
@@ -1608,7 +1623,7 @@ impl WeightBinding {
                             platform::reclaim::relaxed(|| handle.map_to(target, Some(&stream)));
                         let mapped_now = match res {
                             Ok(n) => n as u32,
-                            Err(error) if is_step_quota_error(&error) => {
+                            Err(error) if error.is_quota() => {
                                 let progressed = handle.mapped_chunks().saturating_sub(before);
                                 tracing::info!(
                                     rank = rank_id,
@@ -2430,23 +2445,6 @@ pub(super) fn planned_background_step_chunks(
         target += 1;
     }
     (target, planned_bytes)
-}
-
-/// Whether an arena step-page mapping error carries a typed Storage Server `ErrorKind::Quota`
-/// refusal anywhere in its error source chain.
-fn is_step_quota_error(error: &crate::error::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(storage::Error::Server {
-            kind: storage::protocol::ErrorKind::Quota,
-            ..
-        }) = current.downcast_ref::<storage::Error>()
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    false
 }
 
 /// Collects `(gpu_uuid, room, table, unit_bytes)` for every split rank returned by

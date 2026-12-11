@@ -785,17 +785,16 @@ pub(crate) fn expand_arena(
         let created_tables = match binding.create_segments(&groups, ro_num, Some(target_ro_owned)) {
             Ok(tables) => Some(tables),
             Err(error)
-                if is_quota_refusal(&error)
-                    && target_ro_owned > ro_before_owned.saturating_add(1) =>
+                if error.is_quota() && target_ro_owned > ro_before_owned.saturating_add(1) =>
             {
                 let one = ro_before_owned.saturating_add(1);
                 match binding.create_segments(&groups, ro_num, Some(one)) {
                     Ok(tables) => Some(tables),
-                    Err(single_err) if is_quota_refusal(&single_err) => None,
+                    Err(single_err) if single_err.is_quota() => None,
                     Err(single_err) => return Err(single_err.into()),
                 }
             }
-            Err(error) if is_quota_refusal(&error) => None,
+            Err(error) if error.is_quota() => None,
             Err(error) => return Err(error.into()),
         };
         if let Some(tables) = created_tables {
@@ -1491,7 +1490,7 @@ fn try_grow_private_rw(
     binding.set_dual_rw_demand(groups, rw_num, target_rw_owned)?;
     let created = match binding.create_segments(groups, rw_num, Some(target_rw_owned)) {
         Ok(_) => true,
-        Err(error) if is_quota_refusal(&error) && target_rw_owned > rw_owned.saturating_add(1) => {
+        Err(error) if error.is_quota() && target_rw_owned > rw_owned.saturating_add(1) => {
             let one = rw_owned.saturating_add(1);
             if let Err(err) = binding.set_dual_rw_demand(groups, rw_num, one) {
                 sync_demand(rw_owned);
@@ -1499,7 +1498,7 @@ fn try_grow_private_rw(
             }
             match binding.create_segments(groups, rw_num, Some(one)) {
                 Ok(_) => true,
-                Err(single_err) if is_quota_refusal(&single_err) => {
+                Err(single_err) if single_err.is_quota() => {
                     sync_demand(rw_owned);
                     false
                 }
@@ -1509,7 +1508,7 @@ fn try_grow_private_rw(
                 }
             }
         }
-        Err(error) if is_quota_refusal(&error) => {
+        Err(error) if error.is_quota() => {
             sync_demand(rw_owned);
             false
         }
@@ -1536,27 +1535,6 @@ fn try_grow_private_rw(
     })();
     sync_demand(rw_owned);
     outcome
-}
-
-fn is_quota_refusal(error: &crate::worker::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(storage::Error::Server {
-            kind: storage::protocol::ErrorKind::Quota,
-            ..
-        }) = current.downcast_ref::<storage::Error>()
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    matches!(
-        error,
-        crate::worker::Error::Transport {
-            source: None,
-            what,
-        } if what.contains("quota") || what.contains("Quota")
-    )
 }
 
 #[cfg(test)]
@@ -1786,13 +1764,9 @@ mod tests {
                             DataOperation::Places { .. } => {
                                 if fail_places_bg.load(Ordering::Acquire) {
                                     MainProcessResponse::Error {
-                                        error: MainProcessResponseError {
-                                            message: "simulated place_peers failure".to_owned(),
-                                            code: None,
-                                            fatal: false,
-                                            phase: None,
-                                            route: None,
-                                        },
+                                        error: MainProcessResponseError::non_fatal(
+                                            "simulated place_peers failure",
+                                        ),
                                         requests: Vec::new(),
                                         ended: 0,
                                     }
@@ -2727,14 +2701,9 @@ mod tests {
                                 let refuse = fail_ro_target_bg.load(Ordering::Acquire);
                                 if refuse > 0 && *to == Some(refuse) {
                                     MainProcessResponse::Error {
-                                        error: MainProcessResponseError {
-                                            message: "Quota exhausted for multi-segment batch"
-                                                .to_owned(),
-                                            code: None,
-                                            fatal: false,
-                                            phase: None,
-                                            route: None,
-                                        },
+                                        error: MainProcessResponseError::quota(
+                                            "Quota exhausted for multi-segment batch",
+                                        ),
                                         requests: Vec::new(),
                                         ended: 0,
                                     }

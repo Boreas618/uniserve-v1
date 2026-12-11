@@ -178,57 +178,20 @@ pub(super) fn create_fitting_with_blocked(
     limit: Option<u32>,
     blocked_grants: &mut BTreeSet<usize>,
 ) -> Result<usize> {
-    /// Maximum immediate retries for an auto-sized (`arena.is_none()`) batch if concurrent GPU
-    /// allocations shrink available quota between `fitting_segments` and `create_segments`.
-    const QUOTA_RETRIES: usize = 2;
-    /// Maximum retries with `TRANSIENT_BACKOFF` when an unsplit startup/wake grow
-    /// (`limit.is_none()`) hits a transient Storage Server deferral caused by an active GPU
-    /// measurement window (e.g., `TransferServer` retaining its CUDA primary context after its
-    /// idle grace) or active derivation.
-    const TRANSIENT_RETRIES: usize = 25;
-    const TRANSIENT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-    let grow_with_retries = |groups: &[GroupId],
-                             number: u8,
-                             name: &str,
-                             batch_limit: Option<u32>|
-     -> Result<
-        Option<Vec<Option<crate::storage::pool::info::CacheTable>>>,
-    > {
-        let mut quota_attempt = 0;
-        let mut transient_attempt = 0;
-        loop {
-            match binding.grow_segments(groups, number, batch_limit) {
-                Ok(tables) => return Ok(tables),
-                Err(error)
-                    if limit.is_none()
-                        && transient_attempt < TRANSIENT_RETRIES
-                        && is_transient_deferral(&error) =>
-                {
-                    transient_attempt += 1;
-                    tracing::info!(
-                        region = %name,
-                        attempt = transient_attempt,
-                        %error,
-                        "waiting for transient GPU measurement window or derivation before retrying grow"
-                    );
-                    std::thread::sleep(TRANSIENT_BACKOFF);
-                }
-                Err(error)
-                    if arena.is_none()
-                        && quota_attempt < QUOTA_RETRIES
-                        && is_quota_refusal(&error) =>
-                {
-                    quota_attempt += 1;
-                    tracing::info!(
-                        region = %name,
-                        attempt = quota_attempt,
-                        %error,
-                        "re-reading exact GPU quota after concurrent quota refusal during grow"
-                    );
-                }
-                Err(error) => return Err(error.into()),
+    let grow_region = |groups: &[GroupId],
+                       number: u8,
+                       name: &str,
+                       batch_limit: Option<u32>|
+     -> Result<Option<Vec<Option<crate::storage::pool::info::CacheTable>>>> {
+        match binding.grow_segments(groups, number, batch_limit) {
+            Ok(tables) => Ok(tables),
+            Err(error) if arena.is_none() && error.is_quota() => {
+                // The measured prefix still does not fit. A reclaim lift or a
+                // new grow command supplies the next opportunity to allocate it.
+                tracing::info!(region = %name, %error, "KV growth deferred by device quota");
+                Ok(None)
             }
+            Err(error) => Err(error.into()),
         }
     };
 
@@ -326,7 +289,7 @@ pub(super) fn create_fitting_with_blocked(
         // first so every local and peer `TransferServer` retains its CUDA context and settles
         // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.
         if limit.is_none()
-            && let Some(tables) = grow_with_retries(&groups, number, &name, Some(1))?
+            && let Some(tables) = grow_region(&groups, number, &name, Some(1))?
         {
             binding.place_peers(head, Some(&groups))?;
             let granted = if unsegmented {
@@ -339,7 +302,7 @@ pub(super) fn create_fitting_with_blocked(
         if let Some(bytes) = arena {
             whole(binding, &groups, number, (&name, bytes))?;
         }
-        let tables = grow_with_retries(&groups, number, &name, limit)?;
+        let tables = grow_region(&groups, number, &name, limit)?;
         let Some(tables) = tables else {
             // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a segmented
             // region whose ranks already hold their full segment budget may still have mapped
@@ -435,38 +398,6 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
         }
     }
     Ok(())
-}
-
-/// Whether `error` is a Storage Server `ErrorKind::Quota` refusal (locally typed or relayed over
-/// a peer link).
-fn is_quota_refusal(error: &crate::worker::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(storage::Error::Server {
-            kind: storage::protocol::ErrorKind::Quota,
-            ..
-        }) = current.downcast_ref::<storage::Error>()
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    matches!(
-        error,
-        crate::worker::Error::Transport {
-            source: None,
-            what,
-        } if what.contains("quota") || what.contains("Quota")
-    )
-}
-
-/// Whether `error` is a transient Storage Server deferral (`ErrorKind::Quota`) caused by an
-/// in-flight GPU measurement window or active derivation rather than insufficient GPU room.
-/// Matches both locally typed `ErrorKind::Quota` errors and peer-relayed transport messages.
-fn is_transient_deferral(error: &crate::worker::Error) -> bool {
-    let text = error.to_string();
-    text.contains("deferred while")
-        && (text.contains("measurement window") || text.contains("active derivation"))
 }
 
 /// Settles a start's memory once its ranks are warm, here and on every peer: the ranks
