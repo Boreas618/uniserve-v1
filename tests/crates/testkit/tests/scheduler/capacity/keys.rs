@@ -813,7 +813,7 @@ fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
     };
     let renumber = |harness: &mut Harness, numerics: Numerics| {
         let (reply, replied) = bounded(1);
-        harness.apply(Message::Numerics(numerics, reply));
+        harness.apply(Message::Numerics(numerics, false, reply));
         replied.try_recv().unwrap();
     };
 
@@ -868,32 +868,25 @@ fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
         "drafter B's draft-cache keys must differ from both drafter A's and trial's"
     );
 
-    // Rolling back to drafter A triggers a fresh replacement version: it pins nothing from
-    // drafter B or the trial, commits its own distinct draft-cache keys, and serves hits under
-    // those keys on subsequent requests.
+    // Rolling back to drafter A restores drafter A's computation identity: it re-hits
+    // drafter A's cached draft-cache blocks directly while pinning nothing from drafter B or the
+    // trial.
     renumber(&mut harness, numerics_a);
     let mut back_to_a = token(5, 12, 1);
     back_to_a.prompt_token_ids = prompt(1, 12);
     let skip = harness.taken().len();
-    let owner_back = served(&mut harness, back_to_a);
-    assert!(
-        draft_pins(&harness, skip).is_empty(),
-        "rollback to drafter A must never pin drafter B's or trial's draft-cache blocks"
-    );
-    let draft_back = draft_commits(&harness, owner_back);
-    assert_eq!(draft_back.len(), 3);
-    assert!(
-        draft_back
-            .iter()
-            .all(|key| !draft_b.contains(key) && !draft_trial.contains(key)),
-        "post-rollback draft-cache keys must differ from drafter B's and trial's"
+    served(&mut harness, back_to_a);
+    assert_eq!(
+        draft_pins(&harness, skip),
+        draft_a[..2],
+        "rollback to drafter A must re-hit drafter A's cached draft-cache blocks"
     );
 
     let mut hit_back = token(6, 12, 1);
     hit_back.prompt_token_ids = prompt(1, 12);
     let skip = harness.taken().len();
     served(&mut harness, hit_back);
-    assert_eq!(draft_pins(&harness, skip), draft_back[..2]);
+    assert_eq!(draft_pins(&harness, skip), draft_a[..2]);
 
     // Across two fresh epochs sharing one buffer pool (same initial declaration version),
     // identical drafter A shares `draft_a` keys while a different drafter B produces distinct

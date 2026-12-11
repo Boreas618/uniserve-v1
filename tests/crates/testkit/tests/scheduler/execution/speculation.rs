@@ -195,7 +195,7 @@ fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
         harness.run_until(40, |_| !paused.is_empty());
         let (reply, renumbered) = bounded(1);
         let changed = Numerics(Digest::new(b"other numerics").key());
-        harness.apply(Message::Numerics(changed, reply));
+        harness.apply(Message::Numerics(changed, false, reply));
         renumbered.try_recv().unwrap();
         harness.apply(Message::Resume);
         harness.settle(400);
@@ -314,7 +314,7 @@ fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
     harness.run_until(40, |_| !paused.is_empty());
     let (reply, renumbered) = bounded(1);
     let changed = Numerics(Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     harness.run(5);
     assert_eq!(harness.pool.held_context_blocks(), 0);

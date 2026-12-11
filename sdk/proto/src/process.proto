@@ -729,6 +729,11 @@ message Rollback {
   // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
   // reports it causes echo; 0 on a connection of an earlier version.
   uint64 update = 2;
+  // Whether the trial's outputs may be untrusted (for example, a quality or
+  // fault rollback): when set, the rollback preempts and resumes running
+  // requests from pre-trial trusted blocks even if the kept generation shares
+  // the trial's numerics.
+  bool untrusted = 3;
 }
 
 // The engine stops at its next step boundary: it admits nothing more, and a

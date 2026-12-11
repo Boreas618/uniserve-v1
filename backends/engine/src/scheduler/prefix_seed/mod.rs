@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use hlse_core::contexts::{Chained, ContextDecl};
+use hlse_core::key::Key as CoreKey;
 use storage::Key;
 use storage::runtime::{Completion, OwnerId};
 
@@ -131,7 +132,7 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 pub(super) fn hash_prefix_trie(
     items: &[(Vec<u8>, Vec<u32>)],
     block_size: usize,
-    ver: usize,
+    computation: CoreKey,
     decls: &[ContextDecl],
 ) -> Vec<Option<Chained>> {
     let mut results: Vec<Option<Chained>> = (0..items.len()).map(|_| None).collect();
@@ -154,7 +155,7 @@ pub(super) fn hash_prefix_trie(
                     let parent = results[parent_idx].as_ref()?;
                     let parent_prompt = parent.prompt();
                     (prompt.len() >= parent_prompt.len() && prompt.starts_with(parent_prompt))
-                        .then(|| parent.extend_prefix(prompt.clone(), ver, decls))
+                        .then(|| parent.extend_prefix(prompt.clone(), computation, decls))
                         .flatten()
                 })
                 .or_else(|| {
@@ -163,7 +164,7 @@ pub(super) fn hash_prefix_trie(
                         prompt.clone(),
                         Vec::new(),
                         block_size,
-                        ver,
+                        computation,
                         decls,
                     )
                 });
@@ -212,7 +213,7 @@ pub(super) enum PrefixPinPhase {
     /// Background `chains` pool is hashing the deduplicated candidate prefix trie.
     Hashing {
         rx: mpsc::Receiver<Vec<Option<Chained>>>,
-        ver: usize,
+        computation: CoreKey,
         decls: Vec<ContextDecl>,
         candidates: Vec<CandidatePrefix>,
     },
@@ -250,11 +251,11 @@ pub(super) struct TargetCommits {
 pub(super) enum SeedCommitPlan {
     Hashing {
         rx: mpsc::Receiver<HashMap<OwnerId, TargetCommits>>,
-        ver: usize,
+        computation: CoreKey,
     },
     Ready {
         commits: HashMap<OwnerId, TargetCommits>,
-        ver: usize,
+        computation: CoreKey,
     },
     Consumed,
 }

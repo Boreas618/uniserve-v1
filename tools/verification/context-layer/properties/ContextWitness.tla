@@ -49,5 +49,9 @@ NoDraftBoundary ==
 NoTail == "tailed" \notin seen                \* a request keeps its partial last block as a tail
 NoTailHit == "tailHit" \notin seen            \* a request continues from a tail it clones
 NoUnwritten == "unwritten" \notin seen        \* a request of `NoWrite` reaches its length holding a block it filled as its own
+NoRolledBack == "rolledBack" \notin seen      \* Replace restores an earlier computation identity (A -> B -> A)
+NoRollbackHit == "rollbackHit" \notin seen    \* a request re-hits a cached block after restoring an earlier computation identity
+NoPaused == publishing                        \* publication is paused (SetPublishing(FALSE))
+NoPausedCommit == "pausedCommit" \notin seen  \* a commit fills a block while publication is paused without publishing it
 
 =============================================================================

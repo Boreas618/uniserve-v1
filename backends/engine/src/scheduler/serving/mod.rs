@@ -68,7 +68,7 @@ use storage::runtime::{self, Completion, GroupId, OwnerId};
 use crate::batch::{BatchId, ScheduleOutput};
 use crate::package::Waiting;
 
-pub(super) use admit::isolation_salt;
+pub(super) use admit::{computation_root, isolation_salt};
 pub(super) use bounds::Bound;
 pub(super) use precopy::Precopy;
 pub(super) use tier::{Listing, TierState};
@@ -2021,24 +2021,12 @@ impl Scheduler {
                 arena,
             } => {
                 let read = service::span::now();
-                // During an in-place generation trial (`SetSchedule` -> `CommitSchedule` /
-                // `RollbackSchedule`), workers arm `KvStorage::begin_trial` and refuse any
-                // `kv_rw -> kv_ro` move into `ImmutableArena`. Defer immutable-arena publish
-                // placements here with `None` offsets so `BufferPool` leaves trial blocks safely
-                // unpinned in `MutableArena` (`unpublished`) and emits zero refused `Move`s.
-                let defer_trial_publish = self.lifecycle.generation_trial
-                    && !migrate
-                    && !demands.is_empty()
-                    && demands.iter().all(|demand| {
-                        self.dual_pair(demand.arena)
-                            .is_some_and(|(_, ro)| ro == demand.arena)
-                    });
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
-                let answers = if defer_trial_publish {
-                    self.allocator
-                        .defer_publish(question, arena, &demands, held)
-                } else if migrate && demands.is_empty() && self.allocator.migrates_nothing(arena) {
+                let answers = if migrate
+                    && demands.is_empty()
+                    && self.allocator.migrates_nothing(arena)
+                {
                     self.allocator
                         .answer((question, true), arena, &demands, held, |_| None, |_| 0)
                 } else {
@@ -2086,9 +2074,8 @@ impl Scheduler {
                 super::spans::answered(question, &demands, read);
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
-                // or cross-frontier migration immediately. Skip during intentional trial deferral.
+                // or cross-frontier migration immediately.
                 if !migrate
-                    && !defer_trial_publish
                     && answers.is_ok()
                     && let Some(unplaced_map) =
                         self.allocator.unplaced_places_for_upcall(arena, &demands)

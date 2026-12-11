@@ -119,7 +119,8 @@ impl Machine for Contexts {
             Input::Learned { group, block, key } =>
                 spec_learned(pre, post, group, block, key.spec_view(), key.spec_digest()),
             Input::Fault { group } => spec_fault(pre, post, group),
-            Input::Replace { decls } => spec_replace(pre, post, decls_view(decls)),
+            Input::Replace { computation, decls } => spec_replace(pre, post, computation, decls_view(decls)),
+            Input::SetPublishing { publishing } => spec_set_publishing(pre, post, publishing),
             Input::MoveGroup { request, group } => spec_move(pre, post, request, group),
             Input::Forget { request } => spec_forget(pre, post, request),
             Input::Store { group, block } => spec_store(pre, post, group, block),
@@ -159,7 +160,8 @@ impl Machine for Contexts {
             Input::Reclaim { block } => self.reclaim(block),
             Input::Learned { group, block, key } => self.learned(group, block, key),
             Input::Fault { group } => self.fault(group),
-            Input::Replace { decls } => self.replace(decls),
+            Input::Replace { computation, decls } => self.replace(computation, decls),
+            Input::SetPublishing { publishing } => self.set_publishing(publishing),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Forget { request } => self.forget(request),
             Input::Store { group, block } => self.store(group, block),
@@ -199,8 +201,17 @@ impl Contexts {
         max_in_flight: usize,
         decls: Vec<ContextDecl>,
         groups: usize,
+        computation: crate::key::Key,
     ) -> Self {
-        match Self::try_new(block_size, max_len, max_bound, max_in_flight, decls, groups) {
+        match Self::try_new(
+            block_size,
+            max_len,
+            max_bound,
+            max_in_flight,
+            decls,
+            groups,
+            computation,
+        ) {
             Some(m) => m,
             None => panic!("invalid Contexts parameters"),
         }
@@ -236,9 +247,14 @@ impl Contexts {
         self.num_indices
     }
 
-    /// The declaration version.
-    pub fn version(&self) -> usize {
-        self.ver
+    /// The current computation digest.
+    pub fn computation(&self) -> crate::key::Key {
+        self.computation
+    }
+
+    /// Whether commits and `KeepTail` publish filled blocks into the shared catalogue.
+    pub fn publishing(&self) -> bool {
+        self.publishing
     }
 
     /// The context declarations.
@@ -284,12 +300,12 @@ impl Contexts {
             .unwrap_or(0)
     }
 
-    /// Number of named (`id.is_some()`) shared blocks of the current declaration version and
-    /// context `ctx` in `group` with zero running-request holders (O(1) lookup).
+    /// Number of named (`id.is_some()`) shared blocks of the current computation and context
+    /// `ctx` in `group` with zero running-request holders (O(1) lookup).
     pub fn unheld_named_count(&self, group: usize, ctx: usize) -> usize {
         self.unheld_named
             .get(group)
-            .and_then(|map| map.get(&(self.ver, ctx)).copied())
+            .and_then(|map| map.get(&(self.computation, ctx)).copied())
             .unwrap_or(0)
     }
 
@@ -313,7 +329,7 @@ impl Contexts {
     pub fn snapshot_digest(&self, slot: usize, ctx: usize, k: usize) -> Option<crate::key::Key> {
         let chain_k = self.reqs.get(slot)?.chain.get(k)?;
         Some(super::keys::final_digest(
-            self.ver,
+            self.computation,
             ctx,
             KeyForm::Snapshot,
             chain_k,
@@ -597,30 +613,44 @@ impl Contexts {
                     return Err(format!("group {g} holder count mismatch for {d:?}"));
                 }
             }
-            let mut expected_unheld: std::collections::HashMap<(usize, usize), usize> =
+            let mut expected_unheld: std::collections::HashMap<(crate::key::Key, usize), usize> =
                 std::collections::HashMap::new();
             for (d, entry) in self.shared[g].iter() {
                 if entry.id.is_some() && !expected.contains_key(d) {
-                    *expected_unheld.entry((entry.ver, entry.ctx)).or_default() += 1;
+                    *expected_unheld
+                        .entry((entry.computation, entry.ctx))
+                        .or_default() += 1;
                 }
             }
-            for (&(ver, ctx), &cnt) in &expected_unheld {
-                let got = self.unheld_named[g].get(&(ver, ctx)).copied().unwrap_or(0);
+            for (&(computation, ctx), &cnt) in &expected_unheld {
+                let got = self.unheld_named[g]
+                    .get(&(computation, ctx))
+                    .copied()
+                    .unwrap_or(0);
                 if got != cnt {
                     return Err(format!(
-                        "group {g} ver {ver} ctx {ctx} unheld_named {got} != expected {cnt}"
+                        "group {g} computation {computation:?} ctx {ctx} unheld_named {got} != expected {cnt}"
                     ));
                 }
             }
-            for (&(ver, ctx), &cnt) in self.unheld_named[g].iter() {
-                if cnt == 0 || cnt != expected_unheld.get(&(ver, ctx)).copied().unwrap_or(0) {
+            for (&(computation, ctx), &cnt) in self.unheld_named[g].iter() {
+                if cnt == 0
+                    || cnt
+                        != expected_unheld
+                            .get(&(computation, ctx))
+                            .copied()
+                            .unwrap_or(0)
+                {
                     return Err(format!(
-                        "group {g} ver {ver} ctx {ctx} extra unheld_named {cnt}"
+                        "group {g} computation {computation:?} ctx {ctx} extra unheld_named {cnt}"
                     ));
                 }
             }
             for ctx in 0..self.decls.len() {
-                let expected_cur = expected_unheld.get(&(self.ver, ctx)).copied().unwrap_or(0);
+                let expected_cur = expected_unheld
+                    .get(&(self.computation, ctx))
+                    .copied()
+                    .unwrap_or(0);
                 if self.unheld_named_count(g, ctx) != expected_cur {
                     return Err(format!(
                         "group {g} ctx {ctx} unheld_named_count {} != expected {expected_cur}",

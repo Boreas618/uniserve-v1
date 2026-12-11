@@ -24,6 +24,10 @@ fn refused(out: &[Output]) -> bool {
     matches!(out, [Output::Rejected { .. }])
 }
 
+fn comp(tag: u8) -> Key {
+    Key([tag; 32])
+}
+
 fn kv() -> ContextDecl {
     ContextDecl::new("kv", Kind::Append, 0, false)
 }
@@ -156,7 +160,7 @@ fn catalogue(m: &Contexts, group: usize) -> Vec<Key> {
 
 #[test]
 fn prefix_hit_maps_shared_blocks_by_key() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
 
@@ -173,7 +177,10 @@ fn prefix_hit_maps_shared_blocks_by_key() {
         [(0, 0), (0, 1)]
     );
     for (_, _, key) in &landed.published {
-        assert_eq!((key.ver, key.ctx, key.form), (1, 0, KeyForm::Prefix));
+        assert_eq!(
+            (key.computation, key.ctx, key.form),
+            (comp(1), 0, KeyForm::Prefix)
+        );
     }
     let (d0, d1) = (keys[0].2, keys[1].2);
     assert_eq!(cell(&m, a, 0, 0), Cell::Shared(d0));
@@ -199,7 +206,7 @@ fn prefix_hit_maps_shared_blocks_by_key() {
 fn requests_of_different_salts_share_no_block_or_snapshot() {
     // An appended, an overwritten and a `content` context.
     let vision = ContextDecl::new("vision", Kind::Append, 0, true);
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent(), vision], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent(), vision], 1, comp(1));
     let prompt = vec![1, 2, 3, 4, 5];
     let a = add_salted(&mut m, 0, prompt.clone(), b"tenant-a".to_vec());
     assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
@@ -259,7 +266,7 @@ fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> 
 /// another record, block size or declaration are not taken for it.
 #[test]
 fn a_chain_hashed_beforehand_maps_only_its_own_record() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let prompt = vec![1, 2, 3, 4, 5];
     let a = add(&mut m, 0, prompt.clone());
     admit_request(&mut m, a);
@@ -269,21 +276,42 @@ fn a_chain_hashed_beforehand_maps_only_its_own_record() {
     assert_eq!(expected.0, 4);
 
     // The chain and digests of the same record map both published blocks, as hashing does.
-    let ver = m.version();
+    let computation = m.computation();
     let decls = m.decls().to_vec();
-    let own = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver, &decls);
+    let own = Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        2,
+        computation,
+        &decls,
+    );
     let b = add_chained(&mut m, prompt.clone(), own);
     assert_eq!(admit_request(&mut m, b), expected);
 
-    // Those of a record that shares no block, of another block size or of another declaration
-    // version are hashed again from the record itself, which still maps the published blocks.
-    let other = Chained::new(Vec::new(), vec![9, 9, 9, 9, 9], Vec::new(), 2, ver, &decls);
+    // Those of a record that shares no block, of another block size or of another computation
+    // identity are hashed again from the record itself, which still maps the published blocks.
+    let other = Chained::new(
+        Vec::new(),
+        vec![9, 9, 9, 9, 9],
+        Vec::new(),
+        2,
+        computation,
+        &decls,
+    );
     let c = add_chained(&mut m, prompt.clone(), other);
     assert_eq!(admit_request(&mut m, c), expected);
-    let wider = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 4, ver, &decls);
+    let wider = Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        4,
+        computation,
+        &decls,
+    );
     let d = add_chained(&mut m, prompt.clone(), wider);
     assert_eq!(admit_request(&mut m, d), expected);
-    let stale = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver + 1, &decls);
+    let stale = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, comp(2), &decls);
     let e = add_chained(&mut m, prompt, stale);
     assert_eq!(admit_request(&mut m, e), expected);
 }
@@ -294,7 +322,7 @@ fn a_chain_hashed_beforehand_maps_only_its_own_record() {
 /// reach.
 #[test]
 fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
     let a = add(&mut m, 0, prompt.clone());
     admit_request(&mut m, a);
@@ -329,7 +357,7 @@ fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
 /// context's snapshot there: a later request of the same prompt starts at that depth.
 #[test]
 fn a_step_that_ends_at_the_reach_lets_the_next_request_start_there() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     admit_request(&mut m, a);
     // Two steps of 4 positions that take no snapshot: blocks 0..4 alone.
@@ -364,7 +392,7 @@ fn a_step_that_ends_at_the_reach_lets_the_next_request_start_there() {
 #[test]
 fn a_windowed_context_s_blocks_are_left_where_the_unbounded_blocks_end() {
     let swa = ContextDecl::new("swa", Kind::Append, 1, false);
-    let mut m = Contexts::new(4, 32, 8, 2, vec![kv(), swa], 1);
+    let mut m = Contexts::new(4, 32, 8, 2, vec![kv(), swa], 1, comp(1));
     let a = add(&mut m, 0, (1..=17).collect());
     admit_request(&mut m, a);
     // Two steps of 8 positions: every block of `kv`, and of `swa` only blocks 1 and 3, which
@@ -394,7 +422,7 @@ fn a_windowed_context_s_blocks_are_left_where_the_unbounded_blocks_end() {
 /// still maps what the cache holds.
 #[test]
 fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let prompt = vec![1, 2, 3, 4, 5];
     let unwritten = add_no_write(&mut m, 0, prompt.clone());
     assert_eq!(admit_request(&mut m, unwritten), (0, Vec::new()));
@@ -437,7 +465,7 @@ fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
 fn after_one_keys_cover_the_token_after_the_block() {
     // The same prompts over a plain context and over one declared `after(1)`.
     let starts = |decl: ContextDecl| {
-        let mut m = Contexts::new(2, 16, 4, 2, vec![decl], 1);
+        let mut m = Contexts::new(2, 16, 4, 2, vec![decl], 1, comp(1));
         let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
         admit_request(&mut m, a);
         let landed = step(&mut m, a, 4, Vec::new());
@@ -470,7 +498,7 @@ fn after_one_keys_cover_the_token_after_the_block() {
 /// commits.
 #[test]
 fn a_commit_that_crosses_no_boundary_takes_no_snapshot() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     let snapshot = |landed: &Landed| landed.published.iter().any(|(c, _, _)| *c == 1);
@@ -515,7 +543,7 @@ fn a_commit_that_crosses_no_boundary_takes_no_snapshot() {
 
 #[test]
 fn commit_keeps_only_the_positions_that_stood() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     step(&mut m, a, 2, Vec::new());
@@ -547,7 +575,7 @@ fn commit_keeps_only_the_positions_that_stood() {
 
 #[test]
 fn a_commit_hands_the_pool_a_duplicate_once_and_keeps_it_the_requests_own() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     // Both start before either published anything.
@@ -615,7 +643,7 @@ fn a_commit_hands_the_pool_a_duplicate_once_and_keeps_it_the_requests_own() {
 
 #[test]
 fn forward_of_an_unplaced_step_is_refused_and_changes_nothing() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     let top = pick(&mut m, a, 2);
@@ -656,7 +684,7 @@ fn forward_of_an_unplaced_step_is_refused_and_changes_nothing() {
 
 #[test]
 fn ahead_reserves_past_the_bound_until_no_step_stays() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     admit_request(&mut m, a);
 
@@ -717,7 +745,7 @@ fn ahead_reserves_past_the_bound_until_no_step_stays() {
 
 #[test]
 fn withdraw_and_short_release_only_the_reservations_the_pool_placed() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     admit_request(&mut m, a);
     let first = pick(&mut m, a, 2);
@@ -801,7 +829,7 @@ fn withdraw_and_short_release_only_the_reservations_the_pool_placed() {
 /// short reservation itself reserved (the pool gave them up when it answered short).
 #[test]
 fn short_releases_only_what_the_pool_placed() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     admit_request(&mut m, a);
 
@@ -844,7 +872,7 @@ fn short_releases_only_what_the_pool_placed() {
 /// it is dropped too.
 #[test]
 fn short_drops_from_the_lowest_watermark() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1]);
     admit_request(&mut m, a);
 
@@ -887,7 +915,7 @@ fn short_drops_from_the_lowest_watermark() {
 /// them can never reach the pool after it answered short.
 #[test]
 fn a_commit_before_the_pools_answer_drops_what_only_the_unplaced_reservation_reserved() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1]);
     admit_request(&mut m, a);
 
@@ -929,7 +957,7 @@ fn a_commit_before_the_pools_answer_drops_what_only_the_unplaced_reservation_res
 /// private it drops, so a release of them can never reach the pool after it answered short.
 #[test]
 fn a_discard_before_the_pools_answer_drops_what_only_the_unplaced_reservation_reserved() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1, comp(1));
     let a = add(&mut m, 0, vec![1]);
     admit_request(&mut m, a);
 
@@ -963,7 +991,7 @@ fn a_discard_before_the_pools_answer_drops_what_only_the_unplaced_reservation_re
 /// request that ended is not discarded again.
 #[test]
 fn a_waiting_or_idle_running_request_is_discarded() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let waiting = add(&mut m, 0, vec![1, 2, 3]);
     let idle = add(&mut m, 0, vec![4, 5, 6]);
     admit_request(&mut m, idle);
@@ -984,7 +1012,7 @@ fn a_waiting_or_idle_running_request_is_discarded() {
 
 #[test]
 fn forget_then_add_request_reuses_the_slot() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     let b = add(&mut m, 0, vec![4, 5, 6]);
     assert_eq!((a, b), (0, 1));
@@ -1026,7 +1054,7 @@ fn forget_then_add_request_reuses_the_slot() {
 
 #[test]
 fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     let landed = step(&mut m, a, 2, Vec::new());
@@ -1124,7 +1152,7 @@ fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
 /// steps and positions.
 #[test]
 fn a_fault_of_one_group_leaves_another_groups_requests_untouched() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     admit_request(&mut m, a);
     let b = add(&mut m, 1, vec![1, 2, 3, 4, 5]);
@@ -1152,7 +1180,7 @@ fn a_fault_of_one_group_leaves_another_groups_requests_untouched() {
 #[test]
 fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
     // Appended contexts only: a lost step costs the request nothing it committed.
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     assert!(refused(&take(&mut m, Input::Fault { group: 0 })));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     admit_request(&mut m, a);
@@ -1180,7 +1208,7 @@ fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
     );
 
     // With an overwritten context, a step that has not run leaves its value intact...
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     admit_request(&mut m, a);
     let top = pick(&mut m, a, 2);
@@ -1223,7 +1251,7 @@ fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
 
 #[test]
 fn move_group_keeps_positions_and_copies_the_shared_blocks_the_group_lacks() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     admit_request(&mut m, a);
     step(&mut m, a, 4, Vec::new());
@@ -1351,7 +1379,7 @@ fn footprint_grows_linearly_with_committed_tokens() {
     let shared = core::mem::size_of::<Shared>().div_ceil(word);
 
     // The request never reaches its length: one position past the last step stays free.
-    let mut m = Contexts::new(B, END + 1, PROMPT, 1, vec![kv()], 1);
+    let mut m = Contexts::new(B, END + 1, PROMPT, 1, vec![kv()], 1, comp(1));
     let prompt: Vec<Token> = (0..PROMPT as u32).map(|t| t % 7 + 1).collect();
     assert_eq!(prompt.capacity(), PROMPT);
     let r = add(&mut m, 0, prompt);
@@ -1441,7 +1469,7 @@ fn name_block(m: &mut Contexts, group: usize, block: usize, key: BlockKey) {
 
 #[test]
 fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     let key = step(&mut m, a, 2, Vec::new()).published[0].2.clone();
@@ -1516,34 +1544,31 @@ fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
 #[test]
 fn a_block_the_tier_holds_for_another_scheduler_loads_as_a_stored_one() {
     // Another scheduler's layer publishes the block of the prompt's first two positions.
-    let mut other = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut other = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut other, 0, vec![1, 2, 3]);
     admit_request(&mut other, a);
     let key = step(&mut other, a, 2, Vec::new()).published[0].2.clone();
     let (digest, form) = (key.digest, key.form);
 
     // This layer knows nothing of it until the pool states its tier holds it.
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let b = add(&mut m, 0, vec![1, 2, 4]);
     assert!(m.tier_hits(b).is_empty());
     let out = take(
         &mut m,
         Input::TierLearned {
-            key: BlockKey::stated(1, 0, form, digest),
+            key: BlockKey::stated(comp(1), 0, form, digest),
         },
     );
     assert_eq!(out, vec![Output::TierLearned { digest }]);
     assert!(catalogue(&m, 0).is_empty());
     assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
 
-    // Refused, changing nothing: the digest again, a version not in effect, an undeclared
-    // context, and a tail.
+    // Refused, changing nothing: the digest again, an undeclared context, and a tail.
     for key in [
-        BlockKey::stated(1, 0, form, digest),
-        BlockKey::stated(0, 0, form, Key([9; 32])),
-        BlockKey::stated(2, 0, form, Key([9; 32])),
-        BlockKey::stated(1, 1, form, Key([9; 32])),
-        BlockKey::stated(1, 0, KeyForm::Tail, Key([9; 32])),
+        BlockKey::stated(comp(1), 0, form, digest),
+        BlockKey::stated(comp(1), 1, form, Key([9; 32])),
+        BlockKey::stated(comp(1), 0, KeyForm::Tail, Key([9; 32])),
     ] {
         assert!(refused(&take(&mut m, Input::TierLearned { key })));
     }
@@ -1572,7 +1597,7 @@ fn a_block_the_tier_holds_for_another_scheduler_loads_as_a_stored_one() {
 
 #[test]
 fn tier_evict_forgets_detached_tier_blocks_and_allows_re_storing() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
     let key = step(&mut m, a, 2, Vec::new()).published[0].2.clone();
@@ -1622,7 +1647,7 @@ fn tier_evict_forgets_detached_tier_blocks_and_allows_re_storing() {
 
 #[test]
 fn a_tier_hit_counts_only_through_the_depth_every_context_reaches() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3]);
     admit_request(&mut m, a);
 
@@ -1682,7 +1707,7 @@ fn a_tier_hit_counts_only_through_the_depth_every_context_reaches() {
 /// the same record maps them (from the boundary below, not from the position the import reached).
 #[test]
 fn an_import_lands_as_a_step_and_publishes_under_its_own_keys() {
-    let mut m = Contexts::new(2, 16, 1, 2, vec![kv(), recurrent()], 1);
+    let mut m = Contexts::new(2, 16, 1, 2, vec![kv(), recurrent()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6]);
     assert_eq!(admit_request(&mut m, a).0, 0);
@@ -1745,7 +1770,7 @@ fn an_import_lands_as_a_step_and_publishes_under_its_own_keys() {
 /// overwritten context, and a request that ends at a block boundary, keep no tail.
 #[test]
 fn a_continuation_clones_the_tail_its_predecessor_kept() {
-    let mut m = Contexts::new(4, 32, 8, 2, vec![kv()], 1);
+    let mut m = Contexts::new(4, 32, 8, 2, vec![kv()], 1, comp(1));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6]);
     admit_request(&mut m, a);
     let landed = step(&mut m, a, 6, vec![7]);
@@ -1806,7 +1831,7 @@ fn a_continuation_clones_the_tail_its_predecessor_kept() {
     admit_request(&mut m, c);
     step(&mut m, c, 4, Vec::new());
     assert!(refused(&take(&mut m, Input::KeepTail { request: c })));
-    let mut hybrid = Contexts::new(4, 32, 8, 2, vec![kv(), recurrent()], 1);
+    let mut hybrid = Contexts::new(4, 32, 8, 2, vec![kv(), recurrent()], 1, comp(1));
     let h = add(&mut hybrid, 0, vec![1, 2, 3, 4, 5, 6]);
     admit_request(&mut hybrid, h);
     step(&mut hybrid, h, 6, vec![7]);
@@ -1829,7 +1854,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
         ContextDecl::new("rows", Kind::Append, 0, false),
         ContextDecl::new("drafter", Kind::Append, 0, false),
     ];
-    let mut m = Contexts::new(block_size, max_len, 16_384, 2, decls, 1);
+    let mut m = Contexts::new(block_size, max_len, 16_384, 2, decls, 1, comp(1));
 
     // Helper calling the machine directly without running the O(R * L) `check()` invariant scan
     // after each of the 20,000+ setup transitions (we check once before and after the timed pass).
@@ -1916,7 +1941,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
         let mut digest = [0u8; 32];
         digest[..8].copy_from_slice(&(id as u64).to_le_bytes());
         digest[8] = 0xAB;
-        let key = BlockKey::stated(1, i % 2, KeyForm::Prefix, Key(digest));
+        let key = BlockKey::stated(comp(1), i % 2, KeyForm::Prefix, Key(digest));
         let out = take_raw(
             &mut m,
             Input::Learned {
@@ -1971,7 +1996,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
 #[test]
 fn commit_duplicate_keys_and_repeated_overwrite_snapshots_release_prior_snapshot_in_o1() {
     let decls = vec![kv(), recurrent()];
-    let mut m = Contexts::new(2, 16, 6, 2, decls, 1);
+    let mut m = Contexts::new(2, 16, 6, 2, decls, 1, comp(1));
     // Request with identical 2-token blocks `[7, 7]` across boundaries and an overwritten state.
     let r = add(&mut m, 0, vec![7, 7, 7, 7, 7, 7, 7]);
     assert_eq!(admit_request(&mut m, r).0, 0);
@@ -2010,9 +2035,9 @@ fn commit_duplicate_keys_and_repeated_overwrite_snapshots_release_prior_snapshot
 
 #[test]
 fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     for id in 1..=5usize {
-        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id as u8; 32]));
+        let k = BlockKey::stated(comp(1), 0, KeyForm::Prefix, Key([id as u8; 32]));
         let _ = take(
             &mut m,
             Input::Learned {
@@ -2023,7 +2048,7 @@ fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
         );
     }
     for id in 10..=13u8 {
-        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id; 32]));
+        let k = BlockKey::stated(comp(1), 0, KeyForm::Prefix, Key([id; 32]));
         let _ = take(&mut m, Input::TierLearned { key: k });
     }
 
@@ -2037,10 +2062,10 @@ fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
 }
 
 #[test]
-fn unheld_named_count_is_version_isolated_across_replace() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+fn unheld_named_count_is_computation_isolated_across_replace() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
     for id in 1..=3usize {
-        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id as u8; 32]));
+        let k = BlockKey::stated(comp(1), 0, KeyForm::Prefix, Key([id as u8; 32]));
         let _ = take(
             &mut m,
             Input::Learned {
@@ -2053,16 +2078,22 @@ fn unheld_named_count_is_version_isolated_across_replace() {
     assert_eq!(m.unheld_named_count(0, 0), 3);
     m.check().unwrap();
 
-    // Advance declaration version via Replace: old-version blocks stay in the group catalogue until
-    // reclaimed, but must not inflate the new version's unheld_named_count.
-    let _ = take(&mut m, Input::Replace { decls: None });
-    assert_eq!(m.ver, 2);
+    // Switch computation via Replace: prior computation's blocks stay in the group catalogue until
+    // reclaimed, and must not inflate the new computation's unheld_named_count.
+    let _ = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(2),
+            decls: None,
+        },
+    );
+    assert_eq!(m.computation(), comp(2));
     assert_eq!(m.unheld_named_count(0, 0), 0);
     m.check().unwrap();
 
-    // New-version named blocks count cleanly and reclaiming old-version blocks keeps accounting
-    // consistent without touching the new version's count.
-    let k_v2 = BlockKey::stated(2, 0, KeyForm::Prefix, Key([42u8; 32]));
+    // New-computation named blocks count cleanly and reclaiming prior-computation blocks keeps
+    // accounting consistent without touching the new computation's count.
+    let k_v2 = BlockKey::stated(comp(2), 0, KeyForm::Prefix, Key([42u8; 32]));
     let _ = take(
         &mut m,
         Input::Learned {
@@ -2075,13 +2106,25 @@ fn unheld_named_count_is_version_isolated_across_replace() {
     let _ = take(&mut m, Input::Reclaim { block: 1 });
     assert_eq!(m.unheld_named_count(0, 0), 1);
     m.check().unwrap();
+
+    // Switching back to comp(1) restores the exact remaining unheld count (2 of the 3 blocks).
+    let _ = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(1),
+            decls: None,
+        },
+    );
+    assert_eq!(m.computation(), comp(1));
+    assert_eq!(m.unheld_named_count(0, 0), 2);
+    m.check().unwrap();
 }
 
 #[test]
 fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
     // Block size 2, sliding window 6 (3 blocks): decode across n < w and n >= w boundaries.
     let decls = vec![kv(), ContextDecl::new("swa", Kind::Append, 6, false)];
-    let mut m = Contexts::new(2, 24, 4, 2, decls, 1);
+    let mut m = Contexts::new(2, 24, 4, 2, decls, 1, comp(1));
     let r = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(admit_request(&mut m, r).0, 0);
 
@@ -2130,7 +2173,7 @@ fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
 #[test]
 fn tier_hits_reuses_chained_digests_truncates_miss_and_clears_digests() {
     let decls = vec![kv(), recurrent()];
-    let mut m = Contexts::new(2, 16, 4, 2, decls.clone(), 1);
+    let mut m = Contexts::new(2, 16, 4, 2, decls.clone(), 1, comp(1));
     let prompt = vec![10, 11, 12, 13, 14];
 
     // Publish blocks 0, 1 of KV and snapshot at depth 4 of recurrent, then demote all to tier.
@@ -2160,7 +2203,14 @@ fn tier_hits_reuses_chained_digests_truncates_miss_and_clears_digests() {
 
     // Waiting request with precomputed Chained: tier_hits borrows digests in place and returns all
     // 3 tier blocks (KV blocks 0, 1 + recurrent snapshot at index 1).
-    let ch = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, m.ver, &decls);
+    let ch = Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        2,
+        m.computation,
+        &decls,
+    );
     let r1 = add_chained(&mut m, prompt.clone(), ch);
     assert!(m.requests()[r1].digests.is_some());
     let hits = m.tier_hits(r1);
@@ -2180,22 +2230,28 @@ fn tier_hits_reuses_chained_digests_truncates_miss_and_clears_digests() {
         cold_prompt.clone(),
         Vec::new(),
         2,
-        m.ver,
+        m.computation,
         &decls,
     );
     let r2 = add_chained(&mut m, cold_prompt, cold_ch);
     assert!(m.tier_hits(r2).is_empty());
 
-    // Replace bumps version and clears stale waiting digests.
+    // Replace switches computation and clears stale waiting digests.
     let _ = take(&mut m, Input::Discard { request: r1 });
-    let _ = take(&mut m, Input::Replace { decls: None });
+    let _ = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(2),
+            decls: None,
+        },
+    );
     assert!(m.requests()[r2].digests.is_none());
     m.check().unwrap();
 }
 
 #[test]
 fn tail_count_tracks_keep_tail_and_reclaim_and_narrow_stops_on_unbounded_miss() {
-    let mut m = Contexts::new(2, 16, 8, 2, vec![kv()], 2);
+    let mut m = Contexts::new(2, 16, 8, 2, vec![kv()], 2, comp(1));
 
     // Group 0 starts with no tail blocks; a multi-block prompt misses block 0 and starts at 0.
     let r0 = add(&mut m, 0, vec![10, 11, 12, 13, 14]);
@@ -2246,7 +2302,7 @@ fn tail_count_tracks_keep_tail_and_reclaim_and_narrow_stops_on_unbounded_miss() 
 
 #[test]
 fn free_slot_hint_reuses_lowest_forgotten_slot_and_skips_done() {
-    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
 
     let r0 = add(&mut m, 0, vec![1, 2]);
     let r1 = add(&mut m, 0, vec![3, 4]);
@@ -2284,43 +2340,65 @@ fn chained_extend_prefix_and_snapshot_digest_match_full_rehash() {
         recurrent(),
     ];
     let block = 4usize;
-    let ver = 7usize;
+    let computation = comp(7);
     let salt = vec![0xAB, 0xCD, 0xEF];
     let trunk: Vec<u32> = (1..=16).collect(); // 4 full blocks
     let mut full = trunk.clone();
     full.extend(101..=114); // 3 more full blocks + 2 tail tokens
 
-    let trunk_chain =
-        Chained::new(salt.clone(), trunk.clone(), Vec::new(), block, ver, &decls).unwrap();
-    let extended = Chained::extend_prefix(&trunk_chain, full.clone(), ver, &decls).unwrap();
-    let direct = Chained::new(salt.clone(), full.clone(), Vec::new(), block, ver, &decls).unwrap();
+    let trunk_chain = Chained::new(
+        salt.clone(),
+        trunk.clone(),
+        Vec::new(),
+        block,
+        computation,
+        &decls,
+    )
+    .unwrap();
+    let extended = Chained::extend_prefix(&trunk_chain, full.clone(), computation, &decls).unwrap();
+    let direct = Chained::new(
+        salt.clone(),
+        full.clone(),
+        Vec::new(),
+        block,
+        computation,
+        &decls,
+    )
+    .unwrap();
 
     assert_eq!(extended.prompt(), full.as_slice());
     assert_eq!(extended.block_digests(), direct.block_digests());
     for k in 1..=(full.len() / block) {
         assert_eq!(
-            extended.snapshot_digest(ver, 4, k),
-            direct.snapshot_digest(ver, 4, k),
+            extended.snapshot_digest(computation, 4, k),
+            direct.snapshot_digest(computation, 4, k),
             "snapshot mismatch at block boundary k={k}"
         );
     }
 
     // Verify `Contexts::snapshot_digest` on a live slotted request matches `Chained::snapshot_digest`.
-    let mut m = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
-    let m_ver = m.ver;
+    let mut m = Contexts::new(block, 64, 64, 2, decls.clone(), 1, comp(1));
+    let m_comp = m.computation;
     let r = add_chained(
         &mut m,
         full.clone(),
-        Chained::new(Vec::new(), full.clone(), Vec::new(), block, m_ver, &decls),
+        Chained::new(Vec::new(), full.clone(), Vec::new(), block, m_comp, &decls),
     );
     let _ = admit_request(&mut m, r);
     let _ = step(&mut m, r, full.len(), vec![999]);
-    let expected =
-        Chained::new(Vec::new(), full.clone(), Vec::new(), block, m.ver, &decls).unwrap();
+    let expected = Chained::new(
+        Vec::new(),
+        full.clone(),
+        Vec::new(),
+        block,
+        m.computation,
+        &decls,
+    )
+    .unwrap();
     for k in 1..=(full.len() / block) {
         assert_eq!(
             m.snapshot_digest(r, 4, k),
-            expected.snapshot_digest(m.ver, 4, k),
+            expected.snapshot_digest(m.computation, 4, k),
             "Contexts::snapshot_digest mismatch at k={k}"
         );
     }
@@ -2339,7 +2417,7 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
     let prompt: Vec<u32> = (10..34).collect(); // 6 full blocks = 24 tokens
 
     // Reference machine without precomputed digests.
-    let mut m_ref = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
+    let mut m_ref = Contexts::new(block, 64, 64, 2, decls.clone(), 1, comp(1));
     let r_ref = match take(
         &mut m_ref,
         Input::AddRequest {
@@ -2362,13 +2440,13 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
 
     // Machine with precomputed `Chained` and `skip_reading_prefix_cache = true`:
     // digests survive `Admit` for `Commit` memo reuse and clear once `Commit` runs.
-    let mut m_memo = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
+    let mut m_memo = Contexts::new(block, 64, 64, 2, decls.clone(), 1, comp(1));
     let chain = Chained::new(
         vec![1, 2, 3],
         prompt.clone(),
         Vec::new(),
         block,
-        m_memo.ver,
+        m_memo.computation,
         &decls,
     );
     let r_memo = match take(
@@ -2401,4 +2479,172 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
     );
     assert_eq!(memo_landed.published, ref_landed.published);
     m_memo.check().unwrap();
+}
+
+#[test]
+fn replace_non_monotonic_computation_rehits_cached_blocks_and_tier() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
+    let prompt = vec![1, 2, 3, 4, 5];
+
+    // Publish two KV blocks and a recurrent snapshot under computation A.
+    let r_a = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r_a), (0, Vec::new()));
+    let top = pick(&mut m, r_a, 4);
+    place(&mut m, r_a, top);
+    forward(&mut m, r_a, Vec::new());
+    let landed_a = commit(&mut m, r_a, vec![1]);
+    assert_eq!(landed_a.published.len(), 3);
+    for (idx, (_, _, key)) in landed_a.published.iter().enumerate() {
+        assert_eq!(key.computation, comp(1));
+        name_block(&mut m, 0, 10 + idx, key.clone());
+    }
+    let _ = take(&mut m, Input::Discard { request: r_a });
+
+    // Switch to computation B: blocks of A do not match under B.
+    let out = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(2),
+            decls: None,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Replaced {
+            computation: comp(2),
+            reset: Vec::new()
+        }]
+    );
+    assert_eq!(m.computation(), comp(2));
+
+    let r_b = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r_b), (0, Vec::new()));
+    let top = pick(&mut m, r_b, 4);
+    place(&mut m, r_b, top);
+    forward(&mut m, r_b, Vec::new());
+    let landed_b = commit(&mut m, r_b, vec![1]);
+    assert_eq!(landed_b.published.len(), 3);
+    for (idx, (_, _, key)) in landed_b.published.iter().enumerate() {
+        assert_eq!(key.computation, comp(2));
+        name_block(&mut m, 0, 20 + idx, key.clone());
+    }
+    let _ = take(&mut m, Input::Discard { request: r_b });
+    // Demote one B block into the host tier while B is active.
+    let _ = take(&mut m, Input::Demote { block: 20 });
+
+    // Switch back to computation A (A -> B -> A): A's original blocks & snapshot re-hit!
+    let out = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(1),
+            decls: None,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Replaced {
+            computation: comp(1),
+            reset: Vec::new()
+        }]
+    );
+    let r_a2 = add(&mut m, 0, vec![1, 2, 3, 4, 9]);
+    assert!(
+        m.tier_hits(r_a2).is_empty(),
+        "tier block of B must not match under A"
+    );
+    let (prefix_a2, mapped_a2) = admit_request(&mut m, r_a2);
+    assert_eq!(prefix_a2, 4);
+    assert_eq!(mapped_a2.len(), 3);
+    let digests_a: Vec<Key> = landed_a
+        .published
+        .iter()
+        .map(|(_, _, k)| k.digest)
+        .collect();
+    for (_, _, d) in &mapped_a2 {
+        assert!(digests_a.contains(d));
+    }
+    let _ = take(&mut m, Input::Discard { request: r_a2 });
+
+    // Switch back to B: the tier block demoted under B is visible again in `tier_hits`.
+    let _ = take(
+        &mut m,
+        Input::Replace {
+            computation: comp(2),
+            decls: None,
+        },
+    );
+    let r_b2 = add(&mut m, 0, vec![1, 2, 3, 4, 9]);
+    let hits = m.tier_hits(r_b2);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].2, landed_b.published[0].2.digest);
+    m.check().unwrap();
+}
+
+#[test]
+fn set_publishing_false_keeps_filled_blocks_private_and_blocks_snapshots_and_keep_tail() {
+    // 1. With KV + recurrent: pausing publication leaves filled blocks `Cell::Own`, publishes
+    // nothing into `shared`, and rejects non-empty snapshots.
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1, comp(1));
+    assert!(m.publishing());
+
+    let out = take(&mut m, Input::SetPublishing { publishing: false });
+    assert!(out.is_empty());
+    assert!(!m.publishing());
+
+    let r0 = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    assert_eq!(admit_request(&mut m, r0), (0, Vec::new()));
+    let top = pick(&mut m, r0, 4);
+    place(&mut m, r0, top);
+    forward(&mut m, r0, Vec::new());
+    // Snapshot commit is refused while publication is paused.
+    assert!(refused(&take(
+        &mut m,
+        Input::Commit {
+            request: r0,
+            snapshots: vec![1],
+        }
+    )));
+    // Empty-snapshot commit succeeds, leaves blocks 0 and 1 as `Cell::Own`, and publishes nothing.
+    let landed = commit(&mut m, r0, Vec::new());
+    assert_eq!(landed.committed_pos, 4);
+    assert!(landed.published.is_empty());
+    assert!(catalogue(&m, 0).is_empty());
+    assert_eq!(cell(&m, r0, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, r0, 0, 1), Cell::Own);
+    m.check().unwrap();
+
+    // Another request with the same prompt maps nothing from the unpublished trial blocks.
+    let r1 = add(&mut m, 0, vec![1, 2, 3, 4, 9]);
+    assert_eq!(admit_request(&mut m, r1), (0, Vec::new()));
+
+    // Resume publication: subsequent commits publish blocks and snapshots normally.
+    let out = take(&mut m, Input::SetPublishing { publishing: true });
+    assert!(out.is_empty());
+    assert!(m.publishing());
+    let top1 = pick(&mut m, r1, 4);
+    place(&mut m, r1, top1);
+    forward(&mut m, r1, Vec::new());
+    let landed1 = commit(&mut m, r1, vec![1]);
+    assert_eq!(landed1.published.len(), 3);
+    assert_eq!(catalogue(&m, 0).len(), 3);
+    m.check().unwrap();
+
+    // 2. With tail-capable KV only: `KeepTail` is rejected while `!publishing` and works once
+    // publication resumes.
+    let mut m_tail = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
+    let _ = take(&mut m_tail, Input::SetPublishing { publishing: false });
+    let rt = add(&mut m_tail, 0, vec![1, 2, 3, 4]);
+    assert_eq!(admit_request(&mut m_tail, rt), (0, Vec::new()));
+    let landed_t = step(&mut m_tail, rt, 3, Vec::new());
+    assert_eq!(landed_t.committed_pos, 3);
+    assert!(landed_t.published.is_empty());
+    assert!(refused(&take(&mut m_tail, Input::KeepTail { request: rt })));
+    assert!(catalogue(&m_tail, 0).is_empty());
+
+    let _ = take(&mut m_tail, Input::SetPublishing { publishing: true });
+    let kept = take(&mut m_tail, Input::KeepTail { request: rt });
+    assert!(
+        matches!(kept.as_slice(), [Output::TailKept { published, .. }] if published.len() == 1)
+    );
+    m_tail.check().unwrap();
 }

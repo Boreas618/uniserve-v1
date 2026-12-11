@@ -15,7 +15,7 @@ use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, KV_UNIT, builtins, sharing, token};
 
 /// Sends `Flush` and waits for its reply, which the scheduler sends at once.
 pub(super) fn flush(harness: &mut Harness) {
@@ -304,7 +304,7 @@ fn a_change_of_numerics_maps_no_block_computed_before_it() {
     harness.run_until(20, |_| !replied.is_empty());
     let (reply, renumbered) = bounded(1);
     let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     harness.apply(Message::Resume);
 
@@ -321,6 +321,337 @@ fn a_change_of_numerics_maps_no_block_computed_before_it() {
         .find(|batch| batch.function == "prefill" && batch.requests.contains(&again))
         .expect("a prefill of the request");
     assert_eq!(crate::harness::row_positions(&first, again)[0], 0);
+}
+
+/// Switching numerics away (`A -> B`) isolates cached blocks of `A`, and switching back
+/// (`B -> A`) restores `A`'s computation identity so a subsequent request re-hits `A`'s original
+/// cached blocks directly while mapping none of `B`'s.
+#[test]
+fn switching_numerics_back_rehits_original_cached_blocks() {
+    let numerics_a = testkit::numerics();
+    let numerics_b = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    let mut harness = Deployment::tokens().numerics(numerics_a).build();
+
+    let first_a = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(first_a, FinishReason::MaxTokens));
+
+    let switch_to = |harness: &mut Harness, numerics: engine::batch::Numerics| {
+        let (reply, paused): (_, Receiver<()>) = bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(20, |_| !paused.is_empty());
+        let (reply, renumbered) = bounded(1);
+        harness.apply(Message::Numerics(numerics, false, reply));
+        renumbered.try_recv().unwrap();
+        harness.apply(Message::Resume);
+    };
+
+    // Switch `A -> B`: prompt sharing `first_a` maps no block of `A` and computes from 0,
+    // caching its own blocks under `B`.
+    switch_to(&mut harness, numerics_b);
+    let skip_b = harness.batches().len();
+    let on_b = harness.submit(sharing(2, 1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(on_b, FinishReason::MaxTokens));
+    let prefill_b = harness
+        .batches()
+        .into_iter()
+        .skip(skip_b)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&on_b))
+        .expect("prefill under numerics B");
+    assert_eq!(crate::harness::row_positions(&prefill_b, on_b)[0], 0);
+
+    // Switch back `B -> A`: original blocks of `A` re-hit directly (prefill starts past the
+    // cached prefix blocks of `first_a`), while a prompt cached only under `B` starts at 0.
+    let only_b = harness.submit(token(3, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(only_b, FinishReason::MaxTokens));
+    switch_to(&mut harness, numerics_a);
+
+    let skip_back_a = harness.batches().len();
+    let back_a = harness.submit(sharing(4, 1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(back_a, FinishReason::MaxTokens));
+    let prefill_back_a = harness
+        .batches()
+        .into_iter()
+        .skip(skip_back_a)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&back_a))
+        .expect("prefill after returning to numerics A");
+    assert!(
+        crate::harness::row_positions(&prefill_back_a, back_a)[0] > 0,
+        "returning to numerics A must re-hit cached blocks of A, got {:?}",
+        crate::harness::row_positions(&prefill_back_a, back_a)
+    );
+
+    let skip_b_prompt = harness.batches().len();
+    let miss_b = harness.submit(sharing(5, 3, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(miss_b, FinishReason::MaxTokens));
+    let prefill_miss_b = harness
+        .batches()
+        .into_iter()
+        .skip(skip_b_prompt)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&miss_b))
+        .expect("prefill for B-only prompt after returning to A");
+    assert_eq!(
+        crate::harness::row_positions(&prefill_miss_b, miss_b)[0],
+        0,
+        "returning to numerics A must not hit blocks cached only under B"
+    );
+}
+
+/// During a generation trial (`SetSchedule`), commits publish zero blocks into the pool. On an
+/// untrusted rollback with unchanged numerics (`RollbackSchedule`, then
+/// `Message::Numerics(same, true)`), running requests are preempted and resumed from pre-trial
+/// trusted blocks while pre-trial cached blocks stay intact and trial blocks remain unpublished.
+#[test]
+fn an_untrusted_rollback_with_unchanged_numerics_publishes_no_trial_blocks_and_resumes_from_pre_trial_cache()
+ {
+    let same_numerics = testkit::numerics();
+    let mut harness = Deployment::tokens().numerics(same_numerics).build();
+
+    // Pre-trial trusted prompt commits its full blocks (3 blocks of `BLOCK = 4` tokens).
+    let trusted = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(trusted, FinishReason::MaxTokens));
+
+    // Enter a generation trial at a boundary (`SetSchedule` pauses publication).
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(20, |_| !paused.is_empty());
+    let (asked, prep_rx) = bounded(1);
+    harness.apply(Message::Prepare(asked));
+    let prepared = prep_rx
+        .try_recv()
+        .unwrap()
+        .prepare(builtins().clone(), None)
+        .unwrap();
+    let (reply, set_rx) = bounded(1);
+    harness.apply(Message::SetSchedule(Box::new(prepared), reply));
+    set_rx.try_recv().unwrap().unwrap();
+    harness.apply(Message::Resume);
+
+    // Run a request during the trial that crosses multiple block boundaries (both a fresh
+    // prefix prompt and generated tokens) and assert ZERO `Request::Commit` are sent to the pool.
+    let taken_before_trial = harness.taken().len();
+    let trial_req = harness.submit(token(2, 13, 20));
+    harness.run_until(100, |harness| harness.tokens(trial_req).len() >= 6);
+    let trial_commits: Vec<_> = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_trial)
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .collect();
+    assert!(
+        trial_commits.is_empty(),
+        "trial commits must not publish any block into the pool: {trial_commits:?}"
+    );
+
+    // Untrusted rollback with unchanged numerics: `RollbackSchedule` restores publishing, then
+    // `Message::Numerics(same_numerics, true)` preempts and resumes `trial_req`.
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (reply, rb_rx) = bounded(1);
+    harness.apply(Message::RollbackSchedule(reply));
+    rb_rx.try_recv().unwrap().unwrap();
+    let batches_before_rollback = harness.batches().len();
+    let (reply, renumbered) = bounded(1);
+    harness.apply(Message::Numerics(same_numerics, true, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(200);
+
+    assert!(harness.finished_with(trial_req, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(trial_req).len(), 20);
+    // `trial_req` must have been preempted and recomputed via a post-rollback prefill starting at 0
+    // (because its prompt was never published before or during the trial).
+    let resumed_prefill = harness
+        .batches()
+        .into_iter()
+        .skip(batches_before_rollback)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&trial_req))
+        .expect("untrusted rollback must preempt and recompute the running trial request");
+    assert_eq!(
+        crate::harness::row_positions(&resumed_prefill, trial_req)[0],
+        0
+    );
+
+    // Pre-trial trusted blocks of request 1 remain intact and re-hit immediately after rollback.
+    let skip_after = harness.batches().len();
+    let rehit = harness.submit(sharing(3, 1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(rehit, FinishReason::MaxTokens));
+    let prefill_rehit = harness
+        .batches()
+        .into_iter()
+        .skip(skip_after)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&rehit))
+        .expect("prefill for pre-trial prompt after untrusted rollback");
+    assert!(
+        crate::harness::row_positions(&prefill_rehit, rehit)[0] > 0,
+        "pre-trial trusted blocks must re-hit after untrusted rollback"
+    );
+    assert_eq!(harness.failure(), None);
+}
+
+/// A running request that committed trusted pre-trial blocks (`> 0` full blocks) before entering
+/// an unchanged-numerics generation trial advances across new block boundaries during the trial
+/// without publishing any trial block; on untrusted rollback (`RollbackSchedule`, then
+/// `Message::Numerics(same, true)`), it is preempted and resumes strictly at its pre-trial
+/// trusted block boundary (re-hitting pre-trial blocks and recomputing every trial position).
+#[test]
+fn a_running_request_with_pre_trial_trusted_prefix_resumes_at_its_pre_trial_boundary_after_untrusted_rollback()
+ {
+    let same_numerics = testkit::numerics();
+    let mut harness = Deployment::tokens().numerics(same_numerics).build();
+
+    // Start a request before the trial whose 13-token prompt fills 3 full blocks (`3 * BLOCK = 12`
+    // trusted positions) and keep it running with a 30-token generation budget.
+    let running = harness.submit(token(1, 13, 30));
+    harness.run_until(100, |harness| harness.tokens(running).len() >= 2);
+    let pre_trial_commits = harness
+        .taken()
+        .into_iter()
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .count();
+    assert!(
+        pre_trial_commits >= 3,
+        "pre-trial prefill must commit its 3 full trusted blocks before the trial begins: {pre_trial_commits}"
+    );
+    assert!(
+        harness.terminal(running).is_none(),
+        "request must still be running when the generation trial starts"
+    );
+
+    // Enter a generation trial at a boundary with unchanged numerics (`SetSchedule` pauses
+    // publication).
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (asked, prep_rx) = bounded(1);
+    harness.apply(Message::Prepare(asked));
+    let prepared = prep_rx
+        .try_recv()
+        .unwrap()
+        .prepare(builtins().clone(), None)
+        .unwrap();
+    let (reply, set_rx) = bounded(1);
+    harness.apply(Message::SetSchedule(Box::new(prepared), reply));
+    set_rx.try_recv().unwrap().unwrap();
+    harness.apply(Message::Resume);
+
+    // Advance the same running request across multiple new block boundaries during the trial
+    // (past positions 16 and 20) while asserting ZERO `Request::Commit` are published.
+    let taken_before_trial = harness.taken().len();
+    harness.run_until(100, |harness| harness.tokens(running).len() >= 10);
+    let trial_commits: Vec<_> = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_trial)
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .collect();
+    assert!(
+        trial_commits.is_empty(),
+        "trial steps must not publish any block into the pool: {trial_commits:?}"
+    );
+
+    // Untrusted rollback with unchanged numerics preempts the running request and resumes it.
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (reply, rb_rx) = bounded(1);
+    harness.apply(Message::RollbackSchedule(reply));
+    rb_rx.try_recv().unwrap().unwrap();
+    let batches_before_rollback = harness.batches().len();
+    let (reply, renumbered) = bounded(1);
+    harness.apply(Message::Numerics(same_numerics, true, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(200);
+
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 30);
+    let resumed_prefill = harness
+        .batches()
+        .into_iter()
+        .skip(batches_before_rollback)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&running))
+        .expect("untrusted rollback must preempt and resume the running request");
+    let resume_pos = crate::harness::row_positions(&resumed_prefill, running)[0];
+    assert_eq!(
+        resume_pos,
+        3 * i32::try_from(BLOCK).unwrap(),
+        "running request must resume strictly at its pre-trial trusted block boundary (12), \
+         re-hitting all 3 pre-trial blocks without hitting any unpublished trial block"
+    );
+    assert_eq!(harness.failure(), None);
+}
+
+/// On a trusted rollback with unchanged numerics (`Message::Numerics(same, false)`), running
+/// requests continue without forced preemption and subsequent commits resume publishing.
+#[test]
+fn a_trusted_rollback_with_unchanged_numerics_keeps_running_requests_without_preemption() {
+    let same_numerics = testkit::numerics();
+    let mut harness = Deployment::tokens().numerics(same_numerics).build();
+
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(20, |_| !paused.is_empty());
+    let (asked, prep_rx) = bounded(1);
+    harness.apply(Message::Prepare(asked));
+    let prepared = prep_rx
+        .try_recv()
+        .unwrap()
+        .prepare(builtins().clone(), None)
+        .unwrap();
+    let (reply, set_rx) = bounded(1);
+    harness.apply(Message::SetSchedule(Box::new(prepared), reply));
+    set_rx.try_recv().unwrap().unwrap();
+    harness.apply(Message::Resume);
+
+    let running = harness.submit(token(1, 13, 20));
+    harness.run_until(100, |harness| harness.tokens(running).len() >= 3);
+
+    let (reply, paused): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (reply, rb_rx) = bounded(1);
+    harness.apply(Message::RollbackSchedule(reply));
+    rb_rx.try_recv().unwrap().unwrap();
+    let batches_before_rollback = harness.batches().len();
+    let taken_before_resume = harness.taken().len();
+    let (reply, renumbered) = bounded(1);
+    harness.apply(Message::Numerics(same_numerics, false, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(200);
+
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 20);
+    // No recompute prefill was issued for `running`: trusted unchanged-numerics rollback keeps it.
+    let recomputed = harness
+        .batches()
+        .into_iter()
+        .skip(batches_before_rollback)
+        .any(|batch| batch.function == "prefill" && batch.requests.contains(&running));
+    assert!(
+        !recomputed,
+        "trusted rollback with unchanged numerics must not force-preempt running requests"
+    );
+    // Publishing resumed after `RollbackSchedule`, so blocks filled post-rollback commit normally.
+    let post_commits = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_resume)
+        .filter(|req| matches!(req, Request::Commit { .. }))
+        .count();
+    assert!(
+        post_commits > 0,
+        "post-rollback commits must publish blocks once RollbackSchedule resumes publishing"
+    );
+    assert_eq!(harness.failure(), None);
 }
 
 /// Requests that map another request's prompt blocks while those blocks' commits are still on
@@ -351,7 +682,7 @@ fn a_change_of_numerics_drops_the_pins_a_preempted_request_waited_to_make() {
     harness.run_until(40, |_| !replied.is_empty());
     let (reply, renumbered) = bounded(1);
     let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     harness.pool.release();
     harness.apply(Message::Resume);
@@ -406,7 +737,7 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
     harness.run_until(40, |_| !replied.is_empty());
     let (reply, renumbered) = bounded(1);
     let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     harness.apply(Message::Resume);
     harness.settle(400);
@@ -468,7 +799,7 @@ fn a_change_of_numerics_withdraws_a_row_set_aside_while_no_answer_is_open() {
     assert_eq!(harness.tokens(second).len(), held, "the aside row launched");
     let (reply, renumbered) = bounded(1);
     let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     assert_eq!(harness.failure(), None);
     harness.apply(Message::Resume);
@@ -516,7 +847,7 @@ fn a_change_of_numerics_enters_no_block_a_preempted_request_s_pin_answers_late()
     harness.run_until(40, |_| !replied.is_empty());
     let (reply, renumbered) = bounded(1);
     let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
-    harness.apply(Message::Numerics(changed, reply));
+    harness.apply(Message::Numerics(changed, false, reply));
     renumbered.try_recv().unwrap();
     harness.pool.release();
     harness.apply(Message::Resume);

@@ -22,8 +22,8 @@ THEOREM StepPlaced ==
              s2 == [s EXCEPT !.placed = TRUE]
   <1>1. /\ phase[r] = "running" /\ Placing(r) # {}
         /\ steps' = [steps EXCEPT ![r][l].placed = TRUE]
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Placed
   <1>2. /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
         /\ l \in 1 .. Len(steps[r]) /\ s \in StepRec
@@ -199,8 +199,8 @@ LEMMA AdmitAction ==
          /\ pval' = IF AdE(r) > AdD(r) THEN [pval EXCEPT ![r] = AdPval(r)] ELSE pval
          /\ live' = [live EXCEPT ![r] = AdLive]
          /\ lval' = [lval EXCEPT ![r] = AdLval(r)]
-         /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts,
-                        forgets, ever, pubs>>
+         /\ UNCHANGED <<rec, grp, steps, shared, ver, publishing, replaces, faults, moves,
+                        preempts, forgets, ever, pubs, skipped>>
   <1>1. "MapDeepest" \notin Hazards /\ "TailHeld" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
@@ -321,7 +321,7 @@ LEMMA AdmitTail ==
                /\ \A c \in Contexts : Found(grp[r], TailKey(ver, c, Salt[r], rec[r], AdE(r)))
   <1>1. AdD(r) \in Nat /\ AdD(r) % B = 0 /\ AdD(r) < Len(rec[r]) /\ AdD(r) <= MaxLen
     BY AdmitDepth
-  <1>2. B \in Nat /\ B >= 1 /\ MaxAhead \in Nat
+  <1>2. B \in Nat /\ B >= 1 /\ MaxAhead \in Nat /\ MaxLen \in Nat
     BY Assumptions, MaxAheadProps DEF Sizes
   <1>3. rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ Len(rec[r]) <= MaxLen
     BY ReqTypes DEF TypeInv
@@ -358,14 +358,18 @@ LEMMA AdmitTail ==
       BY <1>6, <2>1, <2>2 DEF AdEnds, TailEnds, d, g
   <1> HIDE DEF g, d, ES
   <1>9. AdK(r) \in Indices
+    <2>0. /\ AdD(r) \in Nat /\ AdD(r) < Len(rec[r])
+          /\ Len(rec[r]) \in Nat /\ Len(rec[r]) <= MaxLen
+          /\ MaxLen \in Nat /\ MaxAhead \in Nat
+      BY ONLY <1>1, <1>2, <1>3, Zenon
     <2>1. AdD(r) + 1 \in Nat /\ AdD(r) + 1 >= 1 /\ AdD(r) + 1 <= MaxLen + MaxAhead
-      BY <1>1, <1>2, <1>3
+      BY ONLY <2>0
     <2>2. BlockOf(AdD(r) + 1) \in Indices /\ (BlockOf(AdD(r) + 1) - 1) * B < AdD(r) + 1
           /\ AdD(r) + 1 <= BlockOf(AdD(r) + 1) * B /\ BlockOf(AdD(r) + 1) \in Nat
           /\ BlockOf(AdD(r) + 1) >= 1
       BY <2>1, BlockSlotProps DEF Indices
     <2>3. BlockOf(AdD(r) + 1) = AdK(r)
-      BY <1>1, <1>2, <2>2, NextBlock DEF AdK
+      BY ONLY <1>1, <1>2, <2>2, NextBlock DEF AdK
     <2> QED
       BY <2>2, <2>3
   <1>10. CASE ES = {}
@@ -385,8 +389,19 @@ LEMMA AdmitTail ==
         BY <1>8, <1>11
       <3> QED
         BY <3>1 DEF TailContexts, Overwritten, Appended
+    <2>5. AdE(r) <= MaxLen
+      <3>1. Len(rec[r]) \in Nat /\ Len(rec[r]) <= MaxLen
+        BY ONLY <1>3, Zenon
+      <3>2. AdE(r) \in Nat /\ AdE(r) < Len(rec[r])
+        BY ONLY <2>2, Zenon
+      <3> QED
+        BY ONLY <1>2, <3>1, <3>2
+    <2>6. AdD(r) <= AdE(r) /\ AdE(r) % B # 0
+      BY ONLY <1>1, <2>2, <2>3 DEF d
+    <2>7. \A c \in Contexts : Found(grp[r], TailKey(ver, c, Salt[r], rec[r], AdE(r)))
+      BY ONLY <1>8, <1>11, <2>1, Zenon DEF g
     <2> QED
-      BY <1>1, <1>3, <1>5, <1>8, <1>9, <1>11, <2>1, <2>2, <2>3, <2>4 DEF d, g, ES
+      BY ONLY <1>1, <1>5, <1>8, <1>9, <1>11, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, Zenon DEF d, g, ES
   <1> QED
     BY <1>10, <1>11
 
@@ -441,8 +456,8 @@ THEOREM StepAdmit ==
         /\ pval' = IF AdE(r) > AdD(r) THEN [pval EXCEPT ![r] = AdPval(r)] ELSE pval
         /\ live' = [live EXCEPT ![r] = AdLive]
         /\ lval' = [lval EXCEPT ![r] = AdLval(r)]
-        /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<rec, grp, steps, shared, ver, publishing, replaces, faults, moves,
+                       preempts, forgets, ever, pubs, skipped>>
     BY AdmitAction
   <1> DEFINE d == AdD(r)
              e == AdE(r)
@@ -898,8 +913,8 @@ LEMMA PickAction ==
                /\ Upper(r) + k <= MaxLen
                /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
                /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
-         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
-                        preempts, forgets, ever, pubs>>
+         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing,
+                        replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
@@ -917,8 +932,8 @@ LEMMA ImportAction ==
          /\ Upper(r) + (d - n[r]) <= MaxLen
          /\ tab' = [tab EXCEPT ![r] = PkTab(r, d - n[r])]
          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, d - n[r]))]
-         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
-                        preempts, forgets, ever, pubs>>
+         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing,
+                        replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
@@ -933,8 +948,8 @@ LEMMA StepReserve ==
          Upper(r) + k <= MaxLen,
          tab' = [tab EXCEPT ![r] = PkTab(r, k)],
          steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))],
-         UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
-                     preempts, forgets, ever, pubs>>
+         UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing,
+                     replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv /\ ReqInv /\ IsoInv /\ StepInv
     BY DEF IndInv
@@ -944,8 +959,8 @@ LEMMA StepReserve ==
     BY <1>R DEF RInv
   <1>1. /\ phase[r] = "running"
         /\ Len(steps[r]) < MaxInFlight
-        /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
-                       preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     OBVIOUS
   <1>2. /\ Upper(r) + k <= MaxLen
         /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
@@ -1268,7 +1283,7 @@ LEMMA StepReserve ==
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
                  PROVE  \/ i * B > n[r]
-                        \/ BlockKey(ver, c, Salt[r], rec[r], i) \in pubs
+                        \/ BlockKey(ver, c, Salt[r], rec[r], i) \in pubs \cup skipped
       BY <1>1 DEF FillI
     <2>1. CASE tab'[r][c][i] = tab[r][c][i]
       BY <1>RR, <2>1 DEF RunI, FillI
@@ -1556,8 +1571,8 @@ LEMMA ForwardAction ==
                /\ pval' = [pval EXCEPT ![r] = FwPval(r, ds)]
                /\ lval' = [lval EXCEPT ![r] = FwLval(r, ds)]
                /\ steps' = [steps EXCEPT ![r] = [steps[r] EXCEPT ![FwI(r)] = FwStep(r, ds)]]
-         /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, faults, moves, preempts,
-                        forgets, ever, pubs>>
+         /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, publishing, replaces,
+                        faults, moves, preempts, forgets, ever, pubs, skipped>>
   <1>1. "PreemptStep" \notin Hazards /\ "ForwardUnplaced" \notin Hazards
         /\ "KeepLive" \notin Hazards
     BY Assumptions DEF Design
@@ -1573,8 +1588,8 @@ THEOREM StepForward ==
   <1>1. /\ FwI(r) <= Len(steps[r])
         /\ phase[r] = "running"
         /\ FwS(r).placed
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, faults, moves, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, publishing, replaces,
+                       faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY ForwardAction
   <1>RR. RunI(r) /\ ReqI(r) /\ IsoI(r)
     <2>1. RInv(r)
@@ -1761,7 +1776,7 @@ THEOREM StepForward ==
       <3>3. k \in Nat /\ (k - 1) * B \in Nat /\ k * B \in Nat
         BY <1>3, <3>2, MulSub1 DEF Indices
       <3>4. (k - 1) * B < UpperC(r, c) /\ k * B > n[r]
-        BY <1>3, <2>2, <3>2, <3>3
+        BY ONLY <1>3, <2>2, <3>2, <3>3
       <3> QED
         BY <3>2, <3>4 DEF StepIndices
     <2> QED

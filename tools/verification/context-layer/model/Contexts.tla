@@ -77,7 +77,8 @@ CONSTANTS
     After,       \* [Contexts -> 0 .. 1]: tokens past a position its content depends on (R4)
     Groups,      \* the groups a request may compute on
     Home,        \* [Requests -> Groups]: where a request arrives
-    MaxVersions, \* declarations the deployment's packages go through (a bound)
+    MaxVersions, \* computation identities the deployment's packages may take (a bound)
+    MaxReplaces, \* replacements (a bound)
     MaxFaults,   \* steps lost to a trap of a package or a lost engine (a bound)
     MaxMoves,    \* changes of group (a bound)
     MaxPreempts, \* preemptions (a bound)
@@ -88,6 +89,7 @@ CONSTANTS
                  \* `skip_reading_prefix_cache`: a policy that reads nothing, a scored prompt)
     NoWrite,     \* the requests whose commits publish nothing (a cache policy that writes
                  \* nothing): their filled blocks stay their own
+    CanPause,    \* whether publication may be paused and resumed (generation trials)
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -204,15 +206,17 @@ VARIABLES
     lval,     \* [Requests -> [Contexts -> content]]: the private overwritten value
     steps,    \* [Requests -> Seq(step record)]: the steps in flight, in issue order
     shared,   \* the shared blocks the layer knows: <<group, key, content>>
-    ver,      \* the version of the declaration the serving packages make
-    faults, moves, preempts, forgets,
+    ver,      \* the computation identity of the serving packages (an element of 1..MaxVersions)
+    publishing, \* BOOLEAN: whether commits and `KeepTail` publish filled blocks
+    replaces, faults, moves, preempts, forgets,
     ever,     \* every token prefix some request committed (history)
     pubs,     \* every key a request published (history: what the pool may state)
+    skipped,  \* every key filled while publication was paused (ghost, for C13 `Filled`)
     tier,     \* the blocks the host tier holds: <<key, content>>, one per key
     seen      \* the behaviours reached, some by request (history, for the witnesses)
 
-vars == <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-          faults, moves, preempts, forgets, ever, pubs, tier, seen>>
+vars == <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+          replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier, seen>>
 
 (***************************************************************************)
 (* Shared blocks and what a request's positions hold.                      *)
@@ -386,7 +390,8 @@ Admit(r) ==
                               /\ \E c \in Contexts, k \in Indices :
                                     IsRef(mapped(c, k)) /\ InTier(KeyOf(mapped(c, k)))
                            THEN {"tierHit"} ELSE {})
-    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+                     \cup (IF d > 0 /\ "rolledBack" \in seen THEN {"rollbackHit"} ELSE {})
+    /\ UNCHANGED <<rec, grp, steps, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 (***************************************************************************)
 (* A step: the schedule gives a request a bound; the base reserves private *)
@@ -428,7 +433,7 @@ Pick(r) ==
     /\ Len(steps[r]) < MaxInFlight
     /\ \E k \in 1 .. MaxBound : Reserve(r, k)
     /\ seen' = seen \cup (IF steps[r] # <<>> THEN {"overlapped"} ELSE {})
-    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* P/D disaggregation: a decode host imports the positions [n, d) of a request
 \* whose prompt a prefill host computed. The request, admitted at the prefix
@@ -448,7 +453,7 @@ Import(r, d) ==
     /\ d <= Len(rec[r])
     /\ Reserve(r, d - n[r])
     /\ seen' = seen \cup {"imported"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* `ImportStated`: the base names what a request imports, publishing the state
 \* after the d positions the prefill host computed as the snapshot at the
@@ -468,7 +473,7 @@ ImportStated(r, d) ==
                                [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, rec[r], d) ELSE Nothing]>> :
                                c \in Overwritten}
     /\ seen' = seen \cup {"imported"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The pool placed the oldest reservation it was asked for: it answers in the
 \* order it was asked.
@@ -476,7 +481,7 @@ Placed(r) ==
     /\ phase[r] = "running"
     /\ Placing(r) # {}
     /\ steps' = [steps EXCEPT ![r][Least(Placing(r))].placed = TRUE]
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier, seen>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier, seen>>
 
 \* How many proposals stand: a proposal stands while every one before it
 \* stood and it equals the token the model samples after its prefix.
@@ -531,7 +536,7 @@ Forward(r) ==
                        ELSE Tail(steps[r])]
         /\ seen' = seen \cup (IF base < n[r] + SumBounds(SubSeq(steps[r], 1, i - 1))
                               THEN {"behind"} ELSE {})
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The oldest step's result lands: the request commits the positions that
 \* stood and records the tokens they leave; it publishes the blocks they
@@ -576,7 +581,18 @@ Commit(r) ==
             /\ k * B <= kept
             /\ ~passed(c, k)
             /\ "KeepFilled" \notin Hazards
-            /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
+            /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards
+        skippedFull(c, k) ==
+            /\ c \in Appended
+            /\ tab[r][c][k] = Own
+            /\ k * B > n[r]
+            /\ k * B <= kept
+            /\ ~passed(c, k)
+            /\ "KeepFilled" \notin Hazards
+            /\ r \notin NoWrite
+            /\ ~publishing
+            /\ "PublishNoWrite" \notin Hazards
+        skippedFilled == {x \in Appended \X Indices : skippedFull(x[1], x[2])}
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
         \* stays the request's own: it holds what the group's block holds. The
@@ -628,7 +644,7 @@ Commit(r) ==
                     ELSE IF c \in Appended THEN newTab(c, k)
                     ELSE tab[r][c][k]]]
         IN
-        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
+        /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ listed = {}
         /\ shared' = shared
               \cup {<<g, pubKey(x[1], x[2]), pval[r][x[1]][x[2]]>> : x \in fresh}
               \cup {<<g, snapKey(c),
@@ -637,6 +653,7 @@ Commit(r) ==
         \* Every block and snapshot the commit takes goes to the pool's commit
         \* under its key, a duplicate's too.
         /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in filled} \cup {snapKey(c) : c \in snaps}
+        /\ skipped' = skipped \cup {pubKey(x[1], x[2]) : x \in skippedFilled}
         /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
         /\ pval' = [pval EXCEPT ![r] =
               IF done THEN BlankTab
@@ -671,7 +688,8 @@ Commit(r) ==
               \cup (IF r \in NoWrite /\ done
                        /\ \E c \in Appended, k \in Indices : tab[r][c][k] = Own /\ k * B <= kept
                     THEN {"unwritten"} ELSE {})
-    /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets, tier>>
+              \cup (IF skippedFilled # {} THEN {"pausedCommit"} ELSE {})
+    /\ UNCHANGED <<grp, ver, publishing, replaces, faults, moves, preempts, forgets, tier>>
 
 \* A waiting or running request ends, whatever steps it has in flight (a stop
 \* fact met, the client cancelled, a step of it failed): no step in flight
@@ -684,7 +702,7 @@ Discard(r) ==
     /\ n' = [n EXCEPT ![r] = 0]
     /\ steps' = [steps EXCEPT ![r] = <<>>]
     /\ seen' = seen \cup {"discarded"}
-    /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, grp, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* A running request keeps the partial last block of its committed positions
 \* as a tail of each context, before it leaves as migratable: a request that
@@ -706,13 +724,14 @@ KeepTail(r) ==
     IN
     /\ phase[r] = "running"
     /\ r \notin NoWrite
+    /\ publishing
     /\ TailContexts = Contexts
     /\ e % B # 0
     /\ shared' = shared \cup {<<g, key(c), [j \in Slots |-> IF j <= e % B THEN pval[r][c][k][j] ELSE Nothing]>> :
                                c \in new}
     /\ pubs' = pubs \cup {key(c) : c \in new}
     /\ seen' = seen \cup (IF new # {} THEN {"tailed"} ELSE {})
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing, replaces, faults, moves, preempts, forgets, ever, skipped, tier>>
 
 \* The steps `keep` stay in flight and the others are dropped: the private
 \* positions past the reservation of the steps that stay are released.
@@ -734,7 +753,7 @@ Withdraw(r) ==
     /\ ~steps[r][Len(steps[r])].fwd \/ "WithdrawRan" \in Hazards
     /\ Trim(r, SubSeq(steps[r], 1, Len(steps[r]) - 1))
     /\ seen' = seen \cup {"withdrawn"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The pool could not place the reservations it was asked for, after
 \* migrating: every step not placed is dropped (the core asks the schedule to
@@ -744,7 +763,7 @@ Short(r) ==
     /\ Placing(r) # {}
     /\ Trim(r, IF "ShortPlaced" \in Hazards THEN <<>> ELSE SubSeq(steps[r], 1, Least(Placing(r)) - 1))
     /\ seen' = seen \cup {"short"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* What a trim that keeps the steps `keep` hands back to the pool. The pool
 \* holds the blocks of a reservation from the moment it takes it until it
@@ -840,7 +859,7 @@ Preempt(r) ==
     /\ phase' = [phase EXCEPT ![r] = "waiting"]
     /\ n' = [n EXCEPT ![r] = 0]
     /\ preempts' = preempts + 1
-    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, forgets, ever, pubs, tier, seen>>
+    /\ UNCHANGED <<rec, grp, steps, shared, ver, publishing, replaces, faults, moves, forgets, ever, pubs, skipped, tier, seen>>
 
 \* The schedule names a shared block as a victim (`Victim::Block`): the base
 \* takes it only when no request of its group holds it. `ReclaimHeld` takes a
@@ -850,7 +869,7 @@ Reclaim(g, key) ==
     /\ HoldersOf(g, key) = {} \/ "ReclaimHeld" \in Hazards
     /\ shared' = shared \ Lookup(g, key)
     /\ seen' = seen \cup {"reclaimed"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The pool states a shared block it holds in a group: one a request
 \* published, copied to another group or kept in a tier.
@@ -859,7 +878,7 @@ Learned(g, key) ==
     /\ ~Found(g, key)
     /\ shared' = shared \cup {<<g, key, KeyContent(key)>>}
     /\ seen' = seen \cup {"learned"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 (***************************************************************************)
 (* The host tier. The pool copies a shared block of a group to host memory *)
@@ -879,7 +898,7 @@ Store(g, key) ==
     /\ Cardinality(tier) < MaxTier
     /\ tier' = tier \cup {<<key, ValOf(g, key)>>}
     /\ seen' = seen \cup {"stored"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
 
 \* The pool loaded a block of the tier into group g and states it there, with
 \* the content the tier holds.
@@ -888,7 +907,7 @@ Load(g, key) ==
     /\ ~Found(g, key)
     /\ shared' = shared \cup {<<g, key, TierVal(key)>>}
     /\ seen' = seen \cup {"loaded"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* A shared block no request of its group holds is evicted to the tier: it
 \* leaves the group, and the tier keeps (or already holds) its copy.
@@ -899,7 +918,7 @@ Demote(g, key) ==
     /\ shared' = shared \ Lookup(g, key)
     /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
     /\ seen' = seen \cup {"demoted"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
 
 \* The pool states that its tier holds a block under a key some request
 \* published, one another scheduler stored: the tier holds the content the
@@ -913,7 +932,7 @@ TierLearned(key) ==
     /\ Cardinality(tier) < MaxTier
     /\ tier' = tier \cup {<<key, KeyContent(key)>>}
     /\ seen' = seen \cup {"tierLearned"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
 
 \* Admission that takes a host hit wrongly. `LoadUncompleted` counts a block
 \* the tier holds as found in the group though its load never completed;
@@ -951,7 +970,7 @@ AdmitHit(r) ==
     /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
                    IF c \in Overwritten THEN StateAt(ver, c, rec[r], d) ELSE Nothing]]
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} ELSE {})
-    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The steps in flight on group g are lost: a function trapped in them, or a
 \* rank of the group computing them was lost. The positions they were given
@@ -991,26 +1010,40 @@ Fault(g) ==
                      \* An import's step is lost (a step past the bound the schedule gives).
                      \cup (IF \E r \in lost : \E j \in 1 .. Len(steps[r]) : steps[r][j].bound > MaxBound
                            THEN {"importLost"} ELSE {})
-    /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, grp, shared, ver, publishing, replaces, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* The deployment's packages are replaced at a step boundary by ones whose
-\* declaration changed: every context is dropped, and each running request
-\* looks its prefix up by the new declaration. A request that generated
-\* tokens under the old declaration is marked, so that its admission under
-\* the new one is reached (`replacedAdmitted`). `ReplaceInFlight` replaces
+\* computation identity is `v` (which may restore an earlier identity on trial
+\* rollback, re-hitting blocks previously cached for it): every running request
+\* is preempted and looks its prefix up under `v`. `ReplaceInFlight` replaces
 \* while steps are in flight.
-Replace ==
+Replace(v) ==
     LET running == {r \in Requests : phase[r] = "running"}
         held == {r \in Requests : phase[r] \in {"waiting", "running"} /\ rec[r] # Prompt[r]}
     IN
-    /\ ver < MaxVersions
+    /\ replaces < MaxReplaces
+    /\ v \in 1 .. MaxVersions
+    /\ (v # ver \/ CanPause)
     /\ \A r \in Requests : steps[r] = <<>> \/ "ReplaceInFlight" \in Hazards
     /\ ReleaseAll(running)
-    /\ ver' = ver + 1
+    /\ ver' = v
+    /\ replaces' = replaces + 1
     /\ phase' = [r \in Requests |-> IF r \in running THEN "waiting" ELSE phase[r]]
     /\ n' = [r \in Requests |-> IF r \in running THEN 0 ELSE n[r]]
     /\ seen' = seen \cup {"replaced"} \cup {("replaced" \o r) : r \in held}
-    /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs, tier>>
+                    \cup (IF v < ver THEN {"rolledBack"} ELSE {})
+    /\ UNCHANGED <<rec, grp, steps, shared, publishing, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
+
+\* Publication is paused (`FALSE`) during a generation trial and resumed
+\* (`TRUE`) on commit or rollback. While paused, commits keep filled blocks
+\* private and publish nothing into `shared` or `pubs`.
+SetPublishing(p) ==
+    /\ CanPause
+    /\ p \in BOOLEAN
+    /\ p # publishing
+    /\ publishing' = p
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                   replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier, seen>>
 
 \* A request changes groups at a step boundary (the schedule returned it in
 \* another group's batch). The pool copies its private positions to the other
@@ -1039,7 +1072,7 @@ Move(r, g2) ==
        ELSE /\ shared' = shared \cup {<<g2, key, ValOf(grp[r], key)>> : key \in missing}
             /\ UNCHANGED <<phase, n, tab, live, pval, lval>>
             /\ seen' = seen \cup (IF n[r] > 0 THEN {("moved" \o r)} ELSE {})
-    /\ UNCHANGED <<rec, steps, ver, faults, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, steps, ver, publishing, replaces, faults, preempts, forgets, ever, pubs, skipped, tier>>
 
 \* An ended request's slot becomes reusable. `ForgetRunning` forgets a
 \* request that still runs.
@@ -1048,7 +1081,7 @@ Forget(r) ==
     /\ forgets < MaxForgets
     /\ phase' = [phase EXCEPT ![r] = "free"]
     /\ forgets' = forgets + 1
-    /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, ever, pubs, tier, seen>>
+    /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing, replaces, faults, moves, preempts, ever, pubs, skipped, tier, seen>>
 
 \* A request arrives in a reusable slot.
 AddRequest(r) ==
@@ -1058,7 +1091,7 @@ AddRequest(r) ==
     /\ grp' = [grp EXCEPT ![r] = Home[r]]
     /\ n' = [n EXCEPT ![r] = 0]
     /\ seen' = seen \cup {"reused"}
-    /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, publishing, replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
 
 (***************************************************************************)
 (* The specification.                                                      *)
@@ -1076,12 +1109,15 @@ Init ==
     /\ steps = [r \in Requests |-> <<>>]
     /\ shared = {}
     /\ ver = 1
+    /\ publishing = TRUE
+    /\ replaces = 0
     /\ faults = 0
     /\ moves = 0
     /\ preempts = 0
     /\ forgets = 0
     /\ ever = {}
     /\ pubs = {}
+    /\ skipped = {}
     /\ tier = {}
     /\ seen = {}
 
@@ -1093,7 +1129,8 @@ Next ==
     \/ \E s \in shared : Reclaim(s[1], s[2])
     \/ \E g \in Groups, key \in pubs : Learned(g, key)
     \/ \E g \in Groups : Fault(g)
-    \/ Replace
+    \/ \E v \in 1 .. MaxVersions : Replace(v)
+    \/ \E p \in BOOLEAN : SetPublishing(p)
     \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
     \/ \E g \in Groups, t \in tier : Load(g, t[1])
     \/ \E key \in pubs : TierLearned(key)

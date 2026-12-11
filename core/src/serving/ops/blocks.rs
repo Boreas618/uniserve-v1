@@ -68,7 +68,7 @@ impl Serving {
                         Some(b) => b,
                         None => break,
                     };
-                    let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+                    let key = BlockKey::stated(self.contexts.computation, ctx, form, digest);
                     let ghost before = *self;
                     self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
                     if self.contexts.outputs.len() > 0 {
@@ -91,7 +91,7 @@ impl Serving {
                         Some(t) => t,
                         None => break,
                     };
-                    let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+                    let key = BlockKey::stated(self.contexts.computation, ctx, form, digest);
                     let ghost before = *self;
                     self.contexts.take(CtxInput::TierLearned { key });
                     if self.contexts.outputs.len() > 0 {
@@ -171,7 +171,7 @@ impl Serving {
                         Some(entry) => {
                             if entry.id.is_none() {
                                 Some(BlockKey {
-                                    ver: entry.ver,
+                                    computation: entry.computation,
                                     ctx: entry.ctx,
                                     form: entry.form,
                                     digest,

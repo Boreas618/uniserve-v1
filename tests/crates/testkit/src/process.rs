@@ -421,6 +421,7 @@ mod tests {
         let rolled = engine.command(kind(command::Kind::Rollback(process::Rollback {
             reason: "a threshold".to_owned(),
             update: 3,
+            untrusted: false,
         })));
         assert_eq!(
             rolled[0].kind,

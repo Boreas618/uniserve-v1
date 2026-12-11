@@ -1757,6 +1757,7 @@ THEOREM InitInv == Init => IndInv
     BY DEF Init, Running
   <1>1. TypeInv
     <2>1. MaxLen \in Nat /\ MaxVersions \in Nat /\ MaxVersions >= 1
+          /\ MaxReplaces \in Nat
           /\ MaxFaults \in Nat /\ MaxMoves \in Nat /\ MaxPreempts \in Nat /\ MaxForgets \in Nat
           /\ MaxInFlight \in Nat
       BY Assumptions DEF Sizes
@@ -1776,6 +1777,8 @@ THEOREM InitInv == Init => IndInv
           /\ \A r \in Requests : Len(steps[r]) <= MaxInFlight
       BY <2>1, EmptySeq DEF Init
     <2>5. /\ ver \in 1 .. MaxVersions
+          /\ publishing \in BOOLEAN
+          /\ replaces \in 0 .. MaxReplaces
           /\ faults \in 0 .. MaxFaults
           /\ moves \in 0 .. MaxMoves
           /\ preempts \in 0 .. MaxPreempts
@@ -2029,7 +2032,7 @@ FillI(r) ==
         \A c \in Appended, k \in Indices :
             tab[r][c][k] = Own =>
                 \/ k * B > n[r]
-                \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+                \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
 
 WinI(r) ==
     \A c \in Appended, k \in Indices :
@@ -2120,7 +2123,7 @@ LEMMA RInvFrame ==
   ASSUME NEW x \in Requests, RInv(x),
          phase'[x] = phase[x], rec'[x] = rec[x], n'[x] = n[x], grp'[x] = grp[x],
          tab'[x] = tab[x], live'[x] = live[x], pval'[x] = pval[x], lval'[x] = lval[x],
-         steps'[x] = steps[x], ver' = ver, pubs \subseteq pubs',
+         steps'[x] = steps[x], ver' = ver, pubs \subseteq pubs', skipped \subseteq skipped',
          \A c \in Contexts, k \in Indices :
              IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
   PROVE  RInv(x)'
@@ -2180,7 +2183,7 @@ LEMMA OthersFrame ==
              /\ phase'[x] = phase[x] /\ rec'[x] = rec[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x]
              /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
              /\ lval'[x] = lval[x] /\ steps'[x] = steps[x],
-         ver' = ver, shared \subseteq shared', pubs \subseteq pubs'
+         ver' = ver, shared \subseteq shared', pubs \subseteq pubs', skipped \subseteq skipped'
   PROVE  \A x \in Requests \ {r} : RInv(x)'
   <1> SUFFICES ASSUME NEW x \in Requests \ {r} PROVE RInv(x)'
     OBVIOUS

@@ -42,6 +42,7 @@ fn serving_on(groups: u32, window: u32) -> Serving {
         max_bound: 16,
         decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     })
     .expect("valid parameters")
 }
@@ -1127,6 +1128,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
         ContextDecl::new("state", Kind::Overwrite, 0, false),
     ];
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: Some(decls.clone()),
         snapshots: Some(vec![1]),
     });
@@ -1141,6 +1143,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
 
     // At the step boundary: preempted, its cells released, its client told nothing.
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: Some(decls),
         snapshots: Some(vec![1]),
     });
@@ -1427,6 +1430,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
 
     let refused = s.refused;
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: None,
         snapshots: None,
     });
@@ -1438,6 +1442,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
     s.take(lend.refused());
     let _ = settled(&mut s);
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: None,
         snapshots: None,
     });
@@ -1465,6 +1470,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
 
     let refused = s.refused;
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: None,
         snapshots: None,
     });
@@ -1476,6 +1482,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
     s.take(grow.short());
     let _ = settled(&mut s);
     s.take(Input::Replace {
+        computation: Key([2; 32]),
         decls: None,
         snapshots: None,
     });
@@ -1507,6 +1514,7 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
             ContextDecl::new("state", Kind::Overwrite, 0, false),
         ],
         snapshots: vec![1],
+        computation: Key([1; 32]),
     })
     .expect("valid parameters");
     let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4, 5], 10);
@@ -1656,6 +1664,7 @@ fn a_request_that_writes_nothing_publishes_nothing() {
             max_bound: 16,
             decls,
             snapshots: vec![1],
+            computation: Key([1; 32]),
         })
         .expect("valid parameters");
         s.take(Input::Arrived(Arrival {
@@ -1717,6 +1726,7 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
         max_bound: 16,
         decls,
         snapshots: vec![1],
+        computation: Key([1; 32]),
     })
     .expect("valid parameters");
     let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 4);
@@ -2115,6 +2125,140 @@ fn pending_import_order_and_admission_gate() {
     s.take(Input::WakeShortage { group: None });
     let _ = settled(&mut s);
     assert_eq!(s.pending_import_order(), vec![(11, 0, 12), (10, 0, 4)]);
+}
+
+#[test]
+fn replace_non_monotonic_computation_rehits_original_blocks() {
+    let mut s = serving(2);
+    let prompt = [1, 2, 3, 4, 5];
+
+    // Publish one full block under computation A = Key([1; 32]).
+    let out = arrive(&mut s, 1, &prompt, 4);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(1, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompt launches");
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Publish(p) if p.blocks().len() == 1)
+    ));
+    s.take(Input::Cancelled { request: 1 });
+    let _ = settled(&mut s);
+
+    // Replace to B = Key([2; 32]): request 2 starts at prefix 0 (no hit on A's block).
+    s.take(Input::Replace {
+        computation: Key([2; 32]),
+        decls: None,
+        snapshots: None,
+    });
+    let _ = settled(&mut s);
+    let out = arrive(&mut s, 2, &prompt, 4);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 2 && m.prefix() == 0 && m.blocks().is_empty())
+    ));
+    s.take(Input::Cancelled { request: 2 });
+    let _ = settled(&mut s);
+
+    // Replace back to A = Key([1; 32]): request 3 re-hits A's cached block (prefix == B == 4).
+    s.take(Input::Replace {
+        computation: Key([1; 32]),
+        decls: None,
+        snapshots: None,
+    });
+    let _ = settled(&mut s);
+    let out = arrive(&mut s, 3, &prompt, 4);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 3 && m.prefix() == B && m.blocks().len() == 1)
+    ));
+}
+
+#[test]
+fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget,
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![
+            ContextDecl::new("kv", Kind::Append, 0, false),
+            ContextDecl::new("state", Kind::Overwrite, 0, false),
+        ],
+        snapshots: vec![1],
+        computation: Key([1; 32]),
+    })
+    .expect("valid parameters");
+
+    // Pre-trial commit publishes KV block + recurrent snapshot under Key([1; 32]).
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 4);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(1, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("pre-trial launch");
+    let out = finish(&mut s, launch, &[&[10]]);
+    let pre_trial_pubs: usize = out
+        .iter()
+        .map(|o| match o {
+            Output::Publish(p) => p.blocks().len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(pre_trial_pubs, 2);
+    s.take(Input::Cancelled { request: 1 });
+    let _ = settled(&mut s);
+
+    // Pause publication for a trial with unchanged computation Key([1; 32]).
+    s.take(Input::SetPublishing { publishing: false });
+    let _ = settled(&mut s);
+    assert!(!s.contexts().publishing());
+
+    let out = arrive(&mut s, 2, &[9, 8, 7, 6, 5], 4);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(2, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("trial launch");
+    let out = finish(&mut s, launch, &[&[20]]);
+    assert!(
+        !contains(&out, |o| matches!(o, Output::Publish(_))),
+        "trial commits while !publishing must emit no Publish"
+    );
+
+    // Resume publication and roll back via Replace with the same computation Key([1; 32]):
+    // request 2 is preempted, its trial blocks are absent from shared, and pre-trial blocks hit.
+    s.take(Input::SetPublishing { publishing: true });
+    let _ = settled(&mut s);
+    s.take(Input::Replace {
+        computation: Key([1; 32]),
+        decls: None,
+        snapshots: None,
+    });
+    let _ = settled(&mut s);
+    assert_eq!(s.preempted(), vec![2]);
+
+    // Resuming request 2 maps zero blocks (its trial computation never entered shared).
+    s.take(Input::Resume { request: 2 });
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 2 && m.prefix() == 0 && m.blocks().is_empty())
+    ));
+
+    // A fresh request sharing the pre-trial prompt still re-hits the pre-trial trusted blocks!
+    let out = arrive(&mut s, 3, &[1, 2, 3, 4, 9], 4);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 3 && m.prefix() == B && m.blocks().len() == 2)
+    ));
 }
 
 // The tests of drains, of requests with inputs, of the host tier and of imports.
