@@ -73,7 +73,7 @@ use transport::{FullDuplex, unexpected_response};
 
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
-use crate::storage::capacity::CapacityPlanner;
+use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFootprint};
 use crate::storage::exclusive::{CachePlaneRun, SegmentPart};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
@@ -423,6 +423,19 @@ impl StorageClient {
         Ok(hub.register_slot(self.inner.epoch, backend)?)
     }
 
+    /// Records the process's CUDA primary-context baseline on `device` once on first startup so
+    /// subsequent co-resident epochs in the same OS process do not subtract the shared primary
+    /// context when estimating retiring predecessor bytes.
+    pub(crate) fn record_baseline_process(&self, device: DeviceId, bytes: u64) {
+        DeviceAccounting::for_device(device).record_baseline_process(bytes);
+    }
+
+    /// Returns the retiring same-process predecessor `(process, private)` bytes snapshotted when
+    /// this client's epoch superseded an active older epoch on `device`, or zeros otherwise.
+    pub(crate) fn co_resident_predecessor_bytes(&self, device: DeviceId) -> CoResidentPredecessor {
+        DeviceAccounting::for_device(device).co_resident_predecessor(self.inner.epoch)
+    }
+
     /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task
     /// delegated to this engine head (`Request::LocalCopyDone`).
     pub(crate) fn local_copy_done(&self, number: u64, ok: bool, fallback: bool) -> Result<()> {
@@ -483,11 +496,11 @@ impl StorageClient {
         &self,
         quota: &Quota,
         kept: u64,
-        process: u64,
+        local: ProcessFootprint,
         free: u64,
     ) -> Result<CapacityPlanner> {
         let scope = self.rank_scope()?;
-        CapacityPlanner::from_quota(quota, scope, self.inner.epoch, kept, process, free)
+        CapacityPlanner::from_quota(quota, scope, self.inner.epoch, kept, local, free)
     }
 
     /// The scope of the rank whose connection this is, which keys what it retains.

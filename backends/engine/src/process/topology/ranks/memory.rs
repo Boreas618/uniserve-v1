@@ -32,7 +32,7 @@ use std::sync::Arc;
 use crate::parallel::HostGroup;
 use crate::runner::step::{self, StepConfig};
 use crate::storage::allocation::Storage;
-use crate::storage::capacity::CapacityPlanner;
+use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFootprint};
 use crate::storage::client::{StorageClient, quota_limit};
 use crate::storage::context::ContextLayout;
 use crate::storage::pool::segments::{self, PlaneSegment};
@@ -664,16 +664,38 @@ pub(crate) fn first_units(
 /// # Errors
 ///
 /// The Storage Server's, NVML's or the driver's refusal, or a quota that states no limit.
+/// Applies the rank's own `share` ceiling to `planner`'s immediate (`now`) and post-drain
+/// (`alone`) budgets, excluding retiring same-process `predecessor.private` bytes from `alone`'s
+/// share cap while keeping `now`'s share cap strictly conservative.
+fn rank_unreserved_budget(
+    planner: CapacityPlanner,
+    total: u64,
+    share: f64,
+    held: u64,
+    private: u64,
+    predecessor: CoResidentPredecessor,
+) -> (u64, u64) {
+    let share_limit = quota_limit(total, share);
+    let own_now = share_limit.saturating_sub(held.saturating_add(private));
+    let private_alone = private.saturating_sub(predecessor.private.min(private));
+    let own_alone = share_limit.saturating_sub(held.saturating_add(private_alone));
+    (
+        planner.unreserved_now().min(own_now),
+        planner.unreserved_alone().min(own_alone),
+    )
+}
+
 pub(crate) fn unreserved(
     client: &StorageClient,
     device: DeviceId,
     share: f64,
 ) -> Result<(u64, u64)> {
-    // Exact driver/context/module bytes plus booked private VMM bytes (`Item::Private`).
+    // Exact driver/context/module bytes plus booked private VMM bytes (`Item::Private`), along with
+    // any co-resident retiring predecessor footprint in this same OS process.
     let nvml = platform::Nvml::init().context("opening NVML")?;
-    let process = CapacityPlanner::process_bytes(&nvml, device, 0)?;
+    let process = CapacityPlanner::process_bytes(&nvml, device)?;
     let private = platform::private::reserved_bytes(device);
-    let local = process.saturating_add(private);
+    let predecessor = client.co_resident_predecessor_bytes(device);
 
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
@@ -685,22 +707,26 @@ pub(crate) fn unreserved(
         .map_or(0, |runtime| runtime.slab_pool().stats(device).free_bytes);
     let effective_free = memory.free.saturating_add(slab_free);
 
+    let local = ProcessFootprint {
+        process,
+        private,
+        predecessor,
+    };
     let planner = client.capacity_planner(&quota, kept, local, effective_free)?;
-    let (now, alone) = (planner.unreserved_now(), planner.unreserved_alone());
-
-    // A rank of a group that states its own share holds no more of the GPU than it, whatever
-    // the deployment's quota of the GPU holds for the other ranks placed there.
-    let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(private));
+    let (now, alone) =
+        rank_unreserved_budget(planner, memory.total, share, held, private, predecessor);
     tracing::info!(
         device = device.0,
         process,
         private,
+        predecessor_process = predecessor.process,
+        predecessor_private = predecessor.private,
         held,
-        now = now.min(own),
-        alone = alone.min(own),
+        now,
+        alone,
         "the bytes of the GPU's quota the rank divides"
     );
-    Ok((now.min(own), alone.min(own)))
+    Ok((now, alone))
 }
 
 /// The segments of a region of `units` units whose memory is allocated in multiples of
@@ -1289,5 +1315,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(slot_states(&hybrid, UNIT, 1, 1, 1), None);
+    }
+
+    #[test]
+    fn rank_unreserved_budget_excludes_predecessor_private_from_alone_share_cap() {
+        use storage::{Quota, Reservation, Scope, StorageTag};
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let total = 100 * GIB;
+        let share = 0.8;
+        let limit = quota_limit(total, share);
+        let held = 20 * GIB;
+        let base_ctx = 500 * MIB;
+        let e1_proc = 1500 * MIB;
+        let e1_priv = 2 * GIB;
+        let e2_proc = GIB;
+        let e2_priv = 500 * MIB;
+        let live_proc = base_ctx + e1_proc + e2_proc;
+        let live_priv = e1_priv + e2_priv;
+
+        let scope = Scope {
+            deployment: "dep".into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        let quota = Quota {
+            gpu: [0; 16],
+            deployment: Some("dep".into()),
+            total,
+            limit: Some(limit),
+            host_link_bytes_per_second: None,
+            reservations: vec![
+                Reservation {
+                    tag: StorageTag::Weights,
+                    scope: None,
+                    epochs: vec![1, 2],
+                    segment: None,
+                    bytes: held,
+                },
+                Reservation {
+                    tag: StorageTag::CacheSegment,
+                    scope: Some(scope.clone()),
+                    epochs: vec![1],
+                    segment: None,
+                    bytes: 50 * GIB,
+                },
+                Reservation {
+                    tag: StorageTag::Process,
+                    scope: Some(scope.clone()),
+                    epochs: vec![2],
+                    segment: None,
+                    bytes: live_proc,
+                },
+                Reservation {
+                    tag: StorageTag::Private,
+                    scope: Some(scope.clone()),
+                    epochs: vec![2],
+                    segment: None,
+                    bytes: live_priv,
+                },
+            ],
+        };
+        let pred = CoResidentPredecessor {
+            process: e1_proc,
+            private: e1_priv,
+        };
+        let planner = CapacityPlanner::from_quota(
+            &quota,
+            &scope,
+            2,
+            0,
+            ProcessFootprint {
+                process: live_proc,
+                private: live_priv,
+                predecessor: pred,
+            },
+            30 * GIB,
+        )
+        .unwrap();
+        let (now, alone) = rank_unreserved_budget(planner, total, share, held, live_priv, pred);
+
+        // `now` deducts full `live_proc + live_priv` and Epoch 1's 50 GiB KV.
+        assert_eq!(now, limit - held - 50 * GIB - live_proc - live_priv);
+        // `alone` is NOT clamped down by `e1_priv` via `own_alone`: it sees full solo room.
+        assert_eq!(alone, limit - held - (base_ctx + e2_proc) - e2_priv);
     }
 }
