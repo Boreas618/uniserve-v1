@@ -1357,6 +1357,13 @@ impl Pair {
                 }
             }
             (
+                runtime::Request::Attach { owner, .. },
+                Completion::Shortage { .. } | Completion::Refused { .. },
+            ) => {
+                self.owners.remove(owner);
+                self.unmapped.remove(owner);
+            }
+            (
                 runtime::Request::Grow { .. },
                 Completion::Place {
                     owner,

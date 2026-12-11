@@ -14,6 +14,7 @@ use storage::runtime::GroupId;
 use super::Engine;
 use super::planes::{EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane};
 use crate::batch::{Generations, Numerics};
+use crate::executor::Route;
 use crate::executor::messages::{FromPeer, MainProcessResponse};
 use crate::executor::peers::{Liveness, Remote};
 use crate::executor::upstream::{PeerCancelHooks, Upstream};
@@ -23,7 +24,7 @@ use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::topology::ranks::{
     LoadedRank, Meeting, ModelRunner, Placing, bind, capacities, open_ranks_with, served,
-    spawn_with,
+    spawn_workers,
 };
 use crate::process::topology::shapes::{Bounds, step_budget};
 use crate::process::updates::generation::PeerModules;
@@ -108,11 +109,11 @@ pub(super) fn start_peer(
         )?;
 
         // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
-        let (route, workers) = spawn_with(
+        let (watermarks, workers) = spawn_workers(
             &mut ranks,
             (&open, &opened),
             &|_| Ok(Vec::new()),
-            Vec::new(),
+            &[],
             markers.clone(),
             Arc::clone(&nvtx_ranges),
         )?;
@@ -121,6 +122,7 @@ pub(super) fn start_peer(
         let closing = crate::worker::Closing::new(&workers);
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
+        let route = Arc::new(Route::new(watermarks, workers.clone(), Vec::new())?);
 
         let streams: Vec<(&'static str, platform::Stream)> = ranks
             .iter()
