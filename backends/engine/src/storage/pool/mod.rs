@@ -656,9 +656,10 @@ impl KvStorage {
         let view = match spare.mapped() {
             true => {
                 let range = self.arena.reserved(view.bytes())?;
-                // SAFETY: the spare keeps the arena's storage and its own segment mapped until
-                // it drops, which the lease defers; the view spans no byte past the segment.
-                view.leased(unsafe { Lease::new(Arc::clone(&spare), range) })
+                // SAFETY: the spare keeps the arena's VA reservation and its own spare segment
+                // mapped until it drops, which this reservation lease defers without claiming a
+                // direct-mapping `DeviceModel` lease on segment 0.
+                view.leased(unsafe { Lease::reservation(Arc::clone(&spare), range) })
             }
             false => view,
         };

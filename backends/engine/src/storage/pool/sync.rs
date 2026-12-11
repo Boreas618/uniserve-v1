@@ -276,14 +276,11 @@ impl KvStorage {
             && platform::trace::wants("entry")
             && !scratch.entries.is_empty()
         {
-            let unit_bytes = self.arena.unit_bytes();
             let entries: Vec<platform::trace::EntryWrite> = scratch
                 .entries
                 .iter()
                 .map(|entry| {
-                    let unit = entry
-                        .page
-                        .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
+                    let unit = entry.page.map(|page| self.arena.unit_address(page.offset));
                     platform::trace::EntryWrite {
                         entry: (entry.class, entry.slot, entry.position),
                         unit,

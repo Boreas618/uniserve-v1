@@ -1129,27 +1129,36 @@ impl Storage {
         }
     }
 
+    /// Whether this storage is backed by a segmented [`DualMapping`] whose individual segments
+    /// are mapped, unmapped, parked, and moved independently inside one VA reservation.
+    pub(crate) fn is_segmented(&self) -> bool {
+        matches!(self.kind, Kind::Segmented { .. })
+    }
+
     /// A lease of the whole allocation, which shares the storage: device memory, or page-locked
     /// host memory for host storage. Its memory is unmapped and
     /// freed only once the last handle and the last lease of it are gone, so a tensor over it, or
     /// a graph captured over such a tensor, keeps it (`platform::Lease`).
     ///
-    /// For segmented storage the lease keeps the reservation and the storage's own segments
-    /// mapped until the storage drops; a segment its owner gives back while the storage lives
-    /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
-    /// index, which the buffer pool's rules govern, not a lease.
+    /// For segmented storage, mints a reservation lease ([`Lease::reservation`]) so keeping the
+    /// VA reservation alive never claims a direct-mapping `DeviceModel` lease on segment 0 (which
+    /// may start unmapped when `ro_held == 0` or be unmapped, parked, and moved while captured
+    /// graphs live). Narrowing via [`Lease::slice`] / [`Lease::narrow`] for direct copies or fills
+    /// still mints a live `DeviceModel` trace lease at the narrowed mapped slice.
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
         if let Kind::Private(allocation) = &self.kind {
             return allocation.lease();
         }
         let range = self.range();
-        // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
-        // defers until the lease's last copy is gone; the segments released before are the
-        // index-addressed pages the documentation above excepts. Host storage is registered
-        // with the driver, page-locked, until the same drop.
+        // SAFETY: a storage unmaps and frees its memory or VA reservation in its drop, which the
+        // shared handle defers until the lease's last copy is gone. For `Kind::Segmented`,
+        // individual segments are mapped/unmapped under buffer-pool and extent rules while the
+        // reservation stays valid, matching `Lease::reservation`. Host storage stays page-locked
+        // until the same drop.
         unsafe {
             match &self.kind {
                 Kind::HostMapped(_) => Lease::page_locked(Arc::clone(self), range),
+                Kind::Segmented { .. } => Lease::reservation(Arc::clone(self), range),
                 _ => Lease::new(Arc::clone(self), range),
             }
         }
