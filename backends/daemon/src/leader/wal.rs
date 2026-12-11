@@ -65,15 +65,16 @@ impl TrialScope {
 /// Lightweight per-request untrusted-token state embedded inside [`Wal`] and serialized across
 /// daemon `exec` upgrades inside [`Continuity`].
 ///
-/// Tracks only which engine epoch last emitted a token to the consumer stream, whether any token
-/// was emitted while an uncommitted trial was active on that epoch, and any terminal rollback
-/// error — never KV block sizes, checkpoint intervals, or cache positions.
+/// Tracks only the highest engine epoch that has emitted a token to the consumer stream, whether
+/// any token was emitted while an uncommitted trial was active on an epoch, and any terminal
+/// rollback error — never KV block sizes, checkpoint intervals, or cache positions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCursor {
-    /// Engine epoch (`EventStream::epoch()`) that most recently emitted a generated token to the
-    /// consumer stream (`None` if no generated token has been emitted yet).
+    /// Highest engine epoch (`EventStream::epoch()`) that has ever emitted a generated token to
+    /// the consumer stream (`None` if no generated token has been emitted yet). Monotonic so
+    /// migrating back to an older epoch never erases an emission on a newer target epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_emitted_epoch: Option<u64>,
+    pub highest_emitted_epoch: Option<u64>,
     /// Engine epoch on which this stream emitted at least one token during an uncommitted trial
     /// (`Some(epoch)` until that trial commits or cancels cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,7 +276,11 @@ impl WalEntry {
             self.num_computed_tokens = self.num_computed_tokens.max(position);
         }
         if !ids.is_empty() && stream_epoch != 0 {
-            self.cursor.last_emitted_epoch = Some(stream_epoch);
+            self.cursor.highest_emitted_epoch = Some(
+                self.cursor
+                    .highest_emitted_epoch
+                    .map_or(stream_epoch, |prev| prev.max(stream_epoch)),
+            );
             if active_trial_epoch == stream_epoch {
                 self.cursor.untrusted_epoch = Some(stream_epoch);
             }
@@ -650,12 +655,16 @@ impl Wal {
             TrialScope::Epoch { epoch } => {
                 // Publish `active_trial_epoch` BEFORE scanning existing entries so tokens emitted
                 // concurrently with the scan are guaranteed to be marked either by `keep()` or by
-                // promoting `last_emitted_epoch == Some(epoch)`.
+                // promoting `highest_emitted_epoch >= Some(epoch)`.
                 self.active_trial_epoch.store(epoch, Ordering::Release);
                 if epoch != 0 {
                     for entry in state.entries.values() {
                         let mut guard = lock_entry(entry);
-                        if guard.cursor.last_emitted_epoch == Some(epoch) {
+                        if guard
+                            .cursor
+                            .highest_emitted_epoch
+                            .is_some_and(|highest| highest >= epoch)
+                        {
                             guard.cursor.untrusted_epoch = Some(epoch);
                         }
                     }
@@ -744,7 +753,10 @@ impl Wal {
                 TrialScope::Epoch { epoch } => {
                     epoch != 0
                         && (guard.cursor.untrusted_epoch == Some(epoch)
-                            || guard.cursor.last_emitted_epoch == Some(epoch))
+                            || guard
+                                .cursor
+                                .highest_emitted_epoch
+                                .is_some_and(|highest| highest >= epoch))
                 }
             };
             if emitted_untrusted {
@@ -1591,14 +1603,6 @@ impl RequestEvents {
                 lock_entry(&self.entry).record_commit(num_computed_tokens);
                 None
             }
-            Event::TextToken { .. } => {
-                if let Some(reason) = self.rolled_back_epoch_reason() {
-                    lock_entry(&self.entry).cursor.terminated_reason = Some(reason.clone());
-                    self.close(StreamCancelCause::DroppedStream);
-                    return Some(Event::Error { message: reason });
-                }
-                self.unrepeated(event)
-            }
             event => self.unrepeated(event),
         }
     }
@@ -1642,35 +1646,55 @@ impl RequestEvents {
         self.repeated_positions = self.prompt_positions;
     }
 
-    /// Hands `event` to the consumer, keeping the tokens it carries.
+    /// Hands `event` to the consumer, keeping the tokens it carries or converting an untrusted
+    /// token from a terminated or rolled-back trial into a clean terminal `Event::Error`.
     fn deliver(&mut self, event: Option<Event>) -> Option<Event> {
-        match &event {
-            Some(event) => self.observe(event),
-            None => self.finish(),
+        match event {
+            Some(event) => Some(self.observe(event)),
+            None => {
+                self.finish();
+                None
+            }
         }
-        event
     }
 
     /// Keeps the tokens of `event` and counts the prompt positions it scores,
-    /// and finishes on a terminal event.
-    fn observe(&mut self, event: &Event) {
+    /// finishes on a terminal event, and intercepts untrusted `Event::TextToken`s under rollback
+    /// without a TOCTOU gap.
+    fn observe(&mut self, event: Event) -> Event {
         match event {
             Event::Scheduled { cached_tokens, .. } => {
                 self.scheduled = true;
-                let cached = u32::try_from(*cached_tokens).unwrap_or(u32::MAX);
+                let cached = u32::try_from(cached_tokens).unwrap_or(u32::MAX);
                 lock_entry(&self.entry).record_scheduled(cached);
+                event
             }
-            Event::PromptLogprobs { positions } => self.prompt_positions += positions.len(),
-            Event::TextToken { id, .. } => self.keep(&[*id]),
-            event if event.is_terminal() => self.finish(),
-            _ => {}
+            Event::PromptLogprobs { ref positions } => {
+                self.prompt_positions += positions.len();
+                event
+            }
+            Event::TextToken { id, .. } => {
+                if let Some(error) = self.keep(&[id]) {
+                    return error;
+                }
+                event
+            }
+            event if event.is_terminal() => {
+                self.finish();
+                event
+            }
+            event => event,
         }
     }
 
     /// Appends generated tokens once to the single authoritative [`WalEntry`], lazily registers
     /// zero-copy [`WalRowRef`] ranges into [`ReplayBuffer`] when recording is enabled, and
     /// advances the recovery cursor.
-    fn keep(&mut self, ids: &[u32]) {
+    ///
+    /// Returns `Some(Event::Error)` if this stream was already terminated in [`Wal`] or if its
+    /// serving engine epoch rolled back as untrusted before returning the token to the consumer,
+    /// closing the stream immediately so no untrusted token leaks across the rollback boundary.
+    fn keep(&mut self, ids: &[u32]) -> Option<Event> {
         let migrated = self.migrated_at.take();
         if let Some(migrated_at) = migrated {
             tracing::info!(
@@ -1688,6 +1712,14 @@ impl RequestEvents {
         let stream_epoch = self.stream.as_ref().map_or(0, EventStream::epoch);
         let (settled_handoff, replay_meta) = {
             let mut entry = lock_entry(&self.entry);
+            // Check `terminated_reason` under `entry` lock BEFORE recording `ids` so a concurrent
+            // `terminate_untrusted_streams` that already marked this entry never leaks one more
+            // untrusted token to the consumer.
+            if let Some(message) = entry.cursor.terminated_reason.clone() {
+                drop(entry);
+                self.close(StreamCancelCause::DroppedStream);
+                return Some(Event::Error { message });
+            }
             let active_trial_epoch = self.wal.as_deref().map_or(0, Wal::active_trial_epoch);
             let settled = migrated.is_some() && std::mem::take(&mut entry.resuming_handoff);
             let meta = if (need_prefill || need_decode)
@@ -1705,6 +1737,18 @@ impl RequestEvents {
             entry.record_tokens(ids, stream_epoch, active_trial_epoch);
             (settled, meta)
         };
+
+        // Re-check rolled-back untrusted target epochs AFTER releasing `entry` (preserving the
+        // strict lock order `Wal::state -> WalEntry`) and BEFORE exposing the token to the
+        // consumer or `ReplayBuffer`. Because `terminate_untrusted_streams(Epoch)` records
+        // `rolled_back_epochs` + `has_rolled_back_epochs.store(true, Release)` BEFORE scanning
+        // `entry`, any rollback that scanned `entry` ahead of this `keep()` is guaranteed to be
+        // observed here and intercepted cleanly.
+        if let Some(message) = self.rolled_back_epoch_reason() {
+            lock_entry(&self.entry).cursor.terminated_reason = Some(message.clone());
+            self.close(StreamCancelCause::DroppedStream);
+            return Some(Event::Error { message });
+        }
 
         // Acquire `ReplayBuffer` only after releasing `WalEntry` (strict lock DAG:
         // `ReplayBuffer::state` -> `WalTokenLog::backing` -> `WalEntry`), at most once per
@@ -1751,6 +1795,7 @@ impl RequestEvents {
         if settled_handoff && let Some(wal) = &self.wal {
             wal.notify_handoff_settled();
         }
+        None
     }
 
     /// Clears the live [`WalEntry`] payload while transferring ownership of `prompt_token_ids` and
@@ -2102,7 +2147,7 @@ impl RequestEvents {
                         return Poll::Ready(Step::Event(error));
                     }
                     if let Some(event) = self.pends(event) {
-                        self.observe(&event);
+                        let event = self.observe(event);
                         return Poll::Ready(Step::Event(event));
                     }
                 }
@@ -2137,8 +2182,7 @@ impl RequestEvents {
             }
             let event = self.stream.as_mut()?.same_step()?;
             if let Some(event) = self.pends(event) {
-                self.observe(&event);
-                return Some(event);
+                return Some(self.observe(event));
             }
         }
     }
