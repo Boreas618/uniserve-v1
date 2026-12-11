@@ -682,6 +682,12 @@ impl Network {
         }
     }
 
+    /// The transport policy configured for this process's NIXL agent (`Transports::Selected` vs
+    /// `Transports::Rdma`).
+    pub(super) fn transports(&self) -> Transports {
+        self.transports
+    }
+
     /// The peer secret of `deployment`, which this process's connections to other hosts'
     /// servers for the deployment's tasks prove from now on ([`Event::Peers`]).
     ///

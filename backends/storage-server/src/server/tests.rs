@@ -812,6 +812,135 @@ fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
     let _ = handle2.join().unwrap();
 }
 
+/// Before a newly connected (or restarted) Transfer Server sends its initial `Request::Measured`,
+/// pre-populated / preserved `calibration.contexts` must neither trigger `Control::wait_transfer_ready`
+/// nor leak a half-initialized `Listing::transfer` with populated `contexts` and empty `bandwidths`.
+/// Once `Request::Measured` lands, both readiness and the listing expose `contexts` and
+/// `bandwidths.links` atomically.
+#[test]
+fn listed_transfer_and_readiness_wait_for_measured_despite_preserved_contexts() {
+    use ::storage::protocol::{Bandwidths, ContextBytes, Link, LinkBandwidth, LinkEnd, Request};
+
+    let gpu = [0x6B; 16];
+    let gpu_link = Link {
+        source: LinkEnd::Device { gpu },
+        destination: LinkEnd::Device { gpu },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&socket);
+    let mut server = server_on(listener);
+    let first_stream = transfer_server(&mut server);
+    let second_stream = transfer_server(&mut server);
+    let control = Arc::new(Control::new().unwrap());
+    let handle = running(server, Arc::clone(&control), lock);
+
+    let mut operator = Client::connect(&socket, Role::Operator).unwrap();
+
+    // First Transfer Server connects (`Hello`) without sending `Request::Measured` yet:
+    // neither `transfer_ready` nor `Listing::transfer` may report it as calibrated.
+    let mut first = hello(first_stream);
+    assert!(!control.is_transfer_ready());
+    assert!(operator.list().unwrap().transfer.is_none());
+
+    let (resp, _) = first
+        .call(
+            &Request::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: gpu_link.clone(),
+                        bytes_per_second: 100_000_000_000,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu,
+                    bytes: 512 << 20,
+                }],
+                platform: None,
+                granularities: vec![(gpu, 2 << 20)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(resp, ::storage::protocol::Response::Noted));
+    assert!(control.wait_transfer_ready(Duration::from_secs(5)));
+    let listed = operator
+        .list()
+        .unwrap()
+        .transfer
+        .expect("measured Transfer Server must be listed");
+    assert!(listed.contexts.iter().any(|c| c.gpu == gpu));
+    assert!(listed.bandwidths.links.iter().any(|l| l.link == gpu_link));
+
+    // Disconnect the first Transfer Server: host-level `contexts` remain preserved for quota
+    // accounting, while `measured` and `bandwidths` reset.
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.is_transfer_ready() || operator.list().unwrap().transfer.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "disconnect did not clear transfer_ready and Listing::transfer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Second Transfer Server connects (`Hello`) BEFORE sending `Request::Measured`:
+    // preserved `contexts` must NOT wake `wait_transfer_ready` or publish a listing with
+    // `contexts` populated and `bandwidths.links == []`.
+    let mut second = hello(second_stream);
+    assert!(
+        !control.wait_transfer_ready(Duration::from_millis(20)),
+        "wait_transfer_ready must not wake before the restarted Transfer Server sends Measured"
+    );
+    assert!(
+        operator.list().unwrap().transfer.is_none(),
+        "Listing::transfer must stay None until the restarted Transfer Server sends Measured"
+    );
+
+    let (resp, _) = second
+        .call(
+            &Request::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: gpu_link.clone(),
+                        bytes_per_second: 120_000_000_000,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu,
+                    bytes: 512 << 20,
+                }],
+                platform: None,
+                granularities: vec![(gpu, 2 << 20)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(resp, ::storage::protocol::Response::Noted));
+    assert!(control.wait_transfer_ready(Duration::from_secs(5)));
+    let listed_after = operator
+        .list()
+        .unwrap()
+        .transfer
+        .expect("restarted Transfer Server must be listed once Measured lands");
+    assert!(listed_after.contexts.iter().any(|c| c.gpu == gpu));
+    assert!(
+        listed_after
+            .bandwidths
+            .links
+            .iter()
+            .any(|l| l.link == gpu_link && l.bytes_per_second == 120_000_000_000)
+    );
+
+    drop(second);
+    drop(operator);
+    control.stop();
+    let _ = handle.join().unwrap();
+}
+
 /// `Listing::deployments[].claimed` reports the authoritative `(epoch, claimant, scope)` entries
 /// currently retained in the server's ledger so a node daemon can reconcile its local GPU
 /// retention table against the server, dropping retired, unclaimed, and rolled-back trial epochs.

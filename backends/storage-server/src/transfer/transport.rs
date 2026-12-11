@@ -384,8 +384,10 @@ pub(crate) fn remote_path(transport: TransportKind) -> RemotePath {
 /// `hardware` copies over and therefore must calibrate.
 ///
 /// Both calibration (`Calibration::required` / `Calibration::flags`) and runtime copy path
-/// selection ([`select_remote_path`]) derive from the same transport and [`RemoteHardware`] rules
-/// so every path a transfer can select is measured upfront.
+/// selection ([`select_remote_path`]) derive from the same transport, `nixl_transports`, and
+/// [`RemoteHardware`] rules so every path a transfer can select is measured upfront. When
+/// `settings.nixl_transports == Transports::Rdma`, NVLink fabric bypass is disabled so NIXL READs
+/// cross the RDMA network adapter even between two processes of one fabric-capable host.
 pub(crate) fn required_remote_paths(
     settings: &::storage::ServerSettings,
     hardware: RemoteHardware,
@@ -402,26 +404,29 @@ pub(crate) fn required_remote_paths(
             paths.push(path);
         }
     }
-    if hardware.fabric_enabled() {
+    if settings.nixl_transports != Transports::Rdma && hardware.fabric_enabled() {
         paths.push(RemotePath::Fabric);
     }
     paths
 }
 
-/// Selects the [`RemotePath`] for a single concrete cross-host READ copy using the same transport
-/// and [`RemoteHardware`] rules as [`required_remote_paths`].
+/// Selects the [`RemotePath`] for a single concrete cross-host READ copy using the same
+/// transport, `nixl_transports`, and [`RemoteHardware`] rules as [`required_remote_paths`].
 ///
-/// Selection depends strictly on transport, hardware capability, source handle presence,
-/// destination device kind, and peer IMEX reachability—never on whether calibration happens to
-/// hold a cost entry—so missing calibration data fails explicitly rather than silently degrading.
+/// Selection depends strictly on transport, `nixl_transports`, hardware capability, source handle
+/// presence, destination device kind, and peer IMEX reachability—never on whether calibration
+/// happens to hold a cost entry—so missing calibration data fails explicitly rather than
+/// silently degrading.
 pub(crate) fn select_remote_path(
     transport: TransportKind,
+    nixl_transports: Transports,
     hardware: RemoteHardware,
     source_has_fabric: bool,
     destination_is_device: bool,
     peer_fabric_reachable: bool,
 ) -> RemotePath {
     if transport == TransportKind::Nixl
+        && nixl_transports != Transports::Rdma
         && hardware.fabric_enabled()
         && source_has_fabric
         && destination_is_device
@@ -1042,37 +1047,89 @@ mod tests {
             vec![RemotePath::Read]
         );
         assert_eq!(
-            select_remote_path(TransportKind::Nixl, gpu_no_fabric, true, true, true),
+            select_remote_path(
+                TransportKind::Nixl,
+                Transports::Selected,
+                gpu_no_fabric,
+                true,
+                true,
+                true,
+            ),
             RemotePath::Read
         );
 
-        // Multi-host NIXL with fabric-capable GPUs: `Read` + `Fabric`, and device reads with a
-        // fabric handle select `Fabric` (host reads stay on `Read`).
+        // Multi-host NIXL (`Transports::Selected`) with fabric-capable GPUs: `Read` + `Fabric`,
+        // and device reads with a fabric handle select `Fabric` (host reads stay on `Read`).
         assert_eq!(
             required_remote_paths(&multi_nixl, gpu_fabric),
             vec![RemotePath::Read, RemotePath::Fabric]
         );
         assert_eq!(
-            select_remote_path(TransportKind::Nixl, gpu_fabric, true, true, true),
+            select_remote_path(
+                TransportKind::Nixl,
+                Transports::Selected,
+                gpu_fabric,
+                true,
+                true,
+                true,
+            ),
             RemotePath::Fabric
         );
         assert_eq!(
-            select_remote_path(TransportKind::Nixl, gpu_fabric, true, false, true),
+            select_remote_path(
+                TransportKind::Nixl,
+                Transports::Selected,
+                gpu_fabric,
+                true,
+                false,
+                true,
+            ),
             RemotePath::Read
         );
+
+        // Explicit `Transports::Rdma` forbids NVLink fabric bypass on fabric-capable GPUs in both
+        // calibration requirements and runtime path selection so READs cross the RDMA adapter.
+        let multi_rdma = ::storage::ServerSettings {
+            peer_hosts: 1,
+            nixl_transports: Transports::Rdma,
+            ..::storage::ServerSettings::default()
+        };
+        assert_eq!(
+            required_remote_paths(&multi_rdma, gpu_fabric),
+            vec![RemotePath::Read]
+        );
+        assert_eq!(
+            select_remote_path(
+                TransportKind::Nixl,
+                Transports::Rdma,
+                gpu_fabric,
+                true,
+                true,
+                true,
+            ),
+            RemotePath::Read
+        );
+
         // Host without GPUs never enables fabric even if `fabric` flag is set.
         assert_eq!(
             required_remote_paths(&multi_nixl, no_gpu),
             vec![RemotePath::Read]
         );
         assert_eq!(
-            select_remote_path(TransportKind::Nixl, no_gpu, true, true, true),
+            select_remote_path(
+                TransportKind::Nixl,
+                Transports::Selected,
+                no_gpu,
+                true,
+                true,
+                true,
+            ),
             RemotePath::Read
         );
 
         // Multi-host Mooncake handoffs require `Mooncake` alongside `Read` (and `Fabric` when
-        // GPUs support fabric), and Mooncake copies select `Mooncake` even when a fabric handle
-        // exists on the source.
+        // GPUs support fabric under `Transports::Selected`), and Mooncake copies select `Mooncake`
+        // even when a fabric handle exists on the source.
         let multi_mooncake = ::storage::ServerSettings {
             peer_hosts: 2,
             handoff_transports: vec![TransportKind::Mooncake],
@@ -1087,7 +1144,14 @@ mod tests {
             vec![RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric]
         );
         assert_eq!(
-            select_remote_path(TransportKind::Mooncake, gpu_fabric, true, true, true),
+            select_remote_path(
+                TransportKind::Mooncake,
+                Transports::Selected,
+                gpu_fabric,
+                true,
+                true,
+                true,
+            ),
             RemotePath::Mooncake
         );
     }

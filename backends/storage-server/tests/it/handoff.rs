@@ -1,9 +1,9 @@
 //! Handoffs between replicas whose KV pages lie in GPU storage: the decode replica's import fills
 //! blocks of its own from the pages the prefill replica lent, resharded by head range from the
 //! prefill rank, which holds both heads, into the two decode ranks, which hold one each. A read
-//! runs on the decode host's Transfer Server and a push on the lender's: device to device on one
-//! host, and through NIXL or Mooncake Transfer Engine from or into another server's GPU
-//! storage.
+//! runs on the decode host's Transfer Server: device to device on one host, and through NIXL
+//! (or NVLink fabric when the host's GPUs support it) or Mooncake Transfer Engine from another
+//! server's GPU storage.
 
 #[cfg(test)]
 pub(crate) mod device {
@@ -41,10 +41,18 @@ pub(crate) mod device {
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init();
+        let nixl = crossing.contains(&Transport::Nixl);
+        // Match production `Calibration::required`: when NIXL transfers run under the default
+        // `Transports::Selected` policy on fabric-capable GPUs, calibrate `--fabric` alongside
+        // `--reads` so every path `select_remote_path` can pick is measured upfront.
+        let fabric = nixl
+            && storage_server::transfer::RemoteHardware::detect()
+                .unwrap()
+                .fabric_enabled();
         let paths = Paths {
             gpus: true,
-            reads: crossing.contains(&Transport::Nixl),
-            fabric: false,
+            reads: nixl,
+            fabric,
             mooncake: crossing.contains(&Transport::Mooncake),
         };
         let settings = ::storage::Settings {
