@@ -18,13 +18,13 @@
 //! | `Serving` | `Drain` | `Draining` | — |
 //! | `Draining` | `Drain` | `Draining`, the drain in flight responds | — |
 //! | `Draining` | every scheduler drained | `Parked` | `Drained` |
-//! | `Draining` | `Promote` | `Draining`, then `Serving` once parked | `Drained`, `Serving` |
+//! | `Draining` | `Promote` | `Serving`, once admission opens immediately (cancelling the drain); a kept grow applies | `Serving` |
 //! | `Parked` | `Drain` | `Parked` | `Drained` at once |
 //! | `Starting`, `Stopped`, `Failed` | `Drain`, `Promote` | unchanged | `Fault` |
 //! | `Serving` | `Grow`, a promotion's `grow` | unchanged; the regions grow now | — |
 //! | `Starting`, `Parked`, `Draining` | `Grow`, a promotion's `grow` | unchanged; the grow is kept | — |
 //! | `Starting` | the start ended | `Parked`, a kept grow kept; or `Serving`, a kept grow applying | as above |
-//! | `Draining` | every scheduler drained | `Serving` again on a promotion, a kept grow applying; `Parked` otherwise, a kept grow dropped | `Drained` |
+//! | `Draining` | every scheduler drained | `Parked`, a kept grow dropped | `Drained` |
 //! | any | shutdown | `Stopped` | — |
 //! | any | a process-fatal failure | `Failed` | the failure's own |
 //!
@@ -80,11 +80,9 @@ pub(crate) enum Lifecycle {
     /// It admits and executes requests.
     Serving,
     /// It admits nothing more, and steps its requests in flight until each ends by itself or the
-    /// drain's deadline ends it as migratable; parked once every scheduler drained.
-    Draining {
-        /// A `Promote` arrived meanwhile: the engine serves again once it is parked.
-        serves_again: bool,
-    },
+    /// drain's deadline ends it as migratable; parked once every scheduler drained, or returned
+    /// immediately to `Serving` if a rollback `Promote` cancels the drain.
+    Draining,
     /// It was shut down.
     Stopped,
     /// It failed and serves nothing more.
@@ -115,7 +113,7 @@ impl Lifecycle {
             Self::Starting => EngineState::Starting,
             Self::Parked => EngineState::Parked,
             Self::Serving => EngineState::Serving,
-            Self::Draining { .. } => EngineState::Draining,
+            Self::Draining => EngineState::Draining,
             Self::Stopped => EngineState::Stopped,
             Self::Failed => EngineState::Failed,
         }
@@ -127,7 +125,7 @@ impl Lifecycle {
             Self::Serving => None,
             Self::Starting => Some("the engine is starting and serves nothing yet"),
             Self::Parked => Some("the engine is parked and serves nothing"),
-            Self::Draining { .. } => Some("the engine is draining and admits nothing"),
+            Self::Draining => Some("the engine is draining and admits nothing"),
             Self::Stopped | Self::Failed => Some("the engine serves nothing more"),
         }
     }
@@ -136,7 +134,7 @@ impl Lifecycle {
     /// `None` when it may run. A `Resume` ends a scheduler's drain in flight as well as its pause,
     /// so none starts while the engine drains.
     pub(crate) fn boundary_refusal(self) -> Option<&'static str> {
-        matches!(self, Self::Draining { .. }).then_some(
+        matches!(self, Self::Draining).then_some(
             "the engine drains, and a pause of its schedulers would end the drain: the operation \
              runs once the engine is drained",
         )
@@ -148,7 +146,7 @@ impl Lifecycle {
             Self::Starting => "starting",
             Self::Parked => "parked",
             Self::Serving => "serving",
-            Self::Draining { .. } => "draining",
+            Self::Draining => "draining",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
         }
@@ -171,18 +169,10 @@ pub(crate) fn started(parked: bool) -> Lifecycle {
 pub(crate) fn drain(lifecycle: &mut Lifecycle, epoch: u64) -> Result<bool, Report> {
     match *lifecycle {
         Lifecycle::Serving => {
-            *lifecycle = Lifecycle::Draining {
-                serves_again: false,
-            };
+            *lifecycle = Lifecycle::Draining;
             Ok(true)
         }
-        // A promotion that arrived before is overtaken: the drain asked for last stands.
-        Lifecycle::Draining { .. } => {
-            *lifecycle = Lifecycle::Draining {
-                serves_again: false,
-            };
-            Ok(false)
-        }
+        Lifecycle::Draining => Ok(false),
         Lifecycle::Parked => Err(drained_report(epoch)),
         state @ (Lifecycle::Starting | Lifecycle::Stopped | Lifecycle::Failed) => Err(fault(
             proto::process::FaultKind::Drain,
@@ -192,16 +182,11 @@ pub(crate) fn drain(lifecycle: &mut Lifecycle, epoch: u64) -> Result<bool, Repor
     }
 }
 
-/// Every scheduler drained: the engine is parked. Returns whether a promotion that arrived
-/// meanwhile makes it serve again now. A grow `kept` during the drain applies only then: an
-/// engine that stays parked gave its memory to the epoch that serves, and drops it.
-pub(crate) fn drained(lifecycle: &mut Lifecycle, kept: &mut bool) -> bool {
-    let serves_again = matches!(lifecycle, Lifecycle::Draining { serves_again: true });
+/// Every scheduler drained: the engine is parked and any grow `kept` during the drain is dropped,
+/// because the memory the drain gave back now belongs to the serving epoch.
+pub(crate) fn drained(lifecycle: &mut Lifecycle, kept: &mut bool) {
     *lifecycle = Lifecycle::Parked;
-    if !serves_again {
-        *kept = false;
-    }
-    serves_again
+    *kept = false;
 }
 
 /// `Grow`, or a promotion's `grow`: `true` when the control thread
@@ -209,13 +194,13 @@ pub(crate) fn drained(lifecycle: &mut Lifecycle, kept: &mut bool) -> bool {
 /// starts, whose session and regions do not exist yet, while it is parked, whose regions keep
 /// what the buffer pool holds until its promotion resizes them (`epoch::promote`; a target of the
 /// serving epoch's layout shares them with the serving engine), and while it drains, whose
-/// regions shrink; it applies once a promotion makes the engine serve, one that overtook a drain
+/// regions shrink; it applies once a promotion makes the engine serve, one that cancelled a drain
 /// included, and a drain that parks the engine drops it ([`drained`]). A stopped or failed
 /// engine grows nothing.
 pub(crate) fn grow(lifecycle: Lifecycle, kept: &mut bool) -> bool {
     match lifecycle {
         Lifecycle::Serving => true,
-        Lifecycle::Starting | Lifecycle::Parked | Lifecycle::Draining { .. } => {
+        Lifecycle::Starting | Lifecycle::Parked | Lifecycle::Draining => {
             *kept = true;
             false
         }
@@ -223,22 +208,18 @@ pub(crate) fn grow(lifecycle: Lifecycle, kept: &mut bool) -> bool {
     }
 }
 
-/// `Promote`: `Ok(true)` when the control thread opens admission now (the engine is parked),
-/// `Ok(false)` when it does so once a drain in flight parked it, and the report that responds to it at
+/// `Promote`: `Ok(true)` when the control thread opens admission immediately (whether the engine
+/// is parked or still draining — aligning with `Convergence.tla` so rollback promotions cancel an
+/// in-flight or stuck drain without waiting for `Drained`), and the report that responds to it at
 /// once otherwise: `serving`, the acknowledgement of an engine that serves already, or a refusal.
 pub(crate) fn promote(lifecycle: &mut Lifecycle, serving: Report) -> Result<bool, Report> {
     match *lifecycle {
-        Lifecycle::Parked => Ok(true),
+        Lifecycle::Parked | Lifecycle::Draining => Ok(true),
         Lifecycle::Serving => Err(serving),
-        // A promotion cannot overtake the requests that are still ending.
-        Lifecycle::Draining { .. } => {
-            *lifecycle = Lifecycle::Draining { serves_again: true };
-            Ok(false)
-        }
         state @ (Lifecycle::Starting | Lifecycle::Stopped | Lifecycle::Failed) => Err(fault(
             proto::process::FaultKind::Promote,
             format!(
-                "an engine that is {} cannot be promoted: only a parked engine is",
+                "an engine that is {} cannot be promoted: only a parked or draining engine is",
                 state.name()
             ),
             None,
@@ -606,19 +587,14 @@ mod tests {
         for refusing in [
             Lifecycle::Starting,
             Lifecycle::Parked,
-            Lifecycle::Draining {
-                serves_again: false,
-            },
+            Lifecycle::Draining,
             Lifecycle::Stopped,
             Lifecycle::Failed,
         ] {
             assert!(refusing.refusal().is_some(), "{refusing:?} admitted");
         }
         assert_eq!(Lifecycle::Starting.state(), EngineState::Starting);
-        assert_eq!(
-            Lifecycle::Draining { serves_again: true }.state(),
-            EngineState::Draining
-        );
+        assert_eq!(Lifecycle::Draining.state(), EngineState::Draining);
         assert_eq!(Lifecycle::Stopped.state(), EngineState::Stopped);
         assert_eq!(Lifecycle::Failed.state(), EngineState::Failed);
     }
@@ -630,7 +606,7 @@ mod tests {
         assert_eq!(lifecycle.state(), EngineState::Draining);
         assert!(lifecycle.refusal().is_some());
 
-        assert!(!drained(&mut lifecycle, &mut false));
+        drained(&mut lifecycle, &mut false);
         assert_eq!(lifecycle, Lifecycle::Parked);
     }
 
@@ -639,12 +615,7 @@ mod tests {
         let mut lifecycle = Lifecycle::Serving;
         assert_eq!(drain(&mut lifecycle, 4), Ok(true));
         assert_eq!(drain(&mut lifecycle, 4), Ok(false));
-        assert_eq!(
-            lifecycle,
-            Lifecycle::Draining {
-                serves_again: false
-            }
-        );
+        assert_eq!(lifecycle, Lifecycle::Draining);
     }
 
     #[test]
@@ -682,23 +653,12 @@ mod tests {
     }
 
     #[test]
-    fn a_promotion_that_overtakes_a_drain_takes_effect_once_parked() {
+    fn a_promotion_during_a_drain_opens_admission_immediately() {
         let mut lifecycle = Lifecycle::Serving;
         assert_eq!(drain(&mut lifecycle, 4), Ok(true));
-        assert_eq!(promote(&mut lifecycle, serving(LAUNCH, 1)), Ok(false));
-        assert_eq!(lifecycle.state(), EngineState::Draining);
-
-        assert!(drained(&mut lifecycle, &mut false));
-        assert_eq!(lifecycle, Lifecycle::Parked);
-    }
-
-    #[test]
-    fn a_drain_after_a_promotion_overtook_one_keeps_the_engine_parked() {
-        let mut lifecycle = Lifecycle::Serving;
-        assert_eq!(drain(&mut lifecycle, 4), Ok(true));
-        assert_eq!(promote(&mut lifecycle, serving(LAUNCH, 1)), Ok(false));
-        assert_eq!(drain(&mut lifecycle, 4), Ok(false));
-        assert!(!drained(&mut lifecycle, &mut false));
+        assert_eq!(promote(&mut lifecycle, serving(LAUNCH, 1)), Ok(true));
+        // Still Draining until the control thread's `opened()` completes and moves it to Serving.
+        assert_eq!(lifecycle, Lifecycle::Draining);
     }
 
     #[test]
@@ -726,19 +686,15 @@ mod tests {
     }
 
     #[test]
-    fn a_promotion_that_overtakes_a_drain_grows_once_the_engine_serves_again() {
+    fn a_promotion_that_cancels_a_drain_keeps_its_grow_until_opened() {
         let mut lifecycle = Lifecycle::Serving;
         let mut kept = false;
         assert_eq!(drain(&mut lifecycle, 4), Ok(true));
 
-        // The promotion's grow, and a grow the other epoch's release sends meanwhile, wait for
-        // the drain: its regions still shrink.
-        assert_eq!(promote(&mut lifecycle, serving(LAUNCH, 1)), Ok(false));
+        // Promote requests immediate admission opening; its grow is kept until `opened()` moves
+        // the lifecycle to `Serving` and applies `grow_kept()`.
+        assert_eq!(promote(&mut lifecycle, serving(LAUNCH, 1)), Ok(true));
         assert!(!grow(lifecycle, &mut kept));
-        assert!(kept);
-
-        // Drained and promoted, the engine serves again, and the kept grow applies.
-        assert!(drained(&mut lifecycle, &mut kept));
         assert!(kept);
     }
 
@@ -750,7 +706,7 @@ mod tests {
         assert!(!grow(lifecycle, &mut kept));
 
         // No promotion: the memory the drain gave back is the serving epoch's.
-        assert!(!drained(&mut lifecycle, &mut kept));
+        drained(&mut lifecycle, &mut kept);
         assert!(!kept);
     }
 
@@ -825,9 +781,7 @@ mod tests {
         for lifecycle in [
             Lifecycle::Starting,
             Lifecycle::Parked,
-            Lifecycle::Draining {
-                serves_again: false,
-            },
+            Lifecycle::Draining,
             Lifecycle::Stopped,
             Lifecycle::Failed,
         ] {
@@ -949,9 +903,7 @@ mod tests {
         // Another generation than the one prepared.
         assert!(switch(Lifecycle::Serving, &mut update, 3).is_err());
         // A drained engine reaches no batch boundary.
-        let draining = Lifecycle::Draining {
-            serves_again: false,
-        };
+        let draining = Lifecycle::Draining;
         assert!(switch(draining, &mut update, 2).is_err());
         assert_eq!(update, Update::Prepared(2));
 
@@ -1032,9 +984,7 @@ mod tests {
 
     #[test]
     fn a_draining_engine_keeps_its_trial_until_it_is_drained() {
-        let draining = Lifecycle::Draining {
-            serves_again: false,
-        };
+        let draining = Lifecycle::Draining;
         assert!(draining.boundary_refusal().is_some());
         for state in [Lifecycle::Serving, Lifecycle::Parked] {
             assert_eq!(state.boundary_refusal(), None, "{state:?}");

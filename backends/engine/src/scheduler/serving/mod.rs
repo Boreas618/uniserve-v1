@@ -1526,6 +1526,9 @@ impl Scheduler {
                     );
                 }
             }
+            if !self.handoff.pending_returns.is_empty() {
+                self.flush_pending_returns();
+            }
         }
     }
 
@@ -1898,13 +1901,24 @@ impl Scheduler {
                         drain = lend.drains(),
                         "a handoff's lend stands"
                     );
-                    // A drain's reply waits until the pool tells that this lend ended.
-                    if lend.drains()
-                        && let Some(drain) = self.lifecycle.draining.as_mut()
-                    {
-                        drain.lent.insert(*owner, id);
-                    }
+                    // A drain's reply waits until the pool tells that this lend ended. If a
+                    // rollback `Resume` already cancelled the drain while this `Request::Lend` was
+                    // in flight, immediately return it so its pages and `handoffs.lends` entry
+                    // never leak under `kv_cache_config.lease == None`.
+                    let cancelled_drain_lend = if lend.drains() {
+                        if let Some(drain) = self.lifecycle.draining.as_mut() {
+                            drain.lent.insert(*owner, id);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     self.pair.lent(*owner);
+                    if cancelled_drain_lend {
+                        self.return_own_lend(*owner);
+                    }
                     self.take(lend.taken());
                     self.perform();
                     if self.handoff.lending.is_empty() && self.serving.drained() {
@@ -1958,8 +1972,8 @@ impl Scheduler {
                                 }
                             }
                         }
-                        Completion::Shortage { .. } => {
-                            self.import_short(*owner);
+                        Completion::Shortage { rollback_pages, .. } => {
+                            self.import_short(*owner, !rollback_pages.is_empty());
                         }
                         Completion::Failed | Completion::Refused { .. } => {
                             if let Some(pending) = self.handoff.imports.remove(owner)
@@ -1982,12 +1996,34 @@ impl Scheduler {
                         }
                         _ => {}
                     },
+                    Some(ImportPhase::Returning { .. }) => {
+                        if let Some(pending) = self.handoff.imports.remove(owner)
+                            && let ImportPhase::Returning { token } = pending.phase
+                        {
+                            if let Some(token) = token {
+                                self.count_import(None);
+                                self.release_adopted(*owner);
+                                self.take(token.failed());
+                                self.perform();
+                                self.wake_short_imports();
+                                if !self.serving.has_pending_imports() {
+                                    self.admit();
+                                }
+                            } else {
+                                self.exec.detaching.insert(*owner, pending.home);
+                                self.pair.submit(runtime::Request::Detach {
+                                    owner: *owner,
+                                    after: Vec::new(),
+                                });
+                            }
+                        }
+                    }
                     Some(ImportPhase::Moving { .. }) => match completion {
                         Completion::Imported { .. } => {
                             self.move_imported(*owner);
                         }
-                        Completion::Shortage { .. } => {
-                            self.import_short(*owner);
+                        Completion::Shortage { rollback_pages, .. } => {
+                            self.import_short(*owner, !rollback_pages.is_empty());
                         }
                         Completion::Failed | Completion::Refused { .. } => {
                             self.move_failed(*owner);

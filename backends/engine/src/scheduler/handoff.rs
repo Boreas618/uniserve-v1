@@ -198,6 +198,11 @@ pub(in crate::scheduler) struct ImportTransfer {
     pub(super) shortage_wait: bool,
     /// Exact byte needs per target arena (`group.regions(class)[0]`, never `joint_usage`).
     pub(super) needs: HashMap<u32, u64>,
+    /// Available bytes (`capacity - held`) per target arena captured at `Request::Import`
+    /// submission so `import_short` only fast-retries when `Completion::Shortage { rollback_pages }`
+    /// strictly increased net room (e.g. reclaiming unheld `imported_sources`), preventing
+    /// livelock when rollback merely undoes this attempt's own tentative pages.
+    pub(super) submitted_avail: Vec<(u32, u64)>,
 }
 
 /// Lifecycle stage of an intra-engine group migration (`Migrate`).
@@ -285,6 +290,15 @@ pub(in crate::scheduler) enum ImportPhase {
     Handoff {
         token: hlse_core::serving::Import,
         transfer: ImportTransfer,
+    },
+    /// Zero-page `Request::Import { tables: Vec::new(), follow: false }` in flight solely to
+    /// return a lender's standing lend:
+    /// - `token: Some(...)`: unsubmitted `Handoff` import cancelled/expired/unfit (borrower owner
+    ///   stays owned by `Serving` until `token.failed()` detaches it);
+    /// - `token: None`: transient zero-page owner attached by `return_unattached_lend` /
+    ///   `return_own_lend` (detached automatically upon completion to release its slot).
+    Returning {
+        token: Option<hlse_core::serving::Import>,
     },
     /// Intra-engine group migration (`Output::Migrate`) moving a request from `from_home` to
     /// `home`.
@@ -578,6 +592,10 @@ pub(super) struct HandoffState {
     /// cross-layout prefix seeding, in-place adoption, cross-replica handoffs, and intra-engine
     /// group moves.
     pub(super) imports: HashMap<OwnerId, PendingImport>,
+    /// Standing lends from pre-attach rejected/cancelled requests waiting for a free worker-group
+    /// slot so a transient zero-page `Attach` + `Import { tables: [] }` + `Detach` can return them
+    /// without ever overbooking `group.slots`.
+    pub(super) pending_returns: std::collections::VecDeque<proto::request::Lend>,
     /// Deadline after `Resume` to release unconsumed pre-copy holders.
     pub(super) holders_until: Option<Instant>,
     /// Positions already held by a continuation's owner before `Import` (pre-copy + in-place).
@@ -609,6 +627,7 @@ impl HandoffState {
             migrations: HashMap::new(),
             lending: HashMap::new(),
             imports: HashMap::new(),
+            pending_returns: std::collections::VecDeque::new(),
             holders_until: None,
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),

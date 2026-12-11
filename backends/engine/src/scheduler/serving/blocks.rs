@@ -1407,6 +1407,7 @@ impl Scheduler {
                         submitted_at: None,
                         shortage_wait: false,
                         needs,
+                        submitted_avail: Vec::new(),
                     },
                 },
             },
@@ -1521,6 +1522,236 @@ impl Scheduler {
         self.perform();
     }
 
+    /// Whether `input` is a cross-epoch drain continuation carrying a standing lend (as opposed to
+    /// a same-epoch P/D `MigrationCause::Handoff` whose `resume.epoch == self.policy.epoch`). Only
+    /// cross-epoch drain continuations should trigger `Output::DrainFailed` (`FaultKind::Drain`)
+    /// so an oversized same-epoch P/D client request never rolls back an unrelated `Stage::Trial`.
+    pub(super) fn is_cross_epoch_handoff(&self, input: &proto::request::GenerationRequest) -> bool {
+        input.lend.is_some()
+            && input
+                .cache
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.epoch != self.policy.epoch)
+    }
+
+    /// Whether request `req_id` is currently tracked as a cross-epoch drain continuation.
+    fn is_cross_epoch_request(&self, req_id: RequestId) -> bool {
+        self.requests
+            .get(&req_id)
+            .is_some_and(|entry| self.is_cross_epoch_handoff(&entry.input))
+    }
+
+    /// Normalizes a `proto::request::Lend` into a storage runtime `Lender` (`endpoint: None` when
+    /// it names this scheduler's own Storage Server).
+    fn runtime_lender(&self, lend: &proto::request::Lend) -> runtime::Lender {
+        let endpoint = lend
+            .endpoint
+            .clone()
+            .filter(|at| Some(at) != self.policy.config.storage.as_ref());
+        runtime::Lender {
+            endpoint,
+            session: lend.session,
+            owner: OwnerId(lend.owner),
+        }
+    }
+
+    /// Explicitly returns a standing lend on THIS scheduler's own session by reusing
+    /// [`Self::return_unattached_lend`] with a fresh transient (`moving == false`) owner so
+    /// `BufferPool::import` passes `settled(client, owner)` and executes `give_back` to release
+    /// both `handoffs.lends` and the lent owner's GPU KV pages under `kv_cache_config.lease == None`.
+    pub(in crate::scheduler) fn return_own_lend(&mut self, lent_owner: OwnerId) {
+        self.return_unattached_lend(&proto::request::Lend {
+            endpoint: None,
+            session: self.handoff.session,
+            owner: lent_owner.0,
+            tokens: 0,
+            stored: 0,
+            root: None,
+        });
+    }
+
+    /// Explicitly returns a standing lend carried by a request that was rejected or cancelled
+    /// before ever attaching a borrower owner (`admit.rs::arrive`, `exceeds_capacity`, schedule
+    /// rejection, waiting `cancel`, or `end_waiting`), or a standing drain lend cancelled by
+    /// `Scheduler::resume()`. Queues the lend and drains via [`Self::flush_pending_returns`]
+    /// whenever a worker group has a free slot (`group_slot_demand < mapped_slots`), ensuring zero
+    /// slot overbooking and zero leaked lends (same-host `give_back` or cross-host `Request::Return`).
+    pub(in crate::scheduler) fn return_unattached_lend(&mut self, lend: &proto::request::Lend) {
+        self.handoff.pending_returns.push_back(lend.clone());
+        self.flush_pending_returns();
+    }
+
+    /// Launches transient zero-page `Attach` + `Import { tables: [] }` + `Detach` return cycles
+    /// for queued lends while any worker group holds a free slot beyond `group_slot_demand`.
+    pub(in crate::scheduler) fn flush_pending_returns(&mut self) {
+        while let Some(home) = (0..self.groups.len())
+            .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].mapped_slots)
+        {
+            let Some(lend) = self.handoff.pending_returns.pop_front() else {
+                break;
+            };
+            let group = self.groups[home].id();
+            self.groups[home].held = self.groups[home].held.saturating_add(1);
+            let owner = self.alloc_owner();
+            let lender = self.runtime_lender(&lend);
+            let transport = self
+                .handoff
+                .transports
+                .first()
+                .copied()
+                .unwrap_or(runtime::TransportCode(0));
+            self.pair.submit(runtime::Request::Attach { owner, group });
+            self.pair.submit(runtime::Request::Import {
+                owner,
+                tables: Vec::new(),
+                lender,
+                follow: false,
+                transport,
+                trace: 0,
+            });
+            self.handoff.imports.insert(
+                owner,
+                PendingImport {
+                    owner,
+                    home,
+                    lender: Some((lend.session, OwnerId(lend.owner))),
+                    held: BlockRanges::default(),
+                    phase: ImportPhase::Returning { token: None },
+                },
+            );
+        }
+    }
+
+    /// Returns a lender's standing lend through a zero-page `Request::Import { tables: Vec::new(),
+    /// follow: false }` before failing `token` in `Serving`, so a cancelled, expired, or
+    /// unrecoverable handoff never strands the lender waiting on a lease timeout (especially when
+    /// `kv_cache_config.lease` is unset).
+    fn return_failed_handoff(
+        &mut self,
+        owner: OwnerId,
+        home: usize,
+        lender: Option<(u32, OwnerId)>,
+        token: hlse_core::serving::Import,
+        request: runtime::Request,
+    ) {
+        if let runtime::Request::Import {
+            owner: rpc_owner,
+            lender: rpc_lender,
+            transport,
+            trace,
+            ..
+        } = request
+        {
+            self.pair.submit(runtime::Request::Import {
+                owner: rpc_owner,
+                tables: Vec::new(),
+                lender: rpc_lender,
+                follow: false,
+                transport,
+                trace,
+            });
+            self.handoff.imports.insert(
+                owner,
+                PendingImport {
+                    owner,
+                    home,
+                    lender,
+                    held: BlockRanges::default(),
+                    phase: ImportPhase::Returning { token: Some(token) },
+                },
+            );
+        } else {
+            self.count_import(None);
+            self.release_adopted(owner);
+            self.take(token.failed());
+            self.perform();
+        }
+    }
+
+    /// Returns `true` when an unsubmitted handoff import on group `index` with byte `needs` can
+    /// never fit even after all available arena growth, dual-arena expansion, eviction, and
+    /// follower abandonment have been exhausted.
+    fn import_cannot_fit_settled(
+        &self,
+        index: usize,
+        needs: &HashMap<u32, u64>,
+        in_flight: &HashMap<u32, u64>,
+        pool_rejected: bool,
+    ) -> bool {
+        if needs.is_empty()
+            || self.below_reach(index)
+            || needs.keys().any(|&arena| {
+                self.resizing(arena)
+                    || self.arenas.is_expanding(arena)
+                    || self
+                        .dual_pair(arena)
+                        .is_some_and(|(rw, ro)| self.resizing(rw) || self.resizing(ro))
+            })
+        {
+            return false;
+        }
+        if !pool_rejected {
+            let fits_now = needs.iter().all(|(&arena, &need)| {
+                let (held, capacity) = self.allocator.usage(arena);
+                let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+                need <= capacity.saturating_sub(held).saturating_sub(reserved)
+            });
+            if fits_now {
+                return false;
+            }
+        }
+        // (a) Single import exceeds total mapped capacity of an arena that cannot expand further:
+        // even draining every running request and cached block on the engine can never fit it.
+        let exceeds_total_capacity = needs.iter().any(|(&arena, &need)| {
+            let (_, capacity) = self.allocator.usage(arena);
+            if need <= capacity {
+                return false;
+            }
+            if let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == rw
+            {
+                self.free_pool_bytes(rw, ro) == 0 && self.allocator.bytes(ro) <= self.part(ro)
+            } else {
+                true
+            }
+        });
+        if exceeds_total_capacity {
+            return true;
+        }
+        // (b) Arena is at steady state with zero in-flight imports, zero pending evictions,
+        // stores, detaches (e.g. just-abandoned followers or preempted requests whose
+        // `Completion::Freed` is still in flight), or pool moves, zero speculative followers on
+        // `index`, and zero running/in-flight requests anywhere on this scheduler that could
+        // release held pages.
+        let zero_in_flight = needs
+            .keys()
+            .all(|arena| in_flight.get(arena).copied().unwrap_or(0) == 0);
+        let no_followers = !self
+            .handoff
+            .imports
+            .values()
+            .any(|pending| pending.home == index && pending.is_following());
+        let no_other_active = self.serving.held().into_iter().all(|(id, _)| {
+            self.handoff.imports.values().any(|pending| {
+                matches!(pending.phase, ImportPhase::Handoff { .. })
+                    && pending.transfer_request_id() == Some(id)
+            })
+        });
+        zero_in_flight
+            && self.exec.detaching.is_empty()
+            && !self.pair.has_moves()
+            && !self.pair.evicting()
+            && self.blocks.evicts.pending_evicts.is_empty()
+            && self.tier.storing.is_empty()
+            && no_followers
+            && no_other_active
+            && self
+                .groups
+                .iter()
+                .all(|group| group.in_flight == 0 && group.queued.is_empty())
+    }
+
     /// Submits pending room-gated imports (both cross-replica `Handoff` imports in
     /// `Serving::pending_import_order()` and intra-engine `Moving` imports ordered most-progressed
     /// first) whose target arenas hold their pages now, subtracting already-submitted in-flight
@@ -1562,10 +1793,14 @@ impl Scheduler {
         let mut dropped_handoff = !cancelled_handoffs.is_empty();
         for (_, owner) in cancelled_handoffs {
             if let Some(pending) = self.handoff.imports.remove(&owner) {
-                if let ImportPhase::Handoff { token, .. } = pending.phase {
-                    self.release_adopted(owner);
-                    self.take(token.failed());
-                    self.perform();
+                if let ImportPhase::Handoff { token, transfer } = pending.phase {
+                    self.return_failed_handoff(
+                        owner,
+                        pending.home,
+                        pending.lender,
+                        token,
+                        transfer.request,
+                    );
                 } else {
                     self.handoff.imports.insert(owner, pending);
                 }
@@ -1627,10 +1862,13 @@ impl Scheduler {
                         "an import waited past the lend lease for room: the request computes its \
                          prompt here"
                     );
-                    self.count_import(None);
-                    self.release_adopted(owner);
-                    self.take(token.failed());
-                    self.perform();
+                    self.return_failed_handoff(
+                        owner,
+                        pending.home,
+                        pending.lender,
+                        token,
+                        transfer.request,
+                    );
                 } else {
                     self.handoff.imports.insert(owner, pending);
                 }
@@ -1688,8 +1926,16 @@ impl Scheduler {
                 .map(|(owner, req_id, index, top)| (owner, req_id, index, top, true)),
         );
 
+        struct ShortHandoff {
+            owner: OwnerId,
+            request: RequestId,
+            group: usize,
+            needs: HashMap<u32, u64>,
+            pool_rejected: bool,
+        }
         let mut short_handoff_groups: Vec<usize> = Vec::new();
         let mut short_single_arena: Vec<(usize, HashMap<u32, u64>)> = Vec::new();
+        let mut short_handoffs: Vec<ShortHandoff> = Vec::new();
         for (owner, req_id, index, top, is_move) in candidates {
             let writes = if is_move {
                 self.requests
@@ -1704,8 +1950,8 @@ impl Scheduler {
                 .get(&owner)
                 .and_then(PendingImport::transfer)
                 .is_some_and(|transfer| !transfer.needs.is_empty());
-            let never = (has_needs && !self.numbered_holds(index, top, writes))
-                || self.lifecycle.draining.is_some();
+            let exceeds_numbered = has_needs && !self.numbered_holds(index, top, writes);
+            let never = exceeds_numbered || self.lifecycle.draining.is_some();
             if never {
                 if is_move {
                     tracing::warn!(
@@ -1718,16 +1964,26 @@ impl Scheduler {
                     );
                 } else {
                     if let Some(pending) = self.handoff.imports.remove(&owner) {
-                        if let ImportPhase::Handoff { token, .. } = pending.phase {
+                        if let ImportPhase::Handoff { token, transfer } = pending.phase {
+                            if exceeds_numbered && self.is_cross_epoch_request(req_id) {
+                                self.emit(super::super::types::Output::DrainFailed(format!(
+                                    "target group {index} cannot fit migrated cache for \
+                                     request {}: exceeds arena capacity",
+                                    req_id.0
+                                )));
+                            }
                             tracing::warn!(
                                 request = %token.request(),
-                                "no room will hold the pages of an import: the request computes \
-                                 its prompt here"
+                                "no room will hold the pages of an import: returning lend and \
+                                 failing import"
                             );
-                            self.count_import(None);
-                            self.release_adopted(owner);
-                            self.take(token.failed());
-                            self.perform();
+                            self.return_failed_handoff(
+                                owner,
+                                pending.home,
+                                pending.lender,
+                                token,
+                                transfer.request,
+                            );
                         } else {
                             self.handoff.imports.insert(owner, pending);
                         }
@@ -1783,13 +2039,38 @@ impl Scheduler {
                 let probe_dedup =
                     !expanded && !any_expanding && local_import && cross_repr && zero_in_flight;
                 if !probe_dedup {
-                    if !is_move && !short_handoff_groups.contains(&index) {
-                        short_handoff_groups.push(index);
+                    if !is_move {
+                        if !short_handoff_groups.contains(&index) {
+                            short_handoff_groups.push(index);
+                        }
+                        short_handoffs.push(ShortHandoff {
+                            owner,
+                            request: req_id,
+                            group: index,
+                            needs: needs.clone(),
+                            pool_rejected: false,
+                        });
                     }
                     short_single_arena.push((index, needs));
                     continue;
                 }
             }
+            let submitted_avail: Vec<(u32, u64)> = self
+                .handoff
+                .imports
+                .get(&owner)
+                .and_then(PendingImport::transfer)
+                .map(|transfer| {
+                    transfer
+                        .needs
+                        .keys()
+                        .map(|&arena| {
+                            let (held, capacity) = self.allocator.usage(arena);
+                            (arena, capacity.saturating_sub(held))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let Some(transfer) = self
                 .handoff
                 .imports
@@ -1801,6 +2082,7 @@ impl Scheduler {
             for (&arena, &bytes) in &transfer.needs {
                 *in_flight.entry(arena).or_insert(0) += bytes;
             }
+            transfer.submitted_avail = submitted_avail;
             transfer.submitted_at = Some(now);
             let rpc = transfer.request.clone();
             self.pair.submit(rpc);
@@ -1812,10 +2094,77 @@ impl Scheduler {
         // imports, because `Serving` already places the moving non-continuation on the target
         // group with zero steps in flight, which would self-preempt the moving request.
         for index in short_handoff_groups {
+            self.abandon_followers_on_group(index);
             self.yield_non_continuations_for_imports(index);
         }
         for (index, needs) in short_single_arena {
             self.reclaim_unheld_for_import(index, &needs, &in_flight, false);
+        }
+        // Also evaluate handoffs parked in `shortage_wait` after a `Completion::Shortage` now
+        // that the full completion batch (including any trailing `Completion::Freed` from
+        // `imported_sources` reclamation) has been drained.
+        let mut parked_short: Vec<ShortHandoff> = self
+            .handoff
+            .imports
+            .iter()
+            .filter_map(|(&owner, pending)| match &pending.phase {
+                ImportPhase::Handoff { token, transfer }
+                    if transfer.submitted_at.is_none()
+                        && transfer.shortage_wait
+                        && !short_handoffs.iter().any(|entry| entry.owner == owner) =>
+                {
+                    Some(ShortHandoff {
+                        owner,
+                        request: token.request(),
+                        group: pending.home,
+                        needs: transfer.needs.clone(),
+                        pool_rejected: true,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        parked_short.sort_unstable_by_key(|entry| entry.request);
+        short_handoffs.extend(parked_short);
+        for ShortHandoff {
+            owner,
+            request: req_id,
+            group: index,
+            needs,
+            pool_rejected,
+        } in short_handoffs
+        {
+            if self.import_cannot_fit_settled(index, &needs, &in_flight, pool_rejected)
+                && let Some(pending) = self.handoff.imports.remove(&owner)
+            {
+                if let ImportPhase::Handoff { token, transfer } = pending.phase {
+                    if self.is_cross_epoch_request(req_id) {
+                        let reason = format!(
+                            "target group {index} cannot fit migrated cache for request {}: \
+                             insufficient arena room after growth and reclamation",
+                            req_id.0
+                        );
+                        tracing::warn!(request = %req_id, group = index, "{reason}");
+                        self.emit(super::super::types::Output::DrainFailed(reason));
+                    } else {
+                        tracing::warn!(
+                            request = %req_id,
+                            group = index,
+                            "same-epoch handoff cannot fit in settled arena: returning lend and \
+                             failing import without FaultKind::Drain"
+                        );
+                    }
+                    self.return_failed_handoff(
+                        owner,
+                        pending.home,
+                        pending.lender,
+                        token,
+                        transfer.request,
+                    );
+                } else {
+                    self.handoff.imports.insert(owner, pending);
+                }
+            }
         }
     }
 
@@ -1947,14 +2296,18 @@ impl Scheduler {
     ///
     /// For intra-engine moves, `BufferPool` keeps the old owner lent on `Shortage`, so the old
     /// group's slot stays held until the retried import reaches a final outcome.
-    pub(super) fn import_short(&mut self, owner: OwnerId) {
+    pub(super) fn import_short(&mut self, owner: OwnerId, reclaimed_rollback: bool) {
         let info = self.handoff.imports.get_mut(&owner).and_then(|pending| {
             let index = pending.home;
-            let (is_move, req_id, needs) = match &mut pending.phase {
+            let (is_move, req_id, needs, submitted_avail) = match &mut pending.phase {
                 ImportPhase::Handoff { token, transfer } => {
                     transfer.submitted_at = None;
-                    transfer.shortage_wait = true;
-                    (false, token.request(), transfer.needs.clone())
+                    (
+                        false,
+                        token.request(),
+                        transfer.needs.clone(),
+                        std::mem::take(&mut transfer.submitted_avail),
+                    )
                 }
                 ImportPhase::Moving {
                     migrate,
@@ -1962,25 +2315,77 @@ impl Scheduler {
                     ..
                 } => {
                     transfer.submitted_at = None;
-                    transfer.shortage_wait = true;
-                    (true, migrate.request(), transfer.needs.clone())
+                    (
+                        true,
+                        migrate.request(),
+                        transfer.needs.clone(),
+                        std::mem::take(&mut transfer.submitted_avail),
+                    )
                 }
                 _ => return None,
             };
-            Some((is_move, req_id, index, needs))
+            Some((is_move, req_id, index, needs, submitted_avail))
         });
-        if let Some((is_move, req_id, index, needs)) = info {
-            // Abandon speculative streaming followers on this group FIRST so follow holders never
-            // starve real handoffs or group moves.
-            self.abandon_followers_on_group(index);
-            let in_flight = self.in_flight_import_needs();
-            self.expand_for_import_shortage(&needs, &in_flight);
+        let Some((is_move, req_id, index, needs, submitted_avail)) = info else {
+            return;
+        };
+        let in_flight = self.in_flight_import_needs();
+        // Only fast-retry on `Shortage { rollback_pages }` when rollback strictly increased net
+        // available bytes compared to when `Request::Import` was submitted (e.g. `BufferPool`
+        // reclaimed unheld `imported_sources` blocks). When `rollback_pages` merely undoes this
+        // attempt's own tentative allocations (zero net gain), park in `shortage_wait` and run
+        // relief so fragmentation/pinned-page failures can never livelock.
+        let net_room_gained = reclaimed_rollback
+            && needs.keys().any(|&arena| {
+                let (held, capacity) = self.allocator.usage(arena);
+                let avail_after = capacity.saturating_sub(held);
+                let avail_before = submitted_avail
+                    .iter()
+                    .find_map(|&(a, bytes)| (a == arena).then_some(bytes))
+                    .unwrap_or(u64::MAX);
+                avail_after > avail_before
+            });
+        let fits_now = net_room_gained
+            && needs.iter().all(|(&arena, &need)| {
+                let (held, capacity) = self.allocator.usage(arena);
+                let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+                need <= capacity.saturating_sub(held).saturating_sub(reserved)
+            });
+        if fits_now {
+            // `dispatch_completion` already applied `Completion::Shortage { rollback_pages }` via
+            // `handle_freed`, freeing enough room for an immediate retry on `submit_roomed_imports`.
+            if let Some(transfer) = self
+                .handoff
+                .imports
+                .get_mut(&owner)
+                .and_then(PendingImport::transfer_mut)
+            {
+                transfer.shortage_wait = false;
+            }
             if !is_move {
                 self.take(Input::DeferShortage { request: req_id });
-                self.yield_non_continuations_for_imports(index);
+                self.take(Input::WakeShortage { group: None });
+                self.perform();
             }
-            self.reclaim_unheld_for_import(index, &needs, &in_flight, true);
+            return;
         }
+        if let Some(transfer) = self
+            .handoff
+            .imports
+            .get_mut(&owner)
+            .and_then(PendingImport::transfer_mut)
+        {
+            transfer.shortage_wait = true;
+        }
+        // Abandon speculative streaming followers on this group FIRST so follow holders never
+        // starve real handoffs or group moves.
+        self.abandon_followers_on_group(index);
+        self.expand_for_import_shortage(&needs, &in_flight);
+        if !is_move {
+            self.take(Input::DeferShortage { request: req_id });
+            self.yield_non_continuations_for_imports(index);
+        }
+        self.reclaim_unheld_for_import(index, &needs, &in_flight, true);
     }
 
     /// The table position of the checkpoint a step of request `id` over the positions
@@ -2317,6 +2722,7 @@ impl Scheduler {
                 submitted_at: None,
                 shortage_wait: false,
                 needs,
+                submitted_avail: Vec::new(),
             });
         }
         self.submit_roomed_imports();

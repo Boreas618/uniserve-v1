@@ -124,10 +124,11 @@ impl EpochLoop {
                 self.requests.recompute = promote.recompute;
                 let serving = lifecycle::serving(self.launch.engine, self.generations.generation);
                 match lifecycle::promote(&mut self.lifecycle, serving) {
-                    // The grow is kept until the engine serves: behind the opening when it is
-                    // parked, once it serves again when it drains.
+                    // Open admission immediately whether parked or draining (cancelling any
+                    // in-flight drain without waiting for `Drained`); ignore duplicate `Promote`
+                    // while an opening is already in flight on `Lane::Serial`.
                     Ok(admits) => {
-                        if admits {
+                        if admits && !self.storage.promoting {
                             self.open_admission();
                         }
                         if promote.grow {

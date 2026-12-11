@@ -652,13 +652,21 @@ impl Scheduler {
             .as_mut()
             .filter(|drain| drain.shrink)
         {
+            let mut shrink_failed = false;
             if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
                 drain.giving.remove(pos);
             } else if let Some(pending_shrink) = drain.shrinking.as_mut()
                 && pending_shrink.contains(&arena)
-                && !drain.retry_shrink.contains(&arena)
             {
-                drain.retry_shrink.push(arena);
+                shrink_failed = true;
+                if !drain.retry_shrink.contains(&arena) {
+                    drain.retry_shrink.push(arena);
+                }
+            }
+            if shrink_failed {
+                self.emit(Output::DrainFailed(format!(
+                    "draining arena {arena} shrink to 0 refused: {cause:?}"
+                )));
             }
             self.respond_to_drain();
             self.give_back();
@@ -677,6 +685,7 @@ impl Scheduler {
             .max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
+        let mut slots_grew = false;
         for group in &mut self.groups {
             if self
                 .arenas
@@ -686,8 +695,15 @@ impl Scheduler {
                 .map(u32::from)
                 == Some(arena)
             {
-                group.mapped_slots = units.min(group.capacity.slots);
+                let next = units.min(group.capacity.slots);
+                if next > group.mapped_slots {
+                    slots_grew = true;
+                }
+                group.mapped_slots = next;
             }
+        }
+        if slots_grew && !self.handoff.pending_returns.is_empty() {
+            self.flush_pending_returns();
         }
         let pending = self
             .arenas

@@ -477,6 +477,9 @@ impl Scheduler {
                     completion_tokens: entry.input.generated_token_ids.len(),
                 };
                 if !entry.delivery.warm_up {
+                    if let Some(lend) = &entry.input.lend {
+                        self.return_unattached_lend(lend);
+                    }
                     self.send_unheld(id, event);
                 }
             }

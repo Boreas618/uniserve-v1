@@ -1073,3 +1073,122 @@ fn cross_replica_pd_import_commits_multiple_full_blocks_and_cross_representation
     );
     assert_continued_on_replica(&dst, id2, prefilled_b, &batches2);
 }
+
+/// When `Resume` cancels a shrinking lending drain with `kv_cache_config.lease == None` (the
+/// production default where lends live until explicitly returned), the scheduler must actively
+/// return every standing drain lend through the real `BufferPool` using a fresh transient
+/// (`moving == false`) owner rather than reusing the lent (`moving == true`) owner—which
+/// `BufferPool::import`'s `settled()` guard rejects with `Cause::Owner`. Once returned, the lend
+/// is released in `BufferPool`, fresh requests continue cleanly, and a subsequent shrinking drain
+/// can reclaim all arena pages back to zero with zero leaked lends.
+#[test]
+fn resume_cancelling_drain_with_no_lease_returns_standing_lend_in_real_buffer_pool() {
+    let mut harness = Deployment::tokens().kv_units(8).no_lease().build();
+
+    let crossing = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(crossing).len() >= 2);
+
+    let replied = harness.drain_lending(harness.now());
+    harness.run_until(50, |harness| harness.terminal(crossing).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(crossing)
+    else {
+        panic!("expected drain lend: {:?}", harness.events(crossing));
+    };
+
+    // With `lease == None`, advancing the clock does not expire the standing lend and the drain
+    // stays open until the lend is returned or cancelled by `Resume`.
+    for _ in 0..20 {
+        harness.advance(Duration::from_secs(60));
+        harness.step();
+    }
+    assert!(
+        replied.try_recv().is_err(),
+        "drain must not reply while an unbounded-lease lend stands"
+    );
+
+    let before_resume = harness.taken().len();
+    let responses_before = harness.responses().len();
+    harness.apply(Message::Resume);
+    harness.settle(40);
+
+    let after_resume = &harness.taken()[before_resume..];
+    let lent_owner = OwnerId(lend.owner);
+    let transient = after_resume
+        .iter()
+        .find_map(|req| match req {
+            Request::Import {
+                owner,
+                lender,
+                tables,
+                follow: false,
+                ..
+            } if lender.session == lend.session
+                && lender.owner == lent_owner
+                && tables.is_empty() =>
+            {
+                Some(*owner)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("Resume must submit a zero-page give-back Import for standing drain lend: {after_resume:?}")
+        });
+    assert_ne!(
+        transient, lent_owner,
+        "give-back Import must use a fresh settled transient owner, not the lent moving owner"
+    );
+    assert!(
+        after_resume
+            .iter()
+            .any(|req| matches!(req, Request::Attach { owner, .. } if *owner == transient)),
+        "transient return owner must be attached before Import: {after_resume:?}"
+    );
+    assert!(
+        after_resume
+            .iter()
+            .any(|req| matches!(req, Request::Detach { owner, .. } if *owner == transient)),
+        "transient return owner must be detached after Import: {after_resume:?}"
+    );
+
+    let new_responses = &harness.responses()[responses_before..];
+    assert!(
+        new_responses.iter().any(|(req, comp)| matches!(
+            (req, comp),
+            (
+                Request::Import { owner, lender, tables, follow: false, .. },
+                Completion::Imported { .. },
+            ) if *owner == transient
+                && lender.session == lend.session
+                && lender.owner == lent_owner
+                && tables.is_empty()
+        )),
+        "real BufferPool must accept the transient zero-page Import (not reject with Cause::Owner): {new_responses:?}"
+    );
+    assert!(
+        !harness.pool.give_back(lend.session, lent_owner),
+        "standing drain lend must already be released in the real BufferPool"
+    );
+
+    // Serving resumes normally and a subsequent shrinking drain reclaims the arena to 0 bytes.
+    let fresh = harness.submit(token(2, 2 * BLOCK, 4));
+    harness.run_until(80, |harness| harness.terminal(fresh).is_some());
+    assert!(harness.finished_with(fresh, FinishReason::MaxTokens));
+
+    let before_shrink = harness.taken().len();
+    let shrunk_replied = harness.drain_to(harness.now(), true);
+    assert!(
+        replied_within(&mut harness, &shrunk_replied, 40),
+        "subsequent shrinking drain must complete with zero leaked lends: {}",
+        harness.summary()
+    );
+    assert!(
+        harness.taken()[before_shrink..]
+            .iter()
+            .any(|req| matches!(req, Request::SetTarget { bytes: 0, .. })),
+        "subsequent shrinking drain did not shrink KV arena to zero"
+    );
+}

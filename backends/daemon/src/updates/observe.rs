@@ -194,16 +194,10 @@ fn nanoseconds(span: Duration) -> u64 {
 
 /// The span an observer keeps for a deployment configured by `config`: the longest a reader reads
 /// back from a report's arrival. A trial's baseline is the `baseline` before the switch began,
-/// read once the switch's drain ended: the drain stops at the previous epoch's next step boundary
-/// and ends once the lends it made ended — bounded by `kv_cache_config.lease` when stated, or by
-/// `admin_config.node_lease` when no explicit KV handoff lease is configured. The transfers'
-/// control reads its `baseline` before the preparation began.
+/// read once the switch's drain ended: when an explicit `kv_cache_config.lease` is configured, its
+/// bound is added to `baseline`; when unset, `admin_config.node_lease` is never substituted.
 pub(crate) fn span(config: &crate::config::Config) -> Duration {
-    let drain_bound = config
-        .engine
-        .kv_cache
-        .lease
-        .unwrap_or(config.service.admin.node_lease);
+    let drain_bound = config.engine.kv_cache.lease.unwrap_or(Duration::ZERO);
     config.service.update.baseline.saturating_add(drain_bound)
 }
 
@@ -790,12 +784,12 @@ mod tests {
     }
 
     #[test]
-    fn observer_span_uses_configured_kv_lease_or_admin_node_lease() {
+    fn observer_span_adds_explicit_kv_lease_without_substituting_node_lease() {
         let mut config = crate::config::Config::default();
         config.service.update.baseline = Duration::from_secs(20);
         config.service.admin.node_lease = Duration::from_secs(12);
         config.engine.kv_cache.lease = None;
-        assert_eq!(span(&config), Duration::from_secs(32));
+        assert_eq!(span(&config), Duration::from_secs(20));
 
         config.engine.kv_cache.lease = Some(Duration::from_secs(45));
         assert_eq!(span(&config), Duration::from_secs(65));

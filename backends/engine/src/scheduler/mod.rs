@@ -1015,6 +1015,7 @@ impl Scheduler {
                         self.arenas.growth.remove(&arena);
                         self.take(Input::WakeShortage { group: None });
                         self.perform();
+                        self.submit_roomed_imports();
                     }
                 }
             }
@@ -1055,6 +1056,7 @@ impl Scheduler {
                 }
                 if was_expanding && !self.arenas.is_expanding(arena) {
                     self.wake_short_imports();
+                    self.submit_roomed_imports();
                 }
             }
             Message::RegionSessions(region, sessions) => {
