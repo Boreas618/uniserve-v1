@@ -480,7 +480,11 @@ mod tests {
     /// (`kernels::properties`), which initialises the CUDA driver: the test needs a visible GPU.
     #[test]
     fn a_ranks_open_asks_for_the_weights_its_load_asks_for() {
-        let runner = ModelRunner::of(&launch(), None)
+        let launch = launch();
+        let sources = ops::SourceScope::new();
+        let _guard = sources.enter();
+        crate::modules::kernels::serve_in(&sources, &launch).unwrap();
+        let runner = ModelRunner::of(&launch, None)
             .and_then(|base| base.ranks())
             .unwrap()
             .remove(0);
