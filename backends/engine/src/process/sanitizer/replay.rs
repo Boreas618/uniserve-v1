@@ -333,6 +333,16 @@ pub(crate) struct ReplayStep {
 }
 
 impl ReplayStep {
+    /// Number of active (unpadded) logits rows emitted by this step, matching
+    /// `queue_probe_readback`'s slice of the bucket's leading active rows (never the padded
+    /// `bucket.logits()` capacity when aligned onto a larger serving bucket).
+    pub(crate) fn active_logits_rows(&self, bucket: &Bucket) -> usize {
+        match bucket.is_decode() {
+            true => self.columns.rows.calls.len() * (bucket.stride() as usize),
+            false => self.columns.rows.rows(),
+        }
+    }
+
     /// The slot owning each logits row produced by this step.
     pub(crate) fn logits_slots(&self, bucket: &Bucket) -> Vec<u32> {
         let rows = &self.columns.rows;
@@ -570,7 +580,7 @@ impl ReplayPlan {
         if is_decode_batch {
             let mut decode_entries = Vec::new();
             let mut force_before = Vec::new();
-            let mut logical_rows = Vec::new();
+            let mut decode_full_rows = Vec::new();
             let mut max_stride = 1_u32;
 
             for (local_idx, row) in rows.iter().enumerate() {
@@ -583,11 +593,19 @@ impl ReplayPlan {
                 max_stride = max_stride.max(step_stride);
                 decode_entries.push((slot, builder.lengths[(slot - 1) as usize]));
                 force_before.push((slot, row.step_tokens[..step_stride as usize].to_vec()));
-                for _ in 0..step_stride {
-                    logical_rows.push(full_row);
-                }
+                decode_full_rows.push(full_row);
             }
             if !decode_entries.is_empty() {
+                // Every row in a batched decode step runs at the step's uniform `max_stride`, so
+                // `logical_rows` must emit `max_stride` entries per row to stay 1-to-1 with
+                // `active_logits_rows` even when captured `step_tokens` lengths differ across rows.
+                let mut logical_rows =
+                    Vec::with_capacity(decode_full_rows.len() * max_stride as usize);
+                for full_row in decode_full_rows {
+                    for _ in 0..max_stride {
+                        logical_rows.push(full_row);
+                    }
+                }
                 builder.push_decode_step(
                     "captured decode",
                     &decode_entries,

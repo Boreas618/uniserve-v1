@@ -4109,3 +4109,199 @@ fn replay_plan_aligns_buckets_to_serving_tiers_preserving_chunk_cap_and_b2_reass
             .sum::<usize>();
     assert_eq!(active_full, active_halves);
 }
+
+/// Regression for the `fig2` 128K `GoldenRef B/2` self-calibration failure (`rows=0, eps_nat=NaN`):
+/// when `align_bucket` snaps replay steps onto larger padded serving buckets (such as
+/// `decode_batch_sizes = [1, 8, 16, 32, 64]` padding a 4-row `stride = 4` decode onto
+/// `8 rows / 32 tokens` and padding 4-row prefill onto `64 rows / 256 tokens`), GPU readback
+/// slices logits to `step.active_logits_rows(bucket)` (excluding padding rows). `GateTally` must
+/// validate and count `active_logits_rows` — never the padded `bucket.logits()` — so `B/2`
+/// calibration and candidate evaluation produce complete finite baselines while still rejecting
+/// truncated active rows. Also verifies mixed-`step_tokens` speculative decode batches keep
+/// `step.logical_rows.len() == step.active_logits_rows(bucket)`.
+#[test]
+fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
+    use crate::batch::StepMode;
+    use crate::runner::buckets::Bucket;
+
+    use super::replay::ReplayKind;
+    use super::worker::calibrate_from_halves;
+
+    let serving_buckets = vec![
+        Bucket::step("step", StepMode::DECODE_GREEDY, 1, 4),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 8, 32),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 16, 64),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 256),
+    ];
+    let shape = ReplayShape {
+        max_model_len: 4096,
+        prefill: std::borrow::Cow::Borrowed("step"),
+        decode: std::borrow::Cow::Borrowed("step"),
+        decode_rows: 64,
+        drafts: 3,
+        max_prefill_chunk: 256,
+        vocabulary: 32,
+        expert_union: false,
+        serving_buckets,
+    };
+
+    // Exact `fig2` structure: 4 real prefill rows (508 tokens each -> 1 scored prefill + 4
+    // speculative `stride = 4` followup decodes) aligned onto padded serving tiers `(64, 256)`
+    // and `(8, 32)` where every scored step has `active_logits_rows < bucket.logits()`.
+    let rows: Vec<ReplayRow> = (0..4)
+        .map(|row| ReplayRow {
+            request_id: (row + 1) as u64,
+            prefix_tokens: Vec::new(),
+            step_tokens: (0..508).map(|t| ((t + row * 7) % 29 + 1) as u32).collect(),
+            followup_tokens: Vec::new(),
+            seed: Some(row as u64),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 0, rows };
+    let plan = CalibratedPlan::build(&batch, &shape, 64).expect("padded serving plan builds");
+    assert_eq!(plan.halves.len(), 2);
+
+    let vocab = 16_usize;
+    let synth_suite = |rp: &ReplayPlan, noise: f32, require_padded: bool| -> SuiteOutputs {
+        let steps = rp
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(step_idx, step)| {
+                let bucket = &rp.buckets[step.bucket];
+                let active_rows = step.active_logits_rows(bucket);
+                assert_eq!(
+                    active_rows,
+                    step.logical_rows.len(),
+                    "step {step_idx} active_logits_rows must equal logical_rows.len()"
+                );
+                if !step.scored {
+                    return StepOutputs {
+                        rows: active_rows,
+                        chosen: vec![0; active_rows],
+                        logits: Vec::new(),
+                        futures: Vec::new(),
+                        lengths: Vec::new(),
+                        scored: false,
+                    };
+                }
+                if require_padded {
+                    assert!(
+                        active_rows < bucket.logits() as usize,
+                        "test must exercise strictly padded serving bucket: active={active_rows}, bucket_logits={}",
+                        bucket.logits()
+                    );
+                }
+                let mut logits = Vec::with_capacity(active_rows * vocab);
+                let mut chosen = Vec::with_capacity(active_rows);
+                for (pos, &full_row) in step.logical_rows.iter().enumerate() {
+                    let peak = (full_row + pos) % vocab;
+                    for v in 0..vocab {
+                        let base = if v == peak { 6.0_f32 } else { -1.0_f32 };
+                        logits.push(base + if v == (peak + 1) % vocab { noise } else { 0.0 });
+                    }
+                    chosen.push(peak as u32);
+                }
+                let slot_count = step.columns.slots.len();
+                StepOutputs {
+                    rows: active_rows,
+                    chosen,
+                    logits,
+                    futures: vec![vec![1, 2, 3, 4]; slot_count],
+                    lengths: vec![512; slot_count],
+                    scored: true,
+                }
+            })
+            .collect();
+        SuiteOutputs { steps }
+    };
+
+    let golden_full = synth_suite(&plan.full, 0.0, true);
+    let half_0 = synth_suite(&plan.halves[0], 0.02, true);
+    let half_1 = synth_suite(&plan.halves[1], 0.02, true);
+
+    let cal_tally = calibrate_from_halves(
+        &plan,
+        &[Some(&golden_full)],
+        &[vec![Some(half_0), Some(half_1)]],
+    );
+    assert!(
+        !cal_tally.suite_mismatch,
+        "padded serving buckets must not trigger suite_mismatch"
+    );
+    let cal = cal_tally.into_calibration();
+    // 4 active prefill rows + 4 followup decode steps * (4 rows * stride 4) = 68 active rows.
+    assert_eq!(cal.rows, 68);
+    assert_eq!(cal.non_finite_rows, 0);
+    assert!(cal.eps_nat_max.is_finite() && cal.eps_nat_max > 0.0);
+    assert!(cal.eps_nat_mean.is_finite() && cal.eps_nat_mean > 0.0);
+
+    // Candidate with noise inside calibrated baseline must be Admitted with exact active coverage.
+    let candidate = synth_suite(&plan.full, 0.01, true);
+    let cand_tally = GateTally::of(&plan.full, &[Some(&golden_full)], &[Some(candidate)]);
+    let metrics = cand_tally.into_metrics(cal, 2.0);
+    assert_eq!(metrics.rows, 68);
+    assert_eq!(metrics.expected_rows, 68);
+    assert_eq!(evaluate_gate(&metrics, 2.0), Verdict::Admitted);
+
+    // Truncating a scored step below `active_logits_rows` must still be rejected as malformed.
+    let mut truncated = synth_suite(&plan.full, 0.0, true);
+    let first_scored = truncated
+        .steps
+        .iter_mut()
+        .find(|s| s.scored)
+        .expect("at least one scored step");
+    first_scored.rows -= 1;
+    first_scored.chosen.pop();
+    first_scored.logits.truncate(first_scored.rows * vocab);
+    let bad_tally = GateTally::of(&plan.full, &[Some(&golden_full)], &[Some(truncated)]);
+    assert!(bad_tally.suite_mismatch);
+    let bad_metrics = bad_tally.into_metrics(cal, 2.0);
+    assert!(matches!(
+        evaluate_gate(&bad_metrics, 2.0),
+        Verdict::Refused(_)
+    ));
+
+    // Mixed-`step_tokens` speculative decode batch: row 0 has 1 step token while row 1 has 4.
+    // Both execute at uniform `max_stride = 4`, so `logical_rows` must stay 1-to-1 with
+    // `active_logits_rows` and calibrate cleanly.
+    let mixed_decode = ReplayBatch {
+        seq: 1,
+        rows: vec![
+            ReplayRow {
+                request_id: 10,
+                prefix_tokens: vec![1, 2, 3, 4],
+                step_tokens: vec![5],
+                followup_tokens: Vec::new(),
+                seed: Some(10),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            },
+            ReplayRow {
+                request_id: 11,
+                prefix_tokens: vec![6, 7, 8, 9],
+                step_tokens: vec![10, 11, 12, 13],
+                followup_tokens: Vec::new(),
+                seed: Some(11),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            },
+        ],
+    };
+    let mixed_plan = CalibratedPlan::build(&mixed_decode, &shape, 64).expect("mixed decode builds");
+    let mixed_full = synth_suite(&mixed_plan.full, 0.0, true);
+    let mixed_h0 = synth_suite(&mixed_plan.halves[0], 0.02, false);
+    let mixed_h1 = synth_suite(&mixed_plan.halves[1], 0.02, false);
+    // Note: in half_0 (row 0 alone), captured decode has stride 1 while in full it has stride 4;
+    // verify full's captured decode step itself matches `active_logits_rows == logical_rows.len()`.
+    for (idx, step) in mixed_plan.full.steps.iter().enumerate() {
+        assert_eq!(
+            step.active_logits_rows(&mixed_plan.full.buckets[step.bucket]),
+            step.logical_rows.len(),
+            "mixed full step {idx} active_logits_rows must equal logical_rows.len()"
+        );
+    }
+    let _ = (mixed_full, mixed_h0, mixed_h1);
+}

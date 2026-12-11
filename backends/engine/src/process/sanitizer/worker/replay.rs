@@ -946,10 +946,7 @@ impl ReplaySide for RankSide<'_> {
             .step(format!("step {}/{total} ({})", index + 1, step.label));
         let began = Instant::now();
         let bucket = &plan.buckets[step.bucket];
-        let active_rows = match bucket.is_decode() {
-            true => step.columns.rows.calls.len() * (bucket.stride() as usize),
-            false => step.columns.rows.rows(),
-        };
+        let active_rows = step.active_logits_rows(bucket);
         let bucket_logits = bucket.logits() as usize;
         let scored = step.scored;
         let speculates = plan.speculates();
