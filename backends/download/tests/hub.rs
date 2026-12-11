@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use download::{Hub, HubAsset, HubSettings};
+use download::{Hub, HubAsset, HubSettings, RetryConfig};
 use sha2::{Digest as _, Sha256};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -307,6 +307,7 @@ fn settings(cache: &Path, endpoint: &str, timeout: Duration) -> HubSettings {
         offline: false,
         timeout,
         listing_timeout: timeout,
+        retry: RetryConfig::default(),
     }
 }
 
@@ -335,9 +336,7 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
         Listing::Files(SHA),
         vec![config.clone(), model.clone().answered(Answer::Cut(8_000))],
     );
-    let first = hub_client(&cache, &cut.endpoint)
-        .snapshot(&asset, None)
-        .await;
+    let first = hub_client(&cache, &cut.endpoint).snapshot(&asset).await;
     assert!(first.is_err(), "a cut transfer fails the resolution");
     assert_eq!(
         hub_client(&cache, &cut.endpoint)
@@ -349,7 +348,7 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
 
     let hub = Stub::start(Listing::Files(SHA), vec![config.clone(), model.clone()]);
     let resolved = hub_client(&cache, &hub.endpoint)
-        .snapshot(&asset, None)
+        .snapshot(&asset)
         .await
         .expect("the second resolution completes the snapshot");
     assert_eq!(resolved.directory(), snapshot(&cache));
@@ -380,7 +379,7 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
 
     let before = hub.seen().len();
     let again = hub_client(&cache, &hub.endpoint)
-        .snapshot(&asset, None)
+        .snapshot(&asset)
         .await
         .unwrap();
     assert_eq!(again.directory(), resolved.directory());
@@ -410,7 +409,7 @@ async fn full_size_incomplete_blob_promotes_valid_or_redownloads_corrupt_without
 
     let hub1 = Stub::start(Listing::Files(SHA), vec![model.clone()]);
     let snap1 = hub_client(&cache1, &hub1.endpoint)
-        .snapshot(&asset, None)
+        .snapshot(&asset)
         .await
         .expect("valid full-size incomplete promotes cleanly");
     assert_eq!(
@@ -437,7 +436,7 @@ async fn full_size_incomplete_blob_promotes_valid_or_redownloads_corrupt_without
 
     let hub2 = Stub::start(Listing::Files(SHA), vec![model]);
     let snap2 = hub_client(&cache2, &hub2.endpoint)
-        .snapshot(&asset, None)
+        .snapshot(&asset)
         .await
         .expect("corrupt full-size incomplete recovers cleanly");
     assert_eq!(
@@ -476,9 +475,7 @@ async fn a_file_that_differs_from_its_listing_is_refused() {
             Listing::Files(SHA),
             vec![Served::new("config.json", b"{}"), file],
         );
-        let resolved = hub_client(&cache, &hub.endpoint)
-            .snapshot(&asset, None)
-            .await;
+        let resolved = hub_client(&cache, &hub.endpoint).snapshot(&asset).await;
         assert!(resolved.is_err());
         assert!(!snapshot(&cache).join("model.safetensors").exists());
         assert_eq!(
@@ -513,9 +510,7 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
             Listing::Files(SHA),
             vec![Served::new(&name, b"placed by the Hub")],
         );
-        let resolved = hub_client(&cache, &hub.endpoint)
-            .snapshot(&asset, None)
-            .await;
+        let resolved = hub_client(&cache, &hub.endpoint).snapshot(&asset).await;
         assert!(resolved.is_err(), "{name:?} is refused");
         assert!(
             hub.seen()
@@ -535,9 +530,7 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
         Listing::Files("../../../elsewhere"),
         vec![Served::new("config.json", b"{}")],
     );
-    let resolved = hub_client(&cache, &hub.endpoint)
-        .snapshot(&asset, None)
-        .await;
+    let resolved = hub_client(&cache, &hub.endpoint).snapshot(&asset).await;
     assert!(resolved.is_err(), "a listed commit must be a commit id");
     assert!(!cache.join("models--org--model/refs/main").exists());
     assert!(!root.path().join("elsewhere").exists());
@@ -561,7 +554,7 @@ async fn a_hub_that_stops_sending_fails_the_resolution_within_its_timeout() {
         let started = Instant::now();
         let resolved = Hub::new(settings(root.path(), &hub.endpoint, timeout))
             .unwrap()
-            .snapshot(&asset, None)
+            .snapshot(&asset)
             .await;
         let elapsed = started.elapsed();
         assert!(resolved.is_err());

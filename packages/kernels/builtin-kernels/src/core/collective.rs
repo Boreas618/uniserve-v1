@@ -19,6 +19,36 @@ use crate::triton::{capability_at_least, copy, row_major};
 use super::element::BuiltinEmbedding;
 use super::norm::{BuiltinAddRmsNorm, BuiltinGatedResidualNorm, BuiltinRmsNorm};
 
+/// Deployment-selectable tactic for tensor-parallel collective kernels
+/// (`all_reduce`, `vocab_embedding`, `all_reduce_add_rms_norm`, `all_gather_rms_norm`,
+/// `all_reduce_gated_residual_norm`).
+///
+/// The default [`CollectiveTactic::Auto`] uses NVSwitch multicast and zero-barrier 3-ring
+/// Lamport/BT staging buffers on SM90+ devices. A deployment may register
+/// [`CollectiveTactic::BarrierOnly`] via [`register_collective`] to omit the 3-ring zero-barrier
+/// buffers (reducing symmetric memory footprint) or [`CollectiveTactic::Communicator`] to route
+/// every collective through `collective::all_reduce` / `collective::all_gather`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CollectiveTactic {
+    /// NVSwitch multicast with zero-barrier 3-ring Lamport/BT buffers on SM90+ when available.
+    #[default]
+    Auto,
+    /// NVSwitch multicast barrier paths only (skips 3-ring BT/Lamport staging allocations).
+    BarrierOnly,
+    /// Always use the communicator path (`collective::all_reduce` / `collective::all_gather`).
+    Communicator,
+}
+
+impl CollectiveTactic {
+    const fn uses_multicast(self) -> bool {
+        !matches!(self, Self::Communicator)
+    }
+
+    const fn uses_zero_barrier_ring(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
 /// capability 9.0 and later. Otherwise a reduction takes the communicator's path.
 pub(crate) fn multicast_capable() -> bool {
@@ -92,42 +122,99 @@ pub(crate) fn reserve_ar_grn_bt_buffer(axis: Axis) -> Result<Option<collective::
 }
 
 const MIB: usize = 1024 * 1024;
+const KIB: usize = 1024;
+/// Number of rotating slots in every zero-barrier Lamport / BT ring (`slot`, `clear_slot`, next).
+const RING_SLOTS: usize = 3;
+/// Compiled template rank degrees supported by the zero-barrier peer-unicast BT two-shot kernels
+/// (`all_reduce.cu`, `all_reduce_add_rms_norm.cu`, `all_reduce_gated_residual_norm.cu`).
+const BT_SUPPORTED_RANKS: [u64; 3] = [2, 4, 8];
 
-/// `collective/all_reduce.cu`'s buffer: two 1 MiB one-shot slots, the 24 MiB two-shot window and
-/// the barrier flags; one-shot and two-shot sequence state.
-const ALL_REDUCE_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce",
-    bytes: 26 * MIB + 256,
+/// Explicit byte-level layout of a symmetric collective buffer, derived from its ring slots,
+/// two-shot window, barrier flags, and per-rank local state (verified against CUDA headers in
+/// unit tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferLayout {
+    one_shot_slots: usize,
+    one_shot_slot_bytes: usize,
+    two_shot_window_bytes: usize,
+    lamport_slots: usize,
+    lamport_slot_bytes: usize,
+    barrier_flag_bytes: usize,
+    local_bytes: usize,
+}
+
+impl BufferLayout {
+    const fn region_bytes(self) -> usize {
+        self.one_shot_slots * self.one_shot_slot_bytes
+            + self.two_shot_window_bytes
+            + self.lamport_slots * self.lamport_slot_bytes
+            + self.barrier_flag_bytes
+    }
+
+    const fn buffer(self, name: &'static str) -> Buffer {
+        Buffer {
+            name,
+            bytes: self.region_bytes(),
+            local_bytes: self.local_bytes,
+        }
+    }
+}
+
+/// `collective/all_reduce.cu`'s buffer: two 1 MiB one-shot slots, the 24 MiB two-shot window,
+/// and 256 B barrier flags; 512 B one-shot + two-shot local sequence state.
+const ALL_REDUCE_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: 2,
+    one_shot_slot_bytes: MIB,
+    two_shot_window_bytes: 24 * MIB,
+    lamport_slots: 0,
+    lamport_slot_bytes: 0,
+    barrier_flag_bytes: 256,
     local_bytes: 512,
 };
+const ALL_REDUCE_BUFFER: Buffer = ALL_REDUCE_LAYOUT.buffer("builtin-kernels/all_reduce");
 
 /// `collective/all_reduce.cu`'s 3-ring zero-barrier BF16 buffer (`Fill::Bits16(0x8000)`):
-/// three 4 MiB Multimem Lamport 1-shot slots (`12 MiB`) + three 8 MiB peer-unicast BT 2-shot
-/// slots (`24 MiB`: `4 MiB` Stage-1 mailboxes + `4 MiB` Stage-2 multicast sums; payloads `> 4 MiB`
-/// stay on SHARP hardware `multimem.ld_reduce` two-shot) and `512 B` local sequence state.
-const ALL_REDUCE_BT_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_bt",
-    bytes: 36 * MIB,
+/// three 4 MiB Multimem Lamport 1-shot slots + three 8 MiB peer-unicast BT 2-shot slots
+/// (`4 MiB` Stage-1 mailboxes + `4 MiB` Stage-2 multicast sums) and `512 B` local state.
+const ALL_REDUCE_BT_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: RING_SLOTS,
+    one_shot_slot_bytes: 4 * MIB,
+    two_shot_window_bytes: 0,
+    lamport_slots: RING_SLOTS,
+    lamport_slot_bytes: 8 * MIB,
+    barrier_flag_bytes: 0,
     local_bytes: 512,
 };
+const ALL_REDUCE_BT_BUFFER: Buffer = ALL_REDUCE_BT_LAYOUT.buffer("builtin-kernels/all_reduce_bt");
 
 /// `norm/all_reduce_add_rms_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB two-shot
-/// window, three 8 MiB Lamport slots and the barrier flags; one-shot, two-shot and Lamport state.
-const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_add_rms_norm",
-    bytes: 52 * MIB + 384,
+/// window, three 8 MiB Lamport slots, and 384 B barrier flags; 768 B local state.
+const ALL_REDUCE_ADD_RMS_NORM_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: 2,
+    one_shot_slot_bytes: 2 * MIB,
+    two_shot_window_bytes: 24 * MIB,
+    lamport_slots: RING_SLOTS,
+    lamport_slot_bytes: 8 * MIB,
+    barrier_flag_bytes: 384,
     local_bytes: 768,
 };
+const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer =
+    ALL_REDUCE_ADD_RMS_NORM_LAYOUT.buffer("builtin-kernels/all_reduce_add_rms_norm");
 
 /// `norm/all_reduce_add_rms_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
-/// (`Fill::Bits16(0x8000)`): three 20 MiB slots (`10 MiB` Stage-1 peer mailboxes + `10 MiB`
-/// Stage-2 multicast sums, covering full BS=64 wide `H=8192` without chunking) and 256 B local
-/// sequence state.
-const ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_add_rms_norm_bt",
-    bytes: 60 * MIB,
+/// (`Fill::Bits16(0x8000)`): three 20 MiB slots (`10 MiB` Stage-1 + `10 MiB` Stage-2) and 256 B
+/// local sequence state.
+const ALL_REDUCE_ADD_RMS_NORM_BT_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: 0,
+    one_shot_slot_bytes: 0,
+    two_shot_window_bytes: 0,
+    lamport_slots: RING_SLOTS,
+    lamport_slot_bytes: 20 * MIB,
+    barrier_flag_bytes: 0,
     local_bytes: 256,
 };
+const ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER: Buffer =
+    ALL_REDUCE_ADD_RMS_NORM_BT_LAYOUT.buffer("builtin-kernels/all_reduce_add_rms_norm_bt");
 
 /// `norm/all_reduce_gated_residual_norm.cu`'s buffer, shared with [`layers::nn::AR_GRN_STAGING`].
 const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
@@ -145,21 +232,32 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
 };
 
 /// `collective/all_reduce_argmax.cu`'s buffer: two 512 KiB key slots, three 512 KiB Lamport
-/// slots and the barrier flags; barrier and Lamport state.
-pub(super) const ALL_REDUCE_ARGMAX_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_argmax",
-    bytes: 5 * MIB / 2 + 256,
+/// slots, and 256 B barrier flags; 512 B local state.
+const ALL_REDUCE_ARGMAX_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: 2,
+    one_shot_slot_bytes: 512 * KIB,
+    two_shot_window_bytes: 0,
+    lamport_slots: RING_SLOTS,
+    lamport_slot_bytes: 512 * KIB,
+    barrier_flag_bytes: 256,
     local_bytes: 512,
 };
+pub(super) const ALL_REDUCE_ARGMAX_BUFFER: Buffer =
+    ALL_REDUCE_ARGMAX_LAYOUT.buffer("builtin-kernels/all_reduce_argmax");
 
 /// Shared 3-ring zero-barrier Lamport buffer (`Fill::Bits16(0x8000)`, three 10 MiB slots + 256 B
-/// local sequence/arrival state) used by both `vocab_embedding` and `all_gather_rms_norm` to
-/// eliminate all global NVSwitch barriers across BS=1..64.
-const COLLECTIVE_LAMPORT_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/collective_lamport",
-    bytes: 30 * MIB,
+/// local sequence/arrival state) used by both `vocab_embedding` and `all_gather_rms_norm`.
+const COLLECTIVE_LAMPORT_LAYOUT: BufferLayout = BufferLayout {
+    one_shot_slots: 0,
+    one_shot_slot_bytes: 0,
+    two_shot_window_bytes: 0,
+    lamport_slots: RING_SLOTS,
+    lamport_slot_bytes: 10 * MIB,
+    barrier_flag_bytes: 0,
     local_bytes: 256,
 };
+const COLLECTIVE_LAMPORT_BUFFER: Buffer =
+    COLLECTIVE_LAMPORT_LAYOUT.buffer("builtin-kernels/collective_lamport");
 
 const ALL_REDUCE_SOURCE: Source = Source::Cuda {
     files: &[
@@ -273,7 +371,7 @@ fn bt_args(bt: Option<&mut collective::Symmetric>) -> [Arg<'_>; 6] {
 /// `ALL_REDUCE_BUFFER`'s 24 MiB two-shot symmetric window and barrier state (zero extra GPU
 /// memory). Falls back to `BuiltinEmbedding` + optional cast + `BuiltinAllReduce` when multicast
 /// is unavailable or operands do not fit.
-struct BuiltinVocabEmbedding;
+struct BuiltinVocabEmbedding(CollectiveTactic);
 impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
     fn launch(&self, a: VocabEmbeddingArgs<'_>) -> Result<()> {
         let axis = Axis::of(a.axis as u32)
@@ -302,11 +400,19 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
             && a.out.shape() == [tokens, hidden]
             && a.out.strides() == [hidden, 1];
 
-        let buffer = ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?;
+        let buffer = if self.0.uses_multicast() {
+            ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?
+        } else {
+            None
+        };
         match buffer.filter(|_| fits) {
             Some(mut buffer) => {
-                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
-                    .reserve_with(axis, collective::Fill::Bits16(0x8000))?;
+                let mut lamport = if self.0.uses_zero_barrier_ring() {
+                    COLLECTIVE_LAMPORT_BUFFER
+                        .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+                } else {
+                    None
+                };
                 let program = compute::module(VOCAB_EMBEDDING_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 let [lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes] =
@@ -365,7 +471,7 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
                     let cast = tmp.to_dtype(a.out.dtype())?;
                     copy(&cast, a.out)?;
                 }
-                BuiltinAllReduce.launch(AllReduceArgs {
+                BuiltinAllReduce(self.0).launch(AllReduceArgs {
                     axis: a.axis,
                     x: a.out,
                 })
@@ -379,7 +485,7 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
 /// the kernel (SM90+, aligned BF16 or FP32 buffers), falling back to `collective::all_reduce`
 /// (`ncclAllReduce`) otherwise. The buffer is reserved whenever the device could launch the
 /// kernel, whatever the call's operand, so every forward of the model reserves alike.
-struct BuiltinAllReduce;
+struct BuiltinAllReduce(CollectiveTactic);
 impl Kernel<AllReduce> for BuiltinAllReduce {
     fn launch(&self, a: AllReduceArgs<'_>) -> Result<()> {
         let axis = Axis::of(a.axis as u32)
@@ -398,8 +504,16 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
             }
             _ => None,
         };
-        let buffer = ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?;
-        let mut bt_buffer = if buffer.is_some() {
+        let buffer = if self.0.uses_multicast() {
+            ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?
+        } else {
+            None
+        };
+        let mut bt_buffer = if self.0.uses_zero_barrier_ring()
+            && buffer
+                .as_ref()
+                .is_some_and(|b| BT_SUPPORTED_RANKS.contains(&b.ranks))
+        {
             ALL_REDUCE_BT_BUFFER.reserve_with(axis, collective::Fill::Bits16(0x8000))?
         } else {
             None
@@ -446,7 +560,7 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
 /// reads the axis's capability, which the communicator fixed when it was created, and the
 /// operands' extents and types, so a profile and a launch of the same step choose alike; the
 /// buffer is reserved on every call, whatever its operands.
-struct BuiltinAllReduceAddRmsNorm;
+struct BuiltinAllReduceAddRmsNorm(CollectiveTactic);
 impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
     fn launch(&self, a: AllReduceAddRmsNormArgs<'_>) -> Result<()> {
         const MAX_HIDDEN: usize = 8192;
@@ -463,10 +577,15 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
             && a.out.dtype() == DType::Bf16;
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
-        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?;
-        let mut bt_buffer = if buffer
-            .as_ref()
-            .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
+        let buffer = if self.0.uses_multicast() {
+            ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?
+        } else {
+            None
+        };
+        let mut bt_buffer = if self.0.uses_zero_barrier_ring()
+            && buffer
+                .as_ref()
+                .is_some_and(|b| BT_SUPPORTED_RANKS.contains(&b.ranks))
         {
             ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER
                 .reserve_with(axis, collective::Fill::Bits16(0x8000))?
@@ -540,7 +659,7 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
 /// and barrier state (zero extra GPU memory). Falls back to `collective::all_gather`, transpose,
 /// contiguous copy, and `BuiltinRmsNorm` when symmetric multicast is unavailable or operands do
 /// not fit.
-struct BuiltinAllGatherRmsNorm;
+struct BuiltinAllGatherRmsNorm(CollectiveTactic);
 impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
     fn launch(&self, a: AllGatherRmsNormArgs<'_>) -> Result<()> {
         const MAX_HIDDEN: usize = 8192;
@@ -573,11 +692,19 @@ impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
             && a.weight.shape() == [hidden]
             && a.weight.strides() == [1];
 
-        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?;
+        let buffer = if self.0.uses_multicast() {
+            ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?
+        } else {
+            None
+        };
         match buffer.filter(|b| fits && b.ranks == ranks as u64) {
             Some(mut buffer) => {
-                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
-                    .reserve_with(axis, collective::Fill::Bits16(0x8000))?;
+                let mut lamport = if self.0.uses_zero_barrier_ring() {
+                    COLLECTIVE_LAMPORT_BUFFER
+                        .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+                } else {
+                    None
+                };
                 let program = compute::module(ALL_GATHER_RMS_NORM_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 let [lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes] =
@@ -637,7 +764,7 @@ impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
 /// the axis carries symmetric buffers and operands fit (`BF16` partial/next, `F32` residual and
 /// weights, contiguous rows of a multiple of 8 features up to 8192); otherwise reduces `partial`
 /// once via `collective::all_reduce` and launches `BuiltinGatedResidualNorm`.
-struct BuiltinAllReduceGatedResidualNorm;
+struct BuiltinAllReduceGatedResidualNorm(CollectiveTactic);
 impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
     fn launch(&self, a: AllReduceGatedResidualNormArgs<'_>) -> Result<()> {
         const MAX_HIDDEN: usize = 8192;
@@ -693,10 +820,15 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
             && (!has_shared || a.shared_weight.strides() == [1])
             && captured_fits;
 
-        let buffer = ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve_if_multicast(axis)?;
-        let mut bt_buffer = if buffer
-            .as_ref()
-            .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
+        let buffer = if self.0.uses_multicast() {
+            ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve_if_multicast(axis)?
+        } else {
+            None
+        };
+        let mut bt_buffer = if self.0.uses_zero_barrier_ring()
+            && buffer
+                .as_ref()
+                .is_some_and(|b| BT_SUPPORTED_RANKS.contains(&b.ranks))
         {
             ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
                 .reserve_with(axis, collective::Fill::Bits16(0x8000))?
@@ -801,10 +933,53 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
     }
 }
 
+/// Registers the built-in collective kernels under an explicit deployment [`CollectiveTactic`].
+pub fn register_collective(tactic: CollectiveTactic) {
+    register::kernel::<VocabEmbedding>("", BuiltinVocabEmbedding(tactic));
+    register::kernel::<AllReduce>("", BuiltinAllReduce(tactic));
+    register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm(tactic));
+    register::kernel::<AllGatherRmsNorm>("", BuiltinAllGatherRmsNorm(tactic));
+    register::kernel::<AllReduceGatedResidualNorm>("", BuiltinAllReduceGatedResidualNorm(tactic));
+}
+
 pub(super) fn register() {
-    register::kernel::<VocabEmbedding>("", BuiltinVocabEmbedding);
-    register::kernel::<AllReduce>("", BuiltinAllReduce);
-    register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
-    register::kernel::<AllGatherRmsNorm>("", BuiltinAllGatherRmsNorm);
-    register::kernel::<AllReduceGatedResidualNorm>("", BuiltinAllReduceGatedResidualNorm);
+    register_collective(CollectiveTactic::Auto);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symmetric_buffer_layouts_match_cuda_constants() {
+        assert_eq!(ALL_REDUCE_BUFFER.bytes, 26 * MIB + 256);
+        assert_eq!(ALL_REDUCE_BUFFER.local_bytes, 512);
+        assert_eq!(ALL_REDUCE_BT_BUFFER.bytes, 36 * MIB);
+        assert_eq!(ALL_REDUCE_BT_BUFFER.local_bytes, 512);
+        assert_eq!(ALL_REDUCE_ADD_RMS_NORM_BUFFER.bytes, 52 * MIB + 384);
+        assert_eq!(ALL_REDUCE_ADD_RMS_NORM_BUFFER.local_bytes, 768);
+        assert_eq!(ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER.bytes, 60 * MIB);
+        assert_eq!(ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER.local_bytes, 256);
+        assert_eq!(ALL_REDUCE_ARGMAX_BUFFER.bytes, 5 * MIB / 2 + 256);
+        assert_eq!(ALL_REDUCE_ARGMAX_BUFFER.local_bytes, 512);
+        assert_eq!(COLLECTIVE_LAMPORT_BUFFER.bytes, 30 * MIB);
+        assert_eq!(COLLECTIVE_LAMPORT_BUFFER.local_bytes, 256);
+
+        let ar_cu = include_str!("../../kernels/collective/all_reduce.cu");
+        assert!(ar_cu.contains("constexpr int64_t kTwoShotBytes = 24 * kMiB;"));
+        assert!(ar_cu.contains("constexpr int64_t kArLamportSlotBytes = 4LL * kMiB;"));
+        assert!(ar_cu.contains(
+            "constexpr int64_t kArBtRegionBytes = kArBtBaseOffset + 3LL * kArBtSlotBytes;"
+        ));
+    }
+
+    #[test]
+    fn collective_tactic_controls_multicast_and_zero_barrier_ring_selection() {
+        assert!(CollectiveTactic::Auto.uses_multicast());
+        assert!(CollectiveTactic::Auto.uses_zero_barrier_ring());
+        assert!(CollectiveTactic::BarrierOnly.uses_multicast());
+        assert!(!CollectiveTactic::BarrierOnly.uses_zero_barrier_ring());
+        assert!(!CollectiveTactic::Communicator.uses_multicast());
+        assert!(!CollectiveTactic::Communicator.uses_zero_barrier_ring());
+    }
 }

@@ -26,16 +26,16 @@
 mod layer;
 mod pack;
 
+use crate::fused::ops::{
+    PackDenseTiles, PackExperts, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
+    SparseLayer, SparseLayerAttention, SparseShape,
+};
 use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
 use hlse::kernel::call;
 use hlse::mesh::Axis;
 use hlse::primitives::{Gemm, GemmArgs};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
-use layers::ops::{
-    PackDenseTiles, PackExperts, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
-    SparseLayer, SparseLayerAttention, SparseShape,
-};
 
 /// The module: its build module, its translation units and every file they include.
 const SOURCE: Source = Source::Cuda {
@@ -71,7 +71,7 @@ const SOURCE: Source = Source::Cuda {
 /// The operator's symmetric buffer: its name, three Lamport buffers of the largest exchange (256
 /// rows of every rank's 2560 BF16 features: 5 MiB each at four ranks, 10 MiB at eight), and the
 /// 16 state words of the protocol.
-const BUFFER: &str = "fused-layers/qsa";
+const BUFFER: &str = "qwen4-exp/qsa";
 const STATE_BYTES: usize = 64;
 
 /// The bytes of the three Lamport buffers of an axis of `ranks` ranks.
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn planners_return_supported_bounds() {
         // Verify `ATTENTION_BLOCKS_PER_SM` matches `attention.cuh`'s `__launch_bounds__`.
-        let attention = include_str!("../../kernels/qsa/attention.cuh");
+        let attention = include_str!("../../../kernels/qsa/attention.cuh");
         assert!(
             attention.contains(&format!(
                 "__launch_bounds__(128, {ATTENTION_BLOCKS_PER_SM}) void sparse_attention_tcgen05_kernel"

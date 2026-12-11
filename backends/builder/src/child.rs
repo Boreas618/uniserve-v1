@@ -46,6 +46,7 @@
 //! (`builder_config.peak_memory`). The program's execution is the end of a close-on-exec pipe
 //! only the program writes: its `execve` closes it, as does its exit when it could not execute.
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -182,6 +183,9 @@ pub struct Child {
     writable: Vec<PathBuf>,
     files: Vec<PathBuf>,
     timeout: Duration,
+    /// When true, `timeout` is enforced as an inactivity window reset whenever the child emits
+    /// stdout or stderr progress bytes (used for long-running pin downloads).
+    reset_timeout_on_output: bool,
     memory: u64,
     cancel_signal: Option<CancelSignal>,
 }
@@ -203,9 +207,18 @@ impl Child {
             writable: Vec::new(),
             files: Vec::new(),
             timeout,
+            reset_timeout_on_output: false,
             memory,
             cancel_signal: None,
         }
+    }
+
+    /// Treats `timeout` as a progress inactivity window rather than a fixed wall-clock ceiling:
+    /// every byte read from stdout or stderr slides the deadline forward by `timeout`.
+    #[must_use]
+    pub fn reset_timeout_on_output(mut self) -> Self {
+        self.reset_timeout_on_output = true;
+        self
     }
 
     /// Cancels the child and kills its process tree immediately when `cancel` signals, without
@@ -379,12 +392,23 @@ impl Child {
         // compiler (`nvcc`/`rustc`) before the wall-clock timeout expires.
         let threads =
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as u64;
-        let seconds = self
-            .timeout
-            .as_secs()
-            .saturating_add(1)
-            .max(1)
-            .saturating_mul(threads);
+        let cpu = if self.reset_timeout_on_output {
+            libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            }
+        } else {
+            let seconds = self
+                .timeout
+                .as_secs()
+                .saturating_add(1)
+                .max(1)
+                .saturating_mul(threads);
+            libc::rlimit {
+                rlim_cur: seconds as libc::rlim_t,
+                rlim_max: seconds as libc::rlim_t,
+            }
+        };
         let prepared = Prepared {
             program: program.as_ptr(),
             argv: argv_pointers.as_ptr(),
@@ -397,10 +421,7 @@ impl Child {
             lifeline: lifeline_read.as_raw_fd(),
             status: status_write.as_raw_fd(),
             exec: exec_write.as_raw_fd(),
-            cpu: libc::rlimit {
-                rlim_cur: seconds as libc::rlim_t,
-                rlim_max: seconds as libc::rlim_t,
-            },
+            cpu,
         };
 
         // SAFETY: the forked process runs only `reap`, which calls async-signal-safe functions
@@ -424,7 +445,8 @@ impl Child {
         let reaper_pidfd = pidfd_open(reaper);
         let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
         let started = Instant::now();
-        let deadline = started + self.timeout;
+        let mut deadline = started + self.timeout;
+        let mut last_output_bytes = 0_usize;
         let mut lifeline = Some(lifeline_write);
         let mut limited = None;
         // Until the program executed, the tree's resident pages are the base's (the module's
@@ -503,6 +525,13 @@ impl Child {
                 Some(until)
             };
             streams.pump(&watch, wait);
+            if self.reset_timeout_on_output && limited.is_none() {
+                let current_output = streams.bytes_read();
+                if current_output > last_output_bytes {
+                    last_output_bytes = current_output;
+                    deadline = Instant::now() + self.timeout;
+                }
+            }
         }
         drop(reaper_pidfd);
         drop(lifeline);
@@ -1141,83 +1170,80 @@ fn resident(pid: u32) -> u64 {
         .map_or(0, |kilobytes| kilobytes.saturating_mul(1024))
 }
 
-/// The child's environment: the base's without a profiler's injection ([`without_profiler`]),
-/// with `changes` applied in order.
+/// Explicit ambient host environment variables that a confined child may inherit.
+///
+/// Every other host variable (including `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
+/// `CUDA_INJECTION64_PATH`, `NSYS_*`, `QUADD_*`, `CXXFLAGS`, `CFLAGS`, `LDFLAGS`,
+/// `NVCC_PREPEND_FLAGS`, `CUDAFLAGS`, `TRITON_*`, `PYTHONPATH`, `PYTHONHOME`, `CPATH`, etc.)
+/// is excluded unless explicitly set via [`Child::env`], preventing silent cache poisoning across
+/// hosts and processes.
+const AMBIENT_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TERM",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "PKG_CONFIG_PATH",
+    "PKG_CONFIG_LIBDIR",
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Subset of [`AMBIENT_ENV_ALLOWLIST`] whose values can influence compilation outputs and are
+/// therefore hashed directly into [`crate::Key`] (`Build::env`).
+const COMPILE_KEY_ENV_VARS: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+
+/// Returns the deterministic map of allowlisted compile-relevant host environment variables
+/// included in module cache keys ([`crate::Build`]).
+pub fn compile_env_inputs() -> BTreeMap<String, String> {
+    COMPILE_KEY_ENV_VARS
+        .iter()
+        .filter_map(|&name| {
+            std::env::var_os(name)
+                .map(|value| (name.to_owned(), value.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+/// The child's environment: only the explicitly allowlisted host variables
+/// ([`AMBIENT_ENV_ALLOWLIST`]), with `changes` applied in order.
 fn environment(changes: &[(OsString, Option<OsString>)]) -> Vec<(OsString, OsString)> {
-    let mut environment = without_profiler(std::env::vars_os().collect());
+    environment_from(std::env::vars_os(), changes)
+}
+
+/// Filters `host` through [`AMBIENT_ENV_ALLOWLIST`] and applies `changes` in order.
+fn environment_from(
+    host: impl IntoIterator<Item = (OsString, OsString)>,
+    changes: &[(OsString, Option<OsString>)],
+) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<(OsString, OsString)> = host
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|name| AMBIENT_ENV_ALLOWLIST.contains(&name))
+        })
+        .collect();
     for (key, value) in changes {
         environment.retain(|(present, _)| present != key);
         if let Some(value) = value {
             environment.push((key.clone(), value.clone()));
         }
-    }
-    environment
-}
-
-/// The prefix of the file names of the injection libraries Nsight Systems preloads into the
-/// processes of its session (`libToolsInjectionProxy64.so`); the other libraries it preloads lie
-/// in the same directory, its target directory.
-const PROFILER_INJECTION: &str = "libToolsInjection";
-
-/// `environment` without the injection a profiler of the base hands down to the processes the
-/// base starts: CUDA's tool injection (`CUDA_INJECTION64_PATH`, the library a CUPTI-based agent is
-/// loaded from), Nsight Systems' session (every `NSYS_` and `QUADD_` variable), and the
-/// `LD_PRELOAD` entries of the profiler's target directory (the directory of an entry named
-/// [`PROFILER_INJECTION`]); the variable is removed when no other entry remains.
-///
-/// A toolchain child runs no device work the base is profiled for, and its confinement keeps it
-/// from the profiler's agent (the session's directory and socket lie outside what the child may
-/// reach), so an injected library would fail the child's program as it starts: a profiled base
-/// could then build no module and compile no kernel.
-fn without_profiler(mut environment: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    environment.retain(|(key, _)| {
-        let key = key.as_bytes();
-        !(key == b"CUDA_INJECTION64_PATH"
-            || key == b"LD_AUDIT"
-            || key == b"PYTHONPATH"
-            || key == b"PYTHONSTARTUP"
-            || key == b"PYTHONHOME"
-            || key.starts_with(b"NSYS_")
-            || key.starts_with(b"QUADD_"))
-    });
-
-    let Some(position) = environment
-        .iter()
-        .position(|(key, _)| key.as_bytes() == b"LD_PRELOAD")
-    else {
-        return environment;
-    };
-    // The loader separates the entries with colons or spaces.
-    let entries: Vec<&Path> = environment[position]
-        .1
-        .as_bytes()
-        .split(|byte| *byte == b':' || *byte == b' ')
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| Path::new(OsStr::from_bytes(entry)))
-        .collect();
-    let profiler: Vec<&Path> = entries
-        .iter()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .is_some_and(|name| name.as_bytes().starts_with(PROFILER_INJECTION.as_bytes()))
-        })
-        .filter_map(|entry| entry.parent())
-        .collect();
-    let kept: Vec<&[u8]> = entries
-        .iter()
-        .filter(|entry| {
-            !entry
-                .parent()
-                .is_some_and(|parent| profiler.contains(&parent))
-        })
-        .map(|entry| entry.as_os_str().as_bytes())
-        .collect();
-
-    if kept.is_empty() {
-        environment.remove(position);
-    } else {
-        environment[position].1 = OsString::from_vec(kept.join(&b':'));
     }
     environment
 }
@@ -1341,6 +1367,14 @@ impl Streams {
     /// Whether every output stream reached its end.
     fn ended(&self) -> bool {
         self.stdout.is_none() && self.stderr.is_none()
+    }
+
+    /// Total bytes read across stdout and stderr so far (both open and closed streams).
+    fn bytes_read(&self) -> usize {
+        self.stdout.as_ref().map_or(0, |(_, b)| b.len())
+            + self.stderr.as_ref().map_or(0, |(_, b)| b.len())
+            + self.kept[0].len()
+            + self.kept[1].len()
     }
 
     /// Moves what is ready within `timeout` (`None` blocks indefinitely), multiplexing any
@@ -1749,11 +1783,12 @@ mod landlock {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
     use std::io::Read as _;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
 
-    use super::{Child, Outcome, REAPER_SIGCHLD_PIPE_WRITE, reaper_sigchld_handler};
+    use super::{Child, Outcome, REAPER_SIGCHLD_PIPE_WRITE, Sink, reaper_sigchld_handler};
 
     #[test]
     fn reaper_sigchld_handler_preserves_errno() {
@@ -1854,5 +1889,73 @@ mod tests {
 
         // Unmeasurable host memory returns `0` without fabricating a chip-specific constant.
         assert_eq!(super::memory_limit(None, None, 8 * GIB, 4), 0);
+    }
+
+    #[test]
+    fn environment_from_applies_strict_allowlist_and_explicit_overrides() {
+        let host = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+            (OsString::from("CXXFLAGS"), OsString::from("-O0 -DPOISON")),
+            (OsString::from("NVCC_PREPEND_FLAGS"), OsString::from("-G")),
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+            (OsString::from("NSYS_SESSION"), OsString::from("123")),
+        ];
+        let changes = vec![
+            (OsString::from("MAX_JOBS"), Some(OsString::from("4"))),
+            (OsString::from("LANG"), Some(OsString::from("C"))),
+        ];
+        let env: std::collections::BTreeMap<OsString, OsString> =
+            super::environment_from(host, &changes)
+                .into_iter()
+                .collect();
+
+        assert_eq!(
+            env.get(OsStr::new("PATH")),
+            Some(&OsString::from("/usr/bin"))
+        );
+        assert_eq!(env.get(OsStr::new("LANG")), Some(&OsString::from("C")));
+        assert_eq!(env.get(OsStr::new("MAX_JOBS")), Some(&OsString::from("4")));
+        for blocked in [
+            "CXXFLAGS",
+            "NVCC_PREPEND_FLAGS",
+            "LD_PRELOAD",
+            "NSYS_SESSION",
+        ] {
+            assert!(!env.contains_key(OsStr::new(blocked)), "{blocked} leaked");
+        }
+    }
+
+    #[test]
+    fn reset_timeout_on_output_keeps_active_child_alive_and_kills_stalled_child() {
+        // Active child emits output every 150ms for ~750ms under a 450ms inactivity timeout.
+        let active = Child::new("sh", Duration::from_millis(450), 0)
+            .args([
+                "-c",
+                "for i in 1 2 3 4 5; do echo tick-$i >&2; sleep 0.15; done",
+            ])
+            .stderr(Sink::Capture)
+            .reset_timeout_on_output()
+            .run()
+            .unwrap();
+        assert!(active.success(), "{active:?}");
+        assert!(
+            String::from_utf8_lossy(&active.stderr).contains("tick-5"),
+            "missing final heartbeat: {}",
+            String::from_utf8_lossy(&active.stderr)
+        );
+
+        // Silent child still times out promptly when no progress arrives.
+        let stalled = Child::new("sh", Duration::from_millis(300), 0)
+            .args(["-c", "sleep 10"])
+            .stderr(Sink::Capture)
+            .reset_timeout_on_output()
+            .run()
+            .unwrap();
+        assert!(
+            matches!(stalled.outcome, Outcome::TimedOut { .. }),
+            "expected TimedOut, got {:?}",
+            stalled.outcome
+        );
     }
 }

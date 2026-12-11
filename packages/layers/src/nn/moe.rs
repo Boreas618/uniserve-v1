@@ -14,7 +14,6 @@ use hlse::tensor::{DType, Tensor};
 use serde::Deserialize;
 
 use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
-use super::gated_delta_moe::ExpertShape;
 use super::linear::{Linear, Partial, RowLinear};
 use super::mlp::Mlp;
 use crate::ops::{
@@ -56,20 +55,6 @@ pub struct SparseMoeConfig {
     pub routed: MoeConfig,
     #[serde(alias = "shared_intermediate_size")]
     pub shared_expert_intermediate_size: usize,
-}
-
-impl SparseMoeConfig {
-    /// Fused kernel expert dimensions for [`super::GatedDeltaMoeLayer`] and
-    /// [`super::IndexedMoeLayer`].
-    #[must_use]
-    pub const fn expert_shape(self) -> ExpertShape {
-        ExpertShape {
-            experts: self.routed.num_experts,
-            top: self.routed.num_experts_per_tok,
-            width: self.routed.moe_intermediate_size,
-            shared: self.shared_expert_intermediate_size,
-        }
-    }
 }
 
 /// How a routed block selects experts.
@@ -923,9 +908,13 @@ mod tests {
             "shared_intermediate_size": 3072
         }))
         .unwrap();
-        let shape = ergo.expert_shape();
         assert_eq!(
-            (shape.experts, shape.top, shape.width, shape.shared),
+            (
+                ergo.routed.num_experts,
+                ergo.routed.num_experts_per_tok,
+                ergo.routed.moe_intermediate_size,
+                ergo.shared_expert_intermediate_size
+            ),
             (128, 8, 1536, 3072)
         );
 

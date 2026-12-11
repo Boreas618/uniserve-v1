@@ -167,11 +167,13 @@ impl Package {
                 Some(commit) => scope.spawn(move || Some(commit)),
                 None => scope.spawn(|| head_commit(&directory)),
             };
-            // Resolving writes the lockfile of a package that has none, which the files then
-            // hold.
-            let read =
-                service::logging::timed("source", || builder::package::source(&directory, sysroot))
-                    .with_context(|| format!("resolving the package in {}", directory.display()));
+            // Deployment resolution updates a missing or confirmed-stale `Cargo.lock` while
+            // read-only paths (`builtins`, `source`) never mutate lockfiles.
+            let builder_cfg = proto::config::BuilderConfig::default();
+            let read = service::logging::timed("source", || {
+                builder::package::resolve_source(&directory, sysroot, &builder_cfg)
+            })
+            .with_context(|| format!("resolving the package in {}", directory.display()));
             let files = read.as_ref().ok().map(|_| {
                 service::logging::timed("files", || builder::package::package_files(&directory))
             });

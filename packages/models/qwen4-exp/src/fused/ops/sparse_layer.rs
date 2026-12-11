@@ -33,6 +33,8 @@
 //! [`RING_POSITIONS`](super::RING_POSITIONS)), as `ops::indexed`'s operators and a model's
 //! generic composition of them do.
 
+use layers::operator;
+
 /// The hidden features of a stream, the streams, and the gate's rank.
 pub const SPARSE_HIDDEN: usize = 2560;
 pub const SPARSE_STREAMS: usize = 4;

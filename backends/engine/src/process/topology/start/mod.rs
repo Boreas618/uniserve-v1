@@ -659,7 +659,7 @@ pub(crate) fn start(
     // wait for after the builds. Co-resident subsequent epoch slots in the same `hlse engine` host
     // reuse the already-initialized `Compiler` directly with zero `uv sync`.
     let environment = (!meta && crate::modules::kernels::compiler().is_none())
-        .then(crate::modules::kernels::Syncing::spawn)
+        .then(|| crate::modules::kernels::Syncing::spawn(launch.engine_config.builder.clone()))
         .transpose()
         .context("spawning the compile environment's sync")?;
 
@@ -694,7 +694,7 @@ pub(crate) fn start(
     // start's devices, and the compile jobs of what their profile runs name.
     let compiler = crate::modules::kernels::start(launch, meta, || match environment {
         Some(syncing) => syncing.wait(),
-        None => crate::modules::kernels::environment(),
+        None => crate::modules::kernels::environment(&launch.engine_config.builder),
     })?;
 
     // CUPTI accepts one subscriber per process, and what it observes begins at the subscription,

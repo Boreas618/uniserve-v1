@@ -125,7 +125,7 @@ pub fn stored<N: AsRef<str>>(
 pub struct TestFormat;
 
 impl weights::adapter::Format for TestFormat {
-    fn file(&self) -> &'static str {
+    fn file(&self) -> &str {
         "adapter.safetensors"
     }
 

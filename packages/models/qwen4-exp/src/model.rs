@@ -3,8 +3,8 @@
 use hlse::compute::collective;
 use hlse::context;
 use layers::nn::{
-    Columns, DraftStep, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection,
-    HyperStreams, Rotary, ngram_context, sample, token_history,
+    Columns, DraftStep, Embedding, Head, HyperConnection, HyperStreams, Rotary, ngram_context,
+    sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
@@ -12,6 +12,7 @@ use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::Placement;
 use crate::config::{Config, LayerType, TextConfig};
+use crate::fused::{FUSED_SPAN, FUSED_STEP_TOKENS};
 use crate::layer::{DecoderLayer, LayerContexts};
 use crate::mtp::{DraftContexts, Drafting, Mtp};
 

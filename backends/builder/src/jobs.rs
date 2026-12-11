@@ -461,6 +461,7 @@ impl Jobs {
             toolchains,
             target: target.as_str().to_owned(),
             device,
+            env: crate::child::compile_env_inputs(),
         };
         std::fs::create_dir_all(&slots).map_err(|error| Error::io(&slots, error))?;
         Ok(Self {

@@ -1,8 +1,9 @@
 """The sparse layer's native module on four GPUs against its float32 definition.
 
-The module (`packages/kernels/fused-layers/kernels/qsa`) runs one step of a
+The module (`packages/models/qwen4-exp/kernels/qsa`) runs one step of a
 decoder layer of indexed sparse attention and a sparse MoE over four hyper-
-connected streams at four tensor-parallel ranks (`layers::ops::SparseLayer`).
+connected streams at four tensor-parallel ranks
+(`qwen4_exp::fused::ops::SparseLayer`).
 These checks build it as its build module states it (the `hlse_compile.cuda`
 calls are recorded and compiled here by nvcc against the compile environment's
 CUTLASS), launch its stages in the order the package's kernel sequences them
@@ -56,7 +57,7 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-KERNELS = ROOT / "packages" / "kernels" / "fused-layers" / "kernels" / "qsa"
+KERNELS = ROOT / "packages" / "models" / "qwen4-exp" / "kernels" / "qsa"
 ABI = (
     ROOT
     / "backends"

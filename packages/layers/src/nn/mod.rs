@@ -8,10 +8,8 @@ mod embedding;
 mod experts;
 mod fused;
 mod gated_delta;
-mod gated_delta_moe;
 mod head;
 mod hyper;
-mod indexed_moe;
 mod linear;
 mod mlp;
 mod moe;
@@ -36,12 +34,8 @@ pub use fused::{AR_GRN_BT_STAGING, AR_GRN_STAGING, SymmetricStaging, ar_grn_dire
 pub use gated_delta::{
     GatedDeltaConfig, GatedDeltaNet, LayerType, LinearAttentionConfig, state_dtype,
 };
-pub use gated_delta_moe::{
-    ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, StreamShape,
-};
 pub use head::{Head, distribution, sample};
 pub use hyper::{HyperConnection, HyperStreams, SinkhornConfig, centred_rms_norm};
-pub use indexed_moe::{IndexedAttentionBlock, IndexedMoeLayer, IndexedShape};
 pub use linear::{Linear, Partial, RowLinear};
 pub use mlp::{Mlp, UngatedMlp};
 pub use moe::{ChosenRoutes, Moe, MoeConfig, Routing, Scoring, SparseMoe, SparseMoeConfig};

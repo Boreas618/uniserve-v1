@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::mesh::DeviceMesh;
-use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
+use crate::model::{AdapterFormat, Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
 use crate::request::Request;
 use crate::runner::Runner;
 use crate::tensor::Tensor;
@@ -21,6 +21,9 @@ use crate::{Error, Result, abi};
 pub trait Architecture {
     /// `Model::blocks` of the architecture's model, of the checkpoint the base lent.
     fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>>;
+
+    /// `Model::adapter_format` of the architecture's model.
+    fn adapter_format(&self) -> Option<AdapterFormat>;
 
     /// Opens the model on this rank and returns an opaque handle kept for the instance's lifetime.
     fn open(&mut self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64>;
@@ -181,6 +184,9 @@ impl Interface for dyn Architecture {
                 output(&architecture.workspace(model, &request)?)
             }
 
+            // adapter_format() -> optional declarative weight-adapter container format.
+            methods::ADAPTER_FORMAT => output(&architecture.adapter_format()),
+
             other => Err(unknown(Self::NAME, other)),
         }
     }
@@ -217,6 +223,10 @@ impl<M: Model> Typed<M> {
 impl<M: Model> Architecture for Typed<M> {
     fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>> {
         M::blocks(checkpoint)
+    }
+
+    fn adapter_format(&self) -> Option<AdapterFormat> {
+        M::adapter_format()
     }
 
     fn open(&mut self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {

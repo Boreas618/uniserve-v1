@@ -626,6 +626,38 @@ pub(crate) fn blocks(
         .map_err(refused)
 }
 
+/// The declarative weight-adapter format the registered model declares for the architecture of
+/// `checkpoint` (`hlse::model::Model::adapter_format`), or `None` when the model declares none.
+///
+/// # Errors
+///
+/// No model registered for the architecture, or a package call failure.
+pub(crate) fn adapter_format(
+    (builtins, module): (&Module, Option<&Module>),
+    checkpoint: &weights::Checkpoint,
+) -> weights::Result<Option<hlse::model::AdapterFormat>> {
+    let architecture = architecture(checkpoint.root())?;
+    if !serves_architecture(builtins, module, &architecture)? {
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
+    }
+    let opened = Arc::new(weights::Checkpoint::config_only(checkpoint.root()));
+    let store = Arc::new(crate::stats::Store::new());
+    let (objects, _host) = Meta::new(opened).into_objects(&store, Arc::new(registry::Unreachable));
+    let mut registry =
+        Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
+
+    registry
+        .call(
+            model_methods::NAME,
+            &architecture,
+            model_methods::ADAPTER_FORMAT,
+            &(),
+        )
+        .map_err(refused)
+}
+
 /// Whether the deployment's `module` or a model package of the built-in packages' module
 /// `builtins` registers a model for `architecture`.
 ///
@@ -1932,7 +1964,7 @@ mod tests {
 
         let first = open_checkpoint(dir.path(), None, None).unwrap();
         let second = open_checkpoint(dir.path(), None, None).unwrap();
-        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.fingerprint().unwrap(), second.fingerprint().unwrap());
         assert_eq!(first.read("w").unwrap(), vec![1, 2, 3, 4]);
         // Independent read tracking across cached views.
         assert!(second.reading().0.is_empty());
@@ -1940,7 +1972,7 @@ mod tests {
         // Replacing the shard invalidates the cache and reads the new bytes.
         write_shard(&[9, 8, 7, 6, 5, 4]);
         let third = open_checkpoint(dir.path(), None, None).unwrap();
-        assert_ne!(third.fingerprint(), first.fingerprint());
+        assert_ne!(third.fingerprint().unwrap(), first.fingerprint().unwrap());
         assert_eq!(third.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
     }
 
@@ -1964,7 +1996,7 @@ mod tests {
             let _entered = scope.enter();
             let first = open_checkpoint(dir.path(), None, None).unwrap();
             let second = open_checkpoint(dir.path(), None, None).unwrap();
-            assert_eq!(first.fingerprint(), second.fingerprint());
+            assert_eq!(first.fingerprint().unwrap(), second.fingerprint().unwrap());
             drop(first);
             drop(second);
             // Still retained by the active epoch scope while the epoch lives.

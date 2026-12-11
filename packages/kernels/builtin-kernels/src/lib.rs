@@ -22,6 +22,7 @@ mod tensor;
 mod triton;
 
 pub use attention::{AttentionTactic, register_paged_attention};
+pub use core::{CollectiveTactic, register_collective};
 
 /// Registers every built-in kernel.
 pub fn register() {

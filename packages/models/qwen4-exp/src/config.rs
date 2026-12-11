@@ -3,13 +3,15 @@
 use hlse::context::Context;
 use hlse::prelude::{DType, Result, Split};
 use layers::nn::{
-    AttentionConfig, GatedDeltaConfig, IndexedShape, LinearAttentionConfig, MtpConfig, NgramConfig,
-    PleConfig, Rotary, SparseMoeConfig, StreamShape,
+    AttentionConfig, GatedDeltaConfig, LinearAttentionConfig, MtpConfig, NgramConfig, PleConfig,
+    Rotary, SparseMoeConfig,
 };
 pub use layers::nn::{LayerType, RopeParameters};
 use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use layers::quantization::Quantization;
 use serde::Deserialize;
+
+use crate::fused::{IndexedShape, StreamShape};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.

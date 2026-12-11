@@ -62,6 +62,7 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import dataclasses
+import fcntl
 import functools
 import hashlib
 import importlib.machinery
@@ -567,6 +568,20 @@ def _download(
             run_with(owned)
 
 
+#: Bytes written between stderr progress heartbeats during streaming downloads.
+_PROGRESS_STEP_BYTES = 1 << 20
+
+
+def _part_path(destination: Path, digest: str) -> Path:
+    """Deterministic content-digest partial file path beside ``destination``."""
+    return destination.parent / f".{digest}.part"
+
+
+def _lock_path(destination: Path, digest: str) -> Path:
+    """Advisory lock file serializing writers for ``digest``."""
+    return destination.parent / f".{digest}.lock"
+
+
 def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
     """One request of ``url`` that continues ``destination`` from its length.
 
@@ -584,12 +599,32 @@ def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
             return
         if response.status == 206 and written:
             mode = "ab"
+            total = written
         elif response.status == 200:
             mode = "wb"
+            total = 0
         else:
             raise FetchError(f"fetching {url}: HTTP {response.status}")
+        next_report = total + _PROGRESS_STEP_BYTES
         with destination.open(mode) as stream:
-            shutil.copyfileobj(response, stream)
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                stream.write(chunk)
+                total += len(chunk)
+                if total >= next_report:
+                    print(
+                        f"fetching {destination.name}: {total} bytes",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    next_report = total + _PROGRESS_STEP_BYTES
+        print(
+            f"fetched {destination.name}: {total} bytes",
+            file=sys.stderr,
+            flush=True,
+        )
     finally:
         response.release_conn()
 
@@ -597,7 +632,7 @@ def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
 def _verified(path: Path, digest: str, where: str) -> None:
     actual = sha256_of_file(path)
     if actual != digest:
-        path.unlink()
+        path.unlink(missing_ok=True)
         raise FetchError(
             f"{where} has sha256 {actual}, the manifest says {digest}"
         )
@@ -608,31 +643,36 @@ def _place(
 ) -> None:
     """Writes one cached file through ``write``, verified before it is visible.
 
-    ``write`` fills a file of its own beside ``path``; that file is verified
-    against ``digest`` and renamed onto ``path`` only when it matches. Builds
-    that fetch the same pin at once (the compile cache builds its modules
-    concurrently, and a cold cache is fetched by each of them) therefore never
-    read, verify or remove another's partly written file: each renames a
-    complete, verified copy, and a later rename replaces equal contents.
+    The in-progress file is named deterministically by its expected content
+    digest (``.<digest>.part``) under a persistent advisory file lock
+    (``.<digest>.lock``) so interrupted downloads resume across process restarts
+    instead of starting over in random temporary files, while concurrent writers
+    targeting the same digest always serialize on the same lock inode and never
+    corrupt the shared partial file. The partial file is removed after atomic
+    placement or on digest mismatch, and preserved on transient interruption for
+    resume; the lock file is kept in place (never unlinked while active).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, prefix=f".{path.name}.", delete=False
-    ) as temporary:
-        staged = Path(temporary.name)
-    try:
-        write(staged)
-        _verified(staged, digest, where)
-        with staged.open("rb") as handle:
-            os.fsync(handle.fileno())
-        staged.replace(path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
+    staged = _part_path(path, digest)
+    lock_file = _lock_path(path, digest)
+    with lock_file.open("a+b") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
-            os.fsync(dir_fd)
+            if path.is_file() and sha256_of_file(path) == digest:
+                staged.unlink(missing_ok=True)
+                return
+            write(staged)
+            _verified(staged, digest, where)
+            with staged.open("rb") as handle:
+                os.fsync(handle.fileno())
+            staged.replace(path)
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         finally:
-            os.close(dir_fd)
-    finally:
-        staged.unlink(missing_ok=True)
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def manifest(source: Pin, cache: Path, offline: bool = False) -> dict[str, str]:

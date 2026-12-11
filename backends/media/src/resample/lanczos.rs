@@ -9,13 +9,9 @@
 //! module keeps that structure: the same coefficient grid, the same
 //! quantization of the weights, the same accumulation bias and the same clip.
 
-use std::any::Any;
-use std::collections::VecDeque;
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use rayon::prelude::*;
 
-use super::elements;
+use crate::limits::{ChildLimits, elements_within};
 use crate::{Error, Result};
 
 /// Fixed-point bits of a weight. Pillow's `PRECISION_BITS = 32 - 8 - 2`:
@@ -65,8 +61,8 @@ struct Filter {
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the filter bank exceeds what one resample may hold.
-fn filter(input: usize, output: usize) -> Result<Filter> {
+/// [`Error::Invalid`] when the filter bank exceeds `max_bytes`.
+fn filter(input: usize, output: usize, max_bytes: usize) -> Result<Filter> {
     let scale = input as f64 / output as f64;
     let filter_scale = scale.max(1.0);
     let support = LANCZOS_SUPPORT * filter_scale;
@@ -78,7 +74,8 @@ fn filter(input: usize, output: usize) -> Result<Filter> {
 
     let mut starts = Vec::with_capacity(output);
     let mut counts = Vec::with_capacity(output);
-    let mut weights = vec![0i32; elements::<i32>("a LANCZOS filter bank", &[output, width])?];
+    let mut weights =
+        vec![0i32; elements_within::<i32>("a LANCZOS filter bank", &[output, width], max_bytes)?];
     let inverse_scale = 1.0 / filter_scale;
     let mut raw = Vec::with_capacity(width);
     for out in 0..output {
@@ -130,6 +127,13 @@ fn quantize(weight: f64) -> i32 {
     }
 }
 
+/// Parallelism budget and optional caller-owned `rayon` pool for one resample pass.
+#[derive(Clone, Copy)]
+struct Execution<'a> {
+    threads: usize,
+    pool: Option<&'a rayon::ThreadPool>,
+}
+
 /// Applies one axis' filter to 8-bit samples.
 ///
 /// `horizontal` resamples each row of an `input.0`-wide image into
@@ -142,12 +146,13 @@ fn pass(
     output: (usize, usize),
     channels: usize,
     horizontal: bool,
+    exec: Execution<'_>,
 ) -> Vec<u8> {
     let (input_width, input_height) = input;
     let (output_width, output_height) = output;
     if horizontal {
         let mut out = vec![0u8; output_width * input_height * channels];
-        over_rows(&mut out, output_width * channels, |row, out_row| {
+        over_rows(&mut out, output_width * channels, exec, |row, out_row| {
             let source_row = &source[row * input_width * channels..][..input_width * channels];
             for column in 0..output_width {
                 let start = filter.starts[column];
@@ -166,7 +171,7 @@ fn pass(
         out
     } else {
         let mut out = vec![0u8; output_height * output_width * channels];
-        over_rows(&mut out, output_width * channels, |row, out_row| {
+        over_rows(&mut out, output_width * channels, exec, |row, out_row| {
             let start = filter.starts[row];
             let count = filter.counts[row];
             let weights = &filter.weights[row * filter.width..][..count];
@@ -187,294 +192,57 @@ fn pass(
     }
 }
 
-/// Minimum RGB24 output bytes before dispatching bands onto the global resample worker pool
+/// Minimum RGB24 output bytes before dispatching rows onto a `rayon` thread pool
 /// (65,536 pixels * 3 bytes). Small images run inline to avoid synchronization overhead.
 const PARALLEL_BYTES_THRESHOLD: usize = 65_536 * 3;
 
-/// Shared synchronization state for one synchronous [`over_rows`] scatter/gather batch.
-struct BatchState {
-    remaining: AtomicUsize,
-    done_lock: Mutex<()>,
-    done_cvar: Condvar,
-    panicked: Mutex<Option<Box<dyn Any + Send>>>,
-}
-
-impl BatchState {
-    fn new(pending_jobs: usize) -> Self {
-        Self {
-            remaining: AtomicUsize::new(pending_jobs),
-            done_lock: Mutex::new(()),
-            done_cvar: Condvar::new(),
-            panicked: Mutex::new(None),
-        }
-    }
-
-    fn record_panic(&self, payload: Box<dyn Any + Send>) {
-        let mut slot = self
-            .panicked
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if slot.is_none() {
-            *slot = Some(payload);
-        }
-    }
-
-    fn complete_one(&self) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Acquire `done_lock` before notifying so a waiter that checked `remaining` under
-            // `done_lock` cannot miss this wakeup.
-            let _guard = self
-                .done_lock
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            self.done_cvar.notify_all();
-        }
-    }
-
-    fn wait_done(&self) {
-        let mut guard = self
-            .done_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        while self.remaining.load(Ordering::Acquire) != 0 {
-            guard = self
-                .done_cvar
-                .wait(guard)
-                .unwrap_or_else(|poison| poison.into_inner());
-        }
-    }
-}
-
-/// One row-band task queued onto the global bounded [`ResamplePool`].
+/// Runs `work` over every row of `out` using safe `rayon` parallelism bounded by the caller's
+/// `exec.threads` budget (or reusing `exec.pool` when provided).
 ///
-/// The raw pointers (`env`, `out_ptr`) borrow stack data owned by the calling [`over_rows`]
-/// frame; [`BatchGuard`] guarantees that [`over_rows`] does not return or unwind until every
-/// queued `RowJob` for its batch has finished executing and released those pointers.
-struct RowJob {
-    run: fn(*const (), usize, *mut u8, usize, usize),
-    env: *const (),
-    first_row: usize,
-    out_ptr: *mut u8,
-    out_len: usize,
+/// Each row reads `source` and writes only its own disjoint slice, so parallel execution is
+/// bit-for-bit identical to sequential execution.
+fn over_rows<F: Fn(usize, &mut [u8]) + Sync + Send>(
+    out: &mut [u8],
     row_bytes: usize,
-    batch: Arc<BatchState>,
-}
-
-// SAFETY: `RowJob` is only constructed for `F: Fn(usize, &mut [u8]) + Sync` (so sharing `env`
-// across threads is sound) and each job owns a strictly disjoint `&mut [u8]` slice (`out_ptr`,
-// `out_len`) partitioned by `chunks_mut`. `BatchGuard` keeps both borrows alive until all jobs
-// complete.
-unsafe impl Send for RowJob {}
-
-impl RowJob {
-    fn execute(self) {
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            (self.run)(
-                self.env,
-                self.first_row,
-                self.out_ptr,
-                self.out_len,
-                self.row_bytes,
-            );
-        }));
-        if let Err(payload) = result {
-            self.batch.record_panic(payload);
-        }
-        self.batch.complete_one();
-    }
-}
-
-/// Process-wide worker thread pool for LANCZOS row passes sized from host CPU parallelism,
-/// spawning background worker threads lazily on demand up to `available_parallelism - 1`.
-struct ResamplePool {
-    /// Total parallelism (background workers + calling thread), derived from host CPUs.
-    parallelism: usize,
-    /// Number of background worker threads spawned so far (monotonically grows on demand).
-    spawned: Mutex<usize>,
-    queue: Mutex<VecDeque<RowJob>>,
-    wake: Condvar,
-}
-
-impl ResamplePool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<ResamplePool> = OnceLock::new();
-        POOL.get_or_init(Self::new)
-    }
-
-    fn new() -> Self {
-        Self {
-            parallelism: crate::limits::host_parallelism(),
-            spawned: Mutex::new(0),
-            queue: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
-        }
-    }
-
-    fn ensure_workers(&'static self, needed_background: usize) {
-        let target = needed_background.min(self.parallelism.saturating_sub(1));
-        if target == 0 {
-            return;
-        }
-        let mut spawned = self
-            .spawned
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        while *spawned < target {
-            let index = *spawned;
-            if std::thread::Builder::new()
-                .name(format!("hlse-media-resample-{index}"))
-                .spawn(move || self.worker_loop())
-                .is_err()
-            {
-                break;
-            }
-            *spawned += 1;
-        }
-    }
-
-    fn worker_loop(&self) {
-        loop {
-            let job = {
-                let mut queue = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                loop {
-                    if let Some(job) = queue.pop_front() {
-                        break job;
-                    }
-                    queue = self
-                        .wake
-                        .wait(queue)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                }
-            };
-            job.execute();
-        }
-    }
-
-    fn try_pop(&self) -> Option<RowJob> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .pop_front()
-    }
-}
-
-/// Ensures every queued job referencing the caller's stack frame completes before [`over_rows`]
-/// returns or unwinds.
-struct BatchGuard {
-    batch: Arc<BatchState>,
-}
-
-impl Drop for BatchGuard {
-    fn drop(&mut self) {
-        self.batch.wait_done();
-    }
-}
-
-fn run_band<F: Fn(usize, &mut [u8]) + Sync>(
-    env: *const (),
-    first_row: usize,
-    out_ptr: *mut u8,
-    out_len: usize,
-    row_bytes: usize,
+    exec: Execution<'_>,
+    work: F,
 ) {
-    // SAFETY: `env` points to the live `F` owned by `over_rows`, which stays pinned on the
-    // caller's stack until `BatchGuard::drop` observes `remaining == 0`. `out_ptr..out_ptr+out_len`
-    // is a unique disjoint band split from `out` via `chunks_mut`.
-    let (work, band) = unsafe {
-        (
-            &*env.cast::<F>(),
-            std::slice::from_raw_parts_mut(out_ptr, out_len),
-        )
-    };
-    for (offset, bytes) in band.chunks_exact_mut(row_bytes).enumerate() {
-        work(first_row + offset, bytes);
-    }
-}
-
-/// Runs `work` over every row of `out`, sharing large images across the global bounded
-/// [`ResamplePool`].
-///
-/// A reference image is enlarged on a request's critical path, and a row of a pass reads the source
-/// and writes its own bytes alone, so the rows run side by side and change no byte.
-fn over_rows<F: Fn(usize, &mut [u8]) + Sync>(out: &mut [u8], row_bytes: usize, work: F) {
     let rows = out.len() / row_bytes.max(1);
-    let pool = ResamplePool::global();
-    if rows <= 1 || out.len() < PARALLEL_BYTES_THRESHOLD || pool.parallelism <= 1 {
+    let workers = exec.threads.max(1).min(rows);
+    if workers <= 1 || out.len() < PARALLEL_BYTES_THRESHOLD {
         for (row, bytes) in out.chunks_exact_mut(row_bytes).enumerate() {
             work(row, bytes);
         }
         return;
     }
 
-    let workers = pool.parallelism.min(rows);
-    pool.ensure_workers(workers.saturating_sub(1));
-    let run = rows.div_ceil(workers).max(1);
-
-    let mut bands = out.chunks_mut(run * row_bytes);
-    let Some(first_band) = bands.next() else {
-        return;
+    let run_par = |pool: &rayon::ThreadPool, target: &mut [u8]| {
+        pool.install(|| {
+            target
+                .par_chunks_exact_mut(row_bytes)
+                .enumerate()
+                .for_each(|(row, bytes)| work(row, bytes));
+        });
     };
-    let tail_bands: Vec<(usize, *mut u8, usize)> = bands
-        .enumerate()
-        .map(|(index, slice)| ((index + 1) * run, slice.as_mut_ptr(), slice.len()))
-        .collect();
 
-    if tail_bands.is_empty() {
-        for (row, bytes) in first_band.chunks_exact_mut(row_bytes).enumerate() {
+    if let Some(pool) = exec.pool {
+        run_par(pool, out);
+        return;
+    }
+
+    // No pre-built pool was supplied by the caller: spin up a scoped pool strictly capped at
+    // `workers` threads so resampling never oversubscribes the caller's thread budget or leaves
+    // untracked global threads behind.
+    if let Ok(scoped) = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|index| format!("hlse-media-resample-{index}"))
+        .build()
+    {
+        run_par(&scoped, out);
+    } else {
+        for (row, bytes) in out.chunks_exact_mut(row_bytes).enumerate() {
             work(row, bytes);
         }
-        return;
-    }
-
-    let batch = Arc::new(BatchState::new(tail_bands.len()));
-    let guard = BatchGuard {
-        batch: Arc::clone(&batch),
-    };
-    let env: *const () = (&raw const work).cast::<()>();
-    {
-        let mut queue = pool
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for (first_row, out_ptr, out_len) in tail_bands {
-            queue.push_back(RowJob {
-                run: run_band::<F>,
-                env,
-                first_row,
-                out_ptr,
-                out_len,
-                row_bytes,
-                batch: Arc::clone(&batch),
-            });
-        }
-        pool.wake.notify_all();
-    }
-
-    // Execute the first band inline on the calling thread, then help drain queued jobs while
-    // waiting for our remaining bands so concurrent callers never stall passively.
-    for (row, bytes) in first_band.chunks_exact_mut(row_bytes).enumerate() {
-        work(row, bytes);
-    }
-    while batch.remaining.load(Ordering::Acquire) != 0 {
-        if let Some(job) = pool.try_pop() {
-            job.execute();
-        } else {
-            batch.wait_done();
-            break;
-        }
-    }
-
-    drop(guard);
-    if let Some(payload) = batch
-        .panicked
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take()
-    {
-        panic::resume_unwind(payload);
     }
 }
 
@@ -486,8 +254,8 @@ fn clip8(sum: i64) -> u8 {
     (sum >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
-/// Resizes an RGB24 image exactly as Pillow's `Image.resize(size, LANCZOS)`
-/// does.
+/// Resizes an RGB24 image exactly as Pillow's `Image.resize(size, LANCZOS)` does, bounded by
+/// `limits.output_bytes` and `limits.effective_threads()` (optionally reusing `pool`).
 ///
 /// The input is `height` rows of `width` RGB triples; the output is
 /// `out_height` rows of `out_width` triples. A resize to the same size is a
@@ -497,13 +265,15 @@ fn clip8(sum: i64) -> u8 {
 ///
 /// Returns [`Error::Invalid`] when a dimension is zero, the input is not
 /// `width * height * 3` bytes, or a raster or filter bank the resize holds
-/// overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
-pub(super) fn lanczos_resize(
+/// overflows or exceeds `limits.output_bytes`.
+pub(crate) fn lanczos_resize_in_pool(
     source: &[u8],
     width: u32,
     height: u32,
     out_width: u32,
     out_height: u32,
+    limits: &ChildLimits,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<u8>> {
     let (width, height, out_width, out_height) = (
         width as usize,
@@ -516,7 +286,12 @@ pub(super) fn lanczos_resize(
             "an image raster must be positive".to_owned(),
         ));
     }
-    let input = elements::<u8>("an RGB24 image", &[width, height, 3])?;
+    let max_bytes = limits.output_bytes;
+    let exec = Execution {
+        threads: limits.effective_threads(),
+        pool,
+    };
+    let input = elements_within::<u8>("an RGB24 image", &[width, height, 3], max_bytes)?;
     if source.len() != input {
         return Err(Error::Invalid(format!(
             "an RGB24 image of {width}x{height} needs {input} bytes, {} were given",
@@ -527,33 +302,50 @@ pub(super) fn lanczos_resize(
         return Ok(source.to_vec());
     }
     // Both rasters the resize allocates: the horizontal pass's and the result.
-    elements::<u8>("a resized RGB24 image", &[out_width, height, 3])?;
-    elements::<u8>("a resized RGB24 image", &[out_width, out_height, 3])?;
+    elements_within::<u8>("a resized RGB24 image", &[out_width, height, 3], max_bytes)?;
+    elements_within::<u8>(
+        "a resized RGB24 image",
+        &[out_width, out_height, 3],
+        max_bytes,
+    )?;
 
     // Pillow resamples horizontally first and clips the intermediate image to
     // 8 bits before the vertical pass.
     let horizontal = if out_width != width {
         pass(
-            &filter(width, out_width)?,
+            &filter(width, out_width, max_bytes)?,
             source,
             (width, height),
             (out_width, height),
             3,
             true,
+            exec,
         )
     } else {
         source.to_vec()
     };
     if out_height != height {
         Ok(pass(
-            &filter(height, out_height)?,
+            &filter(height, out_height, max_bytes)?,
             &horizontal,
             (out_width, height),
             (out_width, out_height),
             3,
             false,
+            exec,
         ))
     } else {
         Ok(horizontal)
     }
+}
+
+pub(super) fn lanczos_resize_with_limits(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    limits: &ChildLimits,
+) -> Result<Vec<u8>> {
+    lanczos_resize_in_pool(source, width, height, out_width, out_height, limits, None)
 }

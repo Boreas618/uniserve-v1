@@ -48,7 +48,6 @@ The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`
 | foldhash | 0.2.0 | Zlib | crates.io | linked |  |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | crates.io | linked |  |
 | fraction | 0.17.0 | MIT OR Apache-2.0 | crates.io | linked |  |
-| fused-layers | 2.0.0 | Apache-2.0 | workspace: packages/kernels/fused-layers | linked |  |
 | generic-array | 0.14.7 | MIT | crates.io | linked |  |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | graph-runner | 2.0.0 | Apache-2.0 | workspace: packages/runners/graph-runner | linked |  |
