@@ -481,9 +481,14 @@ impl EpochLoop {
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
+        let launch_states = self.launch.policy_states.clone();
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
             let mut guard = service::lock(&slot);
+            let fresh = guard.is_none();
             let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
+            if fresh && !launch_states.is_empty() {
+                host.restore_policies(&launch_states);
+            }
             let target_lost = match host.target_lost() {
                 hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
                 hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
@@ -540,7 +545,7 @@ impl EpochLoop {
                     let mut guard = service::lock(&slot);
                     guard
                         .as_mut()
-                        .map_or_else(Vec::new, controllers::ControllerHost::save_policies)
+                        .map_or_else(Vec::new, controllers::ControllerHost::save_synced_policies)
                 };
                 states.extend(snapshot_scheduler());
                 let decision = wire::ControllerDecision {

@@ -379,6 +379,12 @@ pub(crate) struct ControllerHost {
     /// restoring whenever the daemon's state advances (new engine, program swap, trap reload, or
     /// failover from another replica).
     last_saved: BTreeMap<String, Vec<u8>>,
+    /// Whether this host instance has been synchronized with daemon-owned policy state via
+    /// [`Self::tune_with_policies`]. A host lazily opened only for [`Self::target_lost`] (for
+    /// example on an untuned DP sibling or after a `Program` hot-swap) stays unsynced so
+    /// `snapshot_only` never overwrites daemon-persisted controller records with zeroed or stale
+    /// instance state.
+    synced: bool,
 }
 
 impl ControllerHost {
@@ -413,6 +419,7 @@ impl ControllerHost {
             shared,
             due: BTreeMap::new(),
             last_saved: BTreeMap::new(),
+            synced: false,
         })
     }
 
@@ -450,6 +457,18 @@ impl ControllerHost {
                 }
             }
         }
+    }
+
+    /// Snapshots [`hlse::Checkpointable`] soft state from every registered controller only if this
+    /// host instance has already synchronized with daemon-owned state through
+    /// [`Self::tune_with_policies`]. Returns an empty vector when unsynced (for example when the
+    /// host was lazily opened only by `ReadTargetLost`), preventing zeroed or stale controller
+    /// instances from clobbering the daemon's authoritative store on `snapshot_only`.
+    pub(crate) fn save_synced_policies(&mut self) -> Vec<PolicyState> {
+        if !self.synced {
+            return Vec::new();
+        }
+        self.save_policies()
     }
 
     /// Snapshots [`hlse::Checkpointable`] soft state from every registered controller through the
@@ -515,6 +534,7 @@ impl ControllerHost {
             match self.registry.reinstantiate_deployment() {
                 Ok(()) => {
                     self.last_saved.clear();
+                    self.synced = false;
                     tracing::info!("the deployment's controllers are loaded again after: {ended}")
                 }
                 Err(error) => {
@@ -524,6 +544,7 @@ impl ControllerHost {
         }
 
         self.restore_policies(incoming_states);
+        self.synced = true;
 
         let mut answers = Vec::new();
         for key in self.registry.keys(INTERFACE) {
@@ -1131,6 +1152,100 @@ mod tests {
         assert_eq!(
             (switched.tensor_parallel_size, switched.data_parallel_size),
             (1, 2)
+        );
+    }
+
+    /// Regression test (P0-1): a fresh `ControllerHost` lazily opened only for `ReadTargetLost`
+    /// (such as an untuned DP sibling or a freshly program-swapped engine) has never run
+    /// `tune_with_policies` and stays unsynced: `save_synced_policies()` must return empty rather
+    /// than emitting zeroed `Layout` bytes that would overwrite the daemon's persisted history.
+    #[test]
+    fn unsynced_host_after_target_lost_returns_empty_snapshot_without_overwriting_daemon() {
+        const RUNNING: &str = "hlse_scheduler_running_requests";
+        const TOKENS: &str = "generation_tokens_total";
+
+        let builtins = registry::tree_builtins().expect("built-in packages build");
+        let store1 = Arc::new(crate::stats::Store::new());
+        let mut tuned_host = ControllerHost::open_with(
+            builtins,
+            Some(layout_deployment()),
+            &store1,
+            Arc::new(registry::Unreachable),
+        )
+        .expect("open tuned controller host");
+
+        let make_ctx = |now_ns: u64| {
+            let mut ctx = periodic(now_ns);
+            ctx.series.insert(
+                RUNNING.to_owned(),
+                SeriesReadings {
+                    p50: 8.0,
+                    ..SeriesReadings::default()
+                },
+            );
+            ctx.series.insert(
+                TOKENS.to_owned(),
+                SeriesReadings {
+                    rate: 100.0,
+                    ..SeriesReadings::default()
+                },
+            );
+            ctx
+        };
+
+        let mut options = sample_options(&[]);
+        options.tensor_parallel_size = 2;
+        options.data_parallel_size = 1;
+        let t1 = tuned_host.tune_with_policies(
+            &options,
+            make_ctx(5_000_000_000),
+            Asked::Due(5_000_000_000),
+            &[],
+        );
+        let t2 = tuned_host.tune_with_policies(
+            &options,
+            make_ctx(10_000_000_000),
+            Asked::Due(10_000_000_000),
+            &t1.policy_states,
+        );
+        assert!(
+            t2.policy_states
+                .iter()
+                .any(|p| p.interface == INTERFACE && p.key == "layout" && !p.state.is_empty()),
+            "tuned host must persist non-empty layout state"
+        );
+
+        // Simulate a sibling replica or freshly program-swapped engine handling `ReadTargetLost`
+        // followed immediately by `TuneControllers { snapshot_only: true }`.
+        let store2 = Arc::new(crate::stats::Store::new());
+        let mut untuned_host = ControllerHost::open_with(
+            builtins,
+            Some(layout_deployment()),
+            &store2,
+            Arc::new(registry::Unreachable),
+        )
+        .expect("open untuned controller host");
+        untuned_host.restore_policies(&[]);
+        assert_eq!(untuned_host.target_lost(), TargetLost::Rollback);
+        assert!(
+            untuned_host.save_synced_policies().is_empty(),
+            "unsynced host opened only for target_lost must emit no controller state on snapshot_only"
+        );
+
+        // Once the host actually synchronizes through `tune_with_policies`, `save_synced_policies`
+        // captures its live state normally.
+        let _ = untuned_host.tune_with_policies(
+            &options,
+            make_ctx(15_000_000_000),
+            Asked::Due(15_000_000_000),
+            &t2.policy_states,
+        );
+        let synced_snapshot = untuned_host.save_synced_policies();
+        assert!(
+            synced_snapshot
+                .iter()
+                .any(|p| p.interface == INTERFACE && p.key == "layout" && !p.state.is_empty()),
+            "synced host must emit layout state on snapshot_only"
         );
     }
 }

@@ -1454,6 +1454,9 @@ impl Leader {
             for (launch, _) in &mut launches {
                 launch.policy_states = policy_states.clone();
             }
+            for (target_args, _) in &mut targets {
+                target_args.policy_states = policy_states.clone();
+            }
         }
 
         let update = Update::epoch(

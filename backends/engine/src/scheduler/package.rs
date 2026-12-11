@@ -276,19 +276,42 @@ impl Schedule {
         self.boundary.samples()
     }
 
-    /// Saves the serving schedule's opaque [`hlse::Checkpointable`] soft state.
-    pub(crate) fn save_state(&mut self) -> Result<Vec<u8>, Fault> {
-        self.decide(|schedule| schedule.save())
+    /// Runs a policy-checkpoint registry operation without advancing `self.calls`, updating
+    /// `self.fell_back` if a deployment-module schedule faulted and fell back to the built-in.
+    fn policy_call<R>(
+        &mut self,
+        op: impl FnOnce(&mut Registry) -> Result<R, registry::Error>,
+    ) -> Result<R, Fault> {
+        let was_deployment = self
+            .binding
+            .serving()
+            .registry
+            .resolves_in_deployment(INTERFACE, KEY);
+        let result = op(&mut self.binding.serving_mut().registry).map_err(Fault::Package);
+        let registry = &self.binding.serving().registry;
+        self.fell_back = was_deployment
+            && !registry.resolves_in_deployment(INTERFACE, KEY)
+            && registry.resolves(INTERFACE, KEY);
+        result
     }
 
-    /// Restores opaque [`hlse::Checkpointable`] soft state into the serving schedule.
+    /// Saves the serving schedule's opaque [`hlse::Checkpointable`] soft state via the unified
+    /// [`registry::PolicyKind::Schedule`] registry path without advancing `self.calls`.
+    pub(crate) fn save_state(&mut self) -> Result<Vec<u8>, Fault> {
+        self.policy_call(|registry| registry.save_policy(registry::PolicyKind::Schedule, KEY))
+    }
+
+    /// Restores opaque [`hlse::Checkpointable`] soft state into the serving schedule via the
+    /// unified [`registry::PolicyKind::Schedule`] registry path without advancing `self.calls`.
     ///
     /// Empty state bytes are a no-op.
     pub(crate) fn restore_state(&mut self, state: Vec<u8>) -> Result<(), Fault> {
         if state.is_empty() {
             return Ok(());
         }
-        self.decide(|schedule| schedule.restore(state))
+        self.policy_call(|registry| {
+            registry.restore_policy(registry::PolicyKind::Schedule, KEY, state)
+        })
     }
 
     /// What a schedule of this scheduler is instantiated over ([`Preparation`]), which another
