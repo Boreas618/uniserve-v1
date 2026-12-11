@@ -27,6 +27,12 @@
 //!   encoding ([`MainProcessResponse::Operated`]); among them the operations the daemon commands
 //!   on every rank beside the batches ([`RankOperation`]), responded with their typed reports
 //!   ([`RankReports`]).
+//! - **A sanitizer's slots** among a group's batches: the scheduler node enqueues a slot on the
+//!   peer's ranks and releases or aborts it ([`MainProcessRequest::SanitizerSlot`],
+//!   [`MainProcessRequest::ReleaseSanitizerSlot`]). A sanitizer that runs on the peer's host
+//!   alone asks the scheduler node for the slot and decides it
+//!   ([`MainProcessResponse::SanitizerSlotWanted`], [`MainProcessRequest::SanitizerSlotPrepared`],
+//!   [`MainProcessResponse::SanitizerSlotDecided`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -106,6 +112,16 @@ pub(crate) enum MainProcessRequest {
     ReleaseSanitizerSlot {
         token: u64,
         proceed: bool,
+        reason: Option<String>,
+    },
+    /// Answers a peer's [`MainProcessResponse::SanitizerSlotWanted`] once Phase 1 of the slot the
+    /// scheduler node enqueued for it ended on every host the route spans: `ok` when every
+    /// participating worker parked at the slot, or the reason it aborted. The peer's sanitizer
+    /// decides the slot next ([`MainProcessResponse::SanitizerSlotDecided`]). Carries no response
+    /// frame (`ToPeer::id == 0`).
+    SanitizerSlotPrepared {
+        token: u64,
+        ok: bool,
         reason: Option<String>,
     },
     /// Maps a completion of the buffer pool, with the request it responds, into
@@ -255,6 +271,11 @@ impl MainProcessRequest {
             proceed,
             reason,
         }
+    }
+
+    /// Constructs the Phase-1 answer to a peer that asked for sanitizer slot `token`.
+    pub(crate) fn sanitizer_slot_prepared(token: u64, ok: bool, reason: Option<String>) -> Self {
+        Self::SanitizerSlotPrepared { token, ok, reason }
     }
 
     /// Constructs the request that maps `completion`, the response to
@@ -715,6 +736,10 @@ pub(crate) enum ResponseKind {
     LiftReclaim,
     /// Unsolicited cold-capture admission notification relayed from a peer host.
     ColdAdmitted,
+    /// Unsolicited request of a sanitizer on a peer host for a sanitizer slot on this route.
+    SanitizerSlotWanted,
+    /// Unsolicited decision of a peer host's sanitizer on the slot it asked for.
+    SanitizerSlotDecided,
     /// Explicit Phase-1 per-host acknowledgement for [`MainProcessRequest::StageCold`].
     ColdInstalled,
     /// Explicit cancellation reply (for example retryable transient memory pressure or superseded
@@ -846,6 +871,21 @@ pub(crate) enum MainProcessResponse {
         generation: u64,
         key: Key,
     },
+    /// A sanitizer colocated with this peer's ranks, whose session the scheduler node takes no
+    /// part in (another engine's on the peer's host), asks the scheduler node to enqueue sanitizer
+    /// slot `token` across `groups` of this route (`FromPeer::id == 0`): only the scheduler node
+    /// orders a job among every rank of a group. The scheduler node answers with
+    /// [`MainProcessRequest::SanitizerSlotPrepared`]. `token` is the asking process's
+    /// (`SanitizerSlotRegistry::next_token`), which no other process issues.
+    SanitizerSlotWanted { groups: Vec<GroupId>, token: u64 },
+    /// The asking sanitizer's decision on the slot it asked for with
+    /// [`Self::SanitizerSlotWanted`] (`FromPeer::id == 0`): the scheduler node releases every
+    /// participating worker into the slot (`proceed`) or aborts it.
+    SanitizerSlotDecided {
+        token: u64,
+        proceed: bool,
+        reason: Option<String>,
+    },
     /// Explicit Phase-1 staging acknowledgement for [`MainProcessRequest::StageCold`]: reports
     /// [`ColdInstallAck::Installed`] only when every serving rank of the group on this peer
     /// staged (or already held) the graph, and [`ColdInstallAck::Dropped`] otherwise.
@@ -888,6 +928,8 @@ impl MainProcessResponse {
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
+            Self::SanitizerSlotWanted { .. } => ResponseKind::SanitizerSlotWanted,
+            Self::SanitizerSlotDecided { .. } => ResponseKind::SanitizerSlotDecided,
             Self::ColdInstalled { .. } => ResponseKind::ColdInstalled,
             Self::Cancelled { .. } => ResponseKind::Cancelled,
             Self::Closing => ResponseKind::Closing,

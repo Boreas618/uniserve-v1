@@ -1,7 +1,7 @@
 //! A peer engine process's server side of the peer channel: dispatches incoming jobs from the
 //! scheduler node onto this process's [`Route`] and executes data-plane operations in order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -63,6 +63,159 @@ type Operation = (u64, DataOperation);
 /// for a generation's switch, commit or rollback), and its submission.
 type Awaited = (u64, Option<GroupId>, Submission);
 
+/// How a sanitizer colocated with a peer's ranks asks the scheduler node of their epoch for a
+/// sanitizer slot on the route that drives them.
+///
+/// Only the scheduler node orders a job among every rank of a serving group, so a slot between
+/// two of the group's batches is enqueued there. A sanitizer whose session spans the scheduler
+/// node's host has that host enqueue it; a sanitizer the scheduler node takes no part in (another
+/// engine's, on the peer's host alone) asks over this link instead:
+/// [`MainProcessResponse::SanitizerSlotWanted`] up, [`MainProcessRequest::SanitizerSlotPrepared`]
+/// down once Phase 1 ended on every host, [`MainProcessResponse::SanitizerSlotDecided`] up.
+pub(crate) struct SlotAsks {
+    responses: Sender<FromPeer>,
+    wake: service::Wake,
+    state: Mutex<SlotAsksState>,
+}
+
+#[derive(Default)]
+struct SlotAsksState {
+    /// The Phase-1 answers awaited, by token.
+    awaited: HashMap<u64, Sender<std::result::Result<(), String>>>,
+    /// Why the link takes no further ask, once it ended.
+    closed: Option<String>,
+}
+
+impl SlotAsks {
+    fn new(responses: Sender<FromPeer>, wake: service::Wake) -> Arc<Self> {
+        Arc::new(Self {
+            responses,
+            wake,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Asks the scheduler node to enqueue sanitizer slot `token` across `groups` of its route.
+    ///
+    /// # Errors
+    ///
+    /// Why the link takes no ask, once it ended.
+    pub(crate) fn want(
+        self: &Arc<Self>,
+        groups: Vec<GroupId>,
+        token: u64,
+    ) -> std::result::Result<AskedSlot, String> {
+        let (answer, phase1) = crossbeam_channel::bounded(1);
+        {
+            let mut state = lock(&self.state);
+            if let Some(reason) = &state.closed {
+                return Err(reason.clone());
+            }
+            state.awaited.insert(token, answer);
+        }
+        let asked = AskedSlot {
+            asks: Arc::clone(self),
+            token,
+            phase1,
+            decided: false,
+        };
+        self.send(MainProcessResponse::SanitizerSlotWanted { groups, token });
+        Ok(asked)
+    }
+
+    /// Delivers the scheduler node's Phase-1 answer for `token` to whoever asked for it.
+    fn answered(&self, token: u64, outcome: std::result::Result<(), String>) {
+        let answer = lock(&self.state).awaited.remove(&token);
+        if let Some(answer) = answer {
+            let _ = answer.send(outcome);
+        }
+    }
+
+    /// Ends every awaited answer with `reason` and refuses further asks: the link ended.
+    fn close(&self, reason: &str) {
+        let awaited = {
+            let mut state = lock(&self.state);
+            state.closed.get_or_insert_with(|| reason.to_owned());
+            std::mem::take(&mut state.awaited)
+        };
+        for answer in awaited.into_values() {
+            let _ = answer.send(Err(reason.to_owned()));
+        }
+    }
+
+    fn send(&self, response: MainProcessResponse) {
+        if self.responses.send(FromPeer { id: 0, response }).is_ok() {
+            self.wake.wake();
+        }
+    }
+}
+
+/// One sanitizer slot asked of the scheduler node ([`SlotAsks::want`]): decided once, by
+/// [`Self::proceed`] or [`Self::abort`], and aborted when dropped undecided, so no worker of the
+/// route stays parked at a slot nobody decides.
+pub(crate) struct AskedSlot {
+    asks: Arc<SlotAsks>,
+    token: u64,
+    phase1: Receiver<std::result::Result<(), String>>,
+    decided: bool,
+}
+
+impl AskedSlot {
+    /// Waits until the scheduler node answers that every participating worker parked at the
+    /// slot, that Phase 1 aborted, that the link ended, or until `cancel_rx` fires.
+    ///
+    /// # Errors
+    ///
+    /// Why Phase 1 did not complete.
+    pub(crate) fn wait_phase1(
+        &mut self,
+        cancel_rx: &Receiver<()>,
+    ) -> std::result::Result<(), String> {
+        crossbeam_channel::select! {
+            recv(self.phase1) -> answer => match answer {
+                Ok(outcome) => outcome,
+                Err(_) => Err("the scheduler node's link ended before the sanitizer slot's \
+                               Phase 1"
+                    .to_owned()),
+            },
+            recv(cancel_rx) -> _ => {
+                Err("sanitizer slot cancelled before Phase-1 completion".to_owned())
+            }
+        }
+    }
+
+    /// Has the scheduler node release every participating worker into the slot.
+    pub(crate) fn proceed(mut self) {
+        self.decide(true, None);
+    }
+
+    /// Has the scheduler node abort the slot.
+    pub(crate) fn abort(mut self, reason: String) {
+        self.decide(false, Some(reason));
+    }
+
+    fn decide(&mut self, proceed: bool, reason: Option<String>) {
+        self.decided = true;
+        lock(&self.asks.state).awaited.remove(&self.token);
+        self.asks.send(MainProcessResponse::SanitizerSlotDecided {
+            token: self.token,
+            proceed,
+            reason,
+        });
+    }
+}
+
+impl Drop for AskedSlot {
+    fn drop(&mut self) {
+        if !self.decided {
+            self.decide(
+                false,
+                Some("the asking sanitizer left the slot undecided".to_owned()),
+            );
+        }
+    }
+}
+
 /// A peer's side of its connection to the scheduler node: hands every job the scheduler node
 /// sends to this process's ranks, and responds to each once its ranks completed it.
 pub struct Upstream {
@@ -73,6 +226,8 @@ pub struct Upstream {
     link_lost: Arc<AtomicBool>,
     responses: Sender<FromPeer>,
     wake: service::Wake,
+    /// The asks of sanitizers on this host for slots on the scheduler node's route.
+    slot_asks: Arc<SlotAsks>,
     /// The link's thread, which returns the connection when the scheduler node closed it in
     /// order.
     link: Mutex<Option<JoinHandle<Option<Connection>>>>,
@@ -201,12 +356,15 @@ impl Upstream {
         };
         spawned.threads.push(operator);
 
+        let slot_asks = SlotAsks::new(responses.clone(), wake.clone());
+
         let link = {
             let closing = Arc::clone(&closing);
             let link_lost = Arc::clone(&link_lost);
             let outbound = responses.clone();
             let outbound_wake = wake.clone();
             let link_ctx = slot_ctx.clone();
+            let slot_asks = Arc::clone(&slot_asks);
 
             std::thread::Builder::new()
                 .name("peer-upstream".into())
@@ -218,6 +376,7 @@ impl Upstream {
                         operations: &operations,
                         responses: &outbound,
                         wake: &outbound_wake,
+                        slot_asks: &slot_asks,
                     };
                     upstream_link(
                         channel,
@@ -236,10 +395,17 @@ impl Upstream {
             link_lost,
             responses,
             wake,
+            slot_asks,
             link: Mutex::new(Some(link)),
             threads: Mutex::new(threads),
             held: Mutex::new(None),
         })
+    }
+
+    /// The means by which a sanitizer on this host asks the scheduler node for sanitizer slots
+    /// on the route that drives this peer's ranks.
+    pub(crate) fn slot_asks(&self) -> Arc<SlotAsks> {
+        Arc::clone(&self.slot_asks)
     }
 
     /// Returns a non-blocking notifier that relays unsolicited peer Storage Server reclaim
@@ -432,6 +598,7 @@ struct DispatchLanes<'a> {
     operations: &'a Sender<Operation>,
     responses: &'a Sender<FromPeer>,
     wake: &'a service::Wake,
+    slot_asks: &'a SlotAsks,
 }
 
 /// A peer's side of its connection: hands each job the scheduler node sends to this process's
@@ -452,12 +619,14 @@ fn upstream_link(
         operations,
         responses,
         wake,
+        slot_asks,
     } = lanes;
     let peer_cold = Arc::new(Mutex::new(PeerColdOrder::default()));
     let failure = loop {
         if closing.load(Ordering::Acquire) {
             hooks.disconnect("the peer closed its link to the scheduler node".to_owned());
             route.abort_all_prepared("the peer link closed in order");
+            slot_asks.close("the peer link closed in order");
             let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
@@ -554,6 +723,16 @@ fn upstream_link(
                     reason,
                 } => {
                     route.release_sanitizer_slot(token, proceed, reason);
+                    continue;
+                }
+                MainProcessRequest::SanitizerSlotPrepared { token, ok, reason } => {
+                    let outcome = match ok {
+                        true => Ok(()),
+                        false => Err(reason.unwrap_or_else(|| {
+                            "the scheduler node aborted the sanitizer slot's Phase 1".to_owned()
+                        })),
+                    };
+                    slot_asks.answered(token, outcome);
                     continue;
                 }
                 MainProcessRequest::Map {
@@ -860,6 +1039,7 @@ fn upstream_link(
                     // open until Phase 2 finishes and `Upstream` drops at Step 9.
                     hooks.disconnect("the scheduler node closed the epoch".to_owned());
                     route.abort_all_prepared("the scheduler node closed the peer link");
+                    slot_asks.close("the scheduler node closed the peer link");
                     let sent = channel.send(&FromPeer {
                         id,
                         response: MainProcessResponse::CloseAck,
@@ -909,6 +1089,7 @@ fn upstream_link(
 
     hooks.disconnect(failure.clone());
     route.abort_all_prepared(&failure);
+    slot_asks.close(&failure);
     if !closing.load(Ordering::Acquire) {
         link_lost.store(true, Ordering::Release);
         liveness.lose(failure);

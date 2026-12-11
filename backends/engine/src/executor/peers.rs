@@ -649,11 +649,45 @@ struct ColdDispatch {
     pending: BTreeMap<GroupId, Vec<(u64, Key)>>,
 }
 
+/// What a sanitizer on a peer host asks of the scheduler node over the peer link about a
+/// sanitizer slot of its own ([`MainProcessResponse::SanitizerSlotWanted`],
+/// [`MainProcessResponse::SanitizerSlotDecided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerSlotAsk {
+    /// Enqueue slot `token` across `groups` of the route and answer its Phase 1.
+    Wanted { groups: Vec<GroupId>, token: u64 },
+    /// Release (`proceed`) or abort the slot the peer asked for.
+    Decided {
+        token: u64,
+        proceed: bool,
+        reason: Option<String>,
+    },
+}
+
+/// The scheduler node's handler of one peer link's [`PeerSlotAsk`]s.
+type SlotAskHandler = Arc<dyn Fn(PeerSlotAsk) + Send + Sync>;
+
 /// Shared synchronization sinks owned by a [`Remote`] link thread.
 struct LinkSinks<'a> {
     in_flight: &'a Mutex<InFlight>,
     reclaim: &'a Mutex<ReclaimSink>,
     cold: &'a Mutex<ColdDispatch>,
+    slot_asks: &'a Mutex<Option<SlotAskHandler>>,
+}
+
+/// Hands `ask` to the route's handler outside the sink lock. A link whose route attached none
+/// (it serves nothing yet, or no longer) drops the ask: the asking sanitizer's wait ends with
+/// its cancellation or with the link.
+fn deliver_slot_ask(rank: u32, slot_asks: &Mutex<Option<SlotAskHandler>>, ask: PeerSlotAsk) {
+    let handler = lock(slot_asks).clone();
+    match handler {
+        Some(handler) => handler(ask),
+        None => tracing::warn!(
+            rank,
+            ?ask,
+            "a peer asked for a sanitizer slot on a link whose route serves none"
+        ),
+    }
 }
 
 /// Delivers `(generation, key)` to `group`'s attached cold-admission callback outside the lock,
@@ -729,6 +763,8 @@ pub struct Remote {
     in_flight: Arc<Mutex<InFlight>>,
     reclaim: Arc<Mutex<ReclaimSink>>,
     cold: Arc<Mutex<ColdDispatch>>,
+    /// The route's handler of the peer's sanitizer slot asks ([`Self::on_slot_ask`]).
+    slot_asks: Arc<Mutex<Option<SlotAskHandler>>>,
     /// The number of the next frame.
     next: AtomicU64,
     liveness: Arc<Liveness>,
@@ -760,10 +796,13 @@ impl Remote {
         let close_ack = Arc::new(CloseAckState::default());
         let wake = channel.wake();
 
+        let slot_asks: Arc<Mutex<Option<SlotAskHandler>>> = Arc::default();
+
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             let reclaim = Arc::clone(&reclaim);
             let cold = Arc::clone(&cold);
+            let slot_asks = Arc::clone(&slot_asks);
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
             let ending = Arc::clone(&ending);
@@ -776,6 +815,7 @@ impl Remote {
                         in_flight: &in_flight,
                         reclaim: &reclaim,
                         cold: &cold,
+                        slot_asks: &slot_asks,
                     };
                     remote_link(
                         rank,
@@ -796,6 +836,7 @@ impl Remote {
             in_flight,
             reclaim,
             cold,
+            slot_asks,
             next: AtomicU64::new(1),
             liveness,
             closing,
@@ -825,6 +866,18 @@ impl Remote {
         let mut dispatch = lock(&self.cold);
         dispatch.handlers.remove(&group);
         dispatch.pending.remove(&group);
+    }
+
+    /// Attaches the route's handler of the sanitizer slot asks of this peer
+    /// ([`PeerSlotAsk`]): the route enqueues the slot a sanitizer on the peer's host asked for,
+    /// and releases or aborts it as that sanitizer decides.
+    pub(super) fn on_slot_ask(&self, handler: impl Fn(PeerSlotAsk) + Send + Sync + 'static) {
+        *lock(&self.slot_asks) = Some(Arc::new(handler));
+    }
+
+    /// Detaches the handler of this peer's sanitizer slot asks when the owning route drops.
+    pub(super) fn clear_slot_ask(&self) {
+        *lock(&self.slot_asks) = None;
     }
 
     /// Attaches the scheduler node's reclaim handler for unsolicited `Event::Reclaim` and
@@ -1342,6 +1395,23 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
             key,
         } => {
             deliver_cold(sinks.cold, group, generation, key);
+            return;
+        }
+        MainProcessResponse::SanitizerSlotWanted { groups, token } => {
+            deliver_slot_ask(rank, sinks.slot_asks, PeerSlotAsk::Wanted { groups, token });
+            return;
+        }
+        MainProcessResponse::SanitizerSlotDecided {
+            token,
+            proceed,
+            reason,
+        } => {
+            let ask = PeerSlotAsk::Decided {
+                token,
+                proceed,
+                reason,
+            };
+            deliver_slot_ask(rank, sinks.slot_asks, ask);
             return;
         }
         MainProcessResponse::BatchPrepared { ok, reason } => {

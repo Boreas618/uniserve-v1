@@ -698,32 +698,18 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
     assert!(err_outcomes.iter().all(Result::is_err));
 }
 
-/// A sanitizer step is launched by the serving worker of every GPU it shares with a live serving
-/// route, in that worker's job order, whatever the topology: the GPUs of a multi-rank sanitizer
-/// that overlap a serving group, and the one GPU of a single-rank replica. Only a GPU no serving
-/// route uses launches on the sanitizer's own thread.
-#[test]
-fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+/// A serving worker that runs no model: it takes its jobs in order, which is all a sanitizer
+/// slot needs of it.
+mod idle_serving {
+    use std::sync::Arc;
 
     use platform::DeviceId;
-    use platform::driver_gate::GroupMode;
     use storage::runtime::GroupId;
 
-    use crate::executor::Route;
-    use crate::process::control::host::{
-        ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
-    };
-    use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
-    use crate::process::sanitizer::group::Peers;
     use crate::runner::graphs::Graphs;
     use crate::runner::{Forward, HostForward, Runner};
     use crate::storage::pool::PageTable;
     use crate::worker::{Watermark, Worker};
-
-    use super::replay::StepSync;
 
     struct NoopRunner {
         functions: Vec<String>,
@@ -797,7 +783,12 @@ fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() 
         }
     }
 
-    fn spawn_worker(group: GroupId, wm: Arc<Watermark>, rank: usize, dev: DeviceId) -> Arc<Worker> {
+    pub(super) fn spawn_worker(
+        group: GroupId,
+        wm: Arc<Watermark>,
+        rank: usize,
+        dev: DeviceId,
+    ) -> Arc<Worker> {
         let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
         let runner = NoopRunner {
             functions: vec!["decode".to_owned()],
@@ -817,6 +808,32 @@ fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() 
         worker.set_slot_device(dev);
         worker
     }
+}
+
+/// A sanitizer step is launched by the serving worker of every GPU it shares with a live serving
+/// route, in that worker's job order, whatever the topology: the GPUs of a multi-rank sanitizer
+/// that overlap a serving group, and the one GPU of a single-rank replica. Only a GPU no serving
+/// route uses launches on the sanitizer's own thread.
+#[test]
+fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+    use storage::runtime::GroupId;
+
+    use crate::executor::Route;
+    use crate::process::control::host::{
+        ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
+    };
+    use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
+    use crate::process::sanitizer::group::Peers;
+    use crate::worker::Watermark;
+
+    use self::idle_serving::spawn_worker;
+    use super::replay::StepSync;
 
     let active_epochs = Arc::new(ActiveEpochs::default());
     let slots = Arc::new(SanitizerSlotRegistry::default());
@@ -1023,4 +1040,220 @@ fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() 
         res.expect("0-overlap dispatch_step must run directly");
     }
     assert_eq!(direct_only.load(Ordering::Acquire), 2);
+}
+
+/// A sanitizer that runs on one host of a serving group whose scheduler node is another host,
+/// and whose session that node takes no part in (each replica of a target that splits a
+/// two-host group runs its own): only the scheduler node orders a job among every rank of the
+/// group, so the step asks it for its slot over the serving epoch's peer link. The step then
+/// launches on the serving worker of its GPU, after every job the group's ranks took before it;
+/// a step nobody can order is refused; and a cancelled sanitizer leaves the slot at once, with
+/// every worker of the group serving on.
+#[test]
+fn a_step_on_a_peer_host_is_ordered_by_the_serving_epochs_scheduler_node() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+    use service::{Endpoint, Listener};
+    use storage::runtime::GroupId;
+
+    use crate::executor::Route;
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::upstream::Upstream;
+    use crate::process::control::host::{
+        ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
+    };
+    use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
+    use crate::process::sanitizer::group::Peers;
+    use crate::worker::Watermark;
+
+    use self::idle_serving::spawn_worker;
+    use super::replay::StepSync;
+
+    const LONG: Duration = Duration::from_secs(20);
+    let group = GroupId(7);
+    let (scheduler_device, peer_device) = (DeviceId(40), DeviceId(41));
+
+    // The peer host: one rank of the serving group, and the sanitizer.
+    let peer_epochs = Arc::new(ActiveEpochs::default());
+    let mut peer_ctx = EpochContext::default();
+    peer_ctx.active_epochs = Some(Arc::clone(&peer_epochs));
+    peer_ctx.sanitizer_slots = Some(Arc::new(SanitizerSlotRegistry::default()));
+
+    let peer_wm = Watermark::new(group, 1, Vec::new());
+    let peer_worker = spawn_worker(group, Arc::clone(&peer_wm), 0, peer_device);
+    let peer_route =
+        Arc::new(Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap());
+
+    // The peer link of the serving epoch.
+    let listener = Listener::bind(&Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port: 0,
+    })
+    .expect("the scheduler node listens");
+    let address = listener.endpoint().to_string();
+    let serving = {
+        let peer_ctx = peer_ctx.clone();
+        let peer_route = Arc::clone(&peer_route);
+        std::thread::spawn(move || {
+            let _entered = peer_ctx.enter();
+            let channel = register(&address, 1, 77, LONG).expect("the peer registers");
+            Upstream::serve_jobs(channel, peer_route, Liveness::new(Arc::new(|| {})))
+                .expect("the peer serves")
+        })
+    };
+    let (_, channel) = accept(&listener, 1, 77, LONG)
+        .expect("the scheduler node accepts the peer")
+        .pop()
+        .expect("one peer");
+    let upstream = serving.join().expect("the peer's thread");
+    let remote = Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).expect("peer link");
+
+    // The scheduler node's host: the group's other rank. No sanitizer session spans it.
+    let mut scheduler_ctx = EpochContext::default();
+    scheduler_ctx.sanitizer_slots = Some(Arc::new(SanitizerSlotRegistry::default()));
+    let scheduler_entered = scheduler_ctx.enter();
+    let scheduler_wm = Watermark::new(group, 2, Vec::new());
+    let scheduler_worker = spawn_worker(group, Arc::clone(&scheduler_wm), 0, scheduler_device);
+    let scheduler_route = Arc::new(
+        Route::new(
+            vec![scheduler_wm],
+            vec![Arc::clone(&scheduler_worker)],
+            vec![(vec![group], Arc::clone(&remote))],
+        )
+        .expect("the scheduler node's route"),
+    );
+    scheduler_route.serve_peer_slot_asks();
+    drop(scheduler_entered);
+
+    // The peer host sees the group serve on its GPU, driven by the other host.
+    let serving_epoch = ("dep".to_owned(), 4_u64, 8_u64);
+    peer_epochs.register(
+        serving_epoch.clone(),
+        PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+    );
+    peer_epochs.publish_route(
+        &serving_epoch,
+        &peer_route,
+        false,
+        BTreeMap::from([(peer_device, group)]),
+        BTreeSet::new(),
+    );
+
+    // One step of a single-rank sanitizer on the peer host's GPU. It reports, once it ended,
+    // whether it launched on the sanitizer's own thread.
+    let launches = Arc::new(AtomicUsize::new(0));
+    let step = |cancel: &Arc<CancelSignal>, performed: mpsc::Sender<&'static str>| {
+        let ctx = peer_ctx.clone();
+        let cancel = Arc::clone(cancel);
+        let launches = Arc::clone(&launches);
+        let (ended_tx, ended_rx) = mpsc::channel::<(anyhow::Result<()>, bool)>();
+        std::thread::spawn(move || {
+            let _entered = ctx.enter();
+            let peers = Peers::alone(Arc::clone(&cancel));
+            let sync = StepSync::new(1, cancel);
+            let rank_thread = std::thread::current().id();
+            let on_rank_thread = Arc::new(AtomicUsize::new(0));
+            let launched_here = Arc::clone(&on_rank_thread);
+            let outcome = sync.dispatch_step(
+                peer_device,
+                None,
+                GroupMode::GraphSubmit,
+                &peers,
+                move || {
+                    if std::thread::current().id() == rank_thread {
+                        launched_here.fetch_add(1, Ordering::AcqRel);
+                    }
+                    launches.fetch_add(1, Ordering::AcqRel);
+                    let _ = performed.send("sanitizer step");
+                    Ok(())
+                },
+            );
+            let _ = ended_tx.send((outcome, on_rank_thread.load(Ordering::Acquire) > 0));
+        });
+        ended_rx
+    };
+    // An earlier job that holds the scheduler node's rank of the group until released.
+    let hold_scheduler_rank = |performed: mpsc::Sender<&'static str>| {
+        let worker = Arc::clone(&scheduler_worker);
+        let (began_tx, began_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let held = std::thread::spawn(move || {
+            worker.call("an earlier serving job", move |_| {
+                began_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                let _ = performed.send("earlier job");
+                Ok(())
+            })
+        });
+        began_rx.recv().unwrap();
+        (held, release_tx)
+    };
+    let both_serve_on = || {
+        for worker in [&scheduler_worker, &peer_worker] {
+            worker
+                .call("a later serving job", |_| Ok(()))
+                .expect("every rank of the group serves on");
+        }
+    };
+
+    // 1. Before the peer link serves the epoch, nobody can order the step among the group's
+    //    batches: it is refused, where it would otherwise wait for a worker that never comes.
+    let (performed_tx, performed_rx) = mpsc::channel::<&'static str>();
+    let unordered = step(&Arc::new(CancelSignal::default()), performed_tx.clone());
+    let (outcome, _) = unordered
+        .recv_timeout(LONG)
+        .expect("a step nobody can order must end");
+    outcome.expect_err("a step nobody can order must be refused");
+    assert_eq!(launches.load(Ordering::Acquire), 0);
+
+    // 2. Over the peer link, the scheduler node orders the step after the job its own rank of
+    //    the group still runs, and the peer's serving worker launches it.
+    peer_epochs.publish_slot_asks(&serving_epoch, upstream.slot_asks());
+    let (held, release) = hold_scheduler_rank(performed_tx.clone());
+    let ordered = step(&Arc::new(CancelSignal::default()), performed_tx.clone());
+    assert!(
+        performed_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "the sanitizer step launched while a rank of the serving group ran an earlier job"
+    );
+    release.send(()).unwrap();
+    held.join().unwrap().expect("the earlier job completes");
+    let (outcome, on_rank_thread) = ordered.recv_timeout(LONG).expect("the ordered step ends");
+    outcome.expect("the step completes through the peer's serving worker");
+    assert!(
+        !on_rank_thread,
+        "a step that shares its GPU with serving must launch on the serving worker's thread"
+    );
+    let order: Vec<&str> = performed_rx.try_iter().collect();
+    assert_eq!(order, ["earlier job", "sanitizer step"]);
+    both_serve_on();
+
+    // 3. A sanitizer cancelled while its slot waits for the group's ranks leaves it at once: its
+    //    step ends unlaunched while the earlier job still runs, and no rank stays at the slot.
+    let cancel = Arc::new(CancelSignal::default());
+    let (held, release) = hold_scheduler_rank(performed_tx.clone());
+    let cancelled = step(&cancel, performed_tx);
+    assert!(
+        cancelled.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the step ended before the serving group reached its slot"
+    );
+    cancel.trigger();
+    let (outcome, _) = cancelled
+        .recv_timeout(LONG)
+        .expect("a cancelled step must end while the serving group is still busy");
+    outcome.expect_err("a cancelled step does not complete");
+    release.send(()).unwrap();
+    held.join().unwrap().expect("the earlier job completes");
+    both_serve_on();
+    assert_eq!(launches.load(Ordering::Acquire), 1);
+
+    peer_epochs.clear_route(&serving_epoch);
+    remote.close();
+    upstream.close();
 }
