@@ -37,7 +37,7 @@ use crate::worker::{Error, Result, Worker};
 /// device bytes the weights its load adds to the rank's take
 /// ([`crate::storage::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
 /// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
-pub(crate) type MetaModel = (Model, u64, crate::modules::kernels::Keys);
+pub(crate) type MetaModel = (Model, u64, std::collections::BTreeSet<ops::LaunchRecord>);
 
 /// A candidate model one rank loaded for a kernel generation: its weights in its load's order,
 /// and those of them the rank's serving model does not read, which the load published.
@@ -155,11 +155,11 @@ impl WeightBinding {
                     let _guard = meta_ctx.as_ref().map(ops::Context::enter);
                     model.model(&target, &meta).map_err(Error::Invalid)?
                 };
-                let open_keys: crate::modules::kernels::Keys = match meta_ctx {
+                let open_keys: std::collections::BTreeSet<ops::LaunchRecord> = match meta_ctx {
                     Some(ctx) => ctx
                         .take_launches()
                         .into_iter()
-                        .map(|(operator, key, ..)| (operator, key))
+                        .map(|record| record.key_only())
                         .collect(),
                     None => loaded
                         .text()

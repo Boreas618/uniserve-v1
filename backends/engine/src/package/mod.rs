@@ -792,7 +792,7 @@ pub(crate) struct Opened {
     /// The checkpoint's files as the model reads them.
     files: Files,
     /// The kernels `open` launched on a meta device, which the rank compiles ahead of its load.
-    open_keys: crate::modules::kernels::Keys,
+    open_keys: std::collections::BTreeSet<ops::LaunchRecord>,
 }
 
 /// The model of [`load_with_format`]'s arguments, opened over `loader` without the probe of its
@@ -887,12 +887,12 @@ pub(crate) fn open_with_format(
             };
             drop(entered);
             drop(_fallback_guard);
-            let open_keys: crate::modules::kernels::Keys = fallback_ctx
+            let open_keys: std::collections::BTreeSet<ops::LaunchRecord> = fallback_ctx
                 .as_ref()
                 .map(|ctx| {
                     ctx.take_launches()
                         .into_iter()
-                        .map(|(operator, key, ..)| (operator, key))
+                        .map(|record| record.key_only())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1029,7 +1029,7 @@ pub struct PackageModel {
     backings: Vec<ContextLayout>,
     /// Kernel keys recorded during a meta `Model::open` (e.g. `load/dummy`'s `fill` kernel) so
     /// the rank compiles them ahead of its device load.
-    open_keys: crate::modules::kernels::Keys,
+    open_keys: std::collections::BTreeSet<ops::LaunchRecord>,
 }
 
 /// What one call of the model's function computes over: the batch, its token ids, the rows
@@ -1080,7 +1080,7 @@ fn with_lending<R>(loaded: &mut LoadedState, body: impl FnOnce(&mut LoadedState)
 
 impl PackageModel {
     /// Kernel keys launched during a meta `Model::open` (such as `load/dummy`'s fill kernel).
-    pub(crate) fn open_keys(&self) -> &crate::modules::kernels::Keys {
+    pub(crate) fn open_keys(&self) -> &std::collections::BTreeSet<ops::LaunchRecord> {
         &self.open_keys
     }
 

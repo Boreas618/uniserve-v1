@@ -38,17 +38,37 @@ use hlse::decision::Candidates;
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
-use serde::{Deserialize, Serialize};
 
-use crate::class::Running;
+use crate::checkpoint::{self, checkpoint_state};
+use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 
 /// First come first served.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Arrival {
-    /// Whether the last step that had both decodes and prompts under way computed the prompts.
-    prompts_first: bool,
+    /// Smooth deficit turn tracker for mixed decode/prompt groups, opening with prefill.
+    phase_turn: PhaseTurn,
     /// The group the next tie among equally loaded groups starts from.
     turn: usize,
+}
+
+impl Default for Arrival {
+    fn default() -> Self {
+        Self {
+            phase_turn: PhaseTurn::prefill_first(),
+            turn: 0,
+        }
+    }
+}
+
+struct ArrivalPhasePolicy<'a> {
+    budget: &'a Budget,
+    chunk: NonZeroU32,
+}
+
+impl PhasePolicy for ArrivalPhasePolicy<'_> {
+    fn cadence(&self, active_decodes: u32) -> Cadence {
+        Cadence::from_time_share(self.budget, self.chunk.get(), active_decodes, 0.5)
+    }
 }
 
 impl Schedule for Arrival {
@@ -60,47 +80,21 @@ impl Schedule for Arrival {
     ) -> Vec<Batch<'s>> {
         let chunk = schedule::chunk();
         let mut step = Packing::new(groups, &budget);
+        let count = step.groups().len();
 
-        // Decodes first, then the prompts already under way; a running request computes on the
-        // batch of the group that holds it. Each request's fields are read from the base once.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let mut running = Running::collect(running, &step);
-        let decodes_waiting = running.iter().any(|running| running.decodes);
-        let prompts_waiting = running.iter().any(|running| !running.decodes);
-        // A step that has both computes one of them, the two in turn. When active decodes are
-        // waiting, cap each prompt turn's total prefill tokens to the configured
-        // `chunked_prefill_size` (rather than a hardcoded small constant that re-reads long KV
-        // caches many times per prompt, or an unbounded multi-prompt batch that multiplies decode
-        // stall); pure-prefill steps (no active decodes) pack up to the full step budget.
-        let (decodes, most, mut step_cap) = match (decodes_waiting, prompts_waiting) {
-            (true, true) => {
-                self.prompts_first = !self.prompts_first;
-                if self.prompts_first {
-                    let cap = chunk.get();
-                    (false, cap, cap)
-                } else {
-                    (true, u32::MAX, u32::MAX)
-                }
-            }
-            (false, _) => (false, chunk.get(), u32::MAX),
-            (true, false) => (true, u32::MAX, u32::MAX),
+        let policy = ArrivalPhasePolicy {
+            budget: &budget,
+            chunk,
         };
-        running.retain(|running| running.decodes == decodes);
-        if decodes {
-            // Serve the decode that has waited longest since its last token first so that when
-            // running concurrency exceeds a step's batch budget (`running > max_batch`), newly
-            // prefilled requests rotate fairly instead of starving behind earlier arrivals.
-            running.sort_by_key(Running::decode_order);
-        }
-        for running in running {
-            if step_cap == 0 {
-                break;
-            }
-            let wanted = running.pending.min(most).min(step_cap);
-            if let Some(placed) = step.place(running.held, running.pick, wanted) {
-                step_cap = step_cap.saturating_sub(placed.get());
-            }
-        }
+        phase::schedule_running(
+            running,
+            &mut step,
+            0..count,
+            chunk,
+            &mut self.phase_turn,
+            &policy,
+        );
 
         // Then the admissions, each with its first chunk and out of the step's budget: an
         // admission computes nothing in the step that starts it. The base admits until the
@@ -134,22 +128,37 @@ impl Schedule for Arrival {
     }
 }
 
-impl hlse::Checkpointable for Arrival {
-    fn save(&mut self) -> Vec<u8> {
-        hlse::abi::encode(&(STATE, &*self)).unwrap_or_default()
-    }
+/// Magic tag for [`Arrival`] checkpoint snapshots; wire version is derived automatically from
+/// [`ArrivalCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
+const CHECKPOINT_MAGIC: [u8; 4] = *b"ARRV";
 
-    fn restore(&mut self, state: Vec<u8>) {
-        // Another schedule's state, or another encoding of it, is not read: this one starts with
-        // its own turns.
-        if let Ok((STATE, saved)) = hlse::abi::decode::<(u32, Arrival)>(&state) {
-            *self = saved;
-        }
+checkpoint_state! {
+    struct ArrivalCheckpoint {
+        phase_turn: PhaseTurn,
+        turn: u64,
     }
 }
 
-/// The encoding of the soft state [`Arrival`] saves.
-const STATE: u32 = 0x4172_7231;
+impl hlse::Checkpointable for Arrival {
+    fn save(&mut self) -> Vec<u8> {
+        let payload = ArrivalCheckpoint {
+            phase_turn: self.phase_turn,
+            turn: self.turn as u64,
+        };
+        checkpoint::encode(CHECKPOINT_MAGIC, &payload)
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        // Another schedule's state, or another schema of it, is not read: this one starts with
+        // its own turns.
+        if let Some(saved) = checkpoint::decode::<ArrivalCheckpoint>(CHECKPOINT_MAGIC, &state)
+            && let Ok(turn) = usize::try_from(saved.turn)
+        {
+            self.phase_turn = saved.phase_turn;
+            self.turn = turn;
+        }
+    }
+}
 
 impl Arrival {
     /// The group an admission of `pending` tokens goes to: the fewest requests among the groups
@@ -406,5 +415,65 @@ mod tests {
                 "newly prefilled decode {newer} must not starve when running=68 > budget=64"
             );
         }
+    }
+
+    #[test]
+    fn measured_buckets_derive_time_fair_cadence_and_unplaceable_prompt_never_wastes_step() {
+        use hlse::schedule::Bucket;
+        use std::borrow::Cow;
+
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+        base.record(1, running(1, 2048, 0));
+        base.record(2, running(2, 1, 5));
+
+        let profiled = Budget {
+            tokens: 512,
+            requests: 16,
+            buckets: vec![
+                Bucket {
+                    function: Cow::Borrowed("decode"),
+                    tokens: 8,
+                    requests: 8,
+                    micros: 10_000,
+                    capacity: 0,
+                    flags: Bucket::PROGRESS,
+                    microbatches: 1,
+                },
+                Bucket {
+                    function: Cow::Borrowed("prefill"),
+                    tokens: 512,
+                    requests: 1,
+                    micros: 30_000,
+                    capacity: 0,
+                    flags: 0,
+                    microbatches: 1,
+                },
+            ],
+        };
+
+        // Prefill takes 3x decode (30ms vs 10ms) -> after the initial prefill turn, equal GPU
+        // time schedules 3 decode steps before the next prefill chunk.
+        let mut schedule = Arrival::default();
+        // Step 1 opens with prefill, but with 0 free positions the prompt cannot fit so decode
+        // runs immediately instead of idling; once room opens, prefill takes its turn next.
+        assert_eq!(
+            base.pick(&mut schedule, &[0], profiled.clone()),
+            [(0, 2, 1)]
+        );
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], profiled.clone()),
+            [(0, 1, 512)]
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                base.pick(&mut schedule, &[1 << 20], profiled.clone()),
+                [(0, 2, 1)]
+            );
+        }
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], profiled),
+            [(0, 1, 512)]
+        );
     }
 }

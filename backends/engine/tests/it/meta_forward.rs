@@ -48,9 +48,9 @@ fn recorded(context: &Context, forward: impl FnOnce() -> Result<()>) -> Vec<(Str
     context
         .take_launches()
         .into_iter()
-        .map(|(operator, entry, ..)| {
-            let kernel = entry.split(' ').next().unwrap_or_default().to_owned();
-            (operator.into_owned(), kernel)
+        .map(|record| {
+            let kernel = record.key.split(' ').next().unwrap_or_default().to_owned();
+            (record.operator.into_owned(), kernel)
         })
         .collect()
 }
@@ -552,7 +552,7 @@ fn computing_with_an_fp8_tensor_and_moving_a_packed_one_are_refused() {
     assert!(
         launched
             .iter()
-            .all(|(operator, ..)| *operator == "copy_strided")
+            .all(|record| record.operator == "copy_strided")
     );
 }
 

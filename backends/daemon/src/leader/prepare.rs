@@ -792,7 +792,10 @@ mod tests {
         first(Stats::Ended { epoch: 1 });
         relaunched(Stats::Ended { epoch: 3 });
         assert!(exposed(&recorder, running).is_empty());
-        assert!(exposed(&recorder, admitted).is_empty());
+        assert_eq!(
+            exposed(&recorder, admitted),
+            [("0".to_owned(), 2.0), ("1".to_owned(), 6.0)]
+        );
         assert!(exposed(&recorder, "hlse_kv_cache_used_pages").is_empty());
     }
 

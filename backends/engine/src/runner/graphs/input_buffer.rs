@@ -159,27 +159,21 @@ impl InputBuffer {
         Ok((self.bytes_mut(slot)[columns..].as_mut_ptr(), values, lease))
     }
 
-    /// Issues the copies of the replay that filled `slot` on `stream` as one batch, and returns
-    /// them, holding the leases of the slot and of every destination until the device passed
-    /// them. The caller releases the slot behind everything that reads it
-    /// ([`InputBuffer::release`]).
-    ///
-    /// `inputs` is the lease of the runner's input tensors, which receive the first
-    /// `column_bytes` bytes of the slot's columns area; `copies` are the graph's input copies,
-    /// each from its offset in the values area to its destination.
+    /// Validates `slot`, column/value bounds, and copy destinations and builds the [`CopyBatch`]
+    /// without issuing any copy onto a CUDA stream, so all fallible preparation completes before
+    /// any collective launch barrier rendezvous.
     ///
     /// # Errors
     ///
     /// When the slot holds no page-locked memory, a copy lies outside its area or has no
-    /// destination's lease, or the driver refuses the copies.
-    pub(crate) fn issue(
-        &mut self,
+    /// destination's lease, or lease slicing fails.
+    pub(crate) fn prepare_copies(
+        &self,
         slot: usize,
-        stream: &Stream,
         inputs: Option<&Lease>,
         column_bytes: u64,
         copies: &[InputCopy],
-    ) -> Result<Event<Recording>> {
+    ) -> Result<CopyBatch> {
         let Memory::Pinned(memory) = &self.slots[slot].memory else {
             return Err(Error::State(
                 "an input buffer over ordinary host memory issues no copy",
@@ -225,7 +219,33 @@ impl InputBuffer {
                 slot_lease.slice(self.columns + offset, bytes)?,
             )?;
         }
-        Ok(batch.submit(stream)?)
+        Ok(batch)
+    }
+
+    /// Issues the copies of the replay that filled `slot` on `stream` as one batch, and returns
+    /// them, holding the leases of the slot and of every destination until the device passed
+    /// them. The caller releases the slot behind everything that reads it
+    /// ([`InputBuffer::release`]).
+    ///
+    /// `inputs` is the lease of the runner's input tensors, which receive the first
+    /// `column_bytes` bytes of the slot's columns area; `copies` are the graph's input copies,
+    /// each from its offset in the values area to its destination.
+    ///
+    /// # Errors
+    ///
+    /// When the slot holds no page-locked memory, a copy lies outside its area or has no
+    /// destination's lease, or the driver refuses the copies.
+    pub(crate) fn issue(
+        &mut self,
+        slot: usize,
+        stream: &Stream,
+        inputs: Option<&Lease>,
+        column_bytes: u64,
+        copies: &[InputCopy],
+    ) -> Result<Event<Recording>> {
+        Ok(self
+            .prepare_copies(slot, inputs, column_bytes, copies)?
+            .submit(stream)?)
     }
 
     /// Records the event of `slot` on `stream`, behind every copy issued so far that reads the

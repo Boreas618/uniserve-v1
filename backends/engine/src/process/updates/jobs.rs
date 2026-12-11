@@ -357,21 +357,16 @@ pub(super) enum CommitOutcome {
 }
 
 /// Checks whether the co-resident predecessor epoch's device storage has retired; once gone,
-/// clears `relist`, refreshes every scheduler's catalogue (`Message::Relist`), re-settles this
-/// epoch's exact solo `Item::Process` reservation across local and peer ranks (releasing any
-/// co-resident same-PID over-charge before KV growth), and refreshes the unaccounted-memory
-/// baseline.
+/// refreshes every scheduler's catalogue (`Message::Relist`), re-settles this epoch's exact solo
+/// `Item::Process` reservation across local and peer ranks (releasing any co-resident same-PID
+/// over-charge before KV growth), and refreshes the unaccounted-memory baseline.
 pub(in crate::process) fn settle_retired_predecessor(
     schedulers: &[Sender<crate::scheduler::Message>],
     binding: &binding::WeightBinding,
-    relist: &std::sync::Mutex<Option<u64>>,
+    predecessor: u64,
 ) -> bool {
-    let Some(predecessor) = *lock(relist) else {
-        return false;
-    };
     match binding.holds_storage_of(predecessor) {
         Ok(false) => {
-            *lock(relist) = None;
             for scheduler in schedulers {
                 let _ = scheduler.send(crate::scheduler::Message::Relist);
             }
@@ -405,7 +400,7 @@ pub(super) struct GrowState {
     pub(super) schedulers: Vec<Sender<crate::scheduler::Message>>,
     pub(super) head: crate::storage::client::StorageClient,
     pub(super) binding: Arc<binding::WeightBinding>,
-    pub(super) relist: Arc<std::sync::Mutex<Option<u64>>>,
+    pub(super) relist: Option<u64>,
     pub(super) switch_host: Arc<std::sync::Mutex<operations::reclaim::ReclaimState>>,
     pub(super) grow_retrigger: Arc<AtomicBool>,
     pub(super) transfers: Option<Arc<std::sync::Mutex<Option<epoch::Transfers>>>>,
@@ -414,15 +409,32 @@ pub(super) struct GrowState {
     pub(super) blocked_grants: BTreeSet<usize>,
 }
 
+/// Outcome of one incremental grow round: whether predecessor storage retired during this round
+/// and the next round's state (or `None` when growth reached fixpoint).
+struct GrowStep {
+    predecessor_retired: bool,
+    next: Option<Box<GrowState>>,
+}
+
 /// Dispatches one incremental KV-cache grow round on `Lane::Serial`, self-requeueing between
 /// rounds so `ExpandArena`, `Reclaim`, `ReleaseShrunk`, and `Drain` never stall behind a
 /// multi-second grow loop.
+///
+/// All growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
+/// `ResizeCache { Grow }`) converge here so rounds never interleave and every waiting admin
+/// `ResizeCache { Grow }` caller receives its `Operated` reply when the chain settles.
 pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
-        move || {
+        move || -> Result<GrowStep> {
+            let mut predecessor_retired = false;
             if state.first_round {
-                settle_retired_predecessor(&state.schedulers, &state.binding, &state.relist);
+                if let Some(predecessor) = state.relist
+                    && settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                {
+                    state.relist = None;
+                    predecessor_retired = true;
+                }
                 if let Some(ref transfers) = state.transfers {
                     let held = *lock(transfers);
                     if let Some(held) = held {
@@ -436,18 +448,16 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                         }
                     }
                 }
-                if let Err(error) =
-                    epoch::state_growth(&state.schedulers, &state.head, &state.binding, true)
-                {
-                    tracing::warn!(error = %format!("{error:#}"), "stating cache growth failed");
-                    return None;
-                }
+                epoch::state_growth(&state.schedulers, &state.head, &state.binding, true)?;
                 state.first_round = false;
             }
 
             if lock(&state.switch_host).has_active_reclaim() {
                 let _ = epoch::state_growth(&state.schedulers, &state.head, &state.binding, false);
-                return None;
+                return Ok(GrowStep {
+                    predecessor_retired,
+                    next: None,
+                });
             }
 
             match epoch::grow_round(
@@ -463,40 +473,50 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     // 2. The co-resident predecessor retired during this round, releasing GPU quota
                     //    after `grow_round` already returned `created == 0`.
                     let retriggered = state.grow_retrigger.swap(false, Ordering::AcqRel);
-                    let predecessor_retired = settle_retired_predecessor(
-                        &state.schedulers,
-                        &state.binding,
-                        &state.relist,
-                    );
-                    if retriggered || predecessor_retired {
+                    let retired_now = state.relist.is_some_and(|predecessor| {
+                        settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                    });
+                    if retired_now {
+                        state.relist = None;
+                        predecessor_retired = true;
+                    }
+                    if retriggered || retired_now {
                         state.round = 1;
                         state.first_round = true;
-                        return Some(Box::new(state));
+                        return Ok(GrowStep {
+                            predecessor_retired,
+                            next: Some(Box::new(state)),
+                        });
                     }
-                    if let Err(error) =
-                        epoch::state_growth(&state.schedulers, &state.head, &state.binding, false)
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "clearing cache growth failed"
-                        );
-                    }
-                    None
+                    epoch::state_growth(&state.schedulers, &state.head, &state.binding, false)?;
+                    Ok(GrowStep {
+                        predecessor_retired,
+                        next: None,
+                    })
                 }
                 Ok((_, _)) => {
                     state.round = state.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
-                    Some(Box::new(state))
+                    Ok(GrowStep {
+                        predecessor_retired,
+                        next: Some(Box::new(state)),
+                    })
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
                     let _ =
                         epoch::state_growth(&state.schedulers, &state.head, &state.binding, false);
-                    None
+                    Err(error)
                 }
             }
         },
-        move |next: Option<Box<GrowState>>, proc: &mut EpochLoop| match next {
-            Some(next) => {
+        move |outcome: Result<GrowStep>, proc: &mut EpochLoop| match outcome {
+            Ok(GrowStep {
+                predecessor_retired,
+                next: Some(mut next),
+            }) => {
+                if predecessor_retired {
+                    proc.storage.relist_predecessor = None;
+                }
+                next.relist = proc.storage.relist_predecessor;
                 let update_steady = matches!(proc.generations.update, Update::Steady);
                 if proc.lifecycle == Lifecycle::Serving
                     && update_steady
@@ -511,16 +531,56 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 proc.dispatch(SilentJob::serial(move || {
                     let _ = epoch::state_growth(&schedulers, &head, &binding, false);
                 }));
-                proc.storage.grow_in_flight = false;
-                proc.storage.grow_retrigger.store(false, Ordering::Release);
+                proc.storage.growth.in_flight = false;
+                proc.storage
+                    .growth
+                    .retrigger
+                    .store(false, Ordering::Release);
                 if proc.lifecycle == Lifecycle::Serving && !update_steady {
-                    proc.storage.grow = true;
+                    proc.storage.growth.pending = true;
+                }
+                for (front, id) in proc.storage.growth.take_all_waiters() {
+                    proc.operated(front, id, Ok(None));
                 }
             }
-            None => {
-                proc.storage.grow_in_flight = false;
-                if proc.storage.grow_retrigger.swap(false, Ordering::AcqRel) {
-                    proc.grow();
+            Ok(GrowStep {
+                predecessor_retired,
+                next: None,
+            }) => {
+                if predecessor_retired {
+                    proc.storage.relist_predecessor = None;
+                }
+                proc.storage.growth.in_flight = false;
+                let done_waiters = std::mem::take(&mut proc.storage.growth.waiters);
+                for (front, id) in done_waiters {
+                    proc.operated(front, id, Ok(None));
+                }
+                let retrigger = proc.storage.growth.retrigger.swap(false, Ordering::AcqRel);
+                let queued = std::mem::take(&mut proc.storage.growth.next_waiters);
+                if retrigger {
+                    proc.storage.growth.waiters = queued;
+                    proc.request_grow(super::GrowTrigger::ReclaimLifted);
+                    if !proc.storage.growth.in_flight {
+                        for (front, id) in proc.storage.growth.take_all_waiters() {
+                            proc.operated(front, id, Ok(None));
+                        }
+                    }
+                } else {
+                    for (front, id) in queued {
+                        proc.operated(front, id, Ok(None));
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                tracing::warn!(error = %message, "growing the cache failed");
+                proc.storage.growth.in_flight = false;
+                proc.storage
+                    .growth
+                    .retrigger
+                    .store(false, Ordering::Release);
+                for (front, id) in proc.storage.growth.take_all_waiters() {
+                    proc.operated(front, id, Err(anyhow::anyhow!(message.clone())));
                 }
             }
         },

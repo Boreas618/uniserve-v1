@@ -116,7 +116,7 @@ pub(super) fn profile(
     partitionings: &BTreeMap<String, Partitioning>,
     records: &[(Arc<Media>, bool)],
 ) -> Result<(
-    crate::modules::kernels::Keys,
+    std::collections::BTreeSet<ops::LaunchRecord>,
     Measured,
     Vec<ops::collective::DeferredSymmetric>,
 )> {
@@ -158,7 +158,7 @@ pub(super) fn profile(
     let keys = context
         .take_launches()
         .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
+        .map(|record| record.key_only())
         .collect();
     let measured = Measured {
         peak: context.peak(),

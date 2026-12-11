@@ -532,7 +532,7 @@ fn completed(token: u64) -> CallOutput {
 }
 
 /// The launch entries a profile run of the test runner states.
-fn profiled_keys() -> std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)> {
+fn profiled_keys() -> std::collections::BTreeSet<ops::LaunchRecord> {
     let profiled = LoggingRunner::new(
         "profiled",
         "decode",
@@ -1391,42 +1391,18 @@ fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprin
 
     let kept = super::Launches {
         table: vec![
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&old_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("gemm"),
-                entry(&other_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&old_key),
-                String::new(),
-            ),
+            ops::LaunchRecord::new("rms_norm", entry(&old_key), ""),
+            ops::LaunchRecord::new("gemm", entry(&other_key), ""),
+            ops::LaunchRecord::new("rms_norm", entry(&old_key), ""),
         ],
         prints: vec![11, 22, 33],
         copies: Vec::new(),
     };
     let swapped = super::Launches {
         table: vec![
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&new_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("gemm"),
-                entry(&other_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&new_key),
-                String::new(),
-            ),
+            ops::LaunchRecord::new("rms_norm", entry(&new_key), ""),
+            ops::LaunchRecord::new("gemm", entry(&other_key), ""),
+            ops::LaunchRecord::new("rms_norm", entry(&new_key), ""),
         ],
         prints: vec![11, 22, 33],
         copies: Vec::new(),
@@ -1440,21 +1416,9 @@ fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprin
     // `Graph::with_functions` never replaces nodes meant to stay on the old kernel.
     let partial = super::Launches {
         table: vec![
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&new_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("gemm"),
-                entry(&other_key),
-                String::new(),
-            ),
-            (
-                std::borrow::Cow::Borrowed("rms_norm"),
-                entry(&old_key),
-                String::new(),
-            ),
+            ops::LaunchRecord::new("rms_norm", entry(&new_key), ""),
+            ops::LaunchRecord::new("gemm", entry(&other_key), ""),
+            ops::LaunchRecord::new("rms_norm", entry(&old_key), ""),
         ],
         prints: vec![11, 22, 33],
         copies: Vec::new(),

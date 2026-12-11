@@ -184,9 +184,9 @@ impl WeightBinding {
 
         // What a runner derives from its weights is computed in its graph pool, which a suspended
         // rank has unmapped: the restore recomputes it.
-        let suspended = self.graphs.suspended.load(Ordering::Acquire);
+        let suspended = self.graphs_suspended.load(Ordering::Acquire);
         if suspended {
-            self.graphs.derived_stale.store(true, Ordering::Release);
+            self.derived_stale.store(true, Ordering::Release);
         }
 
         let moved = self.each("putting the new weights in place", |index, rank| {

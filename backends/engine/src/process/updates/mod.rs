@@ -10,7 +10,7 @@ pub(in crate::process) mod operations;
 pub(in crate::process) mod state;
 mod verify;
 
-pub(in crate::process) use jobs::settle_retired_predecessor;
+pub(in crate::process) use epoch_ctrl::GrowTrigger;
 pub(crate) use verify::format_succession_refusal;
 
 use std::sync::Arc;

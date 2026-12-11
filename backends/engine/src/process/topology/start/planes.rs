@@ -439,7 +439,7 @@ pub(crate) struct EpochTransition {
     pub(crate) shares_regions: Option<bool>,
     /// On the scheduler node of an epoch update's target, the predecessor epoch whose retirement
     /// triggers a catalogue relist (`Message::Relist`). `None` for every other start and on a peer.
-    pub(crate) relist_predecessor: Arc<Mutex<Option<u64>>>,
+    pub(crate) relist_predecessor: Option<u64>,
     /// On the scheduler node of an epoch update's target, the transfer session it holds from its
     /// start until its predecessor's storage is retired (`epoch::Transfers`).
     pub(crate) transfers: Arc<Mutex<Option<epoch::Transfers>>>,
@@ -456,7 +456,7 @@ impl EpochTransition {
     pub(crate) fn none() -> Self {
         Self {
             shares_regions: None,
-            relist_predecessor: Arc::new(Mutex::new(None)),
+            relist_predecessor: None,
             transfers: Arc::new(Mutex::new(None)),
             early_sanitizer: None,
         }
