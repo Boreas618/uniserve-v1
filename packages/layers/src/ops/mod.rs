@@ -3,12 +3,10 @@
 #[macro_use]
 mod core;
 mod functional;
-mod gated_delta_moe;
 mod indexed;
 mod moe;
 mod quantized;
 mod recurrent;
-mod sparse_layer;
 mod speculative;
 mod tensor;
 
@@ -43,9 +41,6 @@ pub use functional::{
     VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
     VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
 };
-pub use gated_delta_moe::{
-    DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-};
 pub use hlse::checkpoint::{Load, LoadArgs};
 pub use hlse::kernel::{Arg, Kernel, Op, call, listed};
 pub use hlse::probe::{RangeMarker, RangeMarkerArgs};
@@ -70,11 +65,6 @@ pub use quantized::{
 pub use recurrent::{
     CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
     MATRICES, WINDOW, axes,
-};
-pub use sparse_layer::{
-    PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
-    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
-    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, SparseShape,
 };
 pub use speculative::{
     BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, MarkovArgmax, MarkovArgmaxArgs,

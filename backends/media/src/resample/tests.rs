@@ -128,21 +128,45 @@ fn rasters_beyond_the_resample_bound_are_refused() {
     }
 }
 
-/// Concurrent large resizes share the bounded global resample pool and produce identical rasters.
+/// Concurrent large resizes on a configured [`SupervisedClient`] share its bounded `rayon` pool
+/// and produce bit-identical rasters across thread budgets.
 #[test]
 fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
+    use std::sync::Arc;
+
+    use crate::Error;
+    use crate::limits::ChildLimits;
+    use crate::resample::lanczos_resize_with_limits;
+    use crate::subprocess::SupervisedClient;
+
     let (width, height) = (320_u32, 256_u32);
     let (out_width, out_height) = (384_u32, 300_u32);
     let source: Vec<u8> = (0..(width as usize * height as usize * 3))
         .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
         .collect();
-    let baseline = lanczos_resize(&source, width, height, out_width, out_height).unwrap();
+
+    let single = ChildLimits {
+        decoder_threads: 1,
+        ..ChildLimits::for_host()
+    };
+    let baseline =
+        lanczos_resize_with_limits(&source, width, height, out_width, out_height, &single).unwrap();
+
+    let multi = ChildLimits {
+        decoder_threads: 4,
+        ..ChildLimits::for_host()
+    };
+    let client = Arc::new(SupervisedClient::new().with_limits(multi));
+    assert_eq!(client.limits(), multi);
 
     let handles: Vec<_> = (0..6)
         .map(|_| {
+            let client = Arc::clone(&client);
             let input = source.clone();
             std::thread::spawn(move || {
-                lanczos_resize(&input, width, height, out_width, out_height).unwrap()
+                client
+                    .lanczos_resize(&input, width, height, out_width, out_height)
+                    .unwrap()
             })
         })
         .collect();
@@ -150,4 +174,14 @@ fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
         let actual = handle.join().unwrap();
         assert_eq!(actual, baseline);
     }
+
+    // Caller-configured `output_bytes` ceiling is enforced before allocating intermediate rasters.
+    let tight = ChildLimits {
+        output_bytes: source.len(),
+        decoder_threads: 2,
+        ..ChildLimits::for_host()
+    };
+    let tight_client = SupervisedClient::new().with_limits(tight);
+    let refused = tight_client.lanczos_resize(&source, width, height, out_width, out_height);
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 }

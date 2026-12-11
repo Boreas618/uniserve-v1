@@ -7,13 +7,14 @@ use hlse::kernel::{Kernel, call};
 use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
-use layers::ops::{
-    INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, RING_KEYS, RING_POSITIONS, SPARSE_HIDDEN,
-    SPARSE_STREAMS, SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs,
-    SparseShape, VALUES,
+use layers::ops::{INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, RING_KEYS, RING_POSITIONS, VALUES};
+
+use crate::fused::ops::{
+    SPARSE_HIDDEN, SPARSE_STREAMS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
+    SparseLayerAttentionArgs, SparseShape,
 };
 
-use crate::{expect_contiguous, require_sm10x};
+use super::super::{expect_contiguous, require_sm10x};
 
 use super::{
     BUFFER, COMPRESS, EXPERTS, Extents, FOUR, Field, HEAD, HISTOGRAM_COLUMNS, Hyper, HyperWeights,

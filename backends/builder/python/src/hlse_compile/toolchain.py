@@ -111,6 +111,14 @@ _SH_EXEC_RE = re.compile(
 
 
 @dataclasses.dataclass(frozen=True)
+class HostCompiler:
+    """The host C++ compiler used by nvcc (``-ccbin``) and host C++ builds."""
+
+    path: str
+    version: str
+
+
+@dataclasses.dataclass(frozen=True)
 class Cuda:
     """The CUDA toolkit a build compiles CUDA C++ with.
 
@@ -214,9 +222,11 @@ class Toolchain:
         """The kernel library, or a refusal naming why this host has none."""
         return Kernels(**_require(self.kernels, "the kernel library"))
 
-    def require_host_compiler(self) -> str:
+    def require_host_compiler(self) -> HostCompiler:
         """The host C++ compiler, or a refusal naming why this host has none."""
-        return _require(self.host_compiler, "the host C++ compiler")
+        return HostCompiler(
+            **_require(self.host_compiler, "the host C++ compiler")
+        )
 
 
 def available(value: Any) -> dict[str, Any]:
@@ -716,7 +726,7 @@ def cudnn(compiler: dict[str, Any]) -> dict[str, Any]:
         return missing(
             f"no host C++ compiler finds cuDNN: {compiler['missing']}"
         )
-    host = compiler["available"]
+    host = compiler["available"]["path"]
     preprocessed = subprocess.run(
         [host, "-x", "c++", "-E", "-dD", "-"],
         input=f"#include <{CUDNN_HEADER}>\n",
@@ -804,12 +814,60 @@ def kernels() -> dict[str, Any]:
         )
 
 
+def _probe_host_compiler_version(host: str) -> str | None:
+    """Reads the host C++ compiler's version from its predefined macros."""
+    macros = subprocess.run(
+        [host, "-x", "c++", "-dM", "-E", "-"],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if macros.returncode == 0:
+        version_match = re.search(
+            r'^#define __VERSION__ "([^"]+)"$', macros.stdout, re.M
+        )
+        if version_match is not None:
+            flavor = (
+                "clang"
+                if re.search(r"^#define __clang__\b", macros.stdout, re.M)
+                else "gcc"
+                if re.search(r"^#define __GNUC__\b", macros.stdout, re.M)
+                else "c++"
+            )
+            return f"{flavor} {version_match.group(1)}"
+    banner = subprocess.run(
+        [host, "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if banner.returncode == 0:
+        first = next(
+            (
+                line.strip()
+                for line in banner.stdout.splitlines()
+                if line.strip()
+            ),
+            "",
+        )
+        if first:
+            return first
+    return None
+
+
 def host_compiler() -> dict[str, Any]:
-    """The host C++ compiler, resolved to the file it runs."""
+    """The host C++ compiler, resolved to its executable path and version."""
     found = shutil.which(HOST_COMPILER)
     if found is None:
         return missing(f"no {HOST_COMPILER} on this host's search path")
-    return available(found)
+    resolved = str(pathlib.Path(found).resolve())
+    version = _probe_host_compiler_version(resolved)
+    if version is None:
+        return missing(f"{resolved} did not report a compiler version")
+    return available(
+        dataclasses.asdict(HostCompiler(path=resolved, version=version))
+    )
 
 
 def describe() -> Toolchain:

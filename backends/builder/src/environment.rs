@@ -39,7 +39,7 @@ const PROGRAM: &str = "hlse-compile";
 /// uv, which creates the environment from its project's lock.
 const UV: &str = "uv";
 
-/// The environment's directory in its project: uv's default, the project's own `.venv`.
+/// The prefix of each digest-named compile virtual environment directory under the project.
 const DIRECTORY: &str = ".venv";
 
 /// The file in the environment's directory that records the lock the environment was last
@@ -48,10 +48,22 @@ const DIRECTORY: &str = ".venv";
 /// ([`incomplete`]), so an environment that records the project's lock is whole.
 const COMPLETE_LOCK: &str = "hlse-complete-lock";
 
-/// The file in the project that a process holds an exclusive lock of while it decides whether to
-/// sync the environment and syncs it. It lies beside the environment's directory rather than in
-/// it, because uv creates that directory.
-const SYNC_LOCK: &str = ".venv.lock";
+/// Prefix length of the hexadecimal `uv.lock` SHA-256 digest used to isolate virtual environments
+/// per lockfile revision (`.venv-<16-hex>`).
+const VENV_DIGEST_PREFIX: usize = 16;
+
+/// Returns the lockfile-digest-named virtual environment directory inside `project`
+/// (`<project>/.venv-<digest[..16]>`), isolating environments for distinct `uv.lock` revisions.
+pub fn venv_dir(project: &Path, lock_digest: &str) -> PathBuf {
+    let prefix = &lock_digest[..lock_digest.len().min(VENV_DIGEST_PREFIX)];
+    project.join(format!("{DIRECTORY}-{prefix}"))
+}
+
+/// Returns the advisory lock file serializing sync operations for `lock_digest`.
+fn venv_lock_file(project: &Path, lock_digest: &str) -> PathBuf {
+    let prefix = &lock_digest[..lock_digest.len().min(VENV_DIGEST_PREFIX)];
+    project.join(format!("{DIRECTORY}-{prefix}.lock"))
+}
 
 /// The compile environment of a sysroot, as uv installs it in the project's own `.venv`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,17 +104,18 @@ impl Environment {
     /// still incomplete after it is installed again, or the record of the lock cannot be
     /// written.
     pub fn sync(sysroot: &Path) -> Result<Self> {
-        Self::sync_with(sysroot, Path::new(UV))
+        Self::sync_with_config(sysroot, &proto::config::BuilderConfig::default())
     }
 
-    /// [`Self::sync`] with the uv executable `uv`.
-    fn sync_with(sysroot: &Path, uv: &Path) -> Result<Self> {
+    /// [`Self::sync`] governed by the caller's [`proto::config::BuilderConfig`] (concurrency and
+    /// timeout).
+    pub fn sync_with_config(sysroot: &Path, config: &proto::config::BuilderConfig) -> Result<Self> {
+        Self::sync_with(sysroot, Path::new(UV), config)
+    }
+
+    /// [`Self::sync_with_config`] with the uv executable `uv`.
+    fn sync_with(sysroot: &Path, uv: &Path, config: &proto::config::BuilderConfig) -> Result<Self> {
         let project = sysroot.join(PROJECT);
-        let directory = project.join(DIRECTORY);
-        let environment = Self {
-            program: directory.join("bin").join(PROGRAM),
-            interpreter: directory.join("bin").join("python"),
-        };
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
@@ -110,7 +123,7 @@ impl Environment {
 
         // The lock the environment is brought to, as the project's `uv.lock` states it; `uv sync
         // --locked` refuses a lock its project does not match, so the lock's bytes stand for
-        // every locked distribution.
+        // every locked distribution and name the venv directory `.venv-<digest>`.
         let lock = std::fs::read(project.join("uv.lock")).map_err(|error| {
             missing(format!(
                 "the compile environment has no lock: {} cannot be read ({error})",
@@ -118,15 +131,21 @@ impl Environment {
             ))
         })?;
         let digest = hex(&Sha256::digest(&lock));
+        let directory = venv_dir(&project, &digest);
+        let lock_file = venv_lock_file(&project, &digest);
+        let environment = Self {
+            program: directory.join("bin").join(PROGRAM),
+            interpreter: directory.join("bin").join("python"),
+        };
 
         // Held until the function returns, whichever way: a process that finds the record
         // written by another one's sync waits for that sync first.
-        let guard = std::fs::File::create(project.join(SYNC_LOCK))
+        let guard = std::fs::File::create(&lock_file)
             .and_then(|file| file.lock().map(|()| file))
             .map_err(|error| {
                 missing(format!(
                     "the compile environment cannot be held: {} ({error})",
-                    project.join(SYNC_LOCK).display()
+                    lock_file.display()
                 ))
             })?;
 
@@ -137,10 +156,8 @@ impl Environment {
             return Ok(environment);
         }
 
-        // Sync concurrency and timeout come from the canonical `BuilderConfig` schema.
-        let defaults = proto::config::BuilderConfig::default();
-        let concurrency = defaults.max_jobs.get();
-        let sync_timeout = defaults.timeout;
+        let concurrency = config.max_jobs.get();
+        let sync_timeout = config.timeout;
         let sync = |reinstall: &[String]| -> Result<()> {
             let mut command = Command::new(uv);
             command
@@ -152,7 +169,7 @@ impl Environment {
                         .flat_map(|name| ["--reinstall-package", name.as_str()]),
                 )
                 .env_remove("VIRTUAL_ENV")
-                .env_remove("UV_PROJECT_ENVIRONMENT")
+                .env("UV_PROJECT_ENVIRONMENT", &directory)
                 .env("RAYON_NUM_THREADS", concurrency.to_string())
                 .env("UV_CONCURRENT_INSTALLS", concurrency.to_string())
                 .stdout(std::process::Stdio::piped())
@@ -272,12 +289,20 @@ impl Environment {
     ///
     /// [`Error::Toolchain`] for no sysroot, and as [`Self::sync`] and [`Self::describe`].
     pub fn of(sysroot: Option<&Path>) -> Result<(Self, Toolchain)> {
+        Self::of_with_config(sysroot, &proto::config::BuilderConfig::default())
+    }
+
+    /// [`Self::of`] governed by the caller's [`proto::config::BuilderConfig`].
+    pub fn of_with_config(
+        sysroot: Option<&Path>,
+        config: &proto::config::BuilderConfig,
+    ) -> Result<(Self, Toolchain)> {
         let sysroot = sysroot.ok_or_else(|| Error::Toolchain {
             kind: None,
             message: "no sysroot holds a compile environment".to_owned(),
         })?;
-        let environment = Self::sync(sysroot)?;
-        let toolchain = environment.describe()?;
+        let environment = Self::sync_with_config(sysroot, config)?;
+        let toolchain = environment.describe_with_config(config)?;
         Ok((environment, toolchain))
     }
 
@@ -290,18 +315,22 @@ impl Environment {
     /// [`Error::Toolchain`] naming why the environment cannot describe itself: its program
     /// cannot be run, fails, runs past its limits, or prints no description.
     pub fn describe(&self) -> Result<Toolchain> {
-        let defaults = proto::config::BuilderConfig::default();
+        self.describe_with_config(&proto::config::BuilderConfig::default())
+    }
+
+    /// [`Self::describe`] governed by the caller's [`proto::config::BuilderConfig`].
+    pub fn describe_with_config(&self, config: &proto::config::BuilderConfig) -> Result<Toolchain> {
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
         };
         let memory = crate::child::memory_limit(
-            defaults.peak_memory.triton,
+            config.peak_memory.triton,
             crate::child::available_memory(),
-            defaults.host_reserve,
+            config.host_reserve,
             1,
         );
-        let described = Child::new(&self.program, defaults.timeout, memory)
+        let described = Child::new(&self.program, config.timeout, memory)
             .args(["toolchain", "--json"])
             .stdout(Sink::Capture)
             .stderr(Sink::Capture)
@@ -345,6 +374,7 @@ impl Environment {
         let mut cache_option = std::ffi::OsString::from("--cache=");
         cache_option.push(cache);
         Child::new(&self.program, timeout, memory)
+            .reset_timeout_on_output()
             .args(["provision", "--jobs", &jobs.max(1).to_string()])
             .arg(cache_option)
             .args(files.iter().map(|file| format!("--file={file}")))
@@ -380,6 +410,16 @@ impl<T> Entry<T> {
             }),
         }
     }
+}
+
+/// The host C++ compiler resolved for `nvcc -ccbin` and host C++ compilation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCompiler {
+    /// Resolved absolute path to the host C++ compiler executable.
+    pub path: PathBuf,
+    /// Compiler flavor and version string probed from predefined macros.
+    pub version: String,
 }
 
 /// The CUDA toolkit the environment resolved through the pkg-config modules of the CUDA release
@@ -446,7 +486,7 @@ pub struct Toolchain {
     pub cute_dsl: Entry<String>,
     pub cuda: Entry<Cuda>,
     pub cudnn: Entry<Cudnn>,
-    pub host_compiler: Entry<PathBuf>,
+    pub host_compiler: Entry<HostCompiler>,
     /// The SHA-256 of what the environment installs beyond the distributions' names and
     /// versions: every distribution's normalized record of its files and every normalized `.pth`
     /// file of its site directories (`hlse_compile.toolchain.installed`).
@@ -527,6 +567,10 @@ impl Toolchain {
             Entry::Available(cudnn) => cudnn.version.as_str(),
             Entry::Missing(_) => "none",
         };
+        let host_cc_ver = match &self.host_compiler {
+            Entry::Available(host) => host.version.as_str(),
+            Entry::Missing(_) => "none",
+        };
 
         // Canonical deterministic encoding of `self.distributions` (never Rust's `Debug` format,
         // which is not a stability contract across compiler versions).
@@ -536,14 +580,15 @@ impl Toolchain {
         // the versions and digests already name; a key is the same on every host and sysroot path
         // that holds the same toolchain.
         let all_text = format!(
-            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {}; \
-             installed {}",
+            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; host_compiler {}; \
+             distributions {}; installed {}",
             self.driver,
             kernels_all,
             version(&self.triton),
             version(&self.cute_dsl),
             cuda_ver,
             cudnn_ver,
+            host_cc_ver,
             distributions,
             self.installed,
         );
@@ -556,22 +601,25 @@ impl Toolchain {
             self.installed,
         );
         let cute_dsl_text = format!(
-            "kind cute_dsl; driver {}; kernels {}; cute_dsl {}; cuda {}; cudnn {}; distributions {}; \
-             installed {}",
+            "kind cute_dsl; driver {}; kernels {}; cute_dsl {}; cuda {}; cudnn {}; \
+             host_compiler {}; distributions {}; installed {}",
             driver_for(Kind::CuteDsl),
             kernels_all,
             version(&self.cute_dsl),
             cuda_ver,
             cudnn_ver,
+            host_cc_ver,
             distributions,
             self.installed,
         );
         let cuda_text = format!(
-            "kind cuda; driver {}; kernels {}; cuda {}; cudnn {}; distributions {}; installed {}",
+            "kind cuda; driver {}; kernels {}; cuda {}; cudnn {}; host_compiler {}; \
+             distributions {}; installed {}",
             driver_for(Kind::Nvcc),
             kernels_all,
             cuda_ver,
             cudnn_ver,
+            host_cc_ver,
             distributions,
             self.installed,
         );
@@ -743,10 +791,46 @@ mod tests {
                     "lib": "/cudnn/lib",
                 }
             },
-            "host_compiler": {"available": "/usr/bin/c++"},
+            "host_compiler": {
+                "available": {
+                    "path": "/usr/bin/c++",
+                    "version": "gcc 13.3.0",
+                }
+            },
             "installed": "same-installed",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn host_compiler_version_change_invalidates_cuda_and_cute_dsl_identities() {
+        let mut base_json: serde_json::Value = serde_json::from_slice(&sample_toolchain_json(
+            "cuda-v1",
+            "triton-v1",
+            "kern-all-v1",
+            "kern-py-v1",
+            "13.0.48",
+        ))
+        .unwrap();
+        let base = Toolchain::from_json(&serde_json::to_vec(&base_json).unwrap()).unwrap();
+        base_json["host_compiler"]["available"]["version"] =
+            serde_json::Value::String("gcc 14.2.0".to_owned());
+        let bumped = Toolchain::from_json(&serde_json::to_vec(&base_json).unwrap()).unwrap();
+
+        assert_eq!(
+            base.identities().for_kind(Kind::Triton),
+            bumped.identities().for_kind(Kind::Triton),
+            "host C++ compiler changes must not invalidate Triton identity"
+        );
+        assert_ne!(
+            base.identities().for_kind(Kind::Nvcc),
+            bumped.identities().for_kind(Kind::Nvcc)
+        );
+        assert_ne!(
+            base.identities().for_kind(Kind::CuteDsl),
+            bumped.identities().for_kind(Kind::CuteDsl)
+        );
+        assert_ne!(base.identity(), bumped.identity());
     }
 
     #[test]
@@ -813,14 +897,18 @@ mod tests {
     /// the process boundary: a sync changes nothing over a distribution whose metadata is in
     /// place, as uv's does, and a sync that names `pkg` to install again writes its files when
     /// `reinstalls` holds.
-    fn partial(root: &Path, installer: bool, reinstalls: bool) -> (PathBuf, PathBuf) {
+    fn partial(root: &Path, installer: bool, reinstalls: bool) -> (PathBuf, PathBuf, PathBuf) {
         let sysroot = root.join("sysroot");
         let project = sysroot.join(PROJECT);
-        let site_packages = project.join(".venv/lib/python3.12/site-packages");
+        std::fs::create_dir_all(&project).unwrap();
+        let lock = b"stand-in lock\n";
+        std::fs::write(project.join("uv.lock"), lock).unwrap();
+        let digest = hex(&Sha256::digest(lock));
+        let venv = venv_dir(&project, &digest);
+        let site_packages = venv.join("lib/python3.12/site-packages");
         let dist_info = site_packages.join("pkg-1.0.dist-info");
         std::fs::create_dir_all(&dist_info).unwrap();
         std::fs::create_dir_all(site_packages.join("pkg")).unwrap();
-        std::fs::write(project.join("uv.lock"), "stand-in lock\n").unwrap();
         std::fs::write(
             dist_info.join("METADATA"),
             "Metadata-Version: 2.4\nName: pkg\n\n",
@@ -856,18 +944,18 @@ mod tests {
             std::fs::write(&uv, script).unwrap();
             std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        (sysroot, uv)
+        (sysroot, uv, venv)
     }
 
     /// Syncs the environment of `sysroot` with the stand-in `uv` and asserts that `pkg` holds
-    /// its files again and that the project's lock is recorded.
-    fn assert_made_whole(sysroot: &Path, uv: &Path) {
-        Environment::sync_with(sysroot, uv).unwrap();
+    /// its files again and that the project's lock is recorded in the digest-named venv.
+    fn assert_made_whole(sysroot: &Path, uv: &Path, venv: &Path) {
+        Environment::sync_with(sysroot, uv, &proto::config::BuilderConfig::default()).unwrap();
 
         let project = sysroot.join(PROJECT);
-        let kernels = project.join(".venv/lib/python3.12/site-packages/pkg/kernels.py");
+        let kernels = venv.join("lib/python3.12/site-packages/pkg/kernels.py");
         assert_eq!(std::fs::read_to_string(kernels).unwrap(), "kernel\n");
-        let recorded = std::fs::read_to_string(project.join(".venv").join(COMPLETE_LOCK)).unwrap();
+        let recorded = std::fs::read_to_string(venv.join(COMPLETE_LOCK)).unwrap();
         let lock = std::fs::read(project.join("uv.lock")).unwrap();
         assert_eq!(recorded, hex(&Sha256::digest(&lock)));
     }
@@ -875,27 +963,29 @@ mod tests {
     #[test]
     fn a_distribution_an_interrupted_sync_left_without_its_files_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
-        let (sysroot, uv) = partial(root.path(), false, true);
-        assert_made_whole(&sysroot, &uv);
+        let (sysroot, uv, venv) = partial(root.path(), false, true);
+        assert_made_whole(&sysroot, &uv, &venv);
     }
 
     #[test]
     fn a_distribution_missing_a_path_its_record_lists_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
-        let (sysroot, uv) = partial(root.path(), true, true);
-        assert_made_whole(&sysroot, &uv);
+        let (sysroot, uv, venv) = partial(root.path(), true, true);
+        assert_made_whole(&sysroot, &uv, &venv);
     }
 
     #[test]
     fn an_environment_that_stays_incomplete_records_no_lock_and_is_refused() {
         for installer in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let (sysroot, uv) = partial(root.path(), installer, false);
+            let (sysroot, uv, venv) = partial(root.path(), installer, false);
 
-            let error = Environment::sync_with(&sysroot, &uv).unwrap_err();
+            let error =
+                Environment::sync_with(&sysroot, &uv, &proto::config::BuilderConfig::default())
+                    .unwrap_err();
 
             assert!(error.to_string().contains("pkg"), "{error}");
-            let record = sysroot.join(PROJECT).join(".venv").join(COMPLETE_LOCK);
+            let record = venv.join(COMPLETE_LOCK);
             assert!(!record.exists());
         }
     }

@@ -1304,7 +1304,6 @@ dependencies = [
 name = "engine"
 version = "2.0.0"
 dependencies = [
- "allocators",
  "anyhow",
  "arc-swap",
  "base64 0.22.1",
@@ -1554,14 +1553,6 @@ checksum = "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500"
 dependencies = [
  "num",
  "num-bigint",
-]
-
-[[package]]
-name = "fused-layers"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "layers",
 ]
 
 [[package]]
@@ -1896,7 +1887,6 @@ dependencies = [
  "builtin-kernels",
  "controllers",
  "dynamo",
- "fused-layers",
  "graph-runner",
  "hlse",
  "host-tier",
@@ -2694,6 +2684,7 @@ dependencies = [
  "pkg-config",
  "png",
  "proto",
+ "rayon",
  "serde",
  "service",
  "sha2",

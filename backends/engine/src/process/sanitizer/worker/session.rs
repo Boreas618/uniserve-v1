@@ -91,7 +91,7 @@ impl Session {
             None
         } else {
             Some(
-                crate::modules::kernels::Syncing::spawn()
+                crate::modules::kernels::Syncing::spawn(launch.engine_config.builder.clone())
                     .context("spawning the sanitizer builder environment's sync")?,
             )
         };
@@ -106,7 +106,7 @@ impl Session {
             }
             None => match environment {
                 Some(syncing) => syncing.wait(),
-                None => crate::modules::kernels::environment(),
+                None => crate::modules::kernels::environment(&launch.engine_config.builder),
             },
         })?
         .context("the sanitizer computes on devices and compiles their modules")?;

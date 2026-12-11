@@ -15,8 +15,8 @@
 
 use hlse::context;
 use layers::nn::{
-    Columns, Embedding, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
-    IndexedAttentionBlock, Linear, MtpChain, MtpStep, Pass, RmsNorm, Rotary,
+    Columns, Embedding, Head, HyperConnection, HyperStreams, Linear, MtpChain, MtpStep, Pass,
+    RmsNorm, Rotary,
 };
 use layers::ops::KEYS;
 use layers::prelude::*;
@@ -24,6 +24,7 @@ use layers::quantization::Quantization;
 
 use crate::attention::Placement;
 use crate::config::{LayerType, TextConfig};
+use crate::fused::{FUSED_STEP_TOKENS, IndexedAttentionBlock};
 use crate::layer::{DecoderLayer, LayerContexts};
 
 /// The rows of the drafter's indexer ring. A chained pass writes the raw keys of its `drafts − 1`

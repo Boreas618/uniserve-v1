@@ -21,12 +21,13 @@ use hlse::kernel::Kernel;
 use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
-use layers::ops::{
+use layers::ops::{MATRICES, WINDOW};
+
+use crate::fused::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-    MATRICES, WINDOW,
 };
 
-use crate::{expect_contiguous, require_sm10x};
+use super::{expect_contiguous, require_sm10x};
 
 /// Compiled residual-stream shape of `kernels/gdn/weights.cuh` (`HC`, `HIDDEN`, `HC_RANK`,
 /// `DOWN_ROWS`); verified directly against `weights.cuh` in `tests`.
@@ -161,7 +162,7 @@ const fn values(shape: DeltaShape) -> usize {
 
 /// The layer's symmetric buffer: the chain's two all-reduces, each `[ranks][256 tokens][2560]`
 /// BF16, and one MiB, every 16-bit word armed with `-0.0`.
-const SYMMETRIC: &str = "fused-layers/gdn";
+const SYMMETRIC: &str = "qwen4-exp/gdn";
 const fn symmetric_bytes(ranks: usize) -> usize {
     2 * ranks * TOKENS * HIDDEN * 2 + (1 << 20)
 }
@@ -648,7 +649,7 @@ mod tests {
     #[test]
     fn layout_formulas_match_cuda_static_assertions() {
         // Verify Rust-side compiled kernel shape constants against `kernels/gdn/weights.cuh`.
-        let weights_cuh = include_str!("../kernels/gdn/weights.cuh");
+        let weights_cuh = include_str!("../../kernels/gdn/weights.cuh");
         for expected in [
             format!("HIDDEN = {HIDDEN}"),
             format!("HC = {STREAMS}"),

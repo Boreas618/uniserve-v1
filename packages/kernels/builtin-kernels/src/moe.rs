@@ -50,6 +50,183 @@ const IMBALANCE_TENTHS: usize = 13;
 /// The dynamic shared memory one block of a per-route kernel may take without opting in.
 const ROUTES_SHARED: usize = 48 * 1024;
 
+/// Maximum tokens staged in registers by `hlse_shared_expert_small_bf16`
+/// (`shared_expert.cu::kMaxSmallTokens = 8`, half of one `m16n8k16` MMA warp tile).
+const SHARED_SMALL_MAX_TOKENS: usize = 8;
+
+/// Hardware cluster and bitmask dimensions of `moe/topk_sort.cu`: an 8-CTA Hopper/Blackwell
+/// cluster where each CTA tracks expert presence in one `u32` bitmask (at most 32 tokens/CTA).
+const TOPK_SORT_CLUSTER: usize = 8;
+const TOPK_SORT_MASK_BITS: usize = u32::BITS as usize;
+const TOPK_SORT_MAX_TOKENS: usize = TOPK_SORT_CLUSTER * TOPK_SORT_MASK_BITS;
+const TOPK_SORT_EXPERTS: usize = 256;
+const TOPK_SORT_TOP: usize = 8;
+
+/// Dynamic shared memory bytes required by `hlse_shared_expert_small_bf16` to stage all
+/// `tokens` gated activations (`BF16`) and router sigmoids (`F32`).
+const fn small_shared_bytes(tokens: usize, k: usize) -> usize {
+    tokens.saturating_mul(k).saturating_mul(2) + tokens.saturating_mul(4)
+}
+
+/// Whether `hlse_shared_expert_small_bf16` can stage `tokens` rows of width `k` within its
+/// register accumulator bound (`SHARED_SMALL_MAX_TOKENS`) and default shared memory (`ROUTES_SHARED`).
+const fn fits_small_shared_expert(tokens: usize, k: usize) -> bool {
+    tokens <= SHARED_SMALL_MAX_TOKENS && small_shared_bytes(tokens, k) <= ROUTES_SHARED
+}
+
+/// Hardware-derived tile selection for the BF16 shared-expert and fused combine-shared-expert
+/// kernels (`shared_expert.cu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedExpertTile {
+    /// Weight-streaming small-batch kernel (`tokens <= 8`, stages activations in smem).
+    Small { shared_bytes: usize },
+    /// 32x16x64 Tensor-Core tile (doubles N-axis CTAs to fill SMs on narrow grids).
+    Narrow,
+    /// 32x32x64 Tensor-Core tile (balanced occupancy and weight reuse).
+    Medium,
+    /// 64x64x64 Tensor-Core tile (4x lower weight HBM traffic once the grid saturates SMs).
+    Large,
+}
+
+impl SharedExpertTile {
+    const fn grid(self, tokens: usize, n: usize) -> [usize; 3] {
+        match self {
+            Self::Small { .. } => [n.div_ceil(8), 1, 1],
+            Self::Narrow => [n.div_ceil(16), tokens.div_ceil(32), 1],
+            Self::Medium => [n.div_ceil(32), tokens.div_ceil(32), 1],
+            Self::Large => [n.div_ceil(64), tokens.div_ceil(64), 1],
+        }
+    }
+
+    const fn shared_bytes(self) -> usize {
+        match self {
+            Self::Small { shared_bytes } => shared_bytes,
+            Self::Narrow | Self::Medium | Self::Large => 0,
+        }
+    }
+
+    const fn standalone_kernel(self) -> &'static str {
+        match self {
+            Self::Small { .. } => "hlse_shared_expert_small_bf16",
+            Self::Narrow => "hlse_shared_expert_narrow_bf16",
+            Self::Medium => "hlse_shared_expert_med_bf16",
+            Self::Large => "hlse_shared_expert_large_bf16",
+        }
+    }
+
+    const fn combine_kernel(self) -> &'static str {
+        match self {
+            Self::Small { .. } | Self::Narrow => "hlse_combine_shared_expert_narrow_bf16",
+            Self::Medium => "hlse_combine_shared_expert_med_bf16",
+            Self::Large => "hlse_combine_shared_expert_large_bf16",
+        }
+    }
+}
+
+/// Selects the BF16 shared-expert tile from the device's multiprocessor count (`sms`) and operand
+/// extents `(tokens, n, k)` by minimizing wave-serialized per-K memory traffic
+/// `ceil(ctas / sms) * (tile_m + tile_n)` across the compiled Tensor-Core tiles
+/// `(32x16, 32x32, 64x64)`, breaking ties in favor of higher SM occupancy (smaller tile).
+///
+/// When `allow_small` is true and `tokens` fits inside the register-staged weight-streaming
+/// kernel (`fits_small_shared_expert`), selects [`SharedExpertTile::Small`].
+const fn select_shared_expert_tile(
+    tokens: usize,
+    n: usize,
+    k: usize,
+    sms: usize,
+    allow_small: bool,
+) -> SharedExpertTile {
+    if allow_small && fits_small_shared_expert(tokens, k) {
+        return SharedExpertTile::Small {
+            shared_bytes: small_shared_bytes(tokens, k),
+        };
+    }
+
+    const fn wave_cost(tokens: usize, n: usize, sms: usize, tile_m: usize, tile_n: usize) -> usize {
+        let ctas = n.div_ceil(tile_n).saturating_mul(tokens.div_ceil(tile_m));
+        let waves = ctas.div_ceil(sms);
+        waves.saturating_mul(tile_m + tile_n)
+    }
+
+    let sms = if sms == 0 { 1 } else { sms };
+    let narrow = wave_cost(tokens, n, sms, 32, 16);
+    let medium = wave_cost(tokens, n, sms, 32, 32);
+    let large = wave_cost(tokens, n, sms, 64, 64);
+
+    // Strictly lower wave-serialized traffic wins; ties keep the smaller tile for higher CTA
+    // occupancy and finer tail-wave granularity.
+    if large < medium && large < narrow {
+        SharedExpertTile::Large
+    } else if medium < narrow {
+        SharedExpertTile::Medium
+    } else {
+        SharedExpertTile::Narrow
+    }
+}
+
+/// Selects the side-stream shared-expert overlap tile (`32` or `64`) when its Tensor-Core grid
+/// fits within a single SM wave (`ctas <= sms`), or `None` when overlapping would spill past one
+/// wave (falling back to the fused combine-shared-expert kernel).
+const fn select_shared_overlap_tile(
+    tokens: usize,
+    hidden: usize,
+    sms: usize,
+) -> Option<(&'static str, usize)> {
+    if sms == 0 {
+        return None;
+    }
+    let ctas_32 = hidden.div_ceil(32).saturating_mul(tokens.div_ceil(32));
+    if tokens <= 32 && ctas_32 <= sms {
+        return Some(("hlse_shared_expert_write_f32_32", 32));
+    }
+    let ctas_64 = hidden.div_ceil(64).saturating_mul(tokens.div_ceil(64));
+    if ctas_64 <= sms {
+        return Some(("hlse_shared_expert_write_f32_64", 64));
+    }
+    None
+}
+
+/// Hardware capabilities governing Hopper/Blackwell cluster `topk_sort` launch eligibility.
+#[derive(Clone, Copy)]
+struct ClusterHardware {
+    capable: bool,
+    sms: usize,
+}
+
+/// Selects the compiled 8-CTA Hopper/Blackwell cluster `topk_sort` variant from hardware
+/// capability (`SM >= 9.0`, `sms >= 8`) and the per-CTA `u32` bitmask capacity
+/// (`ceil(tokens / 8) <= 32`), or `None` when the step must use `topk_softmax` + `sort`.
+const fn select_topk_sort_kernel(
+    tokens: usize,
+    top: usize,
+    experts: usize,
+    held: usize,
+    renormalize: bool,
+    dtype: DType,
+    hardware: ClusterHardware,
+) -> Option<&'static str> {
+    if !hardware.capable
+        || hardware.sms < TOPK_SORT_CLUSTER
+        || tokens == 0
+        || tokens > TOPK_SORT_MAX_TOKENS
+        || top != TOPK_SORT_TOP
+        || experts != TOPK_SORT_EXPERTS
+        || held > TOPK_SORT_EXPERTS
+        || !renormalize
+        || !matches!(dtype, DType::Bf16)
+    {
+        return None;
+    }
+    match tokens.div_ceil(TOPK_SORT_CLUSTER) {
+        0..=4 => Some("hlse_topk_sort_32_bf16"),
+        5..=8 => Some("hlse_topk_sort_64_bf16"),
+        9..=16 => Some("hlse_topk_sort_128_bf16"),
+        17..=TOPK_SORT_MASK_BITS => Some("hlse_topk_sort_256_bf16"),
+        _ => None,
+    }
+}
+
 /// How `fused_moe` computes one step of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tactic {
@@ -844,36 +1021,11 @@ impl Kernel<SharedExpertAdd> for SharedExpert {
         let up_stride = row_stride(a.up);
         let router_gate_stride = row_stride(a.router_gate);
 
-        // Small batches (`tokens <= 8`) stage all gated activations in shared memory and stream
-        // `weight` once; narrow (`8 < tokens <= 32`) uses 32x16x64 to double CTA occupancy across
-        // SMs (128 CTAs at n=2048); medium (`32 < tokens <= 512`) keeps high-occupancy 32x32x64
-        // (9 KiB smem, 512-1024 CTAs at BS=64/128); prefill (`tokens > 512`) uses 64x64x64.
-        let small_shared = tokens * k * 2 + tokens * 4;
-        let (kernel, shared, grid) = if tokens <= 8 && small_shared <= ROUTES_SHARED {
-            (
-                "hlse_shared_expert_small_bf16",
-                small_shared,
-                Grid::new([n.div_ceil(8), 1, 1]),
-            )
-        } else if tokens <= 32 {
-            (
-                "hlse_shared_expert_narrow_bf16",
-                0,
-                Grid::new([n.div_ceil(16), tokens.div_ceil(32), 1]),
-            )
-        } else if tokens <= 512 {
-            (
-                "hlse_shared_expert_med_bf16",
-                0,
-                Grid::new([n.div_ceil(32), tokens.div_ceil(32), 1]),
-            )
-        } else {
-            (
-                "hlse_shared_expert_large_bf16",
-                0,
-                Grid::new([n.div_ceil(64), tokens.div_ceil(64), 1]),
-            )
-        };
+        let sms = crate::triton::multiprocessors().unwrap_or(1);
+        let tile = select_shared_expert_tile(tokens, n, k, sms, true);
+        let kernel = tile.standalone_kernel();
+        let shared = tile.shared_bytes();
+        let grid = Grid::new(tile.grid(tokens, n));
 
         let module = compute::module(
             SHARED_EXPERT,
@@ -972,7 +1124,7 @@ fn combines_shared(
     (hidden, shared_k): (usize, usize),
 ) -> bool {
     top <= 16
-        && tokens > 8
+        && !fits_small_shared_expert(tokens, shared_k)
         && shared_k.is_multiple_of(16)
         && hidden.is_multiple_of(8)
         && b.shared_gate.dtype() == DType::Bf16
@@ -1072,17 +1224,23 @@ impl Kernel<SparseExperts> for SparseExpertsKernel {
         if let Tactic::Tiles { tile, cluster } = tactic(tokens, top, held, (width, hidden))
             && combines_shared(&block, a.out, (tokens, top), (hidden, shared_k))
         {
-            // The fused 8-CTA top-k and sort where it serves the step, else `topk_softmax` and
-            // the sort.
+            // The fused 8-CTA Hopper/Blackwell cluster top-k and sort where hardware capability
+            // and the per-CTA 32-bit bitmask serve the step, else `topk_softmax` and `sort`.
             let route = || -> Result<(Tensor, Sorted)> {
-                if tokens <= 256
-                    && top == 8
-                    && scores.experts == 256
-                    && held <= 256
-                    && scores.renormalize
-                    && scores.scores.dtype() == DType::Bf16
-                {
-                    return topk_sort_bf16(&scores, (tokens, top, held), tile);
+                let hardware = ClusterHardware {
+                    capable: crate::triton::capability_at_least(9, 0),
+                    sms: crate::triton::multiprocessors().unwrap_or(0),
+                };
+                if let Some(kernel) = select_topk_sort_kernel(
+                    tokens,
+                    top,
+                    scores.experts,
+                    held,
+                    scores.renormalize,
+                    scores.scores.dtype(),
+                    hardware,
+                ) {
+                    return topk_sort_bf16(kernel, &scores, (tokens, top, held), tile);
                 }
                 let (ids, weights) = choose(&scores, (tokens, top))?;
                 let held_slots = (scores.experts, scores.first, held);
@@ -1211,11 +1369,11 @@ impl Kernel<RoutedExperts> for RoutedExpertsKernel {
     }
 }
 
-/// Fused 8-CTA cluster BF16 `topk_softmax` + `sort_routing` for decode/verify batches
-/// (`tokens <= 256`, `experts == 256`, `top == 8`, `renormalize == true`), returning
-/// `(weights, sorted)` in one PDL cluster launch without materializing an intermediate `ids`
-/// tensor in HBM.
+/// Fused 8-CTA cluster BF16 `topk_softmax` + `sort_routing` for Hopper/Blackwell batches that
+/// fit the per-CTA `u32` bitmask ([`select_topk_sort_kernel`]), returning `(weights, sorted)` in
+/// one PDL cluster launch without materializing an intermediate `ids` tensor in HBM.
 fn topk_sort_bf16(
+    kernel: &'static str,
     a: &Scores<'_>,
     (tokens, top, held): (usize, usize, usize),
     tile: usize,
@@ -1228,16 +1386,10 @@ fn topk_sort_bf16(
     } else {
         Arg::from(0)
     };
-    let kernel = match tokens {
-        0..=32 => "hlse_topk_sort_32_bf16",
-        33..=64 => "hlse_topk_sort_64_bf16",
-        65..=128 => "hlse_topk_sort_128_bf16",
-        _ => "hlse_topk_sort_256_bf16",
-    };
     let program = compute::module(TOPK_SORT, &[("KERNEL", Value::Text(kernel))])?;
     compute::launch(
         &program,
-        Grid::linear(8),
+        Grid::linear(TOPK_SORT_CLUSTER),
         &mut [
             Arg::Read(a.scores),
             bound(a.slots),
@@ -1277,24 +1429,19 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
     (width, hidden, shared_k): (usize, usize, usize),
     (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
 ) -> Result<()> {
-    // Select the 32-row tile when all tokens fit in a single 32-row MMA tile; otherwise use the
-    // 64-row coalesced-epilogue tile.
-    let (overlap_kernel, tile_rows) = if tokens <= 32 {
-        ("hlse_shared_expert_write_f32_32", 32)
-    } else {
-        ("hlse_shared_expert_write_f32_64", 64)
-    };
-    let grid_x = hidden.div_ceil(tile_rows);
-    let grid_y = tokens.div_ceil(tile_rows);
-    let shared_ctas = grid_x.saturating_mul(grid_y);
-    let fits_one_wave = crate::triton::multiprocessors().is_ok_and(|sms| shared_ctas <= sms);
+    let sms = crate::triton::multiprocessors().unwrap_or(0);
+    let overlap = hidden
+        .is_multiple_of(8)
+        .then(|| select_shared_overlap_tile(tokens, hidden, sms))
+        .flatten();
 
-    // The shared expert's unrounded FP32 product, `[tokens, hidden]`, for a step that overlaps
-    // within one SM wave beside the routed experts; the combine reads whole 8-column vectors.
-    let mut shared_out = (fits_one_wave && hidden.is_multiple_of(8))
-        .then(|| Tensor::temporary(&[tokens, hidden], DType::F32));
-    let started = match &mut shared_out {
-        Some(buf) => {
+    // The shared expert's unrounded FP32 product, `[tokens, hidden]`, for a step whose
+    // Tensor-Core grid fits within one SM wave beside the routed experts.
+    let mut shared_out = overlap.map(|_| Tensor::temporary(&[tokens, hidden], DType::F32));
+    let started = match (overlap, &mut shared_out) {
+        (Some((overlap_kernel, tile_rows)), Some(buf)) => {
+            let grid_x = hidden.div_ceil(tile_rows);
+            let grid_y = tokens.div_ceil(tile_rows);
             let module =
                 compute::module(SHARED_OVERLAP, &[("KERNEL", Value::Text(overlap_kernel))])?;
             Some(compute::start(
@@ -1315,7 +1462,7 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
                 ],
             )?)
         }
-        None => None,
+        _ => None,
     };
 
     let (weights, sorted) = route()?;
@@ -1411,22 +1558,9 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
         );
     }
 
-    let (kernel, grid) = if tokens <= 32 {
-        (
-            "hlse_combine_shared_expert_narrow_bf16",
-            Grid::new([hidden.div_ceil(16), tokens.div_ceil(32), 1]),
-        )
-    } else if tokens <= 512 {
-        (
-            "hlse_combine_shared_expert_med_bf16",
-            Grid::new([hidden.div_ceil(32), tokens.div_ceil(32), 1]),
-        )
-    } else {
-        (
-            "hlse_combine_shared_expert_large_bf16",
-            Grid::new([hidden.div_ceil(64), tokens.div_ceil(64), 1]),
-        )
-    };
+    let tile = select_shared_expert_tile(tokens, hidden, shared_k, sms.max(1), false);
+    let kernel = tile.combine_kernel();
+    let grid = Grid::new(tile.grid(tokens, hidden));
     let module = compute::module(
         SHARED_EXPERT,
         &[("KERNEL", Value::Text(kernel)), ("SHARED", Value::from(0))],
@@ -1620,12 +1754,98 @@ pub(crate) fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::max_tiles;
+    use hlse::tensor::DType;
+
+    use super::{
+        ClusterHardware, SharedExpertTile, max_tiles, select_shared_expert_tile,
+        select_shared_overlap_tile, select_topk_sort_kernel,
+    };
 
     #[test]
     fn the_sorts_tiles_hold_the_worst_routing() {
         // Every expert one route but the last, which takes the rest.
         assert_eq!(max_tiles(4096, 256, 128), (4096 + 127 * 256) / 128);
         assert_eq!(max_tiles(32, 256, 8), 32);
+    }
+
+    #[test]
+    fn shared_expert_tile_derives_from_sm_waves_and_shape() {
+        // Small batch fits register/smem weight-streaming kernel when allowed.
+        assert!(matches!(
+            select_shared_expert_tile(8, 2048, 1024, 148, true),
+            SharedExpertTile::Small { .. }
+        ));
+        // On 148 SMs at n=2048: narrow doubles occupancy at 16..=32, medium fills 1 wave at 64,
+        // and large wins on multi-wave batches.
+        assert_eq!(
+            select_shared_expert_tile(16, 2048, 1024, 148, true),
+            SharedExpertTile::Narrow
+        );
+        assert_eq!(
+            select_shared_expert_tile(32, 2048, 1024, 148, true),
+            SharedExpertTile::Narrow
+        );
+        assert_eq!(
+            select_shared_expert_tile(64, 2048, 1024, 148, true),
+            SharedExpertTile::Medium
+        );
+        assert_eq!(
+            select_shared_expert_tile(512, 2048, 1024, 148, true),
+            SharedExpertTile::Large
+        );
+        // On a smaller GPU (64 SMs), 64 CTAs of 32x32 already fill every SM at tokens=16.
+        assert_eq!(
+            select_shared_expert_tile(16, 2048, 1024, 64, true),
+            SharedExpertTile::Medium
+        );
+        // On a wider hidden dimension (n=8192 on 148 SMs), 32x32 avoids over-splitting N.
+        assert_eq!(
+            select_shared_expert_tile(16, 8192, 1024, 148, true),
+            SharedExpertTile::Medium
+        );
+    }
+
+    #[test]
+    fn shared_overlap_tile_respects_single_sm_wave() {
+        assert_eq!(
+            select_shared_overlap_tile(32, 2048, 148),
+            Some(("hlse_shared_expert_write_f32_32", 32))
+        );
+        assert_eq!(
+            select_shared_overlap_tile(64, 2048, 148),
+            Some(("hlse_shared_expert_write_f32_64", 64))
+        );
+        // Too many CTAs to fit in one wave on 32 SMs -> falls back to fused combine.
+        assert_eq!(select_shared_overlap_tile(256, 4096, 32), None);
+    }
+
+    #[test]
+    fn topk_sort_enforces_cluster_capability_and_bitmask_bounds() {
+        let hopper_plus = ClusterHardware {
+            capable: true,
+            sms: 148,
+        };
+        let pre_hopper = ClusterHardware {
+            capable: false,
+            sms: 148,
+        };
+        assert_eq!(
+            select_topk_sort_kernel(32, 8, 256, 64, true, DType::Bf16, hopper_plus),
+            Some("hlse_topk_sort_32_bf16")
+        );
+        assert_eq!(
+            select_topk_sort_kernel(256, 8, 256, 256, true, DType::Bf16, hopper_plus),
+            Some("hlse_topk_sort_256_bf16")
+        );
+        // SM < 9.0 lacks thread-block clusters / DSMEM.
+        assert_eq!(
+            select_topk_sort_kernel(32, 8, 256, 64, true, DType::Bf16, pre_hopper),
+            None
+        );
+        // Exceeds 8 CTAs * 32 bitmask slots.
+        assert_eq!(
+            select_topk_sort_kernel(257, 8, 256, 64, true, DType::Bf16, hopper_plus),
+            None
+        );
     }
 }

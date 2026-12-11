@@ -249,8 +249,11 @@ def compile_command(
     (:data:`FORMS`): an object, a cubin, or PTX; with ``keep``, one that also
     keeps its intermediates, the PTX among them, in that directory.
     """  # noqa: D205
+    cuda = request.toolchain.require_cuda()
+    host = request.toolchain.require_host_compiler()
     command = [
-        request.toolchain.require_cuda().nvcc,
+        cuda.nvcc,
+        f"-ccbin={host.path}",
         FORMS[form],
         OPTIMIZATION,
         f"-std={unit.standard}",

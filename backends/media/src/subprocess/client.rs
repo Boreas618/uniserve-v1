@@ -8,9 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
-#[cfg(not(feature = "ffmpeg"))]
-use std::sync::OnceLock;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -821,6 +819,10 @@ impl Drop for Client {
 pub struct SupervisedClient {
     executable: Option<PathBuf>,
     limits: ChildLimits,
+    /// Bounded `rayon` thread pool lazily built with `limits.effective_threads()` for host
+    /// LANCZOS image resampling, keeping host resample threads inside the client's thread budget
+    /// and releasing them cleanly when the client drops.
+    resample_pool: OnceLock<Option<rayon::ThreadPool>>,
     /// The children serving stateless calls.
     pool: Mutex<Pool>,
     /// Signalled whenever a pooled call ends, so a call waiting for a child can take one.
@@ -910,11 +912,36 @@ impl SupervisedClient {
         }
     }
 
-    /// Configures custom [`ChildLimits`] applied to children spawned by this supervisor.
+    /// Configures custom [`ChildLimits`] applied to host resampling and to children spawned by
+    /// this supervisor.
     #[must_use]
     pub fn with_limits(mut self, limits: ChildLimits) -> Self {
         self.limits = limits;
+        self.resample_pool = OnceLock::new();
         self
+    }
+
+    /// Returns the [`ChildLimits`] configured on this client.
+    pub const fn limits(&self) -> ChildLimits {
+        self.limits
+    }
+
+    /// Lazily builds the bounded `rayon` pool for host image resampling when
+    /// `limits.effective_threads() > 1`.
+    fn resample_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.resample_pool
+            .get_or_init(|| {
+                let threads = self.limits.effective_threads();
+                if threads <= 1 {
+                    return None;
+                }
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|index| format!("hlse-media-resample-{index}"))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
     }
 
     /// Returns the PID of a live idle `hlse-media` child, if one has been spawned. A pooled child
@@ -1088,25 +1115,46 @@ impl SupervisedClient {
     pub fn read_video_file(&self, file: &File, clip: VideoClip) -> Result<MappedMedia> {
         self.run(|client| client.read_video_file_transport(file, clip))
     }
+
+    /// Resizes an RGB24 image with Pillow's LANCZOS filter using this client's configured
+    /// [`ChildLimits`] (`output_bytes` and `effective_threads()`).
+    pub fn lanczos_resize(
+        &self,
+        src: &[u8],
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<Vec<u8>> {
+        crate::resample::lanczos_resize_in_pool(
+            src,
+            width,
+            height,
+            out_width,
+            out_height,
+            &self.limits,
+            self.resample_pool(),
+        )
+    }
+
+    /// Decodes, resizes, and crops a condition image using this client's configured
+    /// [`ChildLimits`] (`output_bytes` and `effective_threads()`).
+    pub fn read_image(
+        &self,
+        encoded: &[u8],
+        transform: &crate::read::ImageTransform,
+        out: &mut [u8],
+    ) -> Result<()> {
+        crate::read::read_image_in_pool(encoded, transform, out, &self.limits, self.resample_pool())
+    }
 }
 
 #[cfg(not(feature = "ffmpeg"))]
 static SHARED: OnceLock<SupervisedClient> = OnceLock::new();
 
-/// Configures the process-wide [`SupervisedClient`] limits used by free media functions when the
-/// crate is built without the `ffmpeg` feature.
-///
-/// Must be called before the first FFmpeg subprocess call; returns `true` if `limits` were
-/// installed, or `false` if the shared supervisor was already initialized.
-#[cfg(not(feature = "ffmpeg"))]
-pub fn configure_shared_limits(limits: ChildLimits) -> bool {
-    SHARED
-        .set(SupervisedClient::new().with_limits(limits))
-        .is_ok()
-}
-
-/// Process-wide lazily spawned resident `hlse-media` client used by free functions when the
-/// crate is built without the `ffmpeg` feature.
+/// Process-wide lazily spawned resident `hlse-media` client used by default free functions when
+/// the crate is built without the `ffmpeg` feature. Callers requiring custom [`ChildLimits`]
+/// should construct and hold a [`SupervisedClient`].
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) fn shared_client() -> &'static SupervisedClient {
     SHARED.get_or_init(|| SupervisedClient::new().with_limits(ChildLimits::for_host()))

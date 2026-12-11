@@ -69,15 +69,6 @@ pub(crate) fn elements_within<T>(what: &str, factors: &[usize], max_bytes: usize
         })
 }
 
-/// The number of `T` elements of the buffer `what` whose extents are `factors`.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] when the product overflows or the buffer exceeds [`OUTPUT_BYTES`].
-pub(crate) fn elements<T>(what: &str, factors: &[usize]) -> Result<usize> {
-    elements_within::<T>(what, factors, OUTPUT_BYTES)
-}
-
 /// The default longest wall-clock time one call to the `hlse-media` child runs: the child stops
 /// reading and decoding media at this deadline and fails the call, and the parent ends (kills and
 /// reaps) a child that has not answered [`CALL_GRACE`] after it.

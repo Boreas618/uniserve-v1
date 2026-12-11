@@ -5,14 +5,15 @@
 use std::ops::Range;
 
 use layers::nn::{
-    Columns, GatedDeltaMoeLayer, GatedDeltaNet, HyperConnection, IndexedMoeLayer, Linear, Moe,
-    PleLayer, Rotary, RowLinear, SparseMoe, SparseMoeConfig,
+    Columns, GatedDeltaNet, HyperConnection, Linear, Moe, PleLayer, Rotary, RowLinear, SparseMoe,
+    SparseMoeConfig,
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
 use crate::attention::{Attention, Placement};
 use crate::config::{LayerType, TextConfig};
+use crate::fused::{ExpertShape, GatedDeltaMoeLayer, IndexedMoeLayer};
 
 /// The contexts one decoder layer reads and writes: the decoder stack's, or the drafter's draft
 /// cache and ring, which keep no recurrent state.
@@ -286,7 +287,12 @@ fn fused(
     mesh: &DeviceMesh,
 ) -> Result<Option<Fused>> {
     let streams = config.hyper.stream_shape(config.hidden_size);
-    let experts = config.moe.expert_shape();
+    let experts = ExpertShape {
+        experts: config.moe.routed.num_experts,
+        top: config.moe.routed.num_experts_per_tok,
+        width: config.moe.routed.moe_intermediate_size,
+        shared: config.moe.shared_expert_intermediate_size,
+    };
     Ok(match kind {
         LayerType::LinearAttention => {
             let delta = config.gated_delta(weights.dtype());

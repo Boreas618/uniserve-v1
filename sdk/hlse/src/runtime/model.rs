@@ -23,6 +23,7 @@ crate::interface::define_interface_methods! {
         COMPUTE_LOGITS => "compute_logits" (Access::Read),
         BLOCKS => "blocks" (Access::Read),
         WORKSPACE => "workspace" (Access::Read),
+        ADAPTER_FORMAT => "adapter_format" (Access::Read),
     }
 }
 
@@ -70,6 +71,12 @@ pub trait Model: Sized + 'static {
     fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
         let _ = checkpoint;
         Ok(vec![Block::model()])
+    }
+
+    /// The weight-adapter container format this model fuses when a deployment specifies
+    /// `model.lora_path`, or `None` when the model declares no weight-adapter format.
+    fn adapter_format() -> Option<AdapterFormat> {
+        None
     }
 
     /// Opens the model on one rank, from the checkpoint and the rank's place in the mesh: its
@@ -125,6 +132,50 @@ pub trait Model: Sized + 'static {
             "the model computes no logits of hidden states, so it scores no prompt",
         ))
     }
+}
+
+/// How an adapter tensor enters the checkpoint parameter it edits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum AdapterRole {
+    /// The down projection of a low-rank pair, `[rank, in]`.
+    Down,
+    /// The up projection of a low-rank pair, `[out, rank]`.
+    Up,
+    /// A full-rank delta of the parameter, its extents.
+    Diff,
+    /// A parameter the base does not hold, assigned as it is.
+    Assign,
+}
+
+/// One suffix rule mapping an adapter tensor name to a checkpoint parameter leaf and
+/// [`AdapterRole`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AdapterRule {
+    pub suffix: String,
+    pub leaf: String,
+    pub role: AdapterRole,
+}
+
+/// Declarative weight-adapter container format owned by a model package ([`Model::adapter_format`]).
+///
+/// Models state their container filename, suffix-to-parameter rules, and safetensors header
+/// completeness keys without placing model-specific format code in shared crates.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AdapterFormat {
+    /// Expected value of the safetensors header metadata `"format"` entry.
+    pub format: String,
+    /// Filename inside an adapter directory holding the safetensors container.
+    pub file: String,
+    /// Suffix rules matched in declaration order (put more specific suffixes before shorter ones).
+    pub rules: Vec<AdapterRule>,
+    /// Metadata key stating the count of low-rank factor tensors (`Down` + `Up`).
+    pub low_rank_key: String,
+    /// Metadata key stating the count of full-rank delta tensors (`Diff`).
+    pub diff_key: String,
+    /// Metadata key stating the count of assigned parameters (`Assign`).
+    pub assigned_key: String,
+    /// Optional metadata key checked against observed low-rank factor ranks when present.
+    pub rank_key: Option<String>,
 }
 
 /// One buffer of a media request's calls ([`Model::workspace`]): the name a call asks for it by,

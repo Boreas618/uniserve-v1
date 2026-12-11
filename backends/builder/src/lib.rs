@@ -37,7 +37,9 @@ mod target;
 use std::path::{Path, PathBuf};
 
 pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
-pub use environment::{Cuda, Cudnn, Entry, Environment, Kernels, PROJECT, Toolchain};
+pub use environment::{
+    Cuda, Cudnn, Entry, Environment, HostCompiler, Kernels, PROJECT, Toolchain, venv_dir,
+};
 pub use jobs::{Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key, Toolchains, digest};
 pub use source::{File, Kind};

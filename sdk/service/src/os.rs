@@ -275,6 +275,15 @@ pub fn read_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// Lists the entries of an existing directory at `path` for read-only inspection.
+///
+/// # Errors
+///
+/// Fails on I/O error.
+pub fn read_dir(path: impl AsRef<Path>) -> io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(path)
+}
+
 /// A connected Unix domain stream socket wrapped by `service` so higher-layer crates (such as the
 /// CLI) do not touch `std::os::unix::net::UnixStream` directly.
 #[derive(Debug)]

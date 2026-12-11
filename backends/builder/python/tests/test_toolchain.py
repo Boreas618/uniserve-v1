@@ -85,6 +85,11 @@ def test_the_description_names_this_environment_and_its_compilers():
             == (description["distributions"]["nvidia-cudnn-cu13"].split(".")[0])
         )
         assert set(cudnn) == {"version", "include", "lib"}
+    if "available" in description["host_compiler"]:
+        host = description["host_compiler"]["available"]
+        assert set(host) == {"path", "version"}
+        assert pathlib.Path(host["path"]).is_absolute()
+        assert host["version"]
 
 
 def test_the_description_reads_back_as_a_compilation_is_given_it():
@@ -355,3 +360,60 @@ def test_cudnn_resolves_distribution_from_cuda_runtime_major(
     assert "missing" in result
     assert "nvidia-cudnn-cu14" in result["missing"]
     assert "nvidia-cudnn-cu14" in queried
+
+
+def test_cuda_compile_command_passes_explicit_ccbin(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``cuda.compile_command`` pins nvcc to the probed host C++ compiler."""
+    from hlse_compile import cuda, request
+
+    tc = Toolchain(
+        interpreter="/bin/python",
+        driver="0" * 64,
+        kernels={
+            "available": {
+                "digest": "1" * 64,
+                "include": str(tmp_path / "include"),
+                "python_digest": "2" * 64,
+            }
+        },
+        distributions={},
+        triton={"missing": "unused"},
+        cute_dsl={"missing": "unused"},
+        cuda={
+            "available": {
+                "version": "13.0.48",
+                "root": "/cuda",
+                "nvcc": "/cuda/bin/nvcc",
+                "include": "/cuda/include",
+                "lib": "/cuda/lib",
+                "stubs": "/cuda/lib/stubs",
+            }
+        },
+        cudnn={"missing": "unused"},
+        host_compiler={
+            "available": {
+                "path": "/opt/toolchain/bin/g++-13",
+                "version": "gcc 13.3.0",
+            }
+        },
+    )
+    req = request.Request(
+        kind="cuda",
+        key="0" * 64,
+        module="build",
+        kernel=None,
+        fields={},
+        package=tmp_path,
+        output=tmp_path / "out",
+        target=request.Target.named("sm_100a"),
+        jobs=1,
+        cache=tmp_path / "pins",
+        misses=tmp_path / "misses",
+        toolchain=tc,
+    )
+    unit = cuda.Unit(source=tmp_path / "kernel.cu", standard="c++20")
+    cmd = cuda.compile_command(req, unit, tmp_path / "kernel.o")
+    assert cmd[0] == "/cuda/bin/nvcc"
+    assert "-ccbin=/opt/toolchain/bin/g++-13" in cmd

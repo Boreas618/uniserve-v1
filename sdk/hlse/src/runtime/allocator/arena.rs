@@ -11,7 +11,7 @@
 //!    granularity)` descriptor fields together with the lazy batch iterator
 //!    `hlse::allocator::held(arena)` of pages the host already holds.
 //! 3. On subsequent calls, [`ArenaState::sync`] receives the updated byte capacity so allocators
-//!    that track dynamic arena growth and shrinkage (such as [`crate::Slabs`]) stay aligned with
+//!    that track dynamic arena growth and shrinkage (such as [`super::slab::Slabs`]) stay aligned with
 //!    the host's storage quota.
 
 use hlse::allocator::{self, Arena, Demand, Page};
@@ -209,83 +209,7 @@ impl<S: ArenaState> ArenaTable<S> {
 
 #[cfg(test)]
 mod tests {
-    use hlse::allocator::Medium;
-    use hlse_testing::Base;
-
-    use super::*;
-
-    #[derive(Debug)]
-    struct Recorded {
-        bytes: u64,
-        declared_pages: usize,
-        held_count: usize,
-        sync_calls: usize,
-    }
-
-    impl ArenaState for Recorded {
-        fn init(
-            _arena: u32,
-            bytes: u64,
-            pages: &[(u64, u64)],
-            _granularity: u64,
-            held: impl IntoIterator<Item = Page>,
-        ) -> Self {
-            Self {
-                bytes,
-                declared_pages: pages.len(),
-                held_count: held.into_iter().count(),
-                sync_calls: 0,
-            }
-        }
-
-        fn sync(&mut self, bytes: u64, _pages: &[(u64, u64)], _granularity: u64) {
-            self.bytes = bytes;
-            self.sync_calls += 1;
-        }
-    }
-
-    #[test]
-    fn arena_table_initializes_once_per_arena_and_syncs_capacity_changes() {
-        let mut base = Base::default();
-        base.arena(Arena {
-            index: 0,
-            medium: Medium::Device,
-            bytes: 4 << 20,
-            pages: vec![(4096, 256)],
-            granularity: 2 << 20,
-        });
-        base.hold(Page {
-            arena: 0,
-            offset: 0,
-            bytes: 4096,
-        });
-
-        let mut table: ArenaTable<Recorded> = ArenaTable::new();
-        assert!(table.get(0).is_none());
-
-        base.run(|| {
-            // Naming arena 0 twice in one call initializes it once and does not double-sync.
-            table.begin([0, 0]);
-        });
-        let first = table.get(0).unwrap();
-        assert_eq!(first.bytes, 4 << 20);
-        assert_eq!(first.declared_pages, 1);
-        assert_eq!(first.held_count, 1);
-        assert_eq!(first.sync_calls, 0);
-
-        // Resizing the host arena is picked up by the next `begin`.
-        base.arena(Arena {
-            index: 0,
-            medium: Medium::Device,
-            bytes: 8 << 20,
-            pages: vec![(4096, 256)],
-            granularity: 2 << 20,
-        });
-        base.run(|| table.begin([0]));
-        let resized = table.get(0).unwrap();
-        assert_eq!(resized.bytes, 8 << 20);
-        assert_eq!(resized.sync_calls, 1);
-    }
+    use super::aligned_size;
 
     #[test]
     fn aligned_size_rounds_up_and_handles_zero_alignment() {

@@ -1,9 +1,9 @@
-//! A toolchain child of a profiled base: the injection an Nsight Systems session hands down to the
-//! base's processes does not reach the child, whose confinement keeps it from the profiler's
-//! agent, while the rest of the base's environment does.
+//! A toolchain child inherits only the explicitly allowlisted ambient host environment variables
+//! (plus variables explicitly set via [`Child::env`]); profiler injections (`LD_PRELOAD`,
+//! `CUDA_INJECTION64_PATH`, `NSYS_*`, `QUADD_*`) and arbitrary host build flags (`CXXFLAGS`,
+//! `NVCC_PREPEND_FLAGS`, unlisted custom vars) never leak into the child.
 //!
-//! The base's environment is this test process's: the test sets a session's variables as
-//! `nsys launch` sets them, so it runs alone in its own test binary.
+//! Because this test mutates process-wide environment variables, it runs alone in its own binary.
 
 #![cfg(test)]
 
@@ -12,7 +12,7 @@ use std::time::Duration;
 use builder::child::{Child, Sink};
 
 #[test]
-fn a_child_of_a_profiled_base_inherits_no_profiler_injection() {
+fn a_child_inherits_only_allowlisted_and_explicit_environment_variables() {
     let target = "/opt/nvidia/nsight-systems/target-linux-sbsa-armv8";
     let preload = format!(
         "{target}/libToolsInjectionProxy64.so:{target}/libLinuxKeyboardInterceptorProxy.so \
@@ -27,13 +27,14 @@ fn a_child_of_a_profiled_base_inherits_no_profiler_injection() {
         );
         std::env::set_var("NSYS_PROFILING_SESSION_ID", "101808966");
         std::env::set_var("QUADD_INJECTION_CONFIG", "/tmp/injection_config");
-        std::env::set_var("HLSE_KEPT", "kept");
+        std::env::set_var("CXXFLAGS", "-O0 -DPOISON");
+        std::env::set_var("HLSE_UNLISTED", "leaked");
+        std::env::set_var("TZ", "UTC");
     }
 
-    // `env -0` prints the program's environment as NUL-terminated entries; the loader does not
-    // fail on a preloaded library it cannot find.
     let finished = Child::new("env", Duration::from_secs(30), 0)
         .arg("-0")
+        .env("HLSE_EXPLICIT", "explicit")
         .stdout(Sink::Capture)
         .stderr(Sink::Capture)
         .run()
@@ -51,16 +52,16 @@ fn a_child_of_a_profiled_base_inherits_no_profiler_injection() {
             .iter()
             .find_map(|entry| entry.strip_prefix(&format!("{name}=")).map(str::to_owned))
     };
-    assert_eq!(
-        value("LD_PRELOAD").as_deref(),
-        Some("/opt/vendor/lib/libkept.so")
-    );
-    assert_eq!(value("HLSE_KEPT").as_deref(), Some("kept"));
+    assert_eq!(value("TZ").as_deref(), Some("UTC"));
+    assert_eq!(value("HLSE_EXPLICIT").as_deref(), Some("explicit"));
     for name in [
+        "LD_PRELOAD",
         "CUDA_INJECTION64_PATH",
         "NSYS_PROFILING_SESSION_ID",
         "QUADD_INJECTION_CONFIG",
+        "CXXFLAGS",
+        "HLSE_UNLISTED",
     ] {
-        assert_eq!(value(name), None, "{name} reached the child");
+        assert_eq!(value(name), None, "{name} leaked into the child");
     }
 }
