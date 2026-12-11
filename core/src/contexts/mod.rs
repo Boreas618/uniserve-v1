@@ -63,6 +63,7 @@ mod tests;
 mod types;
 
 pub use keys::Chained;
+pub use ops_tier::{passes, prefix_hit_depth};
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
 pub use types::*;

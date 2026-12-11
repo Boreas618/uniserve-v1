@@ -2,8 +2,8 @@
 (***************************************************************************)
 (* The design model of the KV data plane of the KV cache stack: pages      *)
 (* addressed by content key on three tiers (the replicas' device memory,   *)
-(* each node's host tier, Mooncake Store), the cluster directory that      *)
-(* summarises what each node holds and may lag it, the prefill-to-decode   *)
+(* each node's host tier, Mooncake Store), the per-scheduler cache         *)
+(* directory that summarises what each scheduler holds and may lag it, the *)
 (* handoff by its paths (streaming follow and direct read of the           *)
 (* prefill's device pages under a lease, pull by key from the host tier    *)
 (* or the store), the head-range resharding of a follow or a read          *)
@@ -114,9 +114,9 @@ VARIABLES
     hcontent, \* [Slots -> [Ranks -> Slice]]
     \* @type: $key -> (Str -> (Int -> $slice));
     store,    \* [Keys -> [Layouts -> page \cup {AbsentPage}]]: Mooncake Store's objects per layout
-    \* The cluster directory.
+    \* The per-scheduler cache directory (leader daemon `CacheView`).
     \* @type: Str -> Set($entry);
-    dir,      \* [Nodes -> SUBSET Entry]: what each node last reported it holds
+    dir,      \* [Replicas -> SUBSET Entry]: what each scheduler last reported it holds
     \* @type: Set($key);
     seen,     \* SUBSET Keys: the keys Mooncake's object events last stated stored
     \* The environment: what the configuration's convergence sets.
@@ -288,7 +288,7 @@ Init ==
     /\ hkey = [h \in Slots |-> NoKey]
     /\ hcontent = [h \in Slots |-> PageOf(Zero, SlotLayout[h])]
     /\ store = [k \in Keys |-> [l \in Layouts |-> AbsentPage]]
-    /\ dir = [n \in Nodes |-> {}]
+    /\ dir = [r \in Replicas |-> {}]
     /\ seen = {}
     /\ role = InitialRole
     /\ seed = InitialSeed
@@ -472,7 +472,7 @@ Found(q, path) ==
     \A i \in Full[q] :
         fill[q][i] = "wait" =>
             CASE path = "pull_host" ->
-                    \E e \in dir[ReplicaNode[rd[q]]] : e.tier = "host" /\ e.k = ItemKey(q, i)
+                    \E e \in dir[rd[q]] : e.tier = "host" /\ e.k = ItemKey(q, i)
               [] path = "pull_store" -> ItemKey(q, i) \in seen
               [] OTHER -> TRUE
 
@@ -572,7 +572,7 @@ StartGet(q, i) ==
            sources ==
              IF via[q][i] = "pull_store" THEN {<<STORE, x, TRUE>> : x \in Objects(k, l)}
              ELSE IF "StaleAddress" \in Hazards THEN
-                 {<<e.at, NONE, FALSE>> : e \in {x \in dir[n] : x.tier = "host" /\ x.k = k}}
+                 {<<e.at, NONE, FALSE>> : e \in {x \in dir[rd[q]] : x.tier = "host" /\ x.k = k}}
              ELSE {<<h, NONE, TRUE>> : h \in Answers(n, k, l)}
        IN IF sources = {}
           THEN /\ fill' = [fill EXCEPT ![q][i] = "miss"]
@@ -693,7 +693,8 @@ Arriving(n, k, l) ==
 (* The sources a move of key k from node n's tier may read.                *)
 Sources(n, tier, k) ==
     IF "StaleAddress" \in Hazards
-    THEN {e.at : e \in {x \in dir[n] : x.tier = tier /\ x.k = k}}
+    THEN {e.at : e \in {x \in UNION {dir[r] : r \in {y \in Replicas : ReplicaNode[y] = n}} :
+                           x.tier = tier /\ x.k = k}}
     ELSE IF tier = "device" THEN {f \in Frames : ReplicaNode[FrameReplica[f]] = n /\ fkey[f] = k}
     ELSE {h \in SlotsOf(n) : hkey[h] = k}
 
@@ -764,25 +765,25 @@ EvictStore(k, l) ==
     /\ UNCHANGED <<device, hkey, hcontent, known, env, reqs, flight, misread>>
 
 -----------------------------------------------------------------------------
-(* The directory: a node's Storage Server reports what its device caches   *)
-(* and its host tier hold; the leader's Storage Server replaces that node's *)
-(* entries. The report and every change after it are separate steps, so    *)
-(* the directory lags. A Storage Server that restarts or reconnects starts  *)
-(* with no entries of its node until it reports. Mooncake's object events   *)
-(* state the store's keys as of when they were sent: a key while any object *)
-(* of it stands.                                                            *)
+(* The per-scheduler cache directory: each scheduler reports what its      *)
+(* device cache and its node's host tier hold; the leader's cache view     *)
+(* replaces that scheduler's entries. The report and every change after it *)
+(* are separate steps, so the directory lags. A scheduler that restarts or *)
+(* resets clears its directory entries until it reports again. Mooncake's  *)
+(* object events state the store's keys as of when they were sent: a key   *)
+(* while any object of it stands.                                          *)
 Entry(tier, k, at) == [tier |-> tier, k |-> k, at |-> at]
 
-Report(n) ==
-    /\ dir' = [dir EXCEPT ![n] =
-                 {Entry("device", fkey[f], f) :
-                     f \in {x \in Frames : ReplicaNode[FrameReplica[x]] = n /\ fkey[x] # NoKey}} \cup
-                 {Entry("host", hkey[h], h) : h \in {x \in SlotsOf(n) : hkey[x] # NoKey}}]
+Report(r) ==
+    /\ dir' = [dir EXCEPT ![r] =
+                 {Entry("device", fkey[f], f) : f \in {x \in FramesOf(r) : fkey[x] # NoKey}} \cup
+                 {Entry("host", hkey[h], h) :
+                     h \in {x \in SlotsOf(ReplicaNode[r]) : hkey[x] # NoKey}}]
     /\ UNCHANGED <<device, tiers, seen, env, reqs, flight, misread>>
 
-Restart(n) ==
-    /\ dir[n] # {}
-    /\ dir' = [dir EXCEPT ![n] = {}]
+Restart(r) ==
+    /\ dir[r] # {}
+    /\ dir' = [dir EXCEPT ![r] = {}]
     /\ UNCHANGED <<device, tiers, seen, env, reqs, flight, misread>>
 
 Events ==
@@ -854,8 +855,8 @@ Plane ==
     \/ \E f \in Frames : EvictFrame(f)
     \/ \E h \in Slots : EvictSlot(h)
     \/ \E k \in Keys, l \in Layouts : EvictStore(k, l)
-    \/ \E n \in Nodes : Report(n)
-    \/ \E n \in Nodes : Restart(n)
+    \/ \E r \in Replicas : Report(r)
+    \/ \E r \in Replicas : Restart(r)
     \/ Events
 
 Next == Plane \/ Environment

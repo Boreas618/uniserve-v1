@@ -11,16 +11,12 @@ use crate::collections::DenseMap;
 use crate::collections::{lemma_seq_sum_push, seq_sum};
 use crate::key::Key;
 use crate::storage::{
-    BlockCount, BlockState, BufferPoolListing, CopyListing, GroupId, GroupListing, Medium, OwnerId,
-    Waiting,
+    BlockCount, BlockState, BufferPoolListing, CopyListing, GroupId, GroupListing, OwnerId, Waiting,
 };
 
 #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-use super::util::{block_state_eq, push_u64, sort_u64_pairs};
-use super::util::{
-    block_state_min, block_state_rank, contains_u8, medium_eq, sat_add_u32, sat_add_u64,
-    sort_u32_pairs,
-};
+use super::util::{block_state_eq, push_u64, sat_add_u64, sort_u64_pairs};
+use super::util::{block_state_min, block_state_rank, sat_add_u32, sort_u32_pairs};
 use super::{BlockId, BufferPool, ClientId, Copy, Deferred, Held, Target};
 
 verus! {
@@ -457,101 +453,6 @@ impl BufferPool {
             ci = ci + 1;
         }
         false
-    }
-
-    /// What the pool holds on each of its tiers (device, then host).
-    pub fn holdings(&self) -> Vec<(Medium, Vec<Key>, u64)>
-        requires
-            self.inv(),
-    {
-        let mut block_regions: Vec<u8> = Vec::new();
-        let mut gi: usize = 0;
-        while gi < self.workload.groups.len()
-            invariant
-                self.inv(),
-                0 <= gi <= self.workload.groups.keys_spec().len(),
-            decreases self.workload.groups.keys_spec().len() - gi,
-        {
-            let grp = self.workload.groups.val_at(gi);
-            let mut ci: usize = 0;
-            while ci < grp.regions.len()
-                invariant
-                    0 <= ci <= grp.regions@.len(),
-                decreases grp.regions@.len() - ci,
-            {
-                let rlist = &grp.regions[ci];
-                let mut rj: usize = 0;
-                while rj < rlist.len()
-                    invariant
-                        0 <= rj <= rlist@.len(),
-                    decreases rlist@.len() - rj,
-                {
-                    if !contains_u8(block_regions.as_slice(), rlist[rj]) {
-                        block_regions.push(rlist[rj]);
-                    }
-                    rj = rj + 1;
-                }
-                ci = ci + 1;
-            }
-            gi = gi + 1;
-        }
-
-        let mut dev_capacity: u64 = 0;
-        let mut host_capacity: u64 = 0;
-        let mut ri: usize = 0;
-        while ri < self.topology.regions.len()
-            invariant
-                self.inv(),
-                0 <= ri <= self.topology.regions@.len(),
-            decreases self.topology.regions@.len() - ri,
-        {
-            if !self.topology.regions[ri].is_closed() {
-                if medium_eq(self.topology.regions[ri].tier, Medium::Host) {
-                    host_capacity = sat_add_u64(host_capacity, self.topology.regions[ri].units() as u64);
-                } else if medium_eq(self.topology.regions[ri].tier, Medium::Device)
-                    && contains_u8(block_regions.as_slice(), ri as u8)
-                {
-                    dev_capacity = sat_add_u64(dev_capacity, self.topology.regions[ri].units() as u64);
-                }
-            }
-            ri = ri + 1;
-        }
-
-        // Single pass over `self.store.cache` collecting both device and host holdings in cache
-        // order, pre-sizing the device vector to avoid repeated multi-MB reallocations.
-        let mut dev_keys: Vec<Key> = Vec::with_capacity(self.store.cache.len());
-        let mut host_keys: Vec<Key> = Vec::new();
-        let mut ki: usize = 0;
-        while ki < self.store.cache.len()
-            invariant
-                self.inv(),
-                0 <= ki <= self.store.cache.keys_spec().len(),
-            decreases self.store.cache.keys_spec().len() - ki,
-        {
-            let key = *self.store.cache.key_at(ki);
-            let entry = self.store.cache.val_at(ki);
-            let mut d: usize = 0;
-            while d < entry.device.len()
-                invariant
-                    0 <= d <= entry.device@.len(),
-                decreases entry.device@.len() - d,
-            {
-                if entry.device[d].1.is_none() {
-                    dev_keys.push(key);
-                    break;
-                }
-                d = d + 1;
-            }
-            if let Some((_, None, _)) = entry.host {
-                host_keys.push(key);
-            }
-            ki = ki + 1;
-        }
-
-        let mut out: Vec<(Medium, Vec<Key>, u64)> = Vec::with_capacity(2);
-        out.push((Medium::Device, dev_keys, dev_capacity));
-        out.push((Medium::Host, host_keys, host_capacity));
-        out
     }
 
     /// Whether a copy of the session `client` makes the block it writes private.

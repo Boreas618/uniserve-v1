@@ -131,7 +131,9 @@ impl Successor {
         command.session().inherit_owned(OwnedFd::from(theirs));
         let (pid, pidfd) = shell
             .spawn_successor(image.as_fd(), command)
-            .context("starting the successor process")?;
+            .context("starting the successor process")?
+            .into_parts()
+            .context("extracting the successor pidfd")?;
         info!(successor = pid, "the daemon's successor process starts");
         Ok(Self {
             pid,

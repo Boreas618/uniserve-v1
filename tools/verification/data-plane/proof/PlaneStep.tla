@@ -54,7 +54,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
              \/ \E h \in Slots : EvictSlot(h)
              \/ \E k \in Keys, l \in Layouts : EvictStore(k, l)
     BY <1>6, StepEvictFrame, StepEvictSlot, StepEvictStore
-  <1>7. CASE \/ \E n \in Nodes : Report(n) \/ Restart(n)
+  <1>7. CASE \/ \E r \in Replicas : Report(r) \/ Restart(r)
              \/ Events
     BY <1>7, StepKnown
   <1>8. CASE Environment
@@ -102,7 +102,7 @@ LEMMA PlaneConfig ==
   <1>6. CASE \/ \E f \in Frames : EvictFrame(f)
              \/ \E h \in Slots : EvictSlot(h)
              \/ \E k \in Keys, l \in Layouts : EvictStore(k, l)
-             \/ \E n \in Nodes : Report(n) \/ Restart(n)
+             \/ \E r \in Replicas : Report(r) \/ Restart(r)
              \/ Events
     BY <1>6 DEF EvictFrame, EvictSlot, EvictStore, Report, Restart, Events, env
   <1> QED

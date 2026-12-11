@@ -1261,6 +1261,8 @@ impl Scheduler {
             chunked_prefill_size: self.policy.budget.chunk,
             tensor_parallel_size,
             data_parallel_size: self.policy.data_parallel_size.max(1),
+            balance_abs_threshold: count(self.policy.config.balance_abs_threshold),
+            balance_rel_threshold: self.policy.config.balance_rel_threshold,
             extra: std::collections::BTreeMap::new(),
         }
     }

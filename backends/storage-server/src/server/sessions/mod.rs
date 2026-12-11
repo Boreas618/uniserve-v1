@@ -108,7 +108,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use storage::ServerSettings;
 use storage::protocol::{
-    BufferPoolListing, ErrorKind, Event, Holding, Key, PageShape, Priority, Response,
+    Bandwidths, BufferPoolListing, ErrorKind, Event, Key, PageShape, Priority, Response,
     RetainedWeights, Segment, Span, UnitLayout, UnitRun,
 };
 use storage::runtime::{Medium, Open, RequestId};
@@ -133,11 +133,7 @@ use storage::protocol::Request;
 /// has a link to copy over.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Calibration<'a> {
-    pub(crate) links: &'a [storage::protocol::LinkBandwidth],
-    pub(crate) ends: &'a [storage::protocol::EndBandwidth],
-    pub(crate) reads: &'a [storage::protocol::ReadBandwidth],
-    pub(crate) pools: &'a [storage::protocol::PoolBandwidth],
-    pub(crate) rows: &'a [storage::protocol::RowBandwidth],
+    pub(crate) bandwidths: &'a Bandwidths,
     pub(crate) task_ns: u64,
 }
 
@@ -145,80 +141,59 @@ pub(crate) struct Calibration<'a> {
 /// off-main-loop copy-manifest planning) and merges real peer Transfer Server calibrations.
 #[derive(Clone, Debug, Default)]
 pub(in crate::server::sessions) struct OwnedCalibration {
-    pub(in crate::server::sessions) links: Vec<storage::protocol::LinkBandwidth>,
-    pub(in crate::server::sessions) ends: Vec<storage::protocol::EndBandwidth>,
-    pub(in crate::server::sessions) reads: Vec<storage::protocol::ReadBandwidth>,
-    pub(in crate::server::sessions) pools: Vec<storage::protocol::PoolBandwidth>,
-    pub(in crate::server::sessions) rows: Vec<storage::protocol::RowBandwidth>,
+    pub(in crate::server::sessions) bandwidths: Bandwidths,
     pub(in crate::server::sessions) task_ns: u64,
 }
 
 impl OwnedCalibration {
     pub(in crate::server::sessions) fn from_local(local: Calibration<'_>) -> Self {
         Self {
-            links: local.links.to_vec(),
-            ends: local.ends.to_vec(),
-            reads: local.reads.to_vec(),
-            pools: local.pools.to_vec(),
-            rows: local.rows.to_vec(),
+            bandwidths: local.bandwidths.clone(),
             task_ns: local.task_ns,
         }
     }
 
     pub(in crate::server::sessions) fn as_borrowed(&self) -> Calibration<'_> {
         Calibration {
-            links: &self.links,
-            ends: &self.ends,
-            reads: &self.reads,
-            pools: &self.pools,
-            rows: &self.rows,
+            bandwidths: &self.bandwidths,
             task_ns: self.task_ns,
         }
     }
 
-    /// Merges real measured link/end/read/pool/row calibration fetched from a peer Storage
-    /// Server's `TransferListing`, preserving existing local measurements on any duplicate entry.
-    pub(in crate::server::sessions) fn merge_peer(&mut self, peer: &PeerCalibration) {
+    /// Merges the real measured bandwidths a peer Storage Server's `TransferListing` states,
+    /// keeping this host's own measurement of any entry both state.
+    pub(in crate::server::sessions) fn merge_peer(&mut self, peer: &Bandwidths) {
+        let own = &mut self.bandwidths;
         for link in &peer.links {
-            if !self.links.iter().any(|existing| existing.link == link.link) {
-                self.links.push(link.clone());
+            if !own.links.iter().any(|existing| existing.link == link.link) {
+                own.links.push(link.clone());
             }
         }
         for end in &peer.ends {
-            if !self.ends.iter().any(|existing| existing.end == end.end) {
-                self.ends.push(end.clone());
+            if !own.ends.iter().any(|existing| existing.end == end.end) {
+                own.ends.push(end.clone());
             }
         }
         for read in &peer.reads {
-            if !self
+            if !own
                 .reads
                 .iter()
                 .any(|existing| existing.destination == read.destination)
             {
-                self.reads.push(read.clone());
+                own.reads.push(read.clone());
             }
         }
         for pool in &peer.pools {
-            if !self.pools.iter().any(|existing| existing.pool == pool.pool) {
-                self.pools.push(pool.clone());
+            if !own.pools.iter().any(|existing| existing.pool == pool.pool) {
+                own.pools.push(pool.clone());
             }
         }
         for row in &peer.rows {
-            if !self.rows.iter().any(|existing| existing.class == row.class) {
-                self.rows.push(row.clone());
+            if !own.rows.iter().any(|existing| existing.class == row.class) {
+                own.rows.push(row.clone());
             }
         }
     }
-}
-
-/// Real Transfer Server calibration queried from a peer Storage Server via `Request::List`.
-#[derive(Clone, Debug, Default)]
-pub(in crate::server::sessions) struct PeerCalibration {
-    pub(in crate::server::sessions) links: Vec<storage::protocol::LinkBandwidth>,
-    pub(in crate::server::sessions) ends: Vec<storage::protocol::EndBandwidth>,
-    pub(in crate::server::sessions) reads: Vec<storage::protocol::ReadBandwidth>,
-    pub(in crate::server::sessions) pools: Vec<storage::protocol::PoolBandwidth>,
-    pub(in crate::server::sessions) rows: Vec<storage::protocol::RowBandwidth>,
 }
 
 /// A task of a pool: the session's queue pair and the request that started it.
@@ -397,7 +372,7 @@ pub(crate) struct Sessions {
     pending_plans: BTreeMap<u64, imports::PendingImportPlan>,
     /// Real Transfer Server calibrations fetched from peer Storage Servers via `Request::List`,
     /// keyed by peer endpoint.
-    peer_calibrations: BTreeMap<String, PeerCalibration>,
+    peer_calibrations: BTreeMap<String, Bandwidths>,
     /// Peer endpoints currently being queried by a `peer-calibration` helper thread.
     measuring_peers: BTreeSet<String>,
     /// In-flight helper threads reading another host's retained weights (`Request::PeerWeights`)
@@ -562,36 +537,6 @@ impl Sessions {
         self.thread
             .call(|pools| pools.listing())
             .unwrap_or_default()
-    }
-
-    /// What every deployment's pool holds on each tier, for the cluster directory report.
-    pub(super) fn holdings(&self) -> io::Result<Vec<(String, Vec<Holding>)>> {
-        self.thread.call(|pools| pools.holdings())
-    }
-
-    /// The Mooncake object shape groups for `deployment`'s host regions known on this node,
-    /// grouped per host region so directory store-hit queries match only compatible layouts and
-    /// tensor-parallel head slices.
-    pub(super) fn deployment_shapes(
-        &self,
-        deployment: &str,
-    ) -> Vec<Vec<crate::directory::ObjectShape>> {
-        let mut by_region: BTreeMap<&str, Vec<crate::directory::ObjectShape>> = BTreeMap::new();
-        for ((of, region, rank), part) in &self.parts {
-            if of != deployment {
-                continue;
-            }
-            let shape = part_shape(region, *rank, part.bytes);
-            by_region
-                .entry(region.as_str())
-                .or_default()
-                .push(crate::directory::ObjectShape {
-                    layout: shape.layout,
-                    kv_head_offset: shape.kv_head_offset,
-                    kv_head_count: shape.kv_head_count,
-                });
-        }
-        by_region.into_values().collect()
     }
 
     /// A peer connection closed: its borrows in every deployment's pool are held from now on by

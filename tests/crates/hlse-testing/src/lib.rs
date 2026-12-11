@@ -131,6 +131,8 @@ impl Default for Base {
             chunked_prefill_size: 8192,
             tensor_parallel_size: 1,
             data_parallel_size: 1,
+            balance_abs_threshold: hlse::options::DEFAULT_BALANCE_ABS_THRESHOLD,
+            balance_rel_threshold: hlse::options::DEFAULT_BALANCE_REL_THRESHOLD,
             extra: BTreeMap::new(),
         })
     }

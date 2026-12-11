@@ -27,11 +27,13 @@
 //! (`wire::Route::waiter`): a request has no identifier before its submission, so requests that
 //! wait at once are told apart by their waiter numbers alone.
 //!
-//! Maintains an approximate per-scheduler prefix page table (`Prefixes`) so `cache-aware` routes
-//! repeated prompts to the replica whose prefix cache holds them.
+//! Mirrors per-scheduler confirmed and expected block keys pushed by the leader daemon's
+//! `CacheView` (`ToEngine::CacheSync`) as a read-only cache view, hashing prompts with the
+//! scheduler's real key scope (`storage::key::PromptCacheKeys`) and computing prefix hit depth
+//! through the verified `hlse_core::contexts::prefix_hit_depth`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -41,6 +43,7 @@ use proto::config::{EngineConfig, Package};
 use proto::request::{GenerationRequest, wire};
 use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
+use storage::key::{CacheKeyScope, PromptCacheKeys};
 use tracing::warn;
 
 use crate::process::control::jobs::pool_thread_counts;
@@ -101,6 +104,11 @@ struct PickRequest<'a> {
     fields: Fields,
     extras: &'a BTreeMap<String, String>,
     held: Option<usize>,
+    /// True only when probing the second-stage decode destination of a newly admitted request
+    /// whose count is not yet reflected in `slots[held].running`. False for already-held live
+    /// requests (`RouteMode::Held` and `route_held_batch`), which are already counted in
+    /// `slots[held].running`.
+    count_held_as_additional: bool,
 }
 
 #[derive(Debug, Default)]
@@ -271,12 +279,66 @@ struct SchedulePool {
     deployment_taken_down: bool,
 }
 
+/// Read-only per-scheduler cache mirror populated solely by leader-daemon `CacheSync` frames.
+#[derive(Debug, Default)]
+struct SlotCache {
+    scope: Option<CacheKeyScope>,
+    /// Non-zero tier bitmask (`CACHE_TIER_DEVICE | CACHE_TIER_HOST | CACHE_TIER_EXPECTED`) per
+    /// 64-bit block key prefix. Evicted/cleared blocks (`tiers == 0`) are removed.
+    entries: HashMap<u64, u8>,
+}
+
+/// Read-only cluster cache mirror indexed by `(replica, scheduler)`.
+#[derive(Debug, Default)]
+struct CacheMirror {
+    slots: HashMap<(u32, u32), SlotCache>,
+}
+
+impl CacheMirror {
+    fn apply_sync(&mut self, sync: &wire::CacheSync) {
+        if sync.full_reset {
+            self.slots.clear();
+        }
+        for update in &sync.slots {
+            let key = (update.replica, update.scheduler);
+            if update.remove {
+                self.slots.remove(&key);
+                continue;
+            }
+            let decoded_scope = update
+                .scope
+                .as_ref()
+                .and_then(proto::request::cache_scope_from_wire);
+            let slot = self.slots.entry(key).or_default();
+            if update.reset {
+                slot.entries.clear();
+                if decoded_scope.is_some() || update.scope.is_none() {
+                    slot.scope = decoded_scope;
+                }
+            } else if let Some(scope) = decoded_scope
+                && slot.scope.as_ref() != Some(&scope)
+            {
+                slot.entries.clear();
+                slot.scope = Some(scope);
+            }
+            for entry in &update.entries {
+                let tiers = u8::try_from(entry.tiers).unwrap_or(0);
+                if tiers == 0 {
+                    slot.entries.remove(&entry.key_prefix);
+                } else {
+                    slot.entries.insert(entry.key_prefix, tiers);
+                }
+            }
+        }
+    }
+}
+
 /// Concurrent routing core shared via `Arc` so `WorkPool` threads execute prefix lookups and Wasm
 /// `Schedule::pick` in parallel without serializing on a single `Mutex<Router>`.
 pub(super) struct RouterCore {
     pool: Mutex<SchedulePool>,
     pool_cap: usize,
-    prefixes: RwLock<HashMap<(u32, u32), Prefixes>>,
+    cache: RwLock<CacheMirror>,
     /// By the leader's waiter number, the requests whose routing answers routed nothing so far.
     waits: Mutex<HashMap<u64, Wait>>,
     /// The routing answers the interface refused since [`Router::take_refusals`] last took them.
@@ -304,12 +366,96 @@ impl RouterCore {
         Self {
             pool: Mutex::new(SchedulePool::default()),
             pool_cap: pool_cap.max(1),
-            prefixes: RwLock::new(HashMap::new()),
+            cache: RwLock::new(CacheMirror::default()),
             waits: Mutex::new(HashMap::new()),
             refusals: AtomicU64::new(0),
             store,
             egress,
         }
+    }
+
+    /// Applies one `ToEngine::CacheSync` update from the leader daemon to this router's read-only
+    /// cluster cache mirror.
+    pub(in crate::process) fn apply_cache_sync(&self, sync: &wire::CacheSync) {
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.apply_sync(sync);
+    }
+
+    /// Computes exact per-slot prefix hit tokens for `request` against the read-only cache mirror.
+    ///
+    /// Image-bearing requests are routed purely by load (returning 0 hits for every slot) because
+    /// image block keys depend on worker-side image-encoding digests unknown before admission.
+    fn compute_hits(&self, request: &GenerationRequest, slots: &[Slot]) -> Vec<u32> {
+        if !request.multimodal_inputs.images.is_empty() || request.prompt_token_ids.is_empty() {
+            return vec![0; slots.len()];
+        }
+        // Snapshot the distinct `CacheKeyScope`s present across `slots` under a brief read lock so
+        // SHA-256 prompt hashing never blocks concurrent `apply_cache_sync` writers.
+        let (distinct_scopes, slot_scope_indices): (Vec<CacheKeyScope>, Vec<Option<usize>>) = {
+            let cache = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut scopes: Vec<CacheKeyScope> = Vec::new();
+            let mut indices = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let scope_idx = cache
+                    .slots
+                    .get(&slot.key)
+                    .and_then(|entry| entry.scope.as_ref())
+                    .map(|scope| {
+                        if let Some(pos) = scopes.iter().position(|existing| existing == scope) {
+                            pos
+                        } else {
+                            let pos = scopes.len();
+                            scopes.push(scope.clone());
+                            pos
+                        }
+                    });
+                indices.push(scope_idx);
+            }
+            (scopes, indices)
+        };
+        if distinct_scopes.is_empty() {
+            return vec![0; slots.len()];
+        }
+        let computed: Vec<Option<PromptCacheKeys>> = distinct_scopes
+            .iter()
+            .map(|scope| {
+                PromptCacheKeys::compute(
+                    scope,
+                    &request.prompt_token_ids,
+                    request.cache.isolation_key,
+                    request.adapter,
+                )
+            })
+            .collect();
+        let cache = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .iter()
+            .zip(slot_scope_indices)
+            .map(|(slot, scope_idx)| {
+                let Some(scope_idx) = scope_idx else {
+                    return 0;
+                };
+                let Some(prompt_keys) = computed.get(scope_idx).and_then(Option::as_ref) else {
+                    return 0;
+                };
+                let Some(slot_cache) = cache.slots.get(&slot.key) else {
+                    return 0;
+                };
+                if slot_cache.scope.as_ref() != Some(&distinct_scopes[scope_idx]) {
+                    return 0;
+                }
+                prompt_keys.hit_tokens(|key| slot_cache.entries.contains_key(&key))
+            })
+            .collect()
     }
 }
 
@@ -505,6 +651,87 @@ impl RouterCore {
         )
     }
 
+    /// Re-evaluates a batch of live held generation requests sequentially under one checked-out
+    /// `Schedule::pick` instance, updating working slot loads after each placement that moves off
+    /// its held slot without double-counting the held slot itself.
+    pub(super) fn route_held_batch(
+        &self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        slots: &[Slot],
+        items: &[wire::HeldRouteItem],
+    ) -> Vec<Option<usize>> {
+        if slots.is_empty() || items.is_empty() {
+            return vec![None; items.len()];
+        }
+        let (epoch, mut served) = match self.checkout(packages) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(%err, "loading deployment schedule for batch routing failed");
+                return vec![None; items.len()];
+            }
+        };
+        let mut keep_served = true;
+        let now = registry::clock::now();
+        let mut working: Vec<Slot> = slots.to_vec();
+        let empty_hits = vec![0u32; working.len()];
+        let mut results = Vec::with_capacity(items.len());
+
+        for item in items {
+            let Ok(current) = usize::try_from(item.held) else {
+                results.push(None);
+                continue;
+            };
+            if current >= working.len() {
+                results.push(None);
+                continue;
+            }
+            let extras: BTreeMap<String, String> = item
+                .extras
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let decode_fields = Fields {
+                priority: item.priority,
+                arrived_at: now,
+                prompt: item.prompt_len,
+                generated: item.generated_len.max(1),
+                computed: item.prompt_len.saturating_add(item.generated_len),
+                pending: 1,
+                isolation_key: item.isolation_key,
+            };
+            let pick = PickRequest {
+                id: item.request_id.max(1),
+                fields: decode_fields,
+                extras: &extras,
+                held: Some(current),
+                count_held_as_additional: false,
+            };
+            let decided = match Self::decided(&mut served, config, &working, &empty_hits, pick) {
+                Ok(group) => group,
+                Err(fault) => {
+                    keep_served &= self.faulted(&fault);
+                    None
+                }
+            };
+            if let Some(dest) = decided
+                && dest != current
+                && dest < working.len()
+            {
+                working[current].running = working[current].running.saturating_sub(1);
+                working[dest].running = working[dest].running.saturating_add(1);
+            }
+            results.push(decided);
+        }
+
+        if keep_served {
+            self.checkin(epoch, served);
+        } else {
+            crate::reaper::reap(served);
+        }
+        results
+    }
+
     #[cfg(test)]
     fn route_at(
         &self,
@@ -542,22 +769,9 @@ impl RouterCore {
         {
             return None;
         }
-        let page = config.kv_cache.block_tokens().max(1);
-        let chain = chain(&request.prompt_token_ids, page);
-        let hits: Vec<u32> = {
-            let prefixes = self
-                .prefixes
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slots
-                .iter()
-                .map(|slot| {
-                    prefixes
-                        .get(&slot.key)
-                        .map_or(0, |prefix| prefix.hit(&chain))
-                        .saturating_mul(page)
-                })
-                .collect()
+        let hits = match mode {
+            RouteMode::Held(_) => vec![0; slots.len()],
+            RouteMode::Admit { .. } => self.compute_hits(request, slots),
         };
 
         let (epoch, mut served) = match self.checkout(packages) {
@@ -591,6 +805,7 @@ impl RouterCore {
                     fields: decode_fields,
                     extras: &request.extras,
                     held: Some(current),
+                    count_held_as_additional: false,
                 };
                 let decided = match Self::decided(&mut served, config, slots, &hits, pick) {
                     Ok(group) => group,
@@ -628,6 +843,7 @@ impl RouterCore {
                 fields,
                 extras: &request.extras,
                 held: None,
+                count_held_as_additional: false,
             };
             match Self::decided(&mut served, config, slots, &hits, pick) {
                 Ok(Some(group)) => break group,
@@ -677,6 +893,7 @@ impl RouterCore {
                 fields: running,
                 extras: &request.extras,
                 held: Some(first),
+                count_held_as_additional: true,
             };
             match Self::decided(&mut served, config, slots, &hits, pick) {
                 Ok(group) => group.unwrap_or(first),
@@ -691,34 +908,6 @@ impl RouterCore {
             self.checkin(epoch, served);
         } else {
             crate::reaper::reap(served);
-        }
-
-        let configured_pages = (config.model.max_model_len as usize / page as usize)
-            .max(1)
-            .saturating_mul(config.max_running_requests.get());
-        {
-            let mut prefixes = self
-                .prefixes
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for index in [first, decode] {
-                let slot = slots[index];
-                let entry = prefixes.entry(slot.key).or_default();
-                let observed_pages = slot
-                    .free
-                    .and_then(|free| usize::try_from(free / u64::from(page)).ok());
-                entry.insert(&chain, observed_pages, configured_pages);
-            }
-            // Every route call delivers the authoritative live `(replica, scheduler)` set from
-            // the leader daemon; prune any departed slot immediately rather than waiting on a
-            // synthetic cap or call-count window.
-            if prefixes.len() > slots.len()
-                || prefixes
-                    .keys()
-                    .any(|key| !slots.iter().any(|slot| slot.key == *key))
-            {
-                prefixes.retain(|key, _| slots.iter().any(|slot| slot.key == *key));
-            }
         }
         Some((first, decode))
     }
@@ -833,6 +1022,7 @@ impl RouterCore {
             fields,
             extras,
             held,
+            count_held_as_additional,
         } = pick;
         let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
@@ -849,7 +1039,9 @@ impl RouterCore {
             let mut load = slot.running;
             if held == Some(index) {
                 held_here.push(View::new(ViewId(id), Some(index)));
-                load = load.saturating_add(1);
+                if count_held_as_additional {
+                    load = load.saturating_add(1);
+                }
             }
             let free = slot
                 .free
@@ -953,6 +1145,8 @@ fn options(config: &EngineConfig) -> Options {
             .map_or(u32::MAX, |size| count(size.get())),
         tensor_parallel_size: count(config.parallel.tensor_parallel_size.get()),
         data_parallel_size: count(config.parallel.data_parallel_size.get()),
+        balance_abs_threshold: count(config.scheduler.balance_abs_threshold),
+        balance_rel_threshold: config.scheduler.balance_rel_threshold,
         extra: std::collections::BTreeMap::new(),
     }
 }
@@ -977,75 +1171,6 @@ fn room(slots: &[Slot], prompt: u32) -> bool {
     slots
         .iter()
         .any(|slot| slot.free.is_none_or(|free| free >= u64::from(prompt)))
-}
-
-/// Deterministic chained prefix-page hash (FNV-1a 64-bit with SplitMix64 avalanche), replacing
-/// process-randomized `DefaultHasher` so prefix hashes remain stable across restarts.
-fn chain(tokens: &[u32], page: u32) -> Vec<u64> {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-    let page = page as usize;
-    let mut state = FNV_OFFSET;
-    tokens
-        .chunks_exact(page)
-        .map(|chunk| {
-            for &token in chunk {
-                state ^= u64::from(token);
-                state = state.wrapping_mul(FNV_PRIME);
-            }
-            // SplitMix64 finalizer for strong bit dispersion across hash buckets.
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        })
-        .collect()
-}
-
-#[derive(Debug, Default)]
-struct Prefixes {
-    held: HashSet<u64>,
-    order: VecDeque<u64>,
-    /// Largest free KV page count reported for this slot (upper bound on resident cache pages).
-    peak_free_pages: usize,
-}
-
-impl Prefixes {
-    fn hit(&self, chain: &[u64]) -> u32 {
-        let held = chain
-            .iter()
-            .take_while(|page| self.held.contains(page))
-            .count();
-        u32::try_from(held).unwrap_or(u32::MAX)
-    }
-
-    fn insert(
-        &mut self,
-        chain: &[u64],
-        observed_free_pages: Option<usize>,
-        configured_pages: usize,
-    ) {
-        if let Some(free) = observed_free_pages {
-            self.peak_free_pages = self.peak_free_pages.max(free);
-        }
-        let capacity = if self.peak_free_pages > 0 {
-            self.peak_free_pages
-        } else {
-            configured_pages
-        }
-        .max(1);
-        for &page in chain {
-            if self.held.insert(page) {
-                self.order.push_back(page);
-            }
-        }
-        while self.order.len() > capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.held.remove(&oldest);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1134,19 +1259,6 @@ mod tests {
             Some(1),
         );
         assert_eq!(routed, Some((0, 0)));
-    }
-
-    #[test]
-    fn prefixes_track_leading_prompt_pages() {
-        let mut held = Prefixes::default();
-        held.insert(&chain(&(0..64).collect::<Vec<_>>(), 16), None, 64);
-
-        let longer: Vec<u32> = (0..80).collect();
-        assert_eq!(held.hit(&chain(&longer, 16)), 4);
-        let shared: Vec<u32> = (0..40).chain(100..140).collect();
-        assert_eq!(held.hit(&chain(&shared, 16)), 2);
-        let other: Vec<u32> = (1..65).collect();
-        assert_eq!(held.hit(&chain(&other, 16)), 0);
     }
 
     /// The testkit's deployment, whose schedule (`Ranked`) asks one token more than a request of
@@ -1391,30 +1503,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn departed_slots_are_pruned_immediately_from_prefix_table() {
-        let mut router = Router::default();
-        let config = testkit::serving::launch().engine_config;
-        let packages = (&config.builtins, None);
-        let two_slots = slots(&[0, 5]);
-
-        let routed = router.route(&config, packages, &request(1, 64), &two_slots, Some(1));
-        assert_eq!(routed, Some((0, 0)));
-        assert!(router.core.prefixes.read().unwrap().contains_key(&(0, 0)));
-
-        // Scale down to slot (1, 0) alone: departed slot (0, 0) is pruned immediately.
-        let survivor = [Slot {
-            key: (1, 0),
-            running: 0,
-            free: None,
-        }];
-        let routed2 = router.route(&config, packages, &request(2, 64), &survivor, Some(2));
-        assert_eq!(routed2, Some((0, 0)));
-        let prefixes = router.core.prefixes.read().unwrap();
-        assert!(!prefixes.contains_key(&(0, 0)));
-        assert!(prefixes.contains_key(&(1, 0)));
-    }
-
     /// Opaque handler-defined `GenerationRequest::extras` flow into the router's `Schedule::pick`
     /// via `Request::extra`, while `isolation_key` remains readable as a fallback.
     #[test]
@@ -1530,8 +1618,8 @@ mod tests {
             "out-of-bounds held slot must return None"
         );
         assert!(
-            router.core.prefixes.read().unwrap().is_empty(),
-            "route_held must not mutate prefix cache state"
+            router.core.cache.read().unwrap().slots.is_empty(),
+            "route_held must not mutate the read-only cache mirror"
         );
 
         // 2. DemandSplit (`tests/deployments/disaggregation` registers `smoothing = 1.0`,
@@ -1613,6 +1701,330 @@ mod tests {
                 .route_held(&config, packages, &stay_req, &two, 0),
             Some((0, 0)),
             "Ranked must keep request with route_group=0 resident on held slot 0"
+        );
+    }
+
+    fn test_scope(root_byte: u8, block_size: u32) -> CacheKeyScope {
+        CacheKeyScope {
+            computation: [root_byte; 32],
+            block_size,
+            contexts: vec![storage::key::CacheContextDecl {
+                overwrite: false,
+                window: 0,
+            }],
+        }
+    }
+
+    fn sync_slot(
+        router: &Router,
+        replica: u32,
+        scheduler: u32,
+        scope: &CacheKeyScope,
+        reset: bool,
+        entries: Vec<(u64, u8)>,
+    ) {
+        router.core.apply_cache_sync(&wire::CacheSync {
+            full_reset: false,
+            reporting: None,
+            slots: vec![wire::CacheSlotUpdate {
+                replica,
+                scheduler,
+                reset,
+                remove: false,
+                scope: Some(proto::request::cache_scope_to_wire(scope)),
+                entries: entries
+                    .into_iter()
+                    .map(|(key_prefix, tiers)| wire::CacheEntry {
+                        key_prefix,
+                        tiers: u32::from(tiers),
+                    })
+                    .collect(),
+            }],
+        });
+    }
+
+    /// Behavioral test 1 (`HANDOFF.md:464`): a replica with more cached prefix blocks is chosen,
+    /// including blocks residing on the host tier (`CACHE_TIER_HOST`).
+    #[test]
+    fn cache_aware_routes_to_replica_with_more_hits_including_host_tier() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let cache_aware = deployment_package("../../tests/deployments/cache-aware");
+        let packages = (&config.builtins, Some(&cache_aware));
+        let scope = test_scope(7, 16);
+        let req = request(1, 64);
+        let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
+            .expect("prompt keys")
+            .context_keys(0)
+            .to_vec();
+        assert_eq!(keys.len(), 4);
+
+        // Slot 0 has 1 device block; slot 1 has 2 device + 2 host blocks = 4 blocks total.
+        sync_slot(
+            &router,
+            0,
+            0,
+            &scope,
+            true,
+            vec![(keys[0], storage::key::CACHE_TIER_DEVICE)],
+        );
+        sync_slot(
+            &router,
+            0,
+            1,
+            &scope,
+            true,
+            vec![
+                (keys[0], storage::key::CACHE_TIER_DEVICE),
+                (keys[1], storage::key::CACHE_TIER_DEVICE),
+                (keys[2], storage::key::CACHE_TIER_HOST),
+                (keys[3], storage::key::CACHE_TIER_HOST),
+            ],
+        );
+
+        let two = slots(&[1, 1]);
+        assert_eq!(
+            router.route(&config, packages, &req, &two, Some(1)),
+            Some((1, 1))
+        );
+
+        // Even after slot 1's device blocks are flushed leaving only host tier, slot 1 still wins.
+        sync_slot(
+            &router,
+            0,
+            1,
+            &scope,
+            false,
+            vec![
+                (keys[0], storage::key::CACHE_TIER_HOST),
+                (keys[1], storage::key::CACHE_TIER_HOST),
+            ],
+        );
+        assert_eq!(
+            router.route(&config, packages, &req, &two, Some(2)),
+            Some((1, 1))
+        );
+    }
+
+    /// Behavioral test 2 (`HANDOFF.md:464`): an evicted block (`tiers == 0`) stops contributing
+    /// to prefix hits immediately.
+    #[test]
+    fn evicted_block_stops_hitting_prefix_cache() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let packages = (&config.builtins, None);
+        let scope = test_scope(9, 16);
+        let req = request(1, 64);
+        let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
+            .expect("prompt keys")
+            .context_keys(0)
+            .to_vec();
+
+        // Slot 0 holds all 4 blocks; slot 1 holds 3 blocks.
+        sync_slot(
+            &router,
+            0,
+            0,
+            &scope,
+            true,
+            keys.iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_DEVICE))
+                .collect(),
+        );
+        sync_slot(
+            &router,
+            0,
+            1,
+            &scope,
+            true,
+            keys[..3]
+                .iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_DEVICE))
+                .collect(),
+        );
+        let two = slots(&[1, 1]);
+        assert_eq!(
+            router.route(&config, packages, &req, &two, Some(1)),
+            Some((0, 0))
+        );
+
+        // Evict block 1 from slot 0: slot 0 drops from 64 to 16 hit tokens while slot 1 has 48.
+        sync_slot(&router, 0, 0, &scope, false, vec![(keys[1], 0)]);
+        assert_eq!(
+            router.route(&config, packages, &req, &two, Some(2)),
+            Some((1, 1))
+        );
+    }
+
+    /// Behavioral test 3 (`HANDOFF.md:464`): distinct tenants (`isolation_key`) derive distinct
+    /// salted keys and never hit each other's cached blocks.
+    #[test]
+    fn different_tenants_do_not_hit_each_others_cached_blocks() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let packages = (&config.builtins, None);
+        let scope = test_scope(11, 16);
+
+        let mut tenant_a = request(1, 64);
+        tenant_a.cache.isolation_key = Some(100);
+        let mut tenant_b = request(2, 64);
+        tenant_b.cache.isolation_key = Some(200);
+
+        let keys_a = PromptCacheKeys::compute(&scope, &tenant_a.prompt_token_ids, Some(100), 0)
+            .expect("tenant A keys")
+            .all_prefixes();
+        sync_slot(
+            &router,
+            0,
+            0,
+            &scope,
+            true,
+            keys_a
+                .iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_DEVICE))
+                .collect(),
+        );
+
+        let two = slots(&[2, 0]);
+        // Tenant A hits slot 0 (64 tokens > 0) despite slight load difference (within threshold).
+        assert_eq!(
+            router.route(&config, packages, &tenant_a, &two, Some(1)),
+            Some((0, 0))
+        );
+        // Tenant B gets 0 hits on slot 0 and routes to least-loaded slot 1 instead.
+        assert_eq!(router.core.compute_hits(&tenant_b, &two), vec![0, 0]);
+        assert_eq!(
+            router.route(&config, packages, &tenant_b, &two, Some(2)),
+            Some((1, 1))
+        );
+    }
+
+    /// Behavioral test 4 (`HANDOFF.md:464`): expected blocks (`CACHE_TIER_EXPECTED`) pushed
+    /// before prefill completes route a second same-prefix request to the same replica, while
+    /// image-bearing requests bypass prefix hashing and route purely by load.
+    #[test]
+    fn expected_blocks_route_consecutive_same_prefix_and_images_route_by_load() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let packages = (&config.builtins, None);
+        let scope = test_scope(13, 16);
+        let req = request(1, 64);
+        let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
+            .expect("prompt keys")
+            .all_prefixes();
+
+        // Mark all blocks as expected on slot 1 (in-flight prefill of request 1).
+        sync_slot(
+            &router,
+            0,
+            1,
+            &scope,
+            true,
+            keys.iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_EXPECTED))
+                .collect(),
+        );
+        // Slot 1 has 1 running request (request 1), slot 0 has 0: balanced, so request 2 hits
+        // slot 1 via expected blocks.
+        let two = slots(&[0, 1]);
+        assert_eq!(
+            router.route(&config, packages, &req, &two, Some(2)),
+            Some((1, 1))
+        );
+
+        // An image-bearing request ignores cached/expected text blocks and goes to least-loaded
+        // slot 0.
+        let mut with_image = request(3, 64);
+        with_image
+            .multimodal_inputs
+            .images
+            .push(proto::request::ImageInput {
+                digest: [42u8; 32],
+                encoded: vec![1, 2, 3],
+                position: 0,
+                num_positions: 1,
+                encoders: Vec::new(),
+            });
+        assert_eq!(router.core.compute_hits(&with_image, &two), vec![0, 0]);
+        assert_eq!(
+            router.route(&config, packages, &with_image, &two, Some(3)),
+            Some((0, 0))
+        );
+    }
+
+    /// Behavioral test 5 (`HANDOFF.md:464` & Decision 5): severe load imbalance past
+    /// `scheduler_config.{balance_abs_threshold, balance_rel_threshold}` overrides prefix cache
+    /// affinity and chooses the least-loaded replica.
+    #[test]
+    fn severe_load_imbalance_overrides_cache_affinity() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.balance_abs_threshold = 4;
+        config.scheduler.balance_rel_threshold = 1.5;
+        let cache_aware = deployment_package("../../tests/deployments/cache-aware");
+        let packages = (&config.builtins, Some(&cache_aware));
+        let scope = test_scope(17, 16);
+        let req = request(1, 64);
+        let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
+            .expect("prompt keys")
+            .all_prefixes();
+
+        sync_slot(
+            &router,
+            0,
+            0,
+            &scope,
+            true,
+            keys.iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_DEVICE))
+                .collect(),
+        );
+
+        // Mild imbalance (`3 - 0 = 3 <= 4`): cache affinity wins on slot 0.
+        assert_eq!(
+            router.route(&config, packages, &req, &slots(&[3, 0]), Some(1)),
+            Some((0, 0))
+        );
+        // Severe imbalance (`10 - 1 = 9 > 4` AND `10 > 1.5 * 1`): least-loaded slot 1 wins.
+        assert_eq!(
+            router.route(&config, packages, &req, &slots(&[10, 1]), Some(2)),
+            Some((1, 1))
+        );
+    }
+
+    /// Behavioral test for `HANDOFF.md:1417-1421`: `route_held_batch` evaluates a batch of held
+    /// requests sequentially without double-counting the held slot, spreading migrations evenly
+    /// across decode replicas instead of piling all of them onto one decode replica.
+    #[test]
+    fn route_held_batch_spreads_migrations_sequentially_without_double_counting() {
+        let config = testkit::serving::launch().engine_config;
+        let pd = deployment_package("../../tests/deployments/pd-schedule");
+        let packages = (&config.builtins, Some(&pd));
+        let router = Router::default();
+
+        // 4 slots: 0,1 = Prefill (holding 4 active requests), 2,3 = Decode (0 running each).
+        let four = slots(&[4, 0, 0, 0]);
+        let items: Vec<wire::HeldRouteItem> = (1..=4)
+            .map(|id| wire::HeldRouteItem {
+                request_id: id,
+                priority: 0,
+                prompt_len: 32,
+                generated_len: 1,
+                isolation_key: None,
+                extras: HashMap::new(),
+                held: 0,
+            })
+            .collect();
+
+        let results = router
+            .core
+            .route_held_batch(&config, packages, &four, &items);
+        let count_2 = results.iter().filter(|&&dest| dest == Some(2)).count();
+        let count_3 = results.iter().filter(|&&dest| dest == Some(3)).count();
+        assert_eq!(
+            (count_2, count_3),
+            (2, 2),
+            "4 sequential held migrations over 2 empty decode slots must split 2/2, got {results:?}"
         );
     }
 }

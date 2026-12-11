@@ -160,14 +160,12 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Cancel { .. }
         | Request::Claim { .. }
         | Request::Publish { .. }
-        | Request::Peers { .. }
-        | Request::Hits { .. } => true,
-        // O(N) snapshots, status/telemetry polls, periodic directory reports, background weight
+        | Request::Peers { .. } => true,
+        // O(N) snapshots, status/telemetry polls, background weight
         // moves/derivations/cleanups, and admin/program configuration.
         Request::List
         | Request::Status
         | Request::Spans { .. }
-        | Request::Holdings { .. }
         | Request::Weights { .. }
         | Request::PeerWeights { .. }
         | Request::Offload { .. }

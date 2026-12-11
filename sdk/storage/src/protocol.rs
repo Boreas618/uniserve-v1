@@ -217,11 +217,11 @@ use crate::runtime::{Open, Opened};
 /// host's server retains for its deployment ([`Request::PeerWeights`]), which this server relays as
 /// a [`Role::Peer`] of the deployment ([`Request::Weights`]). In version 46 the Transfer Server
 /// reports, and a listing states, what each end of the host sustains over all of its links at once
-/// ([`EndBandwidth`], [`TransferListing::ends`]), which bounds a copy manifest's copies besides
+/// ([`EndBandwidth`], [`Bandwidths::ends`]), which bounds a copy manifest's copies besides
 /// each link's bandwidth, and the fixed cost of one task the server timed
 /// ([`TransferListing::task_ns`]). In version 47 the Transfer Server reports, and a listing states,
 /// the rate of READs from another host into each end of the host its calibration timed
-/// ([`ReadBandwidth`], [`TransferListing::reads`]), at which a copy manifest copies weights from
+/// ([`ReadBandwidth`], [`Bandwidths::reads`]), at which a copy manifest copies weights from
 /// another host's GPUs. In version 48 a listing states the epoch that published each tensor and
 /// whether that epoch is private to the server ([`TensorListing::publisher`],
 /// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
@@ -239,7 +239,7 @@ use crate::runtime::{Open, Opened};
 /// In version 52 the Transfer Server reports, and a listing states, the platform its host's
 /// hardware plugin describes, the rate of each pool of links that share one rate across ends as
 /// its calibration measured it, and the rate pitched copies of each row width reach on each class
-/// of links ([`Platform`], [`PoolBandwidth`], [`RowBandwidth`]; [`TransferListing::pools`]), which
+/// of links ([`Platform`], [`PoolBandwidth`], [`RowBandwidth`]; [`Bandwidths::pools`]), which
 /// bound a copy manifest's copies besides each link's and each end's rates; a derivation also
 /// derives several tensors in one request, each on its own GPU, its copies in rounds
 /// ([`Request::Derive`], [`Rounds`]), and the Transfer Server's task states the rounds its moves
@@ -594,18 +594,11 @@ pub enum Request {
     /// latest report of each link, each end and each GPU, and the platform, pools and row rates
     /// of the report that states the links within its host.
     Measured {
-        links: Vec<LinkBandwidth>,
         #[serde(default)]
-        ends: Vec<EndBandwidth>,
-        #[serde(default)]
-        reads: Vec<ReadBandwidth>,
+        bandwidths: Bandwidths,
         contexts: Vec<ContextBytes>,
         #[serde(default)]
         platform: Option<Platform>,
-        #[serde(default)]
-        pools: Vec<PoolBandwidth>,
-        #[serde(default)]
-        rows: Vec<RowBandwidth>,
         /// Exact hardware VMM allocation granularity (`cuMemGetAllocationGranularity`) per GPU,
         /// queried without retaining a CUDA context so the server sizes multi-tensor derivations
         /// and restores to exact physical allocation bytes.
@@ -894,26 +887,6 @@ pub enum Request {
     /// after `since` (nanoseconds since the Unix epoch), which a read of the deployment's request
     /// timelines gathers. Responded with [`Response::Spans`].
     Spans { since: u64 },
-    /// From another host's Storage Server ([`Role::Peer`]), every period of its
-    /// `storage_config.directory_period_ms`: what its node `node` holds of `deployment`'s pages
-    /// on each tier, which replaces what this server's cluster directory held of that node. The
-    /// directory forgets the node when the connection closes, and the node's next report on a
-    /// new connection states it again. Responded with [`Response::Recorded`].
-    Holdings {
-        deployment: String,
-        node: String,
-        tiers: Vec<Holding>,
-    },
-    /// From a head: how much of each chain of page keys (a request's prefix, rooted at one
-    /// seed) every node of the deployment holds on its device and host tiers, and Mooncake
-    /// Store, as this server's cluster directory knows them: each count is the chain's leading
-    /// pages held, and may lag what the tiers hold, which costs only reuse. A server that holds
-    /// no directory (one that reports to another) knows its own node alone. Responded with
-    /// [`Response::Hits`], one entry per chain in order.
-    Hits {
-        #[serde(with = "compact_key_chains")]
-        chains: Vec<Vec<Key>>,
-    },
     /// From the connection that opened its engine's session (version 51): attach a temporary host
     /// region to the open session for switch-time KV offload, binding the stated classes and
     /// per-group host parts. Responded with [`Response::HostAttached`].
@@ -968,34 +941,6 @@ pub enum Request {
     /// `false` so their imports route through the Transfer Server without hanging. Responded with
     /// [`Response::LocalCopyNoted`].
     SetLocalCopy { enabled: bool },
-}
-
-/// The pages one tier of a node holds, as a node reports them to the cluster directory
-/// ([`Request::Holdings`]): least recently used first, and the pages the tier can hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Holding {
-    pub tier: crate::runtime::Medium,
-    #[serde(with = "compact_keys")]
-    pub keys: Vec<Key>,
-    pub capacity: u64,
-}
-
-/// How much of one chain of page keys the cluster directory knows held ([`Request::Hits`]):
-/// per node, its leading pages on each tier; and its leading pages in Mooncake Store.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hits {
-    pub nodes: Vec<NodeHits>,
-    pub store: u32,
-}
-
-/// The leading pages of a chain one node holds on its device tier (the device caches of its
-/// replicas) and on its host tier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeHits {
-    /// The node's host name.
-    pub node: String,
-    pub device: u32,
-    pub host: u32,
 }
 
 /// A deployment's KV program as its head sets it on a Storage Server
@@ -1195,12 +1140,6 @@ pub enum Response {
     /// The server's spans, as a [`Request::Spans`] read them.
     Spans {
         spans: Vec<service::span::Span>,
-    },
-    /// A [`Request::Holdings`] replaced its node's entries.
-    Recorded,
-    /// What the cluster directory knows held of each chain of a [`Request::Hits`].
-    Hits {
-        hits: Vec<Hits>,
     },
     /// A [`Request::AttachHost`] attached the host region under `region` with `units` active
     /// units and `limit` maximum unit capacity (`0` from older servers that omit `limit`).
@@ -1500,9 +1439,8 @@ impl service::Message for ServerMessage {
 /// Compact MessagePack wire codec for bulk `Vec<Key>` protocol fields.
 ///
 /// Encodes `N` 32-byte keys as a single `32 * N`-byte binary blob instead of `N` nested 32-element
-/// integer arrays, avoiding tens of millions of per-byte integer deserializations on large
-/// `Request::Holdings` / `Request::Hits` frames without changing `Key`'s global
-/// `Serialize`/`Deserialize` representation.
+/// integer arrays, avoiding per-byte integer deserializations on large `Key` batch frames without
+/// changing `Key`'s global `Serialize`/`Deserialize` representation.
 mod compact_keys {
     use std::fmt;
 
@@ -1560,77 +1498,6 @@ mod compact_keys {
         }
 
         deserializer.deserialize_bytes(KeysVisitor)
-    }
-}
-
-/// Compact MessagePack wire codec for `Vec<Vec<Key>>` prefix chains (`Request::Hits`).
-mod compact_key_chains {
-    use std::fmt;
-
-    use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
-    use serde::ser::{Serialize, SerializeSeq, Serializer};
-
-    use super::{Key, compact_keys};
-
-    struct ChainRef<'a>(&'a [Key]);
-
-    impl Serialize for ChainRef<'_> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            compact_keys::serialize(self.0, serializer)
-        }
-    }
-
-    struct ChainOwned(Vec<Key>);
-
-    impl<'de> Deserialize<'de> for ChainOwned {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            compact_keys::deserialize(deserializer).map(Self)
-        }
-    }
-
-    pub(super) fn serialize<S>(chains: &[Vec<Key>], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(chains.len()))?;
-        for chain in chains {
-            seq.serialize_element(&ChainRef(chain))?;
-        }
-        seq.end()
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Vec<Key>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ChainsVisitor;
-
-        impl<'de> Visitor<'de> for ChainsVisitor {
-            type Value = Vec<Vec<Key>>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a sequence of compact 32-byte key chains")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut chains = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(chain) = seq.next_element::<ChainOwned>()? {
-                    chains.push(chain.0);
-                }
-                Ok(chains)
-            }
-        }
-
-        deserializer.deserialize_seq(ChainsVisitor)
     }
 }
 
@@ -1760,64 +1627,10 @@ mod tests {
             .collect()
     }
 
-    /// `Request::Holdings` (350K keys) and the other bulk `Key` batch wire messages round-trip
-    /// byte-exactly as compact binary blocks without altering `Key`'s global serde representation.
+    /// Bulk `Vec<Key>` wire messages round-trip byte-exactly as compact binary blocks without
+    /// altering `Key`'s global serde representation.
     #[test]
-    fn compact_key_batches_roundtrip_350k_holdings_and_keep_global_key_serde() {
-        use std::time::Instant;
-
-        use crate::runtime::Medium;
-
-        const HOLDINGS_KEYS: usize = 350_000;
-        let keys = synthetic_keys(HOLDINGS_KEYS);
-        let message = ClientMessage::Request {
-            id: 42,
-            request: Request::Holdings {
-                deployment: "qwen36".to_owned(),
-                node: "rank-1".to_owned(),
-                tiers: vec![
-                    Holding {
-                        tier: Medium::Device,
-                        keys: keys.clone(),
-                        capacity: 400_000,
-                    },
-                    Holding {
-                        tier: Medium::Host,
-                        keys: Vec::new(),
-                        capacity: 0,
-                    },
-                ],
-            },
-        };
-
-        let t_enc = Instant::now();
-        let encoded = encode(&message).unwrap();
-        let enc_elapsed = t_enc.elapsed();
-
-        // Compact encoding packs 350K * 32 B into one MessagePack binary chunk plus small framing,
-        // avoiding the >15 MB nested integer array expansion.
-        assert!(
-            encoded.len() < HOLDINGS_KEYS * 32 + 512,
-            "expected compact wire payload (< {} B), got {} B",
-            HOLDINGS_KEYS * 32 + 512,
-            encoded.len()
-        );
-
-        let t_dec = Instant::now();
-        let decoded: ClientMessage = decode(&encoded).unwrap();
-        let dec_elapsed = t_dec.elapsed();
-        assert_eq!(decoded, message);
-
-        // Emit exact timing for release profiling runs (`-- --nocapture`).
-        eprintln!(
-            "350K holdings wire: {} B, encode={:.2} ms, decode={:.2} ms",
-            encoded.len(),
-            enc_elapsed.as_secs_f64() * 1e3,
-            dec_elapsed.as_secs_f64() * 1e3,
-        );
-
-        // Verify the remaining bulk `Vec<Key>` and `Vec<Vec<Key>>` wire variants round-trip
-        // byte-exactly with compact binary payloads.
+    fn compact_key_batches_roundtrip_and_keep_global_key_serde() {
         let sample = synthetic_keys(128);
         let requests = [
             Request::Retain {
@@ -1842,9 +1655,6 @@ mod tests {
             },
             Request::Release {
                 keys: sample.clone(),
-            },
-            Request::Hits {
-                chains: vec![sample[..64].to_vec(), Vec::new(), sample[64..].to_vec()],
             },
         ];
         for request in requests {
@@ -1872,62 +1682,34 @@ mod tests {
     fn compact_keys_reject_non_multiple_of_32_byte_lengths() {
         use std::io;
 
-        use crate::runtime::Medium;
-
-        #[derive(Serialize)]
-        struct RawHolding {
-            tier: Medium,
-            #[serde(with = "serde_bytes")]
-            keys: Vec<u8>,
-            capacity: u64,
-        }
-
         #[derive(Serialize)]
         #[serde(rename_all = "snake_case")]
         enum RawRequest {
-            Holdings {
-                deployment: String,
-                node: String,
-                tiers: Vec<RawHolding>,
-            },
-            Hits {
-                chains: Vec<serde_bytes::ByteBuf>,
+            Promote {
+                #[serde(with = "serde_bytes")]
+                keys: Vec<u8>,
             },
         }
 
         for bad_len in [1_usize, 15, 31, 33, 63, 65] {
-            let holdings = RawRequest::Holdings {
-                deployment: "d".to_owned(),
-                node: "n".to_owned(),
-                tiers: vec![RawHolding {
-                    tier: Medium::Device,
-                    keys: vec![0xAB; bad_len],
-                    capacity: 10,
-                }],
+            let req = RawRequest::Promote {
+                keys: vec![0xAB; bad_len],
             };
-            let err = decode::<Request>(&encode(&holdings).unwrap()).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            let hits = RawRequest::Hits {
-                chains: vec![
-                    serde_bytes::ByteBuf::from(vec![0_u8; 32]),
-                    serde_bytes::ByteBuf::from(vec![0xCD; bad_len]),
-                ],
-            };
-            let err = decode::<Request>(&encode(&hits).unwrap()).unwrap_err();
+            let err = decode::<Request>(&encode(&req).unwrap()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
 
         for good_keys in [0_usize, 1, 2] {
             let raw_bytes: Vec<u8> = (0..(good_keys * 32) as u8).collect();
-            let holding = RawHolding {
-                tier: Medium::Device,
+            let req = RawRequest::Promote {
                 keys: raw_bytes.clone(),
-                capacity: good_keys as u64,
             };
-            let decoded: Holding = decode(&encode(&holding).unwrap()).unwrap();
-            assert_eq!(decoded.keys.len(), good_keys);
-            for (i, key) in decoded.keys.iter().enumerate() {
+            let Request::Promote { keys } = decode::<Request>(&encode(&req).unwrap()).unwrap()
+            else {
+                panic!("expected Request::Promote");
+            };
+            assert_eq!(keys.len(), good_keys);
+            for (i, key) in keys.iter().enumerate() {
                 assert_eq!(&key.0[..], &raw_bytes[i * 32..(i + 1) * 32]);
             }
         }

@@ -362,10 +362,8 @@ The settings of the Storage Server on every node ([A deployment's servers](#a-de
 | `shoot_down_s` | `60` | Seconds a killed or exited process may take to leave every GPU it held before the shoot-down fails (the GPU then needs a reset) |
 | `buffer_pool_trace` | Unset | Directory to record every buffer pool's inputs in, for `tools/verification/` |
 | `server_trace` | Unset | Directory to record the server's trace in, for `tools/verification/device-storage` |
-| `directory` | Set by the leader | TCP endpoint of the leader node's Storage Server, which holds the cluster directory of which node holds which pages |
 | `peer_hosts` | Set from `hosts` | The deployment's other hosts, for which each GPU keeps room in its quota for incoming transfer staging |
 | `peer_staging_bytes` | Unset | Optional per-peer transfer staging cap on each exposed GPU or host end, in bytes; when unset, staging is bounded only by the host's available device or host quota |
-| `directory_period_ms` | `1000` | How often the server reports its node's pages to the cluster directory, in milliseconds |
 | `handoff_transports` | `["nixl"]` | RDMA `Transport` backends cross-host KV migration (`KvConnector`) may use: `"nixl"` and `"mooncake"` (Mooncake Transfer Engine, which needs the Mooncake 0.3.13.post1 package with `libtransfer_engine.so` on each host); empty, a cross-host decode replica recomputes the prompt ([Replicas](#replicas)) |
 
 ### `load_config`
@@ -410,6 +408,8 @@ The limits each scheduler obeys and hands the schedule ([Schedule](#schedule)). 
 | `schedule_fuel` | `10000000` | Wasmtime fuel each call into the schedule may consume per 256 candidates it is lent; a call past it is the package's fault |
 | `starvation_timeout` | Unset | Optional bound on how long a ready request that waits for no transfer may go without progress before the stall is treated as the schedule's fault; positive when set, disabled when unset |
 | `prefetch_min_tokens` | Unset | Optional smallest prefix-hit deepening worth fetching from another tier, in tokens |
+| `balance_abs_threshold` | `32` | Minimum running-request gap (`max - min`) required before cache-aware placement treats replicas as imbalanced and overrides prefix affinity with least-loaded selection |
+| `balance_rel_threshold` | `1.0001` | Minimum running-request ratio (`max > min × balance_rel_threshold`) required alongside `balance_abs_threshold` before cache-aware placement overrides prefix affinity with least-loaded selection |
 
 ### `speculative_config`
 

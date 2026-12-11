@@ -559,7 +559,7 @@ LEMMA Untouched ==
          Delivered, Lay, Hosted
 
 THEOREM StepKnown ==
-  ASSUME IndInv, \/ \E n \in Nodes : Report(n) \/ Restart(n)
+  ASSUME IndInv, \/ \E r \in Replicas : Report(r) \/ Restart(r)
                  \/ Events
   PROVE  IndInv'
   <1>1. /\ UNCHANGED <<content, fkey, owner, pins, lease, hkey, hcontent, store>>

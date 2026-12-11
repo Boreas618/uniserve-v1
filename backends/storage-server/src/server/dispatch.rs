@@ -371,8 +371,12 @@ impl Server {
                 self.send_events();
                 StepQueue::Continued
             }
-            Ok(Handling::Exposing(exposing)) => {
-                self.begin_exposure(id, request_id, exposing);
+            Ok(Handling::Exposing {
+                exposure,
+                ranges,
+                transport,
+            }) => {
+                self.begin_exposure(exposure, ranges, transport);
                 self.send_events();
                 StepQueue::Stopped
             }
@@ -498,7 +502,7 @@ impl Server {
                 self.handle_worker_request((id, request_id), local, pid, scope, epoch, request)
             }
             Role::Transfer => self.handle_transfer_role((id, request_id), request, descriptors),
-            role @ Role::Peer { .. } => self.handle_peer_request(id, &role, request),
+            role @ Role::Peer { .. } => self.handle_peer_request((id, request_id), &role, request),
             Role::Connector => match request {
                 Request::Finished { task, results } => {
                     self.finished(*task, results);
@@ -737,19 +741,6 @@ impl Server {
                 let spans = service::span::spans_in(&service::span::records(), *since, None);
                 Ok(Handling::ok(Response::Spans { spans }))
             }
-            Request::Hits { chains } => {
-                if self.directory.needs_local_refresh() {
-                    match self.sessions.holdings() {
-                        Ok(holdings) => self.directory.record_local(holdings),
-                        Err(error) => {
-                            tracing::warn!(%error, "the buffer pools' holdings are not read");
-                        }
-                    }
-                }
-                let shapes = self.sessions.deployment_shapes(deployment);
-                let hits = self.directory.hits(deployment, chains, &shapes);
-                Ok(Handling::ok(Response::Hits { hits }))
-            }
             _ => Err(invalid(&format!(
                 "{} is not a request of {:?}",
                 <&str>::from(request),
@@ -783,9 +774,7 @@ impl Server {
         {
             return self.reserve(
                 (id, request_id),
-                tensors::Reserver::Worker {
-                    deployment: scope.deployment,
-                },
+                hlse_core::device_storage::WindowOwner::Proc(id),
                 *gpu,
                 (*total, *limit, *outside_limit),
                 reservations,
@@ -929,7 +918,7 @@ impl Server {
                 ..
             } => self.reserve(
                 (id, request_id),
-                tensors::Reserver::Transfer,
+                hlse_core::device_storage::WindowOwner::TransferServer,
                 *gpu,
                 (*total, None, None),
                 reservations,
@@ -970,7 +959,7 @@ impl Server {
     /// Dispatches a cross-host [`Role::Peer`] request after verifying deployment authorization.
     fn handle_peer_request(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         role: &Role,
         request: &mut Request,
     ) -> Result<Handling, (ErrorKind, String)> {
@@ -985,7 +974,7 @@ impl Server {
                 transport,
             } => {
                 Self::peer_of(role, deployment)?;
-                self.expose(id, deployment, ranges, *transport)
+                self.expose(id, request_id, deployment, ranges, *transport)
             }
             Request::Unexpose { exposure } => Ok(self.unexpose(id, *exposure)),
             Request::Borrow {
@@ -1014,17 +1003,6 @@ impl Server {
                 Self::peer_of(role, deployment)?;
                 self.sessions
                     .return_lend(id, deployment, (*session, *owner))
-            }
-            Request::Holdings {
-                deployment,
-                node,
-                tiers,
-            } => {
-                Self::peer_of(role, deployment)?;
-                let tiers = std::mem::take(tiers);
-                self.directory
-                    .record(deployment, node.clone(), Some(id), tiers);
-                Ok(Handling::ok(Response::Recorded))
             }
             _ => Err(invalid(&format!(
                 "{} is not a request of {role:?}",

@@ -501,7 +501,7 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
                 context.bytes
             )?;
         }
-        for measured in &transfer.links {
+        for measured in &transfer.bandwidths.links {
             writeln!(
                 out,
                 "link {} -> {}: {:.1} GB/s",
@@ -513,7 +513,7 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
         if let Some(cost) = transfer.task_ns {
             writeln!(out, "task fixed cost: {:.3} ms", cost as f64 / 1e6)?;
         }
-        for measured in &transfer.reads {
+        for measured in &transfer.bandwidths.reads {
             writeln!(
                 out,
                 "reads from another host into {}: {:.1} GB/s",
@@ -521,7 +521,7 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
                 measured.bytes_per_second as f64 / 1e9
             )?;
         }
-        for measured in &transfer.ends {
+        for measured in &transfer.bandwidths.ends {
             writeln!(
                 out,
                 "end {}: egress {:.1} GB/s, ingress {:.1} GB/s, duplex {:.1} GB/s",

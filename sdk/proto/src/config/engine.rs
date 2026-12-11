@@ -164,6 +164,14 @@ pub struct SchedulerConfig {
     /// Optional smallest prefix-hit deepening worth fetching from another tier, in tokens.
     #[reload(step)]
     pub prefetch_min_tokens: Option<u32>,
+    /// Absolute request-count spread (`most - least > abs`) required alongside
+    /// `balance_rel_threshold` to override prefix affinity with least-loaded routing.
+    #[reload(step)]
+    pub balance_abs_threshold: usize,
+    /// Relative load ratio (`most > rel * least`) required alongside `balance_abs_threshold`
+    /// to override prefix affinity with least-loaded routing.
+    #[reload(step)]
+    pub balance_rel_threshold: f64,
     /// The tokens of the deployment's KV page, resolved from `kv_cache_config.block_size`
     /// ([`KvCacheConfig::block_tokens`]): the block a class whose blocks hold no tokens is counted
     /// in.
@@ -204,6 +212,15 @@ pub const DEFAULT_SCHEDULE_FUEL: NonZeroU64 = match NonZeroU64::new(10_000_000) 
     None => NonZeroU64::MIN,
 };
 
+/// Default absolute request-count spread above which cache-aware placement falls back to
+/// least-loaded routing (matching SGLang's cache-aware router default).
+pub const DEFAULT_BALANCE_ABS_THRESHOLD: usize =
+    hlse::options::DEFAULT_BALANCE_ABS_THRESHOLD as usize;
+
+/// Default relative load ratio (`most > factor * least`) above which cache-aware placement falls
+/// back to least-loaded routing (matching SGLang's cache-aware router default).
+pub const DEFAULT_BALANCE_REL_THRESHOLD: f64 = hlse::options::DEFAULT_BALANCE_REL_THRESHOLD;
+
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
@@ -216,6 +233,8 @@ impl Default for SchedulerConfig {
             schedule_fuel: DEFAULT_SCHEDULE_FUEL,
             starvation_timeout: None,
             prefetch_min_tokens: None,
+            balance_abs_threshold: DEFAULT_BALANCE_ABS_THRESHOLD,
+            balance_rel_threshold: DEFAULT_BALANCE_REL_THRESHOLD,
             block_tokens: DEFAULT_BLOCK_SIZE,
             prefetch_timeout_base: None,
             prefetch_timeout_per_ki_token: None,
@@ -273,6 +292,8 @@ impl SchedulerConfig {
             schedule_fuel: engine.scheduler.schedule_fuel,
             starvation_timeout: engine.scheduler.starvation_timeout,
             prefetch_min_tokens: engine.scheduler.prefetch_min_tokens,
+            balance_abs_threshold: engine.scheduler.balance_abs_threshold,
+            balance_rel_threshold: engine.scheduler.balance_rel_threshold,
             block_tokens: engine.kv_cache.block_tokens(),
             prefetch_timeout_base: engine.kv_cache.prefetch_timeout_base,
             prefetch_timeout_per_ki_token: engine.kv_cache.prefetch_timeout_per_ki_token,
@@ -1117,6 +1138,10 @@ pub struct Tuning {
     pub starvation_timeout: Option<Duration>,
     /// Optional smallest prefix-hit deepening worth fetching (`scheduler_config.prefetch_min_tokens`).
     pub prefetch_min_tokens: Option<u32>,
+    /// Cache-aware load-imbalance absolute threshold (`scheduler_config.balance_abs_threshold`).
+    pub balance_abs_threshold: usize,
+    /// Cache-aware load-imbalance relative threshold (`scheduler_config.balance_rel_threshold`).
+    pub balance_rel_threshold: f64,
     /// Wasmtime fuel per call into the deployment's schedule (`scheduler_config.schedule_fuel`).
     pub schedule_fuel: NonZeroU64,
     /// Optional base copy timeout before giving up (`kv_cache_config.prefetch_timeout_base`).
@@ -1159,6 +1184,8 @@ impl Tuning {
             kv_events: config.kv_events.clone(),
             starvation_timeout: config.scheduler.starvation_timeout,
             prefetch_min_tokens: config.scheduler.prefetch_min_tokens,
+            balance_abs_threshold: config.scheduler.balance_abs_threshold,
+            balance_rel_threshold: config.scheduler.balance_rel_threshold,
             schedule_fuel: config.scheduler.schedule_fuel,
             prefetch_timeout_base: config.kv_cache.prefetch_timeout_base,
             prefetch_timeout_per_ki_token: config.kv_cache.prefetch_timeout_per_ki_token,
@@ -1207,6 +1234,10 @@ impl Tuning {
             kv_events_buffer_steps: count(self.kv_events.buffer_steps),
             starvation_timeout_ms: self.starvation_timeout.map(millis),
             prefetch_min_tokens: self.prefetch_min_tokens,
+            balance_abs_threshold: Some(
+                u32::try_from(self.balance_abs_threshold).unwrap_or(u32::MAX),
+            ),
+            balance_rel_threshold: Some(self.balance_rel_threshold),
             schedule_fuel: Some(self.schedule_fuel.get()),
             prefetch_timeout_base_ms: self.prefetch_timeout_base.map(millis),
             prefetch_timeout_per_ki_token_ms: self.prefetch_timeout_per_ki_token.map(millis),
@@ -1236,6 +1267,14 @@ impl Tuning {
         let checkpoint_interval = match command.checkpoint_interval {
             Some(interval) => NonZeroU32::new(interval)?,
             None => DEFAULT_CHECKPOINT_INTERVAL,
+        };
+        let balance_abs_threshold = command
+            .balance_abs_threshold
+            .map_or(DEFAULT_BALANCE_ABS_THRESHOLD, |v| v as usize);
+        let balance_rel_threshold = match command.balance_rel_threshold {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => return None,
+            None => DEFAULT_BALANCE_REL_THRESHOLD,
         };
         Some(Self {
             revision: command.revision,
@@ -1276,6 +1315,8 @@ impl Tuning {
             },
             starvation_timeout: command.starvation_timeout_ms.map(Duration::from_millis),
             prefetch_min_tokens: command.prefetch_min_tokens,
+            balance_abs_threshold,
+            balance_rel_threshold,
             schedule_fuel,
             prefetch_timeout_base: command.prefetch_timeout_base_ms.map(Duration::from_millis),
             prefetch_timeout_per_ki_token: command
