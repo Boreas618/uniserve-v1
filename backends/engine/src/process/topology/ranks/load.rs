@@ -789,6 +789,15 @@ pub(crate) fn load_ranks_with_hook(
         Ok(ranks)
     })?;
 
+    // When the host runtime opened with deferred context retention (after startup OOM), ensure
+    // every managed device's context is recorded and symmetric local P2P access is enabled once
+    // rank loading has reclaimed room and retained primary contexts.
+    if let Some(runtime) = crate::process::control::host::current_runtime() {
+        runtime
+            .ensure_peer_access()
+            .context("enabling local peer-to-peer access across runtime devices")?;
+    }
+
     Ok(ranks)
 }
 

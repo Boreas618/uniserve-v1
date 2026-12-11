@@ -226,10 +226,14 @@ impl ChunkState {
 struct Chunk {
     offset: u64,
     bytes: usize,
-    /// The physical allocation mapped there; `None` while suspended.
+    /// The physical allocation mapped there; its handle is `0` while suspended.
     block: Option<Arc<Block>>,
     /// The chunk's contents while suspended.
     saved: Option<PinnedBuffer>,
+    /// Whether this specific chunk's physical storage is currently suspended (unmapped with
+    /// contents preserved in `saved`). Tracked per chunk so a partial mid-suspend failure never
+    /// leaves an unmapped chunk looking live or reusable.
+    suspended: bool,
     /// Mutually exclusive allocation state (`Live`, `Free`, or `Retired`).
     state: ChunkState,
     /// The chunk's region in the process's permission map, asked before every unmap and remap
@@ -242,6 +246,66 @@ struct Chunk {
 struct Quota {
     kind: PoolKind,
     budget: Arc<dyn Budget>,
+}
+
+/// Outcome of attempting to suspend one chunk of a [`VirtualPool`].
+enum SuspendStep {
+    /// Chunk was already suspended, unmapped, or retired; nothing changed.
+    Skipped,
+    /// Chunk was unmapped and its contents saved; recorded for rollback if a later chunk fails.
+    Suspended,
+    /// Chunk failed after being unmapped (`saved` + `suspended` already recorded); abort loop and
+    /// roll back every suspended chunk including this one.
+    FailedAfterUnmap(Error),
+    /// Chunk failed while still mapped; abort loop and roll back only previously suspended chunks.
+    FailedStillMapped(Error),
+}
+
+/// Shared all-or-nothing suspend + rollback driver used by [`VirtualPool::suspend`] and unit tests.
+///
+/// Iterates `0..count`, invoking `suspend_one(index)` for each chunk. On the first failure, calls
+/// `rollback(&suspended_now)` to restore every chunk already suspended during this call.
+fn run_suspend_with_rollback<S>(
+    state: &mut S,
+    count: usize,
+    mut suspend_one: impl FnMut(&mut S, usize) -> SuspendStep,
+    rollback: impl FnOnce(&mut S, &[usize]) -> Result<()>,
+) -> Result<()> {
+    let mut suspended_now: Vec<usize> = Vec::new();
+    let mut failure: Option<Error> = None;
+
+    for index in 0..count {
+        match suspend_one(state, index) {
+            SuspendStep::Skipped => {}
+            SuspendStep::Suspended => suspended_now.push(index),
+            SuspendStep::FailedAfterUnmap(error) => {
+                suspended_now.push(index);
+                failure = Some(error);
+                break;
+            }
+            SuspendStep::FailedStillMapped(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+
+    match failure {
+        None => Ok(()),
+        Some(error) => {
+            if suspended_now.is_empty() {
+                return Err(error);
+            }
+            match rollback(state, &suspended_now) {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(Error::invalid(format!(
+                    "virtual pool suspend failed ({error}) and rolling back {} suspended \
+                     chunk(s) failed ({rollback_err})",
+                    suspended_now.len()
+                ))),
+            }
+        }
+    }
 }
 
 /// Device storage at stable addresses; see the module documentation.
@@ -343,13 +407,19 @@ impl VirtualPool {
         })
     }
 
-    /// Whether the pool is parked: its blocks reserve addresses but none is
-    /// mapped, and every one holds a saved host copy of its contents.
+    /// Whether the pool (or any chunk inside it after an unrecoverable partial suspend rollback)
+    /// is parked: while `true`, no storage may be allocated and [`Self::restore`] brings back
+    /// every suspended chunk.
     ///
     /// An allocator's rollback uses this to park only the pools its own restore
     /// brought back, never one that was live all along.
     pub(crate) fn is_suspended(&self) -> bool {
-        self.suspended
+        self.suspended || self.any_chunk_suspended()
+    }
+
+    /// Whether any individual chunk in this pool currently has its physical storage suspended.
+    fn any_chunk_suspended(&self) -> bool {
+        self.chunks.iter().any(|chunk| chunk.suspended)
     }
 
     /// The bytes of physical storage the pool maps now: every block whose
@@ -384,22 +454,25 @@ impl VirtualPool {
     /// [`Self::allocate`], also returning the block it gave out, so that a
     /// buffer can export it.
     pub(crate) fn allocate_block(&mut self, bytes: usize) -> Result<(u64, Arc<Block>)> {
-        if self.suspended {
+        if self.is_suspended() {
             return Err(Error::invalid("a suspended pool gives out no storage"));
         }
         let bytes = bytes.max(1).next_multiple_of(self.granularity);
-        if let Some(index) = self
-            .chunks
-            .iter()
-            .position(|chunk| chunk.state.is_reusable() && chunk.bytes == bytes)
-        {
-            self.chunks[index].state = ChunkState::Live;
+        if let Some(index) = self.chunks.iter().position(|chunk| {
+            chunk.state.is_reusable()
+                && !chunk.suspended
+                && chunk.block.as_ref().is_some_and(|block| block.is_mapped())
+                && chunk.bytes == bytes
+        }) {
             let chunk = &self.chunks[index];
             let block = chunk
                 .block
                 .clone()
-                .ok_or_else(|| Error::invalid("a suspended chunk cannot be given out"))?;
-            return Ok((self.address + chunk.offset, block));
+                .filter(|block| block.is_mapped())
+                .ok_or_else(|| Error::invalid("an unmapped chunk cannot be given out"))?;
+            let address = self.address + chunk.offset;
+            self.chunks[index].state = ChunkState::Live;
+            return Ok((address, block));
         }
         if self.reserved - self.used < bytes {
             return Err(Error::invalid(format!(
@@ -434,6 +507,7 @@ impl VirtualPool {
             bytes,
             block: Some(Arc::clone(&block)),
             saved: None,
+            suspended: false,
             state: ChunkState::Live,
             region,
         });
@@ -469,7 +543,7 @@ impl VirtualPool {
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<(u64, Arc<Block>)>> {
-        if self.suspended {
+        if self.is_suspended() {
             return Err(Error::invalid("a suspended pool gives out no storage"));
         }
         let bytes = bytes.max(1).next_multiple_of(self.granularity);
@@ -505,12 +579,10 @@ impl VirtualPool {
             let (region, handle) = match mapped {
                 Ok(mapped) => mapped,
                 Err(error) => {
-                    // The parts mapped before were never given out, so none is leased; a part
-                    // the map or the driver refuses to unmap stays mapped and held by the pool.
+                    // The parts mapped before were never exposed to any caller, so no lease can
+                    // exist; release each unexposed chunk directly via `Region::release_owned`.
                     for (address, _) in given {
-                        let _ = self
-                            .retire(address)
-                            .and_then(|()| self.release(address, Drained::of_unlent()));
+                        let _ = self.release_unexposed(address);
                     }
                     return Err(error);
                 }
@@ -527,6 +599,7 @@ impl VirtualPool {
                 bytes,
                 block: Some(Arc::clone(&block)),
                 saved: None,
+                suspended: false,
                 state: ChunkState::Live,
                 region,
             });
@@ -568,11 +641,25 @@ impl VirtualPool {
     /// refused release of the driver's handle or a refused restatement of the budget is
     /// returned once the block was unmapped.
     pub(crate) fn release(&mut self, address: u64, drained: Drained) -> Result<()> {
-        if self.suspended {
+        if self.is_suspended() {
             return Err(Error::invalid(
                 "a suspended pool's blocks are released with the pool",
             ));
         }
+        self.release_with(address, |region| region.unmap(drained))
+    }
+
+    /// Releases a newly mapped chunk inside [`Self::allocate_parts`] rollback before any address
+    /// or block handle has ever left the pool.
+    fn release_unexposed(&mut self, address: u64) -> Result<()> {
+        self.release_with(address, Region::release_owned)
+    }
+
+    fn release_with(
+        &mut self,
+        address: u64,
+        unmap_region: impl FnOnce(Region) -> std::result::Result<(), (Region, Error)>,
+    ) -> Result<()> {
         let Some(index) = self
             .chunks
             .iter()
@@ -582,7 +669,7 @@ impl VirtualPool {
         };
 
         let chunk = self.chunks.remove(index);
-        if let Err((region, error)) = chunk.region.unmap(drained) {
+        if let Err((region, error)) = unmap_region(chunk.region) {
             self.chunks.insert(index, Chunk { region, ..chunk });
             return Err(error);
         }
@@ -697,60 +784,90 @@ impl VirtualPool {
     ///
     /// # Errors
     ///
-    /// Fails when a copy, the permission map or an unmap refuses; the chunks
-    /// suspended before the failure stay suspended and are restored by
-    /// [`Self::restore`].
+    /// Fails when a copy, the permission map, or an unmap refuses. Any chunks already suspended
+    /// during this call are rolled back (remapped with their saved host contents restored) before
+    /// returning the error. If rolling back any chunk also fails, every chunk that remains
+    /// unmapped stays marked suspended (`self.is_suspended() == true`), refusing new allocations
+    /// until [`Self::restore`] recovers those chunks.
     pub(crate) fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
         if self.suspended {
             return Ok(());
         }
         let stream = Stream::with_least_priority(self.device)?;
-        for index in 0..self.chunks.len() {
-            let Some(block) = self.chunks[index].block.clone() else {
-                continue;
-            };
-            if !block.is_mapped() || self.chunks[index].state == ChunkState::Retired {
-                continue;
-            }
-            let bytes = self.chunks[index].bytes;
-            let address = self.address + self.chunks[index].offset;
-            let saved = PinnedBuffer::new(self.device, bytes)?;
-            in_context(self.context.raw(), |driver| {
-                // SAFETY: the chunk is mapped and idle; the host buffer is
-                // live and as long as the chunk.
-                driver.check(
-                    unsafe {
-                        driver.memcpy_async(saved.address(), address, bytes, stream.handle())
-                    },
-                    "cuMemcpyAsync",
-                )
-            })?;
-            stream.synchronize()?;
-            self.chunks[index].region.suspend(quiet)?;
-            // The trace holds a block as its holder's from its allocation until it is freed.
-            if self.chunks[index].state == ChunkState::Live {
-                crate::trace::remap(crate::trace::Range::Address(address));
-            }
-            // The block stays with the chunk: a buffer given out before the suspension still
-            // holds it, and its address and contents are what the restore brings back. Only its
-            // handle goes. Retain `saved` whenever unmapping succeeded so a subsequent restore
-            // can still recover the contents even if `cuMemRelease` reported an error.
-            let released = self.release_chunk(index);
-            if block.is_mapped() {
-                // The driver kept the storage mapped: the region is mapped again, as it is.
-                self.chunks[index].region.restore()?;
-            } else {
-                self.chunks[index].saved = Some(saved);
-            }
-            released?;
+        let count = self.chunks.len();
+        let outcome = run_suspend_with_rollback(
+            self,
+            count,
+            |pool, index| pool.suspend_one_chunk(index, quiet, &stream),
+            VirtualPool::restore_indices,
+        );
+        if outcome.is_ok() {
+            self.suspended = true;
         }
-        self.suspended = true;
-        Ok(())
+        outcome
     }
 
-    /// Maps new physical storage at every chunk's address and copies its saved
+    fn suspend_one_chunk(&mut self, index: usize, quiet: &Quiet, stream: &Stream) -> SuspendStep {
+        let Some(block) = self.chunks[index].block.clone() else {
+            return SuspendStep::Skipped;
+        };
+        if self.chunks[index].suspended
+            || !block.is_mapped()
+            || self.chunks[index].state == ChunkState::Retired
+        {
+            return SuspendStep::Skipped;
+        }
+        let bytes = self.chunks[index].bytes;
+        let address = self.address + self.chunks[index].offset;
+        let saved = match PinnedBuffer::new(self.device, bytes) {
+            Ok(saved) => saved,
+            Err(error) => return SuspendStep::FailedStillMapped(error),
+        };
+        let copied = in_context(self.context.raw(), |driver| {
+            // SAFETY: the chunk is mapped and idle; the host buffer is
+            // live and as long as the chunk.
+            driver.check(
+                unsafe { driver.memcpy_async(saved.address(), address, bytes, stream.handle()) },
+                "cuMemcpyAsync",
+            )
+        })
+        .and_then(|()| stream.synchronize());
+        if let Err(error) = copied {
+            return SuspendStep::FailedStillMapped(error);
+        }
+        if let Err(error) = self.chunks[index].region.suspend(quiet) {
+            return SuspendStep::FailedStillMapped(error);
+        }
+        // The trace holds a block as its holder's from its allocation until it is freed.
+        if self.chunks[index].state == ChunkState::Live {
+            crate::trace::remap(crate::trace::Range::Address(address));
+        }
+        // The block stays with the chunk: a buffer given out before the suspension still
+        // holds it, and its address and contents are what the restore brings back. Only its
+        // handle goes. Retain `saved` and mark the chunk suspended whenever unmapping
+        // succeeded so rollback or a subsequent restore can recover its contents even if
+        // `cuMemRelease` reported an error.
+        let released = self.release_chunk(index);
+        if block.is_mapped() {
+            // The driver kept the storage mapped: the region is mapped again, as it is.
+            let restored_region = self.chunks[index].region.restore();
+            match released.and(restored_region) {
+                Ok(()) => SuspendStep::Skipped,
+                Err(error) => SuspendStep::FailedStillMapped(error),
+            }
+        } else {
+            self.chunks[index].saved = Some(saved);
+            self.chunks[index].suspended = true;
+            match released {
+                Ok(()) => SuspendStep::Suspended,
+                Err(error) => SuspendStep::FailedAfterUnmap(error),
+            }
+        }
+    }
+
+    /// Maps new physical storage at every suspended chunk's address and copies its saved
     /// contents back; once every chunk is back, the permission map takes each
-    /// chunk's region as mapped again. Restoring a pool that is not suspended does
+    /// chunk's region as mapped again. Restoring a pool with no suspended chunks does
     /// nothing.
     ///
     /// # Errors
@@ -761,17 +878,39 @@ impl VirtualPool {
     /// before the error is returned, so the pool ends exactly as suspended as
     /// it began and every chunk keeps its saved contents.
     pub(crate) fn restore(&mut self) -> Result<()> {
-        if !self.suspended {
+        if !self.is_suspended() {
+            return Ok(());
+        }
+        let indices: Vec<usize> = (0..self.chunks.len())
+            .filter(|&index| {
+                self.chunks[index].suspended
+                    || !self.chunks[index]
+                        .block
+                        .as_ref()
+                        .is_some_and(|block| block.is_mapped())
+            })
+            .collect();
+        self.restore_indices(&indices)?;
+        self.suspended = false;
+        Ok(())
+    }
+
+    /// Maps new physical storage at each chunk in `indices`, restores its saved host contents,
+    /// clears its per-chunk suspended flag, and restores its region permission entry. On any
+    /// error, releases every chunk mapped during this call so no half-restored chunks remain.
+    fn restore_indices(&mut self, indices: &[usize]) -> Result<()> {
+        if indices.is_empty() {
             return Ok(());
         }
         let stream = Stream::with_least_priority(self.device)?;
         let mut mapped: Vec<usize> = Vec::new();
         let mut failure: Option<Error> = None;
-        for index in 0..self.chunks.len() {
-            if self.chunks[index]
-                .block
-                .as_ref()
-                .is_some_and(|block| block.is_mapped())
+        for &index in indices {
+            if !self.chunks[index].suspended
+                && self.chunks[index]
+                    .block
+                    .as_ref()
+                    .is_some_and(|block| block.is_mapped())
             {
                 continue;
             }
@@ -828,14 +967,11 @@ impl VirtualPool {
         }
         match failure {
             None => {
-                self.suspended = false;
-                // The contents are back on the device; the host copies are no
-                // longer needed.
-                for chunk in &mut self.chunks {
-                    chunk.saved = None;
-                }
                 let mut restored = Ok(());
                 for index in mapped {
+                    // The contents are back on the device; the host copies are no longer needed.
+                    self.chunks[index].saved = None;
+                    self.chunks[index].suspended = false;
                     if self.chunks[index].state == ChunkState::Live {
                         let address = self.address + self.chunks[index].offset;
                         crate::trace::remap(crate::trace::Range::Address(address));
@@ -1042,9 +1178,143 @@ impl Drop for VirtualPool {
 
 #[cfg(test)]
 mod tests {
-    use super::ChunkState;
-    use crate::Error;
+    use super::{ChunkState, SuspendStep, run_suspend_with_rollback};
     use crate::memory::vmm::VirtualRange;
+    use crate::{Error, Result};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TestChunk {
+        offset: u64,
+        bytes: usize,
+        mapped: bool,
+        saved: bool,
+        suspended: bool,
+        state: ChunkState,
+    }
+
+    struct TestPool {
+        address: u64,
+        suspended: bool,
+        chunks: Vec<TestChunk>,
+    }
+
+    impl TestPool {
+        fn new(chunks: Vec<TestChunk>) -> Self {
+            Self {
+                address: 0x1000_0000,
+                suspended: false,
+                chunks,
+            }
+        }
+
+        fn is_suspended(&self) -> bool {
+            self.suspended || self.chunks.iter().any(|chunk| chunk.suspended)
+        }
+
+        fn allocate_reusable(&mut self, bytes: usize) -> Result<u64> {
+            if self.is_suspended() {
+                return Err(Error::invalid("a suspended pool gives out no storage"));
+            }
+            let Some(index) = self.chunks.iter().position(|chunk| {
+                chunk.state.is_reusable()
+                    && !chunk.suspended
+                    && chunk.mapped
+                    && chunk.bytes == bytes
+            }) else {
+                return Err(Error::invalid("no reusable mapped chunk"));
+            };
+            self.chunks[index].state = ChunkState::Live;
+            Ok(self.address + self.chunks[index].offset)
+        }
+
+        fn suspend(
+            &mut self,
+            mut unmap_chunk: impl FnMut(usize) -> Result<()>,
+            remap_chunk: impl FnMut(usize) -> Result<()>,
+        ) -> Result<()> {
+            if self.suspended {
+                return Ok(());
+            }
+            let count = self.chunks.len();
+            let outcome = run_suspend_with_rollback(
+                self,
+                count,
+                |pool, index| {
+                    if pool.chunks[index].suspended
+                        || !pool.chunks[index].mapped
+                        || pool.chunks[index].state == ChunkState::Retired
+                    {
+                        return SuspendStep::Skipped;
+                    }
+                    match unmap_chunk(index) {
+                        Ok(()) => {
+                            pool.chunks[index].mapped = false;
+                            pool.chunks[index].saved = true;
+                            pool.chunks[index].suspended = true;
+                            SuspendStep::Suspended
+                        }
+                        Err(error) => SuspendStep::FailedStillMapped(error),
+                    }
+                },
+                |pool, suspended_now| pool.restore_indices(suspended_now, remap_chunk),
+            );
+            if outcome.is_ok() {
+                self.suspended = true;
+            }
+            outcome
+        }
+
+        fn restore(&mut self, remap_chunk: impl FnMut(usize) -> Result<()>) -> Result<()> {
+            if !self.is_suspended() {
+                return Ok(());
+            }
+            let indices: Vec<usize> = (0..self.chunks.len())
+                .filter(|&i| self.chunks[i].suspended || !self.chunks[i].mapped)
+                .collect();
+            self.restore_indices(&indices, remap_chunk)?;
+            self.suspended = false;
+            Ok(())
+        }
+
+        fn restore_indices(
+            &mut self,
+            indices: &[usize],
+            mut remap_chunk: impl FnMut(usize) -> Result<()>,
+        ) -> Result<()> {
+            let mut mapped = Vec::new();
+            let mut failure = None;
+            for &index in indices {
+                if !self.chunks[index].suspended && self.chunks[index].mapped {
+                    continue;
+                }
+                match remap_chunk(index) {
+                    Ok(()) => {
+                        self.chunks[index].mapped = true;
+                        mapped.push(index);
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            match failure {
+                None => {
+                    for index in mapped {
+                        self.chunks[index].saved = false;
+                        self.chunks[index].suspended = false;
+                    }
+                    Ok(())
+                }
+                Some(error) => {
+                    for index in mapped {
+                        self.chunks[index].mapped = false;
+                    }
+                    Err(error)
+                }
+            }
+        }
+    }
 
     #[test]
     fn retired_chunk_state_cannot_transition_back_to_free_or_reusable() {
@@ -1080,5 +1350,119 @@ mod tests {
         // After failure, `driver_gate` must be fully released so rollback unmap and foreground
         // `enter_graph_launch` can proceed immediately without deadlock.
         let _launch = crate::driver_gate::enter_graph_launch();
+    }
+
+    #[test]
+    fn partial_suspend_rolls_back_already_suspended_chunks_and_keeps_every_chunk_mapped() {
+        let mut pool = TestPool::new(vec![
+            TestChunk {
+                offset: 0,
+                bytes: 2048,
+                mapped: true,
+                saved: false,
+                suspended: false,
+                state: ChunkState::Free,
+            },
+            TestChunk {
+                offset: 2048,
+                bytes: 2048,
+                mapped: true,
+                saved: false,
+                suspended: false,
+                state: ChunkState::Live,
+            },
+        ]);
+
+        let mut rolled_back = Vec::new();
+        let err = pool
+            .suspend(
+                |idx| {
+                    if idx == 1 {
+                        Err(Error::invalid("simulated mid-suspend failure on chunk 1"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |idx| {
+                    rolled_back.push(idx);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("chunk 1"));
+        assert_eq!(rolled_back, vec![0]);
+        assert!(!pool.is_suspended());
+        assert!(
+            pool.chunks
+                .iter()
+                .all(|c| c.mapped && !c.suspended && !c.saved)
+        );
+
+        assert_eq!(pool.allocate_reusable(2048).unwrap(), 0x1000_0000);
+    }
+
+    #[test]
+    fn partial_suspend_with_failed_rollback_marks_unmapped_chunk_suspended_and_blocks_allocation() {
+        let mut pool = TestPool::new(vec![
+            TestChunk {
+                offset: 0,
+                bytes: 2048,
+                mapped: true,
+                saved: false,
+                suspended: false,
+                state: ChunkState::Free,
+            },
+            TestChunk {
+                offset: 2048,
+                bytes: 2048,
+                mapped: true,
+                saved: false,
+                suspended: false,
+                state: ChunkState::Live,
+            },
+        ]);
+
+        let err = pool
+            .suspend(
+                |idx| {
+                    if idx == 1 {
+                        Err(Error::invalid("chunk 1 suspend failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| Err(Error::invalid("chunk 0 rollback remap failed")),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("rolling back 1 suspended chunk(s) failed")
+        );
+
+        // Chunk 0 remains unmapped and marked suspended, so pool refuses to hand out its address
+        // even though pool-wide `suspended` never flipped to true.
+        assert!(!pool.chunks[0].mapped);
+        assert!(pool.chunks[0].suspended);
+        assert!(pool.chunks[0].saved);
+        assert!(pool.chunks[1].mapped);
+        assert!(!pool.chunks[1].suspended);
+        assert!(pool.is_suspended());
+        assert!(pool.allocate_reusable(2048).is_err());
+
+        // Subsequent `restore` sees the per-chunk suspended flag and recovers chunk 0.
+        let mut restored = Vec::new();
+        pool.restore(|idx| {
+            restored.push(idx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, vec![0]);
+        assert!(!pool.is_suspended());
+        assert!(
+            pool.chunks
+                .iter()
+                .all(|c| c.mapped && !c.suspended && !c.saved)
+        );
+        assert_eq!(pool.allocate_reusable(2048).unwrap(), 0x1000_0000);
     }
 }

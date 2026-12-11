@@ -588,20 +588,36 @@ fn runtime_device_kind(launch: &EngineArgs) -> DeviceKind {
     }
 }
 
-/// Opens the hardware [`DeviceRuntime`] for `launch`.
-///
-/// On CUDA, if eager primary-context retention hits OOM because a predecessor process currently
-/// fills the GPU before Storage Server reclaim has run, falls back to a lazily retained
-/// `CudaRuntime` (`devices = []`) so `load_ranks` Step 1 can reclaim via `MeasuredWindow` while
-/// `SlabPool` and `CopyEngine` remain operational on every device.
-pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRuntime>> {
-    let kind = runtime_device_kind(launch);
+/// Resolves the non-empty CUDA device list for `launch`: uses `launch.devices` when stated, or
+/// enumerates every CUDA device visible to this process (`0..DeviceId::count()`) so a CUDA host
+/// runtime never opens with an empty device list.
+fn resolve_host_devices(kind: DeviceKind, launch: &EngineArgs) -> Result<Vec<DeviceId>> {
     let devices: Vec<DeviceId> = launch
         .devices
         .iter()
         .filter_map(|&ordinal| i32::try_from(ordinal).ok())
         .map(DeviceId)
         .collect();
+    if !devices.is_empty() || kind != DeviceKind::Cuda {
+        return Ok(devices);
+    }
+    let count = DeviceId::count().context("querying visible CUDA device count")?;
+    if count <= 0 {
+        bail!("opening Cuda DeviceRuntime requires at least one visible CUDA device");
+    }
+    Ok((0..count).map(DeviceId).collect())
+}
+
+/// Opens the hardware [`DeviceRuntime`] for `launch`.
+///
+/// On CUDA, if eager primary-context retention hits OOM because a predecessor process currently
+/// fills the GPU before Storage Server reclaim has run, opens a deferred `CudaRuntime` carrying
+/// the exact same non-empty device list (never an empty `RuntimeConfig::default()`) so
+/// `load_ranks` Step 1 can reclaim via `MeasuredWindow` while symmetric P2P access is enabled
+/// across every configured device as contexts are retained.
+pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRuntime>> {
+    let kind = runtime_device_kind(launch);
+    let devices = resolve_host_devices(kind, launch)?;
     let config = RuntimeConfig {
         devices,
         slab_bytes: None,
@@ -612,11 +628,12 @@ pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRun
         Err(error) if kind == DeviceKind::Cuda && error.is_out_of_memory() => {
             tracing::info!(
                 %error,
-                "resident CudaRuntime context preload hit OOM; opening lazy CudaRuntime so \
-                 rank startup reclaim retry can free room"
+                devices = ?config.devices,
+                "resident CudaRuntime context preload hit OOM; opening deferred CudaRuntime \
+                 preserving all devices so rank startup reclaim retry can free room and enable P2P"
             );
-            platform::runtime::open_runtime(kind, &RuntimeConfig::default())
-                .context("opening fallback lazy CudaRuntime")
+            platform::runtime::open_runtime_deferred(kind, &config)
+                .context("opening deferred CudaRuntime")
         }
         Err(error) => Err(error).with_context(|| format!("opening {kind} DeviceRuntime")),
     }
@@ -2587,5 +2604,26 @@ mod tests {
         let preds_after = active.compatible_predecessors(&target_key);
         assert_eq!(preds_after[0].0, 1);
         assert_eq!(preds_after[0].1.len(), 3);
+    }
+
+    #[test]
+    fn resolve_host_devices_preserves_configured_ordinals_and_refuses_empty_cuda_devices() {
+        let mut launch = test_launch(1, 1);
+        launch.devices = vec![0, 2];
+        assert_eq!(
+            resolve_host_devices(DeviceKind::Cuda, &launch).unwrap(),
+            vec![DeviceId(0), DeviceId(2)]
+        );
+
+        // When no CUDA devices are visible (e.g. CUDA_VISIBLE_DEVICES=), an empty launch device
+        // list must fail explicitly rather than falling back to an empty-device CudaRuntime.
+        if DeviceId::none_visible() {
+            launch.devices.clear();
+            let err = resolve_host_devices(DeviceKind::Cuda, &launch).unwrap_err();
+            assert!(
+                err.to_string().contains("at least one visible CUDA device"),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 }
