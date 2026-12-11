@@ -133,6 +133,14 @@ pub(in crate::scheduler) struct Bound {
     pub(in crate::scheduler) yielding: BTreeSet<RequestId>,
 }
 
+/// One live unheld cached tail block eligible for switch-time host offload.
+pub(in crate::scheduler) struct TailCandidate {
+    pub(in crate::scheduler) group: usize,
+    pub(in crate::scheduler) block: usize,
+    pub(in crate::scheduler) key: Key,
+    pub(in crate::scheduler) class: u8,
+}
+
 impl Scheduler {
     /// Authoritative unheld published block candidates on `region` when `units == 0` or
     /// `past_unowned > 0`: partitions unheld blocks belonging to context classes whose
@@ -143,7 +151,7 @@ impl Scheduler {
         region: u8,
         units: u32,
         past_unowned: Option<usize>,
-    ) -> (Vec<usize>, Vec<(usize, Key, u8)>) {
+    ) -> (Vec<usize>, Vec<TailCandidate>) {
         let arena = u32::from(region);
         if units > 0 {
             let past = past_unowned.unwrap_or_else(|| {
@@ -198,7 +206,12 @@ impl Scheduler {
                 {
                     reclaims.push(group_block);
                 } else if !contexts.has_tier_block(&digest) {
-                    live.push((group_block, key, class));
+                    live.push(TailCandidate {
+                        group: group_idx,
+                        block: group_block,
+                        key,
+                        class,
+                    });
                 }
             }
         }
@@ -281,8 +294,8 @@ impl Scheduler {
         let (_, live_unheld) =
             self.region_unheld_tail_candidates(region, units, Some(past_unowned));
         let mut tail_by_class: Vec<u32> = Vec::new();
-        for (_, _, class) in live_unheld {
-            let idx = usize::from(class);
+        for candidate in live_unheld {
+            let idx = usize::from(candidate.class);
             if tail_by_class.len() <= idx {
                 tail_by_class.resize(idx + 1, 0);
             }

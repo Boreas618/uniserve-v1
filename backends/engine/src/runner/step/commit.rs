@@ -395,6 +395,74 @@ pub(crate) mod readback {
         }
     }
 
+    /// Operations on a turn table behind a mutex, grouped so [`issue_turn_unlocked`] keeps a
+    /// narrow signature without `#[expect(clippy::too_many_arguments)]`.
+    struct TurnOps<L, C, I, R> {
+        buffer_len: L,
+        claim: C,
+        install: I,
+        release: R,
+    }
+
+    /// Executes the turn-claim, optional growth allocation, and copy submission lifecycle while
+    /// keeping `state`'s mutex released across both `alloc` and `submit` (and across dropping any
+    /// replaced buffer). If `alloc` or `submit` returns an error or panics, the claimed turn slot
+    /// is released automatically so no slot ever leaks.
+    fn issue_turn_unlocked<S, B, P, L, C, I, R>(
+        state: &Mutex<S>,
+        bytes: usize,
+        ops: TurnOps<L, C, I, R>,
+        alloc: impl FnOnce(usize) -> Result<B>,
+        submit: impl FnOnce(Option<&Arc<B>>) -> Result<P>,
+    ) -> Result<(usize, Option<Arc<B>>, P)>
+    where
+        L: Fn(&B) -> usize,
+        C: Fn(&mut S) -> (usize, Option<Arc<B>>),
+        I: Fn(&mut S, usize, Arc<B>) -> Option<Arc<B>>,
+        R: Fn(&mut S, usize),
+    {
+        struct Rollback<'a, S, R: Fn(&mut S, usize)> {
+            state: &'a Mutex<S>,
+            turn: usize,
+            active: bool,
+            release: R,
+        }
+        impl<S, R: Fn(&mut S, usize)> Drop for Rollback<'_, S, R> {
+            fn drop(&mut self) {
+                if self.active {
+                    (self.release)(&mut lock(self.state), self.turn);
+                }
+            }
+        }
+
+        let (turn, mut memory) = {
+            let mut guard = lock(state);
+            (ops.claim)(&mut guard)
+        };
+        let mut rollback = Rollback {
+            state,
+            turn,
+            active: true,
+            release: ops.release,
+        };
+
+        let held = memory.as_ref().map_or(0, |buf| (ops.buffer_len)(buf));
+        if bytes > held {
+            let grown = Arc::new(alloc(bytes.next_power_of_two())?);
+            let replaced = {
+                let mut guard = lock(state);
+                (ops.install)(&mut guard, turn, Arc::clone(&grown))
+            };
+            // Drop any previous buffer strictly outside the mutex.
+            drop(replaced);
+            memory = Some(grown);
+        }
+
+        let pending = submit(memory.as_ref())?;
+        rollback.active = false;
+        Ok((turn, memory, pending))
+    }
+
     impl Readback {
         /// No turn yet: the first step allocates one.
         pub(crate) fn new(device: DeviceId) -> Self {
@@ -406,22 +474,24 @@ pub(crate) mod readback {
             }
         }
 
-        /// Returns a recycled timing [`CudaEvent`], allocating a new lazy one only when the pool
-        /// is empty.
-        pub(crate) fn take_timing_event(&mut self) -> CudaEvent {
-            self.timing_pool.pop().unwrap_or_else(|| {
-                CudaEvent::new(EventFlags {
-                    timing: true,
-                    ..EventFlags::default()
-                })
+        /// Returns a recycled timing [`CudaEvent`], popping from the pool under a nanosecond lock
+        /// and creating any fresh event outside `readback`'s mutex.
+        pub(crate) fn take_timing_event(readback: &Mutex<Self>) -> CudaEvent {
+            if let Some(event) = lock(readback).timing_pool.pop() {
+                return event;
+            }
+            CudaEvent::new(EventFlags {
+                timing: true,
+                ..EventFlags::default()
             })
         }
 
         /// Computes `(queue_delay_s, gpu_exec_s, inter_step_gap_s)` for a step whose `start` and
         /// `end` events have already completed on the stream (ordered before the landing event),
-        /// and recycles the timing events back into the pool.
+        /// running all CUDA driver calls (`cuEventElapsedTime` / overflow `cuEventDestroy`)
+        /// outside `readback`'s mutex.
         pub(crate) fn complete_timing(
-            &mut self,
+            readback: &Mutex<Self>,
             start: CudaEvent,
             end: CudaEvent,
             launch_done: std::time::Instant,
@@ -432,19 +502,29 @@ pub(crate) mod readback {
                 .elapsed_ms(&end)
                 .ok()
                 .map(|ms| (f64::from(ms) * 1e-3).max(0.0));
-            let inter_step_gap_s = self.last_step_end.replace(end).and_then(|prev_end| {
-                let gap = prev_end
-                    .elapsed_ms(&start)
+            let prev_end = lock(readback).last_step_end.replace(end);
+            let inter_step_gap_s = prev_end.as_ref().and_then(|prev| {
+                prev.elapsed_ms(&start)
                     .ok()
-                    .map(|ms| (f64::from(ms) * 1e-3).max(0.0));
-                if self.timing_pool.len() < MAX_POOL {
-                    self.timing_pool.push(prev_end);
-                }
-                gap
+                    .map(|ms| (f64::from(ms) * 1e-3).max(0.0))
             });
-            if self.timing_pool.len() < MAX_POOL {
-                self.timing_pool.push(start);
+            let mut overflow = Vec::new();
+            {
+                let mut guard = lock(readback);
+                if let Some(prev) = prev_end {
+                    if guard.timing_pool.len() < MAX_POOL {
+                        guard.timing_pool.push(prev);
+                    } else {
+                        overflow.push(prev);
+                    }
+                }
+                if guard.timing_pool.len() < MAX_POOL {
+                    guard.timing_pool.push(start);
+                } else {
+                    overflow.push(start);
+                }
             }
+            drop(overflow);
             let gpu_exec_s = gpu_exec_s?;
             let since_launch_s = landed.saturating_duration_since(launch_done).as_secs_f64();
             let queue_delay_s = (since_launch_s - gpu_exec_s).max(0.0);
@@ -454,13 +534,21 @@ pub(crate) mod readback {
         /// Issues the copy of `outputs`, device tensors in contiguous memory, to a free turn on
         /// `stream`, behind everything the stream holds, and records the turn's event behind it.
         ///
+        /// Both `PinnedBuffer::new` (which may enter `driver_gate` for `cuMemHostAlloc`) and
+        /// `CopyBatch::submit` / `Event::record` run **strictly outside `readback`'s mutex**, so
+        /// lander-thread `Release::drop` calls never contend behind CUDA driver operations.
+        ///
         /// # Errors
         ///
         /// [`Error::Invariant`] for an output that is not a contiguous device tensor; the driver's
-        /// refusal of the allocation, the copy or the event. A turn is taken only once its copy and
-        /// event were issued.
-        pub(crate) fn issue(&mut self, outputs: &[Tensor], stream: &Stream) -> Result<Pending> {
-            // Where each output lies in the turn.
+        /// refusal of the allocation, the copy or the event. Any failure releases the claimed turn
+        /// slot automatically.
+        pub(crate) fn issue(
+            readback: &Mutex<Self>,
+            outputs: &[Tensor],
+            stream: &Stream,
+        ) -> Result<Pending> {
+            // Where each output lies in the turn (computed completely outside the mutex).
             let mut layout = Vec::with_capacity(outputs.len());
             let mut sources = Vec::with_capacity(outputs.len());
             let mut bytes = 0;
@@ -488,25 +576,38 @@ pub(crate) mod readback {
                 bytes += size.next_multiple_of(ALIGNMENT as usize);
             }
 
-            let turn = self.free_turn(bytes)?;
-
-            // The destinations are disjoint ranges of the turn, which no copy in flight writes: the
-            // turn is free. Each source is an output of the step, read in stream order behind it;
-            // the turn is not read before the point recorded behind the copy was passed
-            // (`Readback::read_with`).
-            let mut copies = CopyBatch::new();
-            if let Some(memory) = &self.turns[turn].memory {
-                let memory = memory.lease();
-                for ((_, _, offset, size), source) in layout.iter().zip(sources) {
-                    if *size > 0 {
-                        copies.push(memory.slice(*offset as u64, *size as u64)?, source)?;
+            let device = lock(readback).device;
+            let (turn, memory, copies) = issue_turn_unlocked(
+                readback,
+                bytes,
+                TurnOps {
+                    buffer_len: PinnedBuffer::len,
+                    claim: Self::claim_turn,
+                    install: Self::install_turn_memory,
+                    release: Self::release,
+                },
+                // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool (growing
+                // via `cuMemHostAlloc` under `driver_gate` only when the slab pool expands),
+                // strictly outside `readback`'s mutex.
+                |alloc_bytes| Ok(PinnedBuffer::new(device, alloc_bytes)?),
+                |memory| {
+                    // The destinations are disjoint ranges of the claimed turn, which no copy in
+                    // flight writes (`taken == true`). Each source is read in stream order behind
+                    // the step; the turn is not read before the point recorded behind the copy
+                    // was passed (`Pending::read_with`).
+                    let mut copies = CopyBatch::new();
+                    if let Some(memory) = memory {
+                        let memory = memory.lease();
+                        for ((_, _, offset, size), source) in layout.iter().zip(sources) {
+                            if *size > 0 {
+                                copies.push(memory.slice(*offset as u64, *size as u64)?, source)?;
+                            }
+                        }
                     }
-                }
-            }
-            let copies = copies.submit(stream)?.record()?;
-            let memory = self.turns[turn].memory.clone();
+                    Ok(copies.submit(stream)?.record()?)
+                },
+            )?;
 
-            self.turns[turn].taken = true;
             Ok(Pending {
                 turn,
                 memory,
@@ -515,16 +616,9 @@ pub(crate) mod readback {
             })
         }
 
-        /// Returns `turn` to the free pool once its lander finished reading its pinned memory.
-        fn release(&mut self, turn: usize) {
-            if let Some(slot) = self.turns.get_mut(turn) {
-                slot.taken = false;
-            }
-        }
-
-        /// A turn no step holds, with at least `bytes` of memory: the first free one, its memory grown
-        /// when it is too small, or a new one.
-        fn free_turn(&mut self, bytes: usize) -> Result<usize> {
+        /// Claims the first free turn (`taken = true`) or allocates a new slot, returning its
+        /// index and current cloned pinned buffer handle.
+        fn claim_turn(&mut self) -> (usize, Option<Arc<PinnedBuffer>>) {
             let turn = match self.turns.iter().position(|turn| !turn.taken) {
                 Some(turn) => turn,
                 None => {
@@ -535,19 +629,180 @@ pub(crate) mod readback {
                     self.turns.len() - 1
                 }
             };
+            self.turns[turn].taken = true;
+            (turn, self.turns[turn].memory.clone())
+        }
 
-            let held = self.turns[turn]
-                .memory
-                .as_ref()
-                .map_or(0, |memory| memory.len());
-            if bytes > held {
-                // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool;
-                // replacing the previous buffer returns its range in O(1) without calling
-                // `cuMemFreeHost`.
-                let grown = Arc::new(PinnedBuffer::new(self.device, bytes.next_power_of_two())?);
-                self.turns[turn].memory = Some(grown);
+        /// Installs a newly grown pinned buffer on `turn`, returning any previous buffer so the
+        /// caller drops it outside the mutex.
+        fn install_turn_memory(
+            &mut self,
+            turn: usize,
+            memory: Arc<PinnedBuffer>,
+        ) -> Option<Arc<PinnedBuffer>> {
+            self.turns
+                .get_mut(turn)
+                .and_then(|slot| slot.memory.replace(memory))
+        }
+
+        /// Returns `turn` to the free pool once its lander finished reading its pinned memory.
+        fn release(&mut self, turn: usize) {
+            if let Some(slot) = self.turns.get_mut(turn) {
+                slot.taken = false;
             }
-            Ok(turn)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        use super::*;
+
+        struct FakeTurnState {
+            turns: Vec<(Option<Arc<Vec<u8>>>, bool)>,
+        }
+
+        impl FakeTurnState {
+            fn claim(&mut self) -> (usize, Option<Arc<Vec<u8>>>) {
+                let idx = match self.turns.iter().position(|(_, taken)| !*taken) {
+                    Some(idx) => idx,
+                    None => {
+                        self.turns.push((None, false));
+                        self.turns.len() - 1
+                    }
+                };
+                self.turns[idx].1 = true;
+                (idx, self.turns[idx].0.clone())
+            }
+
+            fn install(&mut self, idx: usize, buf: Arc<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+                self.turns.get_mut(idx).and_then(|slot| slot.0.replace(buf))
+            }
+
+            fn release(&mut self, idx: usize) {
+                if let Some(slot) = self.turns.get_mut(idx) {
+                    slot.1 = false;
+                }
+            }
+        }
+
+        #[test]
+        fn readback_issue_releases_mutex_during_alloc_and_submit_so_lander_never_blocks() {
+            let state = Arc::new(Mutex::new(FakeTurnState {
+                // Turn 0 is currently in flight on the lander thread.
+                turns: vec![(Some(Arc::new(vec![0u8; 64])), true)],
+            }));
+            let alloc_entered = Arc::new(Barrier::new(2));
+            let alloc_resume = Arc::new(Barrier::new(2));
+            let submit_entered = Arc::new(Barrier::new(2));
+            let submit_resume = Arc::new(Barrier::new(2));
+            let lander_released_during_alloc = Arc::new(AtomicBool::new(false));
+            let lander_checked_during_submit = Arc::new(AtomicBool::new(false));
+
+            let s = Arc::clone(&state);
+            let ae = Arc::clone(&alloc_entered);
+            let ar = Arc::clone(&alloc_resume);
+            let se = Arc::clone(&submit_entered);
+            let sr = Arc::clone(&submit_resume);
+            let ra = Arc::clone(&lander_released_during_alloc);
+            let rs = Arc::clone(&lander_checked_during_submit);
+
+            let lander = std::thread::spawn(move || {
+                // While `issue_turn_unlocked` is blocked inside `alloc`, lander acquires the mutex
+                // immediately and releases turn 0 without blocking or deadlocking.
+                ae.wait();
+                lock(&s).release(0);
+                ra.store(true, Ordering::Release);
+                ar.wait();
+
+                // While `issue_turn_unlocked` is blocked inside `submit`, lander can still inspect
+                // and mutate turn slots without blocking.
+                se.wait();
+                assert!(!lock(&s).turns[0].1, "turn 0 stays released");
+                assert!(
+                    lock(&s).turns[1].1,
+                    "turn 1 remains claimed while submitting"
+                );
+                rs.store(true, Ordering::Release);
+                sr.wait();
+            });
+
+            let (turn, mem, submitted_len) = issue_turn_unlocked(
+                &state,
+                128,
+                TurnOps {
+                    buffer_len: Vec::len,
+                    claim: FakeTurnState::claim,
+                    install: FakeTurnState::install,
+                    release: FakeTurnState::release,
+                },
+                |alloc_bytes| {
+                    alloc_entered.wait();
+                    alloc_resume.wait();
+                    Ok(vec![0u8; alloc_bytes])
+                },
+                |buf| {
+                    submit_entered.wait();
+                    submit_resume.wait();
+                    Ok(buf.map_or(0, |b| b.len()))
+                },
+            )
+            .expect("unlocked issue succeeds");
+
+            lander.join().expect("lander thread finishes");
+            assert_eq!(turn, 1);
+            assert_eq!(submitted_len, 128);
+            assert_eq!(mem.as_ref().map(|b| b.len()), Some(128));
+            assert!(lander_released_during_alloc.load(Ordering::Acquire));
+            assert!(lander_checked_during_submit.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn readback_issue_error_in_alloc_or_submit_releases_claimed_turn_without_leaking() {
+            let state = Mutex::new(FakeTurnState { turns: Vec::new() });
+
+            // Error inside `alloc` releases turn 0.
+            let err = issue_turn_unlocked(
+                &state,
+                64,
+                TurnOps {
+                    buffer_len: Vec::len,
+                    claim: FakeTurnState::claim,
+                    install: FakeTurnState::install,
+                    release: FakeTurnState::release,
+                },
+                |_| Err(Error::Resource("simulated cuMemHostAlloc failure")),
+                |_| Ok(()),
+            );
+            assert!(err.is_err());
+            assert_eq!(lock(&state).turns.len(), 1);
+            assert!(
+                !lock(&state).turns[0].1,
+                "turn 0 must be released after alloc error"
+            );
+
+            // Error inside `submit` releases turn 0 while keeping its grown buffer reusable.
+            let err = issue_turn_unlocked(
+                &state,
+                64,
+                TurnOps {
+                    buffer_len: Vec::len,
+                    claim: FakeTurnState::claim,
+                    install: FakeTurnState::install,
+                    release: FakeTurnState::release,
+                },
+                |n| Ok(vec![0u8; n]),
+                |_| Err::<(), _>(Error::Resource("simulated cuMemcpyAsync failure")),
+            );
+            assert!(err.is_err());
+            assert_eq!(lock(&state).turns.len(), 1);
+            assert!(
+                !lock(&state).turns[0].1,
+                "turn 0 must be released after submit error"
+            );
+            assert_eq!(lock(&state).turns[0].0.as_ref().map(|b| b.len()), Some(64));
         }
     }
 }

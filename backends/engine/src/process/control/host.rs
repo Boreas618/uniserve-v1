@@ -337,6 +337,7 @@ pub(crate) struct EpochContext {
     pub(crate) private_scope: Option<platform::private::PrivateScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
+    pub(crate) host_parts: Option<Arc<crate::storage::pool::host_pages::HostParts>>,
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
     pub(crate) epoch_key: Option<EpochKey>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
@@ -379,6 +380,14 @@ impl EpochContext {
             ctx.private_scope = platform::private::current_scope();
         }
         ctx
+    }
+
+    /// Returns the process-wide shared [`HostParts`] registry when running inside a hosted
+    /// [`Process`], or a fresh standalone registry in isolated unit tests.
+    pub(crate) fn shared_host_parts(&self) -> Arc<crate::storage::pool::host_pages::HostParts> {
+        self.host_parts
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::storage::pool::host_pages::HostParts::default()))
     }
 
     /// Initializes a fresh epoch-owned checkpoint retention slot on this context so opened
@@ -861,11 +870,13 @@ impl Process {
         ) -> Result<Epoch>,
     {
         let device_buffers = Arc::new(DeviceBufferRegistry::new());
+        let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
         let active_epochs = Arc::new(ActiveEpochs::default());
         let _runtime_scope = {
             let mut ctx = EpochContext::current();
             ctx.runtime = Some(Arc::clone(&runtime));
             ctx.device_buffers = Some(Arc::clone(&device_buffers));
+            ctx.host_parts = Some(Arc::clone(&host_parts));
             ctx.active_epochs = Some(Arc::clone(&active_epochs));
             ctx.enter()
         };

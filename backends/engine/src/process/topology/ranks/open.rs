@@ -953,12 +953,12 @@ pub(crate) fn bind(
             }
             let host = rank_host(rank)?;
             let part = rank.model_runner.part();
-            let names: Vec<Option<(String, u64)>> = host_regions
+            let names: Vec<Option<(String, u64, u32)>> = host_regions
                 .iter()
                 .map(|region| {
                     region.map(|index| {
                         let held = &layout.regions[usize::from(index)];
-                        (held.name.clone(), held.part_bytes)
+                        (held.name.clone(), held.part_bytes, held.units)
                     })
                 })
                 .collect();
@@ -985,17 +985,26 @@ pub(crate) fn bind(
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
                     };
-                    let name_refs: Vec<Option<(&str, u64)>> = names
-                        .iter()
-                        .map(|named| named.as_ref().map(|(name, part)| (name.as_str(), *part)))
-                        .collect();
+                    let name_refs: Vec<Option<crate::storage::pool::host::HostRegionSpec<'_>>> =
+                        names
+                            .iter()
+                            .map(|named| {
+                                named.as_ref().map(|(name, part_bytes, active_units)| {
+                                    crate::storage::pool::host::HostRegionSpec {
+                                        name: name.as_str(),
+                                        part_bytes: *part_bytes,
+                                        active_units: *active_units,
+                                    }
+                                })
+                            })
+                            .collect();
                     let stream = Stream::with_transfer_priority(device)
                         .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
                         .map_host_parts((mapped, &client), (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
                     let mut placed: Vec<Place> = Vec::new();
-                    for (name, _) in names.into_iter().flatten() {
+                    for (name, _, _) in names.into_iter().flatten() {
                         if !placed.iter().any(|held| held.region == name) {
                             placed.push(Place {
                                 region: name,
