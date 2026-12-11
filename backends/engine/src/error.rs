@@ -170,18 +170,79 @@ impl Error {
     /// incompatibilities that write a per-generation tombstone.
     pub fn is_transient_memory_pressure(&self) -> bool {
         match self {
-            Self::Cuda(err) => err.is_out_of_memory() || err.is_quota(),
-            Self::Ops(ops::Error::Platform(err)) => err.is_out_of_memory() || err.is_quota(),
+            Self::Cuda(err) => platform_error_is_transient_memory_pressure(err),
+            Self::Ops(err) => ops_error_is_transient_memory_pressure(err),
+            Self::Weights(err) => weights_error_is_transient_memory_pressure(err),
             Self::Resource(_) => true,
             Self::InFlight { error, .. } | Self::Copies { error, .. } => {
                 error.is_transient_memory_pressure()
             }
-            Self::Shared(shared) => shared
-                .downcast_ref::<Error>()
-                .is_some_and(Error::is_transient_memory_pressure),
+            Self::Shared(shared) => dyn_error_is_transient_memory_pressure(shared.as_ref()),
             _ => false,
         }
     }
+}
+
+pub(crate) fn platform_error_is_transient_memory_pressure(error: &platform::Error) -> bool {
+    error.is_out_of_memory() || error.is_quota()
+}
+
+/// Recursively inspects a typed [`ops::Error`] chain (`Platform`, `Launch`, `Break`, `Tensor`,
+/// `Range`, `Probe`) for transient CUDA OOM or storage quota pressure without string matching.
+pub(crate) fn ops_error_is_transient_memory_pressure(error: &ops::Error) -> bool {
+    match error {
+        ops::Error::Platform(err) => platform_error_is_transient_memory_pressure(err),
+        ops::Error::Launch { source, .. } => ops_error_is_transient_memory_pressure(source),
+        ops::Error::Break(source)
+        | ops::Error::Range { source, .. }
+        | ops::Error::Probe(source) => dyn_error_is_transient_memory_pressure(source.as_ref()),
+        ops::Error::Tensor(err) => tensor_error_is_transient_memory_pressure(err),
+        _ => false,
+    }
+}
+
+pub(crate) fn weights_error_is_transient_memory_pressure(error: &weights::Error) -> bool {
+    match error {
+        weights::Error::Ops(err) => ops_error_is_transient_memory_pressure(err),
+        weights::Error::Tensor(err) => tensor_error_is_transient_memory_pressure(err),
+        _ => false,
+    }
+}
+
+fn tensor_error_is_transient_memory_pressure(error: &tensor::Error) -> bool {
+    match error {
+        tensor::Error::WithBacktrace { inner, .. } | tensor::Error::Context { inner, .. } => {
+            tensor_error_is_transient_memory_pressure(inner)
+        }
+        tensor::Error::Backend(source)
+        | tensor::Error::WrappedContext {
+            wrapped: source, ..
+        } => dyn_error_is_transient_memory_pressure(source.as_ref()),
+        _ => false,
+    }
+}
+
+fn dyn_error_is_transient_memory_pressure(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(engine_err) = err.downcast_ref::<Error>() {
+            return engine_err.is_transient_memory_pressure();
+        }
+        if let Some(ops_err) = err.downcast_ref::<ops::Error>() {
+            return ops_error_is_transient_memory_pressure(ops_err);
+        }
+        if let Some(platform_err) = err.downcast_ref::<platform::Error>() {
+            return platform_error_is_transient_memory_pressure(platform_err);
+        }
+        if let Some(weights_err) = err.downcast_ref::<weights::Error>() {
+            return weights_error_is_transient_memory_pressure(weights_err);
+        }
+        if let Some(tensor_err) = err.downcast_ref::<tensor::Error>() {
+            return tensor_error_is_transient_memory_pressure(tensor_err);
+        }
+        current = err.source();
+    }
+    false
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -457,6 +518,70 @@ mod tests {
         )));
         assert!(ops_oom.is_transient_memory_pressure());
         assert!(Error::Resource("temporary scratchpool full").is_transient_memory_pressure());
+
+        // Nested `ops::Error::Launch`, `ops::Error::Break`, `ops::Error::Tensor`, and
+        // `weights::Error::Ops` chains produced by `ops::dispatch::call` and Wasm model forwards
+        // must be unwrapped recursively without string matching.
+        let launch_oom = Error::Ops(ops::Error::Launch {
+            operator: std::borrow::Cow::Borrowed("attention"),
+            key: "flashinfer/prefill".into(),
+            source: Box::new(ops::Error::Platform(platform::Error::Driver {
+                call: "cuMemCreate",
+                code: 2,
+                name: "CUDA_ERROR_OUT_OF_MEMORY",
+                message: "out of memory",
+            })),
+        });
+        assert!(launch_oom.is_transient_memory_pressure());
+
+        let weights_ops_oom = Error::Weights(weights::Error::Ops(ops::Error::Launch {
+            operator: std::borrow::Cow::Borrowed("gemm"),
+            key: "cutlass/fp8".into(),
+            source: Box::new(ops::Error::Platform(platform::Error::Quota(
+                "scratch quota".into(),
+            ))),
+        }));
+        assert!(weights_ops_oom.is_transient_memory_pressure());
+
+        let break_oom = Error::Ops(ops::Error::Break(Box::new(ops::Error::Platform(
+            platform::Error::Quota("graph break quota".into()),
+        ))));
+        assert!(break_oom.is_transient_memory_pressure());
+
+        let tensor_oom = Error::Ops(ops::Error::Tensor(tensor::Error::Backend(Box::new(
+            ops::Error::Platform(platform::Error::Quota("tensor backend quota".into())),
+        ))));
+        assert!(tensor_oom.is_transient_memory_pressure());
+
+        let weights_tensor_oom = Error::Weights(weights::Error::Tensor(tensor::Error::Backend(
+            Box::new(platform::Error::Quota("weights tensor quota".into())),
+        )));
+        assert!(weights_tensor_oom.is_transient_memory_pressure());
+
+        // Nested non-OOM `Launch` / `Weights` errors must NOT be misclassified as transient.
+        let launch_unsupported = Error::Ops(ops::Error::Launch {
+            operator: std::borrow::Cow::Borrowed("attention"),
+            key: "flashinfer/prefill".into(),
+            source: Box::new(ops::Error::Unsupported {
+                operation: "attention",
+                reason: "unsupported head dim".into(),
+            }),
+        });
+        assert!(!launch_unsupported.is_transient_memory_pressure());
+        assert!(
+            !Error::Weights(weights::Error::Unsupported(
+                "out of memory string must not trigger substring matching".into()
+            ))
+            .is_transient_memory_pressure()
+        );
+        assert!(
+            !Error::Ops(ops::Error::OutOfMemory {
+                needed: 1024,
+                used: 512,
+                capacity: 512,
+            })
+            .is_transient_memory_pressure()
+        );
 
         let shared_oom = Error::Shared(Arc::new(Error::Resource("shared oom")));
         assert!(shared_oom.is_transient_memory_pressure());

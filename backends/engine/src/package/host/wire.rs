@@ -724,8 +724,11 @@ impl ObjectWire {
             <dyn Device>::FINISH => {
                 let (started,): (u32,) = hlse::abi::decode(input)?;
                 reply(match &self.target {
-                    Target::Runtime(_) => ::ops::compute::finish(started as usize)
-                        .map_err(|error| format!("finishing a started launch: {error}")),
+                    Target::Runtime(_) => {
+                        ::ops::compute::finish(started as usize).map_err(|error| {
+                            super::record_ops_error_ctx("finishing a started launch", error)
+                        })
+                    }
                     Target::Meta(_) => Ok(()),
                 })
             }
@@ -738,7 +741,7 @@ impl ObjectWire {
             }
             <dyn Device>::LOADS_MODULES => reply(match &self.target {
                 Target::Runtime(_) => {
-                    ::ops::compute::loads_modules().map_err(|error| error.to_string())
+                    ::ops::compute::loads_modules().map_err(super::record_ops_error)
                 }
                 Target::Meta(_) => Ok(false),
             }),
@@ -833,10 +836,10 @@ struct CallTracer;
 
 impl Tracer for CallTracer {
     fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
-        ::ops::begin_call(key).map_err(|error| error.to_string())
+        ::ops::begin_call(key).map_err(super::record_ops_error)
     }
 
     fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
-        ::ops::end_call(path, ::ops::PACKAGE, 0).map_err(|error| error.to_string())
+        ::ops::end_call(path, ::ops::PACKAGE, 0).map_err(super::record_ops_error)
     }
 }

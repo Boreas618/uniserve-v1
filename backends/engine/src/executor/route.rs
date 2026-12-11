@@ -263,37 +263,41 @@ impl ColdCoordinatorState {
             self.finish_entry(&entry);
             return;
         };
-        let installed = group.install_cold(entry.1, entry.2.clone(), action);
+        // Hold a caller reference (`+1`) in `remaining` while `install_cold_with` holds
+        // `group.next` so every local worker's `on_complete` callback is subscribed strictly
+        // BEFORE `group.next` unlocks (blocking any subsequent batch from enqueueing before
+        // `on_complete` is bound) while ensuring `finish_entry` / `start_ready` never runs
+        // reentrantly under `group.next`.
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let installed = group.install_cold_with(
+            entry.1,
+            entry.2.clone(),
+            action,
+            |participant, submission| {
+                remaining.fetch_add(1, Ordering::AcqRel);
+                let state = Arc::clone(self);
+                let entry = entry.clone();
+                let remaining = Arc::clone(&remaining);
+                submission.on_complete(move |_| {
+                    state.on_install_part_done(&entry, participant, &remaining);
+                });
+            },
+        );
         drop(group);
 
-        match installed {
-            Ok(parts) => {
-                if parts.is_empty() {
-                    self.finish_entry(&entry);
-                    return;
-                }
-                let remaining = Arc::new(AtomicUsize::new(parts.len()));
-                for (participant, submission) in parts {
-                    let state = Arc::clone(self);
-                    let entry = entry.clone();
-                    let remaining = Arc::clone(&remaining);
-                    submission.on_complete(move |_| {
-                        state.on_install_part_done(&entry, participant, &remaining);
-                    });
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    group = entry.0.0,
-                    generation = entry.1,
-                    runner = entry.2.0,
-                    bucket = %entry.2.1,
-                    ?action,
-                    %error,
-                    "failed to broadcast ordered cold graph install/discard action"
-                );
-                self.finish_entry(&entry);
-            }
+        if let Err(error) = installed {
+            tracing::warn!(
+                group = entry.0.0,
+                generation = entry.1,
+                runner = entry.2.0,
+                bucket = %entry.2.1,
+                ?action,
+                %error,
+                "failed to broadcast ordered cold graph install/discard action"
+            );
+        }
+        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.finish_entry(&entry);
         }
     }
 
@@ -1232,20 +1236,20 @@ impl Route {
 
     /// Configures whether `group`'s local workers hold completed cold captures in `Readiness` for
     /// leader-ordered [`Route::install_cold`] synchronization (`true`) or install directly (`false`).
-    /// When enabled externally by a scheduler node over `StageColdInstall`, replaces any local
-    /// peer-side cold notifier with `relay` so only the scheduler node's [`ColdCoordinator`]
-    /// broadcasts `InstallCold` across all hosts.
-    pub(crate) fn set_staged_cold_install(
+    /// When enabled externally by a scheduler node over `StageColdInstall`, assigns each local
+    /// worker its own indexed notifier from `relay(worker_index)` so multi-rank peer processes can
+    /// order per-worker `Discard` completion against subsequent round-(N+1) `ColdAdmitted` frames.
+    pub(crate) fn set_staged_cold_install_indexed(
         &self,
         group: GroupId,
         staged: bool,
-        relay: Option<ColdNotify>,
+        mut relay: impl FnMut(usize) -> Option<ColdNotify>,
     ) -> Result<()> {
         let route = self.group(group)?;
-        for worker in &route.workers {
+        for (index, worker) in route.workers.iter().enumerate() {
             worker.set_staged_cold_install(staged);
             if staged {
-                worker.set_cold_notifier(relay.clone());
+                worker.set_cold_notifier(relay(index));
             }
         }
         Ok(())
@@ -1280,12 +1284,9 @@ impl Route {
         key: Key,
         action: ColdInstallAction,
     ) -> Result<Submission> {
-        let parts: Vec<Submission> = self
-            .group(group)?
-            .install_cold(generation, key, action)?
-            .into_iter()
-            .map(|(_, sub)| sub)
-            .collect();
+        let mut parts = Vec::new();
+        self.group(group)?
+            .install_cold_with(generation, key, action, |_, sub| parts.push(sub))?;
         if parts.is_empty() {
             let (submission, state) =
                 Submission::pending(crate::worker::completion::SubmissionId(generation));
@@ -1296,6 +1297,21 @@ impl Route {
             return Ok(submission);
         }
         joined(parts)
+    }
+
+    /// Like [`Self::install_cold`], but invokes `on_part(participant_index, submission)` for each
+    /// serving rank **while still holding `group`'s sequence lock** so callers can bind completion
+    /// hooks before any subsequent batch can enter any rank's queue.
+    pub(crate) fn install_cold_with(
+        &self,
+        group: GroupId,
+        generation: u64,
+        key: Key,
+        action: ColdInstallAction,
+        on_part: impl FnMut(usize, Submission),
+    ) -> Result<()> {
+        self.group(group)?
+            .install_cold_with(generation, key, action, on_part)
     }
 
     /// The `completed` of `group` as this node knows it: the smallest ended sequence over the
@@ -1372,19 +1388,21 @@ impl Group {
 
     /// Broadcasts `InstallCold` to every serving local worker and remote peer of this group under
     /// `self.next` so every rank activates or discards `(generation, key)` between the exact same
-    /// two batches, returning `(participant_index, submission)` per rank so [`ColdCoordinatorState`]
-    /// can track per-participant `Discard` completion.
-    fn install_cold(
+    /// two batches, invoking `on_part(participant_index, submission)` **while still holding
+    /// `self.next`** so completion hooks are bound strictly before any subsequent batch can enter
+    /// any rank's queue.
+    fn install_cold_with(
         &self,
         generation: u64,
         key: Key,
         action: ColdInstallAction,
-    ) -> Result<Vec<(usize, Submission)>> {
+        mut on_part: impl FnMut(usize, Submission),
+    ) -> Result<()> {
         let group = self.watermark.group();
         let mut order = lock(&self.next);
         order.ensure_healthy(group)?;
 
-        let mut parts = Vec::with_capacity(self.workers.len() + self.remotes.len());
+        let mut enqueued = false;
         let remote_base = self.workers.len();
         for (index, link) in self.remotes.iter().enumerate() {
             match link.send(
@@ -1396,9 +1414,12 @@ impl Group {
                 },
                 None,
             ) {
-                Ok(part) => parts.push((remote_base + index, part)),
+                Ok(part) => {
+                    enqueued = true;
+                    on_part(remote_base + index, part);
+                }
                 Err(error) => {
-                    if !parts.is_empty() {
+                    if enqueued {
                         order.mark_faulted(&error);
                     }
                     return Err(error);
@@ -1410,16 +1431,19 @@ impl Group {
                 continue;
             }
             match worker.install_cold(generation, key.clone(), action) {
-                Ok(part) => parts.push((index, part)),
+                Ok(part) => {
+                    enqueued = true;
+                    on_part(index, part);
+                }
                 Err(error) => {
-                    if !parts.is_empty() {
+                    if enqueued {
                         order.mark_faulted(&error);
                     }
                     return Err(error);
                 }
             }
         }
-        Ok(parts)
+        Ok(())
     }
 
     /// Whether `batch`, passed with `pass`, is host work its rows leave to no rank

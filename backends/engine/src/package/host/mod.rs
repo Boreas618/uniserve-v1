@@ -14,7 +14,7 @@ mod files;
 mod meta;
 mod wire;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +51,89 @@ thread_local! {
     /// open-time `compute::module` / `launch` / `plan` calls without touching gen-0
     /// `SourceScope::sources()`.
     static CACHED_REOPEN_DEPTH: Cell<usize> = const { Cell::new(0) };
+
+    /// Typed side-channel capturing the first transient GPU/storage memory-pressure `ops::Error`
+    /// observed across the Wasm host-import boundary (`Result<_, String>`) inside an active
+    /// [`HostOpsFaultScope`] (`PackageModel::attempt`), covering both the model's [`Runtime`] and
+    /// any nested kernel-package [`Runtime`] invoked during that call.
+    static HOST_OPS_FAULT: RefCell<Option<Option<::ops::Error>>> = const { RefCell::new(None) };
+}
+
+/// RAII frame preserving typed transient memory-pressure [`ops::Error`] values across the
+/// string-typed Wasm ABI boundary. Restores any outer frame unconditionally on normal return or
+/// unwind.
+pub(crate) struct HostOpsFaultScope {
+    previous: Option<Option<::ops::Error>>,
+}
+
+impl HostOpsFaultScope {
+    /// Extracts the typed transient memory-pressure [`ops::Error`] captured inside this scope, if
+    /// any host import failed with CUDA OOM or storage quota pressure.
+    pub(crate) fn take(&mut self) -> Option<::ops::Error> {
+        HOST_OPS_FAULT.with(|slot| slot.borrow_mut().as_mut().and_then(Option::take))
+    }
+}
+
+impl Drop for HostOpsFaultScope {
+    fn drop(&mut self) {
+        HOST_OPS_FAULT.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Enters a [`HostOpsFaultScope`] on the current thread so Wasm host-import errors preserve typed
+/// transient memory pressure without substring matching.
+pub(crate) fn capture_ops_fault() -> HostOpsFaultScope {
+    let previous = HOST_OPS_FAULT.with(|slot| (*slot.borrow_mut()).replace(None));
+    HostOpsFaultScope { previous }
+}
+
+fn stash_transient_ops_error(error: ::ops::Error) {
+    if crate::error::ops_error_is_transient_memory_pressure(&error) {
+        HOST_OPS_FAULT.with(|slot| {
+            if let Some(captured) = slot.borrow_mut().as_mut()
+                && captured.is_none()
+            {
+                *captured = Some(error);
+            }
+        });
+    }
+}
+
+/// Records `error` into the active [`HostOpsFaultScope`] when it carries typed transient memory
+/// pressure, returning its display string for the Wasm host-import ABI.
+pub(crate) fn record_ops_error(error: ::ops::Error) -> String {
+    let message = error.to_string();
+    stash_transient_ops_error(error);
+    message
+}
+
+/// Prefixed variant of [`record_ops_error`] preserving the host-import error message context.
+pub(crate) fn record_ops_error_ctx(prefix: &str, error: ::ops::Error) -> String {
+    let message = format!("{prefix}: {error}");
+    stash_transient_ops_error(error);
+    message
+}
+
+/// Recovers any typed [`ops::Error`] inside `tensor::Error` and records transient memory pressure.
+pub(crate) fn record_tensor_error_ctx(prefix: &str, error: tensor::Error) -> String {
+    let message = format!("{prefix}: {error}");
+    stash_transient_ops_error(::ops::Error::from(error));
+    message
+}
+
+/// Records any typed transient memory-pressure error inside `weights::Error`.
+pub(crate) fn record_weights_error(error: weights::Error) -> String {
+    let message = error.to_string();
+    match error {
+        weights::Error::Ops(ops_error) => stash_transient_ops_error(ops_error),
+        weights::Error::Tensor(tensor_error) => {
+            stash_transient_ops_error(::ops::Error::from(tensor_error));
+        }
+        _ => {}
+    }
+    message
 }
 
 /// RAII guard marking the current thread inside a cached `PackageModel::open_cached_instance`
@@ -497,7 +580,7 @@ pub(super) fn empty_declared(shape: &[usize], dtype: DType) -> Result<Tensor, St
                 .reshape(Shape::from(shape.to_vec()))
                 .map_err(Into::into)
         })
-        .map_err(|error| error.to_string())
+        .map_err(record_ops_error)
 }
 
 /// The element type a checkpoint read of a tensor stored as `stored` delivers when `requested`
@@ -821,10 +904,10 @@ impl Runtime {
         collective: impl FnOnce() -> ::ops::Result<()>,
     ) -> Result<(), String> {
         match self.position(axis)? {
-            None => collective().map_err(|error| error.to_string()),
+            None => collective().map_err(record_ops_error),
             Some(position) => ::ops::collective::along(position, collective)
                 .and_then(|inner| inner)
-                .map_err(|error| error.to_string()),
+                .map_err(record_ops_error),
         }
     }
 
@@ -1079,11 +1162,11 @@ impl Runtime {
             let made = if let Ok(loader) = self.loader() {
                 loader
                     .writable_zeros(&format!("open.tensor.{handle}"), dtype, &Shape::from(shape))
-                    .map_err(|error| error.to_string())?
+                    .map_err(record_weights_error)?
             } else if shape.contains(&0) {
                 empty_declared(&shape, dtype)?
             } else {
-                ::ops::empty(Shape::from(shape), dtype).map_err(|error| error.to_string())?
+                ::ops::empty(Shape::from(shape), dtype).map_err(record_ops_error)?
             };
             self.bind(handles, handle, made)?;
         } else {
@@ -1108,7 +1191,7 @@ impl Runtime {
     }
 
     pub(crate) fn present(device: &tensor::Device) -> Result<Tensor, String> {
-        ::ops::unread(DType::U8, device).map_err(|error| error.to_string())
+        ::ops::unread(DType::U8, device).map_err(record_ops_error)
     }
 
     pub(crate) fn lend(

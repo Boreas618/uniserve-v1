@@ -1718,6 +1718,7 @@ impl PackageModel {
             (state, overwritten),
             record,
             || {
+                let mut ops_fault = host::capture_ops_fault();
                 let computed: Result<Outputs, _> = loaded.registry.call(
                     model_methods::NAME,
                     &self.architecture,
@@ -1732,7 +1733,14 @@ impl PackageModel {
                         NO_WORKSPACE,
                     ),
                 );
-                computed.map_err(refused).and_then(|outputs| {
+                let computed = match computed {
+                    Ok(outputs) => Ok(outputs),
+                    Err(error) => match ops_fault.take() {
+                        Some(captured) => Err(weights::Error::Ops(captured)),
+                        None => Err(refused(error)),
+                    },
+                };
+                computed.and_then(|outputs| {
                     let mut host = lock(&loaded.host);
                     let handles = loaded.registry.objects_mut().handles_mut();
                     let returned = outputs.last_hidden().map(hlse::tensor::Tensor::handle);
