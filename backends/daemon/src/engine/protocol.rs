@@ -53,12 +53,10 @@ pub enum EngineOp {
     /// Reads every process's ring spans ending at or after `since` (ns).
     ReadSpans { since: u64 },
     /// Asks the engine's controllers what a target engine lost once an epoch update's switch
-    /// began makes of the update (`Controller::target_lost`); an engine of a version before
-    /// `TARGET_LOST` is not asked and answers `Rollback`.
+    /// began makes of the update (`Controller::target_lost`).
     ReadTargetLost,
     /// Holds the engine's sanitizer ended while an epoch update prepares (`held`), answered once
-    /// every process of the sanitizer exited, or releases the hold (`wire::HoldSanitizer`). An
-    /// engine of a version before `SANITIZER_HOLDS` is not asked and answers at once.
+    /// its verification run settles, or releases the hold (`wire::HoldSanitizer`).
     HoldSanitizer { held: bool, replay_batches: Vec<u8> },
     /// Gives back or restores the KV cache device storage.
     ResizeCache(wire::CacheChange),
@@ -70,8 +68,8 @@ pub enum EngineOp {
     /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
     /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the ones
     /// the request's listener admits (`engine::client::readable`); `None` for a daemon that holds
-    /// no store, whose handler's fetches fail. `stats_json` carries the exported series with a
-    /// `/metrics` request on a connection whose agreed version is before `proto::METRICS`.
+    /// no store, whose handler's fetches fail. `stats_json` is empty on normal connections (legacy
+    /// test/fallback payload only).
     HandleBytes {
         connection: u64,
         input: Vec<u8>,
@@ -114,7 +112,7 @@ pub enum EngineOp {
     /// Responds to an operation on the job records (`HandledBytes::job`) through the wasm
     /// protocol `Handler` that accepted it, whose state `session` carries: with the records it
     /// concerns and the media whose bytes the daemon writes after the response, or with why the
-    /// daemon refused it. Sent to an engine of version `proto::JOBS` or later.
+    /// daemon refused it.
     FormatJob {
         session: Vec<u8>,
         jobs: Vec<wire::JobRecord>,
@@ -125,7 +123,6 @@ pub enum EngineOp {
     /// update trial context and lifecycle events: with a trial or events
     /// every controller (an update's judgment, an event every controller observes), otherwise
     /// the controllers whose period has elapsed at `now_ns` (nanoseconds since the UNIX epoch).
-    /// An engine of a version before `CONTROLLER_EVENTS` is lent no events.
     TuneControllers {
         options: Vec<u8>,
         trial: Option<Vec<u8>>,
@@ -135,8 +132,7 @@ pub enum EngineOp {
         snapshot_only: bool,
     },
     /// Hands the engine the buckets of the deployment's time series (`wire::Series`, its `id`
-    /// the command's own), which its packages read; sent to an engine of version `SERIES` or
-    /// later.
+    /// the command's own), which its packages read.
     Series(Vec<wire::SeriesMetric>),
     /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
     /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers; `waiter` is

@@ -1574,8 +1574,7 @@ impl Supervisor {
                         (hello.build == proto::BUILD
                             || hello.build == proto::ENGINE_BUILD
                             || hello.build == process.build)
-                            && proto::agree(hello.oldest, hello.newest, window)
-                                .is_ok_and(|v| v >= proto::EPOCH_SLOTS)
+                            && proto::agree(hello.oldest, hello.newest, window).is_ok()
                     });
                     let mut queued_to_dispatch = Vec::new();
                     if let Some(process) = self.processes.get_mut(&process_id)

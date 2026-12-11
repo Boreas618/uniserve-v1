@@ -700,18 +700,6 @@ impl EngineClient {
         self.interface
     }
 
-    /// Whether the engine writes each request's step as one frame ([`proto::STEP_EVENTS`]): an
-    /// engine whose link agreed on an earlier version writes each event as a frame of its own. A
-    /// client made without a hello speaks this build's newest version. The earlier links are the
-    /// window's ([`proto::ENGINE_INTERFACE`]): a daemon that moved to a new image serves on with
-    /// the engines an earlier image started, in the version their hellos agreed. This check and
-    /// the handling it selects leave when the window's oldest version passes
-    /// [`proto::STEP_EVENTS`].
-    fn writes_steps(&self) -> bool {
-        self.interface
-            .is_none_or(|version| version >= proto::STEP_EVENTS)
-    }
-
     /// The client of an engine whose hello stated that it runs build `build`.
     #[must_use]
     pub(super) fn built(mut self, build: &str) -> Self {
@@ -953,7 +941,6 @@ impl EngineClient {
             engine: None,
             events: receiver,
             step: std::collections::VecDeque::new(),
-            stepped: self.writes_steps(),
             shared: Arc::clone(&self.shared),
             consumed: 0,
             reported: 0,
@@ -1090,7 +1077,6 @@ impl EngineClient {
             engine: Some(engine),
             events: receiver,
             step: std::collections::VecDeque::new(),
-            stepped: self.writes_steps(),
             shared: Arc::clone(&self.shared),
             consumed,
             reported: consumed,
@@ -1858,8 +1844,7 @@ fn append_artifact_part(
 }
 
 /// Resolves the local or remote artifact media attached to the frame of `events`, the events of
-/// one request's unit ([`proto::STEP_EVENTS`]; one event on an earlier link), into the frame's
-/// `Artifact` event, and files the events as one unit.
+/// one request's unit, into the frame's `Artifact` event, and files the events as one unit.
 ///
 /// # Errors
 ///
@@ -2272,7 +2257,7 @@ const REPORT_EVERY: u64 = EVENT_WINDOW as u64 / 2;
 ///
 /// The engine sends a request's events in units: the events one scheduler
 /// output produced for it, a decode step's tokens with their scores and a
-/// terminal that follows them ([`proto::STEP_EVENTS`]). The stream hands its
+/// terminal that follows them. The stream hands its
 /// consumer one event at a time ([`Self::recv`]) and says which events came
 /// with the last one it handed out ([`Self::same_step`]), so a consumer
 /// formats each step as it came, never splitting it and never joining two.
@@ -2292,9 +2277,6 @@ pub struct EventStream {
     /// The events of the unit the last received event came with that the consumer has not taken
     /// yet.
     step: std::collections::VecDeque<Event>,
-    /// Whether the engine writes each step of the request as one unit ([`proto::STEP_EVENTS`]);
-    /// an engine of an earlier version writes every event as a unit of its own.
-    stepped: bool,
     /// The engine's connection.
     shared: Arc<Shared>,
     /// Events received, and the count last reported to the engine.
@@ -2372,16 +2354,7 @@ impl EventStream {
 
     /// The next event of the unit the last received event came with, without waiting; `None`
     /// once the unit was taken whole, whatever units arrived after it.
-    ///
-    /// An engine of a version before [`proto::STEP_EVENTS`] states no step: its events are each a
-    /// unit, and the step is, as near as its link tells, the events already received.
     pub fn same_step(&mut self) -> Option<Event> {
-        if self.step.is_empty()
-            && !self.stepped
-            && let Ok(unit) = self.events.try_recv()
-        {
-            self.step = unit.into();
-        }
         let event = self.step.pop_front()?;
         self.observe(&event);
         Some(event)
