@@ -251,7 +251,9 @@ impl Scheduler {
         if need_held {
             self.clear_evict_retries(&held_keys);
         }
+        let request = proto::request::RequestId(list.request());
         self.take(list.listed(blocks, tiered));
+        self.requests.mark_record_dirty(request);
         self.perform();
         relist
     }

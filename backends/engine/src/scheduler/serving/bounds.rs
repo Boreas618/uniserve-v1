@@ -1047,7 +1047,7 @@ impl Scheduler {
 
     /// The owner of every running request the scheduler holds, with its request. A preempted
     /// request holds no place until it resumes, and is none (derived directly from `Serving`).
-    fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
+    pub(super) fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
         let preempted: HashSet<u64> = self.serving.preempted().into_iter().collect();
         self.requests
             .iter()

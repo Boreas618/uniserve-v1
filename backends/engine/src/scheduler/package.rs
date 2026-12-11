@@ -1041,8 +1041,13 @@ impl Scheduler {
             }
             for update in updates {
                 inputs.fields.insert(update.id, update.fields);
-                if let Some(extras) = update.extras {
-                    inputs.extras.entry(update.id).or_insert(extras);
+                match update.extras {
+                    Some(extras) => {
+                        inputs.extras.insert(update.id, extras);
+                    }
+                    None => {
+                        inputs.extras.remove(&update.id);
+                    }
                 }
                 if let Some(home) = update.home {
                     inputs

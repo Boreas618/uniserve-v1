@@ -178,6 +178,13 @@ impl Scheduler {
 
         // 2. Allocator slot-level bound per `(page_bytes, align)` so fragmented slabs never report
         //    phantom capacity that `Allocator::room` cannot actually place.
+        //
+        //    Query each distinct `(page_bytes, align)` in its own `room_readonly` call: inside a
+        //    single `room_readonly` call, multiple rooms on the same `arena` share `Promised` free
+        //    cells serially, so passing `enough: u64::MAX` for multiple page shapes on a shared
+        //    hybrid arena (e.g. KV + GDN/Mamba state) would let the first shape claim every free
+        //    cell and starve later shapes to 0. Joint byte conservation across all shapes is
+        //    already bounded by `joint_byte_blocks` above.
         if size_shapes.is_empty() {
             return joint_byte_blocks;
         }
@@ -186,9 +193,10 @@ impl Scheduler {
             .filter(|&(rw, _)| rw == arena)
             .map(|(_, ro)| ro);
         let free_pool = dual_ro.map_or(0, |ro| self.free_pool_bytes(arena, ro));
-        let mut rooms =
-            Vec::with_capacity(size_shapes.len() * (1 + usize::from(dual_ro.is_some())));
+        let mut slot_blocks = joint_byte_blocks;
+        let mut rooms = Vec::with_capacity(1 + usize::from(dual_ro.is_some()));
         for &(page_bytes, align) in &size_shapes {
+            rooms.clear();
             rooms.push(hlse::allocator::Room {
                 arena,
                 bytes: page_bytes,
@@ -203,18 +211,13 @@ impl Scheduler {
                     enough: u64::MAX,
                 });
             }
-        }
-        let Some(fits) = self.allocator.room_readonly(&rooms) else {
-            return joint_byte_blocks;
-        };
-
-        let stride = 1 + usize::from(dual_ro.is_some());
-        let mut slot_blocks = joint_byte_blocks;
-        for (i, &(page_bytes, align)) in size_shapes.iter().enumerate() {
-            let mut avail = fits[i * stride].after_moves;
+            let Some(fits) = self.allocator.room_readonly(&rooms) else {
+                return joint_byte_blocks;
+            };
+            let mut avail = fits[0].after_moves;
             if dual_ro.is_some() {
                 avail = avail
-                    .saturating_add(fits[i * stride + 1].after_moves)
+                    .saturating_add(fits[1].after_moves)
                     .saturating_add(free_pool / page_bytes.max(1));
             }
             let mut fixed_slots = 0u64;

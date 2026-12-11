@@ -1099,24 +1099,38 @@ impl Scheduler {
     /// the device: a step of several functions launches one batch per function, and a group
     /// holds at most `queue_depth` batches at once.
     pub(super) fn submit_queued(&mut self, index: usize) {
+        self.submit_queued_while(index, |_| true);
+    }
+
+    /// Submits group `index`'s queued batches in FIFO order while fewer than `queue_depth` are on
+    /// the device and `ready(front)` holds for the front batch.
+    pub(super) fn submit_queued_while(
+        &mut self,
+        index: usize,
+        mut ready: impl FnMut(&ScheduleOutput) -> bool,
+    ) {
         loop {
-            let Some(group) = self.groups.get_mut(index) else {
+            let Some(group) = self.groups.get(index) else {
                 return;
             };
             let depth = u32::try_from(group.config.queue_depth.max(1)).unwrap_or(u32::MAX);
             if group.in_flight >= depth {
                 return;
             }
+            let Some(front) = group.queued.front() else {
+                return;
+            };
+            if !ready(front) {
+                return;
+            }
             // A batch reads its rows' earlier positions through the executor's tables. A row
             // whose request waits for a pin's or a clone's answer would read a position the
             // answer has not entered yet. The group's batches wait in order until the answer is
             // read ([`Scheduler::responded`]).
-            let waits = group.queued.front().is_some_and(|batch| {
-                batch.requests.iter().any(|id| {
-                    self.requests
-                        .get(id)
-                        .is_some_and(|entry| entry.binding.admission.unanswered > 0)
-                })
+            let waits = front.requests.iter().any(|id| {
+                self.requests
+                    .get(id)
+                    .is_some_and(|entry| entry.binding.admission.unanswered > 0)
             });
             if waits {
                 return;
@@ -2010,7 +2024,15 @@ impl Scheduler {
                     self.wake_short_imports();
                     self.retry_drain_shrink();
                 }
-                if self.groups.iter().any(|group| group.in_flight > 0) {
+                // Retain un-evicted keys whenever an in-flight batch OR an active copy (tail
+                // clone, host-tier store, or host-tier load) holds source pages in the buffer
+                // pool so `evict_kept()` retries them once that batch or copy's `Finish` lands
+                // rather than permanently leaking pages forgotten by `Serving`.
+                let has_active_hold = self.groups.iter().any(|group| group.in_flight > 0)
+                    || !self.blocks.cloning.is_empty()
+                    || !self.tier.store_copies.is_empty()
+                    || !self.tier.load_copies.is_empty();
+                if has_active_hold {
                     let mut kept_seen: HashSet<
                         storage::Key,
                         crate::scheduler::catalogue::FastBuildHasher,

@@ -1149,23 +1149,27 @@ impl Scheduler {
                 ) => {
                     if *bytes < self.allocator.bytes(*arena) {
                         saw_hold_shrink_progress = true;
+                        stalled_resize_arenas.retain(|&a| a != *arena);
                     } else if !stalled_resize_arenas.contains(arena) {
                         stalled_resize_arenas.push(*arena);
                     }
                 }
                 (None, runtime::Completion::Freed { pages }) if !pages.is_empty() => {
                     saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
                 }
                 (Some(runtime::Request::Evict { .. }), runtime::Completion::Evicted { keys })
                     if !keys.is_empty() =>
                 {
                     saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
                 }
                 (
                     Some(runtime::Request::Detach { .. } | runtime::Request::Release { .. }),
                     runtime::Completion::Done,
                 ) => {
                     saw_hold_shrink_progress = true;
+                    stalled_resize_arenas.clear();
                 }
                 _ => {}
             }
