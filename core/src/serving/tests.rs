@@ -913,6 +913,46 @@ fn a_failed_row_ends_its_request_and_releases_its_positions() {
     assert!(!s.ids.contains_key(&RequestId(1)));
 }
 
+/// A row that completes without generating tokens (such as the final call of a media request)
+/// ends its request cleanly as `End::Completed`, releases its held positions, and forgets it
+/// without emitting `End::Failed` or publishing prefix blocks.
+#[test]
+fn a_completed_row_ends_its_request_without_generating_tokens() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3], 1);
+    let _ = answer_next(&mut s, out, 1);
+
+    // First two calls advance through the prompt without emitting tokens (`behind == true`).
+    for _ in 0..2 {
+        let out = decide(&mut s, &[(RequestId(1), 1)]);
+        let mut out = place(&mut s, out);
+        let launch = launches(&mut out).pop_front().expect("launched");
+        let _ = answer_next(&mut s, out, 1);
+        let out = finish(&mut s, launch, &[&[]]);
+        assert!(told(&out).is_empty());
+        let _ = answer_next(&mut s, out, 1);
+    }
+
+    // Final call ends the request via `RowOutcome::Completed` without committing generated tokens.
+    let out = decide(&mut s, &[(RequestId(1), 1)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("launched");
+    s.take(launch.finished(vec![RowOutcome::Completed]));
+    let out = settled(&mut s);
+
+    assert_eq!(
+        told(&out),
+        vec![(RequestId(1), &Event::End(End::Completed))]
+    );
+    assert!(!contains(&out, |o| matches!(o, Output::Publish(_))));
+    assert!(contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
+    ));
+    assert!(!s.ids.contains_key(&RequestId(1)));
+}
+
 /// A request whose record reaches the length limit is told the tokens of its last step, then
 /// that it ended at the limit.
 #[test]

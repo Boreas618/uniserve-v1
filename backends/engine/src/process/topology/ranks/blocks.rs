@@ -94,39 +94,57 @@ pub(crate) fn stated(
 }
 
 /// Checks the deployment's worker groups against the blocks the model declares: every block a
-/// group states is declared and stated in a partition the block admits, and every function a
-/// declared block computes is computed by a block some group that serves requests runs, since a
-/// request's calls of it run there. A declared block no group runs is a part the deployment
-/// does not serve (a release's other network), whose components no rank reads ([`unread`]).
+/// group states is declared and stated in a partition the block admits, and every group that
+/// serves requests runs blocks covering every function a declared block computes, since a
+/// request's calls all run on its home worker group. A declared block no group runs is a part the
+/// deployment does not serve (a release's other network), whose components no rank reads
+/// ([`unread`]).
 ///
 /// # Errors
 ///
-/// The first block that breaks one of these rules, named with its group.
+/// The first block or serving worker group that breaks one of these rules, named with its group.
 pub(crate) fn check(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<()> {
-    let mut run = Vec::new();
+    let mut serving_groups = 0usize;
     for group in groups {
-        for (name, config) in stated(declared, group)? {
+        let group_blocks = stated(declared, group)?;
+        for (name, config) in &group_blocks {
             let block = declared
                 .iter()
-                .find(|block| block.name == name)
+                .find(|block| block.name == *name)
                 .context("a stated block is declared")?;
-            admits(block, config_degrees(&config)?, &config)
+            admits(block, config_degrees(config)?, config)
                 .with_context(|| format!("block `{name}` of worker group {}", group.id))?;
-            run.push(name);
+        }
+        if !group.role.serves_requests() {
+            continue;
+        }
+        serving_groups += 1;
+        let computed = |function: &str| {
+            declared
+                .iter()
+                .any(|block| group_blocks.contains_key(&block.name) && block.computes(function))
+        };
+        for block in declared {
+            if let Some(function) = block.functions.iter().find(|function| !computed(function)) {
+                bail!(
+                    "worker group {} runs no block that computes `{function}` (the model's block \
+                     `{}` computes it): every serving worker group must cover every function a \
+                     request calls",
+                    group.id,
+                    block.name
+                );
+            }
         }
     }
-    let computed = |function: &str| {
-        declared
-            .iter()
-            .any(|block| run.contains(&block.name) && block.computes(function))
-    };
-    for block in declared {
-        if let Some(function) = block.functions.iter().find(|function| !computed(function)) {
-            bail!(
-                "no worker group runs a block that computes `{function}` (the model's block `{}` \
-                 computes it), which a request calls",
-                block.name
-            );
+    if serving_groups == 0 {
+        for block in declared {
+            if let Some(function) = block.functions.first() {
+                bail!(
+                    "no worker group runs a block that computes `{function}` (the model's block \
+                     `{}` computes it), which a request calls",
+                    block.name
+                );
+            }
         }
     }
     Ok(())
@@ -650,7 +668,7 @@ mod tests {
         let groups = parse(
             r#"
             [[worker_groups]]
-            id = "text"
+            id = "primary"
             copies = 2
             ranks = ["cuda:0-7"]
             queue_depth = 6
@@ -658,11 +676,23 @@ mod tests {
             [worker_groups.blocks.text_encoder]
             tensor_parallel_size = 4
 
+            [worker_groups.blocks.transformer]
+            sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }
+
+            [worker_groups.blocks.video_decoder]
+            distribution = "temporal_units"
+
+            [worker_groups.blocks.audio_decoder]
+            distribution = "temporal_units"
+
             [[worker_groups]]
-            id = "flow"
+            id = "secondary"
             copies = 2
             ranks = ["cuda:0-7"]
             queue_depth = 6
+
+            [worker_groups.blocks.text_encoder]
+            ranks = [0]
 
             [worker_groups.blocks.transformer]
             sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }
@@ -676,7 +706,7 @@ mod tests {
         );
         check(&declared(), &groups).unwrap();
 
-        // `flow-1` is the fourth group, its ranks the deployment's 12 to 15.
+        // `secondary-1` is the fourth group, its ranks the deployment's 12 to 15.
         let kinds = collectives(&declared(), &groups, (3, 1)).unwrap();
         let transformer = kinds
             .iter()
@@ -684,9 +714,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             transformer.collective.groups,
-            vec![vec![8, 9, 10, 11], vec![12, 13, 14, 15]]
+            vec![
+                vec![0, 1, 2, 3],
+                vec![4, 5, 6, 7],
+                vec![8, 9, 10, 11],
+                vec![12, 13, 14, 15],
+            ]
         );
-        assert_eq!(transformer.collective.member, Some((1, 1)));
+        assert_eq!(transformer.collective.member, Some((3, 1)));
         let text = kinds
             .iter()
             .find(|kind| kind.block == "text_encoder")
@@ -700,6 +735,42 @@ mod tests {
             !place(&declared(), &groups[3], 1)
                 .unwrap()
                 .contains_key("text_encoder")
+        );
+    }
+
+    /// Splitting a media model's blocks across separate serving worker groups leaves each group
+    /// unable to serve a full request plan and must be refused at startup.
+    #[test]
+    fn split_groups_that_omit_model_functions_are_refused() {
+        let split = parse(
+            r#"
+            [[worker_groups]]
+            id = "text"
+            ranks = ["cuda:0-3"]
+            queue_depth = 6
+
+            [worker_groups.blocks.text_encoder]
+            tensor_parallel_size = 4
+
+            [[worker_groups]]
+            id = "flow"
+            ranks = ["cuda:0-3"]
+            queue_depth = 6
+
+            [worker_groups.blocks.transformer]
+            sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }
+
+            [worker_groups.blocks.video_decoder]
+            distribution = "temporal_units"
+
+            [worker_groups.blocks.audio_decoder]
+            distribution = "temporal_units"
+            "#,
+        );
+        let err = format!("{:#}", check(&declared(), &split).unwrap_err());
+        assert!(
+            err.contains("worker group text") && err.contains("transformer_call"),
+            "{err}"
         );
     }
 

@@ -56,26 +56,18 @@ pub fn package() -> proto::config::Package {
         .clone()
 }
 
-/// FastH3 in two replicas, one per host: each host's four ranks encode prompts four-way tensor
-/// parallel in its `text` replica and denoise four-way Ulysses parallel in its `flow` replica, so
-/// no request's work crosses the hosts.
+/// FastH3 in two replicas, one per host: each host's four ranks form one `model` copy with a
+/// four-way tensor-parallel text encoder, four-way Ulysses-parallel denoiser, and temporal-unit
+/// video and audio decoders, so no request's work crosses the hosts.
 const FASTH3_ULYSSES4X2_TWO_HOST: &str = r#"
 [[worker_groups]]
-id = "text"
+id = "model"
 copies = 2
 ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
 queue_depth = 6
-mem_fraction_static = 0.26
 
 [worker_groups.blocks.text_encoder]
 tensor_parallel_size = 4
-
-[[worker_groups]]
-id = "flow"
-copies = 2
-ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
-queue_depth = 6
-mem_fraction_static = 0.73
 
 [worker_groups.blocks.transformer]
 sequence_parallel = { kind = "ulysses", ulysses_degree = 4, projection = "exchange" }
@@ -122,8 +114,8 @@ fn parsed(text: &str, engine_host: &str) -> Vec<WorkerGroupConfig> {
 }
 
 /// FastH3 in two replicas, one per host, whose leader is `engine_host`: each host's four ranks
-/// encode prompts four-way tensor parallel in its `text` replica and denoise four-way Ulysses
-/// parallel in its `flow` replica, so no request's work crosses the hosts.
+/// form one `model` copy with a four-way tensor-parallel text encoder, four-way Ulysses-parallel
+/// denoiser, and temporal-unit decoders, so no request's work crosses the hosts.
 pub fn fasth3_ulysses4x2_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(FASTH3_ULYSSES4X2_TWO_HOST, engine_host)
 }

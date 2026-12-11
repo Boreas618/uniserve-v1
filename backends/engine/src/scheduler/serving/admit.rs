@@ -838,10 +838,10 @@ impl Scheduler {
         let prompt = entry.prompt.clone();
         let input = &entry.input;
         let resumed = input.generated_token_ids.len();
-        // Media requests encode their planned calls as prompt positions and end via
-        // `entry.delivery.terminal` on the last call without committing generated tokens; `Serving::arrive`
-        // enforces `stop.max_tokens >= 1` (`S9-040`), so supply `1` for media views while leaving
-        // zero-token token requests rejected.
+        // Media requests encode their planned calls as prompt positions and complete on their
+        // final call via `RowOutcome::Completed` -> `End::Completed` without generating tokens.
+        // `Requests` invariant Q5 requires `stop.max_tokens >= 1`, so media arrivals supply `1`
+        // while zero-token token requests remain refused.
         let max_tokens = if entry.media.is_some() {
             1
         } else {

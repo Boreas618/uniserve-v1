@@ -180,6 +180,22 @@ impl Deployment {
         }
     }
 
+    /// A split-group media deployment where group `A` advertises only `encode` and group `B`
+    /// advertises only `denoise` and `decode_video`: no single group covers a request's full call
+    /// plan, so `Scheduler::media_plan` must refuse media arrivals cleanly.
+    pub(crate) fn media_split() -> Self {
+        Self {
+            groups: vec![
+                (WorkerGroupRole::Model, vec!["encode".to_owned()]),
+                (
+                    WorkerGroupRole::Model,
+                    vec!["denoise".to_owned(), "decode_video".to_owned()],
+                ),
+            ],
+            ..Self::media()
+        }
+    }
+
     /// `count` copies of group [`A`] under the one scheduler, each with the same roles and
     /// functions.
     pub(crate) fn copies(mut self, count: usize) -> Self {

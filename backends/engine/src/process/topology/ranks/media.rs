@@ -32,10 +32,10 @@ use crate::package::processor::{Modules, Processors};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::StepConfig;
 
-/// Every function of the blocks `declared`, in the order they declare them, and how the ranks
-/// of the group whose statement is `stated` compute each: every rank of a model-parallel block,
-/// and a block of units dealt over its ranks. A function belongs to one block; one that two
-/// model-parallel blocks name runs on the ranks of both.
+/// Every function computed by a block `stated` places for this worker group, in the order
+/// `declared` names them, and how the group's ranks compute each: every rank of a model-parallel
+/// block, and a block of units dealt over its ranks. Functions belonging solely to declared blocks
+/// absent from `stated` are omitted so a worker group never advertises unplaced functions.
 fn function_placements(
     declared: &[hlse::model::Block],
     stated: &BTreeMap<String, proto::config::BlockConfig>,
@@ -43,34 +43,31 @@ fn function_placements(
     let mut functions: Vec<String> = Vec::new();
     let mut placements: BTreeMap<String, Placement> = BTreeMap::new();
     for block in declared {
-        let placement =
-            stated
-                .get(&block.name)
-                .map(|config| match (&block.partition, config.distribution) {
-                    (hlse::model::Partition::Units, _) | (_, Some(_)) => Placement::Dealt {
-                        block: block.name.clone(),
-                        ranks: config.ranks.clone(),
-                        per_rank: config.rank_units(),
-                    },
-                    (hlse::model::Partition::Mesh(_), None) => {
-                        let mut ranks = config.ranks.clone();
-                        ranks.sort_unstable();
-                        Placement::Every(ranks)
-                    }
-                });
+        let Some(config) = stated.get(&block.name) else {
+            continue;
+        };
+        let placement = match (&block.partition, config.distribution) {
+            (hlse::model::Partition::Units, _) | (_, Some(_)) => Placement::Dealt {
+                block: block.name.clone(),
+                ranks: config.ranks.clone(),
+                per_rank: config.rank_units(),
+            },
+            (hlse::model::Partition::Mesh(_), None) => {
+                let mut ranks = config.ranks.clone();
+                ranks.sort_unstable();
+                Placement::Every(ranks)
+            }
+        };
         for function in &block.functions {
             if !functions.contains(function) {
                 functions.push(function.clone());
             }
-            let Some(placement) = &placement else {
-                continue;
-            };
             match placements.get_mut(function) {
                 None => {
                     placements.insert(function.clone(), placement.clone());
                 }
                 Some(Placement::Every(held)) => {
-                    if let Placement::Every(ranks) = placement {
+                    if let Placement::Every(ranks) = &placement {
                         held.extend(ranks);
                         held.sort_unstable();
                         held.dedup();
@@ -83,8 +80,8 @@ fn function_placements(
     (functions, placements)
 }
 
-/// Every function of `declared` in declaration order, and the subset that the rank at `position`
-/// computes under `stated`.
+/// Every function placed in the group under `stated` (in declaration order), and the subset that
+/// the rank at `position` computes.
 fn rank_functions(
     declared: &[hlse::model::Block],
     stated: &BTreeMap<String, proto::config::BlockConfig>,
@@ -572,5 +569,47 @@ mod tests {
         assert_eq!(all_1, all_0);
         assert_eq!(computes_0, ["encode_prompt"]);
         assert_eq!(computes_1, ["start", "denoise", "decode_video"]);
+    }
+
+    /// A worker group that states only a subset of the model's declared blocks must advertise
+    /// only the functions of its stated blocks, never functions belonging to unplaced blocks.
+    #[test]
+    fn a_group_advertises_only_the_functions_of_its_stated_blocks() {
+        let declared = vec![
+            hlse::model::Block {
+                name: "text_encoder".to_owned(),
+                components: vec!["text_encoder".to_owned()],
+                functions: vec!["encode_prompt".to_owned()],
+                partition: hlse::model::Partition::Mesh(Vec::new()),
+            },
+            hlse::model::Block {
+                name: "transformer".to_owned(),
+                components: vec!["transformer".to_owned()],
+                functions: vec!["start".to_owned(), "denoise".to_owned()],
+                partition: hlse::model::Partition::Mesh(Vec::new()),
+            },
+            hlse::model::Block {
+                name: "video_decoder".to_owned(),
+                components: vec!["video_decoder".to_owned()],
+                functions: vec!["decode_video".to_owned()],
+                partition: hlse::model::Partition::Units,
+            },
+        ];
+        let mut stated = std::collections::BTreeMap::new();
+        stated.insert(
+            "transformer".to_owned(),
+            proto::config::BlockConfig::parallel(vec![0, 1]),
+        );
+
+        let (group_fns, placements) = super::function_placements(&declared, &stated);
+        assert_eq!(group_fns, ["start", "denoise"]);
+        assert_eq!(
+            placements.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["denoise", "start"]
+        );
+
+        let (all_0, computes_0) = super::rank_functions(&declared, &stated, 0);
+        assert_eq!(all_0, ["start", "denoise"]);
+        assert_eq!(computes_0, ["start", "denoise"]);
     }
 }

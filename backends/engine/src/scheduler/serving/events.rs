@@ -11,6 +11,7 @@ use crate::batch::{BatchOutput, CallStatus, ErrorCode, ScheduleOutput};
 
 use super::super::Scheduler;
 use super::super::entry::Entry;
+use super::super::media::MediaCallOutcome;
 use super::super::types::Error;
 
 /// ScheduleOutput outputs.
@@ -117,7 +118,24 @@ impl Scheduler {
                 let mut faulted = Vec::new();
                 for (row, (call, id)) in output.calls.iter().zip(&batch.requests).enumerate() {
                     if call.status == CallStatus::Ok {
-                        self.media_landed(&batch, row, *id, call);
+                        match self.media_landed(&batch, row, *id, call) {
+                            MediaCallOutcome::Completed => {
+                                outcomes.push(RowOutcome::Completed);
+                                continue;
+                            }
+                            MediaCallOutcome::Failed => {
+                                outcomes.push(RowOutcome::Failed);
+                                continue;
+                            }
+                            MediaCallOutcome::Continue => {
+                                outcomes.push(RowOutcome::Done {
+                                    tokens: Vec::new(),
+                                    named: BTreeMap::new(),
+                                });
+                                continue;
+                            }
+                            MediaCallOutcome::NotMedia => {}
+                        }
                         self.count_speculation(&batch, row, call);
                         if let Some(entry) = self.requests.get_mut(id) {
                             if entry.input.sampling.generated_logprobs_requested() {
@@ -347,7 +365,31 @@ impl Scheduler {
                 terminals.push(error);
                 terminals.push(finished(FinishReason::Error, None, entry));
             }
+            (Some(terminal @ (Event::Rejected { .. } | Event::Migratable { .. })), _) => {
+                terminals.push(terminal);
+            }
+            // Never silently mask `End::Failed` behind a non-error terminal, and always log when
+            // the serving machine fails a request without an already-recorded failure terminal.
+            (unexpected, End::Failed) => {
+                tracing::error!(
+                    request = id.0,
+                    masked_terminal = ?unexpected,
+                    "serving machine ended request with End::Failed without a failure terminal"
+                );
+                terminals.push(Event::Error {
+                    message: "a step of the request failed".to_owned(),
+                });
+                terminals.push(finished(FinishReason::Error, None, entry));
+            }
             (Some(terminal), _) => terminals.push(terminal),
+            (None, End::Completed) => {
+                terminals.push(Event::Finished {
+                    reason: FinishReason::Completed,
+                    stop_reason: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                });
+            }
             (None, End::Stopped | End::Length) => {
                 terminals.push(finished(reason, stop_reason, entry));
             }
@@ -356,12 +398,6 @@ impl Scheduler {
                 None,
                 entry,
             )),
-            (None, End::Failed) => {
-                terminals.push(Event::Error {
-                    message: "a step of the request failed".to_owned(),
-                });
-                terminals.push(finished(FinishReason::Error, None, entry));
-            }
             (None, End::Refused) => terminals.push(Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message: "the serving machine refused the request".to_owned(),
@@ -929,6 +965,203 @@ mod tests {
             submissions[0].1,
             "queued batch overlapping the landing request MUST wait until after output processing \
              and finish_launch so invariant A4 restate sees settled state"
+        );
+    }
+
+    fn test_generation_request(
+        request_id: proto::request::RequestId,
+        prompt_token_ids: Vec<u32>,
+        max_und_tokens: usize,
+    ) -> proto::request::GenerationRequest {
+        proto::request::GenerationRequest {
+            request_id,
+            trace: Default::default(),
+            prompt_token_ids,
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: Default::default(),
+        }
+    }
+
+    /// Regression test: `Scheduler::end(_, End::Failed)` must never silently mask a serving
+    /// machine failure behind a non-error terminal such as `Finished { Completed }`, and
+    /// `End::Completed` emits `Finished { Completed }` cleanly.
+    #[test]
+    fn end_never_masks_failed_behind_completed_and_handles_completed_cleanly() {
+        use super::{End, Entry, Event, FinishReason, RequestId};
+
+        let (mut sched, _pool, _submitted, out_rx) = make_scheduler();
+        let now = sched.clock.now();
+
+        let id_failed = RequestId(41);
+        let mut entry_failed = Entry::new(
+            test_generation_request(id_failed, vec![1, 2], 1),
+            1,
+            now,
+            8,
+            false,
+        );
+        entry_failed.delivery.terminal = Some(Event::Finished {
+            reason: FinishReason::Completed,
+            stop_reason: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        });
+        sched.requests.insert(id_failed, entry_failed);
+        sched.end(id_failed, End::Failed);
+
+        let emitted: Vec<Event> = out_rx
+            .try_iter()
+            .filter_map(|output| match output {
+                crate::scheduler::Output::Events(events) => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(req, event)| (req == id_failed).then_some(event))
+            .collect();
+        assert!(
+            emitted
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. })),
+            "End::Failed must emit Event::Error even if a Completed terminal was set: {emitted:?}"
+        );
+        assert!(
+            matches!(
+                emitted.last(),
+                Some(Event::Finished {
+                    reason: FinishReason::Error,
+                    ..
+                })
+            ),
+            "End::Failed must finish with FinishReason::Error: {emitted:?}"
+        );
+
+        let id_done = RequestId(42);
+        let entry_done = Entry::new(
+            test_generation_request(id_done, vec![1, 2], 0),
+            1,
+            now,
+            8,
+            false,
+        );
+        sched.requests.insert(id_done, entry_done);
+        sched.end(id_done, End::Completed);
+
+        let emitted_done: Vec<Event> = out_rx
+            .try_iter()
+            .filter_map(|output| match output {
+                crate::scheduler::Output::Events(events) => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(req, event)| (req == id_done).then_some(event))
+            .collect();
+        assert!(
+            matches!(
+                emitted_done.as_slice(),
+                [Event::Finished {
+                    reason: FinishReason::Completed,
+                    stop_reason: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                }]
+            ),
+            "End::Completed must emit Finished::Completed cleanly: {emitted_done:?}"
+        );
+    }
+
+    /// Regression test: if the final call of a media request returns `CallStatus::Ok` without a
+    /// `media_output`, `media_landed` must return `MediaCallOutcome::Failed` and record an
+    /// `Event::Error` terminal rather than silently succeeding.
+    #[test]
+    fn final_media_call_without_artifact_fails_explicitly() {
+        use super::{Entry, Event, RequestId};
+        use crate::batch::MediaRow;
+        use crate::scheduler::media::{MediaCallOutcome, MediaWork};
+        use hlse::request::Media;
+
+        let (mut sched, _pool, _submitted, _out_rx) = make_scheduler();
+        let id = RequestId(99);
+        let mut entry = Entry::new(
+            test_generation_request(id, vec![0, 1], 0),
+            1,
+            sched.clock.now(),
+            8,
+            false,
+        );
+        entry.media = Some(Box::new(MediaWork::new(
+            Arc::new(Media::default()),
+            Vec::new(),
+            vec![0, 1],
+        )));
+        sched.requests.insert(id, entry);
+
+        let batch = ScheduleOutput {
+            id: BatchId(77),
+            group: GroupId(0),
+            function: "splice".into(),
+            kernels: 1,
+            schedule: 1,
+            revision: 0,
+            copy_budget: 0,
+            shape: Shape {
+                function: "splice".into(),
+                mode: StepMode::HOST,
+                rows: 1,
+                tokens: 0,
+                extent: BatchExtent::None,
+            },
+            requests: vec![id],
+            columns: Columns::default(),
+            media: vec![MediaRow {
+                request: id,
+                slot: 0,
+                conditioning: Vec::new(),
+                media: Vec::new(),
+                step: 0,
+                steps: 0,
+                seed: 0,
+                width: 0,
+                height: 0,
+                frames: 0,
+                rounds: 0,
+                unit: 0,
+                rank: None,
+                results: Vec::new(),
+                reads: 0,
+                record: Some(Arc::new(Media::default())),
+                call: 1,
+                calls: 2,
+            }],
+            new_slots: Vec::new(),
+        };
+        let call = CallOutput {
+            status: CallStatus::Ok,
+            error_code: None,
+            error_message: None,
+            tokens: Vec::new(),
+            committed: 1,
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            media_output: None,
+        };
+
+        let outcome = sched.media_landed(&batch, 0, id, &call);
+        assert_eq!(outcome, MediaCallOutcome::Failed);
+        let terminal = sched.requests.get(&id).unwrap().delivery.terminal.as_ref();
+        assert!(
+            matches!(
+                terminal,
+                Some(Event::Error { message }) if message.contains("without producing a media artifact")
+            ),
+            "expected descriptive Event::Error terminal, got {terminal:?}"
         );
     }
 }
