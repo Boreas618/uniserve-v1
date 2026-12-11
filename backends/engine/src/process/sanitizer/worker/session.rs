@@ -26,8 +26,8 @@ use super::super::published::{
     kernel_digest_of, options_digest_of, weights_digest_of,
 };
 use super::super::replay::{
-    BatchLimits, CalibratedPlan, ReplayShape, SuiteOutputs, batch_digest, candidate_buckets,
-    select_fitting_batch,
+    BatchLimits, CalibratedPlan, ReplayBatch, ReplayShape, SuiteOutputs, batch_digest,
+    candidate_buckets, select_fitting_batch,
 };
 use super::super::{SanitizerSpec, VerifyOutcome};
 use super::candidate::{
@@ -48,14 +48,20 @@ use super::rank::{
 use super::replay::{ReplayRun, evaluate_candidate_tally, run_replay_suites};
 use super::{Built, Failure, meeting};
 
-/// Sanitizer worker session holding pinned Gen 0 `GoldenRef`, the active real [`CalibratedPlan`],
-/// the matched-sample `B/2 + B/2` [`CalibrationBaseline`], and the configured `memory_limit`
-/// enforced authoritatively by Storage Server `DeviceStorage` (`OutsideBound` + `DeviceBound`).
+/// Sanitizer worker session holding pinned Gen 0 `GoldenRef`, the active real [`CalibratedPlan`]
+/// of the pinned batch, the matched-sample [`CalibrationBaseline`], and the configured
+/// `memory_limit` enforced authoritatively by Storage Server `DeviceStorage` (`OutsideBound` +
+/// `DeviceBound`).
 pub(super) struct Session {
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
     pub(super) memory_limit: u64,
     pub(super) offloaded: bool,
     pub(super) ranks: Vec<GoldenRank>,
+    /// Every real batch the session was started with: the pinned batch is a form of one of them,
+    /// and self-calibration also replays the others that the ranks' memory holds.
+    pub(super) batches: Vec<ReplayBatch>,
+    /// Token budget of the batches one calibration replays (`sanitizer_config.replay_tokens`).
+    pub(super) replay_tokens: usize,
     pub(super) plan: CalibratedPlan,
     pub(super) shape: ReplayShape,
     pub(super) page: u32,
@@ -225,6 +231,8 @@ impl Session {
             memory_limit,
             offloaded,
             ranks,
+            batches: spec.batches.clone(),
+            replay_tokens: spec.replay_tokens,
             plan,
             shape,
             page,
@@ -813,7 +821,7 @@ fn size_and_warm_golden(
             total_tokens = plan.batch.total_tokens(),
             full_steps = plan.full.steps.len(),
             scored_steps = plan.full.scored_step_count(),
-            halves = plan.halves.len(),
+            bisections = plan.bisections.len(),
             poison_total_bytes = poison_layout.total_bytes,
             bystander_guards = poison_layout.bystander_ranges.len(),
             "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"

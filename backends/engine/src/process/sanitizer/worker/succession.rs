@@ -1,22 +1,28 @@
-//! Pinned Gen 0 `GoldenRef` matched-sample `B/2 + B/2` self-calibration, `HSB1` reference
-//! publishing, and cross-epoch succession verification (`Session::succeed`).
+//! Pinned Gen 0 `GoldenRef` matched-sample self-calibration over the session's real batches,
+//! `HSB1` reference publishing, and cross-epoch succession verification (`Session::succeed`).
 
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::runner::Forward;
+use crate::runner::graphs::Profiles;
 
 use super::super::Succession;
 use super::super::group::Peers;
 use super::super::numeric_gate::{
     CalibrationBaseline, GateMetrics, GateTally, Verdict, evaluate_gate,
 };
-use super::super::replay::{StepOutputs, SuiteOutputs, batch_digest, is_verbatim_row_prefix};
+use super::super::replay::{
+    CalibratedPlan, StepOutputs, SuiteOutputs, batch_digest, calibration_batches,
+    is_verbatim_row_prefix,
+};
 use super::Failure;
 use super::memory::settle_nvml_outside;
 use super::replay::{
-    ReplayRun, calibrate_from_halves, merge_calibration_baselines, needs_forced_rerun,
-    project_forced_for_half, project_published_row_prefix, resolve_publish_baseline,
-    run_replay_suites, run_replay_suites_with_forced,
+    ReplayRun, calibrate, merge_calibration_baselines, needs_forced_rerun,
+    project_published_row_prefix, resolve_publish_baseline, run_replay_suites,
+    run_replay_suites_with_forced,
 };
 use super::session::Session;
 
@@ -80,9 +86,9 @@ impl Session {
         }
     }
 
-    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`,
-    /// finite) matching `self.plan.batch`'s digest before publishing an `HSB1` reference, using
-    /// the shared production selector [`resolve_publish_baseline`].
+    /// Ensures `self.calibration` carries a real self-calibration baseline (`rows > 0`, finite)
+    /// matching `self.plan.batch`'s digest before publishing an `HSB1` reference, using the
+    /// shared production selector [`resolve_publish_baseline`].
     pub(super) fn ensure_calibrated_for_publish(
         &mut self,
         peers: &Peers,
@@ -97,9 +103,10 @@ impl Session {
         Ok(())
     }
 
-    /// Publishes pinned Gen 0 `GoldenRef` outputs and a non-empty `B/2 + B/2` self-calibration
-    /// baseline on this host's Storage Server for cross-epoch comparison. Propagates Storage
-    /// Server / I/O errors instead of silently ignoring failed reads or writes.
+    /// Publishes pinned Gen 0 `GoldenRef` outputs and a non-empty self-calibration baseline,
+    /// which states the batches, bisections and rows it was measured on, on this host's Storage
+    /// Server for cross-epoch comparison. Propagates Storage Server / I/O errors instead of
+    /// silently ignoring failed reads or writes.
     pub(super) fn publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
         self.ensure_calibrated_for_publish(peers)?;
         let Some(outputs) = self
@@ -140,10 +147,81 @@ impl Session {
         Ok(())
     }
 
-    /// Lazily runs matched-sample `B/2 + B/2` self-calibration (`eps_nat_max`, `eps_nat_mean`) on
-    /// pinned Gen 0 `GoldenRef` against the `golden_full` outputs computed during [`Session::load`].
+    /// Plans of the real batches this session calibrates beside its pinned batch
+    /// ([`calibration_batches`]), agreed across the session's hosts.
+    ///
+    /// The ranks keep the memory they were opened with for the pinned plan. Another batch joins
+    /// when that memory holds it exactly: its slots and pages lie within the pinned plan's, and
+    /// on every rank the profiled activation region and input values of its buckets reach no
+    /// further than the region the rank holds and the input values the pinned plan's buckets
+    /// take.
+    fn further_calibration_batches(
+        &self,
+        peers: &Peers,
+    ) -> std::result::Result<Vec<CalibratedPlan>, Failure> {
+        // `(profiles, input tensor bytes, held activation region bytes)` of each local rank.
+        let held: Vec<(Profiles, u64, u64)> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                let runner = service::lock(&rank.runner);
+                let graphs = Forward::graphs(&*runner);
+                (
+                    graphs.profiles(),
+                    graphs.inputs_bytes(),
+                    rank.region_bytes as u64,
+                )
+            })
+            .collect();
+        let pinned_buckets = &self.plan.all_buckets;
+
+        let mut further = calibration_batches(
+            &self.batches,
+            &self.plan,
+            &self.shape,
+            self.page,
+            self.replay_tokens,
+            |plan| {
+                held.iter().all(|(profiles, inputs, region_bytes)| {
+                    profiles.region_bytes_for(*inputs, &plan.all_buckets) <= *region_bytes
+                        && profiles.input_peak_for(&plan.all_buckets)
+                            <= profiles.input_peak_for(pinned_buckets)
+                })
+            },
+        );
+
+        // The hosts of a session replay each plan in lockstep, so they calibrate the batches
+        // every host selected alike: the longest common prefix of the hosts' selections.
+        let selected: Vec<[u8; 32]> = further
+            .iter()
+            .map(|plan| batch_digest(&plan.batch))
+            .collect();
+        let agreed = peers.agree(selected, |parts| {
+            let mut hosts = parts.into_iter();
+            let mut common = hosts.next().unwrap_or_default();
+            for host in hosts {
+                let alike = common
+                    .iter()
+                    .zip(&host)
+                    .take_while(|(one, other)| one == other)
+                    .count();
+                common.truncate(alike);
+            }
+            common.len()
+        })?;
+        further.truncate(agreed);
+        Ok(further)
+    }
+
+    /// Lazily runs matched-sample self-calibration (`eps_nat_max`, `eps_nat_mean`) on pinned
+    /// Gen 0 `GoldenRef`: every bisection of the pinned batch against the `golden_full` outputs
+    /// computed during [`Session::load`], and every bisection of each further real batch
+    /// ([`Self::further_calibration_batches`]) against a full pass of that batch. The baseline is
+    /// the maximum and the mean over every scored row of all of them.
+    ///
     /// Reuses this epoch's already-published calibrated baseline when the active batch digest
-    /// matches verbatim; no-op when this session has already calibrated.
+    /// matches verbatim; no-op when this session has already calibrated. Runs on the sanitizer's
+    /// own least-priority streams like every other replay of the session.
     pub(super) fn ensure_calibrated(
         &mut self,
         peers: &Peers,
@@ -157,6 +235,8 @@ impl Session {
             tracing::info!(
                 eps_nat_max = self.calibration.eps_nat_max,
                 eps_nat_mean = self.calibration.eps_nat_mean,
+                batches = self.calibration.batches,
+                bisections = self.calibration.bisections,
                 rows = self.calibration.rows,
                 batch_seq = self.plan.batch.seq,
                 "sanitizer reused published pinned Gen 0 GoldenRef B/2 self-calibration"
@@ -164,33 +244,25 @@ impl Session {
             return Ok(Duration::ZERO);
         }
         let began = Instant::now();
+        let further = self.further_calibration_batches(peers)?;
 
-        // Matched-sample `B/2 + B/2` half-batches (or `T/2 + T/2` split for `B == 1`) on pinned
-        // Gen 0 `GoldenRef`, teacher-forced onto `golden_outputs` so `eps_nat` measures
-        // single-step FP / MoE-routing variance at identical token prefixes.
-        let mut per_rank_halves: Vec<Vec<Option<SuiteOutputs>>> =
-            vec![Vec::with_capacity(self.plan.halves.len()); self.ranks.len()];
-        for (half_idx, half_plan) in self.plan.halves.iter().enumerate() {
+        // The pinned batch's halves are teacher-forced onto each rank's `golden_full` outputs so
+        // `eps_nat` measures single-step FP / MoE-routing variance at identical token prefixes.
+        // The outputs leave the ranks while the ranks replay and return to them whether or not
+        // the replay succeeded.
+        let pinned_full: Vec<Option<SuiteOutputs>> = self
+            .ranks
+            .iter_mut()
+            .map(|rank| rank.golden_outputs.take())
+            .collect();
+        let ranks = &mut self.ranks;
+        let replayed = calibrate(&self.plan, &pinned_full, &further, |plan, forced, phase| {
             peers.check_cancelled()?;
-            let phase = if half_idx == 0 {
-                "golden_half_0"
-            } else {
-                "golden_half_1"
-            };
-            let half_forced: Vec<Option<SuiteOutputs>> = self
-                .ranks
-                .iter()
-                .map(|rank| {
-                    rank.golden_outputs
-                        .as_ref()
-                        .map(|full| project_forced_for_half(&self.plan.full, half_plan, full))
-                })
-                .collect();
             let results = run_replay_suites_with_forced(
-                &mut self.ranks,
+                ranks.as_mut_slice(),
                 None,
-                half_plan,
-                &half_forced,
+                plan,
+                forced,
                 ReplayRun {
                     phase,
                     verify_poison: false,
@@ -204,10 +276,13 @@ impl Session {
                     Failure::poisoned(format!("{error:#}"))
                 }
             })?;
-            for (rank_halves, (outputs, _)) in per_rank_halves.iter_mut().zip(results) {
-                rank_halves.push(outputs);
-            }
+            Ok(results.into_iter().map(|(outputs, _)| outputs).collect())
+        });
+        for (rank, full) in self.ranks.iter_mut().zip(pinned_full) {
+            rank.golden_outputs = full;
         }
+        let tally = replayed?;
+
         for rank in &self.ranks {
             let _ = settle_nvml_outside(
                 rank.client.as_deref(),
@@ -219,12 +294,6 @@ impl Session {
             .map_err(|error| Failure::clean(format!("{error:#}")))?;
         }
 
-        let refs: Vec<Option<&SuiteOutputs>> = self
-            .ranks
-            .iter()
-            .map(|rank| rank.golden_outputs.as_ref())
-            .collect();
-        let tally = calibrate_from_halves(&self.plan, &refs, &per_rank_halves);
         let calibration = peers.agree(tally, |parts| {
             let mut iter = parts.into_iter();
             let mut merged = iter.next().unwrap_or_default();
@@ -240,7 +309,10 @@ impl Session {
         {
             return Err(Failure::poisoned(format!(
                 "GoldenRef B/2 self-calibration produced invalid or incomplete baseline \
-                 (rows={}, non_finite_rows={}, eps_nat_max={}, eps_nat_mean={})",
+                 (batches={}, bisections={}, rows={}, non_finite_rows={}, eps_nat_max={}, \
+                 eps_nat_mean={})",
+                calibration.batches,
+                calibration.bisections,
                 calibration.rows,
                 calibration.non_finite_rows,
                 calibration.eps_nat_max,
@@ -253,7 +325,10 @@ impl Session {
         tracing::info!(
             eps_nat_max = calibration.eps_nat_max,
             eps_nat_mean = calibration.eps_nat_mean,
+            batches = calibration.batches,
+            bisections = calibration.bisections,
             rows = calibration.rows,
+            session_batches = self.batches.len(),
             elapsed_ms = elapsed.as_millis() as u64,
             "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
         );
@@ -261,7 +336,7 @@ impl Session {
     }
 
     /// Compares this epoch against its predecessor epoch's published `GoldenRef` reference on the
-    /// exact same real `ReplayBatch` using matched-sample `B/2` self-calibrated [`evaluate_gate`].
+    /// exact same real `ReplayBatch` using matched-sample self-calibrated [`evaluate_gate`].
     ///
     /// When the checkpoint or weight format changed, reports `Succession::Uncompared` so the new
     /// epoch rebuilds its own Gen 0 `GoldenRef`.
@@ -592,13 +667,13 @@ impl Session {
             })?;
         let tally_ms = tally_began.elapsed().as_millis() as u64;
 
-        // Mathematically equivalent lazy `B/2` self-calibration: on a same-layout successor whose
+        // Mathematically equivalent lazy self-calibration: on a same-layout successor whose
         // logits match predecessor with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`,
-        // `flips == 0`) and all hard gates green, skip the redundant 10-step `B/2` pass and inherit
-        // `pred_cal` when publishing this epoch's `HSB1` reference (preserving the baseline for any
-        // subsequent cross-layout epoch). Whenever any divergence or layout change exists, run full
-        // `B/2` self-calibration on the target and merge `max(prev, target)` without relaxing
-        // `tolerance`.
+        // `flips == 0`) and all hard gates green, skip the redundant calibration replays and
+        // inherit `pred_cal` when publishing this epoch's `HSB1` reference (preserving the
+        // baseline for any subsequent cross-layout epoch). Whenever any divergence or layout
+        // change exists, run self-calibration on the target and merge `max(prev, target)`
+        // without relaxing `tolerance`.
         let exact_zero = merged_tally.is_exact_zero_match(reordered.is_some());
         let (calibration_ms, effective_cal) = if exact_zero {
             if pred_cal.rows > 0 {

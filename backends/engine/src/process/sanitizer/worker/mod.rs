@@ -50,7 +50,7 @@ pub(in crate::process::sanitizer) use self::memory::{
 pub(crate) use self::replay::{ReplaySide, merge_calibration_baselines, run_replay_steps};
 #[cfg(test)]
 pub(in crate::process::sanitizer) use self::replay::{
-    calibrate_from_halves, evaluate_candidate_tally, needs_forced_rerun, project_forced_for_half,
+    calibrate, evaluate_candidate_tally, needs_forced_rerun, project_forced_for_half,
     project_published_row_prefix, resolve_publish_baseline,
 };
 
