@@ -132,6 +132,11 @@ impl Liveness {
         })
     }
 
+    /// Shared epoch cancellation primitive for interrupting startup and rendezvous waits.
+    pub(crate) fn cancel(&self) -> &Arc<CancelSignal> {
+        &self.cancel
+    }
+
     /// Configured bound for waiting on peers during orderly `PeerLinks::close_links`.
     pub(crate) fn close_timeout(&self) -> Duration {
         self.close_timeout
@@ -245,12 +250,14 @@ impl Liveness {
     }
 }
 
-/// Sends `message` on `channel` and flushes it before `deadline` so handshake frames are never
-/// left stranded in the user-space outbox while the caller blocks waiting on another socket.
+/// Sends `message` on `channel` and flushes it before `deadline` (or until `cancel` fires) so
+/// handshake frames are never left stranded in the user-space outbox while the caller blocks
+/// waiting on another socket.
 fn deliver_until<M: service::Message>(
     channel: &mut Connection,
     message: &M,
     deadline: Instant,
+    cancel: Option<&CancelSignal>,
     context: &str,
 ) -> Result<()> {
     channel
@@ -260,16 +267,39 @@ fn deliver_until<M: service::Message>(
         .try_flush()
         .map_err(|error| Error::transport_source(context, error))?
     {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport(format!(
+                "{context}: cancelled while flushing handshake frame"
+            )));
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Error::transport(format!(
                 "{context}: timed out flushing handshake frame"
             )));
         }
-        let mut writable = [service::poll_fd(channel.as_raw_fd(), libc::POLLOUT)];
-        let _ = service::wait_ready(&mut writable, Some(left));
+        let mut sockets = vec![service::poll_fd(channel.as_raw_fd(), libc::POLLOUT)];
+        if let Some(fd) = cancel.and_then(CancelSignal::wake_fd) {
+            sockets.push(service::readable_fd(fd));
+        }
+        let _ = service::wait_ready(&mut sockets, Some(left));
     }
     Ok(())
+}
+
+/// Best-effort notification sent to already-accepted peers when the scheduler node's accept
+/// handshake fails before every peer registered, so waiting peers unwind immediately with the
+/// scheduler node's reason rather than waiting on an ambiguous EOF.
+fn notify_aborted_accept(accepted: &mut [(u32, Connection)], reason: &str) {
+    let frame = ToPeer {
+        id: 0,
+        request: MainProcessRequest::cancel_start(reason),
+    };
+    for (_, channel) in accepted.iter_mut() {
+        let _ = channel.send(&frame);
+        let _ = channel.try_flush();
+        channel.shutdown();
+    }
 }
 
 /// Accepts on `listener` the registrations of `expected` peers, each of the epoch whose scheduler
@@ -278,22 +308,42 @@ fn deliver_until<M: service::Message>(
 /// stays silent holds up none; one that closes or sends no registration is not a peer and is
 /// dropped.
 ///
+/// Observes the active [`EpochContext`](crate::process::control::host::EpochContext)'s
+/// [`CancelSignal`] so shutdown or cancellation interrupts waiting immediately and sends
+/// [`MainProcessRequest::CancelStart`] to any peers that already registered.
+///
 /// # Errors
 ///
-/// When the peers have not all registered within `timeout`, when a registration names another
-/// epoch or another build (the two ends would decode each other's frames into other meanings),
-/// or when two peers register for one rank.
+/// When cancelled, when the peers have not all registered within `timeout`, when a registration
+/// names another epoch or another build (the two ends would decode each other's frames into other
+/// meanings), or when two peers register for one rank.
 pub fn accept(
     listener: &Listener,
     expected: usize,
     engine: u64,
     timeout: Duration,
 ) -> Result<Vec<(u32, Connection)>> {
+    let cancel = crate::process::control::host::current_cancel();
     let deadline = Instant::now() + timeout;
     let mut accepted: Vec<(u32, Connection)> = Vec::with_capacity(expected);
     let mut connecting: Vec<Connection> = Vec::new();
 
+    let abort_with =
+        |accepted: &mut [(u32, Connection)], error: Error| -> Result<Vec<(u32, Connection)>> {
+            notify_aborted_accept(accepted, &error.to_string());
+            Err(error)
+        };
+
     while accepted.len() < expected {
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return abort_with(
+                &mut accepted,
+                Error::transport(
+                    "epoch startup cancelled while awaiting peer engine registrations",
+                ),
+            );
+        }
+
         while let Some(channel) = listener
             .try_accept()
             .map_err(|error| Error::transport_source("accepting a peer engine process", error))?
@@ -318,28 +368,38 @@ pub fn accept(
             let mut channel = connecting.swap_remove(index);
 
             if !registration.accepted_by(engine) {
-                return Err(Error::Invalid(format!(
-                    "rank {} registered for engine {} of build {} with engine {engine} of build {}",
-                    registration.rank,
-                    registration.engine,
-                    registration.version,
-                    proto::ENGINE_BUILD
-                )));
+                return abort_with(
+                    &mut accepted,
+                    Error::Invalid(format!(
+                        "rank {} registered for engine {} of build {} with engine {engine} of \
+                         build {}",
+                        registration.rank,
+                        registration.engine,
+                        registration.version,
+                        proto::ENGINE_BUILD
+                    )),
+                );
             }
             if accepted.iter().any(|(rank, _)| *rank == registration.rank) {
-                return Err(Error::Invalid(format!(
-                    "two peer engine processes registered for rank {}",
-                    registration.rank
-                )));
+                return abort_with(
+                    &mut accepted,
+                    Error::Invalid(format!(
+                        "two peer engine processes registered for rank {}",
+                        registration.rank
+                    )),
+                );
             }
 
             let rank = registration.rank;
-            deliver_until(
+            if let Err(error) = deliver_until(
                 &mut channel,
                 &PeerAccepted { rank },
                 deadline,
+                cancel.as_deref(),
                 "accepting a peer's registration",
-            )?;
+            ) {
+                return abort_with(&mut accepted, error);
+            }
             tracing::info!(rank, "a peer engine process registered");
             accepted.push((rank, channel));
         }
@@ -349,17 +409,21 @@ pub fn accept(
 
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(Error::transport(format!(
-                "{} of the epoch's {expected} peer engine processes registered within {} s",
-                accepted.len(),
-                timeout.as_secs()
-            )));
+            let registered = accepted.len();
+            return abort_with(
+                &mut accepted,
+                Error::transport(format!(
+                    "{registered} of the epoch's {expected} peer engine processes registered within {} s",
+                    timeout.as_secs()
+                )),
+            );
         }
 
         // The listener becomes readable when a peer connects, a connection when its registration
-        // arrives.
+        // arrives, and `cancel` when this epoch shuts down.
         let mut sockets: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd())
             .chain(connecting.iter().map(|channel| channel.as_raw_fd()))
+            .chain(cancel.as_deref().and_then(CancelSignal::wake_fd))
             .map(service::readable_fd)
             .collect();
         let _ = service::wait_ready(&mut sockets, Some(left));
@@ -373,11 +437,20 @@ pub fn accept(
 /// before the epoch's processes started, and registers this process as the one whose ranks start
 /// at `rank`, in the epoch whose scheduler node runs under engine `engine`.
 ///
+/// Observes the active [`EpochContext`](crate::process::control::host::EpochContext)'s
+/// [`CancelSignal`] so shutdown or cancellation interrupts waiting immediately.
+///
 /// # Errors
 ///
-/// When the connection is refused, or the scheduler node does not accept the registration within
-/// `timeout`.
+/// When cancelled, when the connection is refused, or when the scheduler node does not accept the
+/// registration within `timeout`.
 pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Result<Connection> {
+    let cancel = crate::process::control::host::current_cancel();
+    if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+        return Err(Error::transport(
+            "epoch startup cancelled before registering with the scheduler node",
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let endpoint: service::Endpoint = address.parse().map_err(|error| {
         Error::transport_source(
@@ -400,20 +473,40 @@ pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Res
             version: proto::ENGINE_BUILD.to_owned(),
         },
         deadline,
+        cancel.as_deref(),
         "sending this process's registration",
     )?;
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let accepted = channel
-        .recv::<PeerAccepted>(remaining)
-        .map_err(|error| Error::transport_source("awaiting the registration's response", error))?
-        .ok_or_else(|| {
-            Error::transport(format!(
+    let accepted = loop {
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport(
+                "epoch startup cancelled while awaiting registration acceptance",
+            ));
+        }
+        match channel.try_recv::<PeerAccepted>() {
+            Ok(Some(accepted)) => break accepted,
+            Ok(None) => {}
+            Err(error) => {
+                return Err(Error::transport_source(
+                    "awaiting the registration's response",
+                    error,
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::transport(format!(
                 "the scheduler node at {address} did not accept this process's registration \
                  within {} s",
                 timeout.as_secs()
-            ))
-        })?;
+            )));
+        }
+        let mut sockets: Vec<libc::pollfd> = channel.poll_fds().to_vec();
+        if let Some(fd) = cancel.as_deref().and_then(CancelSignal::wake_fd) {
+            sockets.push(service::readable_fd(fd));
+        }
+        let _ = service::wait_ready(&mut sockets, Some(remaining));
+    };
     if accepted.rank != rank {
         return Err(Error::Invalid(format!(
             "the scheduler node accepted rank {} for this process's rank {rank}",
@@ -426,23 +519,59 @@ pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Res
 /// Reads the session the scheduler node relays to this peer ([`Remote::session`]) on `channel`,
 /// its registered connection, before any thread owns it: the number of the frame, which the response
 /// ([`MainProcessResponse::Placed`]) states, the layout the session was opened with, and the buffer
-/// pool's response. The scheduler node relays it once its own ranks loaded; it waits for as long as
-/// the scheduler node keeps the connection.
+/// pool's response.
+///
+/// Simultaneously watches the connection (for [`MainProcessRequest::Session`],
+/// [`MainProcessRequest::CancelStart`], [`MainProcessRequest::Close`], or disconnect) and the
+/// cancellation signal (`cancel` or the active epoch's [`CancelSignal`]), so a leader startup
+/// failure, TCP disconnect, or local `StopEpoch` wakes the peer immediately.
 ///
 /// # Errors
 ///
-/// When the connection fails or closes, or its first frame is not the session.
-pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
+/// When cancelled, when the scheduler node cancels or closes startup, when the connection fails or
+/// disconnects, or when its first frame is not the session.
+pub(crate) fn session(
+    channel: &mut Connection,
+    cancel: Option<&CancelSignal>,
+) -> Result<(u64, Open, Opened)> {
+    let context_cancel = cancel
+        .is_none()
+        .then(crate::process::control::host::current_cancel)
+        .flatten();
+    let cancel = cancel.or(context_cancel.as_deref());
+
     let frame = loop {
-        let received = channel.recv::<ToPeer>(Duration::MAX).map_err(|error| {
-            Error::transport_source("reading the scheduler node's session", error)
-        })?;
-        if let Some(frame) = received {
-            break frame;
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport(
+                "epoch startup cancelled while waiting for the scheduler node's session",
+            ));
         }
+        match channel.try_recv::<ToPeer>() {
+            Ok(Some(frame)) => break frame,
+            Ok(None) => {}
+            Err(error) => {
+                return Err(Error::transport_source(
+                    "the scheduler node disconnected before relaying the session",
+                    error,
+                ));
+            }
+        }
+        let mut sockets: Vec<libc::pollfd> = channel.poll_fds().to_vec();
+        if let Some(fd) = cancel.and_then(CancelSignal::wake_fd) {
+            sockets.push(service::readable_fd(fd));
+        }
+        service::wait_ready(&mut sockets, None).map_err(|error| {
+            Error::transport_source("waiting for the scheduler node's session", error)
+        })?;
     };
     match frame.request {
         MainProcessRequest::Session { open, opened } => Ok((frame.id, *open, *opened)),
+        MainProcessRequest::CancelStart { reason } => Err(Error::transport(format!(
+            "the scheduler node cancelled epoch startup: {reason}"
+        ))),
+        MainProcessRequest::Close => Err(Error::transport(
+            "the scheduler node closed the epoch before relaying the session",
+        )),
         other => Err(Error::transport(format!(
             "the scheduler node's first request after the registration is no session: {other:?}"
         ))),
@@ -728,6 +857,56 @@ impl Remote {
         self.ask(MainProcessRequest::data(operation))
     }
 
+    /// Sends a non-blocking one-way notification frame (such as
+    /// [`MainProcessRequest::CancelPrepare`]) to this peer without waiting for a response; silently
+    /// no-ops if the link is already closed or lost.
+    pub(crate) fn notify(&self, request: MainProcessRequest) {
+        if self.liveness.lost().is_some() {
+            return;
+        }
+        let sent = {
+            let in_flight = lock(&self.in_flight);
+            if in_flight.closed.is_some() {
+                false
+            } else {
+                self.outbox.send(ToPeer { id: 0, request }).is_ok()
+            }
+        };
+        if sent {
+            self.wake.wake();
+        }
+    }
+
+    /// Aborts multi-host epoch startup on this peer: sends [`MainProcessRequest::CancelStart`]
+    /// carrying `reason`, flushes it onto the wire, closes the link immediately without waiting
+    /// for a peer close acknowledgement, and joins the link thread.
+    pub(crate) fn abort_start(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if !self.closing.swap(true, Ordering::AcqRel) {
+            *lock(&self.ending) = Instant::now();
+            {
+                let mut in_flight = lock(&self.in_flight);
+                in_flight.closed.get_or_insert_with(|| reason.clone());
+                let _ = self.outbox.send(ToPeer {
+                    id: 0,
+                    request: MainProcessRequest::cancel_start(reason),
+                });
+            }
+            self.wake.wake();
+        }
+        if let Some(thread) = lock(&self.thread).take()
+            && thread.join().is_err()
+        {
+            tracing::warn!(rank = self.rank, "a peer link's thread panicked");
+        }
+        *lock(&self.reclaim) = ReclaimSink::Pending(Vec::new());
+        {
+            let mut dispatch = lock(&self.cold);
+            dispatch.handlers.clear();
+            dispatch.pending.clear();
+        }
+    }
+
     /// Sends `request`, which is no job of a group, and returns where its response arrives.
     fn ask(&self, request: MainProcessRequest) -> Result<PendingResponse> {
         self.live()?;
@@ -907,10 +1086,23 @@ fn remote_link(
         let mut failed = None;
 
         while let Ok(frame) = queued.try_recv() {
+            let cancel_start = matches!(frame.request, MainProcessRequest::CancelStart { .. });
             let close = matches!(frame.request, MainProcessRequest::Close);
             if !peer_closing && let Err(error) = channel.send(&frame) {
                 failed = Some(format!("sending to rank {rank}'s engine process: {error}"));
                 break;
+            }
+            if cancel_start {
+                if !peer_closing {
+                    let _ = channel.flush();
+                }
+                fail_open(
+                    sinks.in_flight,
+                    "the epoch's scheduler node cancelled startup",
+                );
+                close_ack.set(PeerCloseAck::Lost);
+                channel.shutdown();
+                return;
             }
             if close {
                 // An orderly close: the frame goes out (unless the peer already sent `Closing`),

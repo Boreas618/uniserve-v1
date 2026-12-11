@@ -256,7 +256,9 @@ message State {
   EngineInfo info = 2;
   // Why the engine failed, when it did.
   string error = 3;
-  // Field 5 is left unused here for concurrent startup-stage announcements.
+  // Optional startup stage reported alongside `ENGINE_STATE_STARTING` so the
+  // daemon observes live startup progress while ranks load and warm up.
+  string stage = 5;
   // Structured fault reported when `state == ENGINE_STATE_FAILED`.
   hlse.common.Fault fault = 6;
 }

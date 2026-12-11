@@ -298,6 +298,7 @@ fn undefined_state() -> wire::from_engine::Kind {
         state: 99,
         info: None,
         error: String::new(),
+        stage: String::new(),
         fault: None,
     })
 }
@@ -426,6 +427,7 @@ async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_r
             state: wire::EngineState::Failed as i32,
             info: None,
             error: "a fatal worker error".to_owned(),
+            stage: String::new(),
             fault: None,
         };
         link.deliver(&wire::FromEngine {
@@ -567,6 +569,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
                 stats_period_ms: 1000,
             }),
             error: String::new(),
+            stage: String::new(),
             fault: None,
         })),
     };
@@ -679,6 +682,7 @@ async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with(
             ..wire::EngineInfo::default()
         }),
         error: String::new(),
+        stage: String::new(),
         fault: None,
     };
     link.deliver(&wire::FromEngine {
@@ -1548,6 +1552,7 @@ async fn state_announcement_records_structured_fault_before_publishing_failed_st
         state: wire::EngineState::Failed as i32,
         info: None,
         error: "CUDA_ERROR_ECC_UNCORRECTABLE on device 3".to_owned(),
+        stage: String::new(),
         fault: Some(wire::Fault {
             kind: wire::FaultKind::Device as i32,
             reason: "CUDA_ERROR_ECC_UNCORRECTABLE".to_owned(),
@@ -1604,6 +1609,7 @@ async fn multi_host_peer_fault_surfaces_through_state_watches_and_terminate_reap
                 state: wire::EngineState::Failed as i32,
                 info: None,
                 error: "peer device fault".to_owned(),
+                stage: String::new(),
                 fault: Some(wire::Fault {
                     kind: wire::FaultKind::Device as i32,
                     reason: "peer device fault".to_owned(),

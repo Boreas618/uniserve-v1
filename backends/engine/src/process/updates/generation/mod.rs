@@ -59,7 +59,7 @@ pub(crate) use switch::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::worker::completion::{Status, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -293,6 +293,8 @@ pub(crate) fn kernels(
         Err(error) => {
             if let Some(peer_modules) = peer_modules {
                 peer_modules.finish_early(generation, Err(format!("{error:#}")));
+            } else {
+                binding.cancel_peer_prepare(generation, &format!("{error:#}"));
             }
             return Err(error);
         }
@@ -316,26 +318,36 @@ pub(crate) fn kernels(
         if binding.has_peers() {
             if binding.await_peer_modules(generation)? {
                 let peer_binding = Arc::clone(binding);
-                boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move || {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)
-                }))?;
+                })) {
+                    binding.cancel_peer_prepare(generation, &format!("{error:#}"));
+                    return Err(error);
+                }
             }
             if binding.await_peer_prepare(generation)? {
                 let peer_binding = Arc::clone(binding);
-                boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move || {
                     peer_binding
                         .prepare_peer_workers(generation)
                         .map_err(anyhow::Error::from)
-                }))?;
+                })) {
+                    binding.cancel_peer_prepare(generation, &format!("{error:#}"));
+                    return Err(error);
+                }
             }
         }
         return Ok(None);
     };
     // What the staging loaded for the generation is given back with it when anything after
-    // fails, so a model held for it never outlives its preparation.
+    // fails, so a model held for it never outlives its preparation, and any waiting peers are
+    // cancelled out-of-band immediately on leader failure.
     let given_back = |error: anyhow::Error| {
+        if peer_modules.is_none() {
+            binding.cancel_peer_prepare(generation, &format!("{error:#}"));
+        }
         if let Err(released) = binding.release_models(generation) {
             tracing::warn!(%released, generation, "a generation's models were not given back");
         }
@@ -1440,7 +1452,9 @@ struct StageTable {
 
 #[derive(Default)]
 struct StageTableState {
-    closed: bool,
+    /// Set once the peer link closes or disconnects; stores the close reason so blocked waiters
+    /// wake with actionable context instead of waiting on an unrelated build timeout.
+    closed: Option<String>,
     entries: HashMap<u64, StagedPeer>,
 }
 
@@ -1465,15 +1479,19 @@ enum StagedPeer {
     },
     /// Host staging failed before reaching the boundary.
     Failed(String),
-    /// The generation was discarded or cancelled before the boundary ran.
-    Cancelled,
+    /// The generation was discarded or cancelled (locally or by the scheduler node) before the
+    /// boundary ran.
+    Cancelled(String),
 }
 
 impl StageTable {
     fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
         let mut state = lock(&self.state);
         state.prune_stale(generation);
-        if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
+        if matches!(
+            state.entries.get(&generation),
+            Some(StagedPeer::Cancelled(_))
+        ) {
             return;
         }
         let entry = match result {
@@ -1496,11 +1514,11 @@ impl StageTable {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let mut state = lock(&self.state);
         state.prune_stale(generation);
-        if state.closed {
-            bail!("the peer closed before {phase} generation {generation}");
+        if let Some(reason) = &state.closed {
+            bail!("the peer link closed before {phase} generation {generation}: {reason}");
         }
-        if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
-            bail!("generation {generation} was discarded before {phase}");
+        if let Some(StagedPeer::Cancelled(reason)) = state.entries.get(&generation) {
+            bail!("generation {generation} was cancelled before {phase}: {reason}");
         }
         state.entries.insert(
             generation,
@@ -1525,12 +1543,17 @@ impl StageTable {
             .map_err(|_| anyhow!("generation {generation} was cancelled before {phase}"))?
     }
 
-    fn await_staged(&self, generation: u64, bound: Duration, phase: &str) -> Result<bool> {
-        let deadline = Instant::now() + bound;
+    /// Waits on explicit state transitions (staged ready, peer staging failure, explicit
+    /// cancellation from the scheduler node or local rollback, or peer link close/disconnect)
+    /// without relying on an unrelated build timeout.
+    fn await_staged(&self, generation: u64, phase: &str) -> Result<bool> {
         let mut state = lock(&self.state);
         loop {
-            if state.closed {
-                bail!("the peer closed while waiting for generation {generation}'s {phase}");
+            if let Some(reason) = &state.closed {
+                bail!(
+                    "the peer link closed while waiting for generation {generation}'s {phase}: \
+                     {reason}"
+                );
             }
             match state.entries.get(&generation) {
                 Some(StagedPeer::Ready { load, .. }) => {
@@ -1545,32 +1568,34 @@ impl StageTable {
                     state.entries.remove(&generation);
                     bail!("staging generation {generation}'s {phase} failed: {reason}");
                 }
-                Some(StagedPeer::Cancelled) => {
-                    state.entries.remove(&generation);
-                    bail!("generation {generation} was cancelled while staging its {phase}");
+                Some(StagedPeer::Cancelled(reason)) => {
+                    // Retain the terminal `Cancelled` tombstone (reclaimed by `prune_stale`) so a
+                    // peer prepare thread that arrives in `stage_and_wait` /
+                    // `stage_prepare_and_wait` after `peer-operations` wakes still observes the
+                    // cancellation instead of parking indefinitely in `done_rx.recv()`.
+                    let reason = reason.clone();
+                    bail!(
+                        "generation {generation} was cancelled while staging its {phase}: {reason}"
+                    );
                 }
                 None => {}
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!(
-                    "this process did not stage generation {generation}'s {phase} within {} s",
-                    bound.as_secs()
-                );
-            }
-            let (guard, _) = self
+            state = self
                 .changed
-                .wait_timeout(state, remaining)
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = guard;
         }
     }
 
     fn run(&self, generation: u64, phase: &str) -> Result<()> {
         let entry = {
             let mut state = lock(&self.state);
-            if state.closed {
-                bail!("the peer closed before {phase} generation {generation}");
+            if let Some(reason) = &state.closed {
+                bail!("the peer link closed before {phase} generation {generation}: {reason}");
+            }
+            if let Some(StagedPeer::Cancelled(reason)) = state.entries.get(&generation) {
+                // Keep the `Cancelled` tombstone intact for any late-arriving prepare thread.
+                bail!("generation {generation} was cancelled before {phase}: {reason}");
             }
             state.entries.remove(&generation)
         };
@@ -1579,8 +1604,8 @@ impl StageTable {
             Some(StagedPeer::Failed(reason)) => {
                 bail!("staging generation {generation}'s {phase} failed: {reason}");
             }
-            Some(StagedPeer::Cancelled) => {
-                bail!("generation {generation} was cancelled before {phase}");
+            Some(StagedPeer::Cancelled(_)) => {
+                unreachable!("Cancelled handled before removing entry")
             }
             None => return Ok(()),
         };
@@ -1605,18 +1630,55 @@ impl StageTable {
         }
     }
 
-    fn cancel(&self, generation: u64) {
-        let mut state = lock(&self.state);
-        state.prune_stale(generation);
-        state.entries.insert(generation, StagedPeer::Cancelled);
-        self.changed.notify_all();
+    fn cancel(&self, generation: u64, reason: String) {
+        let parked = {
+            let mut state = lock(&self.state);
+            state.prune_stale(generation);
+            let prev = state
+                .entries
+                .insert(generation, StagedPeer::Cancelled(reason.clone()));
+            self.changed.notify_all();
+            match prev {
+                Some(StagedPeer::Ready {
+                    done: Some(done), ..
+                }) => Some(done),
+                _ => None,
+            }
+        };
+        if let Some(done) = parked {
+            let _ = done.send(Err(anyhow!(
+                "generation {generation} was cancelled: {reason}"
+            )));
+        }
     }
 
-    fn close(&self) {
-        let mut state = lock(&self.state);
-        state.closed = true;
-        state.entries.clear();
-        self.changed.notify_all();
+    fn close(&self, reason: String) {
+        let parked: Vec<(u64, Sender<Result<()>>)> = {
+            let mut state = lock(&self.state);
+            let close_reason = state.closed.get_or_insert(reason).clone();
+            let drained: Vec<_> = state
+                .entries
+                .drain()
+                .filter_map(|(generation, entry)| match entry {
+                    StagedPeer::Ready {
+                        done: Some(done), ..
+                    } => Some((generation, done)),
+                    _ => None,
+                })
+                .collect();
+            self.changed.notify_all();
+            let _ = close_reason;
+            drained
+        };
+        let reason = lock(&self.state)
+            .closed
+            .clone()
+            .unwrap_or_else(|| "peer link closed".to_owned());
+        for (generation, done) in parked {
+            let _ = done.send(Err(anyhow!(
+                "the peer link closed while waiting for generation {generation}: {reason}"
+            )));
+        }
     }
 }
 
@@ -1696,10 +1758,11 @@ impl PeerModules {
         })?
     }
 
-    /// Waits on the peer's operations thread until Phase 1 staging for `generation` completes and
-    /// returns whether `DataOperation::LoadModules` must run inside a boundary.
-    pub(crate) fn await_staged(&self, generation: u64, bound: Duration) -> Result<bool> {
-        self.load.await_staged(generation, bound, "modules")
+    /// Waits on the peer's operations thread until Phase 1 staging for `generation` completes (or
+    /// the generation is cancelled or the peer link closes) and returns whether
+    /// `DataOperation::LoadModules` must run inside a boundary.
+    pub(crate) fn await_staged(&self, generation: u64) -> Result<bool> {
+        self.load.await_staged(generation, "modules")
     }
 
     /// Executes Phase 1 staged CUDA module load for `generation`.
@@ -1707,11 +1770,11 @@ impl PeerModules {
         self.load.run(generation, "loading modules")
     }
 
-    /// Waits on the peer's operations thread until Phase 2 staging for `generation` completes and
-    /// returns whether `DataOperation::PrepareWorkers` must run inside a quiescent boundary.
-    pub(crate) fn await_prepare(&self, generation: u64, bound: Duration) -> Result<bool> {
-        self.prepare
-            .await_staged(generation, bound, "worker preparation")
+    /// Waits on the peer's operations thread until Phase 2 staging for `generation` completes (or
+    /// the generation is cancelled or the peer link closes) and returns whether
+    /// `DataOperation::PrepareWorkers` must run inside a quiescent boundary.
+    pub(crate) fn await_prepare(&self, generation: u64) -> Result<bool> {
+        self.prepare.await_staged(generation, "worker preparation")
     }
 
     /// Executes Phase 2 staged worker preparation (and any combined CUDA module load) for
@@ -1721,17 +1784,19 @@ impl PeerModules {
     }
 
     /// Cancels any pending Phase 1 or Phase 2 staged work for `generation`, waking both the
-    /// preparation thread and the peer operations thread.
-    pub(crate) fn cancel(&self, generation: u64) {
-        self.load.cancel(generation);
-        self.prepare.cancel(generation);
+    /// preparation thread and the peer operations thread with `reason`.
+    pub(crate) fn cancel(&self, generation: u64, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.load.cancel(generation, reason.clone());
+        self.prepare.cancel(generation, reason);
     }
 
-    /// Marks the peer closed, waking any waiting thread across both phases so shutdown never
-    /// blocks.
-    pub(crate) fn close(&self) {
-        self.load.close();
-        self.prepare.close();
+    /// Marks the peer link closed with `reason`, waking any waiting thread across both phases so
+    /// disconnect or shutdown never blocks.
+    pub(crate) fn close(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.load.close(reason.clone());
+        self.prepare.close(reason);
     }
 }
 

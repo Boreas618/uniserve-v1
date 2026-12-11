@@ -340,10 +340,11 @@ fn a_closed_control_connection_is_not_an_engine_exit() {
     );
 }
 
-/// Cold-start (`await_started`), update-target start (`await_starts`), and hot-restart adoption
-/// (`EngineControl::adopt`) must preserve the `SCM_RIGHTS` `service::AtomicPage` descriptors
-/// carried beside the engine's initial `State` frame and deliver `Stats::LivePages` immediately so
-/// real-time `/metrics` counters work from step 1 of epoch 1 without waiting for a later `State`.
+/// Cold-start (`await_started`), update-target join (`EngineControl::join_target`), and
+/// hot-restart adoption (`EngineControl::adopt`) must preserve the `SCM_RIGHTS`
+/// `service::AtomicPage` descriptors carried beside the engine's initial `State` frame and
+/// deliver `Stats::LivePages` immediately so real-time `/metrics` counters work from step 1 of
+/// epoch 1 without waiting for a later `State`.
 #[test]
 fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
     use std::os::unix::net::UnixStream;
@@ -367,6 +368,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
                 stats_period_ms: 1000,
             }),
             error: String::new(),
+            stage: String::new(),
             fault: None,
         })),
     };
@@ -440,36 +442,8 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
     drop(engine_link);
     drop(_client);
 
-    // 2. Update-target start path (`await_starts`): preserves multiple scheduler `AtomicPage` FDs
-    //    even on initial `State(Parked)`.
-    let (d2, e2) = UnixStream::pair().unwrap();
-    let mut r2 = Connection::new(d2).unwrap();
-    let mut e2_link = Connection::new(e2).unwrap();
-    let p0 = AtomicPage::create(live::SLOTS).unwrap();
-    let p1 = AtomicPage::create(live::SLOTS).unwrap();
-    let fds = [p0.descriptor().unwrap(), p1.descriptor().unwrap()];
-    e2_link
-        .send_with(&state_frame(wire::EngineState::Parked, 2), &fds)
-        .unwrap();
-    e2_link.flush().unwrap();
-    let mut readers = [&mut r2];
-    let update_ready = await_starts(&mut readers, &[("localhost".to_owned(), 2)]).unwrap();
-    assert_eq!(update_ready.len(), 1);
-    assert_eq!(update_ready[0].state, EngineState::Parked);
-    assert_eq!(update_ready[0].live_pages.len(), 2);
-    p0.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 11, Ordering::Release);
-    p1.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 22, Ordering::Release);
-    assert_eq!(
-        update_ready[0].live_pages[0].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
-        11
-    );
-    assert_eq!(
-        update_ready[0].live_pages[1].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
-        22
-    );
-
-    // 3. Hot-restart adoption path (`EngineControl::adopt`): preserves the `AtomicPage` FD
-    //    carried beside the attaching engine's `State(Serving)` frame.
+    // 2. Update-target start path (`EngineControl::join_target`): preserves multiple scheduler
+    //    `AtomicPage` FDs even on initial `State(Parked)`.
     let request_sock = dir.path().join("requests.sock");
     let proc_sock = service::Endpoint::unix(dir.path().join("proc2.sock")).to_string();
     let control = EngineControl::new(
@@ -479,9 +453,73 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
         "test".to_owned(),
     )
     .unwrap();
+    let p0 = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    let p1 = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    let p0_sender = Arc::clone(&p0);
+    let p1_sender = Arc::clone(&p1);
+    let endpoint = service::Endpoint::unix(&request_sock);
+    let join_endpoint = endpoint.clone();
+    let join_sender = std::thread::spawn(move || {
+        let mut conn = Connection::connect(&join_endpoint).unwrap();
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 2,
+            abi_identity: String::new(),
+            ..wire::Hello::default()
+        })
+        .unwrap();
+        let welcome: wire::Welcome = conn.recv_next().unwrap();
+        assert!(welcome.refusal.is_none());
+        let fds = [
+            p0_sender.descriptor().unwrap(),
+            p1_sender.descriptor().unwrap(),
+        ];
+        conn.send_with(&state_frame(wire::EngineState::Parked, 2), &fds)
+            .unwrap();
+        conn.flush().unwrap();
+        conn
+    });
+    let (join_pages_tx, join_pages_rx) = std::sync::mpsc::channel();
+    let join_pages_tx = std::sync::Mutex::new(join_pages_tx);
+    let (_abandon, abandoned) = Cancel::new().unwrap();
+    let joined = control
+        .join_target(
+            &[("localhost".to_owned(), 2)],
+            2,
+            Box::new(move |report| {
+                if let Stats::LivePages { pages, .. } = report {
+                    let _ = service::lock(&join_pages_tx).send(pages);
+                }
+            }),
+            &abandoned,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    let _join_conn = join_sender.join().unwrap();
+    assert_eq!(joined.state(), EngineState::Parked);
+    let joined_pages = join_pages_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("update-target join_target must deliver Stats::LivePages");
+    assert_eq!(joined_pages.len(), 2);
+    p0.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 11, Ordering::Release);
+    p1.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 22, Ordering::Release);
+    assert_eq!(
+        joined_pages[0].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        11
+    );
+    assert_eq!(
+        joined_pages[1].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        22
+    );
+    drop(_join_conn);
+    drop(joined);
+
+    // 3. Hot-restart adoption path (`EngineControl::adopt`): preserves the `AtomicPage` FD
+    //    carried beside the attaching engine's `State(Serving)` frame.
     let adopt_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
     let adopt_page_sender = Arc::clone(&adopt_page);
-    let endpoint = service::Endpoint::unix(&request_sock);
     let sender = std::thread::spawn(move || {
         let mut conn = Connection::connect(&endpoint).unwrap();
         conn.deliver(&wire::Hello {
@@ -527,4 +565,159 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
         88
     );
     drop(adopted);
+}
+
+/// Verifies unified `EngineControl::join_target` fail-fast, cancellation, and dial-timeout bounds:
+/// 1. In a 2-host target world `[("host-0", 40), ("host-1", 41)]`, if host-0 dials and reports
+///    `Failed` before host-1 ever dials, `join_target` fails immediately with host-0's reason;
+/// 2. Cancelling `abandoned` while an already-welcomed engine is in `Starting` unblocks
+///    `join_target` immediately without leaking the blocking thread;
+/// 3. An engine that never dials within `progress_bound` fails with a clear dial-timeout error.
+#[test]
+fn join_target_fails_fast_when_first_host_fails_before_second_host_dials_and_on_abandon() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use proto::request::wire::{self, from_engine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let request_sock = dir.path().join("requests.sock");
+    let proc_sock = service::Endpoint::unix(dir.path().join("proc.sock")).to_string();
+    let control = Arc::new(
+        EngineControl::new(
+            &request_sock,
+            proc_sock,
+            "host-0".to_owned(),
+            "test".to_owned(),
+        )
+        .unwrap(),
+    );
+    let endpoint = service::Endpoint::unix(&request_sock);
+
+    // 1. Host-0 fails before host-1 ever dials.
+    let (_abandon1, abandoned1) = Cancel::new().unwrap();
+    let ep1 = endpoint.clone();
+    let host0 = std::thread::spawn(move || {
+        let mut conn = Connection::connect(&ep1).unwrap();
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 40,
+            abi_identity: String::new(),
+            ..wire::Hello::default()
+        })
+        .unwrap();
+        let welcome: wire::Welcome = conn.recv_next().unwrap();
+        assert!(welcome.refusal.is_none());
+        conn.deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "host-0 GPU init failed".to_owned(),
+                stage: String::new(),
+                fault: None,
+            })),
+        })
+        .unwrap();
+    });
+    let (res1_tx, res1_rx) = std::sync::mpsc::channel();
+    let ctrl1 = Arc::clone(&control);
+    let join1 = std::thread::spawn(move || {
+        let res = ctrl1
+            .join_target(
+                &[("host-0".to_owned(), 40), ("host-1".to_owned(), 41)],
+                2,
+                Box::new(|_| {}),
+                &abandoned1,
+                Duration::from_secs(30),
+            )
+            .map(drop);
+        let _ = res1_tx.send(res);
+    });
+    let err1 = res1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("join_target must fail fast when host-0 fails before host-1 dials")
+        .expect_err("host-0 failure must return Err");
+    assert!(
+        format!("{err1:#}").contains("host-0 GPU init failed"),
+        "{err1:#}"
+    );
+    host0.join().unwrap();
+    join1.join().unwrap();
+
+    // 2. Cancelling `abandoned` mid-`Starting` wakes `join_target` immediately.
+    let (abandon2, abandoned2) = Cancel::new().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let ep2 = endpoint.clone();
+    let silent_engine = std::thread::spawn(move || {
+        let mut conn = Connection::connect(&ep2).unwrap();
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 42,
+            abi_identity: String::new(),
+            ..wire::Hello::default()
+        })
+        .unwrap();
+        let welcome: wire::Welcome = conn.recv_next().unwrap();
+        assert!(welcome.refusal.is_none());
+        conn.deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Starting as i32,
+                info: None,
+                error: String::new(),
+                stage: "warming_up".to_owned(),
+                fault: None,
+            })),
+        })
+        .unwrap();
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        drop(conn);
+    });
+    let (res2_tx, res2_rx) = std::sync::mpsc::channel();
+    let ctrl2 = Arc::clone(&control);
+    let join2 = std::thread::spawn(move || {
+        let res = ctrl2
+            .join_target(
+                &[("host-0".to_owned(), 42)],
+                3,
+                Box::new(|_| {}),
+                &abandoned2,
+                Duration::from_secs(30),
+            )
+            .map(drop);
+        let _ = res2_tx.send(res);
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    abandon2.cancel();
+    let err2 = res2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("join_target must wake immediately on abandon during Starting")
+        .expect_err("abandoned join_target must fail");
+    assert!(format!("{err2:#}").contains("abandoned"), "{err2:#}");
+    let _ = release_tx.send(());
+    silent_engine.join().unwrap();
+    join2.join().unwrap();
+
+    // 3. Engine that never dials fails once `progress_bound` passes.
+    let (_abandon3, abandoned3) = Cancel::new().unwrap();
+    let err3 = control
+        .join_target(
+            &[("host-2".to_owned(), 43)],
+            4,
+            Box::new(|_| {}),
+            &abandoned3,
+            Duration::from_millis(120),
+        )
+        .map(drop)
+        .expect_err("missing engine dial must time out");
+    let text3 = format!("{err3:#}");
+    assert!(
+        text3.contains("did not connect") && text3.contains("host-2") && text3.contains("43"),
+        "{text3}"
+    );
 }

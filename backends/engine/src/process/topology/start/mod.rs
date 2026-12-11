@@ -601,6 +601,7 @@ pub(crate) fn start(
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
     (store, egress): (Arc<crate::stats::Store>, Arc<dyn registry::Egress>),
+    progress: crate::process::control::StartProgress,
 ) -> Result<Engine> {
     // Standalone tests calling `start` outside `hlse engine` host enter an isolated `SourceScope`
     // and `StreamScope` here so neither kernel sources nor CUDA streams touch a process-global
@@ -703,6 +704,7 @@ pub(crate) fn start(
 
     // The epoch's other main processes, before any rank loads: the ranks' host group and their
     // communicators span every host, so each process must know the others are there first.
+    progress.stage("meeting_peers");
     let config = &launch.engine_config.parallel;
     let (numbers, _) = group_numbers(&config.worker_groups, config.data_parallel_size.get())?;
     let (meeting, links) = meet(launch)?;
@@ -718,335 +720,357 @@ pub(crate) fn start(
         }
         Links::Registered(channel) => (Vec::new(), Some(channel)),
     };
-
-    // Step 9 + 10 of each rank: stage/compile kernels on the host concurrently with weight
-    // derivation and load them on each device.
-    let backing = if meta {
-        // The ranks are placed on this host's CUDA devices whatever they load onto: a member of
-        // an expert union shapes its exchange for the multiprocessors the driver counts on its
-        // device, as a serving start of the launch does.
-        Backing::Meta {
-            multiprocessors: DeviceId::multiprocessors,
-        }
-    } else {
-        Backing::Serving {
-            storage,
-            compiler: compiler.as_deref(),
-        }
-    };
-    // On single-host non-suspended epoch update targets, start on-demand cross-epoch sanitizer
-    // verification as soon as all local ranks have published target weights (`store.finish()`),
-    // overlapping sanitizer cold launch + verification + orderly teardown with `plan_load +
-    // open_ranks + warm_up`. Cold starts (`beside(launch).is_none()`) never spawn a sanitizer.
-    let suspends =
-        launch.parked() && launch.standby_storage == proto::request::StandbyStorage::Suspended;
-    let early_slot: Arc<Mutex<Option<EarlySanitizer>>> = Arc::new(Mutex::new(None));
-    let on_weights_loaded: Option<Box<dyn FnOnce() + Send>> = if !meta
-        && remotes.is_empty()
-        && upstream.is_none()
-        && !suspends
-        && launch.engine_config.sanitizer.enabled
-        && crate::process::sanitizer::Sanitizer::supported(launch)
-        && let Some(predecessor) = beside(launch)
-    {
-        let slot = Arc::clone(&early_slot);
-        let launch_clone = launch.clone();
-        let storage_clone = storage.clone();
-        Some(Box::new(move || {
-            match EarlySanitizer::spawn(launch_clone, storage_clone, predecessor) {
-                Ok(early) => {
-                    tracing::info!(
-                        predecessor,
-                        "started overlapped epoch-update sanitizer once target weights published"
-                    );
-                    *service::lock(&slot) = Some(early);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        predecessor,
-                        %error,
-                        "spawning overlapped epoch-update sanitizer failed; will run after start"
-                    );
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    let mut ranks = load_ranks_with_hook(
-        model_runner.ranks()?,
-        backing,
-        launch,
-        meeting,
-        on_weights_loaded,
-    )?;
-    let early_sanitizer = service::lock(&early_slot).take();
-
-    // The device slices were built beside the ranks' load; the build the kernels compile for is
-    // the compiler's.
-    let slices = slices
-        .join()
-        .map_err(|_| anyhow::anyhow!("building the packages' device slices panicked"))??;
-    let packages = (
-        &launch.engine_config.builtins,
-        launch.engine_config.package.as_ref(),
-    );
-    let drafter = super::ranks::drafter_identity(
-        launch.engine_config.speculative.num_draft_tokens,
-        launch.engine_config.speculative.drafter(),
-        &launch.engine_config.load.format,
-    )?;
-    let numerics = crate::modules::numerics(packages, &slices, drafter.as_ref());
-    // What the numerics digest (`Numerics::with_drafter`): the device slices, the build the
-    // kernels compile for, and any active separate drafter checkpoint's weights identity. Two
-    // epochs key their blocks alike only where these agree.
-    tracing::info!(
-        numerics = %numerics.0.hex(),
-        builtins_slice = %slices.0,
-        deployment_slice = ?slices.1,
-        drafter = ?drafter.as_ref().map(storage::Key::hex),
-        "the numerics the schedulers bind their blocks' keys to"
-    );
-    let nvtx_ranges = Arc::new(AtomicBool::new(launch.engine_config.profiling.nvtx_ranges));
-    let kernel_records = Arc::new(crate::profiling::kernel_records::KernelRecords::new());
-    if let Some(channel) = upstream {
-        return start_peer(
-            launch,
-            storage,
-            (&model_runner, ranks),
-            (channel, numerics),
-            liveness,
-            (store, egress, nvtx_ranges, kernel_records),
-        );
-    }
-
-    // The session, opened before the ranks map memory: its device KV regions state no segment.
-    // From the response on, the layout states each region numbered as the buffer pool holds it: a
-    // region an earlier epoch named keeps that epoch's numbering. The session is this engine's,
-    // named by its launch generation: a standby opens its own beside the serving engine's, of the
-    // same epoch, and maps the regions both name.
-    let head = StorageClient::connect_head(
-        Path::new(&storage.socket),
-        &launch.deployment,
-        launch.epoch,
-        launch.engine,
-        storage.claim,
-    )?;
-    // An epoch update's target holds the transfer contexts of its own and its predecessor's GPUs
-    // from here, its weights loaded, until its predecessor's storage is retired: they start
-    // while it prepares, not at the switch's first import (`epoch::Transfers`).
-    let transfers = match beside(launch) {
-        Some(predecessor) => epoch::open_transfers(&head, predecessor)?,
-        None => None,
-    };
-    let pairs = head.open(layout(launch, &ranks)?)?;
-    let (open, opened) = head
-        .session()
-        .context("the session with the buffer pool is not open")?;
-
-    // Every rank, here and on every peer, maps the segments the response states and creates the
-    // first ones the warm-up reads, which the head grants once every rank holds them.
-    let responses = remotes
+    let peer_remotes: Vec<Arc<Remote>> = remotes
         .iter()
-        .map(|(_, remote)| Ok((remote.rank(), remote.session(&open, &opened)?)))
-        .collect::<Result<Vec<(u32, PendingResponse)>>>()?;
-    // A region another epoch created segments of is that epoch's, which this one maps: the
-    // engine shares the serving epoch's regions rather than holding its own.
-    let shares_regions = shares_regions(&open, &opened, launch.epoch);
-    // Range markers and the tracing mode of a graph's launch attach to what each rank's `Graphs`
-    // captures and instantiates, so instrument before opening ranks and spawning workers.
-    let (probing, markers) = if !meta {
-        let (probing, markers) =
-            instrument(launch, &model_runner, compiler.as_deref(), &store, &egress)?;
-        (Some(probing), markers)
-    } else {
-        (None, None)
-    };
-    let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
-    let mut created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
-    bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
-
-    let registers = |group: GroupId| head.completed_registers(group, &pairs);
-    let (route, workers) = spawn_with(
-        &mut ranks,
-        (&open, &opened),
-        &registers,
-        remotes.clone(),
-        markers.clone(),
-        Arc::clone(&nvtx_ranges),
-    )?;
-    // Until the engine holds the workers, a failure of the start closes all their queues before
-    // any worker is joined: an expert union's workers end together (`Closing`).
-    let closing = crate::worker::Closing::new(&workers);
-
-    // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
-    // collectives together. Both head and peers derive the exact same foreground warmup profile
-    // from `launch.predecessor`.
-    warm_up(&workers, warmup_profile(launch))?;
-
-    // What every peer's ranks hold, once they are warm: their segments are granted with these
-    // ranks', and where their units lie is stated at this host's buffer pool for them.
-    let mut stated_by_peers = Vec::new();
-    for (rank, response) in responses {
-        let (endpoint, theirs, places, capacities) = placed(rank, &response)?;
-        for (region, segments) in theirs {
-            agree(&mut created, region, segments)?;
-        }
-        for place in places {
-            head.place_remote(
-                &place.region,
-                &place.memory,
-                place.part,
-                (&endpoint, place.layout),
-                &place.runs,
-            )?;
-        }
-        stated_by_peers.extend(capacities);
-    }
-    for (region, segments) in &created {
-        head.grant(region, segments)?;
-    }
-
-    // What fills each share last, settled from the warm processes: the slots a media group
-    // keeps, the segments of each KV region the quotas hold beside the warm processes, each
-    // rank's warm process in its GPU's quota, and what a predecessor's drain freed meanwhile or
-    // a relaunch's quota holds past the memory its lost predecessor left, here and on every
-    // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
-    // before it responded.
-    let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
-    // Join any overlapped epoch-update sanitizer BEFORE `epoch::settle_warm` so:
-    // 1. Orderly userspace teardown (`workers = 0`, `Item::Sanitizer = 0`) finishes before
-    //    `settle_warm` instantiates graphs and grows KV segments (zero `MeasuredWindow` or
-    //    whole-GPU room contention);
-    // 2. A sanitizer error or `NumericGate`/`PoisonPool` refusal fails `start()` before
-    //    `settle_warm`, `Parked`, or `Promote`.
-    let early_sanitized = match early_sanitizer {
-        Some(early) => {
-            let predecessor = early.predecessor;
-            let (sanitizer, outcome) = early.join()?;
-            let succession = outcome.with_context(|| {
-                format!(
-                    "the epoch update target's sanitizer did not judge it against epoch \
-                     {predecessor}"
-                )
-            })?;
-            if let crate::process::sanitizer::Succession::Judged {
-                ref metrics,
-                verdict: crate::process::sanitizer::Verdict::Refused(ref reason),
-                ref reordered,
-            } = succession
-            {
-                bail!(
-                    "{}",
-                    crate::process::updates::format_succession_refusal(
-                        predecessor,
-                        metrics,
-                        reason,
-                        reordered.as_deref(),
-                    )
-                );
-            }
-            sanitizer.begin_settle_warm()?;
-            Some((sanitizer, succession))
-        }
-        None => None,
-    };
-
-    // Every start but a standby settles its memory now, before it reports `Parked`, so its
-    // promotion admits at once: its graphs are instantiated before the KV cache takes the quota
-    // past its fewest segments, its warm processes are reserved, deferred shared predecessor
-    // segments are zero-copy imported, and the rest of the cache is created (`epoch::settle_warm`).
-    // A standby keeps what it maps of its predecessor and settles nothing.
-    let arena = launch
-        .engine_config
-        .kv_cache
-        .arena_bytes
-        .map(NonZeroU64::get);
-    if !standby(launch) {
-        epoch::settle_warm(&head, &binding, arena)?;
-    } else {
-        epoch::sync_mapped_tables(&head, &binding)?;
-    }
-    let relist_predecessor = beside(launch);
-
-    // The always-on counters, once the ranks are warm: every stream a runner computes on is
-    // `device`, and every one the copies of a rank's blocks move on is `copy`. A graph's launch
-    // is one record.
-    let streams: Vec<(&'static str, platform::Stream)> = ranks
-        .iter()
-        .flat_map(|rank| rank.streams.iter().cloned())
+        .map(|(_, remote)| Arc::clone(remote))
         .collect();
-    let counters = if streams.is_empty() {
-        None
-    } else {
-        Counters::start(&streams)
-    };
-    // The kernels' records, which the counters' kernel record carries, once the counters run.
-    kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
+    let result = (|| -> Result<Engine> {
+        progress.stage("loading_ranks");
 
-    let peers = binding.served_by_peers()?;
-    let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
-    served(&mut capacities, (&ranks, &workers), &open)?;
+        // Step 9 + 10 of each rank: stage/compile kernels on the host concurrently with weight
+        // derivation and load them on each device.
+        let backing = if meta {
+            // The ranks are placed on this host's CUDA devices whatever they load onto: a member of
+            // an expert union shapes its exchange for the multiprocessors the driver counts on its
+            // device, as a serving start of the launch does.
+            Backing::Meta {
+                multiprocessors: DeviceId::multiprocessors,
+            }
+        } else {
+            Backing::Serving {
+                storage,
+                compiler: compiler.as_deref(),
+            }
+        };
+        // On single-host non-suspended epoch update targets, start on-demand cross-epoch sanitizer
+        // verification as soon as all local ranks have published target weights (`store.finish()`),
+        // overlapping sanitizer cold launch + verification + orderly teardown with `plan_load +
+        // open_ranks + warm_up`. Cold starts (`beside(launch).is_none()`) never spawn a sanitizer.
+        let suspends =
+            launch.parked() && launch.standby_storage == proto::request::StandbyStorage::Suspended;
+        let early_slot: Arc<Mutex<Option<EarlySanitizer>>> = Arc::new(Mutex::new(None));
+        let on_weights_loaded: Option<Box<dyn FnOnce() + Send>> = if !meta
+            && remotes.is_empty()
+            && upstream.is_none()
+            && !suspends
+            && launch.engine_config.sanitizer.enabled
+            && crate::process::sanitizer::Sanitizer::supported(launch)
+            && let Some(predecessor) = beside(launch)
+        {
+            let slot = Arc::clone(&early_slot);
+            let launch_clone = launch.clone();
+            let storage_clone = storage.clone();
+            Some(Box::new(move || {
+                match EarlySanitizer::spawn(launch_clone, storage_clone, predecessor) {
+                    Ok(early) => {
+                        tracing::info!(
+                            predecessor,
+                            "started overlapped epoch-update sanitizer once target weights published"
+                        );
+                        *service::lock(&slot) = Some(early);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            predecessor,
+                            %error,
+                            "spawning overlapped epoch-update sanitizer failed; will run after start"
+                        );
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        let mut ranks = load_ranks_with_hook(
+            model_runner.ranks()?,
+            backing,
+            launch,
+            meeting,
+            on_weights_loaded,
+        )?;
+        let early_sanitizer = service::lock(&early_slot).take();
 
-    let (open, opened) = head
-        .session()
-        .context("the session with the buffer pool is not open")?;
-    drop(ranks);
+        // The device slices were built beside the ranks' load; the build the kernels compile for is
+        // the compiler's.
+        let slices = slices
+            .join()
+            .map_err(|_| anyhow::anyhow!("building the packages' device slices panicked"))??;
+        let packages = (
+            &launch.engine_config.builtins,
+            launch.engine_config.package.as_ref(),
+        );
+        let drafter = super::ranks::drafter_identity(
+            launch.engine_config.speculative.num_draft_tokens,
+            launch.engine_config.speculative.drafter(),
+            &launch.engine_config.load.format,
+        )?;
+        let numerics = crate::modules::numerics(packages, &slices, drafter.as_ref());
+        // What the numerics digest (`Numerics::with_drafter`): the device slices, the build the
+        // kernels compile for, and any active separate drafter checkpoint's weights identity. Two
+        // epochs key their blocks alike only where these agree.
+        tracing::info!(
+            numerics = %numerics.0.hex(),
+            builtins_slice = %slices.0,
+            deployment_slice = ?slices.1,
+            drafter = ?drafter.as_ref().map(storage::Key::hex),
+            "the numerics the schedulers bind their blocks' keys to"
+        );
+        let nvtx_ranges = Arc::new(AtomicBool::new(launch.engine_config.profiling.nvtx_ranges));
+        let kernel_records = Arc::new(crate::profiling::kernel_records::KernelRecords::new());
+        if let Some(channel) = upstream {
+            return start_peer(
+                launch,
+                storage,
+                (&model_runner, ranks),
+                (channel, numerics),
+                liveness,
+                (store, egress, nvtx_ranges, kernel_records),
+                &progress,
+            );
+        }
 
-    let session: Box<dyn FnOnce() -> Result<()> + Send> = {
-        let head = head.clone();
-        Box::new(move || head.close())
-    };
+        progress.stage("opening_session");
 
-    // The schedulers start over the regions as the buffer pool holds them, and the start resizes
-    // none: each takes the units the session states of it once the engine is promoted
-    // (`epoch::promote`), the KV regions growing into the granted segments and a media group's
-    // regions shrinking to the slots it kept. A target of the serving epoch's layout names the
-    // serving engine's regions, which so keep the serving epoch's sizes while the target prepares
-    // and after an update abandoned before its switch: the target's process then ends unpromoted,
-    // and the Storage Server closes its session once the process has exited.
-    // A lend of this host's schedulers names this host's Storage Server, at which an importing
-    // replica of another host borrows it.
-    let mut lending = launch.clone();
-    lending.engine_config.scheduler.storage = storage.tcp.clone();
-    let (builtins, module) = schedule;
-    let mut engine = Engine::new_with_observability(
-        &lending,
-        &open,
-        &opened,
-        pairs,
-        capacities,
-        (
-            (builtins, module, numerics),
-            Some(Arc::new(model_runner.checkpoint_read()?)),
-        ),
-        |_, groups, inbox| {
-            let groups = WorkerExecutor::new(Arc::clone(&route), groups, inbox)?;
-            Ok(Box::new(groups) as Box<dyn Executor>)
-        },
-        session,
-        (store, egress, probing),
-    )?;
+        // The session, opened before the ranks map memory: its device KV regions state no segment.
+        // From the response on, the layout states each region numbered as the buffer pool holds it: a
+        // region an earlier epoch named keeps that epoch's numbering. The session is this engine's,
+        // named by its launch generation: a standby opens its own beside the serving engine's, of the
+        // same epoch, and maps the regions both name.
+        let head = StorageClient::connect_head(
+            Path::new(&storage.socket),
+            &launch.deployment,
+            launch.epoch,
+            launch.engine,
+            storage.claim,
+        )?;
+        // An epoch update's target holds the transfer contexts of its own and its predecessor's GPUs
+        // from here, its weights loaded, until its predecessor's storage is retired: they start
+        // while it prepares, not at the switch's first import (`epoch::Transfers`).
+        let transfers = match beside(launch) {
+            Some(predecessor) => epoch::open_transfers(&head, predecessor)?,
+            None => None,
+        };
+        let pairs = head.open(layout(launch, &ranks)?)?;
+        let (open, opened) = head
+            .session()
+            .context("the session with the buffer pool is not open")?;
 
-    closing.release();
-    engine.execution.workers = workers;
-    engine.execution.groups = Some(route);
-    engine.execution.binding = binding;
-    engine.execution.head = Some(head);
-    engine.observability.counters = Arc::new(Mutex::new(counters));
-    engine.observability.streams = Arc::new(streams);
-    engine.observability.markers = markers;
-    engine.observability.kernel_records = kernel_records;
-    engine.observability.nvtx_ranges = nvtx_ranges;
-    engine.transition.shares_regions = shares_regions;
-    engine.transition.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
-    engine.transition.transfers = Arc::new(Mutex::new(transfers));
-    engine.transition.early_sanitizer = early_sanitized;
-    if !remotes.is_empty() {
-        engine.peers.liveness = Some(liveness);
+        // Every rank, here and on every peer, maps the segments the response states and creates the
+        // first ones the warm-up reads, which the head grants once every rank holds them.
+        let responses = remotes
+            .iter()
+            .map(|(_, remote)| Ok((remote.rank(), remote.session(&open, &opened)?)))
+            .collect::<Result<Vec<(u32, PendingResponse)>>>()?;
+        // A region another epoch created segments of is that epoch's, which this one maps: the
+        // engine shares the serving epoch's regions rather than holding its own.
+        let shares_regions = shares_regions(&open, &opened, launch.epoch);
+        // Range markers and the tracing mode of a graph's launch attach to what each rank's `Graphs`
+        // captures and instantiates, so instrument before opening ranks and spawning workers.
+        let (probing, markers) = if !meta {
+            let (probing, markers) =
+                instrument(launch, &model_runner, compiler.as_deref(), &store, &egress)?;
+            (Some(probing), markers)
+        } else {
+            (None, None)
+        };
+        let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
+        let mut created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
+        bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
+
+        let registers = |group: GroupId| head.completed_registers(group, &pairs);
+        let (route, workers) = spawn_with(
+            &mut ranks,
+            (&open, &opened),
+            &registers,
+            remotes.clone(),
+            markers.clone(),
+            Arc::clone(&nvtx_ranges),
+        )?;
+        // Until the engine holds the workers, a failure of the start closes all their queues before
+        // any worker is joined: an expert union's workers end together (`Closing`).
+        let closing = crate::worker::Closing::new(&workers);
+
+        // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
+        // collectives together. Both head and peers derive the exact same foreground warmup profile
+        // from `launch.predecessor`.
+        progress.stage("warming_up");
+        warm_up(&workers, warmup_profile(launch))?;
+
+        // What every peer's ranks hold, once they are warm: collect responses concurrently so the
+        // first peer failure or local cancellation aborts startup immediately instead of waiting on
+        // slower peers.
+        let mut stated_by_peers = Vec::new();
+        for (endpoint, theirs, places, capacities) in placed_all(&responses, progress.cancelled())?
+        {
+            for (region, segments) in theirs {
+                agree(&mut created, region, segments)?;
+            }
+            for place in places {
+                head.place_remote(
+                    &place.region,
+                    &place.memory,
+                    place.part,
+                    (&endpoint, place.layout),
+                    &place.runs,
+                )?;
+            }
+            stated_by_peers.extend(capacities);
+        }
+        for (region, segments) in &created {
+            head.grant(region, segments)?;
+        }
+
+        progress.stage("settling_storage");
+
+        // What fills each share last, settled from the warm processes: the slots a media group
+        // keeps, the segments of each KV region the quotas hold beside the warm processes, each
+        // rank's warm process in its GPU's quota, and what a predecessor's drain freed meanwhile or
+        // a relaunch's quota holds past the memory its lost predecessor left, here and on every
+        // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
+        // before it responded.
+        let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
+        // Join any overlapped epoch-update sanitizer BEFORE `epoch::settle_warm` so:
+        // 1. Orderly userspace teardown (`workers = 0`, `Item::Sanitizer = 0`) finishes before
+        //    `settle_warm` instantiates graphs and grows KV segments (zero `MeasuredWindow` or
+        //    whole-GPU room contention);
+        // 2. A sanitizer error or `NumericGate`/`PoisonPool` refusal fails `start()` before
+        //    `settle_warm`, `Parked`, or `Promote`.
+        let early_sanitized = match early_sanitizer {
+            Some(early) => {
+                let predecessor = early.predecessor;
+                let (sanitizer, outcome) = early.join()?;
+                let succession = outcome.with_context(|| {
+                    format!(
+                        "the epoch update target's sanitizer did not judge it against epoch \
+                     {predecessor}"
+                    )
+                })?;
+                if let crate::process::sanitizer::Succession::Judged {
+                    ref metrics,
+                    verdict: crate::process::sanitizer::Verdict::Refused(ref reason),
+                    ref reordered,
+                } = succession
+                {
+                    bail!(
+                        "{}",
+                        crate::process::updates::format_succession_refusal(
+                            predecessor,
+                            metrics,
+                            reason,
+                            reordered.as_deref(),
+                        )
+                    );
+                }
+                sanitizer.begin_settle_warm()?;
+                Some((sanitizer, succession))
+            }
+            None => None,
+        };
+
+        // Every start but a standby settles its memory now, before it reports `Parked`, so its
+        // promotion admits at once: its graphs are instantiated before the KV cache takes the quota
+        // past its fewest segments, its warm processes are reserved, deferred shared predecessor
+        // segments are zero-copy imported, and the rest of the cache is created (`epoch::settle_warm`).
+        // A standby keeps what it maps of its predecessor and settles nothing.
+        let arena = launch
+            .engine_config
+            .kv_cache
+            .arena_bytes
+            .map(NonZeroU64::get);
+        if !standby(launch) {
+            epoch::settle_warm(&head, &binding, arena)?;
+        } else {
+            epoch::sync_mapped_tables(&head, &binding)?;
+        }
+        let relist_predecessor = beside(launch);
+
+        // The always-on counters, once the ranks are warm: every stream a runner computes on is
+        // `device`, and every one the copies of a rank's blocks move on is `copy`. A graph's launch
+        // is one record.
+        let streams: Vec<(&'static str, platform::Stream)> = ranks
+            .iter()
+            .flat_map(|rank| rank.streams.iter().cloned())
+            .collect();
+        let counters = if streams.is_empty() {
+            None
+        } else {
+            Counters::start(&streams)
+        };
+        // The kernels' records, which the counters' kernel record carries, once the counters run.
+        kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
+
+        let peers = binding.served_by_peers()?;
+        let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
+        served(&mut capacities, (&ranks, &workers), &open)?;
+
+        let (open, opened) = head
+            .session()
+            .context("the session with the buffer pool is not open")?;
+        drop(ranks);
+
+        let session: Box<dyn FnOnce() -> Result<()> + Send> = {
+            let head = head.clone();
+            Box::new(move || head.close())
+        };
+
+        // The schedulers start over the regions as the buffer pool holds them, and the start resizes
+        // none: each takes the units the session states of it once the engine is promoted
+        // (`epoch::promote`), the KV regions growing into the granted segments and a media group's
+        // regions shrinking to the slots it kept. A target of the serving epoch's layout names the
+        // serving engine's regions, which so keep the serving epoch's sizes while the target prepares
+        // and after an update abandoned before its switch: the target's process then ends unpromoted,
+        // and the Storage Server closes its session once the process has exited.
+        // A lend of this host's schedulers names this host's Storage Server, at which an importing
+        // replica of another host borrows it.
+        progress.stage("starting_schedulers");
+        let mut lending = launch.clone();
+        lending.engine_config.scheduler.storage = storage.tcp.clone();
+        let (builtins, module) = schedule;
+        let mut engine = Engine::new_with_observability(
+            &lending,
+            &open,
+            &opened,
+            pairs,
+            capacities,
+            (
+                (builtins, module, numerics),
+                Some(Arc::new(model_runner.checkpoint_read()?)),
+            ),
+            |_, groups, inbox| {
+                let groups = WorkerExecutor::new(Arc::clone(&route), groups, inbox)?;
+                Ok(Box::new(groups) as Box<dyn Executor>)
+            },
+            session,
+            (store, egress, probing),
+        )?;
+
+        closing.release();
+        engine.execution.workers = workers;
+        engine.execution.groups = Some(route);
+        engine.execution.binding = binding;
+        engine.execution.head = Some(head);
+        engine.observability.counters = Arc::new(Mutex::new(counters));
+        engine.observability.streams = Arc::new(streams);
+        engine.observability.markers = markers;
+        engine.observability.kernel_records = kernel_records;
+        engine.observability.nvtx_ranges = nvtx_ranges;
+        engine.transition.shares_regions = shares_regions;
+        engine.transition.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
+        engine.transition.transfers = Arc::new(Mutex::new(transfers));
+        engine.transition.early_sanitizer = early_sanitized;
+        if !remotes.is_empty() {
+            engine.peers.liveness = Some(liveness);
+        }
+        engine.peers.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
+        Ok(engine)
+    })();
+    if let Err(error) = &result {
+        let reason = format!("{error:#}");
+        for remote in &peer_remotes {
+            remote.abort_start(reason.clone());
+        }
     }
-    engine.peers.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
-    Ok(engine)
+    result
 }
 
 /// Whether a device region of the session `open` (as the buffer pool responded to it, `opened`)
@@ -1078,33 +1102,66 @@ type Placed = (
     Vec<(GroupId, Capacity)>,
 );
 
-/// The response of the peer whose ranks start at `rank` to the relayed session: its Storage
-/// Server's endpoint, the segments its ranks created, where their units lie, and what they serve.
-/// The peer responds once its ranks are open, bound, spawned and warm; its link fails the wait if
-/// the peer's process exits or its host stops responding meanwhile.
+/// Collects every peer's response to the relayed session concurrently via
+/// [`crossbeam_channel::Select`], also watching `cancelled` so any peer failure, peer disconnect,
+/// or local epoch cancellation fails startup immediately without waiting on remaining peers.
 ///
 /// # Errors
 ///
-/// When the peer fails its start, or its link is lost.
-fn placed(rank: u32, response: &PendingResponse) -> Result<Placed> {
-    let responded = response
-        .recv()
-        .map_err(|_| anyhow::anyhow!("rank {rank}'s main process link ended before it responded"))?
-        .map_err(|reason| {
-            anyhow::anyhow!("rank {rank}'s main process failed to start: {reason}")
-        })?;
-    match responded {
-        MainProcessResponse::Placed {
-            endpoint,
-            created,
-            places,
-            capacities,
-        } => Ok((endpoint, created, places, capacities)),
-        other => bail!(
-            "rank {rank}'s main process responded to the session with {:?}",
-            other.kind()
-        ),
+/// When startup is cancelled, when any peer fails its start, or when a peer link is lost.
+fn placed_all(
+    responses: &[(u32, PendingResponse)],
+    cancelled: &crossbeam_channel::Receiver<()>,
+) -> Result<Vec<Placed>> {
+    if responses.is_empty() {
+        return Ok(Vec::new());
     }
+    let mut results: Vec<Option<Placed>> = (0..responses.len()).map(|_| None).collect();
+    let mut pending: Vec<usize> = (0..responses.len()).collect();
+
+    while !pending.is_empty() {
+        let ready = {
+            let mut select = crossbeam_channel::Select::new();
+            let cancel_idx = select.recv(cancelled);
+            for &idx in &pending {
+                select.recv(&responses[idx].1);
+            }
+            let oper = select.select();
+            if oper.index() == cancel_idx {
+                let _ = oper.recv(cancelled);
+                bail!("epoch startup cancelled while waiting for peer engines to place ranks");
+            }
+            let pos = oper.index() - 1;
+            let idx = pending[pos];
+            let rank = responses[idx].0;
+            let responded = oper
+                .recv(&responses[idx].1)
+                .map_err(|_| {
+                    anyhow::anyhow!("rank {rank}'s main process link ended before it responded")
+                })?
+                .map_err(|reason| {
+                    anyhow::anyhow!("rank {rank}'s main process failed to start: {reason}")
+                })?;
+            let placed = match responded {
+                MainProcessResponse::Placed {
+                    endpoint,
+                    created,
+                    places,
+                    capacities,
+                } => (endpoint, created, places, capacities),
+                other => bail!(
+                    "rank {rank}'s main process responded to the session with {:?}",
+                    other.kind()
+                ),
+            };
+            (pos, idx, placed)
+        };
+        let (pos, idx, placed) = ready;
+        results[idx] = Some(placed);
+        pending.swap_remove(pos);
+    }
+
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// Adds `segments`, those the ranks of another process created of `region`, to `created`, those

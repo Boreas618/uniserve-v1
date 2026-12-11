@@ -601,8 +601,8 @@ fn peer_modules_two_phase_combined_split_error_and_cancel() {
                 }),
             )
         });
-        assert!(!peer.await_staged(2, bound).unwrap());
-        assert!(peer.await_prepare(2, bound).unwrap());
+        assert!(!peer.await_staged(2).unwrap());
+        assert!(peer.await_prepare(2).unwrap());
         assert!(!combined_ran.load(Ordering::SeqCst));
         peer.run_prepare(2).unwrap();
         worker.join().unwrap().unwrap();
@@ -632,11 +632,11 @@ fn peer_modules_two_phase_combined_split_error_and_cancel() {
                 }),
             )
         });
-        assert!(peer.await_staged(3, bound).unwrap());
+        assert!(peer.await_staged(3).unwrap());
         peer.run_load(3).unwrap();
         assert!(phase1_ran.load(Ordering::SeqCst));
         assert!(!phase2_ran.load(Ordering::SeqCst));
-        assert!(peer.await_prepare(3, bound).unwrap());
+        assert!(peer.await_prepare(3).unwrap());
         peer.run_prepare(3).unwrap();
         worker.join().unwrap().unwrap();
     });
@@ -644,14 +644,14 @@ fn peer_modules_two_phase_combined_split_error_and_cancel() {
 
     // 3. Post-Phase-1 failure propagates immediately to `await_prepare`.
     peer.finish_prepare_early(4, Err("off-boundary shape open failed".to_owned()));
-    let err = peer.await_prepare(4, bound).unwrap_err();
+    let err = peer.await_prepare(4).unwrap_err();
     assert!(
         err.to_string().contains("off-boundary shape open failed"),
         "{err:#}"
     );
 
-    // 4. Cancelling generation 5 wakes a parked combined waiter and causes `run_prepare` to fail
-    //    instead of silently succeeding after cancellation.
+    // 4. Cancelling generation 5 wakes a parked combined waiter with the reason and causes
+    //    `run_prepare` to fail instead of silently succeeding after cancellation.
     std::thread::scope(|scope| {
         let p = Arc::clone(&peer);
         let (staged_tx, staged_rx) = crossbeam_channel::bounded(1);
@@ -660,19 +660,20 @@ fn peer_modules_two_phase_combined_split_error_and_cancel() {
             let _ = staged_tx.send(());
             res
         });
-        assert!(!peer.await_staged(5, bound).unwrap());
-        assert!(peer.await_prepare(5, bound).unwrap());
-        peer.cancel(5);
+        assert!(!peer.await_staged(5).unwrap());
+        assert!(peer.await_prepare(5).unwrap());
+        peer.cancel(5, "leader rolled back");
         let _ = staged_rx.recv_timeout(bound);
-        assert!(worker.join().unwrap().is_err());
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("leader rolled back"), "{err:#}");
     });
     assert!(peer.run_prepare(5).is_err());
 
     // 5. Multi-peer broadcast no-op: a peer that finished early without needing Phase 2 returns
     //    `false` from `await_prepare` and treats a subsequent broadcast `run_prepare` as `Ok(())`.
     peer.finish_early(6, Ok(()));
-    assert!(!peer.await_staged(6, bound).unwrap());
-    assert!(!peer.await_prepare(6, bound).unwrap());
+    assert!(!peer.await_staged(6).unwrap());
+    assert!(!peer.await_prepare(6).unwrap());
     peer.run_prepare(6).unwrap();
 }
 
@@ -688,7 +689,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
     use crate::executor::Route;
     use crate::executor::messages::{DataOperation, OperatedReply};
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::executor::upstream::{Operate, Upstream};
+    use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
     use crate::process::topology::binding::{Target, WeightBinding};
 
     let leader = Node::start();
@@ -723,7 +724,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
     let op_modules = Arc::clone(&peer_modules);
     let peer_operate: Operate = Box::new(move |operation| match operation {
         DataOperation::AwaitModules { generation } => op_modules
-            .await_staged(generation, LONG)
+            .await_staged(generation)
             .map(OperatedReply::Bool)
             .map_err(|e| format!("{e:#}")),
         DataOperation::LoadModules { generation } => op_modules
@@ -731,7 +732,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
             .map(|()| OperatedReply::Unit)
             .map_err(|e| format!("{e:#}")),
         DataOperation::AwaitPrepare { generation } => op_modules
-            .await_prepare(generation, LONG)
+            .await_prepare(generation)
             .map(OperatedReply::Bool)
             .map_err(|e| format!("{e:#}")),
         DataOperation::PrepareWorkers { generation } => op_modules
@@ -741,11 +742,21 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
         other => Err(format!("unexpected test data operation: {other:?}")),
     });
 
+    let cancel_modules = Arc::clone(&peer_modules);
+    let close_modules = Arc::clone(&peer_modules);
+    let hooks = PeerCancelHooks {
+        on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+            cancel_modules.cancel(generation, reason);
+        })),
+        on_disconnect: Some(Arc::new(move |reason| {
+            close_modules.close(reason);
+        })),
+    };
     let upstream_thread = std::thread::spawn(move || {
         let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
         let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
         let liveness = Liveness::new(Arc::new(|| {}));
-        Upstream::serve(channel, route, liveness, peer_operate).unwrap()
+        Upstream::serve(channel, route, liveness, peer_operate, hooks).unwrap()
     });
     let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
         .unwrap()
@@ -844,4 +855,385 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
     remote.close();
     upstream.close();
     peer_worker.close_queue();
+}
+
+/// Reproduces `HANDOFF.md:210-217`: when the leader drops the peer link while a peer's prepare
+/// thread is waiting in `PeerModules::stage_combined_and_wait` (or while `peer-operations` is
+/// blocked in `await_staged`), BOTH must wake immediately instead of hanging forever or waiting
+/// on an unrelated 600s build timeout.
+#[test]
+fn peer_disconnect_unblocks_peer_modules_prepare_and_operations_immediately() {
+    use std::time::Duration;
+
+    use crate::executor::Route;
+    use crate::executor::messages::{DataOperation, OperatedReply};
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
+
+    let peer_modules = Arc::new(super::PeerModules::default());
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    let op_modules = Arc::clone(&peer_modules);
+    let peer_operate: Operate = Box::new(move |operation| match operation {
+        DataOperation::AwaitModules { generation } => op_modules
+            .await_staged(generation)
+            .map(OperatedReply::Bool)
+            .map_err(|e| format!("{e:#}")),
+        other => Err(format!("unexpected test op: {other:?}")),
+    });
+    let cancel_modules = Arc::clone(&peer_modules);
+    let close_modules = Arc::clone(&peer_modules);
+    let hooks = PeerCancelHooks {
+        on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+            cancel_modules.cancel(generation, reason);
+        })),
+        on_disconnect: Some(Arc::new(move |reason| {
+            close_modules.close(reason);
+        })),
+    };
+
+    let upstream_thread = std::thread::spawn(move || {
+        let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
+        let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let liveness = Liveness::new(Arc::new(|| {}));
+        Upstream::serve(channel, route, liveness, peer_operate, hooks).unwrap()
+    });
+    let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let remote = Remote::spawn(peer_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let upstream = upstream_thread.join().unwrap();
+
+    // Park a peer preparation thread waiting on leader decision for generation 2.
+    let (staged_tx, staged_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+    let prep_modules = Arc::clone(&peer_modules);
+    let prep_thread = std::thread::spawn(move || {
+        let res = prep_modules.stage_combined_and_wait(2, Box::new(|| Ok(())));
+        let _ = staged_tx.send(res);
+    });
+    // Also park `peer-operations` in `AwaitModules` for generation 3 (which never stages).
+    let _pending_await = remote
+        .operate(DataOperation::AwaitModules { generation: 3 })
+        .unwrap();
+
+    // Drop the leader's link (simulating leader crash/disconnect).
+    drop(remote);
+
+    let prep_result = staged_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("peer prepare waiter must wake immediately on leader disconnect");
+    assert!(prep_result.is_err());
+    prep_thread.join().unwrap();
+
+    let (closed_tx, closed_rx) = crossbeam_channel::bounded::<()>(1);
+    let close_thread = std::thread::spawn(move || {
+        upstream.close();
+        let _ = closed_tx.send(());
+    });
+    closed_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Upstream::close must not hang on peer-operations awaiting modules");
+    close_thread.join().unwrap();
+}
+
+/// Verifies out-of-band `CancelPrepare` delivery and multi-peer fail-fast cancellation across
+/// real `WeightBinding` + `Remote` + `Upstream` TCP links:
+/// 1. `WeightBinding::cancel_peer_prepare` unblocks both a peer's parked prepare thread AND its
+///    blocked `peer-operations` thread carrying the leader's exact reason;
+/// 2. In a 2-peer world where peer 1 fails `AwaitModules` while peer 2 has not staged yet,
+///    `WeightBinding::await_peer_modules` fails fast on peer 1's error AND broadcasts
+///    `CancelPrepare` so peer 2's blocked `await_staged` and subsequent `stage_combined_and_wait`
+///    both wake immediately with the error.
+#[test]
+fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
+    use std::time::Duration;
+
+    use crate::executor::Route;
+    use crate::executor::messages::{DataOperation, OperatedReply};
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    let spawn_peer = |peer_rank: u32| {
+        let peer_modules = Arc::new(super::PeerModules::default());
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+
+        let op_modules = Arc::clone(&peer_modules);
+        let peer_operate: Operate = Box::new(move |operation| match operation {
+            DataOperation::AwaitModules { generation } => op_modules
+                .await_staged(generation)
+                .map(OperatedReply::Bool)
+                .map_err(|e| format!("{e:#}")),
+            DataOperation::AwaitPrepare { generation } => op_modules
+                .await_prepare(generation)
+                .map(OperatedReply::Bool)
+                .map_err(|e| format!("{e:#}")),
+            other => Err(format!("unexpected test op: {other:?}")),
+        });
+        let cancel_modules = Arc::clone(&peer_modules);
+        let close_modules = Arc::clone(&peer_modules);
+        let hooks = PeerCancelHooks {
+            on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+                cancel_modules.cancel(generation, reason);
+            })),
+            on_disconnect: Some(Arc::new(move |reason| {
+                close_modules.close(reason);
+            })),
+        };
+        let upstream_thread = std::thread::spawn(move || {
+            let channel = register(&address, peer_rank, 1, Duration::from_secs(5)).unwrap();
+            let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+            let liveness = Liveness::new(Arc::new(|| {}));
+            Upstream::serve(channel, route, liveness, peer_operate, hooks).unwrap()
+        });
+        let (accepted_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(accepted_rank, peer_rank);
+        let remote = Remote::spawn(accepted_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let upstream = upstream_thread.join().unwrap();
+        (peer_modules, remote, upstream)
+    };
+
+    let (peer1_modules, remote1, upstream1) = spawn_peer(1);
+    let (peer2_modules, remote2, upstream2) = spawn_peer(2);
+
+    let config = testkit::serving::launch().engine_config;
+    let leader_binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![
+            (vec![crate::executor::tests::GROUP], Arc::clone(&remote1)),
+            (vec![crate::executor::tests::GROUP], Arc::clone(&remote2)),
+        ],
+    ));
+
+    // 1. Out-of-band `cancel_peer_prepare`: park peer 1's prepare thread on gen 2 AND park
+    //    peer 1's `peer-operations` thread in `AwaitModules` on gen 3.
+    let (prep_tx, prep_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+    let p1 = Arc::clone(&peer1_modules);
+    let prep_thread = std::thread::spawn(move || {
+        let _ = prep_tx.send(p1.stage_combined_and_wait(2, Box::new(|| Ok(()))));
+    });
+    assert!(!peer1_modules.await_staged(2).unwrap());
+    let pending_op = remote1
+        .operate(DataOperation::AwaitModules { generation: 3 })
+        .unwrap();
+
+    leader_binding.cancel_peer_prepare(2, "leader rank 0 kernel compile failed");
+    leader_binding.cancel_peer_prepare(3, "leader prepare aborted");
+
+    let prep_err = prep_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer 1 prepare thread must wake on CancelPrepare")
+        .expect_err("cancelled prepare must return Err");
+    assert!(
+        format!("{prep_err:#}").contains("leader rank 0 kernel compile failed"),
+        "{prep_err:#}"
+    );
+    prep_thread.join().unwrap();
+
+    let op_reply = pending_op
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer 1 blocked peer-operations must wake out-of-band on CancelPrepare");
+    let op_err = op_reply.expect_err("cancelled AwaitModules must fail");
+    assert!(
+        op_err.contains("leader prepare aborted"),
+        "expected leader cancel reason, got: {op_err}"
+    );
+
+    // 2. Multi-peer fail-fast: peer 1 fails generation 4 immediately while peer 2 has not staged
+    //    generation 4 yet (so peer 2's `peer-operations` blocks inside `await_staged(4)`).
+    peer1_modules.finish_early(4, Err("peer 1 CUDA compile error".to_owned()));
+    let (fail_fast_tx, fail_fast_rx) = crossbeam_channel::bounded(1);
+    let binding_bg = Arc::clone(&leader_binding);
+    let await_thread = std::thread::spawn(move || {
+        let _ = fail_fast_tx.send(binding_bg.await_peer_modules(4));
+    });
+    let err = fail_fast_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_peer_modules must fail fast without waiting on silent peer 2")
+        .expect_err("peer 1 error must fail await_peer_modules");
+    assert!(
+        format!("{err:#}").contains("peer 1 CUDA compile error"),
+        "{err:#}"
+    );
+    await_thread.join().unwrap();
+
+    // Synchronize via a solicited round-trip on generation 7 so we know `CancelPrepare(4)` has
+    // arrived on peer 2 AND peer 2's single-threaded `peer-operations` has already woken from
+    // `await_staged(4)` before the late staging calls run.
+    peer1_modules.finish_early(7, Ok(()));
+    peer2_modules.finish_early(7, Ok(()));
+    assert!(!leader_binding.await_peer_modules(7).unwrap());
+
+    // Peer 2 must also have received the out-of-band `CancelPrepare(4)` so BOTH Phase 1
+    // (`stage_and_wait`, even after `peer-operations` already woke from `await_staged(4)`) and
+    // Phase 2 (`stage_combined_and_wait`) fail immediately with the propagated reason.
+    let late_phase1 = peer2_modules
+        .stage_and_wait(4, Box::new(|| Ok(())))
+        .expect_err("peer 2 Phase 1 must reject cancelled generation 4 after await_staged woke");
+    assert!(
+        format!("{late_phase1:#}").contains("peer 1 CUDA compile error"),
+        "{late_phase1:#}"
+    );
+    let late_peer2 = peer2_modules
+        .stage_combined_and_wait(4, Box::new(|| Ok(())))
+        .expect_err("peer 2 Phase 2 must reject cancelled generation 4");
+    assert!(
+        format!("{late_peer2:#}").contains("peer 1 CUDA compile error"),
+        "{late_peer2:#}"
+    );
+
+    // 3. Symmetric Phase 2 fail-fast (`await_peer_prepare`): peer 1 fails Phase 2 on gen 5 while
+    //    peer 2's `peer-operations` blocks inside `await_prepare(5)`; once `CancelPrepare(5)`
+    //    wakes peer 2's `await_prepare(5)`, late `stage_combined_and_wait(5)` and
+    //    `stage_prepare_and_wait(5)` must both fail immediately without blocking.
+    peer1_modules.finish_prepare_early(5, Err("peer 1 graph prepare failed".to_owned()));
+    let (prep_fail_tx, prep_fail_rx) = crossbeam_channel::bounded(1);
+    let binding_bg2 = Arc::clone(&leader_binding);
+    let await_prep_thread = std::thread::spawn(move || {
+        let _ = prep_fail_tx.send(binding_bg2.await_peer_prepare(5));
+    });
+    let err5 = prep_fail_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_peer_prepare must fail fast without waiting on silent peer 2")
+        .expect_err("peer 1 Phase 2 error must fail await_peer_prepare");
+    assert!(
+        format!("{err5:#}").contains("peer 1 graph prepare failed"),
+        "{err5:#}"
+    );
+    await_prep_thread.join().unwrap();
+
+    // Ensure `peer-operations` on peer 2 has already processed `CancelPrepare(5)` by running a
+    // fast solicited check on another generation (`finish_early(6)` -> `await_peer_modules(6)`),
+    // then confirm late Phase 2 staging on generation 5 still sees the retained tombstone.
+    peer1_modules.finish_early(6, Ok(()));
+    peer2_modules.finish_early(6, Ok(()));
+    assert!(!leader_binding.await_peer_modules(6).unwrap());
+
+    let late_combined = peer2_modules
+        .stage_combined_and_wait(5, Box::new(|| Ok(())))
+        .expect_err("late stage_combined_and_wait(5) must observe retained Cancelled tombstone");
+    assert!(
+        format!("{late_combined:#}").contains("peer 1 graph prepare failed"),
+        "{late_combined:#}"
+    );
+    let late_prepare = peer2_modules
+        .stage_prepare_and_wait(5, Box::new(|| Ok(())))
+        .expect_err("late stage_prepare_and_wait(5) must observe retained Cancelled tombstone");
+    assert!(
+        format!("{late_prepare:#}").contains("peer 1 graph prepare failed"),
+        "{late_prepare:#}"
+    );
+
+    remote1.close();
+    remote2.close();
+    upstream1.close();
+    upstream2.close();
+}
+
+/// Regression test for `StageTable` `Cancelled` tombstone retention across both Phase 1 (`load`)
+/// and Phase 2 (`prepare`): waking `await_staged` / `await_prepare` and calling `run_load` /
+/// `run_prepare` must NOT erase `StagedPeer::Cancelled`, so a peer prepare thread arriving later
+/// in `stage_and_wait`, `stage_combined_and_wait`, or `stage_prepare_and_wait` still observes the
+/// cancellation immediately instead of blocking forever in `done_rx.recv()`.
+#[test]
+fn cancel_tombstone_persists_across_await_and_run_for_late_staging_threads() {
+    use std::time::Duration;
+
+    let modules = Arc::new(super::PeerModules::default());
+
+    // Phase 1 (`self.load`): `await_staged` wakes on cancel first, `run_load` also fails, and
+    // a subsequent `stage_and_wait` from a late prepare thread still fails immediately.
+    let (await1_tx, await1_rx) = crossbeam_channel::bounded(1);
+    let m1 = Arc::clone(&modules);
+    let await1 = std::thread::spawn(move || {
+        let _ = await1_tx.send(m1.await_staged(10));
+    });
+    modules.cancel(10, "phase 1 cancelled by leader");
+    let err_await1 = await1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_staged must wake immediately on cancel")
+        .expect_err("cancelled await_staged must return Err");
+    assert!(
+        format!("{err_await1:#}").contains("phase 1 cancelled by leader"),
+        "{err_await1:#}"
+    );
+    await1.join().unwrap();
+
+    let err_run1 = modules
+        .run_load(10)
+        .expect_err("run_load must fail on retained Cancelled tombstone");
+    assert!(
+        format!("{err_run1:#}").contains("phase 1 cancelled by leader"),
+        "{err_run1:#}"
+    );
+
+    let (late1_tx, late1_rx) = crossbeam_channel::bounded(1);
+    let m1_late = Arc::clone(&modules);
+    let late1 = std::thread::spawn(move || {
+        let _ = late1_tx.send(m1_late.stage_and_wait(10, Box::new(|| Ok(()))));
+    });
+    let err_late1 = late1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("late stage_and_wait must NOT deadlock after await_staged/run_load saw cancel")
+        .expect_err("late stage_and_wait must fail with cancel reason");
+    assert!(
+        format!("{err_late1:#}").contains("phase 1 cancelled by leader"),
+        "{err_late1:#}"
+    );
+    late1.join().unwrap();
+
+    // Phase 2 (`self.prepare`): `await_prepare` wakes on cancel first, `run_prepare` also fails,
+    // and subsequent `stage_combined_and_wait` / `stage_prepare_and_wait` both fail immediately.
+    let (await2_tx, await2_rx) = crossbeam_channel::bounded(1);
+    let m2 = Arc::clone(&modules);
+    let await2 = std::thread::spawn(move || {
+        let _ = await2_tx.send(m2.await_prepare(11));
+    });
+    modules.cancel(11, "phase 2 cancelled by leader");
+    let err_await2 = await2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_prepare must wake immediately on cancel")
+        .expect_err("cancelled await_prepare must return Err");
+    assert!(
+        format!("{err_await2:#}").contains("phase 2 cancelled by leader"),
+        "{err_await2:#}"
+    );
+    await2.join().unwrap();
+
+    let err_run2 = modules
+        .run_prepare(11)
+        .expect_err("run_prepare must fail on retained Cancelled tombstone");
+    assert!(
+        format!("{err_run2:#}").contains("phase 2 cancelled by leader"),
+        "{err_run2:#}"
+    );
+
+    let (late2_tx, late2_rx) = crossbeam_channel::bounded(1);
+    let m2_late = Arc::clone(&modules);
+    let late2 = std::thread::spawn(move || {
+        let combined = m2_late.stage_combined_and_wait(11, Box::new(|| Ok(())));
+        let prepare = m2_late.stage_prepare_and_wait(11, Box::new(|| Ok(())));
+        let _ = late2_tx.send((combined, prepare));
+    });
+    let (res_combined, res_prepare) = late2_rx.recv_timeout(Duration::from_secs(2)).expect(
+        "late Phase 2 staging must NOT deadlock after await_prepare/run_prepare saw cancel",
+    );
+    let err_combined = res_combined.expect_err("late stage_combined_and_wait must fail");
+    let err_prepare = res_prepare.expect_err("late stage_prepare_and_wait must fail");
+    assert!(
+        format!("{err_combined:#}").contains("phase 2 cancelled by leader"),
+        "{err_combined:#}"
+    );
+    assert!(
+        format!("{err_prepare:#}").contains("phase 2 cancelled by leader"),
+        "{err_prepare:#}"
+    );
+    late2.join().unwrap();
 }

@@ -661,6 +661,7 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
                 state: wire::EngineState::Failed as i32,
                 info: None,
                 error: "peer GPU 0 sticky ECC fault".to_owned(),
+                stage: String::new(),
                 fault: Some(wire::Fault {
                     kind: wire::FaultKind::Device as i32,
                     reason: "peer GPU 0 sticky ECC fault".to_owned(),

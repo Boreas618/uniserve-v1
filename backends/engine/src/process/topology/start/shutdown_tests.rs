@@ -27,7 +27,7 @@ use super::{Engine, FIRST_GENERATION, LoadTarget};
 use crate::batch::{BatchId, BatchOutput, Columns, Generations, Numerics, ScheduleOutput, Shape};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, PeerCloseAck, Remote};
-use crate::executor::upstream::{Operate, Upstream};
+use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
 use crate::process::control::host::CancelSignal;
 use crate::process::topology::binding::WeightBinding;
 use crate::process::topology::shapes::Bounds;
@@ -368,6 +368,7 @@ fn peer_close_has_unique_worker_ownership_and_joins_before_closing_upstream_sock
         Arc::clone(&route),
         Arc::clone(&peer_liveness),
         operate,
+        PeerCancelHooks::default(),
     )
     .expect("upstream serves");
     let remote = Remote::spawn(1, leader_conn, leader_liveness).expect("remote spawns");

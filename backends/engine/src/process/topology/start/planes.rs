@@ -385,7 +385,7 @@ impl PeerLinks {
     /// responder threads) and returns whether the upstream socket broke abruptly.
     pub(crate) fn stop_upstream_link(&self) -> bool {
         if let Some(peer_modules) = &self.peer_modules {
-            peer_modules.close();
+            peer_modules.close("the peer engine stopped its upstream link");
         }
         if let Some(upstream) = &self.upstream {
             upstream.stop_link();
@@ -422,7 +422,7 @@ impl PeerLinks {
             remote.close();
         }
         if let Some(peer_modules) = &peer_modules {
-            peer_modules.close();
+            peer_modules.close("the peer engine closed");
         }
         if let Some(upstream) = &upstream {
             upstream.close();

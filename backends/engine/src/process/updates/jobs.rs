@@ -165,8 +165,11 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     {
         Ok(shaped) => shaped,
         Err(error) => {
+            let reason = format!("{error:#}");
             if let Some(peer_modules) = peer_modules.as_ref() {
-                peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                peer_modules.finish_early(generation, Err(reason));
+            } else {
+                binding.cancel_peer_prepare(generation, &reason);
             }
             return Err(error);
         }
@@ -207,8 +210,11 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     } = match resolve() {
         Ok(verification) => verification,
         Err(error) => {
+            let reason = format!("{error:#}");
             if let Some(peer_modules) = peer_modules.as_ref() {
-                peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                peer_modules.finish_early(generation, Err(reason));
+            } else {
+                binding.cancel_peer_prepare(generation, &reason);
             }
             return Err(error);
         }
