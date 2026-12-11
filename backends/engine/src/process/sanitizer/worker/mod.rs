@@ -277,6 +277,11 @@ impl MemberHandle {
         self.instance
     }
 
+    /// Signals cancellation without waiting for the member thread.
+    pub(super) fn cancel(&self) {
+        self.cancel.trigger();
+    }
+
     /// Signals cancellation and joins the member thread cleanly.
     pub(super) fn shutdown(&mut self) {
         self.cancel.trigger();

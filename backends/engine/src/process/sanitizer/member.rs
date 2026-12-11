@@ -117,6 +117,22 @@ impl SanitizerMember {
         }
     }
 
+    /// Cancels whatever member the peer holds without waiting for its thread, when the peer
+    /// engine ends on a sticky device fault: the member's thread may then wait for a device
+    /// kernel that never completes, so [`Self::close`] could join it without end. The member
+    /// stays held, and the caller keeps this holder undropped for the rest of the process.
+    pub(crate) fn abandon(&self) {
+        // Whoever holds the lock is ending the member already, and cancelled it first.
+        let running = match self.running.try_lock() {
+            Ok(running) => running,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Some(active) = running.as_ref() {
+            active.cancel();
+        }
+    }
+
     /// Ends whatever member the peer holds when the peer engine closes.
     pub(crate) fn close(&self) {
         let mut running = service::lock(&self.running);

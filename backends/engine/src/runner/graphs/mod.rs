@@ -2374,8 +2374,8 @@ impl Graphs {
     }
 
     /// Executes an eager sanitizer forward body on the launching context under `watch` (called
-    /// either on the sanitizer rank thread when `overlap_gpus <= 1` or on the overlapping serving
-    /// worker thread inside `Job::SanitizerSlot` when `overlap_gpus >= 2`).
+    /// on the overlapping serving worker thread inside `Job::SanitizerSlot` when a serving route
+    /// shares the GPU, or on the sanitizer rank thread when none does).
     pub(crate) fn execute_shadow_eager_body<T>(
         &self,
         runner: &dyn Forward,
@@ -2522,9 +2522,9 @@ impl Graphs {
 
     /// Replays a cached sanitizer CUDA graph for `(bucket, kernels.number())` over the inputs
     /// written by `fill`, dispatching the pure `'static + Send` `cuGraphLaunch` closure through
-    /// `dispatch_launch` (either directly on the sanitizer thread when `overlap_gpus <= 1`, or
-    /// hardware-fenced on the overlapping serving worker thread via `Job::SanitizerSlot` when
-    /// `overlap_gpus >= 2`), then invokes `read_outputs` on the cached output tensors,
+    /// `dispatch_launch` (hardware-fenced on the overlapping serving worker thread via
+    /// `Job::SanitizerSlot` when a serving route shares the GPU, or directly on the sanitizer
+    /// thread when none does), then invokes `read_outputs` on the cached output tensors,
     /// synchronizes the sanitizer stream once, and checks sticky device errors.
     pub(crate) fn run_shadow_graphed<T>(
         &self,
