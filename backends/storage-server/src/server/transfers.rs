@@ -834,6 +834,10 @@ impl Server {
                 }) {
                     self.time_task();
                 }
+                // Wake any `ReclaimQueue` waiters (`Allocate`, `AllocateBatch`, `Derive`,
+                // `Restore`) that stayed queued via `Handling::Wait` while awaiting Transfer
+                // Server startup measurement and GPU granularities.
+                self.on_any_gpu_space_freed();
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             Request::Copied {

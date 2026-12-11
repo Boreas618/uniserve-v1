@@ -565,9 +565,43 @@ pub(crate) fn with_stand_in_gpus(gpus: &[[u8; 16]]) -> Running {
     server
 }
 
+/// Listener handing off each spawned `Role::Transfer` child socket to a test driver.
+pub(crate) struct TransferHandoff {
+    listener: std::os::unix::net::UnixListener,
+    _dir: tempfile::TempDir,
+}
+
+impl TransferHandoff {
+    /// Accepts the next spawned helper child's `Role::Transfer` channel fd and completes its
+    /// `Role::Transfer` hello.
+    pub(crate) fn accept(&self) -> (Client, service::Connection) {
+        struct Ack;
+        impl service::Message for Ack {
+            fn encode(&self) -> std::io::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+            fn decode(_payload: &[u8]) -> std::io::Result<Self> {
+                Ok(Self)
+            }
+        }
+        let (stream, _) = self.listener.accept().unwrap();
+        let mut peer = service::Connection::new(stream).unwrap();
+        let (_, fds) = peer.recv_next_with::<Ack>().unwrap();
+        let fd = fds
+            .into_iter()
+            .next()
+            .expect("helper did not hand off Role::Transfer channel fd");
+        let channel = service::Connection::new(std::os::unix::net::UnixStream::from(fd)).unwrap();
+        let transfer = Client::on_connection(channel, Role::Transfer).unwrap();
+        (transfer, peer)
+    }
+}
+
 /// Starts a Storage Server whose `Role::Transfer` child channel is handed directly to the caller
-/// so a test can drive multiplexed Transfer Server requests and mid-copy windows deterministically.
-pub(crate) fn with_transfer_client() -> (Running, Client, service::Connection, tempfile::TempDir) {
+/// (restarting after `child_restart_s` seconds on disconnect so tests can also drive reconnects).
+pub(crate) fn with_transfer_handoff(
+    child_restart_s: u64,
+) -> (Running, TransferHandoff, Client, service::Connection) {
     use std::os::unix::net::UnixListener;
 
     let handoff_dir = tempfile::tempdir().unwrap();
@@ -577,6 +611,7 @@ pub(crate) fn with_transfer_client() -> (Running, Client, service::Connection, t
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
             host_reserve_gib: 0,
+            child_restart_s,
             transfer_calibration: Some(stand_in_record()),
             ..::storage::ServerSettings::default()
         },
@@ -606,25 +641,19 @@ pub(crate) fn with_transfer_client() -> (Running, Client, service::Connection, t
         ),
     };
     let server = Running::serving_with(settings, |_| {}, Some(children));
-    let (stream, _) = listener.accept().unwrap();
-    let mut peer = service::Connection::new(stream).unwrap();
-    struct Ack;
-    impl service::Message for Ack {
-        fn encode(&self) -> std::io::Result<Vec<u8>> {
-            Ok(Vec::new())
-        }
-        fn decode(_payload: &[u8]) -> std::io::Result<Self> {
-            Ok(Self)
-        }
-    }
-    let (_, fds) = peer.recv_next_with::<Ack>().unwrap();
-    let fd = fds
-        .into_iter()
-        .next()
-        .expect("helper did not hand off Role::Transfer channel fd");
-    let channel = service::Connection::new(std::os::unix::net::UnixStream::from(fd)).unwrap();
-    let transfer = Client::on_connection(channel, Role::Transfer).unwrap();
-    (server, transfer, peer, handoff_dir)
+    let handoff = TransferHandoff {
+        listener,
+        _dir: handoff_dir,
+    };
+    let (transfer, peer) = handoff.accept();
+    (server, handoff, transfer, peer)
+}
+
+/// Starts a Storage Server whose `Role::Transfer` child channel is handed directly to the caller
+/// so a test can drive multiplexed Transfer Server requests and mid-copy windows deterministically.
+pub(crate) fn with_transfer_client() -> (Running, Client, service::Connection, TransferHandoff) {
+    let (server, handoff, transfer, peer) = with_transfer_handoff(5);
+    (server, transfer, peer, handoff)
 }
 
 /// [`with_stand_in`], configured by `configure` before it serves.

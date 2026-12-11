@@ -506,6 +506,9 @@ impl Server {
         self.settle_lost_tasks();
         if running.is_some() && self.transfers.process.pid().is_none() {
             self.traced(|_| serde_json::json!({ "kind": "transfer_reaped" }));
+            // A Transfer Server that exited before saying hello ends `transfers.starting()`: wake
+            // any `ReclaimQueue` waiters suspended on startup measurement so they settle cleanly.
+            self.on_any_gpu_space_freed();
         } else if self.transfers.tasks.len() < lost {
             self.traced(|_| serde_json::json!({ "kind": "tasks_settled" }));
         }
