@@ -182,7 +182,7 @@ fn node_with_hold(
     ranks: usize,
     hold: Option<(u64, HeldWakers)>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
-    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let watermark = Watermark::new(GROUP, ranks, Vec::new());
 
     let workers: Vec<Arc<crate::worker::Worker>> = (0..ranks)
@@ -821,7 +821,7 @@ fn spawn_probe_worker_with(
     rank: usize,
     counters: &ProbeCounters,
 ) -> Arc<crate::worker::Worker> {
-    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let runner = PrepareProbeRunner {
         functions: vec!["decode".to_owned()],
         graphs: Graphs::meta(Arc::clone(&kernels), 0),

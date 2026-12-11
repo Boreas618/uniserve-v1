@@ -168,7 +168,7 @@ fn spawn_worker_route(
     retire_barrier: Option<Arc<Barrier>>,
     on_retire: Option<Box<dyn FnOnce() + Send>>,
 ) -> (Arc<Worker>, Arc<Route>) {
-    let kernels = Arc::new(crate::modules::kernels::generation(FIRST_GENERATION));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(FIRST_GENERATION));
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let tables = PageTable::new(GROUP, &[(0, 1024)], &[0]);
     let runner = ShutdownRunner::new(
@@ -801,7 +801,7 @@ fn cross_host_stop_epoch_skew_peer_closes_first_still_completes_cleanly() {
 /// the in-flight rank does not deadlock waiting for a sibling whose batch was cancelled.
 #[test]
 fn asymmetric_queue_close_with_in_flight_worker_aborts_communicators_before_join() {
-    let kernels = Arc::new(crate::modules::kernels::generation(FIRST_GENERATION));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(FIRST_GENERATION));
     let watermark = Watermark::new(GROUP, 2, Vec::new());
 
     let (r0_entered_tx, r0_entered_rx) = crossbeam_channel::bounded::<()>(1);
@@ -916,7 +916,7 @@ fn idle_sibling_rank_cannot_enter_retire_before_abort_communicators() {
         LONG,
     );
 
-    let kernels = Arc::new(crate::modules::kernels::generation(FIRST_GENERATION));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(FIRST_GENERATION));
     let watermark = Watermark::new(GROUP, 2, Vec::new());
 
     let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));

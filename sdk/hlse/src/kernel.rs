@@ -402,14 +402,24 @@ pub trait Kernel<O: Op>: 'static {
     }
 }
 
+crate::interface::define_interface_methods! {
+    /// Wire interface name and compile-time method ordinals for [`Kernel`].
+    pub mod methods {
+        name = "Kernel";
+        LAUNCH => "launch" (Access::Read),
+        LAUNCH_ARGUMENTS => "launch_arguments" (Access::Read),
+        QUERY => "query" (Access::Read),
+    }
+}
+
 impl<O: Op> Interface for dyn Kernel<O> {
-    const NAME: &'static str = "Kernel";
-    const METHODS: &'static [&'static str] = &["launch", "launch_arguments", "query"];
-    const ACCESS: &'static [Access] = &[Access::Read, Access::Read, Access::Read];
+    const NAME: &'static str = methods::NAME;
+    const METHODS: &'static [&'static str] = methods::METHODS;
+    const ACCESS: &'static [Access] = methods::ACCESS;
 
     fn dispatch(kernel: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
-            0 => {
+            methods::LAUNCH => {
                 let typed: u64 = abi::decode(input)?;
 
                 // SAFETY: `typed` is the stack address of `Option<O::Args>` held alive across
@@ -422,12 +432,12 @@ impl<O: Op> Interface for dyn Kernel<O> {
                 kernel.launch(arguments)?;
                 output(&())
             }
-            1 => {
+            methods::LAUNCH_ARGUMENTS => {
                 let listed: Vec<Argument> = abi::decode(input)?;
                 let made = O::launch_listed(&*kernel, &listed)?;
                 output(&made)
             }
-            2 => {
+            methods::QUERY => {
                 let (kind, payload): (String, Vec<u8>) = abi::decode(input)?;
                 output(&kernel.query(&kind, &payload)?)
             }

@@ -702,6 +702,15 @@ pub fn meta_generation(number: u64) -> ops::Generation {
     scope.generation(number)
 }
 
+/// Lightweight meta generation `number` over an empty [`ops::SourceScope`] (no filesystem
+/// scan, no `registry::tree_builtins()` invocation), used when reopening cached model instances
+/// where open-time kernel compilation is short-circuited and no slot scope is entered.
+pub(crate) fn detached_meta_generation(number: u64) -> ops::Generation {
+    let scope = ops::SourceScope::new();
+    scope.set_build(meta_build());
+    scope.generation(number)
+}
+
 /// Generation `number` of the calling thread's entered [`ops::SourceScope`], failing fast when
 /// no scope is entered instead of silently falling back to [`meta_build`] or compiling
 /// `packages/builtins`.
@@ -716,15 +725,11 @@ pub(crate) fn require_generation(number: u64) -> Result<ops::Generation> {
 
 /// Generation `number` of the calling thread's entered [`ops::SourceScope`].
 ///
-/// In production builds (`#[cfg(not(test))]`), calling this without an entered
-/// [`ops::SourceScope`] fails fast rather than silently falling back to [`meta_build`] and
-/// compiling `packages/builtins`. Under `#[cfg(test)]`, unit tests without an entered scope use
-/// [`meta_generation`].
+/// Calling this without an entered [`ops::SourceScope`] always fails fast (in both production
+/// and test builds) rather than silently falling back to [`meta_build`] or compiling
+/// `packages/builtins`. Standalone tests that intentionally run outside a slot scope must call
+/// [`meta_generation`] explicitly or enter their own [`ops::SourceScope`].
 pub fn generation(number: u64) -> ops::Generation {
-    #[cfg(test)]
-    if ops::current_scope().is_none() {
-        return meta_generation(number);
-    }
     require_generation(number).unwrap_or_else(|error| panic!("{error:#}"))
 }
 
@@ -2010,5 +2015,17 @@ mod tests {
             super::require_generation(7).is_err(),
             "leaving SourceScope must restore fail-fast behavior"
         );
+    }
+
+    #[test]
+    fn generation_fails_fast_without_entered_scope_even_in_unit_tests() {
+        assert!(
+            std::panic::catch_unwind(|| super::generation(1)).is_err(),
+            "generation() must fail fast without an entered ops::SourceScope in unit tests too"
+        );
+
+        let scope = ops::SourceScope::new();
+        let _entered = scope.enter();
+        assert_eq!(super::generation(9).number(), 9);
     }
 }

@@ -39,7 +39,7 @@ fn prepares(node: &Node, generation: u64) -> bool {
     node.workers.iter().all(|worker| {
         let submission = worker
             .prepare(
-                Arc::new(crate::modules::kernels::generation(generation)),
+                Arc::new(crate::modules::kernels::meta_generation(generation)),
                 crate::worker::Change::Kernels,
             )
             .unwrap();
@@ -385,7 +385,8 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
         "existing.cu",
         old_text,
     )]));
-    let kernels = Arc::new(crate::modules::kernels::generation(1).with_sources(serving_sources));
+    let kernels =
+        Arc::new(crate::modules::kernels::meta_generation(1).with_sources(serving_sources));
     let runner = SourceCheckRunner {
         functions: vec!["decode".to_owned()],
         graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&kernels), 0),
@@ -694,7 +695,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
 
     let leader = Node::start();
     let config = testkit::serving::launch().engine_config;
-    let peer_kernels = Arc::new(crate::modules::kernels::generation(1));
+    let peer_kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let peer_runner = SourceCheckRunner {
         functions: vec!["decode".to_owned()],
         graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&peer_kernels), 0),

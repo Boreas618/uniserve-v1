@@ -2858,7 +2858,7 @@ mod tests {
         lock(&readiness.inner).trial_instance_keys.insert((2, 0));
         let key = (0_usize, Bucket::decode(8, true));
         let waiter = readiness.wait_cold_ready(2, &key);
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
         assert!(
             cap.enqueue_cold_capture(2, gen2, None, key)
                 .expect("enqueue succeeded")
@@ -2901,8 +2901,8 @@ mod tests {
         }
 
         let called = Arc::new(Mutex::new(Vec::new()));
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
         let make_pair = |tag: &'static str, kernels: &Arc<Generation>| -> Pair {
             let cap = TaggedForward {
                 tag,
@@ -3010,7 +3010,7 @@ mod tests {
             }
         }
 
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
         let fwd = MetaForward {
             graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&gen1), 64),
         };
@@ -3192,8 +3192,8 @@ mod tests {
         }
 
         let cold_tier = Bucket::prefill(8, 512, StepMode::PREFILL_GREEDY);
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (plan_entered_tx, _plan_entered_rx) = mpsc::sync_channel(1);
@@ -3312,8 +3312,8 @@ mod tests {
         }
 
         let cold_tier = Bucket::prefill(8, 512, StepMode::PREFILL_GREEDY);
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
 
         let mut instances = Instances::new();
         instances.insert(
@@ -3418,8 +3418,8 @@ mod tests {
             b_scored_tail.clone(),
         ];
 
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
         let make_pair = |kernels: &Arc<Generation>| -> Pair {
             let cap = SimpleForward {
                 buckets: all_four.clone(),
@@ -3531,8 +3531,8 @@ mod tests {
 
         let b8 = Bucket::decode(8, true);
         let b16 = Bucket::decode(16, true);
-        let gen1 = Arc::new(crate::modules::kernels::generation(1));
-        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let gen1 = Arc::new(crate::modules::kernels::meta_generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::meta_generation(2));
         let make_pair = |kernels: &Arc<Generation>| -> Pair {
             let cap = MetaBucketsForward {
                 buckets: vec![b8.clone(), b16.clone()],

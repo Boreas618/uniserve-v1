@@ -517,7 +517,6 @@ impl EpochLoop {
         req: wire::TuneControllers,
     ) {
         let id = req.id;
-        let agreed = self.links.agreed;
         let builtins = self.generations.options.builtins.clone();
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
@@ -593,10 +592,7 @@ impl EpochLoop {
             };
             let mut guard = service::lock(&slot);
             let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
-            // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
-            // call and reads the first options one returned.
-            let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
-            let asked = controllers::Asked::of(&ctx, answering);
+            let asked = controllers::Asked::of(&ctx);
             let tuned = host.tune_with_policies(&options, ctx, asked, &incoming_states);
             drop(guard);
 
@@ -617,24 +613,11 @@ impl EpochLoop {
                     proposed,
                 });
             }
-            let decision = if answering {
-                wire::ControllerDecision {
-                    answers,
-                    next_ns: tuned.next_ns,
-                    policy_states,
-                    ..Default::default()
-                }
-            } else {
-                let first = answers.into_iter().find(|answer| answer.proposed.is_some());
-                wire::ControllerDecision {
-                    controller: first
-                        .as_ref()
-                        .map(|answer| answer.controller.clone())
-                        .unwrap_or_default(),
-                    proposed: first.and_then(|answer| answer.proposed),
-                    policy_states,
-                    ..Default::default()
-                }
+            let decision = wire::ControllerDecision {
+                answers,
+                next_ns: tuned.next_ns,
+                policy_states,
+                ..Default::default()
             };
             Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
         }));

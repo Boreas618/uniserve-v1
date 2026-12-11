@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use hlse::context::Context;
 use hlse::mesh::DeviceMesh;
-use hlse::model::Outputs;
+use hlse::model::{Outputs, methods as model_methods};
 use hlse::objects::Checkpoint;
 use hlse::request::Request;
 use ops::family::{ExpertOrder, ExpertShape, TokenHistory};
@@ -16,15 +16,6 @@ use tensor::DType;
 use super::Placement;
 use super::host::{self, Meta, Paged};
 use crate::storage::context::{self, ContextLayout, StateField};
-
-/// The interface a model is registered under.
-pub(super) const MODEL: &str = "Model";
-
-/// The methods of the interface `Model` in their declaration order (`hlse::register`).
-pub(super) const OPEN: u32 = 0;
-pub(super) const STATE: u32 = 1;
-pub(super) const FORWARD: u32 = 3;
-pub(super) const COMPUTE_LOGITS: u32 = 4;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
 pub(super) const NO_REQUESTS: &[Request] = &[];
@@ -46,7 +37,7 @@ pub(super) fn lend_checkpoint(
     architecture: &str,
 ) -> weights::Result<Handle> {
     registry
-        .objects_for(MODEL, architecture)
+        .objects_for(model_methods::NAME, architecture)
         .lend_payload(
             <dyn Checkpoint as hlse::interface::Interface>::NAME,
             (),
@@ -281,7 +272,7 @@ fn probe_shapes(
     let (shape_objects, meta) = meta.into_objects(&store, Arc::new(registry::Unreachable));
     let mut shapes =
         Registry::with_builtins(builtins, module, shape_objects, Budget::MODEL).map_err(refused)?;
-    if !shapes.resolves(MODEL, architecture) {
+    if !shapes.resolves(model_methods::NAME, architecture) {
         return Err(refused(format!(
             "no model is registered for {architecture}"
         )));
@@ -347,11 +338,21 @@ fn declared_contexts(
 ) -> weights::Result<Vec<(String, Context)>> {
     let checkpoint = lend_checkpoint(registry, architecture)?;
     let model: u64 = registry
-        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
+        .call(
+            model_methods::NAME,
+            architecture,
+            model_methods::OPEN,
+            &(checkpoint, mesh),
+        )
         .map_err(refused)?;
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     registry
-        .call(MODEL, architecture, STATE, &model)
+        .call(
+            model_methods::NAME,
+            architecture,
+            model_methods::CONTEXTS,
+            &model,
+        )
         .map_err(refused)
 }
 
@@ -365,21 +366,33 @@ fn forward_one_token(
 ) -> weights::Result<Vec<(String, Context)>> {
     let checkpoint = lend_checkpoint(registry, architecture)?;
     let model: u64 = registry
-        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
+        .call(
+            model_methods::NAME,
+            architecture,
+            model_methods::OPEN,
+            &(checkpoint, mesh),
+        )
         .map_err(refused)?;
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     let contexts: Vec<(String, Context)> = registry
-        .call(MODEL, architecture, STATE, &model)
+        .call(
+            model_methods::NAME,
+            architecture,
+            model_methods::CONTEXTS,
+            &model,
+        )
         .map_err(refused)?;
 
     let (inputs, lent) = lock(host).prepare_pass(
-        registry.objects_for(MODEL, architecture).handles_mut(),
+        registry
+            .objects_for(model_methods::NAME, architecture)
+            .handles_mut(),
         &contexts,
     );
     let computed: Result<Outputs, _> = registry.call(
-        MODEL,
+        model_methods::NAME,
         architecture,
-        FORWARD,
+        model_methods::FORWARD,
         &(
             model,
             "forward",
@@ -398,7 +411,12 @@ fn forward_one_token(
             lock(host).record_outputs(registry.objects().handles(), hidden, None);
             let logits = hidden.and_then(|hidden_h| {
                 registry
-                    .call::<_, u32>(MODEL, architecture, COMPUTE_LOGITS, &(model, hidden_h))
+                    .call::<_, u32>(
+                        model_methods::NAME,
+                        architecture,
+                        model_methods::COMPUTE_LOGITS,
+                        &(model, hidden_h),
+                    )
                     .ok()
             });
             lock(host).record_outputs(registry.objects().handles(), None, logits);

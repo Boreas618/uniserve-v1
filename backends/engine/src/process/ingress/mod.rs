@@ -674,7 +674,6 @@ impl EpochLoop {
         let fallback_max_logprobs = self.generations.options.max_logprobs;
         let engine_config = Arc::new(self.launch.engine_config.clone());
         let probes = Arc::clone(&self.requests.next_request);
-        let agreed = self.links.agreed;
         let arrived_at = registry::clock::now();
         // The trace id the daemon gave the request the bytes may complete: every stage of its
         // handling here names it, and so does every request it lowers to (0: none is recorded).
@@ -737,16 +736,6 @@ impl EpochLoop {
                         param: None,
                     })
                 };
-                if agreed.0 < proto::MEDIA_URLS {
-                    return Err(video::Unresolved::Failed(hlse::handler::Failure {
-                        status: 501,
-                        code: "unsupported_action".to_owned(),
-                        message: "this deployment's daemon resolves no media URL; send each \
-                                  reference as a base64 `data:` URL"
-                            .to_owned(),
-                        param: None,
-                    }));
-                }
                 let report = wire::operated::Reports::FetchMedia(wire::FetchMedia {
                     urls: remote.urls,
                     inline_bytes: remote.inline_bytes,
@@ -953,19 +942,6 @@ impl EpochLoop {
                             // An operation on a background request's record is the leader
                             // daemon's to serve: it holds the records.
                             if let Some(asked) = job_operation(&request) {
-                                if agreed.0 < proto::JOBS {
-                                    let failure = hlse::handler::Failure {
-                                        status: 501,
-                                        code: "unsupported_action".to_owned(),
-                                        message: "this deployment's daemon keeps no background \
-                                              requests"
-                                            .to_owned(),
-                                        param: None,
-                                    };
-                                    return Ok(Some(wire::operated::Reports::HandledBytes(
-                                        respond_failed(host, &key, &request, failure)?,
-                                    )));
-                                }
                                 let session = handlers::Subscription {
                                     key,
                                     request: request.accepted(),
@@ -997,21 +973,6 @@ impl EpochLoop {
                             if let Some(hlse::request::Action::Video { content_type, body }) =
                                 request.action()
                             {
-                                if agreed.0 < proto::MEDIA_REQUESTS
-                                    || (request.is_background() && agreed.0 < proto::JOBS)
-                                {
-                                    let failure = hlse::handler::Failure {
-                                        status: 501,
-                                        code: "unsupported_action".to_owned(),
-                                        message:
-                                            "this deployment's daemon submits no media request"
-                                                .to_owned(),
-                                        param: None,
-                                    };
-                                    return Ok(Some(wire::operated::Reports::HandledBytes(
-                                        respond_failed(host, &key, &request, failure)?,
-                                    )));
-                                }
                                 let (processors, max_model_len) = chat.media();
                                 let lowered = video::served(&engine_config, max_model_len)
                                     .map_err(|message| hlse::handler::Failure {

@@ -467,7 +467,7 @@ fn installed(
             (key, Arc::new(image))
         })
         .collect();
-    crate::modules::kernels::generation(1).with_modules(modules)
+    crate::modules::kernels::meta_generation(1).with_modules(modules)
 }
 
 /// A captured forward of generation 1, whose package attached a probe to `elementwise_binary` and

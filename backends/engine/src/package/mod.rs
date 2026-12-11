@@ -34,8 +34,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
+use hlse::kernel::methods as kernel_methods;
 use hlse::mesh::{DeviceMesh, Split};
-use hlse::model::Outputs;
+use hlse::model::{Outputs, methods as model_methods};
 use hlse::request::Request;
 use ops::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
 use ops::{ExpertExchange, ForwardBatch};
@@ -53,14 +54,7 @@ use crate::storage::pool::Blocks;
 use crate::storage::pool::View;
 use host::{Files, Meta, Overwritten, Replaced, Runtime};
 pub(crate) use host::{element, package_element};
-use shapes::{
-    COMPUTE_LOGITS, FORWARD, MODEL, NO_REQUESTS, NO_WORKSPACE, OPEN, ProbedShapes, lend_checkpoint,
-    refused,
-};
-
-const NEXT: u32 = 2;
-const BLOCKS: u32 = 5;
-const WORKSPACE: u32 = 6;
+use shapes::{NO_REQUESTS, NO_WORKSPACE, ProbedShapes, lend_checkpoint, refused};
 
 /// The function of a model that computes an image's rows of its context keyed by content.
 const ENCODE: &str = "encode";
@@ -92,7 +86,7 @@ impl Loaded {
 impl Replaced for Loaded {
     fn has_reference(&self, key: &str) -> bool {
         let loaded = lock(&self.0);
-        loaded.registry.resolves("Kernel", key)
+        loaded.registry.resolves(kernel_methods::NAME, key)
     }
 
     fn launch_reference(
@@ -104,9 +98,12 @@ impl Replaced for Loaded {
         step: &host::Step,
     ) -> Result<Option<&'static str>, String> {
         let mut loaded = lock(&self.0);
-        let reference = if loaded.registry.resolves_in_deployment("Kernel", key) {
+        let reference = if loaded
+            .registry
+            .resolves_in_deployment(kernel_methods::NAME, key)
+        {
             "module"
-        } else if loaded.registry.resolves("Kernel", key) {
+        } else if loaded.registry.resolves(kernel_methods::NAME, key) {
             "base"
         } else {
             return Ok(None);
@@ -116,12 +113,18 @@ impl Replaced for Loaded {
         let (listed, lent) = lock(&host).bridge_arguments(
             arguments,
             tensors,
-            loaded.registry.objects_for("Kernel", key).handles_mut(),
+            loaded
+                .registry
+                .objects_for(kernel_methods::NAME, key)
+                .handles_mut(),
         )?;
         *launched += 1;
         // The present halves the step names are kept by identity; the callee's copy of each
         // bridged tensor is another object, whose identity stands for the caller's.
-        let callee = loaded.registry.objects_for("Kernel", key).handles();
+        let callee = loaded
+            .registry
+            .objects_for(kernel_methods::NAME, key)
+            .handles();
         let renamed: Vec<(Koid, Koid)> = lent
             .iter()
             .filter_map(|&(caller, there, _)| Some((koid(tensors, caller)?, koid(callee, there)?)))
@@ -129,7 +132,12 @@ impl Replaced for Loaded {
         let made = Runtime::with_reference(&host, step, &renamed, || {
             loaded
                 .registry
-                .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
+                .call::<_, Vec<u32>>(
+                    kernel_methods::NAME,
+                    key,
+                    kernel_methods::LAUNCH_ARGUMENTS,
+                    &listed,
+                )
                 .map_err(|error| error.to_string())
         });
         lock(&host).return_bridged(
@@ -209,13 +217,18 @@ impl Next {
             .into_objects(store, egress);
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
-        if !registry.resolves(MODEL, &architecture) {
+        if !registry.resolves(model_methods::NAME, &architecture) {
             return Ok(None);
         }
 
         let checkpoint = lend_checkpoint(&mut registry, &architecture)?;
         let model = registry
-            .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint, WHOLE))
+            .call::<_, u64>(
+                model_methods::NAME,
+                &architecture,
+                model_methods::OPEN,
+                &(checkpoint, WHOLE),
+            )
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let view = Request::new(hlse::request::RequestId(0), None);
@@ -237,9 +250,12 @@ impl Next {
         extras: &BTreeMap<String, String>,
     ) -> weights::Result<Option<hlse::model::Forward>> {
         lock(&self.host).begin_next(waiting, extras);
-        let raw = self
-            .registry
-            .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
+        let raw = self.registry.invoke(
+            model_methods::NAME,
+            &self.architecture,
+            model_methods::NEXT,
+            &self.next_input,
+        );
         lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
         let output = raw.map_err(refused)?;
         hlse::abi::decode(&output).map_err(refused)
@@ -571,7 +587,7 @@ fn registers(module: &Module, architecture: &str) -> weights::Result<bool> {
     Ok(module
         .registrations(Budget::MODEL)
         .map_err(refused)?
-        .resolve(MODEL, architecture)
+        .resolve(model_methods::NAME, architecture)
         .is_some())
 }
 
@@ -601,7 +617,12 @@ pub(crate) fn blocks(
     let lent = lend_checkpoint(&mut registry, &architecture)?;
 
     registry
-        .call(MODEL, &architecture, BLOCKS, &lent)
+        .call(
+            model_methods::NAME,
+            &architecture,
+            model_methods::BLOCKS,
+            &lent,
+        )
         .map_err(refused)
 }
 
@@ -858,7 +879,7 @@ pub(crate) fn open_with_format(
     let mut registry =
         Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
             .map_err(refused)?;
-    if !registry.resolves(MODEL, architecture) {
+    if !registry.resolves(model_methods::NAME, architecture) {
         return Err(refused(format!(
             "no model is registered for {architecture}"
         )));
@@ -880,7 +901,12 @@ pub(crate) fn open_with_format(
             let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
             let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
             let checkpoint = lend_checkpoint(registry, architecture)?;
-            let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint, mesh));
+            let model = registry.call::<_, u64>(
+                model_methods::NAME,
+                architecture,
+                model_methods::OPEN,
+                &(checkpoint, mesh),
+            );
             let finalized = match &model {
                 Ok(_) => lock(&tensor_host).finalize_open(),
                 Err(_) => Ok(()),
@@ -1138,7 +1164,7 @@ impl PackageModel {
             let (contexts, requests) = lock(&loaded.host).prepare_encode_content(
                 loaded
                     .registry
-                    .objects_for(MODEL, &model.architecture)
+                    .objects_for(model_methods::NAME, &model.architecture)
                     .handles_mut(),
                 &model.backings,
                 payload,
@@ -1146,9 +1172,9 @@ impl PackageModel {
             );
 
             let computed: Result<Outputs, _> = loaded.registry.call(
-                MODEL,
+                model_methods::NAME,
                 &model.architecture,
-                FORWARD,
+                model_methods::FORWARD,
                 &(
                     handle,
                     ENCODE,
@@ -1191,9 +1217,9 @@ impl PackageModel {
             loaded
                 .registry
                 .call::<_, Vec<hlse::model::Workspace>>(
-                    MODEL,
+                    model_methods::NAME,
                     &model.architecture,
-                    WORKSPACE,
+                    model_methods::WORKSPACE,
                     &(handle, request),
                 )
                 .map_err(refused)
@@ -1227,9 +1253,9 @@ impl PackageModel {
                 let next = loaded
                     .registry
                     .call::<_, Option<hlse::model::Forward>>(
-                        MODEL,
+                        model_methods::NAME,
                         &model.architecture,
-                        NEXT,
+                        model_methods::NEXT,
                         &(handle, request),
                     )
                     .map_err(refused);
@@ -1294,7 +1320,7 @@ impl PackageModel {
                 };
                 let handles = loaded
                     .registry
-                    .objects_for(MODEL, &model.architecture)
+                    .objects_for(model_methods::NAME, &model.architecture)
                     .handles_mut();
                 let mut lent = |tensor: &Option<Tensor>, access| match tensor {
                     Some(tensor) => host.lend(handles, tensor.clone(), access),
@@ -1334,9 +1360,9 @@ impl PackageModel {
             };
 
             let computed: Result<Outputs, _> = loaded.registry.call(
-                MODEL,
+                model_methods::NAME,
                 &model.architecture,
-                FORWARD,
+                model_methods::FORWARD,
                 &(
                     handle,
                     call.function.as_str(),
@@ -1387,7 +1413,7 @@ impl PackageModel {
         let open_ctx = ops::Context::meta(None);
         let open_kernels = ops::current_scope()
             .map(|scope| crate::modules::kernels::generation_in(&scope, 0))
-            .unwrap_or_else(|| crate::modules::kernels::meta_generation(0));
+            .unwrap_or_else(|| crate::modules::kernels::detached_meta_generation(0));
         open_ctx.set_kernels(Arc::new(open_kernels));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(packages);
@@ -1395,7 +1421,12 @@ impl PackageModel {
         let model = Runtime::with_lending(&host, &mut registry, |registry| {
             let checkpoint = lend_checkpoint(registry, &self.architecture)?;
             registry
-                .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+                .call::<_, u64>(
+                    model_methods::NAME,
+                    &self.architecture,
+                    model_methods::OPEN,
+                    &(checkpoint, self.mesh),
+                )
                 .map_err(refused)
         });
         drop(reopen_guard);
@@ -1481,7 +1512,7 @@ impl PackageModel {
             let mut host = lock(&host_arc);
             let handles = loaded
                 .registry
-                .objects_for(MODEL, &self.architecture)
+                .objects_for(model_methods::NAME, &self.architecture)
                 .handles_mut();
             let positions = &batch.positions;
             let parents = match &batch.parents {
@@ -1649,9 +1680,9 @@ impl PackageModel {
             record,
             || {
                 let computed: Result<Outputs, _> = loaded.registry.call(
-                    MODEL,
+                    model_methods::NAME,
                     &self.architecture,
-                    FORWARD,
+                    model_methods::FORWARD,
                     &(
                         model,
                         function,
@@ -1730,15 +1761,17 @@ impl PackageModel {
             let lent = lock(&loaded.host).prepare_logits(
                 loaded
                     .registry
-                    .objects_for(MODEL, &model.architecture)
+                    .objects_for(model_methods::NAME, &model.architecture)
                     .handles_mut(),
                 hidden,
             );
 
-            let computed: Result<u32, _> =
-                loaded
-                    .registry
-                    .call(MODEL, &model.architecture, COMPUTE_LOGITS, &(handle, lent));
+            let computed: Result<u32, _> = loaded.registry.call(
+                model_methods::NAME,
+                &model.architecture,
+                model_methods::COMPUTE_LOGITS,
+                &(handle, lent),
+            );
             computed.map_err(refused).and_then(|logits| {
                 lock(&loaded.host)
                     .take(loaded.registry.objects_mut().handles_mut(), logits)
@@ -2131,9 +2164,9 @@ mod tests {
         let checkpoint = super::lend_checkpoint(&mut reg, "TestkitAdaptiveToken").unwrap();
         let model: u64 = reg
             .call(
-                super::MODEL,
+                hlse::model::methods::NAME,
                 "TestkitAdaptiveToken",
-                super::OPEN,
+                hlse::model::methods::OPEN,
                 &(checkpoint, super::WHOLE),
             )
             .expect("open TestkitAdaptiveToken");
@@ -2147,9 +2180,9 @@ mod tests {
         };
         let requests = service::lock(&host).begin_requests(vec![record]);
         let result: Result<hlse::model::Outputs, _> = reg.call(
-            super::MODEL,
+            hlse::model::methods::NAME,
             "TestkitAdaptiveToken",
-            super::FORWARD,
+            hlse::model::methods::FORWARD,
             &(
                 model,
                 "forward",
@@ -2199,6 +2232,8 @@ mod tests {
         let blocks =
             std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
 
+        let scope = ops::SourceScope::new();
+        let _scope = scope.enter();
         let serving = super::load_with_format(
             (builtins, Some(&deployment)),
             "TestkitPlannedMedia",
