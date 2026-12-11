@@ -66,13 +66,9 @@ pub enum Lookup {
 pub enum Request {
     /// Whether the helper answers: [`Response::Pong`].
     Ping,
-    /// Resolves `locator` as `lookup` states, downloading only `files` of it when stated (every
-    /// file otherwise).
-    ResolveCheckpoint {
-        locator: String,
-        files: Option<Vec<String>>,
-        lookup: Lookup,
-    },
+    /// Resolves `locator` as `lookup` states, ensuring every file of the checkpoint scope is
+    /// present.
+    ResolveCheckpoint { locator: String, lookup: Lookup },
     /// Fetches the medium an `http(s)` URL names, as [`MediaFetch`] bounds it:
     /// [`Response::Media`] with its sealed memory file, or [`Response::Error`] naming why it was
     /// refused.
@@ -332,8 +328,8 @@ impl Client {
         }
     }
 
-    /// Resolves `locator` as `lookup` states, downloading only `files` of it when stated; `None`
-    /// when a [`Lookup::Cached`] resolution finds nothing in the cache.
+    /// Resolves `locator` as `lookup` states; `None` when a [`Lookup::Cached`] resolution finds
+    /// nothing in the cache.
     ///
     /// # Errors
     ///
@@ -341,13 +337,11 @@ impl Client {
     pub fn resolve(
         &mut self,
         locator: &str,
-        files: Option<Vec<String>>,
         lookup: Lookup,
         cancel: Option<BorrowedFd<'_>>,
     ) -> io::Result<Option<Checkpoint>> {
         let request = Request::ResolveCheckpoint {
             locator: locator.to_owned(),
-            files,
             lookup,
         };
 
@@ -498,7 +492,7 @@ mod tests {
         let mut client = spawn_stand_in(&script).with_silence(Duration::from_millis(300));
 
         let started = Instant::now();
-        let resolved = client.resolve("Org/Model", None, Lookup::Fetched, None);
+        let resolved = client.resolve("Org/Model", Lookup::Fetched, None);
         let elapsed = started.elapsed();
 
         assert_eq!(resolved.unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -520,12 +514,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let resolved = client.resolve(
-            "Org/Model",
-            None,
-            Lookup::Fetched,
-            Some(cancellation.as_fd()),
-        );
+        let resolved = client.resolve("Org/Model", Lookup::Fetched, Some(cancellation.as_fd()));
         let elapsed = started.elapsed();
         cancelling.join().unwrap();
 

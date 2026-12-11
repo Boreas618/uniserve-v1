@@ -302,6 +302,9 @@ pub struct Checkpoint {
     /// The tensors a `read` has asked this checkpoint for, so [`Checkpoint::reading`] can tell the
     /// other half of the question: what the load never touched.
     read: Mutex<BTreeSet<String>>,
+    /// Non-shard files read through this checkpoint (sidecars, model configs, tokenizers, adapter
+    /// manifests) so [`Checkpoint::fingerprint`] always covers every actually-read file.
+    read_files: Mutex<BTreeSet<PathBuf>>,
     /// The adapter fused into this shard set's tensors ([`Checkpoint::attach`]).
     adapter: Option<Fusion>,
 }
@@ -326,6 +329,7 @@ impl Checkpoint {
             stages: BTreeMap::new(),
             directories: BTreeMap::new(),
             read: Mutex::new(BTreeSet::new()),
+            read_files: Mutex::new(BTreeSet::new()),
             adapter: None,
         }
     }
@@ -386,6 +390,7 @@ impl Checkpoint {
             stages,
             directories,
             read: Mutex::new(BTreeSet::new()),
+            read_files: Mutex::new(BTreeSet::new()),
             adapter: None,
         })
     }
@@ -429,6 +434,7 @@ impl Checkpoint {
             stages: BTreeMap::new(),
             directories: BTreeMap::new(),
             read: Mutex::new(BTreeSet::new()),
+            read_files: Mutex::new(BTreeSet::new()),
             adapter: None,
         })
     }
@@ -449,6 +455,7 @@ impl Checkpoint {
             stages,
             directories: self.directories.clone(),
             read: Mutex::new(BTreeSet::new()),
+            read_files: Mutex::new(BTreeSet::new()),
             adapter: None,
         })
     }
@@ -467,42 +474,139 @@ impl Checkpoint {
         shards_match && self.stages.values().all(Checkpoint::is_current)
     }
 
-    /// Content-and-metadata fingerprint of this checkpoint, covering its root configuration
-    /// sidecars, every shard's [`FileIdentity`], pipeline stages, and directory components.
-    pub fn fingerprint(&self) -> [u8; 32] {
+    /// Records a non-shard file path read from this checkpoint (or its components or adapter
+    /// directory) so [`Checkpoint::fingerprint`] covers it and reports an error if it becomes
+    /// unreadable.
+    pub fn record_file_read(&self, path: impl Into<PathBuf>) {
+        if let Ok(mut files) = self.read_files.lock() {
+            files.insert(path.into());
+        }
+    }
+
+    /// Content-and-metadata fingerprint of this checkpoint, covering every visible file in its
+    /// root, pipeline stages, component directories, and attached adapter directory, plus every
+    /// open shard's [`FileIdentity`].
+    ///
+    /// The digest is a pure deterministic function of on-disk state and does not depend on in-memory
+    /// read history (`sidecar` / `record_file_read`); every recorded read path is still stat-checked
+    /// so a deleted or unreadable file fails loudly instead of being silently omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O or checkpoint error whenever a directory listing or file stat fails; read
+    /// failures are never silently omitted from the fingerprint.
+    pub fn fingerprint(&self) -> Result<[u8; 32]> {
         fn feed_str(hasher: &mut sha2::Sha256, tag: &[u8], value: &str) {
             hasher.update(tag);
             hasher.update((value.len() as u64).to_le_bytes());
             hasher.update(value.as_bytes());
         }
 
-        fn feed_root_sidecars(hasher: &mut sha2::Sha256, dir: &Path) {
-            for name in [
-                "config.json",
-                "model_index.json",
-                "modular_model_index.json",
-                "quantization_config.json",
-                "generation_config.json",
-            ] {
-                let path = dir.join(name);
-                if let Ok(identity) = FileIdentity::of(&path) {
-                    feed_str(hasher, b"sidecar:", name);
-                    feed_str(hasher, b"id:", identity.as_str());
+        fn collect_dir(
+            base: &Path,
+            current: &Path,
+            skip_top_dirs: &BTreeSet<&str>,
+            skip_files: &BTreeSet<&Path>,
+            out: &mut BTreeMap<String, PathBuf>,
+        ) -> Result<()> {
+            let entries = service::read_dir(current).map_err(|source| Error::Io {
+                path: current.to_path_buf(),
+                source,
+            })?;
+            let is_top = current == base;
+            for entry in entries {
+                let entry = entry.map_err(|source| Error::Io {
+                    path: current.to_path_buf(),
+                    source,
+                })?;
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let link_meta = std::fs::symlink_metadata(&path).map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let file_type = link_meta.file_type();
+                if file_type.is_dir() {
+                    if is_top && skip_top_dirs.contains(name.as_ref()) {
+                        continue;
+                    }
+                    collect_dir(base, &path, skip_top_dirs, skip_files, out)?;
+                } else if file_type.is_file() {
+                    if skip_files.contains(path.as_path()) {
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    out.insert(rel, path);
+                } else if file_type.is_symlink() {
+                    let target_meta = std::fs::metadata(&path).map_err(|source| Error::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    // Follow symlinks to regular files (such as HF snapshot blob links), skipping
+                    // directory symlinks to prevent traversal cycles.
+                    if target_meta.is_file() && !skip_files.contains(path.as_path()) {
+                        let rel = path
+                            .strip_prefix(base)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned();
+                        out.insert(rel, path);
+                    }
                 }
             }
+            Ok(())
+        }
+
+        fn feed_directory_files(
+            hasher: &mut sha2::Sha256,
+            dir: &Path,
+            skip_top_dirs: &BTreeSet<&str>,
+            skip_files: &BTreeSet<&Path>,
+        ) -> Result<()> {
+            let mut discovered = BTreeMap::new();
+            collect_dir(dir, dir, skip_top_dirs, skip_files, &mut discovered)?;
+            for (rel, path) in discovered {
+                let identity = FileIdentity::of(&path)?;
+                feed_str(hasher, b"file:", &rel);
+                feed_str(hasher, b"id:", identity.as_str());
+            }
+            Ok(())
         }
 
         let mut hasher = sha2::Sha256::new();
         feed_str(&mut hasher, b"root:", &self.root().to_string_lossy());
-        feed_root_sidecars(&mut hasher, self.root());
+        let skip_top_dirs: BTreeSet<&str> = self
+            .stages
+            .keys()
+            .chain(self.directories.keys())
+            .map(String::as_str)
+            .collect();
+        let skip_files: BTreeSet<&Path> = self
+            .shards
+            .files()
+            .iter()
+            .map(CheckpointFile::path)
+            .collect();
+        feed_directory_files(&mut hasher, self.root(), &skip_top_dirs, &skip_files)?;
+
         for file in self.shards.files() {
             feed_str(&mut hasher, b"shard:", &file.path().to_string_lossy());
             feed_str(&mut hasher, b"id:", file.identity().as_str());
         }
         for (name, stage) in &self.stages {
             feed_str(&mut hasher, b"stage:", name);
-            hasher.update(stage.fingerprint());
+            hasher.update(stage.fingerprint()?);
         }
+        let no_dirs = BTreeSet::new();
+        let no_files = BTreeSet::new();
         for (name, directory) in &self.directories {
             feed_str(&mut hasher, b"dir:", name);
             feed_str(
@@ -510,10 +614,16 @@ impl Checkpoint {
                 b"path:",
                 &directory.directory().to_string_lossy(),
             );
-            feed_root_sidecars(&mut hasher, directory.directory());
+            feed_directory_files(&mut hasher, directory.directory(), &no_dirs, &no_files)?;
         }
         if let Some(fusion) = &self.adapter {
             hasher.update(b"adapter:1");
+            feed_str(
+                &mut hasher,
+                b"adapter_dir:",
+                &fusion.directory().to_string_lossy(),
+            );
+            feed_directory_files(&mut hasher, fusion.directory(), &no_dirs, &no_files)?;
             for name in self.shards.names() {
                 if let Some(delta) = fusion.delta(name) {
                     feed_str(&mut hasher, b"delta:", name);
@@ -523,7 +633,24 @@ impl Checkpoint {
         } else {
             hasher.update(b"adapter:0");
         }
-        hasher.finalize().into()
+        let recorded: Vec<PathBuf> = self
+            .read_files
+            .lock()
+            .map_err(|_| Error::Checkpoint {
+                path: self.root().to_path_buf(),
+                problem: "checkpoint read-file tracker poisoned".to_owned(),
+            })?
+            .iter()
+            .cloned()
+            .collect();
+        // Verify every previously read file remains readable on disk without folding in-memory read
+        // history into the digest stream: all visible files under root, stages, directories, and
+        // adapters are already covered deterministically above, so read-only queries (`sidecar`,
+        // `record_file_read`) must keep `fingerprint()` strictly idempotent.
+        for path in recorded {
+            let _ = FileIdentity::of(&path)?;
+        }
+        Ok(hasher.finalize().into())
     }
 
     /// The directory this checkpoint was opened at: a pipeline's, the directory of its own
@@ -610,13 +737,25 @@ impl Checkpoint {
         validate_relative_path(self.root(), relative)?;
         if let Some((component, file)) = relative.split_once('/') {
             if let Some(stage) = self.stages.get(component) {
-                return stage.shards.source.sidecar(file);
+                let value = stage.shards.source.sidecar(file)?;
+                if value.is_some() {
+                    stage.record_file_read(stage.shards.source.directory().join(file));
+                }
+                return Ok(value);
             }
             if let Some(directory) = self.directories.get(component) {
-                return directory.sidecar(file);
+                let value = directory.sidecar(file)?;
+                if value.is_some() {
+                    self.record_file_read(directory.directory().join(file));
+                }
+                return Ok(value);
             }
         }
-        self.shards.source.sidecar(relative)
+        let value = self.shards.source.sidecar(relative)?;
+        if value.is_some() {
+            self.record_file_read(self.shards.source.directory().join(relative));
+        }
+        Ok(value)
     }
 
     /// The checkpoint's shards.
@@ -1086,11 +1225,11 @@ mod tests {
         assert_eq!(opened.files().len(), 12);
         assert_eq!(opened.len(), 12);
         assert!(opened.is_current());
-        let fp_initial = opened.fingerprint();
+        let fp_initial = opened.fingerprint().expect("initial fingerprint");
 
         // A `fresh()` clone shares shards while keeping independent read-tracking state.
         let fresh = opened.fresh().expect("unadapted checkpoint clones freshly");
-        assert_eq!(fresh.fingerprint(), fp_initial);
+        assert_eq!(fresh.fingerprint().expect("fresh fingerprint"), fp_initial);
         assert_eq!(fresh.read("layer.5.weight").unwrap(), vec![5_u8; 4]);
         let (opened_read, _) = opened.reading();
         let (fresh_read, _) = fresh.reading();
@@ -1103,7 +1242,10 @@ mod tests {
             r#"{"model_type":"test","changed":true}"#,
         )
         .unwrap();
-        assert_ne!(opened.fingerprint(), fp_initial);
+        assert_ne!(
+            opened.fingerprint().expect("updated fingerprint"),
+            fp_initial
+        );
 
         write_shard(
             "model-00003-of-00012.safetensors",
@@ -1211,5 +1353,154 @@ mod tests {
                 .sidecar("a/../b.json")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fingerprint_covers_all_config_tokenizer_quant_and_adapter_files_and_errors_on_failure() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let scheduler_dir = root.path().join("scheduler");
+        std::fs::create_dir_all(&scheduler_dir).unwrap();
+        std::fs::write(
+            scheduler_dir.join("scheduler_config.json"),
+            r#"{"steps":50}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("hf_quant_config.json"),
+            r#"{"algo":"FP8"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("tokenizer.json"), r#"{"vocab":100}"#).unwrap();
+        shard(
+            root.path(),
+            &[("w.weight", FormatDtype::F32, &[2, 2], &[0u8; 16])],
+        );
+
+        // Attach an adapter with an extra contract file in its directory.
+        let adapter_dir = tempfile::tempdir().expect("adapter dir");
+        std::fs::write(
+            adapter_dir.path().join("fastvideo_inference.json"),
+            r#"{"steps":4}"#,
+        )
+        .unwrap();
+        let adapter_bytes = safetensors::serialize(
+            [(
+                "w.diff",
+                TensorView::new(FormatDtype::F32, vec![2, 2], &[0u8; 16]).unwrap(),
+            )],
+            Some(std::collections::HashMap::from([
+                ("format".to_owned(), "test-v1".to_owned()),
+                ("low_rank".to_owned(), "0".to_owned()),
+                ("diffs".to_owned(), "1".to_owned()),
+                ("assigned".to_owned(), "0".to_owned()),
+            ])),
+        )
+        .unwrap();
+        std::fs::write(
+            adapter_dir.path().join("adapter.safetensors"),
+            adapter_bytes,
+        )
+        .unwrap();
+        let format = hlse::model::AdapterFormat {
+            format: "test-v1".to_owned(),
+            file: "adapter.safetensors".to_owned(),
+            rules: vec![hlse::model::AdapterRule {
+                suffix: ".diff".to_owned(),
+                leaf: "weight".to_owned(),
+                role: hlse::model::AdapterRole::Diff,
+            }],
+            low_rank_key: "low_rank".to_owned(),
+            diff_key: "diffs".to_owned(),
+            assigned_key: "assigned".to_owned(),
+            rank_key: None,
+        };
+        let adapter = Adapter::open(&Source::Local(adapter_dir.path().to_path_buf()), &format)
+            .expect("adapter opens");
+        let checkpoint = Checkpoint::open(root.path())
+            .expect("open")
+            .attach(adapter)
+            .expect("attach");
+
+        let fp0 = checkpoint.fingerprint().expect("fp0");
+
+        // Editing scheduler config changes fingerprint.
+        std::fs::write(
+            scheduler_dir.join("scheduler_config.json"),
+            r#"{"steps":12}"#,
+        )
+        .unwrap();
+        let fp1 = checkpoint.fingerprint().expect("fp1");
+        assert_ne!(
+            fp1, fp0,
+            "scheduler config edit must invalidate fingerprint"
+        );
+
+        // Editing quantization manifest changes fingerprint.
+        std::fs::write(
+            root.path().join("hf_quant_config.json"),
+            r#"{"algo":"NVFP4"}"#,
+        )
+        .unwrap();
+        let fp2 = checkpoint.fingerprint().expect("fp2");
+        assert_ne!(
+            fp2, fp1,
+            "quantization manifest edit must invalidate fingerprint"
+        );
+
+        // Editing tokenizer changes fingerprint.
+        std::fs::write(root.path().join("tokenizer.json"), r#"{"vocab":200}"#).unwrap();
+        let fp3 = checkpoint.fingerprint().expect("fp3");
+        assert_ne!(fp3, fp2, "tokenizer edit must invalidate fingerprint");
+
+        // Editing adapter directory contract file changes fingerprint.
+        std::fs::write(
+            adapter_dir.path().join("fastvideo_inference.json"),
+            r#"{"steps":8}"#,
+        )
+        .unwrap();
+        let fp4 = checkpoint.fingerprint().expect("fp4");
+        assert_ne!(
+            fp4, fp3,
+            "adapter contract edit must invalidate fingerprint"
+        );
+
+        // Read-only queries (`sidecar`, `record_file_read`) and reopening via `fresh()` must leave
+        // `fingerprint()` strictly idempotent so shape/load caches hit on subsequent probes.
+        let sidecar = checkpoint.sidecar("hf_quant_config.json").unwrap();
+        assert!(sidecar.is_some());
+        let fp_after_sidecar = checkpoint.fingerprint().expect("fp after sidecar");
+        assert_eq!(
+            fp_after_sidecar, fp4,
+            "sidecar() must not mutate Checkpoint::fingerprint()"
+        );
+        checkpoint.record_file_read(root.path().join("tokenizer.json"));
+        let fp_after_record = checkpoint.fingerprint().expect("fp after record_file_read");
+        assert_eq!(
+            fp_after_record, fp4,
+            "record_file_read() must not mutate Checkpoint::fingerprint()"
+        );
+        let fresh = Checkpoint::open(root.path())
+            .expect("reopen")
+            .attach(
+                Adapter::open(&Source::Local(adapter_dir.path().to_path_buf()), &format)
+                    .expect("reopen adapter"),
+            )
+            .expect("reattach");
+        assert_eq!(
+            fresh.fingerprint().expect("fresh fp"),
+            fp4,
+            "freshly opened checkpoint must produce the same fingerprint"
+        );
+
+        // Deleting a recorded read file fails fingerprint instead of silently omitting it.
+        std::fs::remove_file(root.path().join("hf_quant_config.json")).unwrap();
+        assert!(
+            checkpoint.fingerprint().is_err(),
+            "missing recorded file must fail fingerprint"
+        );
+
+        // Missing checkpoint directory itself also returns an error.
+        let missing = Checkpoint::config_only(&root.path().join("does-not-exist"));
+        assert!(missing.fingerprint().is_err());
     }
 }

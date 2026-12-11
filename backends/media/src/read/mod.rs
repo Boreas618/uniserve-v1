@@ -40,7 +40,7 @@
 
 #[cfg(feature = "ffmpeg")]
 use crate::ffi;
-use crate::limits::elements;
+use crate::limits::{ChildLimits, elements_within};
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -64,16 +64,17 @@ struct Rgb24 {
     pixels: Vec<u8>,
 }
 
-/// A clip's bytes per frame and in total, checked against [`crate::limits::OUTPUT_BYTES`].
+/// A clip's bytes per frame and in total, checked against `max_bytes`.
 ///
 /// A clip comes from a peer, so an extent beyond what one media operation may hold must fail
 /// the request rather than overflow the arithmetic that sizes its buffers or allocate it.
-fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
+fn clip_bytes(clip: &VideoClip, max_bytes: usize) -> Result<(usize, usize)> {
     let (width, height) = (clip.resolution.0 as usize, clip.resolution.1 as usize);
-    let frame = elements::<u8>("a reference video's frame", &[width, height, 3])?;
-    let total = elements::<u8>(
+    let frame = elements_within::<u8>("a reference video's frame", &[width, height, 3], max_bytes)?;
+    let total = elements_within::<u8>(
         "a reference video's clip",
         &[clip.frames as usize, width, height, 3],
+        max_bytes,
     )?;
     Ok((frame, total))
 }
@@ -201,10 +202,36 @@ where
 /// `out` has another length;
 /// [`crate::Error::Codec`] when its format is unknown or decoding fails.
 pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
+    read_image_with_limits(encoded, transform, out, &ChildLimits::for_host())
+}
+
+/// Decodes, resizes, and crops a condition image bounded by caller-supplied [`ChildLimits`]
+/// (`limits.output_bytes` and `limits.effective_threads()`).
+///
+/// # Errors
+///
+/// As [`read_image`], using `limits.output_bytes` as the maximum raster size.
+pub fn read_image_with_limits(
+    encoded: &[u8],
+    transform: &ImageTransform,
+    out: &mut [u8],
+    limits: &ChildLimits,
+) -> Result<()> {
+    read_image_in_pool(encoded, transform, out, limits, None)
+}
+
+pub(crate) fn read_image_in_pool(
+    encoded: &[u8],
+    transform: &ImageTransform,
+    out: &mut [u8],
+    limits: &ChildLimits,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<()> {
     let (_, _, width, height) = transform.window;
-    let expected = elements::<u8>(
+    let expected = elements_within::<u8>(
         "a condition image's window",
         &[width as usize, height as usize, 3],
+        limits.output_bytes,
     )?;
     if out.len() != expected {
         return Err(Error::Invalid(
@@ -212,24 +239,32 @@ pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) ->
         ));
     }
 
-    fit_image(decode_rgb(encoded)?, transform, out)
+    fit_image(decode_rgb(encoded)?, transform, out, limits, pool)
 }
 
 /// Resizes `decoded` to `transform`'s raster and writes its window into `out`, which holds
 /// exactly the window.
-fn fit_image(decoded: Rgb24, transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
+fn fit_image(
+    decoded: Rgb24,
+    transform: &ImageTransform,
+    out: &mut [u8],
+    limits: &ChildLimits,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<()> {
     let (left, top, width, height) = transform.window;
     // Pillow's resize to the image's own size is a copy, so an image already
     // at its raster passes through unchanged.
     let image = if (decoded.width, decoded.height) == transform.resized {
         decoded
     } else {
-        let pixels = crate::resample::lanczos_resize(
+        let pixels = crate::resample::lanczos_resize_in_pool(
             &decoded.pixels,
             decoded.width,
             decoded.height,
             transform.resized.0,
             transform.resized.1,
+            limits,
+            pool,
         )?;
         Rgb24 {
             width: transform.resized.0,
@@ -357,7 +392,8 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
 /// size mid-stream, or it decodes to fewer frames than the clip states;
 /// [`crate::Error::Codec`] when the video cannot be demuxed or decoded.
 pub fn read_video(source: &std::fs::File, clip: &VideoClip, out: &mut [u8]) -> Result<()> {
-    let (_, expected) = clip_bytes(clip)?;
+    let limits = ChildLimits::for_host();
+    let (_, expected) = clip_bytes(clip, limits.output_bytes)?;
     if out.len() != expected {
         return Err(Error::Invalid(
             "a reference video's rows disagree with its clip".to_owned(),
@@ -365,7 +401,7 @@ pub fn read_video(source: &std::fs::File, clip: &VideoClip, out: &mut [u8]) -> R
     }
     #[cfg(feature = "ffmpeg")]
     {
-        read_video_with_limits(source, clip, out, &crate::limits::ChildLimits::for_host())
+        read_video_with_limits(source, clip, out, &limits)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
@@ -444,12 +480,13 @@ fn read_audio_ffmpeg(
     }
 
     let stereo = if transform.native_rate != transform.rate {
-        crate::resample::sinc_resample(
+        crate::resample::sinc_resample_with_limits(
             &planar,
             2,
             transform.source_samples,
             transform.native_rate,
             transform.rate,
+            limits.output_bytes,
         )?
     } else {
         planar
@@ -475,7 +512,7 @@ pub(crate) fn read_video_with_limits(
     out: &mut [u8],
     limits: &crate::limits::ChildLimits,
 ) -> Result<()> {
-    let (_, expected) = clip_bytes(clip)?;
+    let (_, expected) = clip_bytes(clip, limits.output_bytes)?;
     if out.len() != expected {
         return Err(Error::Invalid(
             "a reference video's rows disagree with its clip".to_owned(),

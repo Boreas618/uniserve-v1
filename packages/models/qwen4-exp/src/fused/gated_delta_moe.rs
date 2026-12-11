@@ -12,15 +12,15 @@ use hlse::mesh::{Axis, DeviceMesh, Parallel};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
-use super::experts::Nvfp4Stacks;
-use super::fused::{
+use layers::nn::{GatedDeltaConfig, Nvfp4Stacks};
+use layers::ops::{TensorExt, axes};
+
+use super::common::{
     check_expert_placement, check_nvfp4_columns, load_hyper_projections, load_router_and_shared,
     serves_eps, serves_experts, serves_placement, serves_streams,
 };
-use super::gated_delta::GatedDeltaConfig;
-use crate::ops::{
+use super::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-    TensorExt,
 };
 
 /// The routed block's shape: its experts, those a token routes to, the width of each, and the
@@ -84,7 +84,7 @@ impl GatedDeltaMoeLayer {
             && (config.key_dim, config.value_dim) == (128, 128)
             && config.width == 4
             && config.sigmoid_gate
-            && config.axes == crate::ops::axes::VALUE_KEY
+            && config.axes == axes::VALUE_KEY
             && serves_eps(config.eps)
     }
 

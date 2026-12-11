@@ -77,7 +77,7 @@ impl Service {
     }
 
     async fn dispatch_inner(&self, request: Request, progress: &Progress) -> Result<Response> {
-        let (locator, files, lookup) = match request {
+        let (locator, lookup) = match request {
             Request::Ping => return Ok(Response::Pong),
             // A medium answers with its memory file beside the frame, which `serve` sends.
             Request::FetchMedia(_) => {
@@ -85,26 +85,17 @@ impl Service {
                     message: "a medium is fetched only on a channel (`Service::serve`)".to_owned(),
                 });
             }
-            Request::ResolveCheckpoint {
-                locator,
-                files,
-                lookup,
-            } => (locator, files, lookup),
+            Request::ResolveCheckpoint { locator, lookup } => (locator, lookup),
         };
 
         let resolved = match lookup {
             Lookup::Cached => self.resolve_cached(&locator)?,
-            Lookup::Fetched => Some(
-                self.resolve_fetched(&locator, files.as_deref(), progress)
-                    .await?,
-            ),
+            Lookup::Fetched => Some(self.resolve_fetched(&locator, progress).await?),
             // A pinned release is resolved through the Hub alone, never as a local path.
             Lookup::Pinned => {
                 let asset = HubAsset::parse_pin(&locator)?;
                 let hub = self.hub()?;
-                let snapshot = hub
-                    .snapshot_with_progress(&asset, files.as_deref(), progress)
-                    .await?;
+                let snapshot = hub.snapshot_with_progress(&asset, progress).await?;
                 Some(Checkpoint {
                     directory: snapshot.directory().to_path_buf(),
                     files: snapshot.files().to_vec(),
@@ -145,12 +136,7 @@ impl Service {
         Ok(None)
     }
 
-    async fn resolve_fetched(
-        &self,
-        locator: &str,
-        files: Option<&[String]>,
-        progress: &Progress,
-    ) -> Result<Checkpoint> {
+    async fn resolve_fetched(&self, locator: &str, progress: &Progress) -> Result<Checkpoint> {
         if let Some(path) = local_path(locator) {
             if !path.is_dir() {
                 return Err(Error::invalid(format!(
@@ -167,7 +153,7 @@ impl Service {
         if is_hub_locator(locator) {
             let asset = HubAsset::parse_locator(locator)?;
             let hub = self.hub()?;
-            let snapshot = hub.snapshot_with_progress(&asset, files, progress).await?;
+            let snapshot = hub.snapshot_with_progress(&asset, progress).await?;
             return Ok(Checkpoint {
                 directory: snapshot.directory().to_path_buf(),
                 files: snapshot.files().to_vec(),
@@ -361,7 +347,6 @@ mod tests {
         let resp = service
             .dispatch(Request::ResolveCheckpoint {
                 locator: dir.path().display().to_string(),
-                files: None,
                 lookup: Lookup::Fetched,
             })
             .await;
@@ -377,7 +362,6 @@ mod tests {
         let resp = service
             .dispatch(Request::ResolveCheckpoint {
                 locator: "bad/../asset".to_owned(),
-                files: None,
                 lookup: Lookup::Fetched,
             })
             .await;
@@ -386,7 +370,6 @@ mod tests {
         let resp = service
             .dispatch(Request::ResolveCheckpoint {
                 locator: "s3://unregistered-bucket/model".to_owned(),
-                files: None,
                 lookup: Lookup::Fetched,
             })
             .await;
@@ -408,7 +391,6 @@ mod tests {
             let resp = service
                 .dispatch(Request::ResolveCheckpoint {
                     locator: locator.clone(),
-                    files: None,
                     lookup: Lookup::Pinned,
                 })
                 .await;
@@ -436,7 +418,6 @@ mod tests {
         service
             .dispatch(Request::ResolveCheckpoint {
                 locator: locator.to_owned(),
-                files: None,
                 lookup,
             })
             .await
@@ -617,7 +598,6 @@ mod tests {
         client_conn
             .deliver(&Request::ResolveCheckpoint {
                 locator: dir.path().display().to_string(),
-                files: None,
                 lookup: Lookup::Cached,
             })
             .unwrap();

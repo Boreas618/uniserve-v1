@@ -16,7 +16,6 @@ allocators.workspace = true
 builtin-kernels.workspace = true
 controllers.workspace = true
 dynamo.workspace = true
-fused-layers.workspace = true
 graph-runner.workspace = true
 host-tier.workspace = true
 http-api.workspace = true

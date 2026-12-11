@@ -1,6 +1,6 @@
 """The fused gated delta + routed experts layer's kernels on four GPUs.
 
-The kernels are ``packages/kernels/fused-layers``' ``gdn`` sources: the pack
+The kernels are ``packages/models/qwen4-exp``'s ``gdn`` sources: the pack
 module (``pack.cu``), which writes a layer's packed weights from a rank's
 checkpoint shards, and the layer chain (``chain.cu``), which runs one step of
 the layer on each of four ranks of a tensor split, both all-reduces inside
@@ -60,7 +60,7 @@ pytestmark = [
 
 ROOT = Path(__file__).resolve().parents[2]
 #: The kernels' sources and build modules, as the package compiles them.
-KERNELS = ROOT / "packages" / "kernels" / "fused-layers" / "kernels" / "gdn"
+KERNELS = ROOT / "packages" / "models" / "qwen4-exp" / "kernels" / "gdn"
 #: The compile helper and the C ABI headers every native module includes.
 COMPILE = ROOT / "backends" / "builder" / "python" / "src"
 INCLUDE = (

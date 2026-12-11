@@ -11,14 +11,14 @@ use hlse::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
-use super::columns::Columns;
-use super::experts::Nvfp4Stacks;
-use super::fused::{
+use layers::nn::{Columns, Nvfp4Stacks};
+
+use super::common::{
     check_expert_placement, check_nvfp4_columns, load_hyper_projections, load_router_and_shared,
     serves_eps, serves_experts, serves_placement, serves_streams, supports_sm10x,
 };
 use super::gated_delta_moe::{ExpertShape, StreamShape};
-use crate::ops::{
+use super::ops::{
     PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_DOWN_ROWS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
     SparseLayerAttentionArgs, SparseShape,

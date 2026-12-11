@@ -30,7 +30,7 @@ use std::fmt;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
@@ -54,16 +54,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The whole-request timeout of the Hub's listing when `HF_HUB_ETAG_TIMEOUT` states none: the
 /// Hugging Face clients' default for a repository's metadata.
 const DEFAULT_LISTING_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long another process may hold a blob's download without its partial file changing before
-/// this one stops waiting for it: a downloader that writes nothing for this long is stuck.
-const LOCK_SILENCE: Duration = Duration::from_secs(120);
-
-/// Maximum attempts for transient HTTP 429/5xx or connection errors (initial try + 2 retries).
-const MAX_HTTP_ATTEMPTS: usize = 3;
-
-/// Base backoff between transient HTTP retries when the server specifies no `Retry-After`.
-const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 
 /// Buffer threshold before flushing downloaded bytes to the blocking I/O pool, keeping Tokio's
 /// single-threaded reactor free for heartbeats without excessive per-chunk task overhead.
@@ -263,6 +253,47 @@ fn default_listing_timeout() -> Duration {
     DEFAULT_LISTING_TIMEOUT
 }
 
+/// Typed retry configuration for transient Hub HTTP responses (`429`, `5xx`, or non-timeout
+/// connection errors).
+///
+/// Setting `max_attempts` to `1` disables in-call retries and relies on HTTP `Range` resume on
+/// the next resolution attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryConfig {
+    /// Total attempts per HTTP request (`1` means initial try only, no retries).
+    pub max_attempts: usize,
+    /// Base delay for exponential jittered backoff when the server omits `Retry-After`.
+    pub base_delay: Duration,
+}
+
+impl RetryConfig {
+    /// Disables in-call HTTP retries, relying purely on caller retry + HTTP `Range` resume.
+    pub const fn none() -> Self {
+        Self {
+            max_attempts: 1,
+            base_delay: Duration::ZERO,
+        }
+    }
+
+    /// Effective attempt count (always at least `1`).
+    pub const fn attempts(&self) -> usize {
+        if self.max_attempts == 0 {
+            1
+        } else {
+            self.max_attempts
+        }
+    }
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(100),
+        }
+    }
+}
+
 /// Standard Hugging Face environment settings (`HF_HUB_CACHE`, `HF_HOME`, `HF_ENDPOINT`,
 /// `HF_TOKEN`, `HF_HUB_OFFLINE`, `HF_HUB_DOWNLOAD_TIMEOUT`, `HF_HUB_ETAG_TIMEOUT`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +316,9 @@ pub struct HubSettings {
     /// seconds; 10 by default).
     #[serde(default = "default_listing_timeout")]
     pub listing_timeout: Duration,
+    /// Retry policy for transient HTTP `429`/`5xx` and non-timeout connection errors.
+    #[serde(default)]
+    pub retry: RetryConfig,
 }
 
 impl HubSettings {
@@ -359,6 +393,7 @@ impl HubSettings {
             offline,
             timeout: seconds("HF_HUB_DOWNLOAD_TIMEOUT", DEFAULT_TIMEOUT)?,
             listing_timeout: seconds("HF_HUB_ETAG_TIMEOUT", DEFAULT_LISTING_TIMEOUT)?,
+            retry: RetryConfig::default(),
         })
     }
 }
@@ -373,6 +408,7 @@ pub struct Hub {
     offline: bool,
     timeout: Duration,
     listing_timeout: Duration,
+    retry: RetryConfig,
 }
 
 /// A snapshot directory with the commit it is of and the files of it that were resolved.
@@ -516,6 +552,7 @@ impl Hub {
             offline: settings.offline,
             timeout: settings.timeout,
             listing_timeout: settings.listing_timeout,
+            retry: settings.retry,
         })
     }
 
@@ -575,11 +612,11 @@ impl Hub {
         })
     }
 
-    /// Resolves `asset` to a complete local [`Snapshot`] holding `selection` (its files relative
-    /// to the asset's folder; every file of it when `None`), fetching what the cache lacks.
+    /// Resolves `asset` to a complete local [`Snapshot`] holding every file of the asset's scope,
+    /// fetching what the cache lacks.
     ///
     /// A snapshot recorded complete is returned without contacting the Hub. Otherwise the Hub's
-    /// listing of the revision is read; a cache already holding every wanted file with matching
+    /// listing of the revision is read; a cache already holding every listed file with matching
     /// size and cryptographic digest is returned (and, in the primary cache, recorded complete),
     /// and else the missing files are fetched into the primary cache, each checked against its
     /// listed size and digest before it enters the snapshot. The revision's `refs` entry and the
@@ -589,16 +626,10 @@ impl Hub {
     ///
     /// [`Error::NotCached`] when offline without a cached snapshot; [`Error::Remote`] when the Hub
     /// fails, a request times out, the listing names an unsafe path or a non-commit, or a fetched
-    /// file differs from its listing; [`Error::Invalid`] when `selection` names an unsafe path or
-    /// a file the listing does not hold; [`Error::Io`] when the cache cannot be written.
-    pub async fn snapshot(
-        &self,
-        asset: &HubAsset,
-        selection: Option<&[String]>,
-    ) -> Result<Snapshot> {
+    /// file differs from its listing; [`Error::Io`] when the cache cannot be written.
+    pub async fn snapshot(&self, asset: &HubAsset) -> Result<Snapshot> {
         let progress = Progress::new();
-        self.snapshot_with_progress(asset, selection, &progress)
-            .await
+        self.snapshot_with_progress(asset, &progress).await
     }
 
     /// Like [`Self::snapshot`], reporting monotonic byte/stage progress into `progress` so
@@ -606,59 +637,31 @@ impl Hub {
     pub(crate) async fn snapshot_with_progress(
         &self,
         asset: &HubAsset,
-        selection: Option<&[String]>,
         progress: &Progress,
     ) -> Result<Snapshot> {
-        if let Some(selection) = selection {
-            for name in selection {
-                if !plain_path(name) {
-                    return Err(Error::invalid(format!(
-                        "selection names {name:?}, which is not a relative path of plain segments"
-                    )));
-                }
-            }
-        }
         if self.offline {
-            let snapshot = self.cached_snapshot(asset)?;
-            if let Some(selection) = selection {
-                if let Some(missing) = selection
-                    .iter()
-                    .find(|name| !snapshot.directory.join(name).is_file())
-                {
-                    return Err(Error::NotCached {
-                        asset: asset.to_string(),
-                        path: snapshot.directory.join(missing),
-                    });
-                }
-                return Ok(Snapshot {
-                    files: selection.to_vec(),
-                    ..snapshot
-                });
-            }
-            return Ok(snapshot);
+            return self.cached_snapshot(asset);
         }
         for cache in self.caches() {
             if let Cached::Complete(snapshot) = lookup(cache, asset)? {
-                return select(asset, snapshot, selection);
+                return Ok(snapshot);
             }
         }
 
         let (commit, scope) = self.listing(asset, progress).await?;
-        let wanted = wanted(asset, &scope, selection)?;
-        let whole = selection.is_none();
-        let files = relative(asset, &wanted);
+        let files = relative(asset, &scope);
 
-        // A cache that already holds every wanted file at its listed size AND verified digest
+        // A cache that already holds every listed file at its listed size AND verified digest
         // holds the snapshot (preventing unverified third-party/corrupt files from being promoted
         // to `complete: true`).
         for (index, cache) in self.caches().enumerate() {
             let root = asset.snapshot_root(cache, &commit);
-            if wanted
+            if scope
                 .iter()
                 .all(|file| sized(&root.join(&file.path), file.size))
             {
                 let mut all_valid = true;
-                for file in &wanted {
+                for file in &scope {
                     if !verify_file_digest(root.join(&file.path), file.clone(), progress.clone())
                         .await?
                     {
@@ -667,7 +670,7 @@ impl Hub {
                     }
                 }
                 if all_valid {
-                    if index == 0 && whole {
+                    if index == 0 {
                         self.finish(asset, &commit, scope)?;
                     }
                     return Ok(Snapshot {
@@ -680,24 +683,19 @@ impl Hub {
         }
 
         // Record the scope as incomplete before modifying any file so an interrupted fetch is
-        // never read as another client's complete snapshot — but never clobber an already-complete
-        // record during a partial `selection` fetch.
+        // never read as another client's complete snapshot.
         let record_path = asset.record_path(&self.cache, &commit);
-        if whole || !record_is_complete(&record_path) {
-            write_atomically(
-                &record_path,
-                &record_bytes(&Record {
-                    complete: false,
-                    files: scope.clone(),
-                })?,
-            )?;
-        }
-        for file in &wanted {
+        write_atomically(
+            &record_path,
+            &record_bytes(&Record {
+                complete: false,
+                files: scope.clone(),
+            })?,
+        )?;
+        for file in &scope {
             self.place(asset, &commit, file, progress).await?;
         }
-        if whole {
-            self.finish(asset, &commit, scope)?;
-        }
+        self.finish(asset, &commit, scope)?;
         Ok(Snapshot {
             directory: asset.within(asset.snapshot_root(&self.cache, &commit)),
             commit,
@@ -1084,12 +1082,14 @@ impl Hub {
     }
 
     /// Executes an HTTP request with bounded jittered backoff on transient failures (`429`,
-    /// `5xx`, or non-timeout connection errors), honoring HTTP `Retry-After` when present.
-    /// Timeouts fail immediately without multiplying the configured timeout budget.
+    /// `5xx`, or non-timeout connection errors) according to `self.retry`, honoring HTTP
+    /// `Retry-After` when present. Timeouts fail immediately without multiplying the configured
+    /// timeout budget.
     async fn send_with_retry(
         &self,
         mut build: impl FnMut() -> reqwest::RequestBuilder,
     ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let max_attempts = self.retry.attempts();
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1098,9 +1098,9 @@ impl Hub {
                     let status = response.status();
                     let retryable =
                         status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-                    if retryable && attempt < MAX_HTTP_ATTEMPTS {
+                    if retryable && attempt < max_attempts {
                         let delay = retry_after(&response, self.timeout)
-                            .unwrap_or_else(|| jittered_backoff(attempt));
+                            .unwrap_or_else(|| jittered_backoff(attempt, self.retry.base_delay));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -1109,8 +1109,8 @@ impl Hub {
                 Err(error) => {
                     let retryable =
                         !error.is_timeout() && (error.is_connect() || error.is_request());
-                    if retryable && attempt < MAX_HTTP_ATTEMPTS {
-                        tokio::time::sleep(jittered_backoff(attempt)).await;
+                    if retryable && attempt < max_attempts {
+                        tokio::time::sleep(jittered_backoff(attempt, self.retry.base_delay)).await;
                         continue;
                     }
                     return Err(error);
@@ -1159,9 +1159,12 @@ fn retry_after(response: &reqwest::Response, max_wait: Duration) -> Option<Durat
 
 /// Computes exponential backoff with sub-millisecond wall-clock jitter to avoid synchronized retry
 /// herds across concurrent workers.
-fn jittered_backoff(attempt: usize) -> Duration {
+fn jittered_backoff(attempt: usize, base_delay: Duration) -> Duration {
+    if base_delay.is_zero() {
+        return Duration::ZERO;
+    }
     let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(8);
-    let base = RETRY_BASE_DELAY.saturating_mul(1u32 << shift);
+    let base = base_delay.saturating_mul(1u32 << shift);
     let base_ns = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX).max(1);
     let salt = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1197,14 +1200,6 @@ async fn verify_file_digest(path: PathBuf, file: Listed, progress: Progress) -> 
         path: error_path,
         source,
     })
-}
-
-/// Whether `record_path` already holds a complete listing record.
-fn record_is_complete(record_path: &Path) -> bool {
-    std::fs::read(record_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
-        .is_some_and(|record| record.complete)
 }
 
 /// What `cache` holds of `asset` at the commit its revision names.
@@ -1264,38 +1259,6 @@ fn lookup(cache: &CacheDir, asset: &HubAsset) -> Result<Cached> {
         }),
         None => Cached::Absent,
     })
-}
-
-/// `snapshot`, complete for its scope, as the resolution of `selection`.
-fn select(asset: &HubAsset, snapshot: Snapshot, selection: Option<&[String]>) -> Result<Snapshot> {
-    let Some(selection) = selection else {
-        return Ok(snapshot);
-    };
-    if let Some(missing) = selection.iter().find(|name| !snapshot.files.contains(name)) {
-        return Err(Error::invalid(format!("{asset} lists no file {missing:?}")));
-    }
-    Ok(Snapshot {
-        files: selection.to_vec(),
-        ..snapshot
-    })
-}
-
-/// The files of `scope` that `selection` (names relative to `asset`'s folder) asks for.
-fn wanted(asset: &HubAsset, scope: &[Listed], selection: Option<&[String]>) -> Result<Vec<Listed>> {
-    let Some(selection) = selection else {
-        return Ok(scope.to_vec());
-    };
-    let names = relative(asset, scope);
-    selection
-        .iter()
-        .map(|name| {
-            names
-                .iter()
-                .position(|listed| listed == name)
-                .map(|index| scope[index].clone())
-                .ok_or_else(|| Error::invalid(format!("{asset} lists no file {name:?}")))
-        })
-        .collect()
 }
 
 /// The paths of `files` relative to `asset`'s folder.
@@ -1405,9 +1368,14 @@ fn link(pointer: &Path, file: &Listed) -> Result<()> {
 
 /// Takes the `flock(2)` serializing `partial`'s download among processes via blocking kernel wait
 /// on Tokio's blocking pool (waking immediately when the peer releases or exits, with zero polling
-/// sleep). While contended, observes `partial`'s size/mtime on [`service::download::HEARTBEAT`]
-/// ticks, advancing `progress` whenever the peer writes bytes and failing after [`LOCK_SILENCE`]
-/// with no writes. Lock files stay in place to preserve `flock(2)` inode identity across contenders.
+/// sleep).
+///
+/// Holder liveness is determined directly by the kernel file lock itself: if the holding process
+/// finishes, crashes, or is terminated by its own read timeout / supervisor, the kernel releases
+/// `flock(2)` immediately. While waiting on a live holder, advances `progress` on
+/// [`service::download::HEARTBEAT`] ticks (reflecting observed byte growth in `partial`) so the
+/// supervisor keeps the waiting helper alive until the lock transfers. Lock files stay in place to
+/// preserve `flock(2)` inode identity across contenders.
 async fn lock_blob(
     path: PathBuf,
     partial: PathBuf,
@@ -1427,19 +1395,14 @@ async fn lock_blob(
             Ok(lock)
         });
 
-    let read_state = |partial: PathBuf| async move {
-        tokio::task::spawn_blocking(move || {
-            std::fs::metadata(&partial)
-                .ok()
-                .map(|facts| (facts.len(), facts.modified().ok()))
-        })
-        .await
-        .ok()
-        .flatten()
+    let read_len = |partial: PathBuf| async move {
+        tokio::task::spawn_blocking(move || std::fs::metadata(&partial).ok().map(|m| m.len()))
+            .await
+            .ok()
+            .flatten()
     };
 
-    let mut seen = read_state(partial.clone()).await;
-    let mut changed = Instant::now();
+    let mut seen_len = read_len(partial.clone()).await;
     let start = tokio::time::Instant::now() + service::download::HEARTBEAT;
     let mut watch = tokio::time::interval_at(start, service::download::HEARTBEAT);
     loop {
@@ -1448,21 +1411,14 @@ async fn lock_blob(
                 return locked.map_err(|error| format!("locking {}: {error}", path.display()))?;
             }
             _ = watch.tick() => {
-                let now = read_state(partial.clone()).await;
-                if now != seen {
-                    if let Some((len, _)) = now {
-                        let prev = seen.map_or(0, |(prev_len, _)| prev_len);
-                        progress.advance(len.saturating_sub(prev));
-                    } else {
-                        progress.advance(1);
-                    }
-                    seen = now;
-                    changed = Instant::now();
-                } else if changed.elapsed() >= LOCK_SILENCE {
-                    return Err(format!(
-                        "another process holds its download and wrote nothing for {LOCK_SILENCE:?}"
-                    ));
-                }
+                let now_len = read_len(partial.clone()).await;
+                let delta = match (now_len, seen_len) {
+                    (Some(now), Some(prev)) => now.saturating_sub(prev),
+                    (Some(now), None) => now,
+                    (None, _) => 1,
+                };
+                progress.advance(delta);
+                seen_len = now_len;
             }
         }
     }
@@ -1829,7 +1785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_snapshot_validates_and_filters_selection() {
+    async fn offline_snapshot_reads_complete_cached_snapshot() {
         let cache = tempfile::tempdir().unwrap();
         let sha = "bcf40ca6f457ed66f8badf13514943e390205fca";
         let snap = cache
@@ -1849,18 +1805,61 @@ mod tests {
             offline: true,
             timeout: DEFAULT_TIMEOUT,
             listing_timeout: DEFAULT_LISTING_TIMEOUT,
+            retry: RetryConfig::none(),
         })
         .unwrap();
         let asset = HubAsset::parse(&format!("org/model@{sha}")).unwrap();
 
-        // Path traversal in selection must be rejected even offline.
-        let escaped = vec!["../outside.txt".to_owned()];
-        assert!(hub.snapshot(&asset, Some(&escaped)).await.is_err());
+        let found = hub.snapshot(&asset).await.unwrap();
+        assert_eq!(found.directory(), snap);
+    }
 
-        // Valid selection returns only the requested files.
-        let sel = vec!["config.json".to_owned()];
-        let found = hub.snapshot(&asset, Some(&sel)).await.unwrap();
-        assert_eq!(found.files(), &["config.json"]);
+    #[tokio::test]
+    async fn lock_blob_transfers_immediately_when_holder_releases_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("blob.lock");
+        let partial_path = dir.path().join("blob.incomplete");
+        std::fs::write(&partial_path, b"part").unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let progress = Progress::new();
+        let waiter = tokio::spawn(lock_blob(
+            lock_path.clone(),
+            partial_path.clone(),
+            progress.clone(),
+        ));
+
+        // Release the OS file lock and verify the waiter acquires it promptly.
+        drop(holder);
+        let acquired = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("lock_blob did not wake after holder released flock")
+            .expect("lock_blob task panicked")
+            .expect("lock_blob failed");
+        drop(acquired);
+    }
+
+    #[test]
+    fn retry_config_attempts_and_backoff_are_well_formed() {
+        assert_eq!(RetryConfig::none().attempts(), 1);
+        assert_eq!(
+            RetryConfig {
+                max_attempts: 0,
+                base_delay: Duration::ZERO,
+            }
+            .attempts(),
+            1
+        );
+        assert_eq!(jittered_backoff(1, Duration::ZERO), Duration::ZERO);
+        let d = jittered_backoff(2, Duration::from_millis(50));
+        assert!(d >= Duration::from_millis(100) && d < Duration::from_millis(200));
     }
 
     #[test]
@@ -1884,6 +1883,7 @@ mod tests {
             offline: true,
             timeout: DEFAULT_TIMEOUT,
             listing_timeout: DEFAULT_LISTING_TIMEOUT,
+            retry: RetryConfig::default(),
         })
         .unwrap();
         let asset = HubAsset::parse(&format!("FastVideo/FastH3@{sha}/vsa-datafree")).unwrap();

@@ -21,6 +21,8 @@
 
 pub mod attention;
 pub mod config;
+pub mod fused;
+pub mod kernels;
 pub mod layer;
 mod model;
 pub mod mtp;
@@ -36,7 +38,9 @@ use hlse::register;
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 
-/// Registers the model and its processors for checkpoints of [`ARCHITECTURE`].
+/// Registers the model, its processors, and its fused decoder-layer kernels for checkpoints of
+/// [`ARCHITECTURE`].
 pub fn register() {
+    kernels::register();
     register::model::with_processor::<Qwen4Exp, Qwen4ExpProcessor>(ARCHITECTURE);
 }

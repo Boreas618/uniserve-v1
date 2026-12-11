@@ -9,9 +9,6 @@
 
 fn main() {
     builtin_kernels::register();
-    // Fused decoder-layer kernels for the tensor-parallel rank shapes their modules are built for,
-    // which model packages select on matching devices and shapes.
-    fused_layers::register();
     // Speculative decoding's acceptance, the kernel package a deployment may replace.
     accept::register();
     // Built-in in-instance host-tier byte budget (256 MiB); a deployment overrides this by

@@ -62,7 +62,7 @@ pub(super) fn cached_probe(
     let shape_key = ShapeCacheKey {
         builtins: builtins.bytes_digest(),
         module: module.map(Module::bytes_digest),
-        checkpoint: checkpoint.fingerprint(),
+        checkpoint: checkpoint.fingerprint()?,
         architecture: architecture.to_owned(),
         placement,
         unread: unread.to_vec(),
@@ -884,7 +884,7 @@ mod tests {
         let make_key = |builtins_tag: u8, rank: u8| ShapeCacheKey {
             builtins: [builtins_tag; 32],
             module: None,
-            checkpoint: checkpoint.fingerprint(),
+            checkpoint: checkpoint.fingerprint().unwrap(),
             architecture: "M".to_owned(),
             placement: vec![rank],
             unread: Vec::new(),
@@ -908,10 +908,14 @@ mod tests {
         let registry = ShapeRegistry::new();
         let mut probes = 0usize;
 
-        // First probe populates the cache; a repeat lookup hits without re-probing.
+        // First probe reads checkpoint sidecars/files (as `probe_shapes` does via `ObjectWire`)
+        // and populates the cache; a repeat lookup on the same handle must still hit because
+        // `Checkpoint::fingerprint()` is invariant under read history.
         let r0_g1 = registry
             .resolve(make_key(1, 0), &checkpoint, || {
                 probes += 1;
+                let _ = checkpoint.sidecar("config.json")?;
+                checkpoint.record_file_read(dir.path().join("config.json"));
                 Ok(sample_shapes(1024))
             })
             .unwrap();
@@ -924,6 +928,15 @@ mod tests {
         assert_eq!(probes, 1);
         assert_eq!(r0_g1.width, 1024);
         assert_eq!(r0_g1_hit.width, 1024);
+
+        // A freshly opened checkpoint handle over the same unchanged directory must match
+        // `same_deployment_slot` so hot-update generation supersession evicts the prior entry.
+        let reopened = Arc::new(weights::Checkpoint::config_only(dir.path()));
+        assert_eq!(
+            reopened.fingerprint().unwrap(),
+            checkpoint.fingerprint().unwrap(),
+            "probed and freshly opened checkpoint handles must share the same fingerprint"
+        );
 
         // A second rank (different placement) coexists without evicting rank 0.
         let _r1_g1 = registry

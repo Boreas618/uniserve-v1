@@ -859,7 +859,7 @@ pub(crate) fn drafter_identity(
         weights::Checkpoint::open(directory)
             .with_context(|| format!("opening the drafter checkpoint {}", directory.display()))?
     };
-    Ok(Some(storage::Key(checkpoint.fingerprint())))
+    Ok(Some(storage::Key(checkpoint.fingerprint()?)))
 }
 
 /// The checkpoint the model of a deployment of `config` reads: its model's checkpoint
@@ -895,12 +895,13 @@ pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<we
     }
 }
 
-/// `checkpoint` with the weight adapter in `directory` (`model.lora_path`, a `fastvideo-lora-v2`
-/// container, `weights::adapter::FastVideoLora`) fused into the weights it edits, so every read of an
-/// edited tensor returns the adapted value (`weights::Checkpoint::attach`): a flat checkpoint's own
-/// shards, or the one stage of a pipeline that holds every parameter the adapter edits. Where
-/// several stages hold them (a release's networks of one architecture), the stage is the one
-/// the deployment's worker groups read: a deployment places one of them.
+/// `checkpoint` with the weight adapter in `directory` (`model.lora_path`), opened using the
+/// declarative [`hlse::model::AdapterFormat`] declared by the checkpoint's registered model
+/// (`Model::adapter_format`), fused into the weights it edits so every read of an edited tensor
+/// returns the adapted value (`weights::Checkpoint::attach`): a flat checkpoint's own shards, or
+/// the one stage of a pipeline that holds every parameter the adapter edits. Where several stages
+/// hold them (a release's networks of one architecture), the stage is the one the deployment's
+/// worker groups read: a deployment places one of them.
 ///
 /// The adapter's directory is presented beside the checkpoint's own (`package::host::Files`),
 /// which is how the model reads the contract of the student the adapter is; a checkpoint that
@@ -909,18 +910,39 @@ pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<we
 ///
 /// # Errors
 ///
-/// An adapter that does not open or whose directory holds no file beside its container (the
-/// student's contract), a checkpoint that states a file of the adapter's directory,
-/// no stage or several the deployment reads that hold what the adapter edits, or a fusion the
-/// stage refuses (a delta of other extents, an assignment of a tensor it holds).
+/// A model that declares no adapter format, an adapter that does not open or whose directory holds
+/// no file beside its container (the student's contract), a checkpoint that states a file of the
+/// adapter's directory, no stage or several the deployment reads that hold what the adapter edits,
+/// or a fusion the stage refuses (a delta of other extents, an assignment of a tensor it holds).
 fn adapted(
     checkpoint: weights::Checkpoint,
     directory: &Path,
     config: &proto::config::EngineConfig,
 ) -> Result<weights::Checkpoint> {
-    let format = weights::adapter::FastVideoLora;
-    let adapter =
-        weights::Adapter::open(&weights::Source::Local(directory.to_path_buf()), &format)?;
+    let built = crate::package::module(&config.builtins)?;
+    let module = config
+        .package
+        .as_ref()
+        .map(crate::package::module)
+        .transpose()?;
+    let format = crate::package::adapter_format((&built, module.as_ref()), &checkpoint)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the registered model for {} declares no weight adapter format for lora_path",
+                checkpoint.root().display()
+            )
+        })?;
+    adapted_with_format(checkpoint, directory, &format, config)
+}
+
+/// Fuses the adapter in `directory` under a resolved `format` into `checkpoint`.
+fn adapted_with_format(
+    checkpoint: weights::Checkpoint,
+    directory: &Path,
+    format: &hlse::model::AdapterFormat,
+    config: &proto::config::EngineConfig,
+) -> Result<weights::Checkpoint> {
+    let adapter = weights::Adapter::open(&weights::Source::Local(directory.to_path_buf()), format)?;
 
     // The files the adapter's directory presents over the checkpoint's root: its container is
     // read as the adapter, every other visible file in place of the checkpoint's own. An
@@ -932,7 +954,7 @@ fn adapted(
     for entry in listed {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == weights::adapter::FastVideoLora::FILE {
+        if name.starts_with('.') || name == format.file {
             continue;
         }
         if !entry.path().is_file() {
@@ -949,7 +971,7 @@ fn adapted(
     if presented == 0 {
         bail!(
             "the adapter's directory holds only {}, and no contract of the student it is",
-            weights::adapter::FastVideoLora::FILE
+            format.file
         );
     }
 
@@ -1175,10 +1197,35 @@ pub(crate) fn beside(launch: &EngineArgs) -> Option<u64> {
 mod tests {
     use std::path::Path;
 
+    use hlse::model::{AdapterFormat, AdapterRole, AdapterRule};
     use nn_testing::{encode, write_file};
     use weights::DType;
 
-    use super::read_checkpoint;
+    use super::adapted_with_format;
+
+    /// A declarative test adapter container format.
+    fn test_adapter_format() -> AdapterFormat {
+        let rule = |suffix: &str, leaf: &str, role: AdapterRole| AdapterRule {
+            suffix: suffix.to_owned(),
+            leaf: leaf.to_owned(),
+            role,
+        };
+        AdapterFormat {
+            format: "test-lora-v1".to_owned(),
+            file: "adapter_model.safetensors".to_owned(),
+            rules: vec![
+                rule(".lora_A.weight", "weight", AdapterRole::Down),
+                rule(".lora_B.weight", "weight", AdapterRole::Up),
+                rule(".diff_b", "bias", AdapterRole::Diff),
+                rule(".diff", "weight", AdapterRole::Diff),
+                rule(".set_weight", "weight", AdapterRole::Assign),
+            ],
+            low_rank_key: "low_rank_tensors".to_owned(),
+            diff_key: "diff_tensors".to_owned(),
+            assigned_key: "set_weight_tensors".to_owned(),
+            rank_key: Some("rank".to_owned()),
+        }
+    }
 
     /// A deployment whose checkpoint is the one at `model` and whose weight adapter
     /// (`lora_path`) is the one in `adapter`.
@@ -1207,7 +1254,7 @@ mod tests {
     }
 
     /// A flat checkpoint of one `[2, 3]` projection and an untouched vector, and a rank-one
-    /// `fastvideo-lora-v2` adapter of the projection whose down factor has `inputs` columns.
+    /// adapter of the projection whose down factor has `inputs` columns.
     fn checkpoint_and_adapter(inputs: usize) -> (tempfile::TempDir, tempfile::TempDir) {
         let model = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1231,7 +1278,7 @@ mod tests {
         shard(
             &adapter.path().join("adapter_model.safetensors"),
             &[
-                ("format", "fastvideo-lora-v2"),
+                ("format", "test-lora-v1"),
                 ("low_rank_tensors", "2"),
                 ("diff_tensors", "0"),
                 ("set_weight_tensors", "0"),
@@ -1253,11 +1300,14 @@ mod tests {
     /// A deployment that states a weight adapter reads its checkpoint with the adapter fused:
     /// an edited weight is the base plus the product of the adapter's factors, every other
     /// weight as stored; an adapter whose factors do not match the weight they edit refuses the
-    /// load, naming `lora_path`, rather than serving the base weights.
+    /// load rather than serving the base weights.
     #[test]
     fn a_deployment_reads_its_checkpoint_with_its_weight_adapter_fused() {
+        let format = test_adapter_format();
         let (model, adapter) = checkpoint_and_adapter(3);
-        let checkpoint = read_checkpoint(&deployment(model.path(), adapter.path())).unwrap();
+        let config = deployment(model.path(), adapter.path());
+        let opened = weights::Checkpoint::open(model.path()).unwrap();
+        let checkpoint = adapted_with_format(opened, adapter.path(), &format, &config).unwrap();
 
         // `W + up @ down`: [1, 2, 3] scaled by 0.5 and by -1, added to each row.
         assert_eq!(
@@ -1268,10 +1318,11 @@ mod tests {
 
         // A down factor of four inputs edits a weight of three.
         let (model, adapter) = checkpoint_and_adapter(4);
-        let Err(refused) = read_checkpoint(&deployment(model.path(), adapter.path())) else {
-            panic!("an adapter of other extents is refused at load");
-        };
-        let message = format!("{refused:#}");
-        assert!(message.contains("lora_path"), "{message}");
+        let config = deployment(model.path(), adapter.path());
+        let opened = weights::Checkpoint::open(model.path()).unwrap();
+        assert!(
+            adapted_with_format(opened, adapter.path(), &format, &config).is_err(),
+            "an adapter of other extents is refused at load"
+        );
     }
 }

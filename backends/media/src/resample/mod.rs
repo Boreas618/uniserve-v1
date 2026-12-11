@@ -16,10 +16,11 @@ mod lanczos;
 mod sinc;
 
 use crate::Result;
-// The resamplers size every buffer with it.
-use crate::limits::elements;
+use crate::limits::ChildLimits;
 
-/// Resizes an RGB24 image with Pillow's LANCZOS filter.
+pub(crate) use lanczos::lanczos_resize_in_pool;
+
+/// Resizes an RGB24 image with Pillow's LANCZOS filter using default host [`ChildLimits`].
 ///
 /// `src` is `[height, width, 3]` uint8, row-major; the result is
 /// `[out_height, out_width, 3]`. Reproduces `PIL.Image.resize(size,
@@ -38,10 +39,35 @@ pub fn lanczos_resize(
     out_width: u32,
     out_height: u32,
 ) -> Result<Vec<u8>> {
-    lanczos::lanczos_resize(src, width, height, out_width, out_height)
+    lanczos_resize_with_limits(
+        src,
+        width,
+        height,
+        out_width,
+        out_height,
+        &ChildLimits::for_host(),
+    )
 }
 
-/// Resamples planar float audio with torchaudio's sinc interpolation.
+/// Resizes an RGB24 image with Pillow's LANCZOS filter bounded by caller-supplied [`ChildLimits`]
+/// (`limits.output_bytes` and `limits.effective_threads()`).
+///
+/// # Errors
+///
+/// [`crate::Error::Invalid`] when the dimensions are zero, `src` does not hold
+/// `height * width * 3` bytes, or any intermediate/output buffer exceeds `limits.output_bytes`.
+pub fn lanczos_resize_with_limits(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    limits: &ChildLimits,
+) -> Result<Vec<u8>> {
+    lanczos::lanczos_resize_with_limits(src, width, height, out_width, out_height, limits)
+}
+
+/// Resamples planar float audio with torchaudio's sinc interpolation, bounded by `max_bytes`.
 ///
 /// `input` is `channels` planes of `length` samples each, contiguous, float32;
 /// the result has the same layout at `new_freq`. Reproduces
@@ -52,9 +78,21 @@ pub fn lanczos_resize(
 ///
 /// # Errors
 ///
-/// [`crate::Error::Invalid`] when a rate is zero or `input` is not `channels *
-/// length` samples.
+/// [`crate::Error::Invalid`] when a rate is zero, `input` is not `channels *
+/// length` samples, or a filter bank or output buffer exceeds `max_bytes`.
 #[cfg(feature = "ffmpeg")]
+pub(crate) fn sinc_resample_with_limits(
+    input: &[f32],
+    channels: usize,
+    length: usize,
+    orig_freq: u32,
+    new_freq: u32,
+    max_bytes: usize,
+) -> Result<Vec<f32>> {
+    sinc::sinc_resample_with_limits(input, channels, length, orig_freq, new_freq, max_bytes)
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
 pub(crate) fn sinc_resample(
     input: &[f32],
     channels: usize,
@@ -62,7 +100,14 @@ pub(crate) fn sinc_resample(
     orig_freq: u32,
     new_freq: u32,
 ) -> Result<Vec<f32>> {
-    sinc::sinc_resample(input, channels, length, orig_freq, new_freq)
+    sinc_resample_with_limits(
+        input,
+        channels,
+        length,
+        orig_freq,
+        new_freq,
+        crate::limits::OUTPUT_BYTES,
+    )
 }
 
 #[cfg(test)]

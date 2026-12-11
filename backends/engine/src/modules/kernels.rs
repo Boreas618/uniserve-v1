@@ -456,8 +456,10 @@ fn sysroot() -> Option<&'static Path> {
 ///
 /// Why the host holds no environment: no sysroot, or one whose environment does not sync or
 /// describe itself.
-pub(crate) fn environment() -> builder::Result<(builder::Environment, builder::Toolchain)> {
-    builder::Environment::of(sysroot())
+pub(crate) fn environment(
+    config: &proto::config::BuilderConfig,
+) -> builder::Result<(builder::Environment, builder::Toolchain)> {
+    builder::Environment::of_with_config(sysroot(), config)
 }
 
 /// What the compile environment's sync ([`environment`]) gives.
@@ -477,8 +479,8 @@ impl Syncing {
     /// # Errors
     ///
     /// When the thread cannot be spawned.
-    pub(crate) fn spawn() -> std::io::Result<Self> {
-        Self::of(environment)
+    pub(crate) fn spawn(config: proto::config::BuilderConfig) -> std::io::Result<Self> {
+        Self::of(move || environment(&config))
     }
 
     /// Starts `sync` on a thread named `compile-environment`.

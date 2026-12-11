@@ -1,13 +1,13 @@
 //! Whole decoder-layer steps as native CUDA modules over hyper-connected streams across four or
-//! eight tensor-parallel ranks, each one operator of `layers::ops`, and the open-time packs of
-//! their weights.
+//! eight tensor-parallel ranks, each one operator of `crate::fused::ops`, and the open-time packs
+//! of their weights.
 //!
-//! - `gdn`: one gated delta + routed experts layer step ([`layers::ops::GatedDeltaMoe`]) and the
-//!   packing of its weights ([`layers::ops::GatedDeltaMoePack`]), at every rank shape of
-//!   [`layers::ops::DeltaShape`] (four or eight ranks).
-//! - `qsa`: the sparse layer ([`layers::ops::SparseLayer`]), indexed sparse attention and a
+//! - `gdn`: one gated delta + routed experts layer step ([`crate::fused::ops::GatedDeltaMoe`]) and
+//!   the packing of its weights ([`crate::fused::ops::GatedDeltaMoePack`]), at every rank shape of
+//!   [`crate::fused::ops::DeltaShape`] (four or eight ranks).
+//! - `qsa`: the sparse layer ([`crate::fused::ops::SparseLayer`]), indexed sparse attention and a
 //!   sparse MoE, and the packs of its weights, at every rank shape of
-//!   [`layers::ops::SparseShape`] (four or eight ranks).
+//!   [`crate::fused::ops::SparseShape`] (four or eight ranks).
 
 use hlse::compute::{self, Properties};
 use hlse::tensor::{DType, Tensor};

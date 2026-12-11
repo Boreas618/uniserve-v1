@@ -103,9 +103,9 @@ impl Files {
         self
     }
 
-    /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
-    /// the adapter's directory and then the checkpoint's own.
-    pub(in crate::package) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+    /// The file `name` and its resolved host path: a file of a component's directory
+    /// (`transformer/config.json`), or of the adapter's directory and then the checkpoint's own.
+    pub(in crate::package) fn read_path(&self, name: &str) -> Result<(PathBuf, Vec<u8>), String> {
         let path = std::path::Path::new(name);
         let inside = path
             .components()
@@ -113,8 +113,11 @@ impl Files {
         if !inside || name.starts_with('.') {
             return Err(format!("`{name}` is no file of the checkpoint's directory"));
         }
-        let read =
-            |path: PathBuf| std::fs::read(path).map_err(|error| format!("reading {name}: {error}"));
+        let read = |resolved: PathBuf| {
+            std::fs::read(&resolved)
+                .map(|bytes| (resolved, bytes))
+                .map_err(|error| format!("reading {name}: {error}"))
+        };
 
         if let Some((component, file)) = name.split_once('/') {
             if self.hidden.contains(component) {
@@ -141,6 +144,12 @@ impl Files {
             return read(adapter.join(path));
         }
         read(self.root.join(path))
+    }
+
+    /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
+    /// the adapter's directory and then the checkpoint's own.
+    pub(in crate::package) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.read_path(name).map(|(_, bytes)| bytes)
     }
 }
 

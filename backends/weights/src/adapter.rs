@@ -79,7 +79,7 @@ pub struct Contents {
 /// that fuses it, declares it.
 pub trait Format: Sync {
     /// The file of an adapter directory that holds the adapter.
-    fn file(&self) -> &'static str;
+    fn file(&self) -> &str;
 
     /// The checkpoint parameter the adapter tensor `name` edits and its role, or `None` for a
     /// name the format gives no role.
@@ -598,37 +598,21 @@ pub(crate) fn fused(
     Ok(ops::values::encode(dtype, &values)?)
 }
 
-/// FastVideo's v2 LoRA container (`adapter_model.safetensors`), fused into base weights at load
-/// time (`W = W_base + lora_B @ lora_A + diff`, or assigned via `.set_weight`).
-pub struct FastVideoLora;
-
-impl FastVideoLora {
-    /// The container's name, as its metadata's `format` states it.
-    pub const FORMAT: &'static str = "fastvideo-lora-v2";
-
-    /// The file an adapter directory holds the container as.
-    pub const FILE: &'static str = "adapter_model.safetensors";
-
-    /// Each suffix of the container, with the leaf of the parameter it edits and its role.
-    /// `.diff_b` is matched before `.diff`, whose name it ends with.
-    const SUFFIXES: [(&'static str, &'static str, Role); 5] = [
-        (".lora_A.weight", "weight", Role::Down),
-        (".lora_B.weight", "weight", Role::Up),
-        (".diff_b", "bias", Role::Diff),
-        (".diff", "weight", Role::Diff),
-        (".set_weight", "weight", Role::Assign),
-    ];
-}
-
-impl Format for FastVideoLora {
-    fn file(&self) -> &'static str {
-        Self::FILE
+impl Format for hlse::model::AdapterFormat {
+    fn file(&self) -> &str {
+        &self.file
     }
 
     fn role(&self, name: &str) -> Option<(String, Role)> {
-        Self::SUFFIXES.iter().find_map(|(suffix, leaf, role)| {
-            name.strip_suffix(suffix)
-                .map(|module| (format!("{module}.{leaf}"), *role))
+        self.rules.iter().find_map(|rule| {
+            let module = name.strip_suffix(rule.suffix.as_str())?;
+            let role = match rule.role {
+                hlse::model::AdapterRole::Down => Role::Down,
+                hlse::model::AdapterRole::Up => Role::Up,
+                hlse::model::AdapterRole::Diff => Role::Diff,
+                hlse::model::AdapterRole::Assign => Role::Assign,
+            };
+            Some((format!("{module}.{}", rule.leaf), role))
         })
     }
 
@@ -638,12 +622,11 @@ impl Format for FastVideoLora {
         contents: &Contents,
     ) -> std::result::Result<(), String> {
         match metadata.get("format") {
-            Some(format) if format == Self::FORMAT => {}
+            Some(format) if format == &self.format => {}
             stated => {
                 return Err(format!(
-                    "the adapter states the format {stated:?}; this build fuses {} adapters, \
-                     whose reconstruction it implements",
-                    Self::FORMAT
+                    "the adapter states the format {stated:?}; expected {}",
+                    self.format
                 ));
             }
         }
@@ -657,9 +640,9 @@ impl Format for FastVideoLora {
                 .map_err(|_| format!("`{key}` is {stated:?}, not a count"))
         };
         for (key, carried) in [
-            ("low_rank_tensors", contents.low_rank),
-            ("diff_tensors", contents.diffs),
-            ("set_weight_tensors", contents.assigned),
+            (self.low_rank_key.as_str(), contents.low_rank),
+            (self.diff_key.as_str(), contents.diffs),
+            (self.assigned_key.as_str(), contents.assigned),
         ] {
             let stated = count(key)?;
             if stated != carried {
@@ -669,11 +652,13 @@ impl Format for FastVideoLora {
             }
         }
 
-        if metadata.contains_key("rank") {
-            let rank = count("rank")?;
+        if let Some(rank_key) = self.rank_key.as_deref()
+            && metadata.contains_key(rank_key)
+        {
+            let rank = count(rank_key)?;
             if let Some(other) = contents.ranks.iter().find(|carried| **carried != rank) {
                 return Err(format!(
-                    "the adapter's factors have rank {other}, and it states rank {rank}"
+                    "the adapter's factors have rank {other}, and it states {rank_key} {rank}"
                 ));
             }
         }

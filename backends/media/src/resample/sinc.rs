@@ -10,7 +10,7 @@
 //! explicit `dtype`, the reference computes the kernel grid in float64 and
 //! caches it as float32; the waveform and the convolution are float32.
 
-use super::elements;
+use crate::limits::elements_within;
 use crate::{Error, Result};
 
 /// torchaudio's default low-pass filter width in zero crossings.
@@ -42,12 +42,13 @@ const ROLLOFF: f64 = 0.99;
 /// Returns [`Error::Invalid`] when a rate is zero, a channel count is zero, the
 /// input is not `channels * length` samples, or the filter bank or the result
 /// overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
-pub(super) fn sinc_resample(
+pub(super) fn sinc_resample_with_limits(
     input: &[f32],
     channels: usize,
     length: usize,
     orig_freq: u32,
     new_freq: u32,
+    max_bytes: usize,
 ) -> Result<Vec<f32>> {
     if channels == 0 {
         return Err(Error::Invalid(
@@ -59,7 +60,7 @@ pub(super) fn sinc_resample(
             "audio resampling rates must be positive".to_owned(),
         ));
     }
-    let given = elements::<f32>("a waveform", &[channels, length])?;
+    let given = elements_within::<f32>("a waveform", &[channels, length], max_bytes)?;
     if input.len() != given {
         return Err(Error::Invalid(format!(
             "a {channels}-channel waveform of {length} samples needs {given}, {} were given",
@@ -77,7 +78,7 @@ pub(super) fn sinc_resample(
     let width = (LOWPASS_FILTER_WIDTH * orig as f64 / base_freq).ceil() as usize;
     let taps = 2 * width + orig;
     // Rates with a small common divisor make a bank of many long filters.
-    elements::<f32>("a sinc filter bank", &[new, taps])?;
+    elements_within::<f32>("a sinc filter bank", &[new, taps], max_bytes)?;
 
     let kernel = kernel(width, taps, orig, new, base_freq);
     // `new * length` is exact in integers; the reference's `ceil` on the same
@@ -90,7 +91,7 @@ pub(super) fn sinc_resample(
                  exceeds the host's address space"
             ))
         })?;
-    let samples = elements::<f32>("a resampled waveform", &[channels, target])?;
+    let samples = elements_within::<f32>("a resampled waveform", &[channels, target], max_bytes)?;
 
     let mut output = vec![0.0f32; samples];
     for channel in 0..channels {

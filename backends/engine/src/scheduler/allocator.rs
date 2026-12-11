@@ -1,7 +1,7 @@
 //! The allocator host: the queue pair's storage allocator (`hlse::allocator::Allocator`), mounted on
 //! the scheduler's thread to answer the buffer pool's placement and migration upcalls.
 //!
-//! By default, the built-in slab allocator (`allocators::slab::Slabs`) runs directly as native Rust
+//! By default, the built-in slab allocator (`hlse::allocator::slab::Slabs`) runs directly as native Rust
 //! inside each ledger (`Backend::Native`) and serves as the single authoritative ledger for held
 //! bytes, reach, tail pages, vacancy, and room — with zero WebAssembly boundary crossings, zero
 //! fuel-metered bulk-free resets, and zero duplicate host `BTreeMap` mirrors.
@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use allocators::slab::Slabs;
+use hlse::allocator::slab::Slabs;
 use hlse::allocator::{Arena, Demand, Fit, Location, Medium, Move, Page, Room, Vacancy};
 use hlse::objects::Scheduler;
 use hlse::request::Request as View;

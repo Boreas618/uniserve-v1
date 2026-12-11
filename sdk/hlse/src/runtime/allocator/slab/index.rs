@@ -4,14 +4,14 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-use crate::arena::aligned_size;
+use super::super::arena::aligned_size;
 
 use super::Mirror;
 
 /// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
 /// needs, whose bytes it divides to within 1/64, using overflow-safe `u128` arithmetic and
 /// capping candidate total byte widths at `u64::MAX`.
-pub(super) fn span_of(size: u64, unit: u64) -> usize {
+pub fn span_of(size: u64, unit: u64) -> usize {
     let size = u128::from(size.max(1));
     let unit = u128::from(unit.max(1));
     let least = size.div_ceil(unit);
@@ -55,7 +55,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// All arithmetic runs in `u128` bounded by `u64::MAX` (never wrapping to `0` or overflowing
 /// 32-bit `usize` on `wasm32`) and tests at most 64 candidate multiples of the largest slot's run
 /// (strictly `O(1)` in `granularity` and page size, keeping WASM fuel bounded).
-pub(super) fn cell_of(pages: &[(u64, u64)], granularity: u64, arena_bytes: u64) -> u64 {
+pub fn cell_of(pages: &[(u64, u64)], granularity: u64, arena_bytes: u64) -> u64 {
     let mut largest: Option<u64> = None;
     let mut max_align: u128 = 1;
     let mut lcm_align: Option<u128> = Some(1);

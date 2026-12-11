@@ -57,14 +57,59 @@ pub const INTERFACE: &str = "hlse";
 ///
 /// Fails when the sysroot holds no built-in packages, a file of them cannot be read, or the copy
 /// of their source cannot be kept.
+/// Governs whether dependency resolution may mutate a workspace's `Cargo.lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockPolicy {
+    /// Strictly read-only (`cargo metadata --locked`): never creates or rewrites `Cargo.lock`.
+    ReadOnly,
+    /// Seeds and updates `Cargo.lock` only when it is missing or Cargo explicitly reports that
+    /// `Cargo.lock` needs to be updated (`--locked` stale diagnostic). Never rewrites on timeout,
+    /// OOM, or manifest errors.
+    UpdateIfStale,
+}
+
+/// Typed outcome of [`metadata`] distinguishing a confirmed stale lockfile from every other
+/// failure (timeout, OOM, spawn failure, manifest error).
+#[derive(Debug)]
+enum MetadataError {
+    LockfileOutOfDate(String),
+    Other(anyhow::Error),
+}
+
+impl MetadataError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::LockfileOutOfDate(message) => anyhow::anyhow!("{message}"),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+/// Whether `stderr` from `cargo metadata --locked` explicitly states that `Cargo.lock` needs to
+/// be updated (rather than a timeout, OOM, missing path, or manifest syntax error).
+fn is_lockfile_out_of_date(stderr: &str) -> bool {
+    stderr.contains("needs to be updated but --locked was passed")
+        || stderr.contains("cannot update the lock file") && stderr.contains("--locked was passed")
+        || stderr.contains("lock file") && stderr.contains("needs to be updated")
+}
+
 pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
+    builtins_with_config(sysroot, &proto::config::BuilderConfig::default())
+}
+
+/// [`builtins`] governed by the caller's [`proto::config::BuilderConfig`]; always strictly
+/// read-only (`LockPolicy::ReadOnly`).
+pub fn builtins_with_config(
+    sysroot: &Path,
+    config: &proto::config::BuilderConfig,
+) -> anyhow::Result<proto::config::Package> {
     let directory = sysroot.join(crate::sysroot::BUILTINS);
     let Read {
         digest,
         files,
         kernels,
         ..
-    } = source(&directory, sysroot)
+    } = source_with_policy(&directory, sysroot, LockPolicy::ReadOnly, config)
         .with_context(|| format!("reading the built-in packages at {}", directory.display()))?;
     // Every engine builds the built-in packages' module from the copy of what was digested here,
     // as it builds a deployment's.
@@ -87,24 +132,34 @@ pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
 /// configuration of the working directory and its parents, and a toolchain `path` from its
 /// `rust-toolchain.toml`. cargo therefore runs in a scratch directory of its own, whose parents
 /// hold no package, with the toolchain channel the package pins read by the base
-/// ([`crate::cargo`]); and it runs as a toolchain child ([`crate::child`]), within the canonical
+/// ([`crate::cargo`]); and it runs as a toolchain child ([`crate::child`]), within the caller's
 /// [`proto::config::BuilderConfig`] time and memory limits, writing nothing but the lockfile.
 ///
 /// When `locked` is true, runs strictly read-only (`--locked`) without touching `<root>/Cargo.lock`.
 /// When `locked` is false (caller holds the per-root exclusive lockfile guard), permits cargo to
 /// write `lockfile` in place.
-fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<Vec<u8>> {
+fn metadata(
+    directory: &Path,
+    lockfile: &Path,
+    locked: bool,
+    config: &proto::config::BuilderConfig,
+) -> std::result::Result<Vec<u8>, MetadataError> {
     let manifest = directory.join(MANIFEST);
-    let defaults = proto::config::BuilderConfig::default();
     let memory = crate::child::memory_limit(
-        defaults.peak_memory.cuda,
+        config.peak_memory.cuda,
         crate::child::available_memory(),
-        defaults.host_reserve,
+        config.host_reserve,
         1,
     );
-    let mut child = crate::cargo::child(directory, defaults.timeout, memory)
-        .map_err(|error| anyhow::anyhow!(error))
-        .with_context(|| format!("resolving {}", manifest.display()))?
+    let mut child = crate::cargo::child(directory, config.timeout, memory)
+        .map_err(|error| MetadataError::Other(anyhow::anyhow!(error)))
+        .map_err(|error| {
+            MetadataError::Other(
+                error
+                    .into_anyhow()
+                    .context(format!("resolving {}", manifest.display())),
+            )
+        })?
         .args(["metadata", "--format-version", "1", "--offline"]);
     if locked {
         child = child.arg("--locked");
@@ -116,7 +171,8 @@ fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<V
             .create(true)
             .truncate(false)
             .open(lockfile)
-            .with_context(|| format!("creating {}", lockfile.display()))?;
+            .with_context(|| format!("creating {}", lockfile.display()))
+            .map_err(MetadataError::Other)?;
         child = child.writable_file(lockfile);
     }
     let resolved = child
@@ -125,22 +181,34 @@ fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<V
         .stdout(crate::child::Sink::Capture)
         .stderr(crate::child::Sink::Capture)
         .run()
-        .context("running cargo metadata")?;
+        .context("running cargo metadata")
+        .map_err(MetadataError::Other)?;
     match resolved.outcome {
         crate::child::Outcome::Exited(status) if status.success() => Ok(resolved.stdout),
-        crate::child::Outcome::Exited(_) => bail!(
-            "cargo metadata: {}",
-            String::from_utf8_lossy(&resolved.stderr).trim()
-        ),
-        crate::child::Outcome::TimedOut { limit, .. } => bail!(
-            "cargo metadata ran past its {} s limit, and every process of it was killed",
-            limit.as_secs()
-        ),
-        crate::child::Outcome::MemoryExceeded { observed, limit } => bail!(
-            "cargo metadata held {observed} bytes against its limit of {limit}, and every \
-             process of it was killed"
-        ),
-        crate::child::Outcome::Cancelled => bail!("cargo metadata was cancelled"),
+        crate::child::Outcome::Exited(_) => {
+            let stderr = String::from_utf8_lossy(&resolved.stderr).trim().to_owned();
+            let message = format!("cargo metadata: {stderr}");
+            if locked && is_lockfile_out_of_date(&stderr) {
+                Err(MetadataError::LockfileOutOfDate(message))
+            } else {
+                Err(MetadataError::Other(anyhow::anyhow!(message)))
+            }
+        }
+        crate::child::Outcome::TimedOut { limit, .. } => {
+            Err(MetadataError::Other(anyhow::anyhow!(
+                "cargo metadata ran past its {} s limit, and every process of it was killed",
+                limit.as_secs()
+            )))
+        }
+        crate::child::Outcome::MemoryExceeded { observed, limit } => {
+            Err(MetadataError::Other(anyhow::anyhow!(
+                "cargo metadata held {observed} bytes against its limit of {limit}, and every \
+                 process of it was killed"
+            )))
+        }
+        crate::child::Outcome::Cancelled => Err(MetadataError::Other(anyhow::anyhow!(
+            "cargo metadata was cancelled"
+        ))),
     }
 }
 
@@ -282,6 +350,8 @@ fn resolve_path_graph(
     directory: &Path,
     base: &Path,
     sysroot: &Path,
+    policy: LockPolicy,
+    config: &proto::config::BuilderConfig,
 ) -> anyhow::Result<(PathBuf, Vec<PathBuf>, bool)> {
     #[derive(Deserialize)]
     struct Metadata {
@@ -349,22 +419,40 @@ fn resolve_path_graph(
 
     let root = workspace_root(base);
     let lockfile = root.join(LOCKFILE);
-    // Prefer strictly read-only `--locked` resolution when `Cargo.lock` already exists so read
-    // paths never mutate the user's source tree; fall back to serialized atomic seeding + write
-    // only when `Cargo.lock` is missing or out of date.
+    // Run strictly read-only `--locked` first whenever `Cargo.lock` exists. Only update
+    // `Cargo.lock` when the caller explicitly requested `LockPolicy::UpdateIfStale` AND the
+    // lockfile is either absent or confirmed out of date by Cargo's `--locked` diagnostic; never
+    // rewrite `Cargo.lock` on timeout, OOM, manifest errors, or on read-only paths.
     let response = if lockfile.is_file() {
-        match metadata(directory, &lockfile, true) {
+        match metadata(directory, &lockfile, true, config) {
             Ok(bytes) => bytes,
-            Err(_) => {
-                let _guard = hold_lockfile_mutation(&root)?;
-                seed_lock(&root, sysroot)?;
-                metadata(directory, &lockfile, false)?
-            }
+            Err(MetadataError::LockfileOutOfDate(reason)) => match policy {
+                LockPolicy::ReadOnly => bail!(
+                    "{} is out of date ({reason}); read-only package inspection never rewrites \
+                     Cargo.lock",
+                    lockfile.display()
+                ),
+                LockPolicy::UpdateIfStale => {
+                    let _guard = hold_lockfile_mutation(&root)?;
+                    seed_lock(&root, sysroot)?;
+                    metadata(directory, &lockfile, false, config)
+                        .map_err(MetadataError::into_anyhow)?
+                }
+            },
+            Err(MetadataError::Other(error)) => return Err(error),
         }
     } else {
-        let _guard = hold_lockfile_mutation(&root)?;
-        seed_lock(&root, sysroot)?;
-        metadata(directory, &lockfile, false)?
+        match policy {
+            LockPolicy::ReadOnly => bail!(
+                "{} is missing; read-only package inspection never creates Cargo.lock",
+                lockfile.display()
+            ),
+            LockPolicy::UpdateIfStale => {
+                let _guard = hold_lockfile_mutation(&root)?;
+                seed_lock(&root, sysroot)?;
+                metadata(directory, &lockfile, false, config).map_err(MetadataError::into_anyhow)?
+            }
+        }
     };
     let metadata: Metadata =
         serde_json::from_slice(&response).context("reading cargo metadata's response")?;
@@ -723,7 +811,44 @@ impl Content {
 /// and every engine compiles the bytes read here. The base refuses a module whose build reads a
 /// kernel source (`registry::Module::build`), so the module's digest covers everything it is built
 /// from.
+/// Strictly read-only package source inspection (`LockPolicy::ReadOnly`): never creates or
+/// rewrites `Cargo.lock` in the package's source tree.
 pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
+    source_with_policy(
+        directory,
+        sysroot,
+        LockPolicy::ReadOnly,
+        &proto::config::BuilderConfig::default(),
+    )
+}
+
+/// Package source inspection governed by the caller's [`proto::config::BuilderConfig`], strictly
+/// read-only (`LockPolicy::ReadOnly`).
+pub fn source_with_config(
+    directory: &Path,
+    sysroot: &Path,
+    config: &proto::config::BuilderConfig,
+) -> anyhow::Result<Read> {
+    source_with_policy(directory, sysroot, LockPolicy::ReadOnly, config)
+}
+
+/// Package resolution that may seed or update a missing/confirmed-stale `Cargo.lock`
+/// (`LockPolicy::UpdateIfStale`), governed by the caller's [`proto::config::BuilderConfig`].
+pub fn resolve_source(
+    directory: &Path,
+    sysroot: &Path,
+    config: &proto::config::BuilderConfig,
+) -> anyhow::Result<Read> {
+    source_with_policy(directory, sysroot, LockPolicy::UpdateIfStale, config)
+}
+
+/// Reads and digests a package's source under `policy` and `config`.
+pub fn source_with_policy(
+    directory: &Path,
+    sysroot: &Path,
+    policy: LockPolicy,
+    config: &proto::config::BuilderConfig,
+) -> anyhow::Result<Read> {
     /// A file of a path package as it was digested.
     enum Digested {
         /// A kernel source, by its lowercase hexadecimal digest.
@@ -740,8 +865,9 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     let base = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
-    let (workspace_root, directories, module) =
-        service::logging::timed("resolve", || resolve_path_graph(directory, &base, sysroot))?;
+    let (workspace_root, directories, module) = service::logging::timed("resolve", || {
+        resolve_path_graph(directory, &base, sysroot, policy, config)
+    })?;
     let placed = |file: &Path| match file.strip_prefix(&base) {
         Ok(inside) => directory.join(inside),
         Err(_) => file.to_path_buf(),
@@ -1283,7 +1409,13 @@ mod tests {
         let directory = copy::relative(&builtins.directory).unwrap();
         let copy = placed.path().join(directory);
         let lockfile = workspace_root(&copy).join(LOCKFILE);
-        metadata(&copy, &lockfile, false).unwrap();
+        metadata(
+            &copy,
+            &lockfile,
+            false,
+            &proto::config::BuilderConfig::default(),
+        )
+        .unwrap();
     }
 
     /// A package outside the sysroot resolves offline to the registry versions the sysroot's
@@ -1305,7 +1437,12 @@ mod tests {
             ),
         )
         .unwrap();
-        source(directory.path(), checkout()).unwrap();
+        resolve_source(
+            directory.path(),
+            checkout(),
+            &proto::config::BuilderConfig::default(),
+        )
+        .unwrap();
 
         let registry = |lock: &toml::Table| -> BTreeSet<(String, String, String)> {
             qualified_packages(lock)
@@ -1378,5 +1515,52 @@ mod tests {
         assert!(lru.contains_and_touch(&"wide"));
         assert!(lru.used_bytes <= 300);
         assert!(verified_cache_byte_budget() >= 4096);
+    }
+
+    #[test]
+    fn read_only_source_never_rewrites_stale_or_missing_lockfile() {
+        let directory = tempfile::tempdir().unwrap();
+        let interface = checkout().join("sdk/hlse");
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            directory.path().join(MANIFEST),
+            format!(
+                "[package]\nname = \"ro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nhlse = {{ path = \"{}\" }}\n\n[workspace]\n",
+                interface.display()
+            ),
+        )
+        .unwrap();
+
+        // Missing Cargo.lock is refused without creating one on read-only `source`.
+        assert!(source(directory.path(), checkout()).is_err());
+        assert!(!directory.path().join(LOCKFILE).exists());
+
+        // Write a sentinel stale Cargo.lock and confirm read-only `source` refuses without
+        // modifying a single byte.
+        let stale = "version = 4\n\n[[package]]\nname = \"ro\"\nversion = \"0.1.0\"\n";
+        std::fs::write(directory.path().join(LOCKFILE), stale).unwrap();
+        assert!(source(directory.path(), checkout()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(LOCKFILE)).unwrap(),
+            stale
+        );
+
+        // Even under `resolve_source`, a non-lockfile error (broken manifest syntax) must not
+        // rewrite `Cargo.lock`.
+        std::fs::write(directory.path().join(MANIFEST), "[package\nbroken = ").unwrap();
+        assert!(
+            resolve_source(
+                directory.path(),
+                checkout(),
+                &proto::config::BuilderConfig::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(LOCKFILE)).unwrap(),
+            stale
+        );
     }
 }
