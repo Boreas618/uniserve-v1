@@ -2914,8 +2914,8 @@ impl Scheduler {
     }
 
     /// Single reclamation entry point for all active request-owned imports in `HandoffState::imports`
-    /// (`Adopting`, `Handoff`, and `Moving` across `Lending`, `Importing`, and `Committing`),
-    /// called from [`Scheduler::forget`].
+    /// (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving` across `Lending`,
+    /// `WaitingSlot`, `Importing`, and `Committing`), called from [`Scheduler::forget`].
     ///
     /// Returns `(dropped_handoff, dropped_active_transfer)` so `forget` can wake shortage-waiting
     /// transfers or admit waiting requests once pending handoff imports clear.
@@ -2931,12 +2931,13 @@ impl Scheduler {
                         entry.phase,
                         ImportPhase::Adopting { .. }
                             | ImportPhase::Handoff { .. }
+                            | ImportPhase::Returning { token: Some(_) }
                             | ImportPhase::Moving { .. }
                     )
                 })
             })
             .or_else(|| owner.and_then(|o| self.handoff.move_owner_matching(o)))
-            .or_else(|| self.handoff.move_owner_for_request(id));
+            .or_else(|| self.handoff.request_import_owner(id));
         let Some(key_owner) = key_owner else {
             return (false, false);
         };
@@ -2944,7 +2945,7 @@ impl Scheduler {
             return (false, false);
         };
         match pending.phase {
-            ImportPhase::Adopting { .. } => {
+            ImportPhase::Adopting { .. } | ImportPhase::Returning { token: Some(_) } => {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
