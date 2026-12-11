@@ -10,18 +10,18 @@ use proto::request::StandbyStorage;
 
 use super::*;
 
-/// The serving generation the fake standbys's processes are at.
+/// The serving launch number the fake standbys's processes are at.
 const SERVING: u64 = 7;
 
-/// A process whose next engine's generation the caller took one after
+/// A process whose next engine's launch number the caller took one after
 /// the serving one, as the counter gives it.
 fn process(host: &str, epoch: Option<u64>) -> RunningProcess {
     RunningProcess {
         host: host.to_owned(),
         group: format!("main-{host}"),
         rank: 0,
-        generation: SERVING,
-        standby_generation: Some(SERVING + 1),
+        launch: SERVING,
+        standby_launch: Some(SERVING + 1),
         epoch,
     }
 }
@@ -61,12 +61,12 @@ fn failure(kind: FailureKind) -> Failure {
 /// A device fault: a context that holds a sticky error.
 const DEVICE: FailureKind = FailureKind::Fault(FaultKind::Device);
 
-fn spawn(host: &str, generation: u64, storage: Storage) -> Action {
+fn spawn(host: &str, launch: u64, storage: Storage) -> Action {
     Action::Spawn {
         host: host.to_owned(),
         group: format!("main-{host}"),
         rank: 0,
-        generation,
+        launch,
         storage,
     }
 }
@@ -79,34 +79,34 @@ fn allocate(host: &str) -> Action {
     }
 }
 
-fn promote(host: &str, generation: u64) -> Action {
+fn promote(host: &str, launch: u64) -> Action {
     Action::Promote {
         host: host.to_owned(),
-        generation,
+        launch,
     }
 }
 
-fn stop(host: &str, generation: u64) -> Action {
+fn stop(host: &str, launch: u64) -> Action {
     Action::Stop {
         host: host.to_owned(),
         group: format!("main-{host}"),
-        generation,
+        launch,
     }
 }
 
-fn relaunch(host: &str, generation: u64) -> Action {
+fn relaunch(host: &str, launch: u64) -> Action {
     Action::Relaunch {
         host: host.to_owned(),
         group: format!("main-{host}"),
         rank: 0,
-        generation,
+        launch,
     }
 }
 
-fn terminate(host: &str, generation: u64) -> Action {
+fn terminate(host: &str, launch: u64) -> Action {
     Action::Terminate {
         host: host.to_owned(),
-        generation,
+        launch,
     }
 }
 
@@ -149,11 +149,11 @@ fn parked(standbys: &mut Standbys) {
     }
 }
 
-/// The generations the caller takes for the next engine of `hosts`, as
+/// The launch numbers the caller takes for the next engine of `hosts`, as
 /// its counter gives them.
-fn allocated(standbys: &mut Standbys, hosts: &[&str], generation: u64) {
+fn allocated(standbys: &mut Standbys, hosts: &[&str], launch: u64) {
     for host in hosts {
-        standbys.allocated(host, generation);
+        standbys.allocated(host, launch);
     }
 }
 
@@ -192,7 +192,7 @@ fn the_domains_follow_the_cross_node_epochs() {
 }
 
 #[test]
-fn a_serving_epoch_starts_one_standby_a_generation_ahead_of_each_member() {
+fn a_serving_epoch_starts_one_standby_a_launch_ahead_of_each_member() {
     let mut standbys = standbys();
     start(&mut standbys);
     // The standbys exist: serving again starts none beside them.
@@ -211,18 +211,18 @@ fn a_serving_epoch_starts_one_standby_a_generation_ahead_of_each_member() {
 }
 
 #[test]
-fn the_standby_generation_is_the_epoch_layers_number_and_is_never_computed() {
+fn the_standby_launch_is_the_epoch_layers_number_and_is_never_computed() {
     let mut standbys = Standbys::new(vec![
         RunningProcess {
-            standby_generation: Some(1000),
+            standby_launch: Some(1000),
             ..process("a", None)
         },
         RunningProcess {
-            standby_generation: Some(2001),
+            standby_launch: Some(2001),
             ..process("b", Some(3))
         },
         RunningProcess {
-            standby_generation: Some(2002),
+            standby_launch: Some(2002),
             ..process("c", Some(3))
         },
     ]);
@@ -292,16 +292,16 @@ fn a_parked_domain_is_promoted_on_a_sticky_fault_and_a_new_standby_follows() {
     assert!(standbys.failed("c", &failure(DEVICE)).is_empty());
 
     assert!(standbys.promoted("b", SERVING + 1).is_empty());
-    // The last acknowledgement stops the old generation of the domain's members.
+    // The last acknowledgement stops the old launch of the domain's members.
     assert_eq!(
         standbys.promoted("c", SERVING + 1),
         vec![stop("b", SERVING), stop("c", SERVING)]
     );
 
-    // The promoted generation is `SERVING + 1`, the generation the epoch
+    // The promoted launch is `SERVING + 1`, the launch the epoch
     // record now names; the caller takes the next number from its
     // counter, so the domain's next standby is at `SERVING + 2`, never beside
-    // the old generation.
+    // the old launch.
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
     let actions = standbys.serve(
         EpochStatus::Serving,
@@ -384,7 +384,7 @@ fn a_domain_with_a_member_that_has_no_parked_standby_relaunches_wholly() {
 }
 
 #[test]
-fn a_replacement_waits_for_the_epoch_layers_generation_numbers() {
+fn a_replacement_waits_for_the_epoch_layers_launch_numbers() {
     let mut standbys = standbys();
     start(&mut standbys);
     // Both standbys are gone; their numbers were spent when they started.
@@ -399,7 +399,7 @@ fn a_replacement_waits_for_the_epoch_layers_generation_numbers() {
     // The first number is not enough; the round starts with the last one.
     assert!(standbys.allocated("b", 41).is_empty());
     // The failed node's engine is gone, so it is not stopped; its sibling
-    // still serves at the old generation and is stopped before its
+    // still serves at the old launch and is stopped before its
     // replacement starts.
     assert_eq!(
         standbys.allocated("c", 42),
@@ -437,7 +437,7 @@ fn an_epoch_that_stops_serving_retires_its_standby_and_its_domain_goes_on_short(
     start(&mut standbys);
     parked(&mut standbys);
     // The epoch stops serving on `c`: the standby rules own that standby and
-    // stop it, so the caller never needs its generation.
+    // stop it, so the caller never needs its launch number.
     assert_eq!(standbys.retired("c"), vec![terminate("c", SERVING + 1)]);
     // A fault of the retired node replaces nothing.
     assert!(standbys.failed("c", &failure(DEVICE)).is_empty());
@@ -583,7 +583,7 @@ fn a_standby_that_fails_to_start_is_left_out() {
 }
 
 #[test]
-fn a_standby_report_of_another_generation_does_not_park_it() {
+fn a_standby_report_of_another_launch_does_not_park_it() {
     let mut standbys = standbys();
     start(&mut standbys);
     standbys.parked("a", SERVING);

@@ -2,7 +2,7 @@
 //!
 //! Beside every node's serving engine the daemon keeps a parked
 //! standby of the same group, rank and epoch at the next launch
-//! generation. The standby has device contexts of its own, so a sticky error of the
+//! number. The standby has device contexts of its own, so a sticky error of the
 //! serving process cannot touch it; it maps the epoch's weights and cache
 //! read-only by the existing rules, captures its graphs on warmup scratch
 //! and parks, keeping its graph pools, scratch and communicators resident or
@@ -10,8 +10,8 @@
 //! process-fatal fault, the node's whole failure domain is promoted: one
 //! promotion per parked engine of the domain, all issued before any
 //! acknowledgement is awaited, because a suspended engine restores its communication together
-//! with its peers. The epoch record then names the promoted generation, the
-//! old generation is stopped, and each node starts a new standby.
+//! with its peers. The epoch record then names the promoted launch, the
+//! old launch is stopped, and each node starts a new standby.
 //!
 //! The failure-domain rules are those of a worker group's ranks, carried over
 //! to engines:
@@ -47,17 +47,17 @@ pub struct RunningProcess {
     /// The engine's group and rank, which its standby repeats.
     pub group: String,
     pub rank: u32,
-    /// The generation that serves.
-    pub generation: u64,
-    /// The generation the node's next engine takes: the standby, or the
+    /// The launch number that serves.
+    pub launch: u64,
+    /// The launch number the node's next engine takes: the standby, or the
     /// serving engine a relaunch starts when no standby can be promoted. The
-    /// caller takes it from the group and rank's **single generation
-    /// counter**, and it is above every live generation of that group and
-    /// rank when taken; these rules never mint a generation number. `None`
+    /// caller takes it from the group and rank's **single launch
+    /// counter**, and it is above every live launch of that group and
+    /// rank when taken; these rules never mint a launch number. `None`
     /// while none is taken: the rules then return [`Action::Allocate`] and
     /// change nothing, and the caller takes a number, records it with
     /// [`Standbys::allocated`] and asks again.
-    pub standby_generation: Option<u64>,
+    pub standby_launch: Option<u64>,
     /// The cross-node epoch the node's process joins; `None` when the node
     /// is in no cross-node group and is therefore a failure domain alone.
     pub epoch: Option<u64>,
@@ -99,24 +99,24 @@ pub enum Storage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start the host's standby: the serving engine's group and rank at
-    /// `generation`, in standby mode, keeping `storage`.
+    /// `launch`, in standby mode, keeping `storage`.
     Spawn {
         host: String,
         group: String,
         rank: u32,
-        generation: u64,
+        launch: u64,
         storage: Storage,
     },
-    /// Promote the parked engine of `generation` in place (`Promote` down its
+    /// Promote the parked engine of `launch` in place (`Promote` down its
     /// connection): same process, graphs at their addresses.
-    Promote { host: String, generation: u64 },
-    /// Stop the engine of `generation` (`Stop { group, generation }`): the
-    /// old generation once its successor serves, or a serving engine the
+    Promote { host: String, launch: u64 },
+    /// Stop the engine of `launch` (`Stop { group, launch }`): the
+    /// old launch once its successor serves, or a serving engine the
     /// domain replaces.
     Stop {
         host: String,
         group: String,
-        generation: u64,
+        launch: u64,
     },
     /// Start the host's serving engine again, the domain having no standby to
     /// promote.
@@ -124,11 +124,11 @@ pub enum Action {
         host: String,
         group: String,
         rank: u32,
-        generation: u64,
+        launch: u64,
     },
     /// Terminate a standby that can no longer be promoted.
-    Terminate { host: String, generation: u64 },
-    /// The node needs a generation for its next engine, and only the caller's
+    Terminate { host: String, launch: u64 },
+    /// The node needs a launch number for its next engine, and only the caller's
     /// counter can give one: take a number from the group and rank's
     /// counter and record it with [`Standbys::allocated`].
     Allocate {
@@ -156,7 +156,7 @@ pub enum Phase {
     /// The domain's members are started again, `awaiting` of them not yet
     /// serving.
     Relaunching { awaiting: usize },
-    /// A replacement round waits for its generation numbers:
+    /// A replacement round waits for its launch numbers:
     /// the caller takes one per node, records it with [`Standbys::allocated`],
     /// and the round's actions follow the last one.
     Allocating,
@@ -165,7 +165,7 @@ pub enum Phase {
 /// A node's standby.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Standby {
-    generation: u64,
+    launch: u64,
     parked: bool,
 }
 
@@ -190,7 +190,7 @@ pub struct Standbys {
     domain_of: Vec<usize>,
     phases: Vec<Phase>,
     /// The host whose failure started a replacement round that waits for
-    /// generation numbers, per domain.
+    /// launch numbers, per domain.
     deferred: Vec<Option<String>>,
 }
 
@@ -271,7 +271,7 @@ impl Standbys {
     }
 
     /// Replaces `domain`, which `host`'s failure lost, by relaunching every member: no promotion,
-    /// not even of the members that have a parked standby. A member without the generation number
+    /// not even of the members that have a parked standby. A member without the launch number
     /// its relaunch takes makes the round wait for the numbers ([`Action::Allocate`]); the caller
     /// records them with [`Standbys::allocated`] and the round goes on.
     fn replace_domain(&mut self, host: &str, domain: usize) -> Vec<Action> {
@@ -342,29 +342,29 @@ impl Standbys {
             };
             if live
                 .iter()
-                .any(|&node| self.nodes[node].process.standby_generation.is_none())
+                .any(|&node| self.nodes[node].process.standby_launch.is_none())
             {
                 actions.extend(self.allocate_actions(domain));
                 continue;
             }
             for node in live {
                 let process = self.nodes[node].process.clone();
-                let Some(generation) = process.standby_generation else {
+                let Some(launch) = process.standby_launch else {
                     continue;
                 };
                 actions.push(Action::Spawn {
                     host: process.host.clone(),
                     group: process.group.clone(),
                     rank: process.rank,
-                    generation,
+                    launch,
                     storage,
                 });
                 self.nodes[node].standby = Some(Standby {
-                    generation,
+                    launch,
                     parked: false,
                 });
                 // The number is spent; the next engine needs a new one.
-                self.nodes[node].process.standby_generation = None;
+                self.nodes[node].process.standby_launch = None;
             }
             self.phases[domain] = Phase::Starting;
         }
@@ -372,13 +372,13 @@ impl Standbys {
     }
 
     /// The standby of `host` reported that it prepared and parked:
-    /// `Report::Parked { generation }`, the report that gates the start of a
+    /// `Report::Parked` for launch `launch`, the report that gates the start of a
     /// standby (the engine mapped the epoch's weights and cache read-only,
     /// captured its graphs on warmup scratch and parked). An engine whose
     /// preparation failed reports that failure instead, which the caller
     /// feeds to [`Standbys::standby_lost`]: a standby epoch is kept whole or not
     /// at all.
-    pub fn parked(&mut self, host: &str, generation: u64) {
+    pub fn parked(&mut self, host: &str, launch: u64) {
         let Some(domain) = self.domain_of(host) else {
             return;
         };
@@ -386,7 +386,7 @@ impl Standbys {
             return;
         };
         match self.nodes[node].standby.as_mut() {
-            Some(standby) if standby.generation == generation => standby.parked = true,
+            Some(standby) if standby.launch == launch => standby.parked = true,
             _ => return,
         }
         if self.phases[domain] == Phase::Starting
@@ -417,7 +417,7 @@ impl Standbys {
             if let Some(standby) = self.nodes[node].standby.take() {
                 actions.push(Action::Terminate {
                     host: self.nodes[node].process.host.clone(),
-                    generation: standby.generation,
+                    launch: standby.launch,
                 });
             }
         }
@@ -464,7 +464,7 @@ impl Standbys {
         let mut promotions = Vec::with_capacity(live.len());
         for &node in &live {
             match self.nodes[node].standby {
-                Some(standby) if standby.parked => promotions.push((node, standby.generation)),
+                Some(standby) if standby.parked => promotions.push((node, standby.launch)),
                 _ => {
                     promotions.clear();
                     break;
@@ -475,9 +475,9 @@ impl Standbys {
             self.phases[domain] = Phase::Promoting { acknowledged: 0 };
             return promotions
                 .into_iter()
-                .map(|(node, generation)| Action::Promote {
+                .map(|(node, launch)| Action::Promote {
                     host: self.nodes[node].process.host.clone(),
-                    generation,
+                    launch,
                 })
                 .collect();
         }
@@ -490,7 +490,7 @@ impl Standbys {
     fn allocate_actions(&self, domain: usize) -> Vec<Action> {
         self.live(domain)
             .into_iter()
-            .filter(|&node| self.nodes[node].process.standby_generation.is_none())
+            .filter(|&node| self.nodes[node].process.standby_launch.is_none())
             .map(|node| {
                 let process = &self.nodes[node].process;
                 Action::Allocate {
@@ -502,14 +502,14 @@ impl Standbys {
             .collect()
     }
 
-    /// Records the generation the caller took for `host`'s next engine,
+    /// Records the launch number the caller took for `host`'s next engine,
     /// from the group and rank's single counter. A replacement round that was
     /// waiting for numbers starts with the last one.
-    pub fn allocated(&mut self, host: &str, generation: u64) -> Vec<Action> {
+    pub fn allocated(&mut self, host: &str, launch: u64) -> Vec<Action> {
         let Some(node) = self.node_of(host) else {
             return Vec::new();
         };
-        self.nodes[node].process.standby_generation = Some(generation);
+        self.nodes[node].process.standby_launch = Some(launch);
         let Some(domain) = self.domain_of(host) else {
             return Vec::new();
         };
@@ -519,7 +519,7 @@ impl Standbys {
         if self
             .live(domain)
             .iter()
-            .any(|&node| self.nodes[node].process.standby_generation.is_none())
+            .any(|&node| self.nodes[node].process.standby_launch.is_none())
         {
             return Vec::new();
         }
@@ -531,45 +531,45 @@ impl Standbys {
     }
 
     /// Starts every live member of `domain` again and drops its standbys.
-    /// Returns `None` when any live member has no generation for its next
+    /// Returns `None` when any live member has no launch number for its next
     /// engine: the caller then takes the numbers
     /// ([`Action::Allocate`]) and the round follows the last one.
     fn relaunch_all(&mut self, failed: &str, domain: usize) -> Option<Vec<Action>> {
         let live = self.live(domain);
         if live
             .iter()
-            .any(|&node| self.nodes[node].process.standby_generation.is_none())
+            .any(|&node| self.nodes[node].process.standby_launch.is_none())
         {
             return None;
         }
         let mut actions = Vec::new();
         for &node in &live {
             let process = self.nodes[node].process.clone();
-            let generation = process.generation;
-            let Some(next) = process.standby_generation else {
+            let launch = process.launch;
+            let Some(next) = process.standby_launch else {
                 continue;
             };
             if let Some(standby) = self.nodes[node].standby.take() {
                 actions.push(Action::Terminate {
                     host: process.host.clone(),
-                    generation: standby.generation,
+                    launch: standby.launch,
                 });
             }
             if process.host != failed {
                 actions.push(Action::Stop {
                     host: process.host.clone(),
                     group: process.group.clone(),
-                    generation,
+                    launch,
                 });
             }
             actions.push(Action::Relaunch {
                 host: process.host.clone(),
                 group: process.group.clone(),
                 rank: process.rank,
-                generation: next,
+                launch: next,
             });
             // The number is spent; the next engine needs a new one.
-            self.nodes[node].process.standby_generation = None;
+            self.nodes[node].process.standby_launch = None;
         }
         self.phases[domain] = Phase::Relaunching {
             awaiting: live.len(),
@@ -577,11 +577,11 @@ impl Standbys {
         Some(actions)
     }
 
-    /// The promotion of the host's standby took effect:
-    /// `Report::Promoted { generation }`, the report that the engine serves in
-    /// place after its `Command::Promote`. Once every member acknowledged, the old
-    /// generation is stopped and the domain may start a new standby.
-    pub fn promoted(&mut self, host: &str, generation: u64) -> Vec<Action> {
+    /// The promotion of the host's standby took effect for launch `launch`:
+    /// the engine serves in place after its `Command::Promote`. Once every
+    /// member acknowledged, the old launch is stopped and the domain may start
+    /// a new standby.
+    pub fn promoted(&mut self, host: &str, launch: u64) -> Vec<Action> {
         let Some(domain) = self.domain_of(host) else {
             return Vec::new();
         };
@@ -593,7 +593,7 @@ impl Standbys {
             .iter()
             .find(|node| node.process.host == host)
             .and_then(|node| node.standby)
-            .is_some_and(|standby| standby.generation == generation);
+            .is_some_and(|standby| standby.launch == launch);
         if !matches {
             return Vec::new();
         }
@@ -609,12 +609,12 @@ impl Standbys {
             actions.push(Action::Stop {
                 host: process.host.clone(),
                 group: process.group.clone(),
-                generation: process.generation,
+                launch: process.launch,
             });
             if let Some(standby) = self.nodes[node].standby.take() {
-                self.nodes[node].process.generation = standby.generation;
+                self.nodes[node].process.launch = standby.launch;
                 // The next engine needs a number from the counter.
-                self.nodes[node].process.standby_generation = None;
+                self.nodes[node].process.standby_launch = None;
             }
         }
         self.phases[domain] = Phase::Absent;
@@ -632,8 +632,8 @@ impl Standbys {
         self.replace_domain(host, domain)
     }
 
-    /// The serving engine of `host` started again at `generation`.
-    pub fn relaunched(&mut self, host: &str, generation: u64) {
+    /// The serving engine of `host` started again at `launch`.
+    pub fn relaunched(&mut self, host: &str, launch: u64) {
         let Some(domain) = self.domain_of(host) else {
             return;
         };
@@ -641,8 +641,8 @@ impl Standbys {
             return;
         };
         if let Some(node) = self.nodes.iter_mut().find(|node| node.process.host == host) {
-            node.process.generation = generation;
-            node.process.standby_generation = None;
+            node.process.launch = launch;
+            node.process.standby_launch = None;
         }
         self.phases[domain] = if awaiting <= 1 {
             Phase::Absent
@@ -669,7 +669,7 @@ impl Standbys {
         if let Some(standby) = self.nodes[node].standby.take() {
             actions.push(Action::Terminate {
                 host: host.to_owned(),
-                generation: standby.generation,
+                launch: standby.launch,
             });
         }
         let live = self.live(domain);
@@ -677,13 +677,13 @@ impl Standbys {
             if let Some(standby) = self.nodes[index].standby.take() {
                 actions.push(Action::Terminate {
                     host: self.nodes[index].process.host.clone(),
-                    generation: standby.generation,
+                    launch: standby.launch,
                 });
             }
             actions.push(Action::Stop {
                 host: self.nodes[index].process.host.clone(),
                 group: self.nodes[index].process.group.clone(),
-                generation: self.nodes[index].process.generation,
+                launch: self.nodes[index].process.launch,
             });
         }
         self.phases[domain] = Phase::Absent;
@@ -697,13 +697,13 @@ impl Standbys {
     /// until [`Standbys::serve`] is called again.
     ///
     /// These rules own the standby, so they stop it: the caller
-    /// does not need to know its generation. A replacement round in
+    /// does not need to know its launch number. A replacement round in
     /// flight owns the domain's engines until it ends, so a retirement is
     /// refused then; the round's own actions stop them.
     ///
     /// A rollback retires the target epoch's standbys this way, and the restored
     /// epoch starts a new standby at a fresh number from the same counter: a
-    /// retired engine's generation is never reused.
+    /// retired engine's launch number is never reused.
     pub fn retired(&mut self, host: &str) -> Vec<Action> {
         let Some(domain) = self.domain_of(host) else {
             return Vec::new();
@@ -722,7 +722,7 @@ impl Standbys {
         if let Some(standby) = self.nodes[node].standby.take() {
             actions.push(Action::Terminate {
                 host: host.to_owned(),
-                generation: standby.generation,
+                launch: standby.launch,
             });
         }
         if self.live(domain).is_empty() {

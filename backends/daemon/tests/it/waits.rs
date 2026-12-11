@@ -252,7 +252,7 @@ fn an_update_target_world_welcomes_its_peer_while_its_scheduler_node_starts() {
                 client
                     .processes()
                     .into_iter()
-                    .map(|process| (process.host, process.engine))
+                    .map(|process| (process.host, process.launch))
                     .collect::<Vec<_>>()
             })
     });
