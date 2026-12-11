@@ -23,7 +23,7 @@ type SeedSpec = (OwnerId, Vec<u8>, Vec<u32>, usize, Vec<(u8, u32, u32)>);
 /// hashing ([`hash_prefix_trie`]).
 fn build_target_commit_map(
     specs: Vec<SeedSpec>,
-    ver: usize,
+    computation: hlse_core::key::Key,
     block_size: usize,
     decls: &[ContextDecl],
     contexts: &[u8],
@@ -34,13 +34,13 @@ fn build_target_commit_map(
         .iter()
         .map(|(_, salt, prompt_prefix, _, _)| (salt.clone(), prompt_prefix.clone()))
         .collect();
-    let chains = hash_prefix_trie(&hash_items, block_size, ver, decls);
+    let chains = hash_prefix_trie(&hash_items, block_size, computation, decls);
     let mut map = HashMap::with_capacity(specs.len());
     for ((owner, _, _, blocks, tables), chained) in specs.into_iter().zip(chains) {
         let target_commits = match chained {
             Some(chained) => target_commits_from_chained(
                 &chained,
-                ver,
+                computation,
                 blocks,
                 &tables,
                 contexts,
@@ -58,7 +58,7 @@ fn build_target_commit_map(
 /// `(snapshot_key, appended_key)` branch anchors from one hashed [`Chained`] prefix.
 fn target_commits_from_chained(
     chained: &Chained,
-    ver: usize,
+    computation: hlse_core::key::Key,
     blocks: usize,
     tables: &[(u8, u32, u32)],
     contexts: &[u8],
@@ -78,7 +78,7 @@ fn target_commits_from_chained(
         };
         if overwritten.contains(&class) {
             if count == 1
-                && let Some(digest) = chained.snapshot_digest(ver, ctx, blocks)
+                && let Some(digest) = chained.snapshot_digest(computation, ctx, blocks)
             {
                 let snap_key = Key(digest.0);
                 commits.push((class, at, snap_key));
@@ -241,20 +241,16 @@ impl Scheduler {
         // Kick off target-rooted trie hashing immediately on the background `chains` pool so it
         // overlaps with Phase 1 GPU `Request::Import` copies instead of stalling the scheduler
         // thread when the final `Completion::Imported` arrives.
-        let ver = self.serving.contexts().version();
+        let computation = self.serving.contexts().computation();
         let block_size = self.arenas.block_size;
         let contexts = self.arenas.contexts.clone();
         let overwritten = self.arenas.overwritten.clone();
         let first_appended = self.first_appended();
         let specs: Vec<SeedSpec> = seeded_owners_list
             .into_iter()
-            .map(|(owner, home, prefix)| {
-                let root = self.key_root(home);
-                let salt = crate::scheduler::serving::isolation_salt(
-                    &root,
-                    prefix.isolation_key,
-                    prefix.adapter,
-                );
+            .map(|(owner, _home, prefix)| {
+                let salt =
+                    crate::scheduler::serving::isolation_salt(prefix.isolation_key, prefix.adapter);
                 (
                     owner,
                     salt,
@@ -268,7 +264,7 @@ impl Scheduler {
         let work = Box::new(move || {
             let commits = build_target_commit_map(
                 specs,
-                ver,
+                computation,
                 block_size,
                 &target_decls,
                 &contexts,
@@ -281,10 +277,10 @@ impl Scheduler {
             inline_work();
             SeedCommitPlan::Ready {
                 commits: rx.try_recv().unwrap_or_default(),
-                ver,
+                computation,
             }
         } else {
-            SeedCommitPlan::Hashing { rx, ver }
+            SeedCommitPlan::Hashing { rx, computation }
         };
 
         self.handoff.prefix_seed = Some(PrefixSeed {
@@ -392,15 +388,15 @@ impl Scheduler {
     pub(super) fn poll_prefix_seed_hashing(&mut self) {
         let updated = match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
             Some(PrefixSeedState::Active {
-                commit_plan: SeedCommitPlan::Hashing { rx, ver },
+                commit_plan: SeedCommitPlan::Hashing { rx, computation },
                 ..
             }) => match rx.try_recv() {
-                Ok(commits) => Some(SeedCommitPlan::Ready { commits, ver: *ver }),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(SeedCommitPlan::Ready {
-                    commits: HashMap::new(),
-                    ver: usize::MAX,
+                Ok(commits) => Some(SeedCommitPlan::Ready {
+                    commits,
+                    computation: *computation,
                 }),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(SeedCommitPlan::Consumed),
             },
             _ => None,
         };
@@ -647,11 +643,14 @@ impl Scheduler {
         imported_owners
             .sort_by_key(|(owner, _, prefix)| (std::cmp::Reverse(prefix.blocks), owner.0));
 
-        let current_ver = self.serving.contexts().version();
+        let current_computation = self.serving.contexts().computation();
         let precomputed = match self.handoff.prefix_seed.as_mut().map(|s| &mut s.state) {
             Some(PrefixSeedState::Active { commit_plan, .. }) => {
                 match std::mem::replace(commit_plan, SeedCommitPlan::Consumed) {
-                    SeedCommitPlan::Ready { commits, ver } if ver == current_ver => Some(commits),
+                    SeedCommitPlan::Ready {
+                        commits,
+                        computation,
+                    } if computation == current_computation => Some(commits),
                     _ => None,
                 }
             }
@@ -661,10 +660,8 @@ impl Scheduler {
             let decls = self.serving.contexts().decls().to_vec();
             let specs: Vec<SeedSpec> = imported_owners
                 .iter()
-                .map(|(owner, home, prefix)| {
-                    let root = self.key_root(*home);
+                .map(|(owner, _home, prefix)| {
                     let salt = crate::scheduler::serving::isolation_salt(
-                        &root,
                         prefix.isolation_key,
                         prefix.adapter,
                     );
@@ -679,7 +676,7 @@ impl Scheduler {
                 .collect();
             build_target_commit_map(
                 specs,
-                current_ver,
+                current_computation,
                 self.arenas.block_size,
                 &decls,
                 &self.arenas.contexts,

@@ -1,3 +1,10 @@
+/// Maps a TLA computation index (`1 .. MaxVersions`) injectively to a 32-byte `Key`.
+fn computation_key(ver: usize) -> Key {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&(ver as u64).to_le_bytes());
+    Key(bytes)
+}
+
 /// The chain value of the first `blocks` blocks of `toks` under `salt` (`spec_chain`).
 fn chain(salt: &[u8], toks: &[Token], blocks: usize, b: usize) -> Key {
     let mut root = Digest::new(b"hlse-context-chain");
@@ -9,7 +16,7 @@ fn chain(salt: &[u8], toks: &[Token], blocks: usize, b: usize) -> Key {
     key
 }
 
-/// `spec_final`: a key's digest from its version, context, form, chain value and tail.
+/// `spec_final`: a key's digest from its computation identity, context, form, chain value and tail.
 fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Token]) -> Key {
     let x = page_key(chain, 0, 1, tail);
     let tag: u64 = match form {
@@ -18,8 +25,9 @@ fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Toke
         KeyForm::Snapshot => 2,
         KeyForm::Tail => 3,
     };
+    let computation = computation_key(ver);
     let mut digest = Digest::new(b"hlse-context-key");
-    digest.number(ver as u64);
+    digest.bytes(&computation.0);
     digest.number(ctx as u64);
     digest.number(tag);
     digest.bytes(&x.0);

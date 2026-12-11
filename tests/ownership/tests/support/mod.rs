@@ -343,7 +343,7 @@ impl Pool {
 /// request, steps of up to four positions, two steps in flight, one group.
 pub(crate) fn contexts() -> Contexts {
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-    Contexts::new(2, 16, 4, 2, declarations, 1)
+    Contexts::new(2, 16, 4, 2, declarations, 1, Key([1; 32]))
 }
 
 /// Takes `input` and returns the outputs it gave.
@@ -429,6 +429,7 @@ pub(crate) fn serving() -> Serving {
         max_bound: 16,
         decls: declarations,
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     }) {
         Some(machine) => machine,
         None => panic!("the serving machine's dimensions are valid"),
@@ -587,20 +588,32 @@ pub(crate) fn mapped_prefix(outputs: &[ServingOutput], request: ServingRequest) 
     })
 }
 
+/// Observable snapshot of a context machine's state for refusal-preservation assertions.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContextState {
+    computation: Key,
+    publishing: bool,
+    requests: Vec<(usize, usize, usize, usize)>,
+}
+
 /// What a caller sees of a context machine: equal before and after a refused input when the
 /// refusal changed nothing.
-pub(crate) fn context_state(machine: &Contexts) -> Vec<(usize, usize, usize, usize)> {
+pub(crate) fn context_state(machine: &Contexts) -> ContextState {
     if let Err(inconsistency) = machine.check() {
         panic!("{inconsistency}");
     }
-    let mut seen = vec![(machine.requests().len(), machine.version(), 0, 0)];
+    let mut requests = vec![(machine.requests().len(), 0, 0, 0)];
     for request in 0..machine.requests().len() {
-        seen.push((
+        requests.push((
             request,
             machine.upper(request),
             machine.dev_n(request),
             machine.in_flight(request),
         ));
     }
-    seen
+    ContextState {
+        computation: machine.computation(),
+        publishing: machine.publishing(),
+        requests,
+    }
 }

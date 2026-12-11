@@ -26,6 +26,7 @@ Sizes ==
     /\ MaxBound \in Nat
     /\ MaxInFlight \in Nat
     /\ MaxVersions \in Nat /\ MaxVersions >= 1
+    /\ MaxReplaces \in Nat
     /\ MaxFaults \in Nat /\ MaxMoves \in Nat /\ MaxPreempts \in Nat /\ MaxForgets \in Nat
     /\ IsFiniteSet(Contexts)
     /\ Kind \in [Contexts -> {"append", "overwrite"}]
@@ -85,6 +86,8 @@ TypeInv ==
     /\ steps \in [Requests -> Seq(StepRec)]
     /\ \A r \in Requests : Len(steps[r]) <= MaxInFlight
     /\ ver \in 1 .. MaxVersions
+    /\ publishing \in BOOLEAN
+    /\ replaces \in 0 .. MaxReplaces
     /\ faults \in 0 .. MaxFaults
     /\ moves \in 0 .. MaxMoves
     /\ preempts \in 0 .. MaxPreempts

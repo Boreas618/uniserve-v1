@@ -542,7 +542,11 @@ pub(crate) fn command_from_core(
         }
         core::EngineCommand::Commit { update } => command::Kind::Commit(process::Commit { update }),
         core::EngineCommand::Rollback { reason, update } => {
-            command::Kind::Rollback(process::Rollback { reason, update })
+            command::Kind::Rollback(process::Rollback {
+                reason,
+                update,
+                untrusted: false,
+            })
         }
         core::EngineCommand::Promote { recompute, grow } => {
             command::Kind::Promote(process::Promote { recompute, grow })

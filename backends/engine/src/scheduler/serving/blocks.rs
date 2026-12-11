@@ -19,6 +19,10 @@ impl Scheduler {
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
     /// commit is answered.
     pub(super) fn publish(&mut self, publish: Publish) {
+        if self.lifecycle.generation_trial {
+            self.take(publish.learned(Vec::new()));
+            return;
+        }
         let id = RequestId(publish.request());
         let owner = self
             .requests

@@ -862,8 +862,13 @@ impl Serving {
         let m = self.contexts.reqs[slot].steps[0].committed_pos;
         let bound = self.contexts.reqs[slot].steps[0].bound;
         let held = self.contexts.reqs[slot].steps.len();
-        // A request that writes nothing takes no snapshot.
-        let snapshots = if self.contexts.reqs[slot].no_write { Vec::new() } else { copy_vec(&self.snapshots) };
+        // A request that writes nothing, or any request while publication is paused, takes no
+        // snapshot.
+        let snapshots = if self.contexts.reqs[slot].no_write || !self.contexts.publishing {
+            Vec::new()
+        } else {
+            copy_vec(&self.snapshots)
+        };
         let ghost snapped = snapshots@;
         self.contexts.take(CtxInput::Commit { request: slot, snapshots });
         let ghost landed_c = self.contexts;

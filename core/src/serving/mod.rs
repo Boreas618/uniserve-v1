@@ -436,14 +436,21 @@ pub enum Input {
     Preempt { request: RequestId },
     /// A preempted request is admitted again at the deepest cached prefix of its record.
     Resume { request: RequestId },
-    /// The deployment's packages are replaced at a step boundary (a change of numerics): the
-    /// contexts are declared `decls` (as before when `None`) and commits snapshot the overwritten
-    /// contexts `snapshots` (as before when `None`). Every running request is preempted and
-    /// waits for [`Input::Resume`]; the keys of the new declaration version name none of the
-    /// blocks published before. Refused while an answer waits for its placements or a request
-    /// has a step in flight, a reservation or a row on the device, or when a declaration is one
-    /// the context layer cannot run.
-    Replace { decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>> },
+    /// The deployment's packages are replaced at a step boundary (a change of numerics or a
+    /// trial rollback): the active computation identity becomes `computation`, the contexts are
+    /// declared `decls` (as before when `None`) and commits snapshot the overwritten contexts
+    /// `snapshots` (as before when `None`). Every running request is preempted and waits for
+    /// [`Input::Resume`]; keys of a different computation name none of the blocks published under
+    /// `computation`, while restoring an earlier `computation` re-hits blocks previously cached
+    /// for it. Refused while an answer waits for its placements or a request has a step in
+    /// flight, a reservation or a row on the device, or when a declaration is one the context
+    /// layer cannot run.
+    Replace { computation: Key, decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>> },
+    /// Pauses (`false`) or resumes (`true`) publication of newly filled blocks and snapshots into
+    /// the shared catalogue. While paused, commits leave filled blocks private (`Cell::Own`) and
+    /// skip snapshots and `KeepTail` so untrusted trial computation never enters the shared
+    /// prefix cache.
+    SetPublishing { publishing: bool },
     /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
     /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
     /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps
@@ -1974,6 +1981,7 @@ pub struct ServingConfig {
     pub max_bound: usize,
     pub decls: Vec<ContextDecl>,
     pub snapshots: Vec<usize>,
+    pub computation: Key,
 }
 
 impl Serving {
@@ -1982,7 +1990,8 @@ impl Serving {
     /// `config.max_len` positions, `config.stall` the steps a ready request may be passed over. A
     /// request has at most `config.budget.call_window` steps in flight, each of at most
     /// `config.max_bound` positions; `config.snapshots` names the overwritten contexts a commit
-    /// snapshots at a block boundary. `None` when a dimension is `0` or a declaration is one the
+    /// snapshots at a block boundary, and `config.computation` identifies the initial numerical
+    /// computation for block keys. `None` when a dimension is `0` or a declaration is one the
     /// context layer cannot run.
     pub fn try_new(config: ServingConfig) -> (res: Option<Serving>)
         ensures
@@ -1999,11 +2008,12 @@ impl Serving {
         let max_bound = config.max_bound;
         let decls = config.decls;
         let snapshots = config.snapshots;
+        let computation = config.computation;
         if groups == 0 || budget.call_window == 0 {
             return None;
         }
         let window = budget.call_window as usize;
-        let contexts = match Contexts::try_new(block_size, max_len, max_bound, window, decls, groups as usize) {
+        let contexts = match Contexts::try_new(block_size, max_len, max_bound, window, decls, groups as usize, computation) {
             Some(c) => c,
             None => return None,
         };

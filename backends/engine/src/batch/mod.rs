@@ -208,9 +208,9 @@ pub struct BatchOutput {
 pub struct CallOutput {
     /// Whether execution performed the call.
     pub status: CallStatus,
-    /// Why it failed, when it did: the class the scheduler acts on (`NumericalFault` fails the
-    /// rows that computed non-finite logits, `InputError` rejects the request with this rank's
-    /// message, `ResourceError` fails the call).
+    /// Why it failed, when it did: the class the scheduler acts on (`NumericalFault` ends the
+    /// rows that computed non-finite logits as `Migratable(Loss)` and reports the fault,
+    /// `InputError` rejects the request with this rank's message, `ResourceError` fails the call).
     pub error_code: Option<ErrorCode>,
     /// What this rank said about a refused input, when it refused one.
     pub error_message: Option<String>,

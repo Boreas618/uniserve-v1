@@ -44,7 +44,7 @@ pub open(crate) spec fn reads_pos(window: nat, n: nat, i: nat) -> bool {
 /// The content of position `i` of an appended context over the tokens `s`: the prefix through
 /// it and the `after` tokens past it, or with `content` its own token (`PosContent`).
 pub open(crate) spec fn pos_content(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -52,26 +52,26 @@ pub open(crate) spec fn pos_content(
     i: int,
 ) -> SpecContent {
     if by_content {
-        SpecContent { ver, ctx: c, tokens: seq![s[i]] }
+        SpecContent { computation, ctx: c, tokens: seq![s[i]] }
     } else {
-        SpecContent { ver, ctx: c, tokens: s.subrange(0, i + 1 + after) }
+        SpecContent { computation, ctx: c, tokens: s.subrange(0, i + 1 + after) }
     }
 }
 
 /// What a drafter's chain leaves past a step's bound (`Draft`): no position's content.
-pub open(crate) spec fn draft_content(ver: nat, c: nat) -> SpecContent {
-    SpecContent { ver, ctx: c, tokens: Seq::empty() }
+pub open(crate) spec fn draft_content(computation: Key, c: nat) -> SpecContent {
+    SpecContent { computation, ctx: c, tokens: Seq::empty() }
 }
 
 /// The value of an overwritten context after the first `d` tokens of `s` (`StateAt`).
-pub open(crate) spec fn state_at(ver: nat, c: nat, s: Seq<Token>, d: int) -> SpecContent {
-    SpecContent { ver, ctx: c, tokens: s.subrange(0, d) }
+pub open(crate) spec fn state_at(computation: Key, c: nat, s: Seq<Token>, d: int) -> SpecContent {
+    SpecContent { computation, ctx: c, tokens: s.subrange(0, d) }
 }
 
 /// The preimage of block `k`'s key (`BlockKey`): with `content` its own tokens, else the
 /// prefix through it and the `after` tokens past it.
 pub open(crate) spec fn block_key_spec(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -80,22 +80,22 @@ pub open(crate) spec fn block_key_spec(
     b: int,
 ) -> SpecKey {
     if by_content {
-        SpecKey { ver, ctx: c, form: KeyForm::Content, tokens: s.subrange(k * b, (k + 1) * b) }
+        SpecKey { computation, ctx: c, form: KeyForm::Content, tokens: s.subrange(k * b, (k + 1) * b) }
     } else {
-        SpecKey { ver, ctx: c, form: KeyForm::Prefix, tokens: s.subrange(0, (k + 1) * b + after) }
+        SpecKey { computation, ctx: c, form: KeyForm::Prefix, tokens: s.subrange(0, (k + 1) * b + after) }
     }
 }
 
 /// The preimage of the key of a snapshot at depth `d` (`SnapKey`).
-pub open(crate) spec fn snap_key_spec(ver: nat, c: nat, s: Seq<Token>, d: int) -> SpecKey {
-    SpecKey { ver, ctx: c, form: KeyForm::Snapshot, tokens: s.subrange(0, d) }
+pub open(crate) spec fn snap_key_spec(computation: Key, c: nat, s: Seq<Token>, d: int) -> SpecKey {
+    SpecKey { computation, ctx: c, form: KeyForm::Snapshot, tokens: s.subrange(0, d) }
 }
 
 /// The preimage of the key of the tail at depth `e`, inside a block (`TailKey`): the prefix
 /// through `e`. Only a context with neither `content` nor `after` keeps a tail
 /// (`spec_tail_capable`), so the prefix names every position the tail holds.
-pub open(crate) spec fn tail_key_spec(ver: nat, c: nat, s: Seq<Token>, e: int) -> SpecKey {
-    SpecKey { ver, ctx: c, form: KeyForm::Tail, tokens: s.subrange(0, e) }
+pub open(crate) spec fn tail_key_spec(computation: Key, c: nat, s: Seq<Token>, e: int) -> SpecKey {
+    SpecKey { computation, ctx: c, form: KeyForm::Tail, tokens: s.subrange(0, e) }
 }
 
 /// The positions a tail over `len` tokens holds in its block: `((len - 1) % b) + 1`.
@@ -105,8 +105,8 @@ pub open(crate) spec fn tail_slots(len: int, b: int) -> int {
 
 /// What a tail at depth `e` of the record `s` holds, its block starting at `d`: the content of
 /// each position of `[d, e)`, nothing past them.
-pub open(crate) spec fn tail_val(ver: nat, c: nat, s: Seq<Token>, d: int, e: int, b: nat) -> Seq<Option<SpecContent>> {
-    Seq::new(b, |j: int| if j < e - d { Some(pos_content(ver, c, false, 0, s, d + j)) } else { None })
+pub open(crate) spec fn tail_val(computation: Key, c: nat, s: Seq<Token>, d: int, e: int, b: nat) -> Seq<Option<SpecContent>> {
+    Seq::new(b, |j: int| if j < e - d { Some(pos_content(computation, c, false, 0, s, d + j)) } else { None })
 }
 
 /// What a key names: the content every block under it holds (`KeyContent`). A prefix key's
@@ -117,23 +117,23 @@ pub open(crate) spec fn key_content(key: SpecKey, b: nat) -> Seq<Option<SpecCont
     Seq::new(
         b,
         |j: int| match key.form {
-            KeyForm::Content => Some(SpecContent { ver: key.ver, ctx: key.ctx, tokens: seq![key.tokens[j]] }),
+            KeyForm::Content => Some(SpecContent { computation: key.computation, ctx: key.ctx, tokens: seq![key.tokens[j]] }),
             KeyForm::Prefix => Some(
                 SpecContent {
-                    ver: key.ver,
+                    computation: key.computation,
                     ctx: key.ctx,
                     tokens: key.tokens.subrange(0, key.tokens.len() - b + j + 1),
                 }
             ),
             KeyForm::Snapshot => if j == 0 {
-                Some(SpecContent { ver: key.ver, ctx: key.ctx, tokens: key.tokens })
+                Some(SpecContent { computation: key.computation, ctx: key.ctx, tokens: key.tokens })
             } else {
                 None
             },
             KeyForm::Tail => if j < tail_slots(key.tokens.len() as int, b as int) {
                 Some(
                     SpecContent {
-                        ver: key.ver,
+                        computation: key.computation,
                         ctx: key.ctx,
                         tokens: key.tokens.subrange(
                             0,
@@ -167,7 +167,7 @@ pub open(crate) spec fn append_form(by_content: bool) -> KeyForm {
 }
 
 pub(crate) proof fn lemma_block_key_content_match(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -182,15 +182,15 @@ pub(crate) proof fn lemma_block_key_content_match(
         by_content ==> after == 0,
     ensures
         forall|j: int| 0 <= j < b ==>
-            (#[trigger] key_content(block_key_spec(ver, c, by_content, after, s, k, b), b as nat)[j])
-                == Some(pos_content(ver, c, by_content, after, s, k * b + j)),
+            (#[trigger] key_content(block_key_spec(computation, c, by_content, after, s, k, b), b as nat)[j])
+                == Some(pos_content(computation, c, by_content, after, s, k * b + j)),
 {
-    let key = block_key_spec(ver, c, by_content, after, s, k, b);
+    let key = block_key_spec(computation, c, by_content, after, s, k, b);
     let kc = key_content(key, b as nat);
     assert(k * b >= 0) by (nonlinear_arith) requires k >= 0, b >= 1;
     assert(k * b + b == (k + 1) * b) by (nonlinear_arith) requires k >= 0, b >= 1;
     assert forall|j: int| 0 <= j < b implies
-        kc[j] == Some(pos_content(ver, c, by_content, after, s, k * b + j))
+        kc[j] == Some(pos_content(computation, c, by_content, after, s, k * b + j))
     by {
         if by_content {
             assert(key.tokens[j] == s[k * b + j]);
@@ -715,8 +715,8 @@ impl Contexts {
         self.reqs@
     }
 
-    pub open(crate) spec fn spec_ver(&self) -> usize {
-        self.ver
+    pub open(crate) spec fn spec_computation(&self) -> Key {
+        self.computation
     }
 
     pub open(crate) spec fn spec_ever(&self) -> Set<Seq<Token>> {
@@ -775,7 +775,6 @@ impl Contexts {
         &&& self.num_indices as int == ((self.max_len as int) + (self.max_ahead as int) + b - 1) / b
         &&& (self.num_indices as int) * b <= usize::MAX as int
         &&& (self.num_indices as int) * b >= (self.max_len as int) + (self.max_ahead as int)
-        &&& self.ver >= 1
         &&& tier_wf(self.tier)
         &&& self.shared@.len() >= 1
         &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.shared@[g]).wf()
@@ -912,7 +911,7 @@ impl Contexts {
                 && 0 <= i < dn
                 && #[trigger] req.tab@[c]@[block_of(i, b)] == Cell::Own ==>
                 req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-                    self.ver as nat,
+                    self.computation,
                     c as nat,
                     self.decls@[c].by_content,
                     self.decls@[c].after as nat,
@@ -927,7 +926,7 @@ impl Contexts {
                 && 0 <= k < self.num_indices as int ==>
                 match #[trigger] req.tab@[c]@[k] {
                     Cell::Shared(d) => d.0@ == spec_block_digest(
-                        self.ver as nat,
+                        self.computation,
                         c as nat,
                         self.decls@[c].by_content,
                         self.decls@[c].after as nat,
@@ -940,7 +939,7 @@ impl Contexts {
                 }
             &&& forall|c: int|
                 0 <= c < self.decls@.len() && self.decls@[c].kind == Kind::Overwrite ==>
-                #[trigger] req.lval@[c] == Some(state_at(self.ver as nat, c as nat, drec, dn))
+                #[trigger] req.lval@[c] == Some(state_at(self.computation, c as nat, drec, dn))
         }
     }
 
@@ -960,7 +959,7 @@ impl Contexts {
                     Cell::Shared(d) => {
                         &&& (k + 1) * (self.block_size as int) <= req.n as int
                         &&& d.0@ == spec_snap_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             req.salt@,
                             req.rec@,
@@ -1055,43 +1054,44 @@ impl Contexts {
         &&& forall|d: Key| #[trigger] held.map_view().contains_key(d) ==> holders.dom().contains(d)
     }
 
-    /// The `(version, context)` the named shared block under `d` counts under in `unheld_named`;
-    /// `None` for a digest the group does not know or knows without a pool identity.
-    pub open(crate) spec fn named_at(shared: Map<Key, Shared>, d: Key) -> Option<(usize, usize)> {
+    /// The `(computation, context)` the named shared block under `d` counts under in
+    /// `unheld_named`; `None` for a digest the group does not know or knows without a pool
+    /// identity.
+    pub open(crate) spec fn named_at(shared: Map<Key, Shared>, d: Key) -> Option<(Key, usize)> {
         if shared.contains_key(d) && shared[d].id.is_some() {
-            Some((shared[d].ver, shared[d].ctx))
+            Some((shared[d].computation, shared[d].ctx))
         } else {
             None
         }
     }
 
-    /// The named shared blocks of a group under `(version, context)` `at` that no running
+    /// The named shared blocks of a group under `(computation, context)` `at` that no running
     /// request's cell holds (`held` counts no holder of them).
     pub open(crate) spec fn unheld_of(
         shared: Map<Key, Shared>,
         held: Map<Key, u128>,
-        at: (usize, usize),
+        at: (Key, usize),
     ) -> Set<Key> {
         shared.dom().filter(|d: Key| Self::named_at(shared, d) == Some(at) && !held.contains_key(d))
     }
 
     /// The count `unheld` keeps for `at`, zero when it keeps none.
-    pub open(crate) spec fn count_at(unheld: Map<(usize, usize), usize>, at: (usize, usize)) -> nat {
+    pub open(crate) spec fn count_at(unheld: Map<(Key, usize), usize>, at: (Key, usize)) -> nat {
         if unheld.contains_key(at) { unheld[at] as nat } else { 0 }
     }
 
-    /// Per-group invariant of `unheld_named`: it counts, per `(version, context)`, exactly the
+    /// Per-group invariant of `unheld_named`: it counts, per `(computation, context)`, exactly the
     /// named shared blocks no running request holds (`unheld_of`), and keeps no zero count.
     #[verifier::opaque]
     pub open(crate) spec fn group_unheld_ok(
-        unheld: DenseMap<(usize, usize), usize>,
+        unheld: DenseMap<(Key, usize), usize>,
         shared: Map<Key, Shared>,
         held: Map<Key, u128>,
     ) -> bool {
         &&& unheld.wf()
-        &&& forall|at: (usize, usize)|
+        &&& forall|at: (Key, usize)|
             #[trigger] Self::unheld_of(shared, held, at).len() == Self::count_at(unheld.map_view(), at)
-        &&& forall|at: (usize, usize)| #[trigger] unheld.map_view().contains_key(at) ==> unheld.map_view()[at] >= 1
+        &&& forall|at: (Key, usize)| #[trigger] unheld.map_view().contains_key(at) ==> unheld.map_view()[at] >= 1
     }
 
     /// `requests * contexts <= usize::MAX`, so across `indices <= usize::MAX` blocks every shared
@@ -1197,7 +1197,7 @@ impl Contexts {
             &&& self.tier.map_view().contains_key(x)
             &&& (self.decls@[c as int].kind == Kind::Append ==>
                 x.0@ == spec_block_digest(
-                    self.ver as nat,
+                    self.computation,
                     c as nat,
                     self.decls@[c as int].by_content,
                     self.decls@[c as int].after as nat,
@@ -1209,7 +1209,7 @@ impl Contexts {
                 ))
             &&& (self.decls@[c as int].kind == Kind::Overwrite ==>
                 x.0@ == spec_snap_digest(
-                    self.ver as nat,
+                    self.computation,
                     c as nat,
                     self.reqs@[request as int].salt@,
                     self.reqs@[request as int].rec@,
@@ -1283,7 +1283,7 @@ impl Contexts {
                     Cell::Own => {
                         &&& i + 1 + (self.decls@[c].after as int) <= drec.len()
                         &&& req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
@@ -1294,7 +1294,7 @@ impl Contexts {
                     Cell::Shared(d) => {
                         &&& self.has(req.group as int, d)
                         &&& d.0@ == spec_block_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
@@ -1310,7 +1310,7 @@ impl Contexts {
                 0 <= c < self.decls@.len() && self.decls@[c].kind == Kind::Overwrite ==> {
                     &&& req.live@[c]
                     &&& dn <= drec.len()
-                    &&& #[trigger] req.lval@[c] == Some(state_at(self.ver as nat, c as nat, drec, dn))
+                    &&& #[trigger] req.lval@[c] == Some(state_at(self.computation, c as nat, drec, dn))
                 }
         }
     }
@@ -1425,7 +1425,7 @@ impl Contexts {
                 match #[trigger] req.tab@[c]@[k] {
                     Cell::Shared(d) => d.0@ == if self.decls@[c].kind == Kind::Append {
                         spec_block_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
@@ -1437,7 +1437,7 @@ impl Contexts {
                         )
                     } else {
                         spec_snap_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             req.salt@,
                             req.rec@,
@@ -1452,15 +1452,17 @@ impl Contexts {
     }
 
     /// C13 (`Filled`): a private block of a running request that writes lies past its committed
-    /// positions, or the digest of its key over the request's record is one this layer published:
-    /// a duplicate, which a commit handed the pool under its key and kept as the request's own.
+    /// positions, or the digest of its key over the request's record is one this layer published
+    /// (a duplicate, which a commit handed the pool under its key and kept as the request's own)
+    /// or kept private while publication was suspended (`skipped`).
     pub open(crate) spec fn filled(&self) -> bool {
         forall|r: int, c: int, k: int|
             0 <= r < self.reqs@.len() && self.reqs@[r].state == RequestState::Running && !self.reqs@[r].no_write
             && 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int
             && #[trigger] self.reqs@[r].tab@[c]@[k] == Cell::Own
             && (k + 1) * (self.block_size as int) <= self.reqs@[r].n as int
-            ==> self.pubs@.contains(spec_own_digest(*self, self.reqs@[r], c, k))
+            ==> (self.pubs@.contains(spec_own_digest(*self, self.reqs@[r], c, k))
+                || self.skipped@.contains(spec_own_digest(*self, self.reqs@[r], c, k)))
     }
 
     /// C12 (`Released`): a request holds private positions only through its committed ones and
@@ -1502,6 +1504,7 @@ pub open(crate) spec fn spec_same_dims(pre: Contexts, post: Contexts) -> bool {
     &&& post.max_ahead == pre.max_ahead
     &&& post.num_indices == pre.num_indices
     &&& post.decls@ == pre.decls@
+    &&& post.publishing == pre.publishing
     &&& post.shared@.len() == pre.shared@.len()
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
 }
@@ -1548,21 +1551,47 @@ pub open(crate) spec fn spec_same_record(pr: Request, qr: Request) -> bool {
 /// The machine's state changes in nothing but its output queue.
 pub open(crate) spec fn spec_stutter(pre: Contexts, post: Contexts) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
 }
 
 /// The state `try_new` builds (`Contexts.tla` `Init`, with no slot yet).
-pub open(crate) spec fn spec_init(s: Contexts) -> bool {
+pub open(crate) spec fn spec_init(s: Contexts, computation: Key) -> bool {
     &&& s.config_wf()
     &&& s.reqs@.len() == 0
-    &&& s.ver == 1
+    &&& s.computation == computation
+    &&& s.publishing
     &&& s.ever@ == Set::<Seq<Token>>::empty()
     &&& s.pubs@ == Set::<Seq<u8>>::empty()
+    &&& s.skipped@ == Set::<Seq<u8>>::empty()
     &&& forall|g: int| 0 <= g < s.shared@.len() ==> (#[trigger] s.shared@[g]).map_view() == Map::<Key, Shared>::empty()
+}
+
+/// `Input::SetPublishing`: toggles whether commits and `KeepTail` publish filled blocks into the
+/// shared catalogue. Everything else is unchanged.
+#[verifier::opaque]
+pub open(crate) spec fn spec_set_publishing(pre: Contexts, post: Contexts, publishing: bool) -> bool {
+    &&& post.block_size == pre.block_size
+    &&& post.max_len == pre.max_len
+    &&& post.max_bound == pre.max_bound
+    &&& post.max_in_flight == pre.max_in_flight
+    &&& post.max_ahead == pre.max_ahead
+    &&& post.num_indices == pre.num_indices
+    &&& post.decls@ == pre.decls@
+    &&& post.tier == pre.tier
+    &&& post.shared@.len() == pre.shared@.len()
+    &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
+    &&& post.computation == pre.computation
+    &&& post.publishing == publishing
+    &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
+    &&& spec_shared_same(pre, post)
+    &&& post.reqs@ == pre.reqs@
 }
 
 /// A request arrives (`Input::AddRequest`; `Contexts.tla` `AddRequest` for a reused slot):
@@ -1580,9 +1609,10 @@ pub open(crate) spec fn spec_add_request(
 ) -> bool {
     let r = spec_first_free(pre.reqs@, 0);
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (home as int) < pre.shared@.len()
     &&& 1 <= prompt.len() < pre.max_len as int
@@ -1619,9 +1649,9 @@ pub open(crate) spec fn spec_reaches(s: Contexts, r: int, g: int, c: int, d: int
     let x = s.reqs@[r].inputs@;
     if decl.kind == Kind::Append {
         forall|k: int| 0 <= k && (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) ==>
-            s.found(g, #[trigger] spec_block_digest(s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, rec, x, k, b as nat))
+            s.found(g, #[trigger] spec_block_digest(s.computation, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, rec, x, k, b as nat))
     } else {
-        d == 0 || s.found(g, spec_snap_digest(s.ver as nat, c as nat, s.reqs@[r].salt@, rec, x, d, b as nat))
+        d == 0 || s.found(g, spec_snap_digest(s.computation, c as nat, s.reqs@[r].salt@, rec, x, d, b as nat))
     }
 }
 
@@ -1649,7 +1679,7 @@ pub open(crate) spec fn spec_tail_hit(s: Contexts, r: int, g: int, e: int) -> bo
     &&& spec_tail_capable(s)
     &&& !p.skip_reading_prefix_cache
     &&& forall|c: int| 0 <= c < s.decls@.len() ==>
-        s.found_tail(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
+        s.found_tail(g, #[trigger] spec_tail_digest(s.computation, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
 }
 
 /// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix `d` every context reaches,
@@ -1663,9 +1693,10 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1702,14 +1733,14 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
             if decl.kind == Kind::Append {
                 if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > e) {
                     exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_block_digest(
-                        pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)
+                        pre.computation, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)
                 } else if e > d && k * b == d {
                     cell == Cell::Own
                 } else {
                     cell == Cell::Empty
                 }
             } else if d > 0 && (k + 1) * b == d {
-                exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)
+                exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_snap_digest(pre.computation, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)
             } else {
                 cell == Cell::Empty
             }
@@ -1717,19 +1748,20 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
         // The clone holds what the tail under the digest of the request's own tail key holds:
         // the content of the request's positions `[d, e)` (H1).
         &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==> #[trigger] q.pval@[c][k] ==
-            if e > d && k * b == d { tail_val(pre.ver as nat, c as nat, p.rec@, d, e, b as nat) } else { p.pval@[c][k] }
+            if e > d && k * b == d { tail_val(pre.computation, c as nat, p.rec@, d, e, b as nat) } else { p.pval@[c][k] }
         &&& forall|c: int| 0 <= c < nc ==> (#[trigger] q.live@[c]) == (pre.decls@[c].kind == Kind::Overwrite)
         &&& forall|c: int| 0 <= c < nc ==> #[trigger] q.lval@[c] == if pre.decls@[c].kind == Kind::Overwrite {
-            Some(state_at(pre.ver as nat, c as nat, p.rec@, d))
+            Some(state_at(pre.computation, c as nat, p.rec@, d))
         } else {
             None
         }
     })
 }
 
-/// Whether `KeepTail(r)` is enabled: `r` runs, writes, its committed positions end inside a
-/// block, and every context keeps a tail.
+/// Whether `KeepTail(r)` is enabled: `r` runs, writes while publication is active, its committed
+/// positions end inside a block, and every context keeps a tail.
 pub open(crate) spec fn spec_keep_tail_enabled(pre: Contexts, r: usize) -> bool {
+    &&& pre.publishing
     &&& (r as int) < pre.reqs@.len()
     &&& pre.reqs@[r as int].state == RequestState::Running
     &&& !pre.reqs@[r as int].no_write
@@ -1742,17 +1774,17 @@ pub open(crate) spec fn spec_keep_tail_enabled(pre: Contexts, r: usize) -> bool 
 pub open(crate) spec fn keep_tail_entry(pre: Contexts, p: Request, c: int, e: Shared) -> bool {
     let b = pre.block_size as int;
     let n = p.n as int;
-    &&& e.ver == pre.ver
+    &&& e.computation == pre.computation
     &&& e.ctx as int == c
     &&& e.form == KeyForm::Tail
     &&& e.id.is_none()
     &&& e.tokens@ == p.rec@.subrange(0, n)
-    &&& e.val@ == tail_val(pre.ver as nat, c as nat, p.rec@, (n / b) * b, n, b as nat)
+    &&& e.val@ == tail_val(pre.computation, c as nat, p.rec@, (n / b) * b, n, b as nat)
 }
 
 /// The digest of the tail of context `c` of request `p` at its committed positions.
 pub open(crate) spec fn keep_tail_digest(pre: Contexts, p: Request, c: int) -> Seq<u8> {
-    spec_tail_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, p.n as int, pre.block_size as nat)
+    spec_tail_digest(pre.computation, c as nat, p.salt@, p.rec@, p.inputs@, p.n as int, pre.block_size as nat)
 }
 
 /// The digests of the tails of the first `c` contexts of `p` its group did not know.
@@ -1782,11 +1814,12 @@ pub open(crate) spec fn spec_keep_tail(pre: Contexts, post: Contexts, r: usize) 
     let p = pre.reqs@[r as int];
     let g = p.group as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.reqs@ == pre.reqs@
     &&& spec_keep_tail_enabled(pre, r)
     &&& post.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int))
     &&& post.pubs@ == keep_tail_pubs(pre, p)
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same_except(pre, post, g)
     &&& forall|x: Key| #[trigger] post.has(g, x) <==>
         (pre.has(g, x) || exists|c: int| 0 <= c < pre.decls@.len() && x.0@ == #[trigger] keep_tail_digest(pre, p, c))
@@ -1852,9 +1885,10 @@ pub open(crate) spec fn spec_reserve(pre: Contexts, post: Contexts, r: usize, bo
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1908,9 +1942,10 @@ pub open(crate) spec fn spec_reserve(pre: Contexts, post: Contexts, r: usize, bo
 #[verifier::opaque]
 pub open(crate) spec fn spec_placed(pre: Contexts, post: Contexts, r: usize, through: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2007,9 +2042,10 @@ pub open(crate) spec fn spec_short_mark(pre: Contexts, p: Request, c: int) -> in
 #[verifier::opaque]
 pub open(crate) spec fn spec_short(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2022,9 +2058,10 @@ pub open(crate) spec fn spec_short(pre: Contexts, post: Contexts, r: usize) -> b
 #[verifier::opaque]
 pub open(crate) spec fn spec_withdraw(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2045,9 +2082,10 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2097,7 +2135,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
                 #[trigger] q.pval@[c][k][j] == if decl.kind == Kind::Append && base <= x && x < top + decl.ahead as int {
                     if x < top {
                         Some(pos_content(
-                            pre.ver as nat,
+                            pre.computation,
                             c as nat,
                             decl.by_content,
                             decl.after as nat,
@@ -2105,7 +2143,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
                             x,
                         ))
                     } else {
-                        Some(draft_content(pre.ver as nat, c as nat))
+                        Some(draft_content(pre.computation, c as nat))
                     }
                 } else {
                     p.pval@[c][k][j]
@@ -2113,7 +2151,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
             }
             &&& q.lval@.len() == nc
             &&& forall|c: int| 0 <= c < nc ==> #[trigger] q.lval@[c] == if pre.decls@[c].kind == Kind::Overwrite {
-                Some(state_at(pre.ver as nat, c as nat, t.inputs@, m))
+                Some(state_at(pre.computation, c as nat, t.inputs@, m))
             } else {
                 p.lval@[c]
             }
@@ -2222,18 +2260,20 @@ pub open(crate) spec fn spec_filled_own(req: Request, b: int, w: int, k: int, pu
 /// (what a commit publishes the block under).
 pub open(crate) spec fn spec_own_digest(s: Contexts, req: Request, c: int, k: int) -> Seq<u8> {
     let decl = s.decls@[c];
-    spec_block_digest(s.ver as nat, c as nat, decl.by_content, decl.after as nat, req.salt@, req.rec@, req.inputs@, k, s.block_size as nat)
+    spec_block_digest(s.computation, c as nat, decl.by_content, decl.after as nat, req.salt@, req.rec@, req.inputs@, k, s.block_size as nat)
 }
 
 /// `spec_filled_own` of private block `(c, k)` of request `req` in state `s`.
 pub open(crate) spec fn spec_filled_cell(s: Contexts, req: Request, c: int, k: int) -> bool {
-    spec_filled_own(req, s.block_size as int, s.decls@[c].window as int, k, s.pubs@.contains(spec_own_digest(s, req, c, k)))
+    let d = spec_own_digest(s, req, c, k);
+    spec_filled_own(req, s.block_size as int, s.decls@[c].window as int, k, s.pubs@.contains(d) || s.skipped@.contains(d))
 }
 
-/// Block `k` of context `c` is newly filled by the kept positions (the committed positions
-/// before the step did not fill it): it is published, or, when the group holds its key already,
-/// handed the pool as a duplicate and kept as the request's own. A request that writes nothing
-/// keeps it as its own and hands the pool nothing.
+/// Block `k` of context `c` is newly filled by the kept positions while publication is active (the
+/// committed positions before the step did not fill it): it is published, or, when the group holds
+/// its key already, handed the pool as a duplicate and kept as the request's own. A request that
+/// writes nothing, or any request while publication is suspended (`!pre.publishing`), keeps it as
+/// its own and hands the pool nothing.
 pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -> bool {
     &&& pre.decls@[c].kind == Kind::Append
     &&& p.tab@[c]@[k] == Cell::Own
@@ -2241,12 +2281,25 @@ pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -
     &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
     &&& !commit_passed(pre, p, c, k)
     &&& !p.no_write
+    &&& pre.publishing
+}
+
+/// Block `k` of context `c` is newly filled by the kept positions while publication is suspended
+/// (`!pre.publishing`): it stays private and its digest is recorded in ghost `skipped`.
+pub open(crate) spec fn commit_skipped_cell(pre: Contexts, p: Request, c: int, k: int) -> bool {
+    &&& pre.decls@[c].kind == Kind::Append
+    &&& p.tab@[c]@[k] == Cell::Own
+    &&& (k + 1) * (pre.block_size as int) > p.n as int
+    &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
+    &&& !commit_passed(pre, p, c, k)
+    &&& !p.no_write
+    &&& !pre.publishing
 }
 
 /// The digest a filled block is published under: its key over the record the step leaves.
 pub open(crate) spec fn commit_pub_bytes(pre: Contexts, p: Request, c: int, k: int) -> Seq<u8> {
     let decl = pre.decls@[c];
-    spec_block_digest(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.steps@[0].record@, p.inputs@, k, pre.block_size as nat)
+    spec_block_digest(pre.computation, c as nat, decl.by_content, decl.after as nat, p.salt@, p.steps@[0].record@, p.inputs@, k, pre.block_size as nat)
 }
 
 /// A filled block whose key a shared block of the group holds: a duplicate, which stays the
@@ -2269,8 +2322,8 @@ pub open(crate) spec fn commit_fresh(pre: Contexts, p: Request, c: int, k: int) 
 /// Whether `e` is the shared block a fresh filled block becomes.
 pub open(crate) spec fn commit_fresh_entry(pre: Contexts, p: Request, c: int, k: int, e: Shared) -> bool {
     let decl = pre.decls@[c];
-    let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.steps@[0].record@, k, pre.block_size as int);
-    &&& e.ver == pre.ver
+    let key = block_key_spec(pre.computation, c as nat, decl.by_content, decl.after as nat, p.steps@[0].record@, k, pre.block_size as int);
+    &&& e.computation == pre.computation
     &&& e.ctx as int == c
     &&& e.form == key.form
     &&& e.id.is_none()
@@ -2294,7 +2347,7 @@ pub open(crate) spec fn commit_snap(pre: Contexts, p: Request, snapshots: Seq<us
 }
 
 pub open(crate) spec fn commit_snap_bytes(pre: Contexts, p: Request, c: int) -> Seq<u8> {
-    spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.steps@[0].record@, p.inputs@, commit_boundary(pre, p), pre.block_size as nat)
+    spec_snap_digest(pre.computation, c as nat, p.salt@, p.steps@[0].record@, p.inputs@, commit_boundary(pre, p), pre.block_size as nat)
 }
 
 pub open(crate) spec fn commit_new_snap(pre: Contexts, p: Request, snapshots: Seq<usize>, c: int) -> bool {
@@ -2305,12 +2358,12 @@ pub open(crate) spec fn commit_new_snap(pre: Contexts, p: Request, snapshots: Se
 pub open(crate) spec fn commit_snap_entry(pre: Contexts, p: Request, c: int, e: Shared) -> bool {
     let s = p.steps@[0];
     let d = commit_boundary(pre, p);
-    &&& e.ver == pre.ver
+    &&& e.computation == pre.computation
     &&& e.ctx as int == c
     &&& e.form == KeyForm::Snapshot
     &&& e.id.is_none()
     &&& e.tokens@ == s.record@.subrange(0, d)
-    &&& e.val@ == live_val_seq(pre.block_size as nat, state_at(pre.ver as nat, c as nat, s.record@, d))
+    &&& e.val@ == live_val_seq(pre.block_size as nat, state_at(pre.computation, c as nat, s.record@, d))
 }
 
 /// A slot of a private block the landing step computed past what was kept, which no later step
@@ -2423,21 +2476,94 @@ pub(crate) proof fn lemma_commit_pubs(pre: Contexts, p: Request, snapshots: Seq<
     };
 }
 
+/// The digests of the blocks `0 .. k` of context `c` skipped while publication was suspended.
+pub open(crate) spec fn commit_row_skipped(pre: Contexts, p: Request, c: int, k: nat) -> Set<Seq<u8>>
+    decreases k,
+{
+    if k == 0 {
+        Set::empty()
+    } else {
+        let s = commit_row_skipped(pre, p, c, (k - 1) as nat);
+        if commit_skipped_cell(pre, p, c, k - 1) { s.insert(commit_pub_bytes(pre, p, c, k - 1)) } else { s }
+    }
+}
+
+/// The digests skipped by a commit of `p` across contexts `0 .. c`.
+pub open(crate) spec fn commit_taken_skipped(pre: Contexts, p: Request, c: nat) -> Set<Seq<u8>>
+    decreases c,
+{
+    if c == 0 {
+        Set::empty()
+    } else {
+        commit_taken_skipped(pre, p, (c - 1) as nat)
+            .union(commit_row_skipped(pre, p, c - 1, pre.num_indices as nat))
+    }
+}
+
+/// Ghost `skipped` set after a commit of `p`.
+pub open(crate) spec fn commit_skipped(pre: Contexts, p: Request) -> Set<Seq<u8>> {
+    pre.skipped@.union(commit_taken_skipped(pre, p, pre.decls@.len()))
+}
+
+proof fn lemma_commit_row_skipped(pre: Contexts, p: Request, c: int, k: int, j: nat)
+    requires
+        0 <= k < j,
+        commit_skipped_cell(pre, p, c, k),
+    ensures
+        commit_row_skipped(pre, p, c, j).contains(commit_pub_bytes(pre, p, c, k)),
+    decreases j,
+{
+    if k < j - 1 {
+        lemma_commit_row_skipped(pre, p, c, k, (j - 1) as nat);
+    }
+}
+
+proof fn lemma_commit_taken_skipped(pre: Contexts, p: Request, c: int, x: Seq<u8>, j: nat)
+    requires
+        0 <= c < j,
+        commit_row_skipped(pre, p, c, pre.num_indices as nat).contains(x),
+    ensures
+        commit_taken_skipped(pre, p, j).contains(x),
+    decreases j,
+{
+    if c < j - 1 {
+        lemma_commit_taken_skipped(pre, p, c, x, (j - 1) as nat);
+    }
+}
+
+/// A commit while `!pre.publishing` records every filled block it left private in ghost `skipped`,
+/// and keeps every key recorded before.
+pub(crate) proof fn lemma_commit_skipped(pre: Contexts, p: Request)
+    ensures
+        pre.skipped@.subset_of(commit_skipped(pre, p)),
+        forall|c: int, k: int|
+            0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int && #[trigger] commit_skipped_cell(pre, p, c, k)
+            ==> commit_skipped(pre, p).contains(commit_pub_bytes(pre, p, c, k)),
+{
+    assert forall|c: int, k: int|
+        0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int && #[trigger] commit_skipped_cell(pre, p, c, k)
+        implies commit_skipped(pre, p).contains(commit_pub_bytes(pre, p, c, k))
+    by {
+        lemma_commit_row_skipped(pre, p, c, k, pre.num_indices as nat);
+        lemma_commit_taken_skipped(pre, p, c, commit_pub_bytes(pre, p, c, k), pre.decls@.len());
+    };
+}
+
 /// `Contexts.tla` `Commit(r)`: the oldest step lands with the `snapshots` the caller lists, none
-/// for a request that writes nothing.
+/// for a request that writes nothing or while publication is suspended.
 #[verifier::opaque]
 pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, snapshots: Seq<usize>) -> bool {
     let b = pre.block_size as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
     &&& pre.reqs@[r as int].state == RequestState::Running
     &&& pre.reqs@[r as int].steps@.len() > 0
     &&& pre.reqs@[r as int].steps@[0].forwarded
-    &&& pre.reqs@[r as int].no_write ==> snapshots.len() == 0
+    &&& (pre.reqs@[r as int].no_write || !pre.publishing) ==> snapshots.len() == 0
     &&& ({
         let p = pre.reqs@[r as int];
         let q = post.reqs@[r as int];
@@ -2463,6 +2589,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
         // The record holds the token after the positions that stood.
         &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
         &&& post.pubs@ == commit_pubs(pre, p, snapshots)
+        &&& post.skipped@ == commit_skipped(pre, p)
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
@@ -2505,9 +2632,10 @@ pub open(crate) spec fn spec_discard_enabled(pre: Contexts, r: usize) -> bool {
 #[verifier::opaque]
 pub open(crate) spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& spec_others_same(pre, post, r as int)
     &&& spec_discard_enabled(pre, r)
@@ -2534,9 +2662,10 @@ pub open(crate) spec fn spec_preempt_enabled(pre: Contexts, r: usize) -> bool {
 #[verifier::opaque]
 pub open(crate) spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2559,9 +2688,10 @@ pub open(crate) spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) ->
 #[verifier::opaque]
 pub open(crate) spec fn spec_reclaim(pre: Contexts, post: Contexts, block: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& post.reqs@ == pre.reqs@
     &&& exists|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
         &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
@@ -2593,12 +2723,12 @@ pub open(crate) spec fn tier_inv(tier: Map<Key, Shared>, ever: Set<Seq<Token>>, 
 
 /// The tier's copy of shared block `e`: its key and content, no pool identity.
 pub open(crate) spec fn tier_copy(e: Shared) -> Shared {
-    Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val }
+    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val }
 }
 
 /// Group `g`'s copy of the tier's block `e`, under the pool's identity `block`.
 pub open(crate) spec fn loaded_copy(e: Shared, block: usize) -> Shared {
-    Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
 }
 
 /// `Contexts.tla` `Store(g, key)`: the pool's copy of shared block `block` of `group` to the
@@ -2607,9 +2737,10 @@ pub open(crate) spec fn loaded_copy(e: Shared, block: usize) -> Shared {
 pub open(crate) spec fn spec_store(pre: Contexts, post: Contexts, group: usize, block: usize) -> bool {
     let g = group as int;
     &&& spec_same_dims(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
     &&& exists|x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
@@ -2620,20 +2751,19 @@ pub open(crate) spec fn spec_store(pre: Contexts, post: Contexts, group: usize, 
 
 /// `Contexts.tla` `Load(g, key)`: the pool loaded the tier's block under `digest` into `group`
 /// as block `block`; the group, which did not know the digest, knows it with the tier's content.
-/// The block is of a version and a context the layer declared (a tier block of another
-/// declaration is never looked up).
+/// The block is of a context the layer declared.
 #[verifier::opaque]
 pub open(crate) spec fn spec_load(pre: Contexts, post: Contexts, group: usize, block: usize, digest: Key) -> bool {
     let g = group as int;
     let e = pre.tier.map_view()[digest];
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& post.reqs@ == pre.reqs@
     &&& g < pre.shared@.len()
     &&& pre.tier.map_view().contains_key(digest)
-    &&& 1 <= e.ver <= pre.ver
     &&& e.ctx < pre.decls@.len()
     &&& !pre.has(g, digest)
     &&& forall|gg: int, x: Key| #[trigger] pre.has(gg, x) ==> pre.entry(gg, x).id != Some(block)
@@ -2646,9 +2776,10 @@ pub open(crate) spec fn spec_load(pre: Contexts, post: Contexts, group: usize, b
 #[verifier::opaque]
 pub open(crate) spec fn spec_demote(pre: Contexts, post: Contexts, block: usize) -> bool {
     &&& spec_same_dims(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& post.reqs@ == pre.reqs@
     &&& exists|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
         &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
@@ -2665,20 +2796,20 @@ pub open(crate) spec fn spec_demote(pre: Contexts, post: Contexts, block: usize)
 /// `Contexts.tla` `TierLearned(key)`: the pool states its host tier holds a block under `key`,
 /// whose digest is `digest` (one another scheduler stored). The tier, which did not hold the
 /// digest, holds the content the key names, with no pool identity; a prefix or a snapshot is of
-/// a prefix its publisher committed. The key is of a version and a context the layer declared,
-/// and never a tail's.
+/// a prefix its publisher committed. The key is of a context the layer declared, and never a
+/// tail's.
 #[verifier::opaque]
 pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: SpecKey, digest: Key) -> bool {
     &&& spec_same_dims(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
-    &&& 1 <= key.ver <= pre.ver as nat
     &&& key.ctx < pre.decls@.len()
     &&& key.form != KeyForm::Tail
     &&& !pre.tier.map_view().contains_key(digest)
     &&& post.ever@ == if key.form == KeyForm::Content { pre.ever@ } else { pre.ever@.insert(key.tokens) }
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& post.tier.map_view() == pre.tier.map_view().insert(digest, post.tier.map_view()[digest])
     &&& ({
         let e = post.tier.map_view()[digest];
@@ -2693,9 +2824,10 @@ pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: Sp
 #[verifier::opaque]
 pub open(crate) spec fn spec_tier_evict(pre: Contexts, post: Contexts, digest: Key) -> bool {
     &&& spec_same_dims(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
     &&& pre.tier.map_view().contains_key(digest)
@@ -2713,17 +2845,17 @@ pub open(crate) spec fn spec_tier_evict(pre: Contexts, post: Contexts, digest: K
 pub open(crate) spec fn spec_learned(pre: Contexts, post: Contexts, group: usize, block: usize, key: SpecKey, digest: Key) -> bool {
     let g = group as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& post.reqs@ == pre.reqs@
     &&& g < pre.shared@.len()
-    &&& 1 <= key.ver <= pre.ver as nat
     &&& key.ctx < pre.decls@.len()
     &&& forall|gg: int, x: Key| #[trigger] pre.has(gg, x) && !(gg == g && x == digest) ==> pre.entry(gg, x).id != Some(block)
     &&& spec_shared_same_except(pre, post, g)
     &&& if pre.has(g, digest) {
         let e = pre.entry(g, digest);
-        &&& e.ver as nat == key.ver
+        &&& e.computation == key.computation
         &&& e.ctx as nat == key.ctx
         &&& e.form == key.form
         &&& post.ever@ == pre.ever@
@@ -2731,7 +2863,7 @@ pub open(crate) spec fn spec_learned(pre: Contexts, post: Contexts, group: usize
         &&& forall|x: Key| pre.has(g, x) && x != digest ==> #[trigger] post.entry(g, x) == pre.entry(g, x)
         &&& ({
             let f = post.entry(g, digest);
-            &&& f.ver == e.ver
+            &&& f.computation == e.computation
             &&& f.ctx == e.ctx
             &&& f.form == e.form
             &&& f.id == Some(block)
@@ -2744,7 +2876,7 @@ pub open(crate) spec fn spec_learned(pre: Contexts, post: Contexts, group: usize
         &&& forall|x: Key| pre.has(g, x) ==> #[trigger] post.entry(g, x) == pre.entry(g, x)
         &&& ({
             let f = post.entry(g, digest);
-            &&& f.ver as nat == key.ver
+            &&& f.computation == key.computation
             &&& f.ctx as nat == key.ctx
             &&& f.form == key.form
             &&& f.id == Some(block)
@@ -2769,9 +2901,10 @@ pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts, group: usize) 
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
     &&& spec_fault_enabled(pre, group)
@@ -2808,11 +2941,17 @@ pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts, group: usize) 
     }
 }
 
-/// `Contexts.tla` `Replace`: the packages are replaced at a step boundary by ones whose
-/// declaration (`decls`, when given) changed; every running request gives up its contexts and
-/// waits.
+/// `Contexts.tla` `Replace`: the packages are replaced at a step boundary by ones with
+/// computation digest `computation` (and `decls`, when given); every running request gives up its
+/// contexts and waits. Returning to an earlier computation digest re-hits blocks previously
+/// published under it.
 #[verifier::opaque]
-pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Option<Seq<ContextDecl>>) -> bool {
+pub open(crate) spec fn spec_replace(
+    pre: Contexts,
+    post: Contexts,
+    computation: Key,
+    decls: Option<Seq<ContextDecl>>,
+) -> bool {
     let nd = match decls { Some(ds) => ds, None => pre.decls@ };
     &&& post.block_size == pre.block_size
     &&& post.max_len == pre.max_len
@@ -2820,16 +2959,17 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& post.max_in_flight == pre.max_in_flight
     &&& post.max_ahead == pre.max_ahead
     &&& post.num_indices == pre.num_indices
+    &&& post.publishing == pre.publishing
     &&& post.tier == pre.tier
     &&& post.shared@.len() == pre.shared@.len()
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
     &&& post.decls@ == nd
     &&& forall|c: int| 0 <= c < post.decls@.len() ==> pre.decl_ok(#[trigger] post.decls@[c])
     &&& Contexts::cells_fit(pre.reqs@.len() as int, nd.len() as int)
-    &&& (pre.ver as int) < usize::MAX as int
-    &&& post.ver == pre.ver + 1
+    &&& post.computation == computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& post.reqs@.len() == pre.reqs@.len()
@@ -2853,10 +2993,9 @@ pub open(crate) spec fn decls_view(decls: Option<Vec<ContextDecl>>) -> Option<Se
     }
 }
 
-/// `Replace` is enabled: the version can advance, no step is in flight anywhere, and every
-/// declaration it states (`decls`, when given) is one the layer runs within its indices.
+/// `Replace` is enabled: no step is in flight anywhere, and every declaration it states (`decls`,
+/// when given) is one the layer runs within its indices.
 pub open(crate) spec fn spec_replace_enabled(pre: Contexts, decls: Option<Seq<ContextDecl>>) -> bool {
-    &&& (pre.ver as int) < usize::MAX as int
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& match decls {
         Some(ds) => spec_decls_ok(pre, ds)
@@ -2876,9 +3015,10 @@ pub open(crate) spec fn spec_decls_ok(pre: Contexts, ds: Seq<ContextDecl>) -> bo
 pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group: usize) -> bool {
     let g2 = group as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& (r as int) < pre.reqs@.len()
     &&& g2 < pre.shared@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2906,7 +3046,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
         &&& forall|x: Key| !pre.has(g2, x) && pre.holds(r as int, x) ==> {
             let e = pre.entry(g1, x);
             let f = #[trigger] post.entry(g2, x);
-            &&& f.ver == e.ver
+            &&& f.computation == e.computation
             &&& f.ctx == e.ctx
             &&& f.form == e.form
             &&& f.id.is_none()
@@ -2949,9 +3089,10 @@ pub open(crate) spec fn spec_fault_keeps(pre: Contexts, post: Contexts) -> bool 
 #[verifier::opaque]
 pub open(crate) spec fn spec_forget(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)

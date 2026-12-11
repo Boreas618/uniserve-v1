@@ -168,8 +168,10 @@ pub enum Message {
     CommitSchedule,
     /// Key every block from the next batch on by the numerics the batches compute with from
     /// there: a generation's switch, its commit and its rollback, at a boundary of every
-    /// scheduler (`Kv::renumber`). The reply is sent once the scheduler took them.
-    Numerics(Numerics, Sender<()>),
+    /// scheduler (`Scheduler::renumber`). When the second flag is set (an untrusted rollback),
+    /// running requests are preempted and resumed from pre-trial trusted blocks even if the
+    /// numerics did not change. The reply is sent once the scheduler took them.
+    Numerics(Numerics, bool, Sender<()>),
     /// Form every batch from the next step on within what a kernel generation's graphs capture
     /// (`GraphLimits`): the generation of other graph options that switches, or the one a
     /// rollback serves again. The reply is sent once the scheduler took them.
@@ -447,6 +449,12 @@ impl Scheduler {
         };
         let groups_count = u32::try_from(workers.len()).unwrap_or(u32::MAX);
         let stall = u32::MAX;
+        let seeds = workers
+            .iter()
+            .find(|worker| !worker.capacity.seeds.is_empty())
+            .map(|worker| worker.capacity.seeds.as_slice())
+            .unwrap_or(&[]);
+        let computation = hlse_core::key::Key(serving::computation_root(seeds, numerics));
         let serving = Serving::try_new(ServingConfig {
             groups: groups_count,
             budget: core_budget,
@@ -454,6 +462,7 @@ impl Scheduler {
             block_size,
             max_len,
             max_bound: bounds.tokens.max(1) as usize,
+            computation,
             decls,
             snapshots: overwritten
                 .iter()
@@ -869,12 +878,7 @@ impl Scheduler {
                     ),
                 );
             }
-            let idle_moves = self.pair.moving_groups().any(|group| {
-                !self.exec.pending_carriers.contains_key(&group)
-                    && self.group_index(group).is_some_and(|index| {
-                        self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
-                    })
-            });
+            let idle_moves = self.has_idle_moves();
             ready = formed
                 || idle_moves
                 || (!self.lifecycle.stopped && !self.pair.arm(self.interest(), self.seen));
@@ -927,19 +931,25 @@ impl Scheduler {
                 });
                 if switched.is_ok() {
                     self.lifecycle.generation_trial = true;
+                    self.take(Input::SetPublishing { publishing: false });
+                    self.perform();
                 }
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
                 self.lifecycle.generation_trial = false;
+                self.take(Input::SetPublishing { publishing: true });
+                self.perform();
                 let _ = reply.send(self.schedule.rollback());
             }
             Message::CommitSchedule => {
                 self.lifecycle.generation_trial = false;
+                self.take(Input::SetPublishing { publishing: true });
+                self.perform();
                 service::logging::timed("commit", || self.schedule.commit());
             }
-            Message::Numerics(numerics, reply) => {
-                self.renumber(numerics);
+            Message::Numerics(numerics, force_preempt, reply) => {
+                self.renumber(numerics, force_preempt);
                 let _ = reply.send(());
             }
             Message::SetGraphs(limits, reply) => {
@@ -1213,19 +1223,7 @@ impl Scheduler {
             self.executor.as_ref(),
             self.policy.budget.copy_budget,
             |group| !pending_carriers.contains_key(&group),
-            |completion| {
-                generation_trial
-                    && matches!(
-                        completion,
-                        runtime::Completion::Move {
-                            page,
-                            to: runtime::Location::Page(dst),
-                            ..
-                        } if expand
-                            .dual_pair(dst.arena)
-                            .is_some_and(|(_, ro)| dst.arena == ro && page.arena != ro)
-                    )
-            },
+            |completion| Self::trial_deferred_move(generation_trial, expand, completion),
         );
         for group in moving {
             self.exec.mark_carrier(group, false);
@@ -1364,7 +1362,7 @@ impl Scheduler {
             | Input::Invalidate => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
-            Input::Replace { .. } => cost::Operation::Replace,
+            Input::Replace { .. } | Input::SetPublishing { .. } => cost::Operation::Replace,
             Input::Lost(_) => cost::Operation::Lost,
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,
@@ -1415,6 +1413,52 @@ impl Scheduler {
     /// The index in `groups` of the group the session numbers `id`.
     pub(super) fn group_index(&self, id: GroupId) -> Option<usize> {
         self.groups.iter().position(|group| group.id() == id)
+    }
+
+    /// Whether `completion` is a `kv_rw -> kv_ro` move that must stay deferred while a generation
+    /// trial is active so worker-held `Publisher::begin_trial` barriers are respected without
+    /// head-of-line blocking intra-arena compaction moves or spinning idle groups.
+    fn trial_deferred_move(
+        generation_trial: bool,
+        expand: &hlse_core::dual_pool::DualExpandPolicy,
+        completion: &runtime::Completion,
+    ) -> bool {
+        generation_trial
+            && matches!(
+                completion,
+                runtime::Completion::Move {
+                    page,
+                    to: runtime::Location::Page(dst),
+                    ..
+                } if expand
+                    .dual_pair(dst.arena)
+                    .is_some_and(|(_, ro)| dst.arena == ro && page.arena != ro)
+            )
+    }
+
+    /// Whether any non-deferred pool-initiated move is queued waiting to be mapped.
+    pub(super) fn has_active_moves(&self) -> bool {
+        let generation_trial = self.lifecycle.generation_trial;
+        let expand = &self.arenas.expand;
+        self.pair.has_active_moves(|completion| {
+            Self::trial_deferred_move(generation_trial, expand, completion)
+        })
+    }
+
+    /// Whether any idle group has a non-deferred move waiting for a carrier step.
+    pub(super) fn has_idle_moves(&self) -> bool {
+        let generation_trial = self.lifecycle.generation_trial;
+        let expand = &self.arenas.expand;
+        self.pair
+            .moving_groups(|completion| {
+                Self::trial_deferred_move(generation_trial, expand, completion)
+            })
+            .any(|group| {
+                !self.exec.pending_carriers.contains_key(&group)
+                    && self.group_index(group).is_some_and(|index| {
+                        self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
+                    })
+            })
     }
 }
 

@@ -110,15 +110,15 @@ impl Scheduler {
             return;
         }
         // The prompt's chain values and its blocks' digests in each appended context are hashed
-        // beside this thread while the request waits, under the key root of the first group that
-        // may be its home and the machine's current declaration. A request with images takes its
-        // inputs' rows once its home is chosen, and one homed elsewhere has another root: the
-        // machine hashes those records itself, as it does one whose declaration changed meanwhile.
+        // beside this thread while the request waits, under the machine's current computation
+        // identity and declaration. A request with images takes its inputs' rows once its home is
+        // chosen; the machine hashes those records itself, as it does one whose computation or
+        // declaration changed meanwhile.
         let first_home = (0..self.groups.len()).find(|&index| self.homes_request(index, id));
-        if let Some(home) = first_home.filter(|_| entry.images.is_empty()) {
-            let salt = salt(&self.key_root(home), &entry.input);
+        if first_home.is_some() && entry.images.is_empty() {
+            let salt = salt(&entry.input);
             let contexts = self.serving.contexts();
-            let version = contexts.version();
+            let computation = contexts.computation();
             let decls: Arc<[ContextDecl]> = contexts.decls().into();
             let cache = &self.requests;
             self.chains.hash(
@@ -127,7 +127,7 @@ impl Scheduler {
                     salt,
                     prompt: entry.prompt.clone(),
                     block_size: self.arenas.block_size,
-                    version,
+                    computation,
                     decls,
                 },
                 |held| cache.contains_key(held),
@@ -181,7 +181,7 @@ impl Scheduler {
             return;
         }
         let contexts = self.serving.contexts();
-        let ver = contexts.version();
+        let computation = contexts.computation();
         let mut tier_overwritten_ctxs: HashSet<usize> = HashSet::new();
         let missing_device_overwritten: usize = overwritten_ctxs
             .iter()
@@ -225,7 +225,7 @@ impl Scheduler {
             let exact_app_key = storage::Key(app_digests[boundary_idx].0);
             for &(ctx, class) in &overwritten_ctxs {
                 let exact_k = boundary_idx + 1;
-                if let Some(snap) = chain.snapshot_digest(ver, ctx, exact_k) {
+                if let Some(snap) = chain.snapshot_digest(computation, ctx, exact_k) {
                     let exact_snap_key = storage::Key(snap.0);
                     anchors.push((exact_snap_key, exact_app_key));
                     if self.blocks.catalogue.id_of(&exact_snap_key).is_some()
@@ -242,7 +242,7 @@ impl Scheduler {
                 // Walk downward from `boundary_idx` to locate the deepest actually-resident
                 // (device or host-tier) snapshot strictly inside the shared prefix.
                 for k in (1..=boundary_idx).rev() {
-                    let Some(snap) = chain.snapshot_digest(ver, ctx, k) else {
+                    let Some(snap) = chain.snapshot_digest(computation, ctx, k) else {
                         continue;
                     };
                     let snap_key = storage::Key(snap.0);
@@ -449,7 +449,7 @@ impl Scheduler {
             self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
         }
         if !unslotted_reps.is_empty() {
-            let ver = self.serving.contexts().version();
+            let computation = self.serving.contexts().computation();
             let decls: Vec<ContextDecl> = self.serving.contexts().decls().to_vec();
             let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
             for (home, id, lo) in unslotted_reps {
@@ -464,10 +464,7 @@ impl Scheduler {
                     .collect();
                 let Some((salt_bytes, prompt)) = self.requests.get(&id).map(|entry| {
                     let len = prefix_tokens.min(entry.prompt.len());
-                    (
-                        salt(&self.key_root(home), &entry.input),
-                        entry.prompt[..len].to_vec(),
-                    )
+                    (salt(&entry.input), entry.prompt[..len].to_vec())
                 }) else {
                     continue;
                 };
@@ -476,7 +473,7 @@ impl Scheduler {
                     prompt,
                     inputs,
                     self.arenas.block_size,
-                    ver,
+                    computation,
                     &decls,
                 ) {
                     self.anchor_shared_prefix_snapshots(home, &chained);
@@ -848,7 +845,7 @@ impl Scheduler {
             .lend
             .as_ref()
             .map(|lend| (lend.tokens as usize).min(prompt.len()));
-        let salt = salt(&self.key_root(home), input);
+        let salt = salt(input);
         let chain = self.chains.try_take(id);
         if let Some(ref chained) = chain {
             self.anchor_shared_prefix_snapshots(home, chained);
@@ -901,23 +898,23 @@ impl Scheduler {
     /// group's cache classes (the weights of every rank and the class's page layout,
     /// `Capacity::seeds`), bound to the numerics the batches compute with now
     /// ([`crate::batch::numerics::Numerics::key`]), in class order.
-    ///
-    /// The machine's keys cover its version and the request's salt, and its version starts
-    /// over in every engine process, while the buffer pool and its host tier outlive the
-    /// process: rooting the salt here is what keeps a block that other weights, another layout
-    /// or other kernels computed from being found by another epoch sharing the pool's regions.
-    /// Within one process a change of numerics renames every key by the machine's version
-    /// (`Input::Replace`, [`Scheduler::renumber`]).
     pub(in crate::scheduler) fn key_root(&self, index: usize) -> [u8; 32] {
-        let mut root = storage::key::Digest::new(b"hlse-block-root");
-        let seeds = &self.groups[index].capacity.seeds;
-        root.number(seeds.len() as u64);
-        for seed in seeds {
-            root.bytes(&self.policy.numerics.key(seed).0);
-        }
-        // A group that states no seed is still keyed by the numerics alone.
-        root.bytes(&self.policy.numerics.0.0);
-        root.finish()
+        computation_root(&self.groups[index].capacity.seeds, self.policy.numerics)
+    }
+
+    /// The computation identity keying the serving machine's prefix cache
+    /// (`Contexts::computation`): combines the deployment's cache-class page seeds with the
+    /// active [`crate::batch::Numerics`] so switching numerics `A -> B -> A` re-hits blocks
+    /// previously cached under `A` without contaminating `B`, and blocks written by another
+    /// epoch's weights, layout, or kernels are never mapped.
+    pub(in crate::scheduler) fn computation_key(&self) -> hlse_core::key::Key {
+        let seeds = self
+            .groups
+            .iter()
+            .find(|group| !group.capacity.seeds.is_empty())
+            .map(|group| group.capacity.seeds.as_slice())
+            .unwrap_or(&[]);
+        hlse_core::key::Key(computation_root(seeds, self.policy.numerics))
     }
 
     /// The root of a lent continuation's numerical and representation compatibility
@@ -1383,16 +1380,28 @@ enum Entering {
     Waits,
 }
 
-/// Builds the canonical block-key isolation salt from a group's [`Scheduler::key_root`],
-/// optional tenant isolation key, and optional adapter ID. Shared by arrival admission and
-/// cross-layout prefix seeding so both derive byte-identical keys.
-pub(in crate::scheduler) fn isolation_salt(
-    root: &[u8; 32],
-    isolation_key: Option<u64>,
-    adapter: u32,
-) -> Vec<u8> {
-    let mut salt = Vec::with_capacity(root.len() + 18);
-    salt.extend_from_slice(root);
+/// Derives the 32-byte computation digest from the cache-class page seeds and active numerics
+/// (`hlse_core::contexts::Contexts::computation`).
+pub(in crate::scheduler) fn computation_root(
+    seeds: &[storage::Key],
+    numerics: crate::batch::Numerics,
+) -> [u8; 32] {
+    let mut root = storage::key::Digest::new(b"hlse-block-root");
+    root.number(seeds.len() as u64);
+    for seed in seeds {
+        root.bytes(&numerics.key(seed).0);
+    }
+    // A group that states no seed is still keyed by the numerics alone.
+    root.bytes(&numerics.0.0);
+    root.finish()
+}
+
+/// Builds the canonical per-request isolation salt from optional tenant isolation key and
+/// optional adapter ID. Computation identity (`computation_root`) lives on the serving machine's
+/// declaration (`Contexts::computation`), not in per-request salt. Shared by arrival admission
+/// and cross-layout prefix seeding so both derive byte-identical keys.
+pub(in crate::scheduler) fn isolation_salt(isolation_key: Option<u64>, adapter: u32) -> Vec<u8> {
+    let mut salt = Vec::with_capacity(18);
     if let Some(key) = isolation_key {
         salt.push(1);
         salt.extend_from_slice(&key.to_le_bytes());
@@ -1404,11 +1413,10 @@ pub(in crate::scheduler) fn isolation_salt(
     salt
 }
 
-/// The isolation key a request's blocks are named under (`Arrival::salt`): `root`, what the
-/// bytes of its blocks follow from besides its tokens ([`Scheduler::key_root`]), then its
-/// client's cache isolation key and the weight adapter it computes under.
-fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
-    isolation_salt(root, input.cache.isolation_key, input.adapter)
+/// The isolation key a request's blocks are named under (`Arrival::salt`): its client's cache
+/// isolation key and the weight adapter it computes under.
+fn salt(input: &proto::request::GenerationRequest) -> Vec<u8> {
+    isolation_salt(input.cache.isolation_key, input.adapter)
 }
 
 /// The candidates a decision lent, each with its pick.

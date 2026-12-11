@@ -53,16 +53,14 @@ impl Scheduler {
             return;
         }
 
-        let ver = self.serving.contexts().version();
+        let computation = self.serving.contexts().computation();
         let decls = self.serving.contexts().decls().to_vec();
         let block_size = self.arenas.block_size;
 
         let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
             .iter()
             .map(|candidate| {
-                let root = self.key_root(candidate.home);
                 let salt = crate::scheduler::serving::isolation_salt(
-                    &root,
                     candidate.isolation_key,
                     candidate.adapter,
                 );
@@ -72,7 +70,7 @@ impl Scheduler {
         let (tx, rx) = mpsc::sync_channel(1);
         let decls_bg = decls.clone();
         let work = Box::new(move || {
-            let chains = hash_prefix_trie(&hash_items, block_size, ver, &decls_bg);
+            let chains = hash_prefix_trie(&hash_items, block_size, computation, &decls_bg);
             let _ = tx.send(chains);
         });
 
@@ -83,13 +81,13 @@ impl Scheduler {
         if let Some(inline_work) = self.chains.spawn_task(work) {
             inline_work();
             let chains = rx.try_recv().unwrap_or_default();
-            self.submit_prefix_pins(reply, ver, decls, candidates, chains);
+            self.submit_prefix_pins(reply, computation, decls, candidates, chains);
         } else {
             self.handoff.prefix_pin = Some(PrefixPin {
                 reply,
                 phase: PrefixPinPhase::Hashing {
                     rx,
-                    ver,
+                    computation,
                     decls,
                     candidates,
                 },
@@ -118,7 +116,7 @@ impl Scheduler {
             reply,
             phase:
                 PrefixPinPhase::Hashing {
-                    ver,
+                    computation,
                     decls,
                     candidates,
                     ..
@@ -129,7 +127,7 @@ impl Scheduler {
         };
         match result {
             Ok(chains) => {
-                self.submit_prefix_pins(reply, ver, decls, candidates, chains);
+                self.submit_prefix_pins(reply, computation, decls, candidates, chains);
             }
             Err(()) => {
                 let _ = reply.send(Vec::new());
@@ -142,33 +140,38 @@ impl Scheduler {
     fn submit_prefix_pins(
         &mut self,
         reply: Sender<Vec<PinnedSharedPrefix>>,
-        ver: usize,
+        computation: hlse_core::key::Key,
         decls: Vec<ContextDecl>,
         candidates: Vec<CandidatePrefix>,
         chains: Vec<Option<Chained>>,
     ) {
-        let current_ver = self.serving.contexts().version();
-        let (ver, decls, chains) = if current_ver == ver && chains.len() == candidates.len() {
-            (ver, decls, chains)
-        } else {
-            // Declaration version changed while hashing in the background: recompute incrementally
-            // under the current declaration so every resolved key matches the catalogue.
-            let decls = self.serving.contexts().decls().to_vec();
-            let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
-                .iter()
-                .map(|candidate| {
-                    let root = self.key_root(candidate.home);
-                    let salt = crate::scheduler::serving::isolation_salt(
-                        &root,
-                        candidate.isolation_key,
-                        candidate.adapter,
-                    );
-                    (salt, candidate.prompt_prefix.clone())
-                })
-                .collect();
-            let chains = hash_prefix_trie(&hash_items, self.arenas.block_size, current_ver, &decls);
-            (current_ver, decls, chains)
-        };
+        let current_computation = self.serving.contexts().computation();
+        let (computation, decls, chains) =
+            if current_computation == computation && chains.len() == candidates.len() {
+                (computation, decls, chains)
+            } else {
+                // Computation identity changed while hashing in the background: recompute
+                // incrementally under the current identity so every resolved key matches the
+                // catalogue.
+                let decls = self.serving.contexts().decls().to_vec();
+                let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
+                    .iter()
+                    .map(|candidate| {
+                        let salt = crate::scheduler::serving::isolation_salt(
+                            candidate.isolation_key,
+                            candidate.adapter,
+                        );
+                        (salt, candidate.prompt_prefix.clone())
+                    })
+                    .collect();
+                let chains = hash_prefix_trie(
+                    &hash_items,
+                    self.arenas.block_size,
+                    current_computation,
+                    &decls,
+                );
+                (current_computation, decls, chains)
+            };
 
         let mut covered_by_home: HashMap<usize, HashSet<(u8, hlse_core::key::Key)>> =
             HashMap::new();
@@ -208,7 +211,7 @@ impl Scheduler {
             }) = self.resolve_resident_prefix_ops(
                 &chained,
                 home,
-                (&decls, ver, candidate.blocks),
+                (&decls, computation, candidate.blocks),
                 covered,
             )
             else {
@@ -716,7 +719,7 @@ impl Scheduler {
         &self,
         chained: &Chained,
         home: usize,
-        (decls, ver, max_blocks): (&[ContextDecl], usize, usize),
+        (decls, computation, max_blocks): (&[ContextDecl], hlse_core::key::Key, usize),
         covered: &HashSet<(u8, hlse_core::key::Key)>,
     ) -> Option<ResidentPrefixOps> {
         let contexts = self.serving.contexts();
@@ -734,7 +737,7 @@ impl Scheduler {
                     if !self.arenas.overwritten.contains(&class) {
                         continue;
                     }
-                    let Some(snap) = chained.snapshot_digest(ver, ctx, depth) else {
+                    let Some(snap) = chained.snapshot_digest(computation, ctx, depth) else {
                         snapshots_ok = false;
                         break;
                     };
@@ -767,7 +770,7 @@ impl Scheduler {
                     break;
                 };
                 if self.arenas.overwritten.contains(&class) {
-                    let Some(snap) = chained.snapshot_digest(ver, ctx, depth) else {
+                    let Some(snap) = chained.snapshot_digest(computation, ctx, depth) else {
                         all_ok = false;
                         break;
                     };

@@ -830,6 +830,7 @@ fn explicit_full_wave_limit_lends_all_running_requests_in_one_wave() {
         max_bound: 16,
         decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     })
     .expect("valid parameters");
     for request in 1..=16 {

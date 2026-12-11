@@ -161,7 +161,7 @@ pub(super) proof fn lemma_preempted(pre: Contexts, post: Contexts, slot: usize)
         post.reqs@[slot as int].rec@ == pre.reqs@[slot as int].rec@,
         post.reqs@[slot as int].n == 0,
         post.reqs@[slot as int].steps@.len() == 0,
-        post.ver == pre.ver,
+        post.computation == pre.computation,
         post.max_ahead == pre.max_ahead,
 {
     reveal(spec_preempt);

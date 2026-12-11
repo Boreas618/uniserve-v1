@@ -57,6 +57,7 @@ struct TState {
     shared: BTreeSet<(usize, TKey)>,
     tier: BTreeSet<TKey>,
     ver: usize,
+    publishing: bool,
 }
 
 impl TState {
@@ -172,6 +173,7 @@ fn parse_state(v: &JsonValue) -> TState {
             .collect(),
         tier: v.get("tier").as_arr().iter().map(parse_key).collect(),
         ver: v.get("ver").as_usize(),
+        publishing: v.get("publishing").as_bool(),
     }
 }
 
@@ -257,9 +259,9 @@ fn canon(o: Output) -> Output {
             released.sort();
             Output::FaultRecovered { reset, kept, released }
         }
-        Output::Replaced { ver, mut reset } => {
+        Output::Replaced { computation, mut reset } => {
             reset.sort();
-            Output::Replaced { ver, reset }
+            Output::Replaced { computation, reset }
         }
         Output::MovedGroup { request, from, to, mut copied } => {
             copied.sort();
@@ -312,6 +314,7 @@ impl Driver {
             meta.get("max_in_flight").as_usize(),
             decls.to_vec(),
             groups,
+            computation_key(1),
         );
         let homes: Vec<usize> = meta.get("homes").as_arr().iter().map(|x| x.as_usize()).collect();
         let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
@@ -367,7 +370,7 @@ impl Driver {
     fn block_key(&self, key: &TKey) -> BlockKey {
         match self.published.get(key) {
             Some(k) => k.clone(),
-            None => BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key)),
+            None => BlockKey::stated(computation_key(key.ver), key.ctx, key.form, self.digest(key)),
         }
     }
 
@@ -413,7 +416,8 @@ impl Driver {
     /// `Contexts::check` holds.
     fn compare(&self, st: &TState, ctx: &str) {
         let m = &self.m;
-        assert_eq!(m.version(), st.ver, "{ctx}: ver");
+        assert_eq!(m.computation(), computation_key(st.ver), "{ctx}: computation");
+        assert_eq!(m.publishing(), st.publishing, "{ctx}: publishing");
         assert_eq!(m.requests().len(), st.phase.len(), "{ctx}: request slots");
 
         for r in 0..st.phase.len() {
@@ -470,7 +474,11 @@ impl Driver {
                 let Some(key) = want.get(&(g, d)) else {
                     panic!("{ctx}: Rust group {g} knows {} the TLA state lacks", d.hex());
                 };
-                assert_eq!((e.ver, e.ctx, e.form), (key.ver, key.ctx, key.form), "{ctx}: entry {key:?}");
+                assert_eq!(
+                    (e.computation, e.ctx, e.form),
+                    (computation_key(key.ver), key.ctx, key.form),
+                    "{ctx}: entry {key:?}"
+                );
                 assert_eq!(e.id, self.ids.get(&(g, d)).copied(), "{ctx}: identity of {key:?}");
                 got.insert((g, d));
             }
@@ -529,6 +537,7 @@ impl Driver {
                 && (k as i64 + 1) * b <= kept
                 && !passed(c, k)
                 && !self.no_writes[r]
+                && pre.publishing
         };
         // Every key the request publishes is named under its own salt.
         let salt = self.salts[r].clone();
@@ -640,15 +649,16 @@ impl Driver {
             done,
             published: published
                 .iter()
-                .map(|(c, k, key)| (*c, *k, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))))
+                .map(|(c, k, key)| (*c, *k, BlockKey::stated(computation_key(key.ver), key.ctx, key.form, self.digest(key))))
                 .collect(),
             released,
             dropped,
         };
         // The contexts the driver lists: those TLA took at a crossed boundary; at none, every
         // overwritten context, as the serving machine lists them on every commit (TLA's `listed`
-        // is any set there, its snapshots none), unless the request writes nothing.
-        let listed: Vec<usize> = if boundary == 0 && !self.no_writes[r] {
+        // is any set there, its snapshots none), unless the request writes nothing or publication
+        // is paused.
+        let listed: Vec<usize> = if boundary == 0 && !self.no_writes[r] && pre.publishing {
             (0..nc).filter(|&c| !append(c)).collect()
         } else {
             snaps.clone()
@@ -820,7 +830,7 @@ impl Driver {
                 for (gg, key) in post.shared.difference(&pre.shared) {
                     assert_eq!((*gg, key.form), (g, KeyForm::Tail), "{ctx}: KeepTail added {key:?}");
                     assert_eq!(key.toks, pre.rec[r][..n], "{ctx}: a tail of other tokens");
-                    published.push((key.ctx, n / self.b, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))));
+                    published.push((key.ctx, n / self.b, BlockKey::stated(computation_key(key.ver), key.ctx, key.form, self.digest(key))));
                     keys.push(key.clone());
                 }
                 let want = Output::TailKept { request: s, tokens: n % self.b, published };
@@ -982,7 +992,17 @@ impl Driver {
                     .filter(|&r| pre.phase[r] == RequestState::Running)
                     .map(|r| self.slot[r])
                     .collect();
-                self.expect(Input::Replace { decls: None }, vec![Output::Replaced { ver: pre.ver + 1, reset }], ctx);
+                let computation = computation_key(post.ver);
+                self.expect(
+                    Input::Replace { computation, decls: None },
+                    vec![Output::Replaced { computation, reset }],
+                    ctx,
+                );
+                self.note("rolledBack", post.ver < pre.ver);
+            }
+            "SetPublishing" => {
+                self.expect(Input::SetPublishing { publishing: post.publishing }, Vec::new(), ctx);
+                self.note("paused", !post.publishing);
             }
             "Move" => {
                 let (r, s) = (r.unwrap(), s.unwrap());

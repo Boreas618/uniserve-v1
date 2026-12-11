@@ -41,7 +41,18 @@ CmFull(r, c, k) ==
     /\ k * B <= CmKept(r)
     /\ ~CmPassed(r, c, k)
     /\ "KeepFilled" \notin Hazards
-    /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
+    /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards
+CmSkippedFull(r, c, k) ==
+    /\ c \in Appended
+    /\ tab[r][c][k] = Own
+    /\ k * B > n[r]
+    /\ k * B <= CmKept(r)
+    /\ ~CmPassed(r, c, k)
+    /\ "KeepFilled" \notin Hazards
+    /\ r \notin NoWrite
+    /\ ~publishing
+    /\ "PublishNoWrite" \notin Hazards
+CmSkippedFilled(r) == {x \in Appended \X Indices : CmSkippedFull(r, x[1], x[2])}
 CmPubKey(r, c, k) == BlockKey(ver, c, Salt[r], CmR2(r), k)
 CmDup(r, c, k) == CmFull(r, c, k) /\ Found(CmG(r), CmPubKey(r, c, k))
 CmFresh(r) == {x \in Appended \X Indices : CmFull(r, x[1], x[2]) /\ ~CmDup(r, x[1], x[2])}
@@ -74,6 +85,7 @@ CmSnapVal(r, c) ==
     [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, CmS(r).inputs, CmBoundary(r)) ELSE Nothing]
 CmSnaps(r, snaps) == {<<CmG(r), CmSnapKey(r, c), CmSnapVal(r, c)>> : c \in CmNewSnaps(r, snaps)}
 CmPubKeys(r) == {CmPubKey(r, x[1], x[2]) : x \in CmFilled(r)}
+CmSkippedKeys(r) == {CmPubKey(r, x[1], x[2]) : x \in CmSkippedFilled(r)}
 CmSnapKeys(r, snaps) == {CmSnapKey(r, c) : c \in snaps}
 
 (* The snapshots a commit takes of the contexts the base lists: those, at  *)
@@ -86,9 +98,10 @@ LEMMA CommitListed ==
   ASSUME NEW r \in Requests, Commit(r)
   PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
          /\ \E listed \in SUBSET Overwritten :
-               /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
+               /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ listed = {}
                /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, CmTaken(r, listed))
                /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, CmTaken(r, listed))
+               /\ skipped' = skipped \cup CmSkippedKeys(r)
                /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, CmTaken(r, listed))]
                /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, CmTaken(r, listed))]
                /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
@@ -98,24 +111,26 @@ LEMMA CommitListed ==
          /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
          /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
          /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
-         /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+         /\ UNCHANGED <<grp, ver, publishing, replaces, faults, moves, preempts, forgets>>
   BY ONLY Commit(r), Zenon
      DEF Commit, CmS, CmRest, CmG, CmM, CmR2, CmKept, CmResv, CmWritten, CmPassed,
-         CmDropped, CmUnheld, CmFull, CmPubKey, CmDup, CmFresh, CmFilled, CmClear, CmReach,
-         CmBoundary, CmNewTab, CmDone, CmSnapKey, CmNewSnaps, CmT, CmPval, CmPubs,
-         CmSnapVal, CmSnaps, CmPubKeys, CmSnapKeys, CmTaken
+         CmDropped, CmUnheld, CmFull, CmSkippedFull, CmSkippedFilled, CmPubKey, CmDup,
+         CmFresh, CmFilled, CmClear, CmReach, CmBoundary, CmNewTab, CmDone, CmSnapKey,
+         CmNewSnaps, CmT, CmPval, CmPubs, CmSnapVal, CmSnaps, CmPubKeys, CmSkippedKeys,
+         CmSnapKeys, CmTaken
 
 (* What Commit(r) does, over the operators above: the snapshots it takes  *)
 (* are of overwritten contexts, none when no boundary was crossed, and     *)
-(* none for a request of NoWrite.                                          *)
+(* none for a request of NoWrite or while publication is paused.           *)
 LEMMA CommitAction ==
   ASSUME NEW r \in Requests, Commit(r)
   PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
          /\ \E snaps \in SUBSET Overwritten :
                /\ CmBoundary(r) > 0 \/ snaps = {}
-               /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
+               /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ snaps = {}
                /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
                /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
+               /\ skipped' = skipped \cup CmSkippedKeys(r)
                /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, snaps)]
                /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, snaps)]
                /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
@@ -125,11 +140,12 @@ LEMMA CommitAction ==
          /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
          /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
          /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
-         /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+         /\ UNCHANGED <<grp, ver, publishing, replaces, faults, moves, preempts, forgets>>
   <1>1. PICK listed \in SUBSET Overwritten :
-           /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
+           /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ listed = {}
            /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, CmTaken(r, listed))
            /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, CmTaken(r, listed))
+           /\ skipped' = skipped \cup CmSkippedKeys(r)
            /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, CmTaken(r, listed))]
            /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, CmTaken(r, listed))]
            /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
@@ -137,7 +153,7 @@ LEMMA CommitAction ==
     BY CommitListed
   <1>2. /\ CmTaken(r, listed) \in SUBSET Overwritten
         /\ CmBoundary(r) > 0 \/ CmTaken(r, listed) = {}
-        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ CmTaken(r, listed) = {}
+        /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ CmTaken(r, listed) = {}
     BY <1>1 DEF CmTaken
   <1> QED
     BY <1>1, <1>2, CommitListed
@@ -788,12 +804,13 @@ THEOREM StepCommit ==
         /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
         /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
         /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
-        /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+        /\ UNCHANGED <<grp, ver, publishing, replaces, faults, moves, preempts, forgets>>
     BY CommitAction
   <1>2. PICK snaps \in SUBSET Overwritten :
                /\ CmBoundary(r) > 0 \/ snaps = {}
                /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
                /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
+               /\ skipped' = skipped \cup CmSkippedKeys(r)
                /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, snaps)]
                /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, snaps)]
                /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
@@ -855,7 +872,8 @@ THEOREM StepCommit ==
     <2>10. /\ steps' \in [Requests -> Seq(StepRec)]
            /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
       BY <1>0, <1>1, <2>4 DEF TypeInv
-    <2>11. /\ ver' \in 1 .. MaxVersions /\ faults' \in 0 .. MaxFaults /\ moves' \in 0 .. MaxMoves
+    <2>11. /\ ver' \in 1 .. MaxVersions /\ publishing' \in BOOLEAN /\ replaces' \in 0 .. MaxReplaces
+           /\ faults' \in 0 .. MaxFaults /\ moves' \in 0 .. MaxMoves
            /\ preempts' \in 0 .. MaxPreempts /\ forgets' \in 0 .. MaxForgets
       BY <1>0, <1>1 DEF TypeInv
     <2> QED
@@ -1396,7 +1414,7 @@ THEOREM StepCommit ==
       <3> SUFFICES ASSUME r \notin NoWrite,
                           NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
                    PROVE  \/ k * B > n'[r]
-                          \/ BlockKey(ver', c, Salt[r], rec'[r], k) \in pubs'
+                          \/ BlockKey(ver', c, Salt[r], rec'[r], k) \in pubs' \cup skipped'
         BY DEF FillI
       <3>1. /\ c \in Contexts /\ k \in Nat /\ k >= 1 /\ B \in Nat /\ k * B \in Int
             /\ CmM(r) \in Nat /\ n[r] \in Nat
@@ -1407,7 +1425,7 @@ THEOREM StepCommit ==
         BY <3>2, NewTabCases
       <3>4. ~CmPassed(r, c, k)
         BY <3>3 DEF CmDropped
-      <3>5. "KeepFilled" \notin Hazards /\ (r \notin NoWrite \/ "PublishNoWrite" \in Hazards)
+      <3>5. "KeepFilled" \notin Hazards /\ "PublishNoWrite" \notin Hazards
         BY Assumptions DEF Design
       <3>6. ver' = ver /\ rec'[r] = CmR2(r) /\ n'[r] = CmM(r)
         BY <2>0
@@ -1420,15 +1438,26 @@ THEOREM StepCommit ==
           BY <1>2, <4>2
         <4> QED
           BY <3>6, <4>3 DEF CmPubKey
-      <3>8. CASE ~CmFull(r, c, k) /\ k * B > n[r]
-        <4>1. ~(k * B <= CmKept(r))
-          BY <3>3, <3>4, <3>5, <3>8 DEF CmFull
+      <3>8a. CASE ~CmFull(r, c, k) /\ k * B > n[r] /\ k * B <= CmKept(r)
+        <4>1. ~publishing
+          BY <3>3, <3>4, <3>5, <3>8a DEF CmFull
+        <4>2. CmSkippedFull(r, c, k)
+          BY <3>3, <3>4, <3>5, <3>8a, <4>1 DEF CmSkippedFull
+        <4>3. <<c, k>> \in CmSkippedFilled(r)
+          BY <4>2 DEF CmSkippedFilled
+        <4>4. CmPubKey(r, c, k) \in CmSkippedKeys(r)
+          BY <4>3 DEF CmSkippedKeys
+        <4>5. CmPubKey(r, c, k) \in skipped'
+          BY <1>2, <4>4
         <4> QED
-          BY <1>4, <3>1, <3>6, <4>1
-      (* A duplicate an earlier commit kept: its key was published then,  *)
-      (* over the record then, which the step's record extends.            *)
+          BY <3>6, <4>5 DEF CmPubKey
+      <3>8b. CASE ~CmFull(r, c, k) /\ k * B > n[r] /\ ~(k * B <= CmKept(r))
+        BY <1>4, <3>1, <3>6, <3>8b
+      (* A duplicate or paused fill an earlier commit kept: its key was    *)
+      (* published or skipped then, over the record then, which the step's *)
+      (* record extends.                                                   *)
       <3>9. CASE ~CmFull(r, c, k) /\ ~(k * B > n[r])
-        <4>1. BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+        <4>1. BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
           BY <1>5, <3>3, <3>9 DEF RunI, FillI
         <4>2. /\ After[c] \in Nat /\ After[c] <= 1
               /\ rec[r] \in Seq(Vocab) /\ CmR2(r) \in Seq(Vocab)
@@ -1439,12 +1468,12 @@ THEOREM StepCommit ==
           BY <3>1, <3>9, <4>2
         <4>4. BlockKey(ver, c, Salt[r], rec[r], k) = BlockKey(ver, c, Salt[r], CmR2(r), k)
           BY <3>1, <4>2, <4>3, BlockKeyExtend
-        <4>5. pubs \subseteq pubs'
+        <4>5. pubs \subseteq pubs' /\ skipped \subseteq skipped'
           BY <1>2
         <4> QED
           BY <3>6, <4>1, <4>4, <4>5
       <3> QED
-        BY <3>7, <3>8, <3>9
+        BY <3>7, <3>8a, <3>8b, <3>9
     <2>12. WinI(r)'
       <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] # None
                    PROVE  Window[c] = 0 \/ k * B > n'[r] - Window[c]
@@ -1486,7 +1515,7 @@ THEOREM StepCommit ==
             /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
             /\ lval'[x] = lval[x] /\ steps'[x] = steps[x]
       BY <1>0, <1>1, <1>2 DEF TypeInv
-    <2>2. ver' = ver /\ shared \subseteq shared' /\ pubs \subseteq pubs'
+    <2>2. ver' = ver /\ shared \subseteq shared' /\ pubs \subseteq pubs' /\ skipped \subseteq skipped'
       BY <1>1, <1>2
     <2> QED
       BY <2>1, <2>2, OthersFrame
