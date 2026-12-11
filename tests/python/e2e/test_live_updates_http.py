@@ -397,7 +397,7 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
         held = _held_of(updates.listing(hlse, runtime), name)
         assert held["deployments"], held
         reserved = {
-            entry["item"]
+            entry["tag"]
             for quota in held["quotas"]
             for entry in quota["reservations"]
         }
@@ -842,7 +842,7 @@ def _held(listing: dict[str, Any]) -> dict[str, Any]:
                 "reservations": [
                     entry
                     for entry in quota["reservations"]
-                    if entry["item"] != "transfer_context"
+                    if entry["tag"] != "transfer_context"
                 ],
             }
             for quota in listing["quotas"]

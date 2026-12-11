@@ -1,16 +1,17 @@
 //! Parent-side supervised client for the long-lived `hlse-media` child process.
 
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 #[cfg(not(feature = "ffmpeg"))]
 use std::sync::OnceLock;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use proto::MappedMedia;
@@ -37,6 +38,74 @@ fn flatten_transport<T>(outcome: TransportOutcome<T>) -> Result<T> {
     }
 }
 
+/// Maximum number of trailing bytes kept from `hlse-media`'s stderr for transport failure
+/// diagnostics (such as dynamic-linker missing-library errors before `main()` runs).
+const STDERR_TAIL_BYTES: usize = 4096;
+
+/// Bounded window [`Client::transport_error`] waits for a child whose channel broke or closed to
+/// finish exiting so `ExitStatus`, `exit_reason`, and trailing stderr are all captured.
+const TRANSPORT_EXIT_WAIT: Duration = Duration::from_millis(250);
+
+/// Background forwarder for one `hlse-media` child's piped stderr.
+///
+/// Forwards every byte written by the child to this process's stderr (preserving live logs) while
+/// retaining the last [`STDERR_TAIL_BYTES`] bytes in memory so [`Client::transport_error`] surfaces
+/// pre-`main()` linker or startup failures that never reach `service::exit_reason`.
+struct StderrCapture {
+    tail: Arc<Mutex<Vec<u8>>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl StderrCapture {
+    fn spawn(mut pipe: ChildStderr) -> io::Result<Self> {
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&tail);
+        let reader = std::thread::Builder::new()
+            .name("media-stderr".to_owned())
+            .spawn(move || {
+                let mut chunk = [0_u8; 1024];
+                let mut parent = io::stderr();
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let bytes = &chunk[..n];
+                            let _ = parent.write_all(bytes);
+                            let _ = parent.flush();
+                            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                            guard.extend_from_slice(bytes);
+                            if guard.len() > STDERR_TAIL_BYTES {
+                                let excess = guard.len() - STDERR_TAIL_BYTES;
+                                guard.drain(..excess);
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            tail,
+            reader: Some(reader),
+        })
+    }
+
+    /// Joins the reader thread once the child has exited (closing the pipe's write end) and
+    /// returns the trimmed trailing stderr text.
+    fn finish(&mut self) -> String {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        self.snapshot()
+    }
+
+    /// Returns the trimmed trailing stderr bytes captured so far without waiting for EOF.
+    fn snapshot(&self) -> String {
+        let guard = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&guard).trim().to_owned()
+    }
+}
+
 /// Owns a newly spawned child process during setup and kills and reaps it on drop unless
 /// ownership transfers into [`Client`] via [`PendingChild::into_child`].
 struct PendingChild(Option<Child>);
@@ -49,6 +118,10 @@ impl PendingChild {
     #[cfg(target_os = "linux")]
     fn id(&self) -> u32 {
         self.0.as_ref().map_or(0, Child::id)
+    }
+
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.0.as_mut().and_then(|child| child.stderr.take())
     }
 
     fn into_child(mut self) -> Result<Child> {
@@ -77,6 +150,7 @@ pub struct Client {
     connection: Connection,
     lifeline: Option<OwnedFd>,
     reason: OwnedFd,
+    stderr: Option<StderrCapture>,
     limits: ChildLimits,
 }
 
@@ -126,7 +200,7 @@ impl Client {
             .args(service::logging::arguments())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         service::exit_reason::inherit(&mut command, &reason);
         let rlimits = child_limits(&limits)
             .map_err(|error| Error::Codec(format!("reading this process's limits: {error}")))?;
@@ -150,7 +224,7 @@ impl Client {
             });
         }
 
-        let child = PendingChild::new(command.spawn().map_err(|error| {
+        let mut child = PendingChild::new(command.spawn().map_err(|error| {
             Error::Codec(format!("spawning {}: {error}", executable.display()))
         })?);
         drop(theirs);
@@ -162,6 +236,11 @@ impl Client {
 
         let connection = Connection::new(ours)
             .map_err(|error| Error::Codec(format!("wrapping media connection: {error}")))?;
+        let stderr = child
+            .take_stderr()
+            .map(StderrCapture::spawn)
+            .transpose()
+            .map_err(|error| Error::Codec(format!("starting media stderr reader: {error}")))?;
         Ok(Self {
             child: child.into_child()?,
             #[cfg(target_os = "linux")]
@@ -169,6 +248,7 @@ impl Client {
             connection,
             lifeline: Some(lifeline.write),
             reason,
+            stderr,
             limits,
         })
     }
@@ -283,6 +363,9 @@ impl Client {
         if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(mut capture) = self.stderr.take() {
+            let _ = capture.finish();
         }
     }
 
@@ -600,6 +683,9 @@ impl Client {
             .wait()
             .map_err(|error| Error::Codec(format!("waiting for media child: {error}")))?;
         self.lifeline.take();
+        if let Some(mut capture) = self.stderr.take() {
+            let _ = capture.finish();
+        }
         Ok(status)
     }
 
@@ -678,14 +764,32 @@ impl Client {
     }
 
     fn transport_error(&mut self, action: &str, error: io::Error) -> Error {
-        let status = self.child.try_wait().ok().flatten();
+        self.connection.shutdown();
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => {
+                // The channel just failed; wait briefly for a dying child (such as `ld.so`
+                // aborting with exit 127 before `main()`) so its status and stderr flush.
+                let _ = self.wait_for_exit(TRANSPORT_EXIT_WAIT);
+                self.child.try_wait().ok().flatten()
+            }
+            Err(_) => None,
+        };
         let reason = self.exit_reason();
+        let stderr = match (&mut self.stderr, status.is_some()) {
+            (Some(capture), true) => capture.finish(),
+            (Some(capture), false) => capture.snapshot(),
+            (None, _) => String::new(),
+        };
         let mut detail = format!("{action} on media channel: {error}");
         if let Some(status) = status {
             detail.push_str(&format!(" (child exited with {status})"));
         }
         if !reason.is_empty() {
             detail.push_str(&format!(": {reason}"));
+        }
+        if !stderr.is_empty() && !reason.contains(&stderr) {
+            detail.push_str(&format!("; stderr: {stderr}"));
         }
         Error::Codec(detail)
     }
