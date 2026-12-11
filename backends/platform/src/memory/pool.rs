@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
+use crate::context::DeviceState;
 use crate::driver::{in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess};
 use crate::sys::cuda as sys;
@@ -736,16 +737,19 @@ impl VirtualPool {
         in_context(self.context.raw(), |driver| {
             // Acquire and release `driver_gate` per individual CUDA VMM API call so waiting
             // foreground `collective_submit` steps interleave between `cuMemCreate`, `cuMemMap`,
-            // and `cuMemSetAccess`.
-            let mut raw = 0;
-            {
+            // and `cuMemSetAccess`. Serialize `cuMemCreate` + `add_created_bytes` under the
+            // device window lock so NVML window sampling never attributes pool VMM chunks to
+            // driver-owned process or sanitizer bytes.
+            let raw = create_pool_handle_accounted(self.context.state(), bytes, || {
+                let mut raw = 0;
                 let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
                 driver.check(
                     // SAFETY: the driver reads the local properties and writes one handle.
                     unsafe { driver.mem_create(&mut raw, bytes, &properties, 0) },
                     "cuMemCreate",
                 )?;
-            }
+                Ok(raw)
+            })?;
             // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively by `chunk`.
             chunk.handle = Some(unsafe { OwnedAllocationHandle::from_raw(raw) });
 
@@ -1035,14 +1039,14 @@ impl VirtualPool {
             if unmapped.is_err() {
                 return Ok((unmapped, Ok(())));
             }
-            let released = {
+            let released = release_pool_handle_accounted(self.context.state(), bytes, || {
                 let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 driver.check(
                     // SAFETY: the handle is this pool's reference.
                     unsafe { driver.mem_release(raw) },
                     "cuMemRelease",
                 )
-            };
+            });
             Ok((Ok(()), released))
         })?;
         unmapped?;
@@ -1052,6 +1056,32 @@ impl VirtualPool {
         let restated = self.reserve_total();
         Ok(released.and(restated))
     }
+}
+
+/// Executes a `cuMemCreate` closure while holding `state`'s device window lock and increments
+/// `state.created_bytes()` atomically on success so NVML window sampling never observes an
+/// uncounted pool chunk handle.
+fn create_pool_handle_accounted<F>(state: &DeviceState, bytes: usize, create: F) -> Result<u64>
+where
+    F: FnOnce() -> Result<u64>,
+{
+    let _window = crate::memory::private::lock_device_window_entry(state.private());
+    let handle = create()?;
+    state.add_created_bytes(bytes);
+    Ok(handle)
+}
+
+/// Executes a `cuMemRelease` closure while holding `state`'s device window lock and decrements
+/// `state.created_bytes()` atomically on success so NVML window sampling never observes an
+/// already-decremented counter before the driver releases the physical handle.
+fn release_pool_handle_accounted<F>(state: &DeviceState, bytes: usize, release: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let _window = crate::memory::private::lock_device_window_entry(state.private());
+    release()?;
+    state.sub_created_bytes(bytes);
+    Ok(())
 }
 
 /// Uncommitted mapped chunk of a [`VirtualPool`].
@@ -1094,7 +1124,21 @@ impl Drop for MappedChunk<'_> {
                 Ok(())
             });
         }
-        drop(self.handle.take());
+        if let Some(owned) = self.handle.take() {
+            let raw = owned.into_raw();
+            let bytes = self.bytes;
+            if raw != 0
+                && !reclaim::discarding()
+                && let Ok(driver) = crate::driver::driver()
+            {
+                let _ = release_pool_handle_accounted(self.pool.context.state(), bytes, || {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                    // SAFETY: this rollback guard owns one `cuMemRelease` reference exclusively,
+                    // and `cuMemRelease` requires no current context.
+                    driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+                });
+            }
+        }
         if self.quota_reserved {
             // The guard drops on the path of the failure it returns. A budget that refuses the
             // lower total keeps counting the storage that was never mapped: it over-counts, and
@@ -1156,12 +1200,12 @@ impl Drop for VirtualPool {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let release_status = {
+                    let released = release_pool_handle_accounted(context.state(), bytes, || {
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: each handle is this pool's reference.
-                        unsafe { driver.mem_release(handle) }
-                    };
-                    result = result.and(driver.check(release_status, "cuMemRelease"));
+                        driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
+                    });
+                    result = result.and(released);
                 }
                 if kept > 0 {
                     return result.and(Err(Error::invalid(format!(
@@ -1444,5 +1488,49 @@ mod tests {
                 .all(|c| c.mapped && !c.suspended && !c.saved)
         );
         assert_eq!(pool.allocate_reusable(2048).unwrap(), 0x1000_0000);
+    }
+
+    #[test]
+    fn pool_handle_accounting_tracks_created_bytes_and_skips_failed_calls() {
+        use super::{create_pool_handle_accounted, release_pool_handle_accounted};
+
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let device = crate::DeviceId(0);
+        let state = crate::context::device_state(device);
+        assert_eq!(crate::created_bytes(device), 0);
+
+        // Failed create must not advance `created_bytes`.
+        assert!(
+            create_pool_handle_accounted(&state, 4 << 20, || Err(Error::invalid("create failed")))
+                .is_err()
+        );
+        assert_eq!(crate::created_bytes(device), 0);
+
+        // Successful creates accumulate exact physical chunk bytes.
+        assert_eq!(
+            create_pool_handle_accounted(&state, 200 << 20, || Ok(11)).unwrap(),
+            11
+        );
+        assert_eq!(
+            create_pool_handle_accounted(&state, 100 << 20, || Ok(22)).unwrap(),
+            22
+        );
+        assert_eq!(crate::created_bytes(device), 300 << 20);
+
+        // Failed release must keep counting the unreleased physical handle.
+        assert!(
+            release_pool_handle_accounted(&state, 100 << 20, || Err(Error::invalid(
+                "release failed"
+            )))
+            .is_err()
+        );
+        assert_eq!(crate::created_bytes(device), 300 << 20);
+
+        // Successful releases return `created_bytes` to zero.
+        release_pool_handle_accounted(&state, 100 << 20, || Ok(())).unwrap();
+        assert_eq!(crate::created_bytes(device), 200 << 20);
+        release_pool_handle_accounted(&state, 200 << 20, || Ok(())).unwrap();
+        assert_eq!(crate::created_bytes(device), 0);
     }
 }

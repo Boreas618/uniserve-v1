@@ -840,7 +840,8 @@ pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
 /// `PrivateReservation(NvmlPresence::Counted)` guards. Subtracted alongside
-/// [`crate::created_bytes`] and graph pools when computing [`StorageTag::Process`] from NVML.
+/// [`crate::created_bytes`] (which covers segments, slabs, device allocations, and graph pools)
+/// when computing [`StorageTag::Process`] from NVML.
 pub fn nvml_counted_bytes(device: DeviceId) -> u64 {
     entry_for(device).nvml_counted_bytes.load(Ordering::Acquire)
 }

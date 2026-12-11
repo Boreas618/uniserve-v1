@@ -1281,6 +1281,10 @@ fn load_rank(
                 } else {
                     None
                 };
+                // Record the CUDA primary-context driver baseline once on initial startup so
+                // co-resident successor epochs in this resident OS process exclude retiring
+                // predecessor driver state without excluding the shared primary context.
+                client.record_baseline_process(device, platform::private::process_bytes(device));
                 (Some(client), private, context, replaces_local)
             }
             // A sanitizer rank reads what the serving epoch retains and books all its device
@@ -1714,8 +1718,10 @@ fn load_rank(
 
     // Materialize any deferred multi-host MNNVL fabric arenas from the exact symmetric buffer
     // demand declared during profiling (double-buffered for concurrent serving + trial hot
-    // updates; zero bytes allocated if no symmetric buffers were declared on that axis), then
-    // commit all deferred buffers in strict canonical order.
+    // updates; exact 1× profiled demand for sequential on-demand sanitizer sessions; zero bytes
+    // allocated if no symmetric buffers were declared on that axis), then commit all deferred
+    // buffers in strict canonical order.
+    let is_sanitizer = matches!(backing, Backing::Sanitizer { .. });
     let materialize_pending =
         |label: &str, group: Option<&Arc<ops::Group>>, members: Option<&[usize]>| -> Result<()> {
             if let (Some(group), Some(members)) = (group, members)
@@ -1723,7 +1729,7 @@ fn load_rank(
                 && heap.is_fabric_pending()
             {
                 let demand = symmetric_demands.get(&heap.team_id()).copied().unwrap_or(0);
-                let arena_bytes = demand.saturating_mul(2);
+                let arena_bytes = fabric_arena_bytes(demand, is_sanitizer);
                 let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
                     let total = send.len().checked_mul(members.len()).ok_or_else(|| {
                         platform::Error::InvalidArgument(
@@ -3298,6 +3304,18 @@ fn process_token() -> [u8; 16] {
     })
 }
 
+/// Computes the MNNVL fabric multicast arena size from the exact profiled symmetric buffer
+/// `demand`: serving epochs double-buffer (`2 * demand`) for concurrent serving and trial hot
+/// updates, while sequential on-demand sanitizer sessions materialize exact `1 * demand` with zero
+/// double-buffer overhead.
+fn fabric_arena_bytes(demand: usize, is_sanitizer: bool) -> usize {
+    if is_sanitizer {
+        demand
+    } else {
+        demand.saturating_mul(2)
+    }
+}
+
 /// The GPU of `device` as the device and the Storage Server's ledger state it: the bytes the
 /// device has free, the bytes the ledger counts on it (every reservation of every quota of the
 /// GPU, [`StorageClient::gpu_ledger`]), and the bytes in use on the device beyond what the
@@ -3314,4 +3332,18 @@ fn device_memory(client: &StorageClient, device: DeviceId) -> Result<(u64, u64, 
     let used = i128::from(memory.total.saturating_sub(memory.free));
     let outside = (used - i128::from(ledger)).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
     Ok((memory.free, ledger, outside as i64))
+}
+
+#[cfg(test)]
+mod fabric_arena_tests {
+    use super::fabric_arena_bytes;
+
+    #[test]
+    fn fabric_arena_bytes_uses_exact_demand_for_sanitizer_and_double_buffer_for_serving() {
+        let demand = 180_355_072; // Qwen3 TP8 exact profiled symmetric demand (172 MiB)
+        assert_eq!(fabric_arena_bytes(demand, true), demand);
+        assert_eq!(fabric_arena_bytes(demand, false), demand * 2);
+        assert_eq!(fabric_arena_bytes(0, true), 0);
+        assert_eq!(fabric_arena_bytes(0, false), 0);
+    }
 }
