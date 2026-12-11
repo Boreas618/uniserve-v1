@@ -485,19 +485,27 @@ pub(crate) fn stand_in_transfer() -> Children {
 }
 
 /// The helper executable as the program a test's server runs the stand-in Transfer Server of
-/// the tests' helper from ([`stand_in_transfer`]).
+/// the tests' helper from ([`stand_in_transfer`]), reporting its exact `GRANULARITY` (10 B) in
+/// `Request::Measured.granularities` for the default test [`GPU`].
 pub(crate) fn stand_in_program() -> Program {
+    stand_in_program_gpus(&[GPU])
+}
+
+/// [`stand_in_program`] reporting `GRANULARITY` (10 B) in `Request::Measured.granularities` for
+/// each GPU UUID in `gpus`.
+fn stand_in_program_gpus(gpus: &[[u8; 16]]) -> Program {
     crate::shell();
     let path = Path::new(env!("CARGO_BIN_EXE_storage-server-helper"));
-    Program::open(
-        path,
-        vec![
-            "--log-level".into(),
-            "warn".into(),
-            "stand-in-transfer".into(),
-        ],
-    )
-    .unwrap()
+    let mut args = vec![
+        "--log-level".into(),
+        "warn".into(),
+        "stand-in-transfer".into(),
+    ];
+    for gpu in gpus {
+        args.push("--gpu".into());
+        args.push(gpu.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    Program::open(path, args).unwrap()
 }
 
 /// The calibration of the stand-in Transfer Server ([`stand_in_transfer`]) as a written record,
@@ -540,18 +548,7 @@ pub(crate) fn with_stand_in_gpus(gpus: &[[u8; 16]]) -> Running {
         },
         connector: None,
     };
-    let mut args = vec![
-        "--log-level".into(),
-        "warn".into(),
-        "stand-in-transfer".into(),
-    ];
-    for gpu in gpus {
-        args.push("--gpu".into());
-        args.push(gpu.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    }
-    crate::shell();
-    let program =
-        Program::open(Path::new(env!("CARGO_BIN_EXE_storage-server-helper")), args).unwrap();
+    let program = stand_in_program_gpus(gpus);
     let transfer_settings = ::storage::ServerSettings::default();
     let children = Children {
         program,

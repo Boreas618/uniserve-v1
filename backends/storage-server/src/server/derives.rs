@@ -112,18 +112,6 @@ impl Derives {
 }
 
 impl Server {
-    /// Physical-byte rounding slack outside the ledger for active derivations on `location`.
-    ///
-    /// Always `0` because `begin_derive_inner` admits every derived storage into `DeviceStorage`
-    /// directly at its exact physical hardware-granularity-aligned byte count (leaving no unbooked
-    /// rounding slack outside the ledger). Retained for callers outside this change scope.
-    pub(super) fn pending_derive_rounding(
-        &self,
-        _location: hlse_core::device_storage::LocationId,
-    ) -> u64 {
-        0
-    }
-
     /// Reports that a pending derivation `derive` will not be carried out, freeing its pending
     /// storage cleanly. The ledger answers `Refusal::CopyFailed`, which is expected; any other
     /// answer indicates a ledger protocol mismatch.
@@ -192,10 +180,10 @@ impl Server {
         let span_rounds = rounds
             .of(spans.len())
             .map_err(|reason| invalid(&format!("{what}: its rounds: {reason}")))?;
+        if self.transfers.awaiting_measurement() {
+            return Ok(Handling::Wait);
+        }
         if self.transfers.client.is_none() {
-            if self.transfers.starting() {
-                return Ok(Handling::Wait);
-            }
             return Err(super::transfers::unavailable());
         }
 
@@ -274,7 +262,7 @@ impl Server {
                 unreachable!("validated device locations above");
             };
             let loc = self.store.names.location_id(*location)?;
-            let gran = self.try_gpu_granularity(*gpu)?;
+            let gran = self.gpu_granularity(*gpu)?;
             let physical = tensor
                 .bytes
                 .max(1)
@@ -704,7 +692,7 @@ impl Server {
         };
         // A failed derivation's storages leave their GPU once the Transfer Server released their
         // creating handles, which the response waits for. Wake any reclaim waiters on target GPUs
-        // now that this derivation's pending rounding bytes are settled or freed.
+        // now that this derivation's storages are settled or freed.
         for loc in target_locations {
             self.reclaim.note_freed_gpu(loc);
         }

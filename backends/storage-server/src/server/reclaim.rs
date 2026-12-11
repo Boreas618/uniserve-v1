@@ -1696,7 +1696,7 @@ impl Server {
                 .names
                 .gpu(loc)
                 .ok_or_else(|| invalid(&format!("unknown GPU location {loc}")))?;
-            let gran = self.try_gpu_granularity(gpu)?;
+            let gran = self.gpu_granularity(gpu)?;
             let aligned = bytes.max(1).checked_next_multiple_of(gran).ok_or_else(|| {
                 (
                     ErrorKind::Resource,

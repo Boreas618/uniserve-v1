@@ -775,7 +775,7 @@ fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
                 platform: None,
                 pools: Vec::new(),
                 rows: Vec::new(),
-                granularities: Vec::new(),
+                granularities: vec![([0x5A; 16], 2 << 20)],
             },
             &[],
         )
