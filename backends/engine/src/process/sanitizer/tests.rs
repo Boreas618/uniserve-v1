@@ -1,6 +1,6 @@
 //! Behavioral tests for the colocated `Sanitizer`, `PoisonPool` (`0x7FC0_0000`), matched-sample
-//! `B/2 + B/2` self-calibrated `NumericGate`, exact outside-quota memory ledger, and on-demand
-//! orderly teardown protocol.
+//! self-calibrated `NumericGate`, exact outside-quota memory ledger, and on-demand orderly
+//! teardown protocol.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
@@ -28,13 +28,13 @@ use super::poison::{
 use super::progress::Progress;
 use super::published::{Identity, kernel_digest_of, options_digest_of};
 use super::replay::{
-    BatchLimits, CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind,
-    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, StepOutputs, SuiteOutputs, batch_digest,
-    candidate_buckets, is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps,
-    shrink_row_counts, trim_row_to_cap,
+    BatchLimits, BisectionKind, CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter,
+    ReplayKind, ReplayPlan, ReplayRing, ReplayRow, ReplayShape, StepOutputs, SuiteOutputs,
+    batch_digest, calibration_batches, candidate_buckets, is_verbatim_row_prefix,
+    select_fitting_batch, shrink_prefix_caps, shrink_row_counts, trim_row_to_cap,
 };
 use super::worker::{
-    HostGpuCandidate, PlacementPlan, ReplaySide, calibrate_from_halves, choose_sanitizer_devices,
+    HostGpuCandidate, PlacementPlan, ReplaySide, calibrate, choose_sanitizer_devices,
     evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
     reserve_outside, resolve_publish_baseline, run_replay_steps,
 };
@@ -281,19 +281,19 @@ impl ReplaySide for SimulatedModel {
     }
 }
 
-/// Drives `GoldenRef`'s `B/2 + B/2` self-calibration through the real production helpers
-/// ([`project_forced_for_half`], [`run_replay_steps`], and [`calibrate_from_halves`]).
-fn drive_b2_calibration<G: ReplaySide>(
+/// Drives `GoldenRef`'s self-calibration on the pinned `plan` and the `further` batches through
+/// the real production helpers ([`calibrate`] over [`run_replay_steps`]) on one simulated rank.
+fn drive_calibration<G: ReplaySide>(
     golden: &mut G,
     golden_full: Option<&SuiteOutputs>,
     plan: &CalibratedPlan,
+    further: &[CalibratedPlan],
 ) -> Result<CalibrationBaseline> {
-    let mut halves = Vec::with_capacity(plan.halves.len());
-    for half in &plan.halves {
-        let forced = golden_full.map(|full| project_forced_for_half(&plan.full, half, full));
-        halves.push(run_replay_steps(golden, half, forced.as_ref())?);
-    }
-    Ok(calibrate_from_halves(plan, &[golden_full], &[halves]).into_calibration())
+    let pinned_full = [golden_full.cloned()];
+    let tally = calibrate(plan, &pinned_full, further, |plan, forced, _phase| {
+        Ok::<_, anyhow::Error>(vec![run_replay_steps(golden, plan, forced[0].as_ref())?])
+    })?;
+    Ok(tally.into_calibration())
 }
 
 /// Drives candidate verification strictly through production [`run_replay_steps`], [`GateTally`],
@@ -309,7 +309,7 @@ fn drive_candidate_verification<G: ReplaySide, C: ReplaySide>(
     let mut tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[cand_full]);
     tally.record_poison(candidate.verify_poison()?);
     evaluate_candidate_tally(tally, tolerance, || {
-        drive_b2_calibration(golden, golden_full.as_ref(), plan)
+        drive_calibration(golden, golden_full.as_ref(), plan, &[])
     })
 }
 
@@ -322,7 +322,7 @@ fn drive_publish_calibration<G: ReplaySide>(
     published_existing: Option<CalibrationBaseline>,
 ) -> Result<(CalibrationBaseline, bool)> {
     resolve_publish_baseline(in_session, published_existing, || {
-        drive_b2_calibration(golden, golden_full, plan)
+        drive_calibration(golden, golden_full, plan, &[])
     })
 }
 
@@ -412,14 +412,50 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     let shape = test_shape(8);
 
     // Multi-row B = 4: full plan has 1 captured decode + D = 4 follow-up decodes (5 scored steps),
-    // and two interleaved matched halves (even slots `[1, 3]` and odd slots `[2, 4]`).
+    // an interleaved bisection (even slots `[1, 3]` against odd slots `[2, 4]`) and a contiguous
+    // bisection (the first two slots `[1, 2]` against the last two `[3, 4]`).
     let batch = sample_multi_row_batch(7, 4);
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build B=4 calibrated plan");
     assert_eq!(plan.full.slots, 4);
-    assert_eq!(plan.halves.len(), 2);
-    assert_eq!(plan.halves[0].active_slots, vec![1, 3]);
-    assert_eq!(plan.halves[1].active_slots, vec![2, 4]);
+    let halves_of = |plan: &CalibratedPlan| -> Vec<(BisectionKind, Vec<Vec<u32>>)> {
+        plan.bisections
+            .iter()
+            .map(|bisection| {
+                let slots = bisection
+                    .halves
+                    .iter()
+                    .map(|half| half.active_slots.clone())
+                    .collect();
+                (bisection.kind, slots)
+            })
+            .collect()
+    };
+    assert_eq!(
+        halves_of(&plan),
+        vec![
+            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2, 4]]),
+            (BisectionKind::Contiguous, vec![vec![1, 2], vec![3, 4]]),
+        ]
+    );
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
+
+    // An odd row count puts the extra row in the first interleaved half and in the second
+    // contiguous half.
+    let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &shape, 16).unwrap();
+    assert_eq!(
+        halves_of(&odd),
+        vec![
+            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2]]),
+            (BisectionKind::Contiguous, vec![vec![1], vec![2, 3]]),
+        ]
+    );
+
+    // Two rows part one way only, so a two-row batch has a single bisection.
+    let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &shape, 16).unwrap();
+    assert_eq!(
+        halves_of(&pair),
+        vec![(BisectionKind::Interleaved, vec![vec![1], vec![2]])]
+    );
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
     let (all, max_slots) = candidate_buckets(&[batch], &shape, 16).unwrap();
@@ -441,16 +477,20 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     };
     let single_plan = CalibratedPlan::build(&warmup, &shape, 16).expect("build B=1 plan");
     assert_eq!(single_plan.full.slots, 1);
-    assert_eq!(single_plan.halves.len(), 1);
+    assert_eq!(
+        halves_of(&single_plan),
+        vec![(BisectionKind::Tokens, vec![vec![1]])]
+    );
     assert_eq!(
         single_plan.full.scored_step_count(),
         1 + FOLLOWUP_DECODE_STEPS
     );
     // Split prefill emits at least 2 prefill chunks for the 8-token prompt.
-    let half_prefills = single_plan.halves[0]
+    let token_halves = &single_plan.bisections[0].halves[0];
+    let half_prefills = token_halves
         .steps
         .iter()
-        .filter(|s| !single_plan.halves[0].buckets[s.bucket].is_decode())
+        .filter(|s| !token_halves.buckets[s.bucket].is_decode())
         .count();
     assert!(
         half_prefills >= 2,
@@ -994,11 +1034,12 @@ fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("plan builds");
     assert_eq!(plan.full.active_slots, vec![1, 2]);
     assert_eq!(plan.full.pages, vec![2, 4]);
-    assert_eq!(plan.halves.len(), 2);
-    assert_eq!(plan.halves[0].active_slots, vec![1]);
-    assert_eq!(plan.halves[1].active_slots, vec![2]);
-    assert_eq!(plan.halves[1].pages, vec![4]);
-    for step in &plan.halves[1].steps {
+    let halves = &plan.bisections[0].halves;
+    assert_eq!(halves.len(), 2);
+    assert_eq!(halves[0].active_slots, vec![1]);
+    assert_eq!(halves[1].active_slots, vec![2]);
+    assert_eq!(halves[1].pages, vec![4]);
+    for step in &halves[1].steps {
         assert!(
             step.columns.slots.iter().all(|&slot| slot == 2),
             "half_1 must stay on slot 2 so it uses slot 2's 4-page PoisonPool allocation"
@@ -1222,6 +1263,7 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
         eps_nat_mean: 0.000414,
         rows: 16,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
     let outputs = SuiteOutputs {
         steps: vec![
@@ -1309,6 +1351,7 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
         eps_nat_mean: 0.0005,
         rows: 4,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
     let suite = SuiteOutputs {
         steps: vec![StepOutputs {
@@ -1400,6 +1443,7 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
         eps_nat_mean: 0.001,
         rows: 136,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
     let suite = SuiteOutputs {
         steps: vec![StepOutputs {
@@ -2049,12 +2093,14 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
         eps_nat_mean: 0.0024,
         rows: 272,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
     let target = CalibrationBaseline {
         eps_nat_max: 0.017,
         eps_nat_mean: 0.0012,
         rows: 136,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
     let merged = merge_calibration_baselines([pred, target]);
     assert_eq!(merged.eps_nat_max, 0.026);
@@ -2210,14 +2256,14 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
 }
 
 #[test]
-fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
+fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() {
     use super::replay::{SuiteOutputs, candidate_buckets};
 
-    // 8-row Decode batch exceeding `chunk_size = 512` (mirroring `lossless_tensor2` Gen 5 and
-    // `recurrent` Qwen3.6 `B = 8 <= 8`): contiguous `[0..4]` would duplicate `full`'s first
-    // 512-token chunk, and unsplit prefixes with `B <= 8` stay inside `m`-invariant small-batch
-    // decode kernels. Interleaved even/odd rows + `T/2 + T/2` prefix splitting must keep every
-    // half prefill distinct from `full` while preserving exact `reassemble_halves` alignment.
+    // 8-row Decode batch whose prefixes exceed one prefill chunk (mirroring `lossless_tensor2`
+    // Gen 5 and `recurrent` Qwen3.6 `B = 8 <= 8`): an unsplit first half would duplicate `full`'s
+    // first prefill chunk, and unsplit prefixes with `B <= 8` stay inside `m`-invariant
+    // small-batch decode kernels. Both bisections with `T/2 + T/2` prefix splitting must keep
+    // every half prefill distinct from `full` while preserving exact `reassemble` alignment.
     let lengths = [54_usize, 238, 119, 233, 24, 83, 229, 232];
     let rows: Vec<ReplayRow> = lengths
         .iter()
@@ -2237,12 +2283,21 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
     let shape = test_shape(16);
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
 
-    assert_eq!(plan.halves.len(), 2);
-    assert_eq!(plan.halves[0].active_slots, vec![1, 3, 5, 7]);
-    assert_eq!(plan.halves[1].active_slots, vec![2, 4, 6, 8]);
+    assert_eq!(plan.bisections.len(), 2);
+    let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[1]);
+    assert_eq!(interleaved.kind, BisectionKind::Interleaved);
+    assert_eq!(interleaved.halves[0].active_slots, vec![1, 3, 5, 7]);
+    assert_eq!(interleaved.halves[1].active_slots, vec![2, 4, 6, 8]);
+    assert_eq!(contiguous.kind, BisectionKind::Contiguous);
+    assert_eq!(contiguous.halves[0].active_slots, vec![1, 2, 3, 4]);
+    assert_eq!(contiguous.halves[1].active_slots, vec![5, 6, 7, 8]);
 
     let full_first_prefill = &plan.full.steps[0].label;
-    for (half_idx, half) in plan.halves.iter().enumerate() {
+    let every_half = plan
+        .bisections
+        .iter()
+        .flat_map(|bisection| &bisection.halves);
+    for (half_idx, half) in every_half.enumerate() {
         let half_prefills: Vec<&str> = half
             .steps
             .iter()
@@ -2261,7 +2316,7 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
         assert_eq!(half.scored_step_count(), plan.full.scored_step_count());
     }
 
-    // Verify `candidate_buckets` covers every bucket emitted by the interleaved split halves.
+    // Verify `candidate_buckets` covers every bucket emitted by the halves of both bisections.
     let (all, max_slots) = candidate_buckets(std::slice::from_ref(&batch), &shape, 64).unwrap();
     assert_eq!(max_slots, 8);
     for bucket in &plan.all_buckets {
@@ -2271,53 +2326,56 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
         );
     }
 
-    // Verify `reassemble_halves` reconstructs exact `0..8` row order across all scored steps.
+    // Verify `reassemble` reconstructs exact `0..8` row order across all scored steps of each
+    // bisection.
     let vocab = 4_usize;
-    let fake_half_outputs: Vec<Option<SuiteOutputs>> = plan
-        .halves
-        .iter()
-        .map(|half| {
-            let mut decode_ord = 0_usize;
-            let steps = half
-                .steps
-                .iter()
-                .map(|step| {
-                    if !step.scored {
-                        return StepOutputs::default();
-                    }
-                    let ord = decode_ord;
-                    decode_ord += 1;
-                    let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
-                    let mut chosen = Vec::with_capacity(step.logical_rows.len());
-                    for &row in &step.logical_rows {
-                        let tag = (ord * 100 + row) as f32;
-                        logits.extend_from_slice(&[tag, tag + 1.0, tag + 2.0, tag + 3.0]);
-                        chosen.push((ord * 100 + row) as u32);
-                    }
-                    StepOutputs {
-                        rows: step.logical_rows.len(),
-                        chosen,
-                        logits,
-                        futures: Vec::new(),
-                        lengths: Vec::new(),
-                        scored: true,
-                    }
-                })
-                .collect();
-            Some(SuiteOutputs { steps })
-        })
-        .collect();
-    let reassembled = plan
-        .reassemble_halves(&fake_half_outputs)
-        .expect("reassemble interleaved halves");
-    let mut decode_ord = 0_usize;
-    for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
-        if !step.scored {
-            continue;
+    for bisection in &plan.bisections {
+        let fake_half_outputs: Vec<Option<SuiteOutputs>> = bisection
+            .halves
+            .iter()
+            .map(|half| {
+                let mut decode_ord = 0_usize;
+                let steps = half
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        if !step.scored {
+                            return StepOutputs::default();
+                        }
+                        let ord = decode_ord;
+                        decode_ord += 1;
+                        let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
+                        let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                        for &row in &step.logical_rows {
+                            let tag = (ord * 100 + row) as f32;
+                            logits.extend_from_slice(&[tag, tag + 1.0, tag + 2.0, tag + 3.0]);
+                            chosen.push((ord * 100 + row) as u32);
+                        }
+                        StepOutputs {
+                            rows: step.logical_rows.len(),
+                            chosen,
+                            logits,
+                            futures: Vec::new(),
+                            lengths: Vec::new(),
+                            scored: true,
+                        }
+                    })
+                    .collect();
+                Some(SuiteOutputs { steps })
+            })
+            .collect();
+        let reassembled = plan
+            .reassemble(bisection, &fake_half_outputs)
+            .expect("reassemble the bisection's halves");
+        let mut decode_ord = 0_usize;
+        for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
+            if !step.scored {
+                continue;
+            }
+            let expected_chosen: Vec<u32> = (0..8).map(|r| (decode_ord * 100 + r) as u32).collect();
+            assert_eq!(out.chosen, expected_chosen, "{:?}", bisection.kind);
+            decode_ord += 1;
         }
-        let expected_chosen: Vec<u32> = (0..8).map(|r| (decode_ord * 100 + r) as u32).collect();
-        assert_eq!(out.chosen, expected_chosen);
-        decode_ord += 1;
     }
 
     // Also verify multi-row `Prefill`-kind batches split `step_tokens` at `T/2` into unscored +
@@ -2333,7 +2391,11 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
     };
     let prefill_plan =
         CalibratedPlan::build(&prefill_batch, &shape, 64).expect("build 6-row prefill plan");
-    for (half_idx, half) in prefill_plan.halves.iter().enumerate() {
+    let every_prefill_half = prefill_plan
+        .bisections
+        .iter()
+        .flat_map(|bisection| &bisection.halves);
+    for (half_idx, half) in every_prefill_half.enumerate() {
         let unscored_prefills = half
             .steps
             .iter()
@@ -2491,6 +2553,7 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
             eps_nat_mean: 0.0005,
             rows: 40,
             non_finite_rows: 0,
+            ..CalibrationBaseline::default()
         };
         let clean_metrics = clean_tally.into_metrics(cal, 2.0);
         assert_eq!(clean_metrics.d_max, 0.0);
@@ -2701,14 +2764,20 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
         candidate_buckets(std::slice::from_ref(&batch), &union_shape, 16).unwrap();
     let plan = CalibratedPlan::build(&batch, &union_shape, 16).unwrap();
 
-    // Every replay bucket across `full`, `halves`, `all_buckets`, and `candidate_buckets` must
-    // carry its exact per-step exchange capacity (`tokens.max(1)`) and resolve identically in
-    // `candidate_buckets` (matching `ModelRunner::forward_step`'s exact 4-tuple lookup).
+    // Every replay bucket across `full`, the halves of every bisection, `all_buckets`, and
+    // `candidate_buckets` must carry its exact per-step exchange capacity (`tokens.max(1)`) and
+    // resolve identically in `candidate_buckets` (matching `ModelRunner::forward_step`'s exact
+    // 4-tuple lookup).
+    let half_buckets = plan
+        .bisections
+        .iter()
+        .flat_map(|bisection| &bisection.halves)
+        .flat_map(|half| half.buckets.iter());
     for bucket in plan
         .all_buckets
         .iter()
         .chain(plan.full.buckets.iter())
-        .chain(plan.halves.iter().flat_map(|half| half.buckets.iter()))
+        .chain(half_buckets)
     {
         assert_eq!(
             bucket.capacity,
@@ -2787,7 +2856,7 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
 }
 
 #[test]
-fn reassemble_halves_preserves_speculative_lengths_and_filters_diverged_multi_row_slots() {
+fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots() {
     use super::numeric_gate::GateTally;
     use super::replay::SuiteOutputs;
 
@@ -2798,7 +2867,7 @@ fn reassemble_halves_preserves_speculative_lengths_and_filters_diverged_multi_ro
     let batch = sample_multi_row_batch(901, 4);
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build 4-row speculative plan");
     assert!(plan.full.speculates());
-    assert_eq!(plan.halves.len(), 2);
+    assert_eq!(plan.bisections.len(), 2);
 
     let vocab = 4_usize;
     let build_suite = |replay_plan: &ReplayPlan, is_half: bool| -> SuiteOutputs {
@@ -2868,55 +2937,59 @@ fn reassemble_halves_preserves_speculative_lengths_and_filters_diverged_multi_ro
     };
 
     let golden_full = build_suite(&plan.full, false);
-    let half_outputs: Vec<Option<SuiteOutputs>> = plan
-        .halves
-        .iter()
-        .map(|half| Some(build_suite(half, true)))
-        .collect();
-    let reassembled = plan
-        .reassemble_halves(&half_outputs)
-        .expect("reassemble multi-row speculative halves");
+    for bisection in &plan.bisections {
+        let half_outputs: Vec<Option<SuiteOutputs>> = bisection
+            .halves
+            .iter()
+            .map(|half| Some(build_suite(half, true)))
+            .collect();
+        let reassembled = plan
+            .reassemble(bisection, &half_outputs)
+            .expect("reassemble multi-row speculative halves");
 
-    // Verify exact `step.columns.slots` ordering of `lengths` and `futures` on every scored step.
-    let mut decode_ord = 0_usize;
-    for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
-        if !step.scored {
-            continue;
+        // Verify exact `step.columns.slots` ordering of `lengths` and `futures` on every scored
+        // step.
+        let mut decode_ord = 0_usize;
+        for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
+            if !step.scored {
+                continue;
+            }
+            let expected_lengths: Vec<u32> = (0..4_u32)
+                .map(|r| {
+                    let base = 20 + (decode_ord as u32) * 3 + r;
+                    if r == 1 { base - 1 } else { base }
+                })
+                .collect();
+            let expected_futures: Vec<Vec<u32>> = (0..4_u32)
+                .map(|r| {
+                    vec![
+                        r,
+                        (decode_ord as u32) * 10 + r + 1,
+                        (decode_ord as u32) * 10 + r + 2,
+                    ]
+                })
+                .collect();
+            assert_eq!(out.lengths, expected_lengths, "{:?}", bisection.kind);
+            assert_eq!(out.futures, expected_futures, "{:?}", bisection.kind);
+            decode_ord += 1;
         }
-        let expected_lengths: Vec<u32> = (0..4_u32)
-            .map(|r| {
-                let base = 20 + (decode_ord as u32) * 3 + r;
-                if r == 1 { base - 1 } else { base }
-            })
-            .collect();
-        let expected_futures: Vec<Vec<u32>> = (0..4_u32)
-            .map(|r| {
-                vec![
-                    r,
-                    (decode_ord as u32) * 10 + r + 1,
-                    (decode_ord as u32) * 10 + r + 2,
-                ]
-            })
-            .collect();
-        assert_eq!(out.lengths, expected_lengths);
-        assert_eq!(out.futures, expected_futures);
-        decode_ord += 1;
-    }
 
-    // `GateTally` must mark slot 2 (`full_row == 1`) diverged after step 0 and skip its shifted
-    // follow-up logits on steps 1..=4, keeping `eps_nat_max` within the benign FP perturbation.
-    let tally = GateTally::of(&plan.full, &[Some(&golden_full)], &[Some(reassembled)]);
-    assert_eq!(
-        tally.diverged_rows,
-        FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
-        "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
-    );
-    let cal = tally.into_calibration();
-    assert!(
-        cal.eps_nat_max < 1e-3,
-        "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
-        cal.eps_nat_max
-    );
+        // `GateTally` must mark slot 2 (`full_row == 1`) diverged after step 0 and skip its
+        // shifted follow-up logits on steps 1..=4, keeping `eps_nat_max` within the benign FP
+        // perturbation.
+        let tally = GateTally::of(&plan.full, &[Some(&golden_full)], &[Some(reassembled)]);
+        assert_eq!(
+            tally.diverged_rows,
+            FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
+            "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
+        );
+        let cal = tally.into_calibration(1, 1);
+        assert!(
+            cal.eps_nat_max < 1e-3,
+            "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
+            cal.eps_nat_max
+        );
+    }
 
     // Also verify prefill-kind multi-row halves preserve prefill `lengths` and `futures`.
     let prefill_batch = ReplayBatch {
@@ -2932,24 +3005,26 @@ fn reassemble_halves_preserves_speculative_lengths_and_filters_diverged_multi_ro
     };
     let prefill_plan =
         CalibratedPlan::build(&prefill_batch, &shape, 16).expect("build 4-row prefill plan");
-    let prefill_halves: Vec<Option<SuiteOutputs>> = prefill_plan
-        .halves
-        .iter()
-        .map(|half| Some(build_suite(half, true)))
-        .collect();
-    let reassembled_prefill = prefill_plan
-        .reassemble_halves(&prefill_halves)
-        .expect("reassemble multi-row prefill speculative halves");
-    let first_scored = prefill_plan
-        .full
-        .steps
-        .iter()
-        .zip(&reassembled_prefill.steps)
-        .find(|(s, _)| s.scored && !prefill_plan.full.buckets[s.bucket].is_decode())
-        .map(|(_, o)| o)
-        .expect("scored prefill step");
-    assert_eq!(first_scored.lengths, vec![20, 20, 22, 23]);
-    assert_eq!(first_scored.futures.len(), 4);
+    for bisection in &prefill_plan.bisections {
+        let prefill_halves: Vec<Option<SuiteOutputs>> = bisection
+            .halves
+            .iter()
+            .map(|half| Some(build_suite(half, true)))
+            .collect();
+        let reassembled_prefill = prefill_plan
+            .reassemble(bisection, &prefill_halves)
+            .expect("reassemble multi-row prefill speculative halves");
+        let first_scored = prefill_plan
+            .full
+            .steps
+            .iter()
+            .zip(&reassembled_prefill.steps)
+            .find(|(s, _)| s.scored && !prefill_plan.full.buckets[s.bucket].is_decode())
+            .map(|(_, o)| o)
+            .expect("scored prefill step");
+        assert_eq!(first_scored.lengths, vec![20, 20, 22, 23]);
+        assert_eq!(first_scored.futures.len(), 4);
+    }
 }
 
 #[test]
@@ -3342,6 +3417,7 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
             eps_nat_mean: 0.0,
             rows: 20,
             non_finite_rows: 0,
+            ..CalibrationBaseline::default()
         },
         DEFAULT_SANITIZER_TOLERANCE,
     );
@@ -3474,6 +3550,7 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
             eps_nat_mean: 0.0,
             rows: 20,
             non_finite_rows: 0,
+            ..CalibrationBaseline::default()
         },
         DEFAULT_SANITIZER_TOLERANCE,
     );
@@ -3603,6 +3680,7 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
         eps_nat_mean: 0.005,
         rows: 16,
         non_finite_rows: 0,
+        ..CalibrationBaseline::default()
     };
 
     // 1. Missing candidate output on one rank `(Some, None)` MUST NOT admit on the remaining rank.
@@ -3653,7 +3731,7 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
 
     // 4. Zero-row and incomplete calibrations MUST produce `NaN` (never `0.0` noise), survive
     //    `merge_calibration_baselines`, and be refused by `evaluate_gate`.
-    let zero_cal = GateTally::default().into_calibration();
+    let zero_cal = GateTally::default().into_calibration(1, 1);
     assert_eq!(zero_cal.rows, 0);
     assert!(zero_cal.eps_nat_max.is_nan());
     assert!(zero_cal.eps_nat_mean.is_nan());
@@ -3759,6 +3837,7 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
             eps_nat_mean: 0.001,
             rows: 8,
             non_finite_rows: 0,
+            ..CalibrationBaseline::default()
         },
     };
 
@@ -4074,40 +4153,36 @@ fn replay_plan_aligns_buckets_to_serving_tiers_preserving_chunk_cap_and_b2_reass
         }
     }
 
-    // Scored decode steps preserve active row counts (`<= bucket.rows`) and exact B/2 parity.
+    // Scored decode steps preserve active row counts (`<= bucket.rows`) and exact B/2 parity in
+    // both bisections of the 3-row batch.
     assert!(plan.full.scored_step_count() >= 1);
-    assert_eq!(plan.halves.len(), 2, "3-row batch produces 2 B/2 halves");
-    let (half_a, half_b) = (&plan.halves[0], &plan.halves[1]);
     assert_eq!(
-        half_a.scored_step_count(),
-        plan.full.scored_step_count(),
-        "half A must preserve exact scored step count"
+        plan.bisections.len(),
+        2,
+        "3-row batch produces 2 bisections"
     );
-    assert_eq!(
-        half_b.scored_step_count(),
-        plan.full.scored_step_count(),
-        "half B must preserve exact scored step count"
-    );
-    let active_full: usize = plan
-        .full
-        .steps
-        .iter()
-        .filter(|s| s.scored)
-        .map(|s| s.columns.slots.len())
-        .sum();
-    let active_halves: usize = half_a
-        .steps
-        .iter()
-        .filter(|s| s.scored)
-        .map(|s| s.columns.slots.len())
-        .sum::<usize>()
-        + half_b
+    let scored_slots = |replay_plan: &ReplayPlan| -> usize {
+        replay_plan
             .steps
             .iter()
             .filter(|s| s.scored)
             .map(|s| s.columns.slots.len())
-            .sum::<usize>();
-    assert_eq!(active_full, active_halves);
+            .sum()
+    };
+    let active_full = scored_slots(&plan.full);
+    for bisection in &plan.bisections {
+        assert_eq!(bisection.halves.len(), 2, "{:?}", bisection.kind);
+        for half in &bisection.halves {
+            assert_eq!(
+                half.scored_step_count(),
+                plan.full.scored_step_count(),
+                "every half of {:?} must preserve exact scored step count",
+                bisection.kind
+            );
+        }
+        let active_halves: usize = bisection.halves.iter().map(scored_slots).sum();
+        assert_eq!(active_full, active_halves, "{:?}", bisection.kind);
+    }
 }
 
 /// Regression for the `fig2` 128K `GoldenRef B/2` self-calibration failure (`rows=0, eps_nat=NaN`):
@@ -4125,7 +4200,6 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
     use crate::runner::buckets::Bucket;
 
     use super::replay::ReplayKind;
-    use super::worker::calibrate_from_halves;
 
     let serving_buckets = vec![
         Bucket::step("step", StepMode::DECODE_GREEDY, 1, 4),
@@ -4161,7 +4235,7 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
         .collect();
     let batch = ReplayBatch { seq: 0, rows };
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("padded serving plan builds");
-    assert_eq!(plan.halves.len(), 2);
+    assert_eq!(plan.bisections.len(), 2);
 
     let vocab = 16_usize;
     let synth_suite = |rp: &ReplayPlan, noise: f32, require_padded: bool| -> SuiteOutputs {
@@ -4219,21 +4293,25 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
     };
 
     let golden_full = synth_suite(&plan.full, 0.0, true);
-    let half_0 = synth_suite(&plan.halves[0], 0.02, true);
-    let half_1 = synth_suite(&plan.halves[1], 0.02, true);
 
-    let cal_tally = calibrate_from_halves(
+    let cal_tally = calibrate(
         &plan,
-        &[Some(&golden_full)],
-        &[vec![Some(half_0), Some(half_1)]],
-    );
+        &[Some(golden_full.clone())],
+        &[],
+        |half, _forced, _phase| {
+            Ok::<_, std::convert::Infallible>(vec![Some(synth_suite(half, 0.02, true))])
+        },
+    )
+    .unwrap();
     assert!(
-        !cal_tally.suite_mismatch,
+        !cal_tally.rows.suite_mismatch,
         "padded serving buckets must not trigger suite_mismatch"
     );
     let cal = cal_tally.into_calibration();
-    // 4 active prefill rows + 4 followup decode steps * (4 rows * stride 4) = 68 active rows.
-    assert_eq!(cal.rows, 68);
+    // 4 active prefill rows + 4 followup decode steps * (4 rows * stride 4) = 68 active rows of
+    // the batch, scored once by each of its two bisections.
+    assert_eq!((cal.batches, cal.bisections), (1, 2));
+    assert_eq!(cal.rows, 2 * 68);
     assert_eq!(cal.non_finite_rows, 0);
     assert!(cal.eps_nat_max.is_finite() && cal.eps_nat_max > 0.0);
     assert!(cal.eps_nat_mean.is_finite() && cal.eps_nat_mean > 0.0);
@@ -4292,8 +4370,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
     };
     let mixed_plan = CalibratedPlan::build(&mixed_decode, &shape, 64).expect("mixed decode builds");
     let mixed_full = synth_suite(&mixed_plan.full, 0.0, true);
-    let mixed_h0 = synth_suite(&mixed_plan.halves[0], 0.02, false);
-    let mixed_h1 = synth_suite(&mixed_plan.halves[1], 0.02, false);
+    let mixed_h0 = synth_suite(&mixed_plan.bisections[0].halves[0], 0.02, false);
+    let mixed_h1 = synth_suite(&mixed_plan.bisections[0].halves[1], 0.02, false);
     // Note: in half_0 (row 0 alone), captured decode has stride 1 while in full it has stride 4;
     // verify full's captured decode step itself matches `active_logits_rows == logical_rows.len()`.
     for (idx, step) in mixed_plan.full.steps.iter().enumerate() {
@@ -4304,4 +4382,289 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
         );
     }
     let _ = (mixed_full, mixed_h0, mixed_h1);
+}
+
+/// A decode batch of `count` real rows whose tokens depend on `seq`, so batches of different
+/// sequence numbers carry different traffic.
+fn distinct_decode_batch(seq: u64, count: usize) -> ReplayBatch {
+    let rows = (0..count)
+        .map(|row| {
+            let base = ((seq as usize * 3 + row * 2) % 7) as u32 + 1;
+            sample_row(
+                seq * 100 + row as u64,
+                &[base, base + 2, base + 1, base + 4, base + 3],
+                &[base + 5],
+                &[],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    ReplayBatch { seq, rows }
+}
+
+/// Self-calibration states the natural noise of every scored row of real traffic it replays: the
+/// baseline's maximum and mean run over each row of the pinned batch and of every further batch,
+/// once per bisection of that batch.
+#[test]
+fn self_calibration_takes_maximum_and_mean_over_every_row_of_every_batch_and_bisection() {
+    let shape = test_shape(8);
+    let pinned = CalibratedPlan::build(&distinct_decode_batch(1, 4), &shape, 16).unwrap();
+    let further = [
+        CalibratedPlan::build(&distinct_decode_batch(2, 4), &shape, 16).unwrap(),
+        CalibratedPlan::build(&distinct_decode_batch(3, 3), &shape, 16).unwrap(),
+    ];
+
+    // A row's logits depend on how many rows share its step and on which row follows it there,
+    // so each bisection of each batch perturbs its rows differently.
+    let mut golden = SimulatedModel::new(shape.vocabulary as usize);
+    golden.batch_jitter = 0.002;
+    golden.cross_talk = 0.05;
+
+    // The expectation, derived row by row without the calibration helpers: each scored row of a
+    // batch is replayed once more inside each half that holds it, and compared with the same row
+    // of the full batch. Every scored step of these decode batches emits its rows in row order.
+    let vocab = shape.vocabulary as usize;
+    let mut expected: Vec<(u64, BisectionKind, f64)> = Vec::new();
+    for plan in std::iter::once(&pinned).chain(&further) {
+        let full = run_replay_steps(&mut golden, &plan.full, None)
+            .unwrap()
+            .unwrap();
+        let full_scored = full.scored_steps();
+
+        for bisection in &plan.bisections {
+            for half in &bisection.halves {
+                let forced = project_forced_for_half(&plan.full, half, &full);
+                let replayed = run_replay_steps(&mut golden, half, Some(&forced))
+                    .unwrap()
+                    .unwrap();
+                let half_scored = half
+                    .steps
+                    .iter()
+                    .zip(&replayed.steps)
+                    .filter(|(step, _)| step.scored);
+
+                for (ordinal, (step, outputs)) in half_scored.enumerate() {
+                    for (position, &row) in step.logical_rows.iter().enumerate() {
+                        let in_half = &outputs.logits[position * vocab..(position + 1) * vocab];
+                        let in_full = &full_scored[ordinal].logits[row * vocab..(row + 1) * vocab];
+                        let divergence = row_jsd(in_full, in_half).unwrap().js;
+                        expected.push((plan.batch.seq, bisection.kind, divergence));
+                    }
+                }
+            }
+        }
+    }
+    let divergences: Vec<f64> = expected.iter().map(|&(_, _, js)| js).collect();
+    let largest = divergences.iter().copied().fold(0.0, f64::max);
+    let mean = divergences.iter().sum::<f64>() / divergences.len() as f64;
+
+    // One captured decode step and `D` follow-up steps score every row of a batch; each of the
+    // two bisections of a batch scores them once.
+    let scored_steps = 1 + FOLLOWUP_DECODE_STEPS;
+    assert_eq!(divergences.len(), 2 * scored_steps * (4 + 4 + 3));
+
+    let pinned_full = run_replay_steps(&mut golden, &pinned.full, None).unwrap();
+    let calibration =
+        drive_calibration(&mut golden, pinned_full.as_ref(), &pinned, &further).unwrap();
+
+    assert_eq!(calibration.batches, 3);
+    assert_eq!(calibration.bisections, 6);
+    assert_eq!(calibration.rows, divergences.len());
+    assert_eq!(calibration.non_finite_rows, 0);
+    assert_eq!(calibration.eps_nat_max, largest);
+    assert!(
+        (calibration.eps_nat_mean - mean).abs() <= 1e-12 * mean,
+        "mean {} differs from the mean {mean} of every scored row",
+        calibration.eps_nat_mean
+    );
+
+    // The scenario separates the samples: the largest divergence lies outside the interleaved
+    // bisection of the pinned batch, so an estimate from that bisection alone would be smaller.
+    let pinned_interleaved = expected
+        .iter()
+        .filter(|&&(seq, kind, _)| seq == pinned.batch.seq && kind == BisectionKind::Interleaved)
+        .map(|&(_, _, js)| js)
+        .fold(0.0, f64::max);
+    assert!(
+        pinned_interleaved < largest,
+        "the pinned batch's interleaved bisection alone already holds the largest divergence \
+         {largest}"
+    );
+
+    // The same batch alone yields the rows of its own two bisections only.
+    let alone = drive_calibration(&mut golden, pinned_full.as_ref(), &pinned, &[]).unwrap();
+    assert_eq!((alone.batches, alone.bisections), (1, 2));
+    assert_eq!(alone.rows, 2 * scored_steps * 4);
+    assert!(alone.eps_nat_max <= calibration.eps_nat_max);
+}
+
+/// Calibration replays, beside the pinned batch, every other real batch in its widest form that
+/// the pinned plan's slots and pages, the caller's activation memory and the replay token budget
+/// hold; it leaves out what none of them holds.
+#[test]
+fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
+    let shape = test_shape(8);
+    let page = 16;
+    let pinned = CalibratedPlan::build(&distinct_decode_batch(1, 4), &shape, page).unwrap();
+    assert_eq!(pinned.full.pages, vec![2, 2, 2, 2]);
+
+    // Sequence 4: rows whose contexts need more pages than a pinned slot holds, even with their
+    // prefixes trimmed to the shortest window.
+    let long_prefix: Vec<u32> = (0..100).map(|token| token % 15 + 1).collect();
+    let long = ReplayBatch {
+        seq: 4,
+        rows: (0..2)
+            .map(|row| sample_row(400 + row, &long_prefix, &[3], &[], ReplayKind::Decode))
+            .collect(),
+    };
+    let batches = [
+        distinct_decode_batch(2, 4),
+        // The pinned batch's own sequence number: it is already calibrated as the pinned batch.
+        distinct_decode_batch(1, 4),
+        // More rows than the pinned plan has slots: joins as its widest row prefix that fits.
+        distinct_decode_batch(3, 8),
+        long,
+        distinct_decode_batch(5, 4),
+    ];
+    let everything = |_: &CalibratedPlan| true;
+    let chosen = |plans: &[CalibratedPlan]| -> Vec<(u64, usize)> {
+        plans
+            .iter()
+            .map(|plan| (plan.batch.seq, plan.batch.rows.len()))
+            .collect()
+    };
+
+    let unbounded = calibration_batches(&batches, &pinned, &shape, page, usize::MAX, everything);
+    assert_eq!(chosen(&unbounded), vec![(2, 4), (3, 4), (5, 4)]);
+    assert_eq!(unbounded[0].batch, batches[0]);
+    assert!(is_verbatim_row_prefix(&unbounded[1].batch, &batches[2]));
+
+    // The calibrated batches stay within the replay token budget together: once the pinned
+    // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only.
+    let row_tokens = batches[0].rows[0].total_tokens();
+    let budget = 14 * row_tokens;
+    let bounded = calibration_batches(&batches, &pinned, &shape, page, budget, everything);
+    assert_eq!(chosen(&bounded), vec![(2, 4), (3, 4), (5, 2)]);
+    let replayed: usize = std::iter::once(&pinned)
+        .chain(&bounded)
+        .map(|plan| plan.batch.total_tokens())
+        .sum();
+    assert!(replayed <= budget);
+
+    // A batch whose buckets the ranks' activation memory does not hold stays out.
+    let small_steps_only = |plan: &CalibratedPlan| plan.all_buckets.iter().all(|b| b.rows <= 2);
+    let narrow = calibration_batches(
+        &batches,
+        &pinned,
+        &shape,
+        page,
+        usize::MAX,
+        small_steps_only,
+    );
+    assert_eq!(chosen(&narrow), vec![(2, 2), (3, 2), (5, 2)]);
+
+    // A session started with its pinned batch alone calibrates that batch only.
+    let only_pinned = calibration_batches(
+        &batches[1..2],
+        &pinned,
+        &shape,
+        page,
+        usize::MAX,
+        everything,
+    );
+    assert!(only_pinned.is_empty());
+}
+
+/// A published reference states the sample its calibration was measured on, and a later session
+/// of the epoch or a successor epoch reuses that calibration with its sample instead of measuring
+/// a smaller one.
+#[test]
+fn published_calibration_states_its_sample_and_is_reused_with_it() {
+    use super::published::{decode_published, encode_published};
+
+    let batch = distinct_decode_batch(11, 4);
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        format: "auto:BFloat16".into(),
+        batch_digest: batch_digest(&batch),
+        layout: "Model [text tp4 pp1 Local None]".into(),
+        weights_digest: [1; 32],
+        config_digest: [2; 32],
+        build_digest: [3; 32],
+        kernel_digest: [4; 32],
+        options_digest: [5; 32],
+    };
+    let outputs = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: 1,
+            chosen: vec![2],
+            logits: vec![0.5, 1.5, 4.0, 0.25],
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+        }],
+    };
+    let measured = CalibrationBaseline {
+        eps_nat_max: 0.0014,
+        eps_nat_mean: 0.00003,
+        rows: 320,
+        batches: 2,
+        bisections: 4,
+        non_finite_rows: 0,
+    };
+
+    let encoded = encode_published(&identity, &batch, &outputs, &measured).unwrap();
+    let published = decode_published(&encoded).unwrap().calibration;
+    assert_eq!(published, measured);
+
+    // A later session of the epoch takes the published calibration and replays nothing.
+    let (reused, ran) = resolve_publish_baseline(
+        CalibrationBaseline::default(),
+        Some(published),
+        || -> Result<CalibrationBaseline> { anyhow::bail!("the published calibration is reused") },
+    )
+    .unwrap();
+    assert!(!ran);
+    assert_eq!(reused, measured);
+
+    // A successor epoch, which replays the predecessor's pinned batch alone, keeps the
+    // predecessor's larger sample and noise beside its own.
+    let successor = CalibrationBaseline {
+        eps_nat_max: 0.0007,
+        eps_nat_mean: 0.00002,
+        rows: 160,
+        batches: 1,
+        bisections: 2,
+        non_finite_rows: 0,
+    };
+    let merged = merge_calibration_baselines([published, successor]);
+    assert_eq!(merged, measured);
+
+    // A reference published by a build that recorded no sample still yields its noise baseline.
+    #[derive(serde::Serialize)]
+    struct WithoutSample {
+        eps_nat_max: f64,
+        eps_nat_mean: f64,
+        rows: usize,
+        non_finite_rows: usize,
+    }
+    let earlier = service::msgpack::encode(&WithoutSample {
+        eps_nat_max: 0.0009,
+        eps_nat_mean: 0.00004,
+        rows: 80,
+        non_finite_rows: 0,
+    })
+    .unwrap();
+    let decoded: CalibrationBaseline = service::msgpack::decode(&earlier).unwrap();
+    assert_eq!(
+        decoded,
+        CalibrationBaseline {
+            eps_nat_max: 0.0009,
+            eps_nat_mean: 0.00004,
+            rows: 80,
+            batches: 0,
+            bisections: 0,
+            non_finite_rows: 0,
+        }
+    );
 }

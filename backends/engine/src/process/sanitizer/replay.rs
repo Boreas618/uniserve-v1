@@ -4,13 +4,19 @@
 //! strictly from real [`ReplayBatch`] records captured from serving traffic (filtered by the
 //! sanitizer's token budget and exact KV memory limit).
 //!
-//! For each selected real batch of `B` rows, [`CalibratedPlan::build`] constructs:
+//! For each real batch of `B` rows, [`CalibratedPlan::build`] constructs:
 //! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
 //!   [`FOLLOWUP_DECODE_STEPS`] (`D = 4`) teacher-forced follow-up decode steps.
-//! - **Matched-sample half-batch plans** (`B/2 + B/2` when `B >= 2`, or a `T/2 + T/2` real prefill
-//!   split when `B == 1` and the single real row has `T >= 2` tokens) executed on pinned Gen 0
-//!   `GoldenRef` to measure natural floating-point / MoE-routing JSD noise (`eps_nat_max`,
-//!   `eps_nat_mean`) with the exact same sample count as the candidate comparison.
+//! - **Matched-sample bisections** ([`Bisection`]) executed on pinned Gen 0 `GoldenRef` to measure
+//!   natural floating-point / MoE-routing JSD noise (`eps_nat_max`, `eps_nat_mean`): the batch's
+//!   rows re-executed as two half-batches, once with even rows against odd rows and once with the
+//!   first `B/2` rows against the rest when `B >= 2`, or a `T/2 + T/2` real prefill split when
+//!   `B == 1`. Every bisection scores each row of the batch once more.
+//!
+//! The pinned batch of a sanitizer session is the one [`select_fitting_batch`] chooses; the
+//! candidate comparison runs on it alone. Self-calibration also runs on the other real batches of
+//! the session that [`calibration_batches`] finds replayable in the memory the session already
+//! holds, so the natural noise is estimated from every such row of real traffic.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
@@ -366,7 +372,8 @@ pub(crate) struct ReplayPlan {
     /// Highest 1-based slot index addressed by this plan (`1..=slots`).
     pub(crate) slots: u32,
     /// Exact 1-based slot IDs active in this plan (`full_row + 1` for each row in the subset),
-    /// preserving every row's `PoisonPool` slot and page allocation between `full` and `halves`.
+    /// preserving every row's `PoisonPool` slot and page allocation between the full batch and the
+    /// halves of its bisections.
     pub(crate) active_slots: Vec<u32>,
     /// Pages required by each active slot (in `active_slots` order; for `full`, `pages[s - 1]`
     /// for slot `s`).
@@ -468,13 +475,13 @@ impl ReplayPlan {
 
         // Stage 1: Reconstruct prefix KV / recurrent state for each row.
         //
-        // Every row keeps its original `full` slot ID (`full_row + 1`) even inside `half_1` so
+        // Every row keeps its original `full` slot ID (`full_row + 1`) inside every half so
         // asymmetric row lengths always address their own `PoisonPool` blocks and page counts
         // (and inactive half slots stay filled with `0x7FC0_0000` NaN).
         //
         // For multi-row batches (`rows.len() >= 2`), pack rows into batched prefill steps so
-        // `golden_full` (`B` rows) and `golden_half_0` / `golden_half_1` (`B/2` rows) execute
-        // distinct batched prefills. In calibration halves (`split_prefill_halves == true`), also
+        // `golden_full` (`B` rows) and the halves of a bisection (`B/2` rows) execute distinct
+        // batched prefills. In calibration halves (`split_prefill_halves == true`), also
         // split each row's real prefix/prefill tokens at `T / 2` across two batched passes so
         // real chunked-prefill GEMM / GDN / attention variance is measured even when both `B` and
         // `B/2` fall inside `m`-invariant small-batch decode kernels (`1 <= m <= 8`).
@@ -681,24 +688,60 @@ impl ReplayPlan {
     }
 }
 
-/// Paired full-batch and matched-sample half-batch plans for one real [`ReplayBatch`].
+/// How one [`Bisection`] divides a real batch between its matched-sample half-batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BisectionKind {
+    /// Rows at even indices (`[0, 2, 4, ...]`) against rows at odd indices (`[1, 3, 5, ...]`).
+    Interleaved,
+    /// The first `B / 2` rows against the remaining rows.
+    Contiguous,
+    /// The single row of a one-row batch, re-fed in two prefill passes split at `T / 2` tokens.
+    Tokens,
+}
+
+impl BisectionKind {
+    /// Progress and log phase of half-batch `half` of a bisection of this kind.
+    pub(crate) fn phase(self, half: usize) -> &'static str {
+        match (self, half) {
+            (Self::Interleaved, 0) => "golden_interleaved_half_0",
+            (Self::Interleaved, _) => "golden_interleaved_half_1",
+            (Self::Contiguous, 0) => "golden_contiguous_half_0",
+            (Self::Contiguous, _) => "golden_contiguous_half_1",
+            (Self::Tokens, _) => "golden_token_halves",
+        }
+    }
+}
+
+/// One division of a real batch into matched-sample half-batches re-executed on `GoldenRef`.
+///
+/// Its halves together replay every row of the batch exactly once, so one bisection scores as
+/// many logits rows as the full batch does.
+#[derive(Clone, Debug)]
+pub(crate) struct Bisection {
+    pub(crate) kind: BisectionKind,
+    /// Two row subsets for a row bisection; one plan for [`BisectionKind::Tokens`].
+    pub(crate) halves: Vec<ReplayPlan>,
+}
+
+/// The full-batch plan of one real [`ReplayBatch`] and its matched-sample bisections.
 #[derive(Clone, Debug)]
 pub(crate) struct CalibratedPlan {
-    /// Original real batch selected from `ReplayBuffer`.
+    /// The real batch from `ReplayBuffer` this plan replays.
     pub(crate) batch: ReplayBatch,
     /// Full `B`-row plan executed on `GoldenRef` and on `Candidate`.
     pub(crate) full: ReplayPlan,
     /// Matched-sample perturbation plans executed on `GoldenRef`:
-    /// - `[half_0, half_1]` (`rows[..B/2]` and `rows[B/2..]`) when `B >= 2`;
-    /// - `[split_0]` (`T/2 + T/2` prefill split) when `B == 1`.
-    pub(crate) halves: Vec<ReplayPlan>,
-    /// Union of all buckets across `full` and `halves`, so `step::ModelRunner` profiles every bucket
-    /// needed by both full and half-batch execution.
+    /// - [`BisectionKind::Interleaved`] and [`BisectionKind::Contiguous`] when `B >= 3`;
+    /// - [`BisectionKind::Interleaved`] alone when `B == 2`, whose two rows part one way only;
+    /// - [`BisectionKind::Tokens`] when `B == 1`.
+    pub(crate) bisections: Vec<Bisection>,
+    /// Union of all buckets across `full` and every half of `bisections`, so `step::ModelRunner`
+    /// profiles every bucket needed by both full and half-batch execution.
     pub(crate) all_buckets: Vec<Bucket>,
 }
 
 impl CalibratedPlan {
-    /// Builds the full-batch and matched-sample half-batch plans from one real `batch`.
+    /// Builds the full-batch plan and the matched-sample bisections of one real `batch`.
     pub(crate) fn build(batch: &ReplayBatch, shape: &ReplayShape, page: u32) -> Result<Self> {
         if batch.rows.is_empty() {
             bail!("cannot build a calibrated sanitizer plan from an empty ReplayBatch");
@@ -713,36 +756,45 @@ impl CalibratedPlan {
         let full_indices: Vec<usize> = (0..b).collect();
         let full = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, false)?;
 
-        // Interleave even/odd rows across the two matched-sample halves (`[0, 2, 4, ...]` and
-        // `[1, 3, 5, ...]`) and enable `T/2 + T/2` chunked-prefill splitting on both halves so
-        // `half_0` can never duplicate `full`'s first `chunk_size` prefill step and self-calibration
-        // exercises real chunked-prefill GEMM / attention / recurrent-state variance even when
-        // decode rows stay inside `m`-invariant small-batch kernels (`m <= 8`).
-        let halves = if b >= 2 {
-            let (even_rows, even_indices): (Vec<ReplayRow>, Vec<usize>) = batch
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| idx % 2 == 0)
-                .map(|(idx, row)| (row.clone(), idx))
-                .unzip();
-            let (odd_rows, odd_indices): (Vec<ReplayRow>, Vec<usize>) = batch
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| idx % 2 == 1)
-                .map(|(idx, row)| (row.clone(), idx))
-                .unzip();
-            let first = ReplayPlan::build_subset(&even_rows, &even_indices, shape, page, true)?;
-            let second = ReplayPlan::build_subset(&odd_rows, &odd_indices, shape, page, true)?;
-            vec![first, second]
+        // Every half enables `T/2 + T/2` chunked-prefill splitting so a half can never duplicate
+        // `full`'s first `chunk_size` prefill step and self-calibration exercises real
+        // chunked-prefill GEMM / attention / recurrent-state variance even when decode rows stay
+        // inside `m`-invariant small-batch kernels (`m <= 8`).
+        let half = |indices: &[usize]| -> Result<ReplayPlan> {
+            let rows: Vec<ReplayRow> = indices.iter().map(|&row| batch.rows[row].clone()).collect();
+            ReplayPlan::build_subset(&rows, indices, shape, page, true)
+        };
+        let bisect = |kind: BisectionKind, parts: &[Vec<usize>; 2]| -> Result<Bisection> {
+            Ok(Bisection {
+                kind,
+                halves: vec![half(&parts[0])?, half(&parts[1])?],
+            })
+        };
+
+        let bisections = if b >= 2 {
+            // The two divisions are complementary: interleaving changes every row's neighbours,
+            // while the contiguous division keeps neighbours together and changes which rows
+            // share a prefill chunk and a decode tile.
+            let interleaved: [Vec<usize>; 2] =
+                [(0..b).step_by(2).collect(), (1..b).step_by(2).collect()];
+            let contiguous: [Vec<usize>; 2] = [(0..b / 2).collect(), (b / 2..b).collect()];
+
+            let mut bisections = vec![bisect(BisectionKind::Interleaved, &interleaved)?];
+            // Two rows part one way only: both divisions are `[0]` against `[1]`, and replaying
+            // the same halves twice would count every row of them twice.
+            if contiguous != interleaved {
+                bisections.push(bisect(BisectionKind::Contiguous, &contiguous)?);
+            }
+            bisections
         } else {
-            let split = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, true)?;
-            vec![split]
+            vec![Bisection {
+                kind: BisectionKind::Tokens,
+                halves: vec![half(&full_indices)?],
+            }]
         };
 
         let mut all_buckets = full.buckets.clone();
-        for half in &halves {
+        for half in bisections.iter().flat_map(|bisection| &bisection.halves) {
             for bucket in &half.buckets {
                 if !all_buckets.contains(bucket) {
                     all_buckets.push(bucket.clone());
@@ -753,20 +805,22 @@ impl CalibratedPlan {
         Ok(Self {
             batch,
             full,
-            halves,
+            bisections,
             all_buckets,
         })
     }
 
-    /// Reassembles the scored logits rows produced by [`Self::halves`] into a single
-    /// [`SuiteOutputs`] aligned 1-to-1 with [`Self::full`]'s scored steps and row order `0..B`.
+    /// Reassembles the scored logits rows produced by the halves of `bisection` (one of
+    /// [`Self::bisections`]) into a single [`SuiteOutputs`] aligned 1-to-1 with [`Self::full`]'s
+    /// scored steps and row order `0..B`.
     ///
     /// Returns `None` if any half output is missing or mismatched in row count.
-    pub(crate) fn reassemble_halves(
+    pub(crate) fn reassemble(
         &self,
+        bisection: &Bisection,
         half_outputs: &[Option<SuiteOutputs>],
     ) -> Option<SuiteOutputs> {
-        if half_outputs.len() != self.halves.len() {
+        if half_outputs.len() != bisection.halves.len() {
             return None;
         }
         let unwrapped: Vec<&SuiteOutputs> = half_outputs
@@ -774,9 +828,9 @@ impl CalibratedPlan {
             .map(Option::as_ref)
             .collect::<Option<Vec<_>>>()?;
 
-        // Single-row case: 1-to-1 scored steps directly from `halves[0]`.
-        if self.batch.rows.len() == 1 {
-            let split_plan = &self.halves[0];
+        // Token bisection of a single row: 1-to-1 scored steps directly from its one plan.
+        if bisection.kind == BisectionKind::Tokens {
+            let split_plan = &bisection.halves[0];
             let split_out = unwrapped[0];
             let full_scored_count = self.full.scored_step_count();
             let split_scored: Vec<&StepOutputs> = split_plan
@@ -802,10 +856,10 @@ impl CalibratedPlan {
             return Some(SuiteOutputs { steps: assembled });
         }
 
-        // Multi-row case (`B >= 2`): each scored step of `full` receives rows from `half_0`
-        // (even rows) and `half_1` (odd rows), placed at the exact row positions matching `full`'s
-        // `logical_rows` and exact per-slot `futures`/`lengths` matching `step.columns.slots` (so
-        // speculative accepted-length divergence filtering matches the `B == 1` path).
+        // Row bisection (`B >= 2`): each scored step of `full` receives its rows from the two
+        // halves, placed at the exact row positions matching `full`'s `logical_rows` and exact
+        // per-slot `futures`/`lengths` matching `step.columns.slots` (so speculative
+        // accepted-length divergence filtering matches the `B == 1` path).
         let mut assembled = Vec::with_capacity(self.full.steps.len());
 
         // Collect all scored rows and per-slot speculative state from each half, grouped into:
@@ -818,7 +872,7 @@ impl CalibratedPlan {
         let mut decode_futures_by_ordinal: Vec<BTreeMap<usize, Vec<u32>>> = Vec::new();
         let mut decode_lengths_by_ordinal: Vec<BTreeMap<usize, u32>> = Vec::new();
 
-        for (half_plan, half_out) in self.halves.iter().zip(&unwrapped) {
+        for (half_plan, half_out) in bisection.halves.iter().zip(&unwrapped) {
             if half_plan.steps.len() != half_out.steps.len() {
                 return None;
             }
@@ -1095,15 +1149,57 @@ pub(crate) fn is_verbatim_row_prefix(narrowed: &ReplayBatch, full: &ReplayBatch)
         && narrowed.rows == full.rows[..narrowed.rows.len()]
 }
 
-/// Computes the union of buckets and maximum slot count across all candidate batches, halved row
-/// counts, and prefix-trimmed variants that [`select_fitting_batch`] can emit, so `load_ranks`
+/// The rows of `batch` a replay plan can be built from under `shape`: text-only rows whose
+/// captured length leaves room for the follow-up decode steps and whose tokens the model's
+/// vocabulary holds (every token when `shape.vocabulary` is not yet known).
+fn replayable_rows(batch: &ReplayBatch, shape: &ReplayShape) -> Vec<ReplayRow> {
+    let max_captured = shape.max_captured_row_len() as usize;
+    batch
+        .rows
+        .iter()
+        .filter(|row| !row.has_multimodal)
+        .filter(|row| captured_len(row) > 0 && captured_len(row) <= max_captured)
+        .filter(|row| {
+            shape.vocabulary == 0
+                || row
+                    .prefix_tokens
+                    .iter()
+                    .chain(&row.step_tokens)
+                    .chain(&row.followup_tokens)
+                    .all(|&token| token < shape.vocabulary)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every form the replayable `rows` of one real batch may be narrowed to, widest first: at each
+/// row count of [`shrink_row_counts`] the verbatim row prefix, then that prefix with its rows
+/// trimmed to each cap of [`shrink_prefix_caps`]. Each form consists of real tokens only.
+fn narrowed_forms(
+    rows: &[ReplayRow],
+    max_rows: usize,
+    page: u32,
+) -> impl Iterator<Item = Vec<ReplayRow>> + '_ {
+    shrink_row_counts(rows.len().min(max_rows))
+        .into_iter()
+        .flat_map(move |count| {
+            let slice = &rows[..count];
+            let max_len = slice.iter().map(row_trimmable_len).max().unwrap_or(0);
+            let trimmed = shrink_prefix_caps(max_len, page)
+                .into_iter()
+                .map(move |cap| trim_rows_to_cap(slice, cap));
+            std::iter::once(slice.to_vec()).chain(trimmed)
+        })
+}
+
+/// Computes the union of buckets and maximum slot count across every form ([`narrowed_forms`]) of
+/// every batch that [`select_fitting_batch`] or [`calibration_batches`] can emit, so `load_ranks`
 /// profiles every bucket `CalibratedPlan::build` may subsequently run.
 pub(crate) fn candidate_buckets(
     batches: &[ReplayBatch],
     shape: &ReplayShape,
     page: u32,
 ) -> Result<(Vec<Bucket>, u32)> {
-    let max_captured = shape.max_captured_row_len() as usize;
     let max_decode_rows = shape.decode_rows.max(1) as usize;
     let mut buckets = Vec::new();
     let mut max_slots = 1_u32;
@@ -1120,33 +1216,81 @@ pub(crate) fn candidate_buckets(
     };
 
     for batch in batches {
-        let valid_rows: Vec<ReplayRow> = batch
-            .rows
-            .iter()
-            .filter(|row| !row.has_multimodal)
-            .filter(|row| captured_len(row) > 0 && captured_len(row) <= max_captured)
-            .cloned()
-            .collect();
-        let upper = valid_rows.len().min(max_decode_rows);
-        for k in shrink_row_counts(upper) {
-            let slice = &valid_rows[..k];
+        let valid_rows = replayable_rows(batch, shape);
+        for rows in narrowed_forms(&valid_rows, max_decode_rows, page) {
             record_plan(&ReplayBatch {
                 seq: batch.seq,
-                rows: slice.to_vec(),
+                rows,
             })?;
-            let max_len = slice.iter().map(row_trimmable_len).max().unwrap_or(0);
-            for cap in shrink_prefix_caps(max_len, page) {
-                record_plan(&ReplayBatch {
-                    seq: batch.seq,
-                    rows: trim_rows_to_cap(slice, cap),
-                })?;
-            }
         }
     }
     if buckets.is_empty() {
         bail!("no valid real ReplayBatch rows available to profile sanitizer buckets");
     }
     Ok((buckets, max_slots))
+}
+
+/// Whether ranks opened for `pinned` already hold the request slots and `PoisonPool` pages that
+/// `other` replays in. Every row of a full-batch plan keeps the slot of its row index, so each
+/// slot of `other` must exist in `pinned` with at least as many pages.
+fn slots_cover(pinned: &ReplayPlan, other: &ReplayPlan) -> bool {
+    other.pages.len() <= pinned.pages.len()
+        && other
+            .pages
+            .iter()
+            .zip(&pinned.pages)
+            .all(|(needed, held)| needed <= held)
+}
+
+/// Plans of the real batches that self-calibration replays beside the pinned batch.
+///
+/// The session's ranks are sized for `pinned` alone and stay as they are: their slots, `PoisonPool`
+/// page tables and activation regions are not enlarged for calibration. Every other batch of
+/// `batches` therefore joins in its widest form of [`narrowed_forms`] that
+/// - keeps the calibrated batches together within `max_replay_tokens`
+///   (`sanitizer_config.replay_tokens`),
+/// - replays inside the slots and pages of `pinned` ([`slots_cover`]), and
+/// - `activations_cover`, the caller's exact check that the ranks' activation memory sized for
+///   `pinned.all_buckets` serves the form's buckets.
+///
+/// A batch none of whose forms qualifies is left out. Batches keep the order of `batches`.
+pub(crate) fn calibration_batches(
+    batches: &[ReplayBatch],
+    pinned: &CalibratedPlan,
+    shape: &ReplayShape,
+    page: u32,
+    max_replay_tokens: usize,
+    activations_cover: impl Fn(&CalibratedPlan) -> bool,
+) -> Vec<CalibratedPlan> {
+    let max_decode_rows = shape.decode_rows.max(1) as usize;
+    let mut tokens = pinned.batch.total_tokens();
+    let mut plans = Vec::new();
+
+    for batch in batches {
+        // The pinned batch is a form of the batch of its own sequence number.
+        if batch.seq == pinned.batch.seq {
+            continue;
+        }
+        let left = max_replay_tokens.saturating_sub(tokens);
+        let valid_rows = replayable_rows(batch, shape);
+        let widest = narrowed_forms(&valid_rows, max_decode_rows, page).find_map(|rows| {
+            let form = ReplayBatch {
+                seq: batch.seq,
+                rows,
+            };
+            if form.total_tokens() > left {
+                return None;
+            }
+            let plan = CalibratedPlan::build(&form, shape, page).ok()?;
+            (slots_cover(&pinned.full, &plan.full) && activations_cover(&plan)).then_some(plan)
+        });
+
+        if let Some(plan) = widest {
+            tokens += plan.batch.total_tokens();
+            plans.push(plan);
+        }
+    }
+    plans
 }
 
 /// Selects the best real batch from `batches` that fits strictly inside `max_replay_tokens`,
@@ -1189,7 +1333,6 @@ where
         prefer_verbatim,
     } = limits;
     let page = layout.positions.max(1);
-    let max_captured = shape.max_captured_row_len() as usize;
     let max_decode_rows = shape.decode_rows.max(1) as usize;
 
     let fitting_bytes = |seq: u64, rows: &[ReplayRow]| -> Option<u64> {
@@ -1255,22 +1398,7 @@ where
     let mut fallback_single: Option<(ReplayBatch, bool, u64)> = None;
 
     for batch in batches {
-        let valid_rows: Vec<ReplayRow> = batch
-            .rows
-            .iter()
-            .filter(|row| !row.has_multimodal)
-            .filter(|row| captured_len(row) > 0 && captured_len(row) <= max_captured)
-            .filter(|row| {
-                shape.vocabulary == 0
-                    || row
-                        .prefix_tokens
-                        .iter()
-                        .chain(&row.step_tokens)
-                        .chain(&row.followup_tokens)
-                        .all(|&tok| tok < shape.vocabulary)
-            })
-            .cloned()
-            .collect();
+        let valid_rows = replayable_rows(batch, shape);
         if valid_rows.is_empty() {
             continue;
         }
