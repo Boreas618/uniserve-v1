@@ -10,6 +10,7 @@ use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media};
 use hlse::processor::{
     ChatOptions, Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video,
+    methods as processor_methods,
 };
 use hlse::request::Media as Record;
 use registry::{Access, Budget, Extent, Handle, Handles, HostObject, Module, ObjectEntry, Term};
@@ -19,23 +20,6 @@ use service::lock;
 
 use super::host::Files;
 use super::media::HostMedia;
-
-/// Interface names and method ordinals matching `sdk/hlse`.
-const PROCESSOR: &str = "Processor";
-const OPEN: u32 = 0;
-const RENDER: u32 = 1;
-const PARSE: u32 = 2;
-const MUX: u32 = 3;
-const PROCESS: u32 = 4;
-const CAPABILITIES: u32 = 5;
-const DUMMY_REQUESTS: u32 = 6;
-const DELIMITERS: u32 = 7;
-
-/// Method ordinals of `Checkpoint` served by a processor's checkpoint handle (`sdk/hlse`).
-const FILE: u32 = 0;
-const CHAT: u32 = 8;
-const TOKEN_ID: u32 = 9;
-const ENCODE: u32 = 10;
 
 /// The modules of a generation, as a request's session names the processor it was rendered by:
 /// the directory and digest of the built-in packages and of the deployment's package
@@ -276,7 +260,8 @@ impl Processors {
         modules: &Modules,
         messages: &Messages,
     ) -> Result<Result<Prompt, Refusal>, String> {
-        self.pool(modules)?.call(RENDER, messages)
+        self.pool(modules)?
+            .call(processor_methods::RENDER, messages)
     }
 
     /// `completion` parsed by the processor `modules` register: the message it states, as
@@ -296,7 +281,7 @@ impl Processors {
                 None => return Err(error),
             },
         };
-        pool.call(PARSE, completion)
+        pool.call(processor_methods::PARSE, completion)
     }
 
     /// The media request `video` lowered by the processor `modules` register under what the
@@ -308,13 +293,14 @@ impl Processors {
         video: &Video,
         served: &Served,
     ) -> Result<Result<Record, Refusal>, String> {
-        self.pool(modules)?.call(PROCESS, &(video, served))
+        self.pool(modules)?
+            .call(processor_methods::PROCESS, &(video, served))
     }
 
     /// How the processor `modules` register writes `decoded`, a media request's frames and
     /// soundtrack once its last call ran, into its container (`Processor::mux`).
     pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Muxing, String> {
-        self.pool(modules)?.call(MUX, decoded)
+        self.pool(modules)?.call(processor_methods::MUX, decoded)
     }
 
     /// What the model generates for the deployment `served`, as the processor `modules` register
@@ -323,7 +309,7 @@ impl Processors {
     pub(crate) fn capabilities(&self, modules: &Modules, served: &Served) -> Option<Vec<u8>> {
         self.pool(modules)
             .ok()?
-            .call::<_, Vec<u8>>(CAPABILITIES, served)
+            .call::<_, Vec<u8>>(processor_methods::CAPABILITIES, served)
             .ok()
     }
 
@@ -350,12 +336,16 @@ impl Processors {
             return Ok(Arc::clone(kept));
         }
 
-        let declared: Vec<String> = match pool.outcome(DELIMITERS, &())? {
+        let declared: Vec<String> = match pool.outcome(processor_methods::DELIMITERS, &())? {
             Ok(declared) => declared,
             // Modules built before `Processor::delimiters` existed refuse the unknown method id;
             // propagate all other application errors and faults.
             Err(registry::Error::Call(message))
-                if message.contains(&format!("{PROCESSOR} declares no method {DELIMITERS}")) =>
+                if message.contains(&format!(
+                    "{} declares no method {}",
+                    processor_methods::NAME,
+                    processor_methods::DELIMITERS
+                )) =>
             {
                 Vec::new()
             }
@@ -381,7 +371,8 @@ impl Processors {
         modules: &Modules,
         served: &Served,
     ) -> Result<Vec<hlse::request::Media>, String> {
-        self.pool(modules)?.call(DUMMY_REQUESTS, served)
+        self.pool(modules)?
+            .call(processor_methods::DUMMY_REQUESTS, served)
     }
 
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly
@@ -391,12 +382,17 @@ impl Processors {
             return Ok(());
         };
         let mut registry = pool.build_registry()?;
-        if !registry.resolves(PROCESSOR, &pool.architecture) {
+        if !registry.resolves(processor_methods::NAME, &pool.architecture) {
             return Ok(());
         }
         let checkpoint = lend_checkpoint(&mut registry, &pool.architecture)?;
         let _: u64 = registry
-            .call(PROCESSOR, &pool.architecture, OPEN, &checkpoint)
+            .call(
+                processor_methods::NAME,
+                &pool.architecture,
+                processor_methods::OPEN,
+                &checkpoint,
+            )
             .map_err(|error| format!("opening the processor of {}: {error}", pool.architecture))?;
         registry.end_call();
         Ok(())
@@ -554,7 +550,7 @@ impl Pool {
         };
 
         let called = instance.registry.call(
-            PROCESSOR,
+            processor_methods::NAME,
             &self.architecture,
             method,
             &(instance.processor, arguments),
@@ -615,7 +611,7 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut registry = self.build_registry()?;
-        if !registry.resolves(PROCESSOR, &self.architecture) {
+        if !registry.resolves(processor_methods::NAME, &self.architecture) {
             return Err(format!(
                 "no processor is registered for {}",
                 self.architecture
@@ -624,7 +620,12 @@ impl Pool {
 
         let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
         let processor: u64 = registry
-            .call(PROCESSOR, &self.architecture, OPEN, &checkpoint)
+            .call(
+                processor_methods::NAME,
+                &self.architecture,
+                processor_methods::OPEN,
+                &checkpoint,
+            )
             .map_err(|error| format!("opening the processor of {}: {error}", self.architecture))?;
         registry.end_call();
         Ok(Instance {
@@ -674,7 +675,7 @@ impl Vocabulary {
 /// that opens it (`Processor::open`); it ends with that call's lending (`Registry::end_call`).
 fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle, String> {
     registry
-        .objects_for(PROCESSOR, architecture)
+        .objects_for(processor_methods::NAME, architecture)
         .lend_payload(
             <dyn Checkpoint as Interface>::NAME,
             (),
@@ -713,19 +714,19 @@ impl HostObject for FileBackend {
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            FILE => {
+            <dyn Checkpoint>::FILE => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.files.read(name))
             }
-            CHAT => reply::<ChatOptions>(Ok(self.chat.as_ref().clone())),
-            TOKEN_ID => {
+            <dyn Checkpoint>::CHAT => reply::<ChatOptions>(Ok(self.chat.as_ref().clone())),
+            <dyn Checkpoint>::TOKEN_ID => {
                 let (token,): (&str,) = decode_borrowed(input)?;
                 reply::<Option<u32>>(Ok(self
                     .vocabulary
                     .as_ref()
                     .and_then(|vocab| vocab.token_id(token))))
             }
-            ENCODE => {
+            <dyn Checkpoint>::ENCODE => {
                 let (text,): (&str,) = decode_borrowed(input)?;
                 match &self.vocabulary {
                     Some(vocab) => reply(vocab.encode(text)),

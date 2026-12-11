@@ -55,24 +55,30 @@ pub trait Runner {
     fn run(&mut self, batch: &mut Batch<'_>) -> Result<()>;
 }
 
+crate::interface::define_interface_methods! {
+    /// Wire interface name and compile-time method ordinals for [`Runner`].
+    pub mod methods {
+        name = "Runner";
+        BUCKETS => "buckets" (Access::Read),
+        WARM_UP => "warm_up" (Access::Write),
+        RUN => "run" (Access::Write),
+    }
+}
+
 impl Interface for dyn Runner {
-    const NAME: &'static str = "Runner";
-    const METHODS: &'static [&'static str] = &["buckets", "warm_up", "run"];
-    const ACCESS: &'static [crate::interface::Access] = &[
-        crate::interface::Access::Read,
-        crate::interface::Access::Write,
-        crate::interface::Access::Write,
-    ];
+    const NAME: &'static str = methods::NAME;
+    const METHODS: &'static [&'static str] = methods::METHODS;
+    const ACCESS: &'static [crate::interface::Access] = methods::ACCESS;
 
     fn dispatch(runner: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
-            0 => {
+            methods::BUCKETS => {
                 let (functions, limits): (Vec<String>, Budget) = abi::decode(input)?;
                 let refs: Vec<&str> = functions.iter().map(String::as_str).collect();
                 output(&runner.buckets(&refs, &limits))
             }
 
-            1 => {
+            methods::WARM_UP => {
                 let prepared: Vec<Bucket> = abi::decode(input)?;
                 output(&runner.warm_up(&prepared)?)
             }
@@ -80,7 +86,7 @@ impl Interface for dyn Runner {
             // run(forward, batch, [ids, parents, positions, offsets, logits, draws, sampling,
             // following, draft, draft_rows], requests): the step's function and tokens, and the
             // batch's inputs lent for the call.
-            2 => {
+            methods::RUN => {
                 type Lent = (Forward, u32, crate::model::BatchHandles, Vec<Request>);
                 let (forward, id, inputs, requests): Lent = abi::decode(input)?;
                 let [

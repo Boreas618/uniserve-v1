@@ -622,8 +622,6 @@ impl Slot {
 
 pub(super) type BridgedArguments = (Vec<Argument>, Vec<(u32, u32, bool)>);
 
-pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
-
 /// Context lending table shared by [`Runtime`] and [`Meta`] so both enforce identical access rights.
 pub(crate) struct Lending<const N: usize> {
     access: [Access; N],

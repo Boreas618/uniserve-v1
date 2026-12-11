@@ -48,30 +48,16 @@ pub trait Architecture {
 }
 
 impl Interface for dyn Architecture {
-    const NAME: &'static str = "Model";
-    const METHODS: &'static [&'static str] = &[
-        "open",
-        "contexts",
-        "next",
-        "forward",
-        "compute_logits",
-        "blocks",
-        "workspace",
-    ];
-    const ACCESS: &'static [interface::Access] = &[
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-    ];
+    const NAME: &'static str = crate::model::methods::NAME;
+    const METHODS: &'static [&'static str] = crate::model::methods::METHODS;
+    const ACCESS: &'static [interface::Access] = crate::model::methods::ACCESS;
 
     fn dispatch(architecture: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        use crate::model::methods;
+
         match method {
             // open(checkpoint, mesh) -> the opened model, which lives as long as the instance.
-            0 => {
+            methods::OPEN => {
                 let (checkpoint, mesh): (u32, DeviceMesh) = abi::decode(input)?;
                 let model = architecture.open(&Checkpoint { id: checkpoint }, &mesh)?;
 
@@ -79,7 +65,7 @@ impl Interface for dyn Architecture {
             }
 
             // contexts(model) -> the declaration of each context.
-            1 => {
+            methods::CONTEXTS => {
                 let model: u64 = abi::decode(input)?;
                 let contexts = architecture.contexts(model)?;
 
@@ -87,7 +73,7 @@ impl Interface for dyn Architecture {
             }
 
             // next(model, request) -> the call, or none.
-            2 => {
+            methods::NEXT => {
                 let (model, request): (u64, Request) = abi::decode(input)?;
 
                 output(&architecture.next(model, &request))
@@ -96,7 +82,7 @@ impl Interface for dyn Architecture {
             // forward(model, function, batch, [ids, parents, positions, offsets, logits, draws,
             // sampling, following, draft, draft_rows], contexts, requests, workspace) -> the
             // outputs, whose tensors the base holds from here on.
-            3 => {
+            methods::FORWARD => {
                 type Lent = (
                     u64,
                     String,
@@ -171,7 +157,7 @@ impl Interface for dyn Architecture {
             }
 
             // compute_logits(model, hidden) -> the logits, which the base holds from here on.
-            4 => {
+            methods::COMPUTE_LOGITS => {
                 let (model, hidden): (u64, u32) = abi::decode(input)?;
                 let hidden = Tensor::from_handle(hidden);
                 let logits = architecture.compute_logits(model, &hidden)?;
@@ -182,14 +168,14 @@ impl Interface for dyn Architecture {
             }
 
             // blocks(checkpoint) -> the blocks of the model the checkpoint holds.
-            5 => {
+            methods::BLOCKS => {
                 let checkpoint: u32 = abi::decode(input)?;
 
                 output(&architecture.blocks(&Checkpoint { id: checkpoint })?)
             }
 
             // workspace(model, request) -> the buffers of the media request's calls.
-            6 => {
+            methods::WORKSPACE => {
                 let (model, request): (u64, Request) = abi::decode(input)?;
 
                 output(&architecture.workspace(model, &request)?)

@@ -489,7 +489,9 @@ fn a_view_outside_its_source_or_writing_what_it_reads_is_refused() {
 #[test]
 fn a_copy_into_a_declared_tensor_writes_storage_of_its_own_of_the_declared_shape() {
     let context = ops::Context::meta(None);
-    context.set_kernels(std::sync::Arc::new(crate::modules::kernels::generation(0)));
+    context.set_kernels(std::sync::Arc::new(
+        crate::modules::kernels::meta_generation(0),
+    ));
     let _context = context.enter();
     let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
 

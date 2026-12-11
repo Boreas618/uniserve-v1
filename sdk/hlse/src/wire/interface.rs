@@ -242,6 +242,48 @@ pub fn unknown(interface: &str, method: u32) -> Error {
     Error::new(format!("{interface} declares no method {method}"))
 }
 
+/// Declares the wire interface name, ordered method name table, receiver access table, and
+/// compile-time `u32` method ordinal constants of a manually dispatched [`Interface`] from a
+/// single ordered declaration list.
+///
+/// Both guest `Interface::dispatch` match arms and host-side `Registry::call` / `invoke` call
+/// sites read the same generated constants, making index drift between host and guest impossible.
+macro_rules! define_interface_methods {
+    (
+        $(#[$meta:meta])*
+        $vis:vis mod $mod_name:ident {
+            name = $iface_name:literal;
+            $(
+                $const_name:ident => $method_name:literal ($access:expr)
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis mod $mod_name {
+            use crate::interface::Access;
+
+            /// The interface's wire name registered in the module registry.
+            pub const NAME: &str = $iface_name;
+
+            /// The interface's methods in declaration order: method `i` is `METHODS[i]`.
+            pub const METHODS: &[&str] = &[$($method_name),+];
+
+            /// The receiver access right each method requires, matching [`METHODS`].
+            pub const ACCESS: &[Access] = &[$($access),+];
+
+            crate::interface::define_interface_methods!(@ordinals 0u32; $($const_name),+);
+        }
+    };
+    (@ordinals $idx:expr; $head:ident) => {
+        pub const $head: u32 = $idx;
+    };
+    (@ordinals $idx:expr; $head:ident, $($tail:ident),+) => {
+        pub const $head: u32 = $idx;
+        crate::interface::define_interface_methods!(@ordinals $idx + 1u32; $($tail),+);
+    };
+}
+pub(crate) use define_interface_methods;
+
 // ---------------------------------------------------------------------------------------------
 // Decision interfaces
 // ---------------------------------------------------------------------------------------------

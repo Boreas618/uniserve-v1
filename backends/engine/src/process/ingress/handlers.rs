@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use hlse::handler::{Output, Response};
+use hlse::handler::{Handler, Output, Response};
+use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media, Metrics};
 use hlse::request::{Action, Request};
 use proto::request::wire;
@@ -27,11 +28,7 @@ use registry::{Access, Budget, Error as RegistryError, Module, Registry};
 use crate::package::media::HostMedia;
 
 /// Interface name of byte-stream protocol handlers.
-const INTERFACE: &str = "Handler";
-
-/// Method indices of `#[interface] pub trait Handler` (`hlse::handler`).
-const ACCEPT: u32 = 0;
-const RESPOND: u32 = 1;
+const INTERFACE: &str = <dyn Handler as Interface>::NAME;
 
 /// Shared metadata served to wasm `Handler` packages via `Checkpoint` and `Metrics`.
 #[derive(Clone, Default)]
@@ -1462,7 +1459,8 @@ impl HandlerHost {
         key: &str,
         bytes: &[u8],
     ) -> registry::Result<Option<(usize, Request)>> {
-        self.registry.call(INTERFACE, key, ACCEPT, &(bytes,))
+        self.registry
+            .call(INTERFACE, key, <dyn Handler>::ACCEPT, &(bytes,))
     }
 
     fn call_respond(
@@ -1472,7 +1470,7 @@ impl HandlerHost {
         outputs: &[Output],
     ) -> registry::Result<Response> {
         self.registry
-            .call(INTERFACE, key, RESPOND, &(request, outputs))
+            .call(INTERFACE, key, <dyn Handler>::RESPOND, &(request, outputs))
     }
 }
 
