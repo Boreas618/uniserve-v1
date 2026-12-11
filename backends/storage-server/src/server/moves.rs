@@ -142,24 +142,32 @@ impl Server {
                     gpu_demands.push((origin, storage.size));
                 }
             }
-            let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
-            let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-            // `Request::Restore` is an unepoched daemon control-plane operation restoring weights
-            // (which may belong to an older epoch being woken or rolled back to), not an engine
-            // epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
-            let caller = super::reclaim::Caller::Deployment(dep_id);
-            if let Some(held) = self.admit_gpu_operation(
-                (id, request),
-                owner,
-                caller,
-                &per_gpu_bytes,
-                dequeued_from,
-                || super::reclaim::SuspendedOperation::Restore {
-                    deployment: deployment.to_owned(),
-                    epoch,
-                },
-            ) {
-                return Ok(held);
+            if !gpu_demands.is_empty() {
+                if self.transfers.awaiting_measurement() {
+                    return Ok(Handling::Wait);
+                }
+                if self.transfers.client.is_none() {
+                    return Err(super::transfers::unavailable());
+                }
+                let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
+                let owner = hlse_core::device_storage::WindowOwner::Proc(id);
+                // `Request::Restore` is an unepoched daemon control-plane operation restoring
+                // weights (which may belong to an older epoch being woken or rolled back to), not
+                // an engine epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
+                let caller = super::reclaim::Caller::Deployment(dep_id);
+                if let Some(held) = self.admit_gpu_operation(
+                    (id, request),
+                    owner,
+                    caller,
+                    &per_gpu_bytes,
+                    dequeued_from,
+                    || super::reclaim::SuspendedOperation::Restore {
+                        deployment: deployment.to_owned(),
+                        epoch,
+                    },
+                ) {
+                    return Ok(held);
+                }
             }
         }
         let tag = self.moves.next;

@@ -225,12 +225,8 @@ impl HostCalibration {
         }
     }
 
-    fn try_gpu_granularity(&self, gpu: [u8; 16]) -> Option<u64> {
+    fn gpu_granularity(&self, gpu: [u8; 16]) -> Option<u64> {
         self.granularities.get(&gpu).copied().filter(|&g| g > 0)
-    }
-
-    fn gpu_granularity(&self, gpu: [u8; 16]) -> u64 {
-        self.try_gpu_granularity(gpu).unwrap_or(1)
     }
 
     fn has_context_gpu(&self, gpu: [u8; 16]) -> bool {
@@ -675,10 +671,10 @@ impl Server {
     /// Exact CUDA VMM allocation granularity (`cuMemGetAllocationGranularity`) reported by the
     /// Transfer Server for `gpu` at startup. Fails explicitly instead of falling back to `1` when
     /// `gpu` has no reported startup granularity.
-    pub(super) fn try_gpu_granularity(&self, gpu: [u8; 16]) -> Result<u64, (ErrorKind, String)> {
+    pub(super) fn gpu_granularity(&self, gpu: [u8; 16]) -> Result<u64, (ErrorKind, String)> {
         self.transfers
             .calibration
-            .try_gpu_granularity(gpu)
+            .gpu_granularity(gpu)
             .ok_or_else(|| {
                 (
                     ErrorKind::Unavailable,
@@ -688,12 +684,6 @@ impl Server {
                     ),
                 )
             })
-    }
-
-    /// Exact CUDA VMM allocation granularity reported by the Transfer Server for `gpu` (retained
-    /// for callers outside this change scope).
-    pub(super) fn gpu_granularity(&self, gpu: [u8; 16]) -> u64 {
-        self.transfers.calibration.gpu_granularity(gpu)
     }
 
     /// The deployment of a head's or a worker's role.
@@ -844,6 +834,10 @@ impl Server {
                 }) {
                     self.time_task();
                 }
+                // Wake any `ReclaimQueue` waiters (`Allocate`, `AllocateBatch`, `Derive`,
+                // `Restore`) that stayed queued via `Handling::Wait` while awaiting Transfer
+                // Server startup measurement and GPU granularities.
+                self.on_any_gpu_space_freed();
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             Request::Copied {
