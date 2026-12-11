@@ -2316,7 +2316,7 @@ impl BufferPool {
         ensures
             final(self).inv(),
             held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
-            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
@@ -2324,9 +2324,13 @@ impl BufferPool {
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
-            final(self).workload.copies == old(self).workload.copies,
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
+                old(self).workload.copies.dom_spec().contains(t)
+                && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+            ),
             final(self).topology.sessions == old(self).topology.sessions,
-            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
             super::reclaim_frame(*old(self), *final(self)),
     {
         let placing = match self.placing_remove(set as u64) {
@@ -2463,9 +2467,176 @@ impl BufferPool {
             }
             Continuation::Task => {
                 // The task starts once the last of its page sets is placed, if it still copies.
+                // If an import's importing owner was already detached while waiting on the
+                // allocator, settle it cleanly instead of emitting a `StartTask` whose owner
+                // (and destination memory) no longer exist.
                 if self.workload.copies_find(task).is_some() && !self.waits_placing(task) {
-                    self.begin_span(task);
-                    self.outbox.started.push_back(task);
+                    if self.is_orphaned_import(task) {
+                        self.cancel_orphaned_import(task);
+                    } else {
+                        self.begin_span(task);
+                        self.outbox.started.push_back(task);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settles an import task whose importing owner was detached before the task started:
+    /// drops its copies (reclaiming all placed destination pages and read references), removes
+    /// its import/response/trace records, stops any cross-host follow stream, and emits a
+    /// terminal `Completion::Followed { done: true }` when `follow` was active.
+    #[verifier::spinoff_prover]
+    fn cancel_orphaned_import(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
+                old(self).workload.copies.dom_spec().contains(t)
+                && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+            ),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+            final(self).paging.placing == old(self).paging.placing,
+            forall|t: (QueueId, RequestId)|
+                t != task && (#[trigger] old(self).workload.copies.dom_spec().contains(t)) ==> (
+                    final(self).workload.copies.dom_spec().contains(t)
+                    && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+                ),
+    {
+        let client = task.0.0;
+        let ghost pre_gh = old(self)._ghost_held@;
+        let ghost pre_gp = old(self)._ghost_priv@;
+        let ghost pre_gc = old(self)._ghost_commit@;
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(pre_gh, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    pre_gh,
+                    pre_gp,
+                    pre_gc,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(pre_gh, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    pre_gh,
+                    pre_gp,
+                    pre_gc,
+                    b,
+                ));
+            };
+        }
+        if let Some(copies) = self.copies_remove(task) {
+            let mut rest = copies;
+            let ghost orig_copies = rest@;
+            super::util::vec_reverse(&mut rest);
+            proof {
+                super::lemma_copy_list_refs_reverse(orig_copies, rest@);
+                super::lemma_copy_list_write_refs_reverse(orig_copies, rest@);
+            }
+            while rest.len() > 0
+                invariant
+                    self.inv(),
+                    keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
+                    self.paging.placing == old(self).paging.placing,
+                    self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                    forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                        old(self).workload.copies.dom_spec().contains(t)
+                        && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+                    ),
+                    forall|t: (QueueId, RequestId)|
+                        t != task && (#[trigger] old(self).workload.copies.dom_spec().contains(t)) ==> (
+                            self.workload.copies.dom_spec().contains(t)
+                            && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+                        ),
+                    self._ghost_commit@ == pre_gc,
+                    forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(pre_gh, b),
+                    forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(pre_gh, b),
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                        == held_at(pre_gh, b) + copy_list_refs(rest@, b),
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
+                        == held_at(pre_gp, b) + copy_list_priv_write_refs(rest@, b),
+                decreases rest@.len(),
+            {
+                let ghost pre_rest = rest@;
+                if let Some(copy) = rest.pop() {
+                    proof {
+                        assert(pre_rest.drop_last() =~= rest@);
+                        assert(pre_rest.last() == copy);
+                        assert forall|b: BlockId|
+                            copy_list_refs(pre_rest, b)
+                                == copy_list_refs(rest@, b) + super::copy_refs(copy, b)
+                            && copy_list_priv_write_refs(pre_rest, b)
+                                == copy_list_priv_write_refs(rest@, b) + copy_priv_write_refs(copy, b)
+                            && copy_list_priv_write_refs(rest@, b) <= copy_list_refs(rest@, b)
+                        by {
+                            crate::collections::lemma_seq_sum_le(
+                                rest@,
+                                f_copy_priv_write_refs(b),
+                                f_copy_refs(b),
+                            );
+                        };
+                    }
+                    self.drop_copy(client, copy);
+                }
+            }
+        }
+        if let Some(imp) = self.imports_remove(task) {
+            let had_response = self.responses_remove(task).is_some();
+            let _ = self.traces_remove(task);
+            if imp.follow {
+                if self.follows_remove(task).is_some() && imp.lender.endpoint.is_some() {
+                    self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                        queue: task.0,
+                        request: task.1,
+                    });
+                }
+                if had_response {
+                    self.complete(
+                        task.0,
+                        task.1,
+                        Completion::Followed {
+                            blocks: Vec::new(),
+                            pages: Vec::new(),
+                            done: true,
+                        },
+                    );
                 }
             }
         }
@@ -2530,7 +2701,7 @@ impl BufferPool {
     }
 
     /// Whether a page set of task `task` is still to be placed.
-    fn waits_placing(&self, task: (QueueId, RequestId)) -> bool
+    pub(crate) fn waits_placing(&self, task: (QueueId, RequestId)) -> bool
         requires
             self.inv(),
     {

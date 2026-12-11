@@ -7654,3 +7654,402 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
         "Shortage with rollback_pages yielding zero net room gain must park shortage_wait = true"
     );
 }
+
+/// Regression for `#2261` Defect 4b (`running=18, waiting=46, 0 tok/s` on W4 `DP4->TP4` and
+/// `running=1, waiting=63, 0 tok/s` on W8 `DEP4->TP4`): when `import_short` triggers
+/// `abandon_followers_on_group` while both an active follower (`follow_active == true`) and a
+/// finished follower (`follow_active == false`) exist on that group and their continuations are
+/// waiting, detaching followers must never re-entrantly admit a continuation that adopts a later
+/// victim's `OwnerId` and then strip that live `ImportPhase::Handoff` entry (dropping its
+/// `hlse_core::serving::Import` token and detaching its live owner). Also verifies that ready
+/// continuations are not head-of-line blocked by a single lagging active follow and that
+/// `abandon_follower`/`release_holder` cannot remove or detach a live `ImportPhase::Handoff` entry.
+#[test]
+fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admissions() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(16, 16);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    // Ensure group 0 has ample mapped slots so `abandon_followers_on_group` -> `admit()` has room
+    // to immediately admit waiting continuations on the same step without waiting for `Detach`
+    // completions (matching production 64+ slot deployments).
+    sched.groups[0].mapped_slots = 16;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+    let root = sched.lend_root(0);
+
+    // Pre-copy three predecessor owners on session 3: owners 10, 20, and 40 (each 2 blocks = 32 tok).
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("Precopy Owners request");
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: vec![
+                (3, OwnerId(10), 0, 0, 2),
+                (3, OwnerId(20), 0, 0, 2),
+                (3, OwnerId(40), 0, 0, 2),
+            ],
+        },
+    );
+    sched.step();
+
+    let mut holder_10 = None;
+    let mut holder_20 = None;
+    let mut holder_40 = None;
+    let mut follow_10 = None;
+    let mut follow_20 = None;
+    let mut follow_40 = None;
+    let mut next_slot = 1u32;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                next_slot += 1;
+            }
+            Request::Import {
+                owner,
+                lender,
+                follow: true,
+                ..
+            } => {
+                if lender.owner == OwnerId(10) {
+                    holder_10 = Some(owner);
+                    follow_10 = Some(id);
+                } else if lender.owner == OwnerId(20) {
+                    holder_20 = Some(owner);
+                    follow_20 = Some(id);
+                } else if lender.owner == OwnerId(40) {
+                    holder_40 = Some(owner);
+                    follow_40 = Some(id);
+                }
+            }
+            other => panic!("unexpected precopy request: {other:?}"),
+        }
+    }
+    let holder_10 = holder_10.expect("holder for owner 10");
+    let holder_20 = holder_20.expect("holder for owner 20");
+    let holder_40 = holder_40.expect("holder for owner 40");
+    let follow_10 = follow_10.expect("follow for owner 10");
+    let follow_20 = follow_20.expect("follow for owner 20");
+    let follow_40 = follow_40.expect("follow for owner 40");
+
+    // All three followers catch up: owners 10 and 40 stay `follow_active = true` (`done: false`),
+    // while owner 20 finishes following (`done: true` -> `follow_active = false`, holding 2 blocks).
+    push_completion(
+        &mut pool,
+        follow_10,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: false,
+        },
+    );
+    push_completion(
+        &mut pool,
+        follow_20,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 2 * PAGE,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: 3 * PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: true,
+        },
+    );
+    push_completion(
+        &mut pool,
+        follow_40,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 4 * PAGE,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: 5 * PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: false,
+        },
+    );
+    sched.step();
+    rx.try_recv().expect("Precopy caught up");
+    assert!(sched.handoff.imports[&holder_10].is_follow_active());
+    assert!(!sched.handoff.imports[&holder_20].is_follow_active());
+    assert!(sched.handoff.imports[&holder_40].is_follow_active());
+
+    // First arrive an already-in-flight continuation for owner 30 (no follower) so
+    // `has_pending_imports()` is true and we can trigger `import_short` on it.
+    let make_gen = |req_id: u64, prompt_tok: u32, lender_owner: Option<u64>| {
+        let req = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(req_id),
+            trace: 0,
+            prompt_token_ids: vec![prompt_tok; 41],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 4,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: lender_owner.map(|owner| proto::request::Lend {
+                endpoint: None,
+                session: 3,
+                owner,
+                tokens: 40,
+                stored: 0,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+        };
+        Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        )
+    };
+    sched.apply(make_gen(1, 1, Some(30)));
+    let mut import_1_id = None;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                    next_slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    import_1_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if import_1_id.is_some() {
+            break;
+        }
+    }
+    let import_1_id = import_1_id.expect("continuation 1 handoff import submitted");
+
+    // Arrive continuation 2 (lender 10, active follow) FIRST, then continuation 3 (lender 20,
+    // finished follow), plus a fresh non-continuation request 4.
+    sched.apply(make_gen(2, 2, Some(10)));
+    sched.apply(make_gen(3, 3, Some(20)));
+    sched.apply(make_gen(4, 9, None));
+    let mut import_3_id = None;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                    next_slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import {
+                    owner,
+                    follow: false,
+                    ..
+                } if owner == holder_20 => {
+                    import_3_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if import_3_id.is_some() {
+            break;
+        }
+    }
+
+    // Non-HOL check: continuation 3 (whose follow already ended) must have adopted `holder_20`
+    // immediately without waiting behind continuation 2's active follow, while fresh request 4
+    // remains waiting because handoff imports are pending.
+    assert!(
+        matches!(
+            sched.handoff.imports.get(&holder_20).map(|e| &e.phase),
+            Some(crate::scheduler::handoff::ImportPhase::Handoff { .. })
+        ),
+        "continuation 3 must adopt finished holder_20 immediately without HOL blocking behind continuation 2"
+    );
+    assert!(
+        sched
+            .requests
+            .waiting
+            .contains(&proto::request::RequestId(2)),
+        "continuation 2 waits until active follow holder_10 closes or is abandoned"
+    );
+    assert!(
+        sched
+            .requests
+            .waiting
+            .contains(&proto::request::RequestId(4)),
+        "fresh non-continuation request 4 must wait while handoff imports are pending"
+    );
+
+    // Public phase-guard check: `Message::CancelFollow` for lender 20 (whose follower `holder_20`
+    // was already adopted into `ImportPhase::Handoff`) must be a strict no-op on live `Handoff`
+    // entries (never removing them or detaching their live owner).
+    sched.apply(Message::CancelFollow {
+        endpoint: None,
+        session: 3,
+        owner: OwnerId(20),
+    });
+    sched.step();
+    assert!(
+        matches!(
+            sched.handoff.imports.get(&holder_20).map(|e| &e.phase),
+            Some(crate::scheduler::handoff::ImportPhase::Handoff { .. })
+        ),
+        "CancelFollow must never remove an adopted Handoff entry"
+    );
+    assert!(
+        !drain_requests(&mut pool)
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Detach { owner, .. } if *owner == holder_20)),
+        "CancelFollow must never Detach an adopted Handoff owner"
+    );
+
+    // Arrive continuation 5 (lender 40) while `holder_40` is still active so req 5 sits in
+    // `waiting`, then flip `holder_40` to `follow_active = false` right before
+    // `Completion::Shortage` runs `abandon_followers_on_group(0)` with BOTH `holder_10` and
+    // `holder_40` in `victims`.
+    sched.apply(make_gen(5, 5, Some(40)));
+    sched.step();
+    assert!(
+        sched
+            .requests
+            .waiting
+            .contains(&proto::request::RequestId(5)),
+        "continuation 5 waits while holder_40 is active"
+    );
+    if let Some(crate::scheduler::handoff::ImportPhase::Following { follow_active, .. }) = sched
+        .handoff
+        .imports
+        .get_mut(&holder_40)
+        .map(|e| &mut e.phase)
+    {
+        *follow_active = false;
+    }
+
+    // Trigger `Completion::Shortage` on continuation 1 -> invokes `abandon_followers_on_group(0)`
+    // with BOTH `holder_10` (`follow_active = true`) and `holder_40` (`follow_active = false`)
+    // in `victims`. Every follower must be detached BEFORE `admit()` admits continuations 2 and 5.
+    push_completion(
+        &mut pool,
+        import_1_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+
+    // Verify continuations 1, 2, 3, and 5 ALL have live `Handoff`/`Adopting` entries in
+    // `self.handoff.imports` (NONE were stripped out by `abandon_followers_on_group`), and neither
+    // `holder_10` nor `holder_40` was adopted by continuation 2 or 5.
+    let handoff_reqs: std::collections::BTreeSet<proto::request::RequestId> = sched
+        .handoff
+        .imports
+        .values()
+        .filter_map(|entry| match &entry.phase {
+            crate::scheduler::handoff::ImportPhase::Handoff { token, .. }
+            | crate::scheduler::handoff::ImportPhase::Adopting { token, .. } => {
+                Some(token.request())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        handoff_reqs,
+        [
+            proto::request::RequestId(1),
+            proto::request::RequestId(2),
+            proto::request::RequestId(3),
+            proto::request::RequestId(5),
+        ]
+        .into_iter()
+        .collect(),
+        "all 4 continuations must retain live Handoff/Adopting entries after abandon_followers_on_group"
+    );
+    assert!(
+        !sched.handoff.imports.contains_key(&holder_10)
+            && !sched.handoff.imports.contains_key(&holder_40),
+        "abandoned follower owners must be detached, never retained as live Handoff entries"
+    );
+
+    // Complete all 4 handoff imports -> `has_pending_imports()` must drop to false and fresh
+    // waiting request 4 must be admitted (zero permanent `running=N, waiting=M, 0 tok/s` stall).
+    let mut inflight_imports: Vec<storage::runtime::RequestId> = import_3_id.into_iter().collect();
+    for _ in 0..8 {
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                    next_slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                Request::Import { follow: false, .. } => {
+                    inflight_imports.push(id);
+                }
+                _ => {}
+            }
+        }
+        for id in inflight_imports.drain(..) {
+            push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+        }
+        sched.step();
+    }
+    assert!(
+        !sched.serving.has_pending_imports(),
+        "all 4 continuations must land cleanly with zero orphaned Import tokens in Serving"
+    );
+    assert!(
+        !sched
+            .requests
+            .waiting
+            .contains(&proto::request::RequestId(4)),
+        "waiting fresh request 4 must be admitted once all handoff imports land"
+    );
+}
