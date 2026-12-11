@@ -93,9 +93,8 @@ pub fn begin_discard() {
     DISCARDING.store(true, Ordering::Release);
 }
 
-/// Failures recorded outside the worker (for example when the reclaimer thread
-/// could not be started and a release ran inline) or by the worker since the
-/// previous flush: their count and the first one.
+/// Failures recorded by the background reclaimer or when enqueueing onto the
+/// reclaimer fails since the previous flush: their count and the first one.
 static FAILURES: Mutex<(usize, Option<Error>)> = Mutex::new((0, None));
 
 fn record_in(failures: &Mutex<(usize, Option<Error>)>, error: Error) {
@@ -162,39 +161,22 @@ fn wait_parked_item(
     drop(held);
 }
 
-/// Immediately drops `work.held` if every point has already passed non-blockingly, returning
-/// `Some(remaining_work)` only when at least one GPU point is still in flight.
-fn try_complete_parked(
+/// Quarantines a [`ParkedWork`] slice whose device waiter lane could not be reached so neither
+/// `cuEventSynchronize` nor premature lease release runs on the calling/inference thread, and
+/// reports [`Error::ReclaimThreadExited`] explicitly.
+fn quarantine_unparked(
     work: ParkedWork,
     discarding: &(impl Fn() -> bool + ?Sized),
     record_failure: &(impl Fn(Error) + ?Sized),
-) -> Option<ParkedWork> {
-    let ParkedWork { points, held } = work;
+) {
     if discarding() {
-        drop(held);
-        return None;
+        drop(work);
+        return;
     }
-    let mut remaining = Vec::with_capacity(points.len());
-    for point in points {
-        match point.poll() {
-            Ok(Ok(_observed)) => {}
-            Ok(Err(not_ready)) => remaining.push(not_ready),
-            Err(error) => {
-                held.quarantine();
-                record_failure(error);
-                return None;
-            }
-        }
-    }
-    if remaining.is_empty() {
-        drop(held);
-        None
-    } else {
-        Some(ParkedWork {
-            points: remaining,
-            held,
-        })
-    }
+    let ParkedWork { points, held } = work;
+    held.quarantine();
+    quarantine(points);
+    record_failure(Error::ReclaimThreadExited);
 }
 
 /// One per-device blocking event waiter thread: sleeps in `cuEventSynchronize` (interrupt-driven,
@@ -305,11 +287,17 @@ impl ReclaimerWorker {
         })
     }
 
-    fn defer_or_run(&self, release: Release, fallback: impl FnOnce(Release)) {
+    /// Enqueues `release` onto the background `cuda-reclaim` thread without executing any CUDA
+    /// driver call on the calling thread. If the worker has exited, quarantines `release` (so
+    /// dropping captured handles never runs CUDA synchronously on an inference thread) and
+    /// records [`Error::ReclaimThreadExited`] explicitly.
+    fn enqueue_release(&self, release: Release) {
         if let Err(mpsc::SendError(ReleaseMessage::Release(release))) =
             self.release_sender.send(ReleaseMessage::Release(release))
+            && !(self.discarding_flag)()
         {
-            fallback(release);
+            quarantine(release);
+            (self.record_failure)(Error::ReclaimThreadExited);
         }
     }
 
@@ -362,15 +350,20 @@ impl ReclaimerWorker {
     }
 
     /// Dispatches `work` directly to per-device waiter lanes (one lane per distinct device in
-    /// `work.points`, sharing `work.held` so leases drop only once every device completes). Falls
-    /// back inline for any device whose lane cannot be spawned or has exited.
-    fn park_or_run(&self, work: ParkedWork, fallback: impl Fn(ParkedWork)) {
-        let Some(pending) =
-            try_complete_parked(work, &*self.discarding_flag, &*self.record_failure)
-        else {
+    /// `work.points`, sharing `work.held` so leases drop only once every device completes)
+    /// without invoking `cuEventQuery` or `cuEventSynchronize` on the calling thread. If any device
+    /// lane cannot be spawned or has exited, quarantines `work` and records
+    /// [`Error::ReclaimThreadExited`] explicitly instead of blocking the caller.
+    fn enqueue_park(&self, work: ParkedWork) {
+        if (self.discarding_flag)() {
+            drop(work);
             return;
-        };
-        let ParkedWork { points, held } = pending;
+        }
+        if work.points.is_empty() {
+            drop(work.held);
+            return;
+        }
+        let ParkedWork { points, held } = work;
         for (device, dev_points) in group_points_by_device(points) {
             let slice = ParkedWork {
                 points: dev_points,
@@ -381,10 +374,10 @@ impl ReclaimerWorker {
                     if let Err(mpsc::SendError(ParkMessage::Park(slice))) =
                         sender.send(ParkMessage::Park(slice))
                     {
-                        fallback(slice);
+                        quarantine_unparked(slice, &*self.discarding_flag, &*self.record_failure);
                     }
                 }
-                None => fallback(slice),
+                None => quarantine_unparked(slice, &*self.discarding_flag, &*self.record_failure),
             }
         }
     }
@@ -562,10 +555,13 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// Queues `release` on the reclaimer thread, behind every release queued
-/// before it, and returns without waiting for it. If the thread could not be
-/// started, the release runs on the calling thread instead of leaking. A
-/// release deferred by a release the reclaimer runs (an owner whose last lease
-/// a release returned) runs at once, inside it, so [`flush`] covers it.
+/// before it, and returns without waiting for it or invoking any CUDA driver
+/// call on the calling thread. If the reclaimer thread could not be started or
+/// has exited, `release` is quarantined (never executed synchronously on an
+/// inference thread) and [`Error::ReclaimThreadExited`] is recorded so
+/// [`flush`] surfaces it explicitly. A release deferred by a release the
+/// reclaimer runs (an owner whose last lease a release returned) runs at once,
+/// inside it, so [`flush`] covers it.
 ///
 /// A release frees what no lease is held of any more: the last share of its
 /// owner dropped, and each use returned its lease only once observed ended.
@@ -579,14 +575,11 @@ pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
         return;
     }
     match worker_for_enqueue() {
-        Some(worker) => worker.defer_or_run(release, |r| {
-            if !discarding() {
-                relaxed(|| run_in(&FAILURES, r));
-            }
-        }),
+        Some(worker) => worker.enqueue_release(release),
         None => {
             if !discarding() {
-                relaxed(|| run_in(&FAILURES, release));
+                quarantine(release);
+                record_in(&FAILURES, Error::ReclaimThreadExited);
             }
         }
     }
@@ -611,12 +604,13 @@ pub fn quarantine<H: Send + 'static>(held: H) {
 /// has passed all of `points`, the points recorded behind that work, and then drops it: each
 /// device's points wait directly on that device's interrupt-driven `cuEventSynchronize` lane so
 /// long-running work on one GPU never head-of-line blocks releases or parks belonging to other
-/// devices.
+/// devices, and the calling/inference thread never performs `cuEventQuery` or
+/// `cuEventSynchronize`.
 ///
-/// When a point's poll/wait fails (the device faulted), the work's end is unknowable: `held` is
-/// quarantined for the process's life instead of dropped, and the failure is recorded as a
-/// deferred release's ([`flush`] reports it). At process exit ([`discarding`]) nothing is
-/// observed and `held` drops with the release.
+/// When a point's wait fails (the device faulted), or if the reclaimer worker/lane cannot be
+/// reached, `held` is quarantined for the process's life instead of dropped or awaited inline,
+/// and the failure is recorded explicitly so [`flush`] reports it. At process exit
+/// ([`discarding`]) nothing is observed and `held` drops with the release.
 pub fn park<H: Send + 'static>(points: Vec<crate::Point>, held: H) {
     if discarding() {
         drop(held);
@@ -626,22 +620,15 @@ pub fn park<H: Send + 'static>(points: Vec<crate::Point>, held: H) {
         points,
         held: SharedHeld::new(Box::new(held)),
     };
-    let run_inline = |work: ParkedWork| {
-        if discarding() {
-            drop(work);
-            return;
-        }
+    if ON_RECLAIMER.get() || ON_PARK_RECLAIMER.get() {
         relaxed(|| {
             wait_parked_item(work, &discarding, &|error| record_in(&FAILURES, error));
         });
-    };
-    if ON_RECLAIMER.get() || ON_PARK_RECLAIMER.get() {
-        run_inline(work);
         return;
     }
     match worker_for_enqueue() {
-        Some(worker) => worker.park_or_run(work, run_inline),
-        None => run_inline(work),
+        Some(worker) => worker.enqueue_park(work),
+        None => quarantine_unparked(work, &discarding, &|error| record_in(&FAILURES, error)),
     }
 }
 
@@ -730,18 +717,15 @@ mod tests {
         .unwrap();
 
         let ran_cb = Arc::clone(&ran);
-        worker.defer_or_run(
-            Box::new(move || {
-                ran_cb.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }),
-            |_| unreachable!(),
-        );
+        worker.enqueue_release(Box::new(move || {
+            ran_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }));
         worker.flush_barrier().unwrap();
         assert_eq!(ran.load(Ordering::Acquire), 1);
         assert!(take_failures(&failures).is_ok());
 
-        worker.defer_or_run(Box::new(|| Err(Error::invalid("boom"))), |_| unreachable!());
+        worker.enqueue_release(Box::new(|| Err(Error::invalid("boom"))));
         worker.flush_barrier().unwrap();
         assert!(matches!(
             take_failures(&failures),
@@ -858,27 +842,21 @@ mod tests {
 
         let (release_entered_tx, release_entered_rx) = mpsc::sync_channel(1);
         let (unblock_release_tx, unblock_release_rx) = mpsc::sync_channel(1);
-        worker.defer_or_run(
-            Box::new(move || {
-                let _ = release_entered_tx.send(());
-                let _ = unblock_release_rx.recv();
-                Ok(())
-            }),
-            |_| unreachable!(),
-        );
+        worker.enqueue_release(Box::new(move || {
+            let _ = release_entered_tx.send(());
+            let _ = unblock_release_rx.recv();
+            Ok(())
+        }));
         // Confirm the release thread is actively blocked inside a heavy release.
         release_entered_rx.recv().unwrap();
 
         // Submit a ready parked item (empty point list requires no CUDA call) and verify its
         // held lease drops immediately while the release thread remains blocked.
         let (park_dropped_tx, park_dropped_rx) = mpsc::sync_channel(1);
-        worker.park_or_run(
-            ParkedWork {
-                points: Vec::new(),
-                held: SharedHeld::new(Box::new(SignalOnDrop(Some(park_dropped_tx)))),
-            },
-            |_| unreachable!(),
-        );
+        worker.enqueue_park(ParkedWork {
+            points: Vec::new(),
+            held: SharedHeld::new(Box::new(SignalOnDrop(Some(park_dropped_tx)))),
+        });
         park_dropped_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("ready parked work must drop without waiting for a blocked release");
@@ -957,13 +935,10 @@ mod tests {
         // head-of-line blocking behind the parked device wait.
         for _ in 0..4 {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
-            worker.defer_or_run(
-                Box::new(move || {
-                    let _ = done_tx.send(());
-                    Ok(())
-                }),
-                |_| unreachable!(),
-            );
+            worker.enqueue_release(Box::new(move || {
+                let _ = done_tx.send(());
+                Ok(())
+            }));
             done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("release sentinel must not head-of-line block behind parked device wait");
@@ -1036,29 +1011,85 @@ mod tests {
         let skipped = Arc::new(AtomicUsize::new(0));
         let skipped_cb = Arc::clone(&skipped);
 
-        worker.defer_or_run(
-            Box::new(move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-                Ok(())
-            }),
-            |_| unreachable!(),
-        );
+        worker.enqueue_release(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        }));
         // Wait until the first release is actively in flight.
         entered_rx.recv().unwrap();
 
-        worker.defer_or_run(
-            Box::new(move || {
-                skipped_cb.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }),
-            |_| unreachable!(),
-        );
+        worker.enqueue_release(Box::new(move || {
+            skipped_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }));
 
         flag.store(true, Ordering::Release);
         release_tx.send(()).unwrap();
         worker.shutdown_and_join().unwrap();
 
         assert_eq!(skipped.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn enqueue_release_failure_never_runs_inline_on_caller_and_reports_error() {
+        let failures = Arc::new(Mutex::new((0usize, None)));
+        let failures_cb = Arc::clone(&failures);
+        let worker = ReclaimerWorker::spawn(
+            "test-reclaim-no-inline",
+            || false,
+            move |err| record_in(&failures_cb, err),
+            || {},
+        )
+        .unwrap();
+        worker.shutdown_and_join().unwrap();
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_cb = Arc::clone(&ran);
+        worker.enqueue_release(Box::new(move || {
+            ran_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }));
+
+        assert_eq!(
+            ran.load(Ordering::Acquire),
+            0,
+            "failed enqueue must never execute CUDA release inline on caller thread"
+        );
+        match take_failures(&failures) {
+            Err(Error::Reclaim { failed: 1, first }) => {
+                assert!(matches!(*first, Error::ReclaimThreadExited));
+            }
+            other => panic!("expected explicit ReclaimThreadExited failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quarantine_unparked_never_drops_held_or_waits_inline_and_reports_error() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let failures = Arc::new(Mutex::new((0usize, None)));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let work = ParkedWork {
+            points: Vec::new(),
+            held: SharedHeld::new(Box::new(DropFlag(Arc::clone(&dropped)))),
+        };
+        quarantine_unparked(work, &|| false, &|err| record_in(&failures, err));
+
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "unparked work on exited lane must quarantine held leases instead of dropping inline"
+        );
+        match take_failures(&failures) {
+            Err(Error::Reclaim { failed: 1, first }) => {
+                assert!(matches!(*first, Error::ReclaimThreadExited));
+            }
+            other => panic!("expected explicit ReclaimThreadExited failure, got {other:?}"),
+        }
     }
 }

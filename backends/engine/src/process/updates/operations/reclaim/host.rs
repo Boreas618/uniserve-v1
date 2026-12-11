@@ -245,12 +245,12 @@ pub(super) fn ensure_switch_host_attached(
     let attached = lock(ctx.switch_host).attached_hosts();
     let cache_layout = ctx.binding.cache_layout();
     let available = platform::host::available_memory().unwrap_or(0);
-    // Match `ranks::layout::HOST_SHARE` (a quarter of currently available host memory) when
-    // `host_gib` is unset so two overlapping epochs stay within half of host DRAM, or honor an
-    // explicit `kv_cache.host_gib` ceiling bounded by `available`.
+    // Use the same measured-memory budget helper as `ranks::layout::layout` when `host_gib` is
+    // unset so two overlapping epochs stay within half of host DRAM, or honor an explicit
+    // `kv_cache.host_gib` ceiling bounded by `available`.
     let budget = match ctx.config.kv_cache.host_gib {
         Some(gib) => gib.get().saturating_mul(1 << 30).min(available),
-        None => available / 4,
+        None => crate::process::topology::ranks::auto_host_budget(available),
     };
     let plans = build_switch_host_plans(
         ctx.config,
