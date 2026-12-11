@@ -13,7 +13,7 @@ use storage::StorageTag;
 use crate::runner::Runner;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::{StorageClient, quota_limit};
-use crate::storage::graph_pool::{GraphPool, Usage};
+use crate::storage::graph_pool::Usage;
 use crate::storage::weights::WeightStore;
 use crate::worker::Result;
 
@@ -44,9 +44,6 @@ struct Gauge {
     weights: Arc<WeightStore>,
 }
 
-/// The graph pools of a process's ranks on one device.
-type DevicePools = Vec<Arc<Mutex<GraphPool>>>;
-
 /// Quota reservations, live memory/weight gauges, and unaccounted-memory baseline tracking.
 pub(super) struct QuotaLedger {
     /// What each rank's process reserves, in rank order, once the ranks serve.
@@ -58,15 +55,10 @@ pub(super) struct QuotaLedger {
     unaccounted: Mutex<BTreeMap<DeviceId, i64>>,
 }
 
-/// The bytes this process holds on `device` beside `pools`, its private VMM allocations, and the
-/// Storage Server's storages. Each pool is locked only while its mapped bytes are read.
-pub(crate) fn measure(
-    nvml: &Nvml,
-    device: DeviceId,
-    pools: &[Arc<Mutex<GraphPool>>],
-) -> Result<u64> {
-    let mapped = pools.iter().map(|pool| lock(pool).mapped()).sum();
-    CapacityPlanner::process_bytes(nvml, device, mapped)
+/// The bytes this process holds on `device` beside its VMM pools (`platform::created_bytes`), its
+/// private VMM allocations, and the Storage Server's storages.
+pub(crate) fn measure(nvml: &Nvml, device: DeviceId) -> Result<u64> {
+    CapacityPlanner::process_bytes(nvml, device)
 }
 
 /// Computes the signed `used - ledger` difference, true unaccounted device memory
@@ -167,17 +159,6 @@ impl QuotaLedger {
             .collect()
     }
 
-    fn device_pools(ranks: &[BoundRank]) -> BTreeMap<DeviceId, DevicePools> {
-        let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
-        for rank in ranks {
-            devices
-                .entry(rank.device)
-                .or_default()
-                .push(Arc::clone(&rank.graphs));
-        }
-        devices
-    }
-
     fn first_ranks(ranks: &[BoundRank]) -> BTreeMap<DeviceId, usize> {
         let mut first = BTreeMap::new();
         for (index, rank) in ranks.iter().enumerate() {
@@ -200,17 +181,15 @@ impl QuotaLedger {
         }
 
         let nvml = Arc::new(Nvml::init()?);
-        let devices = Self::device_pools(ranks);
         let measured = each(
             "measuring the process's device storage",
             &|_, rank: &BoundRank| {
                 let nvml = Arc::clone(&nvml);
                 let device = rank.device;
-                let pools = devices.get(&device).cloned().unwrap_or_default();
 
                 Box::new(move |_: &mut [Box<dyn Runner>]| {
                     let _ = platform::reclaim::flush();
-                    measure(&nvml, device, &pools)
+                    measure(&nvml, device)
                 })
             },
         )?;
@@ -262,12 +241,10 @@ impl QuotaLedger {
         }
 
         let nvml = Nvml::init()?;
-        let devices = Self::device_pools(ranks);
         reserved
             .into_iter()
             .map(|(device, reservation)| {
-                let pools = devices.get(&device).cloned().unwrap_or_default();
-                let process = measure(&nvml, device, &pools)?;
+                let process = measure(&nvml, device)?;
                 Ok((device, reservation, process))
             })
             .collect()
@@ -292,12 +269,10 @@ impl QuotaLedger {
         }
         let _ = platform::reclaim::flush();
         let nvml = Nvml::init()?;
-        let devices = Self::device_pools(ranks);
         for (device, index) in Self::first_ranks(ranks) {
             let Some(reservation) = reserved.get_mut(index) else {
                 continue;
             };
-            let pools = devices.get(&device).cloned().unwrap_or_default();
             if platform::private::is_registered(device) {
                 let prior = platform::private::process_bytes(device);
                 let window = platform::private::MeasuredWindow::enter(
@@ -305,7 +280,7 @@ impl QuotaLedger {
                     platform::private::StorageTag::Process,
                     prior,
                 )?;
-                let measured = measure(&nvml, device, &pools)?;
+                let measured = measure(&nvml, device)?;
                 window.settle_total(measured)?;
                 if measured != reservation.process {
                     tracing::info!(
@@ -318,7 +293,7 @@ impl QuotaLedger {
                 reservation.process = measured;
                 reservation.warm = reservation.warm.min(measured);
             } else {
-                let measured = measure(&nvml, device, &pools)?;
+                let measured = measure(&nvml, device)?;
                 if measured < reservation.process {
                     Self::reserve_device_process(&ranks[index], measured)?;
                     reservation.process = measured;

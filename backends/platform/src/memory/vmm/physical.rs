@@ -9,10 +9,10 @@ use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Result, reclaim};
 
-/// The bytes of segments this process created on `device` and keeps the
-/// creating handles of ([`crate::DualMapping::create_segment`]), which NVML counts
-/// among the process's device storage although a Storage Server retains
-/// them: what this process holds of its own is NVML's figure less these.
+/// The bytes of VMM physical allocations this process created via `cuMemCreate` on `device` and
+/// keeps the creating handles of (`PhysicalAllocation`, `DeviceAllocation`, `SlabPool`, and
+/// `VirtualPool`/`Allocator` graph pools), which NVML counts among the process's device storage:
+/// driver-owned process bytes are NVML's figure less `created_bytes` and `nvml_counted_bytes`.
 pub fn created_bytes(device: DeviceId) -> u64 {
     crate::context::device_state(device).created_bytes()
 }
