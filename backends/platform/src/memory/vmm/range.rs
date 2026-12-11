@@ -5,7 +5,6 @@ use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
 use super::handle::{OwnedAllocationHandle, Protection};
-use super::physical::count_created;
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
@@ -30,7 +29,7 @@ pub(crate) struct VirtualRange {
     reserved: usize,
     mapped: Vec<(u64, usize)>,
     handles: Vec<u64>,
-    /// Bytes of `CREATED` accounted to `context.device()` whose creating
+    /// Bytes of `created_bytes` accounted to `context.device()` whose creating
     /// handles are owned by this range; decremented in the reclaimer closure
     /// after `cuMemRelease` runs so [`super::created_bytes`] stays aligned with NVML.
     created_bytes: usize,
@@ -375,7 +374,6 @@ impl VirtualRange {
     /// afterwards.
     fn take_teardown(&mut self) -> Option<impl FnOnce() -> Result<()> + Send + 'static> {
         let context = self.context.clone();
-        let device = context.device();
         let (address, reserved) = (self.address, self.reserved);
         let mapped = std::mem::take(&mut self.mapped);
         let handles = std::mem::take(&mut self.handles);
@@ -451,10 +449,10 @@ impl VirtualRange {
                     let status = unsafe { driver.mem_release(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
                 }
-                // Decrement `CREATED` only after `cuMemRelease` has executed,
+                // Decrement `created_bytes` only after `cuMemRelease` has executed,
                 // preventing drift against NVML accounting.
                 if created_bytes > 0 {
-                    count_created(device, created_bytes, false);
+                    context.state().sub_created_bytes(created_bytes);
                 }
                 result
             });
@@ -657,10 +655,9 @@ mod tests {
             .unwrap();
         });
         in_span_rx.recv().unwrap();
-        let holder = crate::driver_gate::snapshot_active_driver_holder();
         assert!(
-            holder.starts_with("cuMemSetAccess@"),
-            "expected cuMemSetAccess driver_gate holder during span, got {holder:?}"
+            crate::driver_gate::has_active_driver_holder("cuMemSetAccess"),
+            "expected cuMemSetAccess driver_gate holder during span"
         );
         release_span_tx.send(()).unwrap();
         holder_check.join().unwrap();

@@ -1,19 +1,11 @@
 //! VMM allocation handle wrappers, handle-type probing, access protection, and descriptor import.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::{LazyLock, Mutex};
 
 use crate::driver::{Driver, driver, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
-
-/// Cached per-device [`HandleType`] probe results, cleared on [`PrimaryContext::reset_all`].
-static PROBED: LazyLock<Mutex<BTreeMap<i32, HandleType>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| lock(&PROBED).clear());
-    Mutex::new(BTreeMap::new())
-});
 
 /// One owned reference to a CUDA VMM physical allocation (`CUmemGenericAllocationHandle`).
 ///
@@ -128,7 +120,8 @@ impl HandleType {
     /// also needs an IMEX channel). The result is cached per device, and the
     /// cache lock is never held across CUDA driver calls.
     pub fn probe(device: DeviceId) -> Result<Self> {
-        if let Some(handle_type) = lock(&PROBED).get(&device.0).copied() {
+        let state = crate::context::device_state(device);
+        if let Some(handle_type) = *lock(state.probed_handle_type()) {
             return Ok(handle_type);
         }
 
@@ -138,7 +131,7 @@ impl HandleType {
         } else {
             Self::Descriptor
         };
-        lock(&PROBED).insert(device.0, handle_type);
+        *lock(state.probed_handle_type()) = Some(handle_type);
         Ok(handle_type)
     }
 

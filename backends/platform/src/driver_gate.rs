@@ -290,6 +290,14 @@ pub(crate) fn snapshot_active_driver_holder() -> String {
     }
 }
 
+/// Returns whether any active Side-B holder currently holds the process-wide `driver_gate` under
+/// `tag`, safe under concurrent test threads that may hold other Side-B tags at the same time.
+#[cfg(test)]
+pub(crate) fn has_active_driver_holder(tag: &str) -> bool {
+    let state = crate::lock(&GATE.state);
+    state.holders_b.iter().any(|(_, info)| info.tag == tag)
+}
+
 static GATE: Gate = Gate::new("collective_submit", "driver_op");
 static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
 

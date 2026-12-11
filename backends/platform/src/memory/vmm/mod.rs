@@ -11,7 +11,6 @@ pub use dual::{DualMapping, DualParkCommit, DualView, SegmentKind};
 pub(super) use handle::import_descriptor;
 pub use handle::{HandleType, Protection, ShareableHandle};
 pub(crate) use handle::{OwnedAllocationHandle, ReservedAddress};
-pub(crate) use physical::count_created;
 pub use physical::{PhysicalAllocation, created_bytes};
 pub(crate) use range::VirtualRange;
 pub use release::ReleasedSegments;
