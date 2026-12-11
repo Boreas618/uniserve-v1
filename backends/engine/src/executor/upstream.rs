@@ -206,10 +206,12 @@ impl Upstream {
             let link_lost = Arc::clone(&link_lost);
             let outbound = responses.clone();
             let outbound_wake = wake.clone();
+            let link_ctx = slot_ctx.clone();
 
             std::thread::Builder::new()
                 .name("peer-upstream".into())
                 .spawn(move || {
+                    let _ctx = link_ctx.enter();
                     let lanes = DispatchLanes {
                         waiting: &waiting,
                         tables: &tables,
@@ -423,7 +425,6 @@ fn respond_event_driven(
         }
     });
 }
-
 /// Outbound responder lanes driven by [`upstream_link`].
 struct DispatchLanes<'a> {
     waiting: &'a Sender<Awaited>,
@@ -524,6 +525,35 @@ fn upstream_link(
                     reason,
                 } => {
                     route.release_batch(group, sequence, proceed, reason);
+                    continue;
+                }
+                MainProcessRequest::SanitizerSlot { groups, token } => {
+                    let (prepared_responses, prepared_wake) = (responses.clone(), wake.clone());
+                    let on_prepared = Box::new(move |ok: bool, reason: Option<String>| {
+                        let response = MainProcessResponse::BatchPrepared { ok, reason };
+                        if prepared_responses.send(FromPeer { id, response }).is_ok() {
+                            prepared_wake.wake();
+                        }
+                    });
+                    match route.run_sanitizer_slot(&groups, token, on_prepared) {
+                        Ok(submission) => {
+                            // The slot completes only after the scheduler node released it
+                            // across every host, so it is answered from its own completion rather
+                            // than queued on a responder: on `tables` it would hold every later
+                            // `Map` and `Stamp` response, of any group, behind the cluster-wide
+                            // barrier. It names no group, so it states no ended sequence.
+                            respond_event_driven(id, submission, responses.clone(), wake.clone());
+                            continue;
+                        }
+                        Err(error) => (None, Err(error)),
+                    }
+                }
+                MainProcessRequest::ReleaseSanitizerSlot {
+                    token,
+                    proceed,
+                    reason,
+                } => {
+                    route.release_sanitizer_slot(token, proceed, reason);
                     continue;
                 }
                 MainProcessRequest::Map {

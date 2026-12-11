@@ -29,12 +29,12 @@
 //!   serving epochs stay live without interruption.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, bail};
@@ -46,9 +46,101 @@ use proto::process::{
     EpochExited, EpochSpawned, FromHost, HostHello, SpawnEpoch, ToHost, from_host, to_host,
 };
 use service::{Connection, lock};
+use storage::runtime::GroupId;
 
+use super::sanitizer_slot::SanitizerSlotRegistry;
 use super::{Input, state_shared_memory};
+use crate::executor::route::Route;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
+use crate::storage::weights::WeightStore;
+
+/// Serializes in-place remaps of weight mappings a colocated read-only borrower (an in-process
+/// sanitizer) shares with a serving store against the borrower's own GPU submissions.
+///
+/// A borrower submits each GPU step under a [`LaunchPermit`]; a serving store remapping a shared
+/// virtual address in place (`WeightStore::rebind`) holds a [`RemapPermit`] from before it
+/// quiesces the borrower's streams until the address is mapped again. A remap admits no new
+/// launch and waits for every launch already admitted to finish submitting, so no borrower kernel
+/// is ever submitted against an unmapped address: kernels submitted before the remap are drained
+/// by the borrower's stream-scope quiesce, and kernels submitted after it read the remapped
+/// allocation (same address and length). Launches that were already committed across hosts still
+/// run once the remap ends, so no peer host waits forever on a skipped collective.
+///
+/// Lock order is `RemapGate` before `driver_gate` for every taker: a remapper holds its permit while
+/// `Storage::rebind` enters the driver gate, a single-rank launch takes its permit before entering
+/// its `GroupHold`, and a multi-rank step takes one permit for the whole step before acquiring its
+/// host-shared `GroupHold` (`sanitizer_slot::StepHold`), so no rank takes a permit while a gate is
+/// held and no sibling rank of a launched collective waits on the gate.
+#[derive(Default)]
+pub(crate) struct RemapGate {
+    state: Mutex<RemapState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RemapState {
+    /// Borrower launches admitted and still submitting.
+    launching: usize,
+    /// Remaps in progress (several serving stores may remap concurrently on distinct devices).
+    remapping: usize,
+}
+
+impl RemapGate {
+    /// Admits one borrower GPU submission, waiting while any remap is in progress.
+    pub(crate) fn launch(self: &Arc<Self>) -> LaunchPermit {
+        let mut state = lock(&self.state);
+        while state.remapping > 0 {
+            state = service::wait(&self.changed, state);
+        }
+        state.launching += 1;
+        LaunchPermit {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Starts a remap: admits no further launch and waits until every admitted launch finished
+    /// submitting. The remap lasts until the returned permit drops.
+    pub(crate) fn remap(self: &Arc<Self>) -> RemapPermit {
+        let mut state = lock(&self.state);
+        state.remapping += 1;
+        while state.launching > 0 {
+            state = service::wait(&self.changed, state);
+        }
+        RemapPermit {
+            gate: Arc::clone(self),
+        }
+    }
+}
+
+/// One admitted borrower GPU submission ([`RemapGate::launch`]); dropping it ends the submission.
+pub(crate) struct LaunchPermit {
+    gate: Arc<RemapGate>,
+}
+
+impl Drop for LaunchPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.launching -= 1;
+        if state.launching == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+/// One in-progress remap ([`RemapGate::remap`]); dropping it admits launches again.
+pub(crate) struct RemapPermit {
+    gate: Arc<RemapGate>,
+}
+
+impl Drop for RemapPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.remapping -= 1;
+        if state.remapping == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
 
 /// Single event-driven cancellation primitive shared by an epoch's control loop, peer liveness,
 /// rank startup, and host-group collectives.
@@ -63,6 +155,9 @@ pub(crate) struct CancelSignal {
     state: Mutex<bool>,
     condvar: Condvar,
     listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The remap gate of the borrower this signal cancels; shared with every child signal, so a
+    /// remap registered against any signal of the family waits for launches under any of them.
+    remaps: Arc<RemapGate>,
 }
 
 impl Default for CancelSignal {
@@ -81,6 +176,7 @@ impl Default for CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            remaps: Arc::default(),
         }
     }
 }
@@ -107,7 +203,13 @@ impl CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            remaps: Arc::default(),
         })
+    }
+
+    /// The remap gate shared by this signal's family ([`RemapGate`]).
+    pub(crate) fn remap_gate(&self) -> &Arc<RemapGate> {
+        &self.remaps
     }
 
     /// Registers a one-shot callback invoked immediately if already cancelled, or synchronously
@@ -123,9 +225,13 @@ impl CancelSignal {
         }
     }
 
-    /// Creates a child [`CancelSignal`] automatically triggered whenever `self` triggers.
+    /// Creates a child [`CancelSignal`] automatically triggered whenever `self` triggers, sharing
+    /// `self`'s [`RemapGate`].
     pub(crate) fn child(&self) -> Arc<Self> {
-        let child = Arc::new(Self::default());
+        let child = Arc::new(Self {
+            remaps: Arc::clone(&self.remaps),
+            ..Self::default()
+        });
         let linked = Arc::clone(&child);
         self.on_cancel(move || linked.trigger());
         child
@@ -238,14 +344,78 @@ impl PrefixCompatibility {
     }
 }
 
+struct DispatchCounterGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for DispatchCounterGuard {
+    fn drop(&mut self) {
+        let (counter, cv) = &*self.0;
+        let mut count = lock(counter);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// RAII lease returned alongside an upgraded serving [`Arc<Route>`] so [`ActiveEpochs::clear_route`]
+/// waits until every brief synchronous `SanitizerSlot` fan-out finishes and drops its `Arc<Route>`
+/// before `Engine::close` checks unique worker ownership (`Arc::into_inner`).
+pub(crate) struct RouteDispatchLease {
+    // Field declaration order guarantees `route` drops strictly BEFORE `_guard` decrements
+    // `in_dispatch` and wakes `ActiveEpochs::clear_route`.
+    route: Arc<Route>,
+    _guard: DispatchCounterGuard,
+}
+
+impl RouteDispatchLease {
+    pub(crate) fn route(&self) -> &Route {
+        &self.route
+    }
+}
+
+/// Serving route metadata published by a live epoch inside [`ActiveEpochs`].
+///
+/// Holds only a [`Weak`] reference to [`Route`] so [`ActiveEpochs`] never extends worker or route
+/// teardown lifetimes.
+struct ServingRouteInfo {
+    route_id: u64,
+    route: Weak<Route>,
+    in_dispatch: Arc<(Mutex<usize>, Condvar)>,
+    /// `true` on the scheduler node (whose `Route` drives both local workers and remote peers);
+    /// `false` on a peer host driven by `Upstream`.
+    is_scheduler_node: bool,
+    /// Local GPUs served by this epoch's workers on this host, mapped to their worker `GroupId`.
+    local_devices: BTreeMap<DeviceId, GroupId>,
+    /// Worker groups in this route that span remote peer hosts.
+    remote_groups: BTreeSet<GroupId>,
+}
+
+/// Snapshot of live serving routes overlapping a set of sanitizer GPUs on this host.
+#[derive(Default)]
+pub(crate) struct ServingOverlapSnapshot {
+    /// For each local sanitizer GPU overlapping at least one live serving epoch on this host, the
+    /// exact set of local serving `route_id`s expected to fence that GPU.
+    pub(crate) expected_routes: BTreeMap<DeviceId, BTreeSet<u64>>,
+    /// `(epoch_key, group_id)` pairs of peer-driven (`!is_scheduler_node`) live serving epochs
+    /// overlapping this host's sanitizer GPUs, shared across hosts so the scheduler node includes
+    /// remote-only overlapping groups.
+    pub(crate) peer_driven_groups: Vec<(EpochKey, GroupId)>,
+    /// Local scheduler-node serving routes overlapping local sanitizer GPUs or any remote
+    /// `extra_peer_groups`, paired with their sorted overlapping `GroupId`s and dispatch leases.
+    pub(crate) scheduler_routes: Vec<(RouteDispatchLease, Vec<GroupId>)>,
+}
+
 struct ActiveEpochEntry {
     compatibility: PrefixCompatibility,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
+    serving_route: Option<ServingRouteInfo>,
+    weights: BTreeMap<DeviceId, Weak<WeightStore>>,
 }
 
 /// Process-owned table of live epochs hosted inside one [`Process`], binding each epoch's
-/// [`PrefixCompatibility`] at spawn and its serving scheduler inboxes upon promotion, and
-/// removing entries automatically when epochs exit.
+/// [`PrefixCompatibility`] at spawn, its live serving [`WeightStore`]s and [`Route`] once started,
+/// and its serving scheduler inboxes upon promotion, and removing entries automatically when epochs
+/// exit.
 #[derive(Default)]
 pub(crate) struct ActiveEpochs {
     entries: Mutex<HashMap<EpochKey, ActiveEpochEntry>>,
@@ -258,6 +428,8 @@ impl ActiveEpochs {
             ActiveEpochEntry {
                 compatibility,
                 schedulers: Vec::new(),
+                serving_route: None,
+                weights: BTreeMap::new(),
             },
         );
     }
@@ -272,8 +444,141 @@ impl ActiveEpochs {
         }
     }
 
-    pub(crate) fn remove(&self, key: &EpochKey) {
-        lock(&self.entries).remove(key);
+    pub(crate) fn publish_weights(&self, key: &EpochKey, stores: &[(DeviceId, Arc<WeightStore>)]) {
+        if let Some(entry) = lock(&self.entries).get_mut(key) {
+            for (device, store) in stores {
+                entry.weights.insert(*device, Arc::downgrade(store));
+            }
+        }
+    }
+
+    pub(crate) fn publish_route(
+        &self,
+        key: &EpochKey,
+        route: &Arc<Route>,
+        is_scheduler_node: bool,
+        local_devices: BTreeMap<DeviceId, GroupId>,
+        remote_groups: BTreeSet<GroupId>,
+    ) {
+        if let Some(entry) = lock(&self.entries).get_mut(key) {
+            entry.serving_route = Some(ServingRouteInfo {
+                route_id: route.id(),
+                route: Arc::downgrade(route),
+                in_dispatch: Arc::new((Mutex::new(0), Condvar::new())),
+                is_scheduler_node,
+                local_devices,
+                remote_groups,
+            });
+        }
+    }
+
+    /// Clears `key`'s published serving route, waits until any in-progress synchronous
+    /// `SanitizerSlot` dispatch drops its [`RouteDispatchLease`] (`< 50us`), and returns its
+    /// `route_id`.
+    pub(crate) fn clear_route(&self, key: &EpochKey) -> Option<u64> {
+        let info = lock(&self.entries)
+            .get_mut(key)
+            .and_then(|entry| entry.serving_route.take())?;
+        Self::drain_route_dispatches(&info);
+        Some(info.route_id)
+    }
+
+    /// Removes `key` from the table, waits until any active dispatch lease drops, and returns the
+    /// `route_id` of any serving route still bound.
+    pub(crate) fn remove(&self, key: &EpochKey) -> Option<u64> {
+        let info = lock(&self.entries)
+            .remove(key)
+            .and_then(|entry| entry.serving_route)?;
+        Self::drain_route_dispatches(&info);
+        Some(info.route_id)
+    }
+
+    fn drain_route_dispatches(info: &ServingRouteInfo) {
+        let (counter, cv) = &*info.in_dispatch;
+        let mut count = lock(counter);
+        while *count > 0 {
+            count = cv
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Returns live serving [`WeightStore`]s currently mapped on `device` across all active epochs
+    /// hosted in this process (newest epoch first) for zero-copy colocated sanitizer reuse.
+    pub(crate) fn weight_stores_on(&self, device: DeviceId) -> Vec<Arc<WeightStore>> {
+        let guard = lock(&self.entries);
+        let mut by_epoch: BTreeMap<(u64, u64), Arc<WeightStore>> = BTreeMap::new();
+        for ((_, epoch, engine), entry) in &*guard {
+            if let Some(store) = entry.weights.get(&device).and_then(Weak::upgrade) {
+                by_epoch.insert((*epoch, *engine), store);
+            }
+        }
+        by_epoch.into_values().rev().collect()
+    }
+
+    /// Snapshots all live serving routes on this host overlapping `local_devices` or matching any
+    /// `(epoch_key, group_id)` in `extra_peer_groups`.
+    pub(crate) fn overlapping_routes(
+        &self,
+        local_devices: &[DeviceId],
+        extra_peer_groups: &[(EpochKey, GroupId)],
+    ) -> ServingOverlapSnapshot {
+        let guard = lock(&self.entries);
+        let mut snapshot = ServingOverlapSnapshot::default();
+        let mut sorted_keys: Vec<&EpochKey> = guard.keys().collect();
+        sorted_keys.sort();
+
+        for key in sorted_keys {
+            let Some(entry) = guard.get(key) else {
+                continue;
+            };
+            let Some(info) = &entry.serving_route else {
+                continue;
+            };
+            let Some(route) = info.route.upgrade() else {
+                continue;
+            };
+
+            let mut matched_groups: BTreeSet<GroupId> = BTreeSet::new();
+            for &device in local_devices {
+                if let Some(&group_id) = info.local_devices.get(&device) {
+                    snapshot
+                        .expected_routes
+                        .entry(device)
+                        .or_default()
+                        .insert(info.route_id);
+                    matched_groups.insert(group_id);
+                }
+            }
+
+            if !info.is_scheduler_node {
+                for group_id in matched_groups {
+                    snapshot.peer_driven_groups.push((key.clone(), group_id));
+                }
+                continue;
+            }
+
+            // Include any group of this scheduler-node route that overlapped sanitizer GPUs on a
+            // remote peer host (including remote-only groups with zero local GPUs on this host).
+            for (peer_key, peer_group) in extra_peer_groups {
+                if peer_key == key && info.remote_groups.contains(peer_group) {
+                    matched_groups.insert(*peer_group);
+                }
+            }
+            if !matched_groups.is_empty() {
+                let (counter, _) = &*info.in_dispatch;
+                *lock(counter) += 1;
+                let lease = RouteDispatchLease {
+                    route,
+                    _guard: DispatchCounterGuard(Arc::clone(&info.in_dispatch)),
+                };
+                snapshot
+                    .scheduler_routes
+                    .push((lease, matched_groups.into_iter().collect()));
+            }
+        }
+
+        snapshot
     }
 
     /// Returns all live serving predecessors for `target_key` that belong to the same deployment,
@@ -339,6 +644,7 @@ pub(crate) struct EpochContext {
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     pub(crate) host_parts: Option<Arc<crate::storage::pool::host_pages::HostParts>>,
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
+    pub(crate) sanitizer_slots: Option<Arc<SanitizerSlotRegistry>>,
     pub(crate) epoch_key: Option<EpochKey>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
@@ -480,6 +786,85 @@ pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
 /// thread's [`EpochContext`], if any.
 pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
+}
+
+/// Returns the resident [`Process`]'s shared [`SanitizerSlotRegistry`] bound to the calling
+/// thread's [`EpochContext`], if any.
+pub(crate) fn current_sanitizer_slots() -> Option<Arc<SanitizerSlotRegistry>> {
+    CURRENT_CONTEXT.with(|cell| cell.borrow().sanitizer_slots.clone())
+}
+
+/// Publishes the calling epoch's serving [`WeightStore`]s into [`ActiveEpochs`] once loaded so
+/// colocated in-process sanitizers reuse existing read-only device mappings with zero IPC or
+/// `cuMemSetAccess`.
+pub(crate) fn publish_serving_weights(stores: &[(DeviceId, Arc<WeightStore>)]) {
+    if stores.is_empty() {
+        return;
+    }
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.publish_weights(key, stores);
+        }
+    });
+}
+
+/// Returns live serving [`WeightStore`]s currently mapped on `device` inside this process (newest
+/// epoch first).
+pub(crate) fn serving_weight_stores(device: DeviceId) -> Vec<Arc<WeightStore>> {
+    CURRENT_CONTEXT.with(|cell| {
+        cell.borrow()
+            .active_epochs
+            .as_ref()
+            .map_or_else(Vec::new, |active| active.weight_stores_on(device))
+    })
+}
+
+/// Publishes the calling epoch's live serving [`Route`] and local/remote group topology into
+/// [`ActiveEpochs`] so colocated multi-GPU sanitizers fence collectives through `Route`.
+pub(crate) fn publish_serving_route(
+    route: &Arc<Route>,
+    is_scheduler_node: bool,
+    local_devices: BTreeMap<DeviceId, GroupId>,
+    remote_groups: BTreeSet<GroupId>,
+) {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.publish_route(key, route, is_scheduler_node, local_devices, remote_groups);
+        }
+    });
+}
+
+/// Removes the calling epoch's serving [`Route`] from [`ActiveEpochs`] and notifies the process
+/// [`SanitizerSlotRegistry`] so any already-committed sanitizer slot on its devices hands off to
+/// direct execution immediately.
+pub(crate) fn clear_serving_route() {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key)
+            && let Some(route_id) = active.clear_route(key)
+            && let Some(slots) = &ctx.sanitizer_slots
+        {
+            slots.note_serving_route_closed(route_id);
+        }
+    });
+}
+
+/// Snapshots live serving routes overlapping `local_devices` or `extra_peer_groups` in this
+/// process's [`ActiveEpochs`] table.
+pub(crate) fn overlapping_serving_routes(
+    local_devices: &[DeviceId],
+    extra_peer_groups: &[(EpochKey, GroupId)],
+) -> ServingOverlapSnapshot {
+    CURRENT_CONTEXT.with(|cell| {
+        cell.borrow()
+            .active_epochs
+            .as_ref()
+            .map_or_else(ServingOverlapSnapshot::default, |active| {
+                active.overlapping_routes(local_devices, extra_peer_groups)
+            })
+    })
 }
 
 /// Returns the active [`CancelSignal`] bound to the calling thread's [`EpochContext`], if any.
@@ -872,12 +1257,14 @@ impl Process {
         let device_buffers = Arc::new(DeviceBufferRegistry::new());
         let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
         let active_epochs = Arc::new(ActiveEpochs::default());
+        let sanitizer_slots = Arc::new(SanitizerSlotRegistry::default());
         let _runtime_scope = {
             let mut ctx = EpochContext::current();
             ctx.runtime = Some(Arc::clone(&runtime));
             ctx.device_buffers = Some(Arc::clone(&device_buffers));
             ctx.host_parts = Some(Arc::clone(&host_parts));
             ctx.active_epochs = Some(Arc::clone(&active_epochs));
+            ctx.sanitizer_slots = Some(Arc::clone(&sanitizer_slots));
             ctx.enter()
         };
         let (events_tx, events_rx): (Sender<ProcessEvent>, Receiver<ProcessEvent>) =
@@ -941,7 +1328,9 @@ impl Process {
         ) {
             Ok(epoch) => epoch,
             Err(error) => {
-                active_epochs.remove(&initial_key);
+                if let Some(route_id) = active_epochs.remove(&initial_key) {
+                    sanitizer_slots.note_serving_route_closed(route_id);
+                }
                 let reason = format!("spawning initial epoch {initial_engine}: {error:#}");
                 send_from_host(
                     &mut control_writer,
@@ -1109,7 +1498,9 @@ impl Process {
                                 );
                             }
                             Err(error) => {
-                                active_epochs.remove(&target_key);
+                                if let Some(route_id) = active_epochs.remove(&target_key) {
+                                    sanitizer_slots.note_serving_route_closed(route_id);
+                                }
                                 send_from_host(
                                     &mut control_writer,
                                     from_host::Kind::EpochSpawned(EpochSpawned {
@@ -1146,7 +1537,9 @@ impl Process {
                 ProcessEvent::EpochExited(done) => {
                     let key: EpochKey = (done.deployment, done.epoch, done.engine);
                     let removed = epochs.remove(&key);
-                    active_epochs.remove(&key);
+                    if let Some(route_id) = active_epochs.remove(&key) {
+                        sanitizer_slots.note_serving_route_closed(route_id);
+                    }
 
                     let health = runtime.health();
                     let is_sticky = done.sticky_fault || !health.is_healthy();

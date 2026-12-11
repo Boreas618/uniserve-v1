@@ -506,6 +506,11 @@ impl Engine {
         } = self;
         let mut result: Result<()> = Ok(());
 
+        // 0. Unpublish this epoch's serving route from `ActiveEpochs` (draining any brief
+        //    synchronous `SanitizerSlot` dispatch lease and notifying `SanitizerSlotRegistry` so
+        //    already-committed colocated sanitizer slots hand off cleanly before workers close).
+        crate::process::control::host::clear_serving_route();
+
         // 1. Close overlapped sanitizer handles and peer sanitizer members before workers stop.
         transition.close();
         peers.close_sanitizer();
@@ -1046,6 +1051,20 @@ pub(crate) fn start(
         )?;
 
         closing.release();
+        let local_devices: std::collections::BTreeMap<DeviceId, GroupId> = workers
+            .iter()
+            .filter_map(|worker| Some((worker.device()?, worker.group())))
+            .collect();
+        let remote_groups: std::collections::BTreeSet<GroupId> = remotes
+            .iter()
+            .flat_map(|(groups, _)| groups.iter().copied())
+            .collect();
+        crate::process::control::host::publish_serving_route(
+            &route,
+            true,
+            local_devices,
+            remote_groups,
+        );
         engine.execution.workers = workers;
         engine.execution.groups = Some(route);
         engine.execution.binding = binding;

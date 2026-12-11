@@ -93,6 +93,21 @@ pub(crate) enum MainProcessRequest {
         proceed: bool,
         reason: Option<String>,
     },
+    /// Enqueues a hardware-ordered sanitizer slot across `groups` on this peer host. Every
+    /// participating local worker classifies itself in this process's `SanitizerSlotRegistry`
+    /// with a `< 1us` non-blocking lookup, reports [`MainProcessResponse::BatchPrepared`], and
+    /// waits for [`Self::ReleaseSanitizerSlot`]; then a worker whose device the sanitizer runs on
+    /// fences and launches `token`, while one whose device it does not run on (a group wider than
+    /// the sanitizer, or a host it does not span) serves on without action.
+    SanitizerSlot { groups: Vec<GroupId>, token: u64 },
+    /// Releases (`proceed == true`) or aborts (`proceed == false`) a previously submitted
+    /// [`Self::SanitizerSlot`] across all participating workers on this peer host. Carries no
+    /// response frame (`ToPeer::id == 0`).
+    ReleaseSanitizerSlot {
+        token: u64,
+        proceed: bool,
+        reason: Option<String>,
+    },
     /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
     /// `slot`. Responds with an empty [`MainProcessResponse::Result`].
@@ -219,6 +234,24 @@ impl MainProcessRequest {
         Self::ReleaseBatch {
             group,
             sequence,
+            proceed,
+            reason,
+        }
+    }
+
+    /// Constructs a coordinated hardware-ordered sanitizer slot dispatch for `groups`.
+    pub(crate) fn sanitizer_slot(groups: Vec<GroupId>, token: u64) -> Self {
+        Self::SanitizerSlot { groups, token }
+    }
+
+    /// Constructs a Phase-2 release or abort directive for a coordinated cross-host sanitizer slot.
+    pub(crate) fn release_sanitizer_slot(
+        token: u64,
+        proceed: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self::ReleaseSanitizerSlot {
+            token,
             proceed,
             reason,
         }
@@ -1327,6 +1360,13 @@ mod link_tests {
                 15,
                 false,
                 Some("rank 0 failed prepare".into()),
+            ),
+            MainProcessRequest::sanitizer_slot(vec![GroupId(0), GroupId(2)], 42),
+            MainProcessRequest::release_sanitizer_slot(42, true, None),
+            MainProcessRequest::release_sanitizer_slot(
+                43,
+                false,
+                Some("sanitizer slot cancelled".into()),
             ),
             MainProcessRequest::map(
                 GroupId(2),

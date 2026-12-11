@@ -42,6 +42,7 @@ pub(in crate::process) mod lifecycle;
 pub(in crate::process) mod links;
 pub(in crate::process) mod program;
 pub(in crate::process) mod reports;
+pub(crate) mod sanitizer_slot;
 pub(in crate::process) mod telemetry;
 
 use std::collections::BTreeMap;

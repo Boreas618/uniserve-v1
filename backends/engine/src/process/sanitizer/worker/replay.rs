@@ -7,16 +7,23 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
-use platform::driver_gate::{GroupHold, GroupMember, GroupMode};
-use platform::{PinnedBuffer, Stream};
+use platform::driver_gate::GroupMode;
+use platform::{DeviceId, PinnedBuffer, Stream};
+use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
 
-use crate::process::control::host::CancelSignal;
+use crate::process::control::host::{
+    CancelSignal, current_sanitizer_slots, overlapping_serving_routes,
+};
+use crate::process::control::sanitizer_slot::{
+    SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome, StepHold,
+};
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
 use crate::runner::step;
 use crate::storage::allocation::Storage;
 use crate::storage::pool::{KvStorage, PageTable};
+use storage::runtime::GroupId;
 
 use super::super::group::Peers;
 use super::super::numeric_gate::{
@@ -39,29 +46,54 @@ pub(super) struct ReplayRun {
     pub(super) verify_poison: bool,
 }
 
+/// Maximum Phase-1 retry attempts when live serving topology changes between snapshot and commit.
+const MAX_SLOT_RETRIES: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+struct HostOverlapReport {
+    has_slots: bool,
+    overlapping_gpus: usize,
+    peer_driven_groups: Vec<(String, u64, u64, u8)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClusterOverlapPlan {
+    total_overlap_gpus: usize,
+    all_peer_groups: Vec<(String, u64, u64, u8)>,
+    token: u64,
+}
+
+enum HostDispatchOutcome {
+    Direct {
+        actions: Vec<Option<SanitizerSlotAction>>,
+        hold: Option<Arc<StepHold>>,
+    },
+    Slot {
+        slots: Arc<SanitizerSlotRegistry>,
+        token: u64,
+    },
+}
+
 struct StepSyncState {
     round: u64,
     arrived: usize,
-    pending_holds: Vec<Arc<GroupHold>>,
+    in_host_dispatch: bool,
+    remaining_waiters: usize,
+    staged: Vec<(DeviceId, SanitizerSlotAction)>,
+    dispatched: Option<HostDispatchOutcome>,
     aborted: Option<String>,
 }
 
-/// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks acquire one shared
-/// [`GroupHold`] per GPU step (preventing concurrent `driver_op` or stream-capture arrivals from
-/// splitting local collective ranks) and aborting in microseconds when [`CancelSignal`] triggers
-/// or any sibling rank fails.
+/// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
+/// atomically — directly under one host-shared [`StepHold`] when cluster-wide serving overlap is
+/// `<= 1` GPU, or hardware-fenced through overlapping serving workers via `Job::SanitizerSlot`
+/// when overlap is `>= 2` GPUs — and aborting in microseconds when [`CancelSignal`] triggers or
+/// any sibling rank fails.
 pub(super) struct StepSync {
     ranks: usize,
     cancel: Arc<CancelSignal>,
     state: Mutex<StepSyncState>,
     cv: Condvar,
-}
-
-/// Per-rank RAII permit for one GPU step: drops [`GroupMember`] before its shared [`GroupHold`]
-/// so `ThreadLockState` clears before the global gate releases and before `stream.synchronize()`.
-pub(super) struct StepPermit {
-    _member: GroupMember,
-    _hold: Option<Arc<GroupHold>>,
 }
 
 /// Aborts a [`StepSync`] if a rank thread exits early without calling [`Self::finish`].
@@ -101,7 +133,10 @@ impl StepSync {
             state: Mutex::new(StepSyncState {
                 round: 0,
                 arrived: 0,
-                pending_holds: Vec::new(),
+                in_host_dispatch: false,
+                remaining_waiters: 0,
+                staged: Vec::new(),
+                dispatched: None,
                 aborted: None,
             }),
             cv: Condvar::new(),
@@ -109,7 +144,7 @@ impl StepSync {
         let weak = Arc::downgrade(&sync);
         cancel.on_cancel(move || {
             if let Some(sync) = weak.upgrade() {
-                sync.abort("sanitizer replay cancelled");
+                sync.abort_from_cancel("sanitizer replay cancelled");
             }
         });
         sync
@@ -120,79 +155,419 @@ impl StepSync {
         if state.aborted.is_none() {
             state.aborted = Some(reason.into());
         }
-        state.pending_holds.clear();
+        state.staged.clear();
         self.cv.notify_all();
     }
 
-    /// Rendezvous all local sanitizer ranks and enters one shared [`GroupHold`] in `mode`.
-    ///
-    /// Lock order: `StepSync::state` is released before calling `GroupHold::acquire(mode)` so
-    /// global `driver_gate` acquisition never nests under a local mutex and cancellation can
-    /// always wake waiting ranks immediately.
-    pub(super) fn enter(&self, mode: GroupMode) -> Result<StepPermit> {
+    fn abort_from_cancel(&self, reason: impl Into<String>) {
+        let mut state = service::lock(&self.state);
+        if state.in_host_dispatch {
+            // The host dispatch coordinator monitors `cancel` directly before commit and must let
+            // any already-committed collective finish cleanly across all local ranks.
+            return;
+        }
+        if state.aborted.is_none() {
+            state.aborted = Some(reason.into());
+        }
+        state.staged.clear();
+        self.cv.notify_all();
+    }
+
+    /// Rendezvous all local sanitizer ranks and dispatches each rank's pre-staged GPU step
+    /// `launch` either directly under one host-shared [`StepHold`] (when cluster-wide serving
+    /// overlap is `<= 1` GPU) or hardware-fenced through overlapping serving workers via
+    /// `Job::SanitizerSlot` (when cluster-wide serving overlap is `>= 2` GPUs).
+    pub(super) fn dispatch_step(
+        &self,
+        device: DeviceId,
+        stream: Option<Stream>,
+        mode: GroupMode,
+        peers: &Peers,
+        launch: impl FnOnce() -> crate::error::Result<()> + Send + 'static,
+    ) -> Result<()> {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
-        if self.ranks <= 1 {
-            return Ok(StepPermit {
-                _member: GroupHold::enter(mode),
-                _hold: None,
-            });
-        }
-        let mut state = service::lock(&self.state);
-        if let Some(reason) = &state.aborted {
-            bail!("{reason}");
-        }
-        let my_round = state.round;
-        state.arrived += 1;
-        if state.arrived == self.ranks {
-            drop(state);
-            let hold = Arc::new(GroupHold::acquire(mode));
+        let action = SanitizerSlotAction::new(stream, mode, launch)
+            .guarded_by(Arc::clone(self.cancel.remap_gate()));
+        let (my_round, my_index, staged) = {
             let mut state = service::lock(&self.state);
-            if let Some(reason) = state.aborted.clone() {
-                drop(state);
-                drop(hold);
+            if let Some(reason) = &state.aborted {
                 bail!("{reason}");
             }
-            if self.cancel.is_cancelled() {
-                state.aborted = Some("sanitizer replay cancelled".to_owned());
-                self.cv.notify_all();
-                drop(state);
-                drop(hold);
-                bail!("sanitizer replay cancelled");
+            let my_round = state.round;
+            let my_index = state.staged.len();
+            state.staged.push((device, action));
+            state.arrived += 1;
+            if state.arrived == self.ranks {
+                let staged = std::mem::take(&mut state.staged);
+                state.in_host_dispatch = true;
+                (my_round, my_index, Some(staged))
+            } else {
+                (my_round, my_index, None)
             }
-            state.pending_holds = (1..self.ranks).map(|_| Arc::clone(&hold)).collect();
-            state.round += 1;
-            state.arrived = 0;
-            self.cv.notify_all();
-            drop(state);
-            let member = hold.join();
-            return Ok(StepPermit {
-                _member: member,
-                _hold: Some(hold),
+        };
+
+        if let Some(staged) = staged {
+            struct HostDispatchGuard<'a> {
+                sync: &'a StepSync,
+                done: bool,
+            }
+            impl Drop for HostDispatchGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        let mut state = service::lock(&self.sync.state);
+                        state.in_host_dispatch = false;
+                        if state.aborted.is_none() {
+                            state.aborted =
+                                Some("sanitizer host step dispatch panicked".to_owned());
+                        }
+                        state.dispatched = None;
+                        self.sync.cv.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = HostDispatchGuard {
+                sync: self,
+                done: false,
+            };
+            let outcome = dispatch_host_step(staged, peers, &self.cancel);
+            match outcome {
+                Err(error) => {
+                    guard.done = true;
+                    let mut state = service::lock(&self.state);
+                    state.in_host_dispatch = false;
+                    if state.aborted.is_none() {
+                        state.aborted = Some(format!("{error:#}"));
+                    }
+                    state.dispatched = None;
+                    self.cv.notify_all();
+                    return Err(error);
+                }
+                Ok(HostDispatchOutcome::Direct { mut actions, hold }) => {
+                    guard.done = true;
+                    let my_action = {
+                        let mut state = service::lock(&self.state);
+                        state.in_host_dispatch = false;
+                        if let Some(reason) = state.aborted.clone() {
+                            state.dispatched = None;
+                            self.cv.notify_all();
+                            drop(state);
+                            drop(hold);
+                            bail!("{reason}");
+                        }
+                        if self.cancel.is_cancelled() {
+                            state.aborted = Some("sanitizer replay cancelled".to_owned());
+                            state.dispatched = None;
+                            self.cv.notify_all();
+                            drop(state);
+                            drop(hold);
+                            bail!("sanitizer replay cancelled");
+                        }
+                        let my_action = actions[my_index]
+                            .take()
+                            .ok_or_else(|| anyhow!("missing staged sanitizer action"))?;
+                        if self.ranks > 1 {
+                            state.dispatched = Some(HostDispatchOutcome::Direct {
+                                actions,
+                                hold: hold.clone(),
+                            });
+                            state.remaining_waiters = self.ranks - 1;
+                        }
+                        state.round += 1;
+                        state.arrived = 0;
+                        self.cv.notify_all();
+                        my_action
+                    };
+                    return my_action.execute_direct_under(hold).map_err(Into::into);
+                }
+                Ok(HostDispatchOutcome::Slot { slots, token }) => {
+                    guard.done = true;
+                    // Cluster-wide commit already succeeded: deliver `Slot { slots, token }` to
+                    // all local ranks even if cancellation arrived concurrently so every local
+                    // rank completes its side of the committed collective cleanly.
+                    {
+                        let mut state = service::lock(&self.state);
+                        state.in_host_dispatch = false;
+                        if self.ranks > 1 {
+                            state.dispatched = Some(HostDispatchOutcome::Slot {
+                                slots: Arc::clone(&slots),
+                                token,
+                            });
+                            state.remaining_waiters = self.ranks - 1;
+                        }
+                        state.round += 1;
+                        state.arrived = 0;
+                        self.cv.notify_all();
+                    }
+                    return wait_slot_outcome(&slots, device, token);
+                }
+            }
+        }
+
+        let waiter_task = {
+            let mut state = service::lock(&self.state);
+            while state.round == my_round && (state.aborted.is_none() || state.in_host_dispatch) {
+                state = self
+                    .cv
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if state.round > my_round {
+                let task = match state.dispatched.as_mut() {
+                    Some(HostDispatchOutcome::Direct { actions, hold }) => {
+                        let action = actions[my_index]
+                            .take()
+                            .ok_or_else(|| anyhow!("missing staged sanitizer action"))?;
+                        Ok((Some((action, hold.clone())), None))
+                    }
+                    Some(HostDispatchOutcome::Slot { slots, token }) => {
+                        Ok((None, Some((Arc::clone(slots), *token))))
+                    }
+                    None => Err(anyhow!("sanitizer step barrier lost its dispatch outcome")),
+                };
+                state.remaining_waiters = state.remaining_waiters.saturating_sub(1);
+                if state.remaining_waiters == 0 {
+                    state.dispatched = None;
+                }
+                task?
+            } else {
+                let reason = state
+                    .aborted
+                    .clone()
+                    .unwrap_or_else(|| "sanitizer replay aborted".to_owned());
+                bail!("{reason}");
+            }
+        };
+
+        match waiter_task {
+            (Some((action, hold)), None) => action.execute_direct_under(hold).map_err(Into::into),
+            (None, Some((slots, token))) => wait_slot_outcome(&slots, device, token),
+            _ => bail!("invalid sanitizer step dispatch state"),
+        }
+    }
+}
+
+fn combined_mode(staged: &[(DeviceId, SanitizerSlotAction)]) -> GroupMode {
+    if staged
+        .iter()
+        .any(|(_, action)| action.mode() == GroupMode::Eager)
+    {
+        GroupMode::Eager
+    } else {
+        GroupMode::GraphSubmit
+    }
+}
+
+fn wait_slot_outcome(slots: &SanitizerSlotRegistry, device: DeviceId, token: u64) -> Result<()> {
+    match slots.wait_or_take(device, token) {
+        SlotWaitOutcome::Completed(result) => result.map_err(Into::into),
+        SlotWaitOutcome::RunDirect(action, hold) => {
+            action.execute_direct_under(hold).map_err(Into::into)
+        }
+        SlotWaitOutcome::Aborted(_, reason) => {
+            bail!("committed sanitizer slot aborted unexpectedly: {reason}")
+        }
+    }
+}
+
+/// Host-level coordinator executed once per sanitizer GPU step after all `R` local sanitizer ranks
+/// finish staging their inputs and reach [`StepSync::dispatch_step`].
+fn dispatch_host_step(
+    mut staged: Vec<(DeviceId, SanitizerSlotAction)>,
+    peers: &Peers,
+    cancel: &CancelSignal,
+) -> Result<HostDispatchOutcome> {
+    let slots = current_sanitizer_slots();
+    for attempt in 0..MAX_SLOT_RETRIES {
+        if cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
+        }
+        let local_devices: Vec<DeviceId> = staged.iter().map(|(device, _)| *device).collect();
+        let (overlapping_gpus, peer_driven_groups) = match slots.as_ref() {
+            Some(_) => {
+                let snap = overlapping_serving_routes(&local_devices, &[]);
+                let count = snap.expected_routes.len();
+                let peer_groups: Vec<(String, u64, u64, u8)> = snap
+                    .peer_driven_groups
+                    .into_iter()
+                    .map(|((dep, epoch, eng), group)| (dep, epoch, eng, group.0))
+                    .collect();
+                (count, peer_groups)
+            }
+            None => (0, Vec::new()),
+        };
+
+        let leader_slots = slots.as_ref();
+        let plan = peers
+            .agree(
+                HostOverlapReport {
+                    has_slots: slots.is_some(),
+                    overlapping_gpus,
+                    peer_driven_groups,
+                },
+                |parts| {
+                    let all_have_slots = parts.iter().all(|part| part.has_slots);
+                    let total_overlap_gpus: usize =
+                        parts.iter().map(|part| part.overlapping_gpus).sum();
+                    let mut all_peer_groups: Vec<(String, u64, u64, u8)> = parts
+                        .into_iter()
+                        .flat_map(|part| part.peer_driven_groups)
+                        .collect();
+                    all_peer_groups.sort();
+                    all_peer_groups.dedup();
+                    let token = if all_have_slots && total_overlap_gpus >= 2 {
+                        leader_slots.map_or(0, |registry| registry.next_token())
+                    } else {
+                        0
+                    };
+                    ClusterOverlapPlan {
+                        total_overlap_gpus,
+                        all_peer_groups,
+                        token,
+                    }
+                },
+            )
+            .map_err(|failure| anyhow!(failure.reason))?;
+
+        if plan.token == 0 {
+            // One launch permit for the whole step, then its shared driver-gate hold
+            // ([`StepHold`]): never a permit per rank under an already held gate.
+            let hold = (staged.len() > 1).then(|| {
+                let gate = staged.iter().find_map(|(_, action)| action.remap_gate());
+                Arc::new(StepHold::acquire(gate, combined_mode(&staged)))
+            });
+            let actions = staged.into_iter().map(|(_, action)| Some(action)).collect();
+            return Ok(HostDispatchOutcome::Direct { actions, hold });
+        }
+
+        let registry = slots
+            .as_ref()
+            .ok_or_else(|| anyhow!("sanitizer slot registry absent for multi-GPU overlap"))?;
+        let token = plan.token;
+        let extra_peer_groups: Vec<((String, u64, u64), GroupId)> = plan
+            .all_peer_groups
+            .into_iter()
+            .map(|(dep, epoch, eng, group)| ((dep, epoch, eng), GroupId(group)))
+            .collect();
+
+        // Snapshot expected local serving routes and immediately drop all route leases BEFORE
+        // registering and entering the cross-host agreement barrier.
+        let expected_map = {
+            let snap = overlapping_serving_routes(&local_devices, &[]);
+            snap.expected_routes
+        };
+        for (device, action) in staged.drain(..) {
+            let expected = expected_map.get(&device).cloned().unwrap_or_default();
+            registry.register(device, token, expected, action);
+        }
+
+        if let Err(failure) = peers.agree(true, |parts| parts.into_iter().all(|ok| ok)) {
+            for &device in &local_devices {
+                registry.remove_if_unclaimed(device, token);
+            }
+            return Err(anyhow!(failure.reason));
+        }
+
+        // Dispatch `SanitizerSlot` synchronously onto every overlapping scheduler-node `Route` on
+        // this host, dropping every `RouteDispatchLease` before Phase-1 wait. Comparing
+        // `snap.expected_routes != expected_map` closes the microsecond window where a route
+        // starts or closes between `register` and dispatch.
+        let mut prepared_slots = Vec::new();
+        let mut dispatch_err: Option<String> = None;
+        {
+            let snap = overlapping_serving_routes(&local_devices, &extra_peer_groups);
+            if snap.expected_routes != expected_map {
+                dispatch_err = Some(
+                    "overlapping serving topology changed during sanitizer slot setup".to_owned(),
+                );
+            } else {
+                for (lease, groups) in snap.scheduler_routes {
+                    match lease.route().prepare_sanitizer_slot(&groups, token) {
+                        Ok(prepared) => prepared_slots.push(prepared),
+                        Err(error) => {
+                            dispatch_err = Some(format!("prepare_sanitizer_slot failed: {error}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cancel_rx = cancel.channel();
+        let mut local_ok = dispatch_err.is_none();
+        if local_ok {
+            for prepared in &mut prepared_slots {
+                if let Err(reason) = prepared.wait_phase1(&cancel_rx) {
+                    dispatch_err = Some(reason);
+                    local_ok = false;
+                    break;
+                }
+            }
+        }
+        if !local_ok {
+            let reason = dispatch_err
+                .clone()
+                .unwrap_or_else(|| "sanitizer slot Phase-1 aborted".to_owned());
+            for prepared in prepared_slots.drain(..) {
+                prepared.abort(reason.clone());
+            }
+        }
+
+        let commit = match peers.agree(local_ok, |parts| parts.into_iter().all(|ok| ok)) {
+            Ok(commit) => commit,
+            Err(failure) => {
+                for prepared in prepared_slots.drain(..) {
+                    prepared.abort(failure.reason.clone());
+                }
+                for &device in &local_devices {
+                    registry.remove_if_unclaimed(device, token);
+                }
+                return Err(anyhow!(failure.reason));
+            }
+        };
+
+        if commit {
+            registry.ensure_hold_attached(token);
+            registry.mark_committed(&local_devices, token);
+            for prepared in prepared_slots {
+                prepared.proceed();
+            }
+            return Ok(HostDispatchOutcome::Slot {
+                slots: Arc::clone(registry),
+                token,
             });
         }
 
-        while state.round == my_round && state.aborted.is_none() {
-            state = self
-                .cv
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let abort_reason =
+            dispatch_err.unwrap_or_else(|| "peer host aborted sanitizer slot Phase-1".to_owned());
+        for prepared in prepared_slots.drain(..) {
+            prepared.abort(abort_reason.clone());
         }
-        if let Some(reason) = &state.aborted {
-            bail!("{reason}");
+        for &device in &local_devices {
+            registry.abort_before_commit(device, token, abort_reason.clone());
         }
-        let hold = state
-            .pending_holds
-            .pop()
-            .ok_or_else(|| anyhow!("sanitizer step barrier lost its shared driver_gate hold"))?;
-        drop(state);
-        let member = hold.join();
-        Ok(StepPermit {
-            _member: member,
-            _hold: Some(hold),
-        })
+        for &device in &local_devices {
+            match registry.wait_or_take(device, token) {
+                SlotWaitOutcome::Aborted(action, _) => staged.push((device, action)),
+                SlotWaitOutcome::Completed(_) | SlotWaitOutcome::RunDirect(_, _) => {
+                    bail!(
+                        "uncommitted sanitizer slot ({device}, {token}) did not return unlaunched action"
+                    );
+                }
+            }
+        }
+        tracing::debug!(
+            attempt = attempt + 1,
+            token,
+            total_overlap_gpus = plan.total_overlap_gpus,
+            reason = %abort_reason,
+            "sanitizer slot Phase-1 aborted; retrying with refreshed serving topology"
+        );
     }
+
+    bail!("sanitizer slot exceeded {MAX_SLOT_RETRIES} Phase-1 retries without consensus")
 }
 
 /// Captures CUDA graphs on each sanitizer rank's least-priority primary-context stream for every
@@ -217,9 +592,7 @@ fn capture_shadow_buckets(
         .buckets
         .iter()
         .enumerate()
-        .filter(|&(idx, bucket)| {
-            bucket_counts[idx] > 0 && (bucket.is_decode() || bucket_counts[idx] >= 2)
-        })
+        .filter(|&(idx, _)| bucket_counts[idx] > 0)
         .map(|(idx, _)| idx)
         .collect();
     if wanted.is_empty() {
@@ -237,17 +610,18 @@ fn capture_shadow_buckets(
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
                 spawn_rank(scope, index, move || {
-                    let (runner, kernels) = match candidate {
+                    let (runner_arc, kernels) = match candidate {
                         Some(candidate) => {
                             let kernels = Arc::clone(&candidate.kernels);
-                            match candidate.replacement.as_mut() {
-                                Some((_, runner, _, _)) => (runner, kernels),
-                                None => (&mut rank.runner, kernels),
+                            match candidate.replacement.as_ref() {
+                                Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
+                                None => (Arc::clone(&rank.runner), kernels),
                             }
                         }
-                        None => (&mut rank.runner, Arc::clone(&rank.kernels)),
+                        None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
                     };
-                    let graphs = Forward::graphs(runner);
+                    let runner = service::lock(&runner_arc);
+                    let graphs = Forward::graphs(&*runner);
                     let mut captured = BTreeSet::new();
                     for &bucket_idx in wanted {
                         if cancel.is_cancelled() {
@@ -259,7 +633,7 @@ fn capture_shadow_buckets(
                             continue;
                         }
                         match graphs.capture_shadow_bucket(
-                            runner,
+                            &*runner,
                             bucket,
                             Arc::clone(&kernels),
                             |block| runner.idle_inputs(bucket, block),
@@ -375,7 +749,7 @@ pub(super) fn run_replay_suites_with_forced(
                             plan,
                             forced.as_ref(),
                             run,
-                            (&sync, &cancel, graphed_buckets),
+                            (&sync, &cancel, graphed_buckets, peers),
                         ),
                     );
                     if outcome.is_ok() {
@@ -413,23 +787,23 @@ fn run_replay_suite(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
-    (sync, cancel, graphed_buckets): (&StepSync, &CancelSignal, &BTreeSet<usize>),
+    (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
     let (runner, union_owner, region, kernels) = match candidate {
         Some(candidate) => {
             let kernels = Arc::clone(&candidate.kernels);
-            match candidate.replacement.as_mut() {
+            match candidate.replacement.as_ref() {
                 Some((_, runner, region, _)) => (
-                    runner,
-                    Some(&mut rank.runner),
+                    Arc::clone(runner),
+                    Some(Arc::clone(&rank.runner)),
                     region.as_ref().map_or(&rank.region, |(region, _)| region),
                     kernels,
                 ),
-                None => (&mut rank.runner, None, &rank.region, kernels),
+                None => (Arc::clone(&rank.runner), None, &rank.region, kernels),
             }
         }
         None => (
-            &mut rank.runner,
+            Arc::clone(&rank.runner),
             None,
             &rank.region,
             Arc::clone(&rank.kernels),
@@ -438,6 +812,7 @@ fn run_replay_suite(
     let mut side = RankSide {
         runner,
         union_owner,
+        device: rank.device,
         cache: &rank.cache,
         poison_layout: &rank.poison_layout,
         region,
@@ -451,6 +826,7 @@ fn run_replay_suite(
         sync,
         cancel,
         graphed_buckets,
+        peers,
     };
     let outputs = run_replay_steps(&mut side, plan, forced)?;
     let tampering = if run.verify_poison {
@@ -509,11 +885,12 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 }
 
 struct RankSide<'a> {
-    runner: &'a mut step::ModelRunner,
+    runner: Arc<Mutex<step::ModelRunner>>,
     /// When `runner` is a remodeled candidate instance (which shares `regions` but owns no
     /// expert-union `Member`), points at the golden rank's union owner so each shadow step writes
     /// `bucket.capacity` to the transport before launching.
-    union_owner: Option<&'a mut step::ModelRunner>,
+    union_owner: Option<Arc<Mutex<step::ModelRunner>>>,
+    device: DeviceId,
     cache: &'a Mutex<KvStorage>,
     poison_layout: &'a PoisonLayout,
     region: &'a Arc<Storage>,
@@ -527,6 +904,7 @@ struct RankSide<'a> {
     sync: &'a StepSync,
     cancel: &'a CancelSignal,
     graphed_buckets: &'a BTreeSet<usize>,
+    peers: &'a Peers,
 }
 
 /// Metadata for a single replay step's async DMA copies queued into a rank's reusable
@@ -553,7 +931,7 @@ impl ReplaySide for RankSide<'_> {
             .collect();
         service::lock(self.cache).poison_arena(self.stream, POISON_WORD, &active_runs)?;
         reset_region(self.region, self.stream)?;
-        self.runner
+        service::lock(&self.runner)
             .start_probe_slots(&plan.steps[0].columns, &plan.active_slots)?;
         Ok(())
     }
@@ -568,30 +946,36 @@ impl ReplaySide for RankSide<'_> {
             .step(format!("step {}/{total} ({})", index + 1, step.label));
         let began = Instant::now();
         let bucket = &plan.buckets[step.bucket];
-        let rows = bucket.logits() as usize;
+        let active_rows = match bucket.is_decode() {
+            true => step.columns.rows.calls.len() * (bucket.stride() as usize),
+            false => step.columns.rows.rows(),
+        };
+        let bucket_logits = bucket.logits() as usize;
         let scored = step.scored;
         let speculates = plan.speculates();
         let tables = self.tables;
         let kernels = Arc::clone(&self.kernels);
         let watch = Arc::clone(self.watch);
         let sync = self.sync;
+        let device = self.device;
+        let peers = self.peers;
         let graphed = self.graphed_buckets.contains(&step.bucket);
 
         let launched = Instant::now();
-        match self.union_owner.as_deref_mut() {
-            Some(owner) => owner.prepare_shadow_exchange(bucket)?,
-            None => self.runner.prepare_shadow_exchange(bucket)?,
+        match &self.union_owner {
+            Some(owner) => service::lock(owner).prepare_shadow_exchange(bucket)?,
+            None => service::lock(&self.runner).prepare_shadow_exchange(bucket)?,
         }
-        let runner = &*self.runner;
         let readback = &mut *self.readback;
         let staged = if graphed {
-            Forward::graphs(runner).run_shadow_graphed(
-                runner,
+            let runner = service::lock(&self.runner);
+            Forward::graphs(&*runner).run_shadow_graphed(
+                &*runner,
                 (bucket, kernels),
                 |block| runner.probe_inputs(bucket, &step.columns, tables, block),
                 || runner.shadow_forward(bucket).map(drop),
-                || {
-                    sync.enter(GroupMode::GraphSubmit)
+                |stream, mode, launch| {
+                    sync.dispatch_step(device, Some(stream), mode, peers, launch)
                         .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
                 },
                 |outputs, stream| {
@@ -599,10 +983,11 @@ impl ReplaySide for RankSide<'_> {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
-                        runner,
+                        &runner,
                         stream,
                         readback,
                         (chosen, logits),
+                        (active_rows, bucket_logits),
                         scored,
                         speculates,
                     )?;
@@ -610,28 +995,51 @@ impl ReplaySide for RankSide<'_> {
                 },
             )?
         } else {
-            Forward::graphs(runner).run_shadow_eager(
-                runner,
-                bucket,
-                (kernels, watch as _),
-                |block| runner.probe_inputs(bucket, &step.columns, tables, block),
+            let prep = {
+                let runner = service::lock(&self.runner);
+                Forward::graphs(&*runner).begin_shadow_step(&*runner, bucket, kernels, |block| {
+                    runner.probe_inputs(bucket, &step.columns, tables, block)
+                })?
+            };
+            let launch_stream = prep.stream().clone();
+            let runner_arc = Arc::clone(&self.runner);
+            let bucket_owned = bucket.clone();
+            let out_slot: Arc<Mutex<Option<(Tensor, Tensor)>>> = Arc::new(Mutex::new(None));
+            let out_writer = Arc::clone(&out_slot);
+            let launch_result = sync
+                .dispatch_step(
+                    device,
+                    Some(launch_stream),
+                    GroupMode::Eager,
+                    peers,
+                    move || {
+                        let runner = service::lock(&runner_arc);
+                        let outputs = Forward::graphs(&*runner).execute_shadow_eager_body(
+                            &*runner,
+                            watch as _,
+                            |_| runner.shadow_forward(&bucket_owned),
+                        )?;
+                        *service::lock(&out_writer) = outputs;
+                        Ok(())
+                    },
+                )
+                .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")));
+            let runner = service::lock(&self.runner);
+            Forward::graphs(&*runner).finish_shadow_step(
+                &*runner,
+                prep,
+                launch_result,
                 |stream| {
-                    // Hold `GroupMode::Eager` strictly across `shadow_forward` and drop it before
-                    // `queue_probe_readback` (which may allocate pinned memory) and stream sync.
-                    let outputs = {
-                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
-                            crate::error::Error::Invariant(format!("{error:#}"))
-                        })?;
-                        runner.shadow_forward(bucket)?
-                    };
+                    let outputs = service::lock(&out_slot).take();
                     let Some((chosen, logits)) = outputs else {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
-                        runner,
+                        &runner,
                         stream,
                         readback,
                         (&chosen, &logits),
+                        (active_rows, bucket_logits),
                         scored,
                         speculates,
                     )?;
@@ -643,8 +1051,10 @@ impl ReplaySide for RankSide<'_> {
         let Some(staged) = staged else {
             return Ok(None);
         };
-        let outputs =
-            decode_probe_readback(self.runner, staged, rows, scored, &step.columns.slots)?;
+        let outputs = {
+            let runner = service::lock(&self.runner);
+            decode_probe_readback(&runner, staged, active_rows, scored, &step.columns.slots)?
+        };
         if self.rank_index == 0 {
             tracing::info!(
                 phase = self.phase,
@@ -665,14 +1075,14 @@ impl ReplaySide for RankSide<'_> {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
-        Ok(self.runner.set_probe_futures(slot, futures)?)
+        Ok(service::lock(&self.runner).set_probe_futures(slot, futures)?)
     }
 
     fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
-        Ok(self.runner.set_probe_futures_batch(updates)?)
+        Ok(service::lock(&self.runner).set_probe_futures_batch(updates)?)
     }
 
     fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
@@ -1233,15 +1643,16 @@ fn last_choices(
         .collect()
 }
 
-/// Queues async DtoH copies of `chosen`, `logits` (when `scored`), and (when `speculates`) the
-/// whole `future` and `lengths` tables into `readback`'s reusable page-locked host buffer on
-/// `stream`, behind the step's forward and ahead of
-/// [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single synchronization.
+/// Queues async DtoH copies of `chosen`, `logits` (sliced to the leading `active_rows` out of
+/// `bucket_logits` when `scored`, excluding padding rows on serving-aligned buckets), and (when
+/// `speculates`) the whole `future` and `lengths` tables into `readback`'s reusable page-locked
+/// host buffer on `stream`, behind the step's forward and ahead of the step's single stream sync.
 fn queue_probe_readback(
     runner: &step::ModelRunner,
     stream: &Stream,
     readback: &mut PinnedReadback,
     (chosen, logits): (&Tensor, &Tensor),
+    (active_rows, bucket_logits): (usize, usize),
     scored: bool,
     speculates: bool,
 ) -> crate::error::Result<StagedReadback> {
@@ -1266,9 +1677,20 @@ fn queue_probe_readback(
 
     let logits_lease = if scored {
         let (src, len) = tensor_lease(logits)?;
+        if bucket_logits == 0 || active_rows > bucket_logits || !len.is_multiple_of(bucket_logits) {
+            return Err(crate::error::Error::Invariant(format!(
+                "sanitizer logits shape mismatch: bytes={len}, active_rows={active_rows}, bucket_logits={bucket_logits}"
+            )));
+        }
+        let active_len = (len / bucket_logits) * active_rows;
+        let src = if active_len < len {
+            src.slice(0, active_len as u64)?
+        } else {
+            src
+        };
         let offset = total.next_multiple_of(16);
-        total = offset + len;
-        Some((src, (offset, len, logits.dtype())))
+        total = offset + active_len;
+        Some((src, (offset, active_len, logits.dtype())))
     } else {
         None
     };
