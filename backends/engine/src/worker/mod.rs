@@ -709,14 +709,22 @@ pub(crate) enum Job {
     /// Install what the capture thread stashed for one bucket of the generation of this number
     /// (a no-op when already popped and installed on demand or when the generation was cancelled).
     Captured { generation: u64, key: Key },
-    /// Install (when `install == true`) or discard (when `install == false`) an asynchronously
-    /// captured, pre-instantiated cold bucket graph for `generation`. Ordered across all ranks of
-    /// a multi-rank group through `Route` so every rank activates the graph at the same batch
-    /// boundary.
+    /// Phase-1 cross-rank cold-graph staging: validates and moves a pre-instantiated cold graph
+    /// for `(generation, key)` into `Graphs::staged_cold` without activating replay yet, reporting
+    /// [`completion::ColdInstallAck::Installed`] or [`completion::ColdInstallAck::Dropped`] via
+    /// `ack`.
+    StageCold {
+        generation: u64,
+        key: Key,
+        ack: completion::ColdAckTicket,
+    },
+    /// Phase-2 or single-rank cold-graph activation or discard for `(generation, key)`. Ordered
+    /// across all ranks of a multi-rank group through `Route` so every rank activates (or
+    /// discards) the graph at the same batch boundary.
     InstallCold {
         generation: u64,
         key: Key,
-        install: bool,
+        action: completion::ColdInstallAction,
     },
     /// Switch these buckets to the prepared generation of this number ahead of the others.
     SwitchBuckets(u64, Vec<Key>),
@@ -784,6 +792,7 @@ impl Job {
             Self::Capture { .. } => c"hlse.worker.capture",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
+            Self::StageCold { .. } => c"hlse.worker.stage_cold",
             Self::InstallCold { .. } => c"hlse.worker.install_cold",
             Self::SwitchBuckets(..) => c"hlse.worker.switch_buckets",
             Self::Switch(_) => c"hlse.worker.switch",
@@ -848,14 +857,25 @@ impl std::fmt::Display for Job {
                 "installing bucket {} of runner {} for generation {generation}",
                 key.1, key.0
             ),
+            Self::StageCold {
+                generation, key, ..
+            } => write!(
+                formatter,
+                "staging cold bucket {} of runner {} for generation {generation}",
+                key.1, key.0,
+            ),
             Self::InstallCold {
                 generation,
                 key,
-                install,
+                action,
             } => write!(
                 formatter,
                 "{} cold bucket {} of runner {} for generation {generation}",
-                if *install { "installing" } else { "discarding" },
+                match action {
+                    completion::ColdInstallAction::DirectInstall => "installing",
+                    completion::ColdInstallAction::Activate => "activating",
+                    completion::ColdInstallAction::Discard { .. } => "discarding",
+                },
                 key.1,
                 key.0,
             ),
@@ -1571,18 +1591,31 @@ impl Worker {
         self.readiness.wait_cold_ready(generation, &key)
     }
 
-    /// Submits an ordered job installing (when `install == true`) or discarding (when
-    /// `install == false`) a stashed cold graph for `(generation, key)` between adjacent batches.
+    /// Submits Phase-1 cross-rank cold-graph staging for `(generation, key)` and returns a
+    /// [`completion::ColdAck`] settled once this worker confirms whether the graph was staged (or
+    /// already active) or dropped.
+    pub(crate) fn stage_cold(&self, generation: u64, key: Key) -> Result<completion::ColdAck> {
+        let (ack, state) = completion::ColdAck::pending();
+        let _ = self.queue.submit(Job::StageCold {
+            generation,
+            key,
+            ack: completion::ColdAckTicket::new(state),
+        })?;
+        Ok(ack)
+    }
+
+    /// Submits an ordered job executing `action` (`DirectInstall`, `Activate`, or `Discard`) for
+    /// cold bucket `(generation, key)` between adjacent batches.
     pub(crate) fn install_cold(
         &self,
         generation: u64,
         key: Key,
-        install: bool,
+        action: completion::ColdInstallAction,
     ) -> Result<Submission> {
         self.queue.submit(Job::InstallCold {
             generation,
             key,
-            install,
+            action,
         })
     }
 

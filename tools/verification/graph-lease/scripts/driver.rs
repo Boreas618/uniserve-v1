@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::graph_lease::{
-    BipartiteGate, BucketId, BucketRole, CaptureCoordinator, GenId, GraphId, GraphLifecycle,
-    GraphState, GroupMode, LockRank, Phase, RangeId, RunnerId, StreamItemKind, ThreadLockState,
+    BipartiteGate, BucketId, BucketRole, CaptureCoordinator, ColdFinishKind, ColdState, GenId,
+    GraphId, GraphLifecycle, GraphState, GroupMode, LockRank, Phase, RangeId, RunnerId,
+    StreamItemKind, ThreadLockState,
 };
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids};
 
@@ -213,6 +214,7 @@ fn assert_lifecycle_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
 fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     let cc = &st.cc;
     assert_eq!(cc.active_work.unwrap_or(0), tla.get("activeWork").as_u64(), "{ctx}: activeWork");
+    assert_eq!(cc.active_cold.unwrap_or(0), tla.get("activeCold").as_u64(), "{ctx}: activeCold");
     let got_q: BTreeSet<GenId> = cc.queued_work.iter().copied().collect();
     assert_eq!(got_q, as_u64_set(tla.get("queuedWork")), "{ctx}: queuedWork");
     for (r_str, &r_id) in &ids.runners {
@@ -233,19 +235,35 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     let got_stash: BTreeSet<(GenId, (RunnerId, BucketId))> = cc.stash.keys().iter().copied().collect();
     assert_eq!(got_stash, exp_stash, "{ctx}: stash");
 
+    let mut exp_cold: BTreeMap<(GenId, (RunnerId, BucketId)), &str> = BTreeMap::new();
+    for entry in tla.get("coldState").get("$fn").as_arr() {
+        let pair = entry.as_arr();
+        let tup = pair[0].as_arr();
+        let g = tup[0].as_u64();
+        let key = tup[1].as_arr();
+        let wk = (ids.runners[key[0].as_str()], ids.worker_buckets[key[1].as_str()]);
+        exp_cold.insert((g, wk), pair[1].as_str());
+    }
+    for (&(g, wk), &exp_state) in &exp_cold {
+        let got_state = match cc.cold_state.get(&(g, wk)) {
+            None => "none",
+            Some(ColdState::InFlight { .. }) => "in_flight",
+            Some(ColdState::Stashed) => "stashed",
+            Some(ColdState::Failed) => "failed",
+        };
+        assert_eq!(got_state, exp_state, "{ctx}: coldState[({g}, {wk:?})]");
+    }
+
     let exp_bg_c = as_u64_set(tla.get("bgCancelled"));
     let exp_ret = as_u64_set(tla.get("retired"));
     let exp_dr = as_u64_set(tla.get("drained"));
-    let exp_paused = tla.get("coldPausedBelow").as_u64();
     let exp_committed = tla.get("coldCommittedGen").as_u64();
-    assert_eq!(cc.paused_below.unwrap_or(0), exp_paused, "{ctx}: coldPausedBelow");
     assert_eq!(cc.committed_gen, exp_committed, "{ctx}: coldCommittedGen");
     for &g in &ids.capture_gens {
         assert_eq!(cc.is_bg_cancelled(g), exp_bg_c.contains(&g), "{ctx}: bgCancelled[{g}]");
         assert_eq!(cc.is_retired(g), exp_ret.contains(&g), "{ctx}: retired[{g}]");
         assert_eq!(cc.is_drained(g), exp_dr.contains(&g), "{ctx}: drained[{g}]");
-        let exp_cold_blocked =
-            g < exp_committed || exp_ret.contains(&g) || (exp_paused != 0 && g < exp_paused);
+        let exp_cold_blocked = g < exp_committed || exp_ret.contains(&g);
         assert_eq!(cc.is_cold_blocked(g), exp_cold_blocked, "{ctx}: coldBlocked[{g}]");
     }
     let got_pd: BTreeSet<GenId> = cc.pending_drains.iter().copied().collect();
@@ -516,14 +534,61 @@ impl TraceReplay for GraphLeaseReplay {
                 let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
                 let _ = st.cc.take_for_install(g, key);
             }
-            "CapPauseCold" => {
+            "CapCancelInFlightCold" => {
                 let below = args[0].as_u64();
-                st.cc.pause_cold(below);
+                st.cc.cancel_in_flight_cold(below);
             }
-            "CapResumeCold" => {
+            "CapCommitCold" => {
                 let g = args[0].as_u64();
-                let commit = args[1].as_bool();
-                let _ = st.cc.resume_cold(g, commit);
+                st.cc.commit_cold(g);
+            }
+            "CapTryStartCold" => {
+                let g = args[0].as_u64();
+                let key_arr = args[1].as_arr();
+                let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
+                assert!(
+                    st.cc.try_start_cold(g, key).is_some(),
+                    "{ctx}: CapTryStartCold({g}, {key:?}) refused"
+                );
+            }
+            "CapBeginActiveCold" => {
+                let g = args[0].as_u64();
+                assert!(
+                    st.cc.begin_active_cold(g),
+                    "{ctx}: CapBeginActiveCold({g}) refused"
+                );
+            }
+            "CapFinishActiveCold" => {
+                st.cc.finish_active_cold();
+            }
+            "CapFinishCold" => {
+                let g = args[0].as_u64();
+                let key_arr = args[1].as_arr();
+                let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
+                let kind = match args[2].as_str() {
+                    "stashed" => ColdFinishKind::Captured,
+                    "retryable" => ColdFinishKind::TransientRetry,
+                    "failed" => ColdFinishKind::PermanentFailure,
+                    "cancelled" => ColdFinishKind::Cancelled,
+                    other => panic!("{ctx}: unknown CapFinishCold outcome {other}"),
+                };
+                let Some(&ColdState::InFlight { epoch }) = st.cc.cold_state.get(&(g, key)) else {
+                    panic!("{ctx}: CapFinishCold({g}, {key:?}) expected InFlight");
+                };
+                let _ = st.cc.finish_cold(g, epoch, key, kind);
+            }
+            "CapTakeColdForInstall" => {
+                let g = args[0].as_u64();
+                let key_arr = args[1].as_arr();
+                let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
+                let _ = st.cc.take_cold_for_install(g, key);
+            }
+            "CapDiscardCold" => {
+                let g = args[0].as_u64();
+                let key_arr = args[1].as_arr();
+                let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
+                let permanent = args[2].as_bool();
+                st.cc.discard_cold(g, key, permanent);
             }
 
             // Part 4: Production BipartiteGate + ThreadLockState + GroupHold actions

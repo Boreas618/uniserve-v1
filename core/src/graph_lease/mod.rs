@@ -27,8 +27,9 @@ pub mod lifecycle;
 pub mod refinement;
 
 pub use capture::{
-    BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, GenId,
-    InstallDecision, OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
+    BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdFinishDecision,
+    ColdFinishKind, ColdInstallDecision, ColdQuery, ColdState, GenId, InstallDecision,
+    OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
 };
 pub use gate::{BipartiteGate, GateError, GroupMode, LockRank, ThreadLockState};
 pub use lifecycle::{
@@ -242,46 +243,89 @@ mod tests {
     }
 
     #[test]
-    fn capture_coordinator_pause_and_resume_cold_across_rollback_and_commit() {
+    fn capture_coordinator_cold_lifecycle_eviction_retry_and_lease_drain() {
         let mut cc = CaptureCoordinator::new();
+        cc.set_staged_cold_install(true);
         assert!(!cc.is_cold_blocked(1));
 
-        // Prepare(2): cancels background Work < 2 and reversibly pauses cold captures < 2.
+        // 1. Admit a cold bucket on gen 1, mark active, and verify active_cold blocks drain.
+        let epoch0 = cc.try_start_cold(1, (0, 10)).expect("gen 1 admitted");
+        assert!(cc.begin_active_cold(1));
+        assert!(cc.gen_lease_held(1));
+        assert_eq!(cc.query_cold_status(1, (0, 10)), ColdQuery::Pending);
+
+        // 2. Prepare(2) cancels ONLY currently in-flight/stashed cold captures < 2 without
+        //    blocking new cold admissions on live serving gen 1!
         cc.take(CaptureInput::CancelBackgroundOlderThan { next: 2 });
         assert_eq!(cc.next(), Some(CaptureOutput::Ack));
-        cc.take(CaptureInput::PauseCold { below: 2 });
-        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
-        assert!(cc.is_bg_cancelled(1));
-        assert!(cc.is_cold_blocked(1));
-        assert!(!cc.is_cold_blocked(2));
-
-        // Rollback for an unrelated generation does not lift the pause.
-        assert!(!cc.resume_cold(3, false));
-        assert!(cc.is_cold_blocked(1));
-
-        // Rollback(2) lifts the pause and restores cold-capture eligibility for gen 1 even though
-        // `is_bg_cancelled(1)` remains permanently true.
-        cc.take(CaptureInput::ResumeCold {
-            generation: 2,
-            commit: false,
-        });
+        cc.take(CaptureInput::CancelInFlightCold { below: 2 });
         assert_eq!(cc.next(), Some(CaptureOutput::Ack));
         assert!(cc.is_bg_cancelled(1));
         assert!(!cc.is_cold_blocked(1));
+        assert!(cc.is_cold_job_cancelled(1, epoch0, (0, 10)));
 
-        // Commit(2) permanently advances `committed_gen` and lifts any pause <= 2.
-        cc.pause_cold(2);
-        assert!(cc.is_cold_blocked(1));
-        assert!(cc.resume_cold(2, true));
+        // Stale epoch0 finishing after CancelInFlightCold is dropped cleanly.
+        cc.finish_active_cold();
+        assert_eq!(
+            cc.finish_cold(1, epoch0, (0, 10), ColdFinishKind::Captured),
+            ColdFinishDecision::DroppedCancelled {
+                settle_waiters: false
+            }
+        );
+
+        // 3. New cold admission on live gen 1 succeeds during Prepare(2), transient retry leaves
+        //    no permanent tombstone, and immediate re-admission succeeds with a fresh token.
+        let epoch1 = cc
+            .try_start_cold(1, (0, 10))
+            .expect("gen 1 stays unblocked during Prepare(2)");
+        assert_ne!(epoch1, epoch0);
+        assert_eq!(
+            cc.finish_cold(1, epoch1, (0, 10), ColdFinishKind::TransientRetry),
+            ColdFinishDecision::Retryable
+        );
+        assert_eq!(cc.query_cold_status(1, (0, 10)), ColdQuery::Pending);
+        let epoch2 = cc.try_start_cold(1, (0, 10)).expect("retry re-admitted");
+        assert_ne!(epoch2, epoch1);
+
+        // Stashing holds a lease of gen 1 until taken/discarded.
+        assert_eq!(
+            cc.finish_cold(1, epoch2, (0, 10), ColdFinishKind::Captured),
+            ColdFinishDecision::Stashed { direct: false }
+        );
+        assert!(cc.gen_lease_held(1));
+        assert_eq!(cc.query_cold_status(1, (0, 10)), ColdQuery::Ready);
+        assert_eq!(
+            cc.take_cold_for_install(1, (0, 10)),
+            ColdInstallDecision::Install
+        );
+        assert!(!cc.gen_lease_held(1));
+
+        // 4. Mark ready then evict_ready: query_cold_status immediately drops back to Pending.
+        cc.mark_ready(1, (0, 10));
+        assert_eq!(cc.query_cold_status(1, (0, 10)), ColdQuery::Ready);
+        cc.take(CaptureInput::EvictReady {
+            generation: 1,
+            runner: 0,
+            bucket: 10,
+        });
+        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
+        assert_eq!(cc.query_cold_status(1, (0, 10)), ColdQuery::Pending);
+
+        // 5. Permanent failure writes a tombstone that survives CancelInFlightCold, while
+        //    CommitCold(2) permanently blocks gen 1 and purges its entries.
+        let epoch_fail = cc.try_start_cold(1, (0, 11)).unwrap();
+        assert_eq!(
+            cc.finish_cold(1, epoch_fail, (0, 11), ColdFinishKind::PermanentFailure),
+            ColdFinishDecision::Failed
+        );
+        assert_eq!(cc.query_cold_status(1, (0, 11)), ColdQuery::Failed);
+        cc.cancel_in_flight_cold(2);
+        assert_eq!(cc.query_cold_status(1, (0, 11)), ColdQuery::Failed);
+        cc.take(CaptureInput::CommitCold { generation: 2 });
+        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
         assert!(cc.is_cold_blocked(1));
         assert!(!cc.is_cold_blocked(2));
-
-        // A later Prepare(3) -> Rollback(3) restores gen 2 while keeping gen 1 permanently blocked.
-        cc.pause_cold(3);
-        assert!(cc.is_cold_blocked(2));
-        assert!(cc.resume_cold(3, false));
-        assert!(cc.is_cold_blocked(1));
-        assert!(!cc.is_cold_blocked(2));
+        assert!(!cc.cold_state.contains_key(&(1, (0, 11))));
     }
 
     #[test]

@@ -160,6 +160,28 @@ impl Error {
             source: Some(Box::new(source)),
         }
     }
+
+    /// Whether this failure represents transient GPU/storage memory pressure (CUDA out-of-memory,
+    /// storage quota refusal, or temporary resource exhaustion) rather than a deterministic
+    /// non-capturable shape or driver incompatibility.
+    ///
+    /// Cold-bucket capture uses this to distinguish transient OOM—which should reclaim deferred
+    /// releases / graph memory pools and remain retryable on future hits—from permanent capture
+    /// incompatibilities that write a per-generation tombstone.
+    pub fn is_transient_memory_pressure(&self) -> bool {
+        match self {
+            Self::Cuda(err) => err.is_out_of_memory() || err.is_quota(),
+            Self::Ops(ops::Error::Platform(err)) => err.is_out_of_memory() || err.is_quota(),
+            Self::Resource(_) => true,
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => {
+                error.is_transient_memory_pressure()
+            }
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_transient_memory_pressure),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -414,5 +436,48 @@ mod tests {
         assert!(matches!(cancelled.status(), Some(Status::Cancelled)));
         assert!(cancelled.settle(Status::Success(())).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn transient_memory_pressure_distinguishes_oom_and_quota_from_permanent_errors() {
+        let cuda_oom = Error::Cuda(platform::Error::Driver {
+            call: "cuGraphInstantiateWithFlags",
+            code: 2,
+            name: "CUDA_ERROR_OUT_OF_MEMORY",
+            message: "out of memory",
+        });
+        assert!(cuda_oom.is_transient_memory_pressure());
+        assert!(Error::in_flight("cold capture", cuda_oom).is_transient_memory_pressure());
+
+        let quota = Error::Cuda(platform::Error::Quota("headroom exhausted".into()));
+        assert!(quota.is_transient_memory_pressure());
+
+        let ops_oom = Error::Ops(ops::Error::Platform(platform::Error::Quota(
+            "workspace quota".into(),
+        )));
+        assert!(ops_oom.is_transient_memory_pressure());
+        assert!(Error::Resource("temporary scratchpool full").is_transient_memory_pressure());
+
+        let shared_oom = Error::Shared(Arc::new(Error::Resource("shared oom")));
+        assert!(shared_oom.is_transient_memory_pressure());
+
+        // Non-capturable and invalid errors must NOT be classified as transient memory pressure.
+        assert!(!Error::Invalid("unsupported shape".into()).is_transient_memory_pressure());
+        assert!(!Error::Unsupported("dynamic control flow".into()).is_transient_memory_pressure());
+        assert!(
+            !Error::Cuda(platform::Error::Capturing {
+                call: "cuStreamSynchronize"
+            })
+            .is_transient_memory_pressure()
+        );
+        assert!(
+            !Error::Cuda(platform::Error::Driver {
+                call: "cuStreamEndCapture",
+                code: 901,
+                name: "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
+                message: "invalidated",
+            })
+            .is_transient_memory_pressure()
+        );
     }
 }
