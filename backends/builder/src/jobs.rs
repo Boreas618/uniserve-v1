@@ -51,7 +51,7 @@ use proto::config::{BuilderConfig, PeakMemory};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{Cache, Record};
-use crate::child::{Outcome, Sink};
+use crate::child::{Cancellation, Outcome, Sink};
 use crate::environment::{Environment, Toolchain};
 use crate::key::{Build, Key};
 use crate::source::{File as SourceFile, JsonValue, Kind};
@@ -531,6 +531,24 @@ impl Jobs {
         requests: &[Request],
         max_concurrency: Option<usize>,
     ) -> Result<Vec<PathBuf>> {
+        self.ensure_bounded_cancellable(requests, max_concurrency, None)
+    }
+
+    /// As [`Self::ensure_bounded`], also stopping immediately and killing any in-flight compile
+    /// subprocesses or slot waits when `cancel` signals (for example, on `SIGTERM` or `StopEpoch`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] when `cancel` fires; otherwise as [`Self::ensure_bounded`].
+    pub fn ensure_bounded_cancellable(
+        &self,
+        requests: &[Request],
+        max_concurrency: Option<usize>,
+        cancel: Option<&Cancellation>,
+    ) -> Result<Vec<PathBuf>> {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -541,6 +559,9 @@ impl Jobs {
         let mut unique_misses: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut by_key: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
         for (index, request) in requests.iter().enumerate() {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
             if let Some(found) = self.cache.find(&request.key) {
                 results[index] = Some(found);
                 continue;
@@ -574,14 +595,16 @@ impl Jobs {
                 scope.spawn(|| {
                     crate::child::lower_thread_priority();
                     loop {
-                        if failed.load(Ordering::Acquire) {
+                        if failed.load(Ordering::Acquire)
+                            || cancel.is_some_and(Cancellation::is_cancelled)
+                        {
                             break;
                         }
                         let pos = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&slot) = order.get(pos) else {
                             break;
                         };
-                        let result = self.one(miss_requests[slot], per_job_jobs, budget);
+                        let result = self.one(miss_requests[slot], per_job_jobs, budget, cancel);
                         if result.is_err() {
                             failed.store(true, Ordering::Release);
                         }
@@ -605,6 +628,9 @@ impl Jobs {
                         results[index] = Some(path.clone());
                     }
                 }
+                Some(Err(Error::Cancelled)) => {
+                    first_error = Some(Error::Cancelled);
+                }
                 Some(Err(error)) if first_error.is_none() => {
                     first_error = Some(error);
                 }
@@ -614,6 +640,9 @@ impl Jobs {
         if let Some(error) = first_error {
             return Err(error);
         }
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
 
         results
             .into_iter()
@@ -622,7 +651,16 @@ impl Jobs {
     }
 
     /// The module of one request: found, or compiled by a job once this process holds its key.
-    fn one(&self, request: &Request, per_job_jobs: usize, slot_budget: usize) -> Result<PathBuf> {
+    fn one(
+        &self,
+        request: &Request,
+        per_job_jobs: usize,
+        slot_budget: usize,
+        cancel: Option<&Cancellation>,
+    ) -> Result<PathBuf> {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
         if let Some(found) = self.cache.find(&request.key) {
             return Ok(found);
         }
@@ -641,13 +679,19 @@ impl Jobs {
         toolchain.require(kind)?;
 
         let _held = self.cache.hold(&request.key)?;
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
         if let Some(found) = self.cache.find(&request.key) {
             return Ok(found);
         }
 
-        self.with_slot(kind, slot_budget, || {
+        self.with_slot(kind, slot_budget, cancel, || {
             let mut provisioned = BTreeSet::new();
             let staged = loop {
+                if cancel.is_some_and(Cancellation::is_cancelled) {
+                    return Err(Error::Cancelled);
+                }
                 let staged = self.cache.stage(&request.key)?;
                 let workspace = staged.with_extension("work");
                 let misses = staged.with_extension("misses");
@@ -655,9 +699,8 @@ impl Jobs {
                     (environment, toolchain),
                     request,
                     (per_job_jobs, slot_budget),
-                    &workspace,
-                    &staged,
-                    &misses,
+                    (&workspace, &staged, &misses),
+                    cancel,
                 );
                 remove_tree(&workspace);
                 let missed = read_misses(&misses);
@@ -666,6 +709,9 @@ impl Jobs {
                     break staged;
                 };
                 remove_tree(&staged);
+                if matches!(error, Error::Cancelled) {
+                    return Err(error);
+                }
 
                 // A job that failed for pinned files the cache lacked runs again once they are
                 // provisioned; termination is guaranteed because `provisioned` grows strictly over
@@ -678,7 +724,7 @@ impl Jobs {
                     return Err(error);
                 }
                 for miss in &new {
-                    self.provision(environment, request, slot_budget, miss)?;
+                    self.provision(environment, request, slot_budget, miss, cancel)?;
                 }
                 provisioned.extend(new);
             };
@@ -708,9 +754,8 @@ impl Jobs {
         (environment, toolchain): (&Environment, &Toolchain),
         request: &Request,
         (per_job_jobs, slot_budget): (usize, usize),
-        workspace: &Path,
-        output: &Path,
-        misses: &Path,
+        (workspace, output, misses): (&Path, &Path, &Path),
+        cancel: Option<&Cancellation>,
     ) -> Result<()> {
         crate::seal::remove_tree(workspace).map_err(|error| Error::io(workspace, error))?;
         write_workspace_files(workspace, request.source.files())?;
@@ -765,7 +810,7 @@ impl Jobs {
         // `OpenBLAS`, `Rayon`, `CMake`, `MAX_JOBS`) to `per_job_jobs` so concurrent CuTe DSL /
         // CUDA / Triton builds never spawn `workers * host_cpus` threads and starve live serving.
         let threads = per_job_jobs.max(1).to_string();
-        let finished = environment
+        let mut child = environment
             .compile(workspace, self.timeout, self.job_memory(kind, slot_budget))
             .env("XDG_CACHE_HOME", workspace.join(".cache"))
             .env("OMP_NUM_THREADS", &threads)
@@ -783,8 +828,11 @@ impl Jobs {
             .stderr(Sink::File(errors))
             .writable(workspace)
             .writable(output)
-            .writable_file(misses)
-            .run()?;
+            .writable_file(misses);
+        if let Some(cancel) = cancel {
+            child = child.cancel_with(cancel.clone());
+        }
+        let finished = child.run()?;
 
         let failed = |reason: String| Error::Job {
             key: request.key.to_string(),
@@ -805,7 +853,7 @@ impl Jobs {
                  `builder_config.peak_memory.{}`",
                 kind.name()
             ))),
-            Outcome::Cancelled => Err(failed("compile job was cancelled".to_owned())),
+            Outcome::Cancelled => Err(Error::Cancelled),
         }
     }
 
@@ -816,15 +864,17 @@ impl Jobs {
     ///
     /// # Errors
     ///
-    /// [`Error::Job`] naming the pin and what the program said when it cannot provision them.
+    /// [`Error::Job`] naming the pin and what the program said when it cannot provision them, or
+    /// [`Error::Cancelled`] when `cancel` fires.
     fn provision(
         &self,
         environment: &Environment,
         request: &Request,
         slot_budget: usize,
         miss: &Miss,
+        cancel: Option<&Cancellation>,
     ) -> Result<()> {
-        let finished = environment
+        let mut child = environment
             .provision(
                 &miss.pin,
                 &miss.files,
@@ -835,10 +885,16 @@ impl Jobs {
             )
             .stdout(Sink::Null)
             .stderr(Sink::Capture)
-            .writable(&self.pins)
-            .run()?;
+            .writable(&self.pins);
+        if let Some(cancel) = cancel {
+            child = child.cancel_with(cancel.clone());
+        }
+        let finished = child.run()?;
         if finished.success() {
             return Ok(());
+        }
+        if matches!(finished.outcome, Outcome::Cancelled) {
+            return Err(Error::Cancelled);
         }
         Err(Error::Job {
             key: request.key.to_string(),
@@ -872,17 +928,21 @@ impl Jobs {
         &self,
         kind: Kind,
         slot_budget: usize,
+        cancel: Option<&Cancellation>,
         body: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let needed = self
             .host_reserve
             .saturating_add(peak(&self.peak_memory, kind).unwrap_or(0));
         with_slot(
-            &self.slots,
-            slot_budget.max(1),
-            needed,
-            &self.slot_wake,
-            self.timeout,
+            SlotBudget {
+                slots: &self.slots,
+                max_jobs: slot_budget.max(1),
+                needed,
+                wake: &self.slot_wake,
+                memory_wait: self.timeout,
+            },
+            cancel,
             crate::child::available_memory,
             body,
         )
@@ -981,18 +1041,36 @@ fn ensure_slot_files(slots: &Path, count: usize) -> Result<()> {
     Ok(())
 }
 
-/// Acquires a bounded host compile slot from `slots`, runs `body` while holding the `flock` file
-/// lock, and unlocks + notifies waiters via `wake` (intra-process self-pipe) and kernel file close
-/// (`inotify` `IN_CLOSE_WRITE` for cross-process waiters) before returning (including on unwind).
-fn with_slot<T>(
-    slots: &Path,
+/// Host slot directory, concurrency limit, memory floor, intra-process wakeup hub, and
+/// low-memory wait bound passed to [`with_slot`].
+struct SlotBudget<'a> {
+    slots: &'a Path,
     max_jobs: usize,
     needed: u64,
-    wake: &SlotWake,
+    wake: &'a SlotWake,
     memory_wait: Duration,
+}
+
+/// Acquires a bounded host compile slot from `budget.slots`, runs `body` while holding the `flock`
+/// file lock, and unlocks + notifies waiters via `budget.wake` (intra-process self-pipe) and kernel
+/// file close (`inotify` `IN_CLOSE_WRITE` for cross-process waiters) before returning (including on
+/// unwind).
+fn with_slot<T>(
+    budget: SlotBudget<'_>,
+    cancel: Option<&Cancellation>,
     mut read_memory: impl FnMut() -> Option<u64>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let SlotBudget {
+        slots,
+        max_jobs,
+        needed,
+        wake,
+        memory_wait,
+    } = budget;
+    if cancel.is_some_and(Cancellation::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     let max_slots = max_jobs.max(1);
     ensure_slot_files(slots, max_slots)?;
 
@@ -1001,6 +1079,9 @@ fn with_slot<T>(
     let mut fallback_slot: usize = 0;
 
     let (lock_file, write_sentinel) = loop {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
         let seen = wake.generation();
         drain_nonblocking(pipe_read.as_raw_fd());
         if let Some(ref inotify_fd) = inotify {
@@ -1041,10 +1122,11 @@ fn with_slot<T>(
             break pair;
         }
 
-        if !low_memory && inotify.is_none() {
-            // Without `inotify`, cross-process slot releases cannot write our intra-process
-            // self-pipe: block directly in the kernel via `flock` on one slot instead of hanging
-            // forever on `pipe_read`, then re-check host memory before proceeding.
+        if !low_memory && inotify.is_none() && cancel.is_none() {
+            // Without `inotify` (and with no caller cancellation handle), cross-process slot
+            // releases cannot write our intra-process self-pipe: block directly in the kernel via
+            // `flock` on one slot instead of hanging forever on `pipe_read`, then re-check host
+            // memory before proceeding.
             let index = fallback_slot % limit;
             fallback_slot = fallback_slot.wrapping_add(1);
             let path = slots.join(format!("{index}.lock"));
@@ -1072,25 +1154,38 @@ fn with_slot<T>(
         }
         let _guard = Unregister(wake, pipe_write.as_raw_fd());
 
-        let mut fds = [
-            libc::pollfd {
-                fd: pipe_read.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: inotify.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if inotify.is_some() { 2 } else { 1 };
-        // Block indefinitely on intra-process + cross-process slot release events when waiting for
-        // a compile slot; bound the wait by `memory_wait` only when blocked on external memory
-        // pressure where no compile slot release event may occur. Retry `EINTR` in place so
-        // unrelated process signals (`SIGCHLD` from sibling children) never trigger spurious probes.
-        let wait_deadline = low_memory.then(|| Instant::now() + memory_wait);
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        }; 3];
+        let mut nfds: libc::nfds_t = 0;
+        fds[nfds as usize].fd = pipe_read.as_raw_fd();
+        nfds += 1;
+        if let Some(ref inotify_fd) = inotify {
+            fds[nfds as usize].fd = inotify_fd.as_raw_fd();
+            nfds += 1;
+        }
+        if let Some(cancel) = cancel {
+            fds[nfds as usize] = cancel.poll_fd();
+            nfds += 1;
+        }
+        // Block indefinitely on intra-process + cross-process slot release (and caller cancel)
+        // events when waiting for a compile slot; bound the wait by `memory_wait` when blocked on
+        // external memory pressure or without `inotify` under cancellation. Retry `EINTR` in place
+        // so unrelated process signals (`SIGCHLD` from sibling children) never trigger spurious
+        // probes.
+        let wait_deadline = if low_memory {
+            Some(Instant::now() + memory_wait)
+        } else if inotify.is_none() {
+            Some(Instant::now() + Duration::from_millis(50))
+        } else {
+            None
+        };
         loop {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
             let timeout_ms: libc::c_int = match wait_deadline {
                 Some(deadline) => {
                     let rem = deadline.saturating_duration_since(Instant::now());
@@ -1101,7 +1196,7 @@ fn with_slot<T>(
                 }
                 None => -1,
             };
-            // SAFETY: `fds` has length `nfds` and holds live file descriptors.
+            // SAFETY: `fds` has length `>= nfds` and holds live file descriptors.
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
             if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -1152,8 +1247,8 @@ mod tests {
     use crate::source::File as SourceFile;
 
     use super::{
-        Request, SlotWake, concurrency_budget, lpt_order, validate_workspace_path, with_slot,
-        write_workspace_files,
+        Request, SlotBudget, SlotWake, concurrency_budget, lpt_order, validate_workspace_path,
+        with_slot, write_workspace_files,
     };
 
     #[test]
@@ -1178,11 +1273,14 @@ mod tests {
                 scope.spawn(move || {
                     start.wait();
                     with_slot(
-                        &path,
-                        4,
-                        1 << 30,
-                        &wake,
-                        Duration::from_secs(5),
+                        SlotBudget {
+                            slots: &path,
+                            max_jobs: 4,
+                            needed: 1 << 30,
+                            wake: &wake,
+                            memory_wait: Duration::from_secs(5),
+                        },
+                        None,
                         || {
                             let mut count = probes.0.lock().unwrap();
                             *count += 1;
@@ -1224,11 +1322,14 @@ mod tests {
         let holder_wake = Arc::clone(&wake);
         let holder = std::thread::spawn(move || {
             with_slot(
-                &holder_path,
-                1,
-                1024,
-                &holder_wake,
-                Duration::from_secs(5),
+                SlotBudget {
+                    slots: &holder_path,
+                    max_jobs: 1,
+                    needed: 1024,
+                    wake: &holder_wake,
+                    memory_wait: Duration::from_secs(5),
+                },
+                None,
                 || Some(1024 * 1024),
                 || {
                     held_tx.send(()).unwrap();
@@ -1258,11 +1359,14 @@ mod tests {
                 let began = Instant::now();
                 let mut mine = 0usize;
                 let elapsed = with_slot(
-                    &waiter_path,
-                    1,
-                    1024,
-                    &waiter_wake,
-                    Duration::from_secs(5),
+                    SlotBudget {
+                        slots: &waiter_path,
+                        max_jobs: 1,
+                        needed: 1024,
+                        wake: &waiter_wake,
+                        memory_wait: Duration::from_secs(5),
+                    },
+                    None,
                     || {
                         mine += 1;
                         probes.fetch_add(1, Ordering::SeqCst);
@@ -1328,6 +1432,80 @@ mod tests {
     }
 
     #[test]
+    fn with_slot_cancels_immediately_while_slot_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake = Arc::new(SlotWake::new());
+        let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let holder_path = dir.path().to_path_buf();
+        let holder_wake = Arc::clone(&wake);
+        let holder = std::thread::spawn(move || {
+            with_slot(
+                SlotBudget {
+                    slots: &holder_path,
+                    max_jobs: 1,
+                    needed: 1024,
+                    wake: &holder_wake,
+                    memory_wait: Duration::from_secs(5),
+                },
+                None,
+                || Some(1024 * 1024),
+                || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        held_rx.recv().unwrap();
+
+        let (cancel, cancellation) = crate::child::Cancel::new().unwrap();
+        let (probed_tx, probed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let waiter_path = dir.path().to_path_buf();
+        let waiter_wake = Arc::clone(&wake);
+        let waiter = std::thread::spawn(move || {
+            with_slot(
+                SlotBudget {
+                    slots: &waiter_path,
+                    max_jobs: 1,
+                    needed: 1024,
+                    wake: &waiter_wake,
+                    memory_wait: Duration::from_secs(5),
+                },
+                Some(&cancellation),
+                || {
+                    let _ = probed_tx.try_send(());
+                    Some(1024 * 1024)
+                },
+                || Ok(()),
+            )
+        });
+
+        probed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+
+        let err = waiter
+            .join()
+            .unwrap()
+            .expect_err("cancelled waiter must return Err(Cancelled)");
+        assert!(
+            matches!(err, Error::Cancelled),
+            "expected Error::Cancelled, got {err:?}"
+        );
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(1),
+            "slot wait cancellation took {:?}",
+            cancelled_at.elapsed()
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
     fn low_memory_waits_until_memory_recovers() {
         let dir = tempfile::tempdir().unwrap();
         let wake = Arc::new(SlotWake::new());
@@ -1339,11 +1517,14 @@ mod tests {
         let waiter_mem = Arc::clone(&available);
         let handle = std::thread::spawn(move || {
             with_slot(
-                &path,
-                2,
-                1024,
-                &waiter_wake,
-                Duration::from_secs(5),
+                SlotBudget {
+                    slots: &path,
+                    max_jobs: 2,
+                    needed: 1024,
+                    wake: &waiter_wake,
+                    memory_wait: Duration::from_secs(5),
+                },
+                None,
                 || {
                     let bytes = waiter_mem.load(Ordering::Acquire);
                     if bytes < 1024 {

@@ -6906,3 +6906,179 @@ fn pinned_transfer_context_converges_immediately_without_hanging() {
         ),
     }
 }
+
+/// Regression test (`#1726` / `remote::device` contract): when a live fabric-exported device
+/// storage resides on a GPU with no explicit quota limit and no pressure, `TransferContext` stays
+/// warm (zero spurious `Event::Reclaim`). When the worker issues explicit `Request::RequestReclaim`,
+/// Storage Server emits `Event::Reclaim` to the Transfer Server and settles `ReclaimSettled` once
+/// `TransferContext` drops to `0`, while the live fabric storage remains intact in the ledger.
+#[test]
+fn request_reclaim_releases_transfer_context_while_fabric_storage_remains_live() {
+    use std::os::fd::AsFd as _;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        ContextBytes, Event, FabricHandle, Link, LinkBandwidth, LinkEnd, Location,
+        Request as ServerRequest,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let settle_transfer_ctx = |transfer: &mut ::storage::Client, bytes: u64| {
+        let wb = transfer
+            .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(wb, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+        let we = transfer
+            .submit(
+                &ServerRequest::WindowEnd {
+                    gpu: GPU,
+                    total: 4096,
+                    tag: StorageTag::TransferContext,
+                    bytes,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(we, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+    };
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Allocate one fabric-exported device storage with no explicit quota limit while the Transfer
+    // Server retains `TransferContext = 400`.
+    let alloc_thread = std::thread::spawn(move || {
+        let (storage_id, record, fd) = worker
+            .allocate(Location::Device { gpu: GPU }, 256, None)
+            .unwrap();
+        (worker, storage_id, record, fd)
+    });
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::Allocate {
+                    request,
+                    gpu,
+                    bytes,
+                },
+                _,
+            )) => {
+                assert_eq!((gpu, bytes), (GPU, 256));
+                settle_transfer_ctx(&mut transfer, 400);
+                let fd = memfd(&vec![0u8; bytes as usize]);
+                let id = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: Some(FabricHandle([0x5A; 64])),
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(id, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Allocate for fabric storage, got {other:?}"),
+        }
+    }
+    let (mut worker, _storage_id, _record, _fd) = alloc_thread.join().unwrap();
+
+    // Without pressure, `TransferContext` remains warm while the fabric storage lives on the GPU.
+    assert!(
+        matches!(
+            transfer
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(50)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "TransferContext must stay warm without pressure while live fabric storage remains"
+    );
+
+    // Explicit `RequestReclaim` emits `Event::Reclaim` and settles once `TransferContext` drops to
+    // 0, while the 256-byte live fabric storage remains accounted in the GPU ledger.
+    let reclaim_thread = std::thread::spawn(move || {
+        let freed = worker.request_reclaim(GPU, 1).unwrap();
+        (worker, freed)
+    });
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!((gpu, bytes), (GPU, 1));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => {
+                panic!("expected pressure Event::Reclaim(1) to Transfer Server, got {other:?}")
+            }
+        }
+    }
+    settle_transfer_ctx(&mut transfer, 0);
+    let (_worker, freed) = reclaim_thread.join().unwrap();
+    assert_eq!(freed, 400);
+
+    let quotas = head.usage(vec![GPU]).unwrap().quotas;
+    assert_eq!(
+        quotas
+            .iter()
+            .flat_map(|quota| &quota.reservations)
+            .filter(|entry| entry.tag == StorageTag::TransferContext)
+            .map(|entry| entry.bytes)
+            .sum::<u64>(),
+        0,
+        "TransferContext reservation must be 0 after pressure reclaim"
+    );
+    assert_eq!(
+        quotas.iter().map(::storage::Quota::usage).sum::<u64>(),
+        256,
+        "live fabric storage must remain accounted after TransferContext release"
+    );
+}

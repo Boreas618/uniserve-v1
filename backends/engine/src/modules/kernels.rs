@@ -20,8 +20,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
+
+use crate::process::control::host::CancelSignal;
 
 use anyhow::{Context as _, Result, bail};
 use builder::{Build, Cache, Jobs, Key, Target};
@@ -42,38 +45,133 @@ type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
 /// ready to load onto any GPU context in this process.
 type StagedEntry = (PathBuf, Arc<StagedModule>);
 
+/// Terminal state of an in-flight [`StageCache`] build slot.
+enum FlightOutcome<V> {
+    Ready(Arc<V>),
+    Failed(String),
+    /// The owning caller's epoch was cancelled before compilation finished: healthy sibling
+    /// waiters must retry and claim the key themselves rather than inheriting cancellation.
+    Cancelled,
+}
+
 /// Synchronization slot shared by concurrent callers requesting the same key: `None` while the
-/// owning thread is building, `Some(Ok(value))` on completion, or `Some(Err(message))` on failure.
+/// owning thread is building, or `Some(FlightOutcome)` on completion, failure, or cancellation.
 struct FlightSlot<V> {
-    outcome: Mutex<Option<std::result::Result<Arc<V>, String>>>,
+    state: Mutex<(Option<FlightOutcome<V>>, Vec<RawFd>)>,
     ready: Condvar,
+}
+
+/// Opens a non-blocking `O_CLOEXEC` self-pipe `(read, write)` for combining [`FlightSlot`]
+/// completion with [`CancelSignal::wake_fd`] inside a single `poll(2)`.
+fn flight_wakeup_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `pipe2` initializes both descriptors on success.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are newly created and owned exclusively here.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 impl<V> FlightSlot<V> {
     fn new() -> Self {
         Self {
-            outcome: Mutex::new(None),
+            state: Mutex::new((None, Vec::new())),
             ready: Condvar::new(),
         }
     }
 
-    fn complete(&self, outcome: std::result::Result<Arc<V>, String>) {
-        *service::lock(&self.outcome) = Some(outcome);
+    fn complete(&self, outcome: FlightOutcome<V>) {
+        let mut guard = service::lock(&self.state);
+        guard.0 = Some(outcome);
+        let byte = 1_u8;
+        for &fd in &guard.1 {
+            // SAFETY: every registered `fd` remains open until its waiter unregisters it before
+            // dropping the pipe; `O_NONBLOCK` ensures `write` never blocks under the lock.
+            let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        }
         self.ready.notify_all();
     }
 
-    fn wait(&self) -> Result<Arc<V>> {
-        let mut guard = service::lock(&self.outcome);
-        loop {
-            match guard.as_ref() {
-                None => {
-                    guard = self
-                        .ready
-                        .wait(guard)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn unregister_waiter(&self, write_fd: RawFd) {
+        let mut guard = service::lock(&self.state);
+        if let Some(pos) = guard.1.iter().position(|&fd| fd == write_fd) {
+            guard.1.swap_remove(pos);
+        }
+    }
+
+    fn take_outcome(outcome: &FlightOutcome<V>) -> Result<Option<Arc<V>>> {
+        match outcome {
+            FlightOutcome::Ready(value) => Ok(Some(Arc::clone(value))),
+            FlightOutcome::Failed(message) => bail!("{message}"),
+            FlightOutcome::Cancelled => Ok(None),
+        }
+    }
+
+    /// Waits for this slot to finish, waking immediately if `cancel` triggers.
+    ///
+    /// Returns `Ok(Some(value))` on completion, `Ok(None)` if the owning caller was cancelled so a
+    /// healthy sibling can re-claim the key, or `Err` on compile failure or caller cancellation.
+    fn wait(&self, cancel: Option<&CancelSignal>) -> Result<Option<Arc<V>>> {
+        let Some(cancel) = cancel else {
+            let mut guard = service::lock(&self.state);
+            loop {
+                if let Some(outcome) = guard.0.as_ref() {
+                    return Self::take_outcome(outcome);
                 }
-                Some(Ok(value)) => return Ok(Arc::clone(value)),
-                Some(Err(message)) => bail!("{message}"),
+                guard = self
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+
+        let (pipe_read, pipe_write) =
+            flight_wakeup_pipe().context("creating StageCache wakeup pipe")?;
+        let write_fd = pipe_write.as_raw_fd();
+        {
+            let mut guard = service::lock(&self.state);
+            if let Some(outcome) = guard.0.as_ref() {
+                return Self::take_outcome(outcome);
+            }
+            if cancel.is_cancelled() {
+                return Err(builder::Error::Cancelled.into());
+            }
+            guard.1.push(write_fd);
+        }
+        struct Unregister<'a, V>(&'a FlightSlot<V>, RawFd);
+        impl<V> Drop for Unregister<'_, V> {
+            fn drop(&mut self) {
+                self.0.unregister_waiter(self.1);
+            }
+        }
+        let _unregister = Unregister(self, write_fd);
+
+        let mut fds = [
+            libc::pollfd {
+                fd: pipe_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel.wake_fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if cancel.wake_fd().is_some() { 2 } else { 1 };
+        loop {
+            if let Some(outcome) = service::lock(&self.state).0.as_ref() {
+                return Self::take_outcome(outcome);
+            }
+            if cancel.is_cancelled() {
+                return Err(builder::Error::Cancelled.into());
+            }
+            let timeout_ms: libc::c_int = if cancel.wake_fd().is_some() { -1 } else { 50 };
+            // SAFETY: `fds` has length `>= nfds` and holds live file descriptors.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
             }
         }
     }
@@ -109,10 +207,29 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
 
     /// Resolves every key in `keys`, invoking `build` once for the subset neither cached nor
     /// currently in flight, and waiting on any entries already being built by concurrent callers.
+    #[cfg(test)]
     pub(crate) fn resolve_batch(
         &self,
         keys: &[K],
         build: impl FnOnce(&[K]) -> Result<Vec<V>>,
+    ) -> Result<Vec<Arc<V>>> {
+        let mut build = Some(build);
+        self.resolve_batch_cancellable(keys, None, |owned| {
+            let f = build
+                .take()
+                .context("StageCache::resolve_batch invoked build more than once")?;
+            f(owned)
+        })
+    }
+
+    /// Resolves every key in `keys`, honoring `cancel` while waiting on sibling builds and
+    /// releasing any keys owned by a cancelled caller as [`FlightOutcome::Cancelled`] so healthy
+    /// sibling epochs retry and compile them without inheriting a peer's cancellation.
+    pub(crate) fn resolve_batch_cancellable(
+        &self,
+        keys: &[K],
+        cancel: Option<&CancelSignal>,
+        mut build: impl FnMut(&[K]) -> Result<Vec<V>>,
     ) -> Result<Vec<Arc<V>>> {
         struct FlightGuard<'a, K: Eq + Hash, V> {
             entries: &'a Mutex<HashMap<K, CacheEntry<V>>>,
@@ -120,7 +237,7 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
         }
 
         impl<K: Eq + Hash, V> FlightGuard<'_, K, V> {
-            fn abort_with(&mut self, reason: String) {
+            fn clear_and_complete(&mut self, mut outcome: impl FnMut() -> FlightOutcome<V>) {
                 let pending = std::mem::take(&mut self.owned);
                 if pending.is_empty() {
                     return;
@@ -138,8 +255,16 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
                     }
                 }
                 for (_, _, slot) in pending {
-                    slot.complete(Err(reason.clone()));
+                    slot.complete(outcome());
                 }
+            }
+
+            fn abort_with(&mut self, reason: String) {
+                self.clear_and_complete(|| FlightOutcome::Failed(reason.clone()));
+            }
+
+            fn abort_cancelled(&mut self) {
+                self.clear_and_complete(|| FlightOutcome::Cancelled);
             }
         }
 
@@ -152,67 +277,90 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
         }
 
         let mut resolved: Vec<Option<Arc<V>>> = vec![None; keys.len()];
-        let mut waiting: Vec<(usize, Arc<FlightSlot<V>>)> = Vec::new();
-        let mut owned_keys: Vec<K> = Vec::new();
-        let mut owned_slots: Vec<(usize, K, Arc<FlightSlot<V>>)> = Vec::new();
-        {
-            let mut map = service::lock(&self.entries);
-            for (position, key) in keys.iter().enumerate() {
-                match map.get(key) {
-                    Some(CacheEntry::Ready(value)) => {
-                        resolved[position] = Some(Arc::clone(value));
-                    }
-                    Some(CacheEntry::InFlight(slot)) => {
-                        waiting.push((position, Arc::clone(slot)));
-                    }
-                    None => {
-                        let slot = Arc::new(FlightSlot::new());
-                        map.insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
-                        owned_keys.push(key.clone());
-                        owned_slots.push((position, key.clone(), slot));
-                    }
-                }
+        loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Err(builder::Error::Cancelled.into());
             }
-        }
-
-        if !owned_keys.is_empty() {
-            let mut guard = FlightGuard {
-                entries: &self.entries,
-                owned: owned_slots,
-            };
-            match build(&owned_keys) {
-                Ok(values) if values.len() == owned_keys.len() => {
-                    let built: Vec<Arc<V>> = values.into_iter().map(Arc::new).collect();
-                    let completed = std::mem::take(&mut guard.owned);
-                    {
-                        let mut map = service::lock(&self.entries);
-                        for ((_, key, _), value) in completed.iter().zip(&built) {
-                            map.insert(key.clone(), CacheEntry::Ready(Arc::clone(value)));
+            let mut waiting: Vec<(usize, Arc<FlightSlot<V>>)> = Vec::new();
+            let mut owned_keys: Vec<K> = Vec::new();
+            let mut owned_slots: Vec<(usize, K, Arc<FlightSlot<V>>)> = Vec::new();
+            {
+                let mut map = service::lock(&self.entries);
+                for (position, key) in keys.iter().enumerate() {
+                    if resolved[position].is_some() {
+                        continue;
+                    }
+                    match map.get(key) {
+                        Some(CacheEntry::Ready(value)) => {
+                            resolved[position] = Some(Arc::clone(value));
+                        }
+                        Some(CacheEntry::InFlight(slot)) => {
+                            waiting.push((position, Arc::clone(slot)));
+                        }
+                        None => {
+                            let slot = Arc::new(FlightSlot::new());
+                            map.insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
+                            owned_keys.push(key.clone());
+                            owned_slots.push((position, key.clone(), slot));
                         }
                     }
-                    for ((position, _, slot), value) in completed.into_iter().zip(built) {
-                        slot.complete(Ok(Arc::clone(&value)));
-                        resolved[position] = Some(value);
-                    }
-                }
-                Ok(values) => {
-                    let message = format!(
-                        "module staging returned {} entries for {} requested keys",
-                        values.len(),
-                        owned_keys.len()
-                    );
-                    guard.abort_with(message.clone());
-                    bail!("{message}");
-                }
-                Err(error) => {
-                    guard.abort_with(format!("{error:#}"));
-                    return Err(error);
                 }
             }
-        }
 
-        for (position, slot) in waiting {
-            resolved[position] = Some(slot.wait()?);
+            if !owned_keys.is_empty() {
+                let mut guard = FlightGuard {
+                    entries: &self.entries,
+                    owned: owned_slots,
+                };
+                match build(&owned_keys) {
+                    Ok(values) if values.len() == owned_keys.len() => {
+                        let built: Vec<Arc<V>> = values.into_iter().map(Arc::new).collect();
+                        let completed = std::mem::take(&mut guard.owned);
+                        {
+                            let mut map = service::lock(&self.entries);
+                            for ((_, key, _), value) in completed.iter().zip(&built) {
+                                map.insert(key.clone(), CacheEntry::Ready(Arc::clone(value)));
+                            }
+                        }
+                        for ((position, _, slot), value) in completed.into_iter().zip(built) {
+                            slot.complete(FlightOutcome::Ready(Arc::clone(&value)));
+                            resolved[position] = Some(value);
+                        }
+                    }
+                    Ok(values) => {
+                        let message = format!(
+                            "module staging returned {} entries for {} requested keys",
+                            values.len(),
+                            owned_keys.len()
+                        );
+                        guard.abort_with(message.clone());
+                        bail!("{message}");
+                    }
+                    Err(error) => {
+                        let is_cancelled = error
+                            .downcast_ref::<builder::Error>()
+                            .is_some_and(|err| matches!(err, builder::Error::Cancelled))
+                            || cancel.is_some_and(CancelSignal::is_cancelled);
+                        if is_cancelled {
+                            guard.abort_cancelled();
+                        } else {
+                            guard.abort_with(format!("{error:#}"));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+
+            let mut retry_cancelled = false;
+            for (position, slot) in waiting {
+                match slot.wait(cancel)? {
+                    Some(value) => resolved[position] = Some(value),
+                    None => retry_cancelled = true,
+                }
+            }
+            if !retry_cancelled {
+                break;
+            }
         }
 
         resolved
@@ -580,6 +728,58 @@ pub fn generation(number: u64) -> ops::Generation {
     require_generation(number).unwrap_or_else(|error| panic!("{error:#}"))
 }
 
+/// Single-flight initialization of a process-wide shared [`Arc<T>`] stored in `slot`: fast-path
+/// lock-free read once initialized, serialized under `init_lock` while the first caller constructs
+/// the instance so concurrent co-resident epochs (e.g., DP2 startup inside one resident engine
+/// process) never construct duplicate compilers, `StageCache`s, or compile-job pools.
+///
+/// Returns `(instance, reused)` where `reused == true` when an already-initialized instance was
+/// returned without invoking `init`.
+fn get_or_init_shared<T>(
+    slot: &std::sync::OnceLock<Arc<T>>,
+    init_lock: &Mutex<()>,
+    init: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<(Arc<T>, bool)> {
+    if let Some(existing) = slot.get() {
+        return Ok((Arc::clone(existing), true));
+    }
+    let _guard = service::lock(init_lock);
+    if let Some(existing) = slot.get() {
+        return Ok((Arc::clone(existing), true));
+    }
+    let created = init()?;
+    let _ = slot.set(Arc::clone(&created));
+    Ok((created, false))
+}
+
+/// Attaches a co-resident epoch slot to the already-initialized process `compiler`, merging its
+/// revision's recorded module keys and binding its `SourceScope` to the compiler's build.
+fn reuse_compiler(
+    existing: &Arc<Compiler>,
+    scope: &ops::SourceScope,
+    launch: &EngineArgs,
+) -> Result<Arc<Compiler>> {
+    let recorded = launch
+        .module_keys
+        .iter()
+        .map(|key| Key::parse(key))
+        .collect::<builder::Result<BTreeSet<Key>>>()
+        .context("the module keys the revision records")?;
+    let added = {
+        let mut guard = service::lock(&existing.recorded);
+        let before = guard.len();
+        guard.extend(recorded);
+        guard.len() - before
+    };
+    scope.set_build(Arc::new(existing.jobs.build().clone()));
+    tracing::info!(
+        added,
+        cached_images = service::lock(&existing.images).1.len(),
+        "reusing resident process compiler and loaded module cache for co-resident epoch slot"
+    );
+    Ok(Arc::clone(existing))
+}
+
 /// Sets `scope`'s base for the epoch `launch` starts and returns the compiler of its devices;
 /// `None` for a start onto the meta device, which compiles nothing.
 pub(crate) fn start_in(
@@ -594,101 +794,83 @@ pub(crate) fn start_in(
         return Ok(None);
     }
 
-    if let Some(existing) = COMPILER.get() {
+    let (compiler, reused) = get_or_init_shared(&COMPILER, &COMPILER_INIT, || {
+        let mut models = BTreeSet::new();
+        for &ordinal in &launch.devices {
+            let device = DeviceId(ordinal as i32);
+            let capability = device.compute_capability()?;
+            let target =
+                Target::arch(capability).with_context(|| format!("the target of {device}"))?;
+            let properties = (
+                (capability.0 as u32, capability.1 as u32),
+                device.multiprocessors()?,
+            );
+            models.insert((target, device.name()?, properties));
+        }
+        let (target, name, (capability, multiprocessors)) = match models.len() {
+            1 => models
+                .into_iter()
+                .next()
+                .context("a start holds a device")?,
+            _ => bail!(
+                "the start's devices are of several models ({models:?}); one model keys every module"
+            ),
+        };
+
+        let options = &launch.engine_config.builder;
+        let directory = service::deployment(&service::cache_directory()?, &launch.deployment)?;
+        let writable = options
+            .writable_root
+            .clone()
+            .unwrap_or_else(|| directory.join("modules"));
+        let cache = Cache::new(options.read_only_roots.clone(), writable)?;
+        // The modules' kernel selections are read from and recorded beside them, so every process
+        // and every later epoch on the host, and a host that mounts a release's roots, makes the
+        // same choice for a problem (`ops::selection`).
+        ops::selection::set_roots(cache.selection_roots())?;
+        // The host's job slots, which every process of the user that compiles on this host shares.
+        let slots = service::RuntimeDirectory::of_user()?
+            .path()
+            .join("compile-jobs");
+        let jobs = Jobs::new(
+            cache,
+            environment(),
+            options,
+            slots,
+            directory.join("pins"),
+            target,
+            name,
+        )
+        .context("the compile cache of the start's devices")?;
+
         let recorded = launch
             .module_keys
             .iter()
             .map(|key| Key::parse(key))
             .collect::<builder::Result<BTreeSet<Key>>>()
             .context("the module keys the revision records")?;
-        let added = {
-            let mut guard = service::lock(&existing.recorded);
-            let before = guard.len();
-            guard.extend(recorded);
-            guard.len() - before
-        };
-        scope.set_build(Arc::new(existing.jobs.build().clone()));
         tracing::info!(
-            added,
-            cached_images = service::lock(&existing.images).1.len(),
-            "reusing resident process compiler and loaded module cache for co-resident epoch slot"
+            recorded = recorded.len(),
+            "the revision's record names the modules its engines loaded"
         );
-        return Ok(Some(Arc::clone(existing)));
+
+        scope.set_build(Arc::new(jobs.build().clone()));
+        // A process starts one epoch over devices of one model: their properties are every kernel's.
+        let _ = PROPERTIES.set(Properties {
+            capability,
+            multiprocessors,
+        });
+        Ok(Arc::new(Compiler {
+            jobs,
+            recorded: Mutex::new(recorded),
+            loaded: Mutex::new(BTreeSet::new()),
+            images: Mutex::new((0, HashMap::new())),
+            staged: StageCache::new(),
+        }))
+    })?;
+    if reused {
+        return Ok(Some(reuse_compiler(&compiler, scope, launch)?));
     }
-
-    let mut models = BTreeSet::new();
-    for &ordinal in &launch.devices {
-        let device = DeviceId(ordinal as i32);
-        let capability = device.compute_capability()?;
-        let target = Target::arch(capability).with_context(|| format!("the target of {device}"))?;
-        let properties = (
-            (capability.0 as u32, capability.1 as u32),
-            device.multiprocessors()?,
-        );
-        models.insert((target, device.name()?, properties));
-    }
-    let (target, name, (capability, multiprocessors)) = match models.len() {
-        1 => models
-            .into_iter()
-            .next()
-            .context("a start holds a device")?,
-        _ => bail!(
-            "the start's devices are of several models ({models:?}); one model keys every module"
-        ),
-    };
-
-    let options = &launch.engine_config.builder;
-    let directory = service::deployment(&service::cache_directory()?, &launch.deployment)?;
-    let writable = options
-        .writable_root
-        .clone()
-        .unwrap_or_else(|| directory.join("modules"));
-    let cache = Cache::new(options.read_only_roots.clone(), writable)?;
-    // The modules' kernel selections are read from and recorded beside them, so every process and
-    // every later epoch on the host, and a host that mounts a release's roots, makes the same
-    // choice for a problem (`ops::selection`).
-    ops::selection::set_roots(cache.selection_roots())?;
-    // The host's job slots, which every process of the user that compiles on this host shares.
-    let slots = service::RuntimeDirectory::of_user()?
-        .path()
-        .join("compile-jobs");
-    let jobs = Jobs::new(
-        cache,
-        environment(),
-        options,
-        slots,
-        directory.join("pins"),
-        target,
-        name,
-    )
-    .context("the compile cache of the start's devices")?;
-
-    let recorded = launch
-        .module_keys
-        .iter()
-        .map(|key| Key::parse(key))
-        .collect::<builder::Result<BTreeSet<Key>>>()
-        .context("the module keys the revision records")?;
-    tracing::info!(
-        recorded = recorded.len(),
-        "the revision's record names the modules its engines loaded"
-    );
-
-    scope.set_build(Arc::new(jobs.build().clone()));
-    // A process starts one epoch over devices of one model: their properties are every kernel's.
-    let _ = PROPERTIES.set(Properties {
-        capability,
-        multiprocessors,
-    });
-    let compiler = Arc::new(Compiler {
-        jobs,
-        recorded: Mutex::new(recorded),
-        loaded: Mutex::new(BTreeSet::new()),
-        images: Mutex::new((0, HashMap::new())),
-        staged: StageCache::new(),
-    });
-    // A process starts one epoch: its compiler is the one every later step of the start reads.
-    let _ = COMPILER.set(Arc::clone(&compiler));
     Ok(Some(compiler))
 }
 
@@ -706,6 +888,9 @@ pub(crate) fn start(
 
 /// The compiler of the process's devices, once its start made one.
 static COMPILER: std::sync::OnceLock<Arc<Compiler>> = std::sync::OnceLock::new();
+
+/// Serializes one-time initialization of [`COMPILER`] across concurrent co-resident epochs.
+static COMPILER_INIT: Mutex<()> = Mutex::new(());
 
 /// The properties of the process's devices, once its start found them.
 static PROPERTIES: std::sync::OnceLock<Properties> = std::sync::OnceLock::new();
@@ -1035,8 +1220,8 @@ impl Compiler {
     }
 
     /// Resolves, compiles, verifies, and stages each key of `keys` once per process via
-    /// [`StageCache`], coalescing concurrent rank requests and staging missing artifacts in
-    /// parallel across host threads.
+    /// [`StageCache`], coalescing concurrent rank requests, staging missing artifacts in parallel
+    /// across host threads, and observing the active epoch's [`CancelSignal`].
     fn stage_keys(
         &self,
         device: DeviceId,
@@ -1044,18 +1229,21 @@ impl Compiler {
         max_jobs: Option<usize>,
         request: impl Fn(&Key) -> Result<builder::Request> + Sync,
     ) -> Result<Vec<Arc<StagedEntry>>> {
-        self.staged.resolve_batch(keys, |owned| {
-            let directories = self.directories(device, owned, max_jobs, &request)?;
-            let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
-            service::fork_join(&pairs, |(key, directory)| {
-                let module = ops::compute::stage(directory).with_context(|| {
-                    format!("reading module {key} from {}", directory.display())
-                })?;
-                Ok::<_, anyhow::Error>((directory.clone(), Arc::new(module)))
+        let cancel = crate::process::control::host::EpochContext::current().cancel;
+        self.staged
+            .resolve_batch_cancellable(keys, cancel.as_deref(), |owned| {
+                let directories =
+                    self.directories(device, owned, max_jobs, cancel.as_deref(), &request)?;
+                let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
+                service::fork_join(&pairs, |(key, directory)| {
+                    let module = ops::compute::stage(directory).with_context(|| {
+                        format!("reading module {key} from {}", directory.display())
+                    })?;
+                    Ok::<_, anyhow::Error>((directory.clone(), Arc::new(module)))
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
             })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-        })
     }
 
     /// The directory of each module of `keys`, in their order, for `device`, and every key
@@ -1071,6 +1259,7 @@ impl Compiler {
         device: DeviceId,
         keys: &[Key],
         max_jobs: Option<usize>,
+        cancel: Option<&CancelSignal>,
         request: impl Fn(&Key) -> Result<builder::Request>,
     ) -> Result<Vec<PathBuf>> {
         let cache = self.jobs.cache();
@@ -1131,7 +1320,12 @@ impl Compiler {
 
         let compiled = missing_requests.len();
         if !missing_requests.is_empty() {
-            let built = self.jobs.ensure_bounded(&missing_requests, max_jobs)?;
+            let service_cancel = cancel.and_then(CancelSignal::cancellation);
+            let built = self.jobs.ensure_bounded_cancellable(
+                &missing_requests,
+                max_jobs,
+                service_cancel.as_ref(),
+            )?;
             for (index, directory) in missing_indices.into_iter().zip(built) {
                 directories[index] = Some(directory);
             }
@@ -1571,6 +1765,171 @@ mod tests {
         let evicted = cache.evict_unused(std::slice::from_ref(&k1));
         assert_eq!(evicted, vec![k1]);
         assert_eq!(cache.len(), 0);
+    }
+
+    /// Concurrent co-resident epochs racing to initialize the process compiler (e.g., DP2 startup
+    /// inside one resident engine process) must execute initialization exactly once and share one
+    /// identical `Arc` instance.
+    #[test]
+    fn concurrent_compiler_init_runs_once_and_shares_instance() {
+        let slot: std::sync::OnceLock<Arc<usize>> = std::sync::OnceLock::new();
+        let init_lock: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let init_calls = AtomicUsize::new(0);
+        let start = Barrier::new(4);
+
+        let results: Vec<(Arc<usize>, bool)> = std::thread::scope(|scope| {
+            let slot_ref = &slot;
+            let lock_ref = &init_lock;
+            let calls_ref = &init_calls;
+            let start_ref = &start;
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    scope.spawn(move || {
+                        start_ref.wait();
+                        super::get_or_init_shared(slot_ref, lock_ref, || {
+                            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                            Ok(Arc::new(100 + i + n))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(results.iter().filter(|(_, reused)| !*reused).count(), 1);
+        assert_eq!(results.iter().filter(|(_, reused)| *reused).count(), 3);
+        for (instance, _) in &results {
+            assert!(Arc::ptr_eq(instance, &results[0].0));
+        }
+    }
+
+    /// Cancelling a waiting sibling epoch wakes it immediately out of `StageCache` without
+    /// disturbing the healthy owner currently compiling the shared key.
+    #[test]
+    fn stage_cache_waiter_unblocks_immediately_on_own_cancel_without_failing_owner() {
+        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let shared = vec![key('a')];
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let waiter_cancel = Arc::new(super::CancelSignal::new().unwrap());
+
+        std::thread::scope(|scope| {
+            let owner = {
+                let cache = Arc::clone(&cache);
+                let shared = shared.clone();
+                scope.spawn(move || {
+                    cache.resolve_batch_cancellable(&shared, None, |owned| {
+                        let _ = entered_tx.send(());
+                        finish_rx.recv().unwrap();
+                        Ok(owned.iter().map(|k| format!("ok:{k}")).collect())
+                    })
+                })
+            };
+            entered_rx.recv().unwrap();
+
+            let waiter = {
+                let cache = Arc::clone(&cache);
+                let shared = shared.clone();
+                let cancel = Arc::clone(&waiter_cancel);
+                scope.spawn(move || {
+                    cache.resolve_batch_cancellable(&shared, Some(&cancel), |_| {
+                        panic!("waiter must coalesce onto owner's in-flight slot")
+                    })
+                })
+            };
+
+            let cancelled_at = std::time::Instant::now();
+            waiter_cancel.trigger();
+            let err = waiter
+                .join()
+                .unwrap()
+                .expect_err("cancelled waiter must abort immediately");
+            assert!(
+                err.downcast_ref::<builder::Error>()
+                    .is_some_and(|e| matches!(e, builder::Error::Cancelled)),
+                "expected builder::Error::Cancelled, got {err:#}"
+            );
+            assert!(
+                cancelled_at.elapsed() < std::time::Duration::from_secs(1),
+                "waiter cancel took {:?}",
+                cancelled_at.elapsed()
+            );
+
+            finish_tx.send(()).unwrap();
+            let owner_out = owner.join().unwrap().unwrap();
+            assert_eq!(owner_out.len(), 1);
+        });
+    }
+
+    /// If the owning epoch compiling a shared key is cancelled, healthy sibling epochs waiting on
+    /// that key must NOT inherit the cancellation error — they must seamlessly reclaim and compile
+    /// the key themselves.
+    #[test]
+    fn stage_cache_owner_cancel_lets_healthy_sibling_reclaim_and_succeed() {
+        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let shared = vec![key('b')];
+        let sentinel = vec![key('c')];
+        let owner_cancel = Arc::new(super::CancelSignal::new().unwrap());
+        let (owner_entered_tx, owner_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (sibling_queued_tx, sibling_queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let sibling_builds = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            let owner = {
+                let cache = Arc::clone(&cache);
+                let shared = shared.clone();
+                let cancel = Arc::clone(&owner_cancel);
+                scope.spawn(move || {
+                    cache.resolve_batch_cancellable(&shared, Some(&cancel), |_| {
+                        let _ = owner_entered_tx.send(());
+                        sibling_queued_rx.recv().unwrap();
+                        cancel.trigger();
+                        Err(builder::Error::Cancelled.into())
+                    })
+                })
+            };
+            owner_entered_rx.recv().unwrap();
+
+            let sibling = {
+                let cache = Arc::clone(&cache);
+                let batch = vec![shared[0].clone(), sentinel[0].clone()];
+                let sibling_builds = Arc::clone(&sibling_builds);
+                scope.spawn(move || {
+                    cache.resolve_batch_cancellable(&batch, None, |owned| {
+                        let pass = sibling_builds.fetch_add(1, Ordering::SeqCst);
+                        if pass == 0 {
+                            // Pass 0 owns only `sentinel`; `shared[0]` is InFlight under `owner`.
+                            assert_eq!(owned, sentinel.as_slice());
+                            let _ = sibling_queued_tx.send(());
+                        } else {
+                            // Pass 1 reclaims `shared[0]` cleanly after `owner` cancelled.
+                            assert_eq!(owned, shared.as_slice());
+                        }
+                        Ok(owned.iter().map(|k| format!("reclaimed:{k}")).collect())
+                    })
+                })
+            };
+
+            let owner_err = owner
+                .join()
+                .unwrap()
+                .expect_err("cancelled owner must return Err(Cancelled)");
+            assert!(
+                owner_err
+                    .downcast_ref::<builder::Error>()
+                    .is_some_and(|e| matches!(e, builder::Error::Cancelled))
+            );
+
+            let sibling_out = sibling
+                .join()
+                .unwrap()
+                .expect("healthy sibling must reclaim cancelled key and succeed");
+            assert_eq!(sibling_out.len(), 2);
+            assert!(sibling_out[0].starts_with("reclaimed:"));
+            assert_eq!(sibling_builds.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[test]

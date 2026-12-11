@@ -83,6 +83,10 @@ pub enum Error {
         log: String,
     },
 
+    /// Compilation was cancelled by the caller before completion.
+    #[error("compile job was cancelled")]
+    Cancelled,
+
     /// A toolchain child could not run: the host cannot confine it, or it cannot start.
     #[error(transparent)]
     Child(#[from] child::Error),

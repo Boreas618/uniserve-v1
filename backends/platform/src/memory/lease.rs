@@ -440,8 +440,9 @@ impl Lease<ReadWrite> {
 
 /// [`Event`] state: device work currently accumulating leases on one [`Stream`].
 ///
-/// Dropping an unsealed `Event<Recording>` records a blocking point on its stream and defers
-/// waiting and lease return onto [`crate::reclaim`].
+/// Dropping an unsealed `Event<Recording>` records a blocking point on its stream and parks
+/// waiting and lease return on [`crate::reclaim::park`] (per-device waiter thread) so waiting
+/// on in-flight work never head-of-line blocks deferred releases on `cuda-reclaim`.
 pub struct Recording {
     stream: Stream,
 }
@@ -451,23 +452,25 @@ impl sealed::EventState for Recording {
         if leases.is_empty() {
             return;
         }
-        // The reclaimer blocks on the point rather than spinning a core while the work runs.
-        let point = Point::record_blocking(&self.stream);
-        let stream = self.stream.clone();
-        crate::reclaim::defer(move || {
-            // A stream on which no point can be recorded (a context that faulted) is waited for
-            // whole instead.
-            let waited = match point {
-                Ok(point) => point.wait().map(drop),
-                Err(_) => stream.synchronize(),
-            };
-            // The leases return only once the work was observed ended; a failed wait leaves its
-            // end unknowable, and they are quarantined for the process's life.
-            if waited.is_err() {
-                crate::reclaim::quarantine(leases);
+        // Record a blocking point and park it on the device's dedicated waiter thread so waiting
+        // on in-flight stream work never head-of-line blocks `cuda-reclaim`. Fall back to
+        // deferred stream synchronization only if recording a point itself failed (for example,
+        // on a faulted context).
+        match Point::record_blocking(&self.stream) {
+            Ok(point) => crate::reclaim::park(vec![point], leases),
+            Err(_) => {
+                let stream = self.stream.clone();
+                crate::reclaim::defer(move || {
+                    let waited = stream.synchronize();
+                    // The leases return only once the work was observed ended; a failed wait
+                    // leaves its end unknowable, and they are quarantined for the process's life.
+                    if waited.is_err() {
+                        crate::reclaim::quarantine(leases);
+                    }
+                    waited
+                });
             }
-            waited
-        });
+        }
     }
 }
 
