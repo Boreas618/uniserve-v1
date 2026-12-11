@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use proto::config::{EngineConfig, WorkerGroupRole};
+use proto::config::{EngineConfig, GraphOptions, WorkerGroupRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use storage::protocol::Sharing;
@@ -31,11 +31,13 @@ use super::replay::{ReplayBatch, StepOutputs, SuiteOutputs};
 /// Worker group of the scope a sanitizer publishes its cross-epoch reference under.
 const BASELINE_GROUP: &str = proto::SANITIZER_BASELINE_GROUP;
 
-/// Identity of a published cross-epoch `GoldenRef` reference: checkpoint path, weight/load
-/// format, real replay batch digest, and parallel reduction layout.
+/// Identity of a published cross-epoch `GoldenRef` reference: canonical checkpoint path,
+/// weight/load format, real replay batch digest, parallel reduction layout, and canonical digests
+/// of all weight-determining fields, numerical execution config, compiler/device build, active
+/// kernels, and numerical graph options (for isomorphic skip-reverification).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Identity {
-    /// Checkpoint path the ranks loaded weights from.
+    /// Canonical checkpoint path the ranks loaded weights from ([`checkpoint_of`]).
     pub(crate) checkpoint: String,
     /// Checkpoint weight / load format (`load_config.format`, `dtype`).
     pub(crate) format: String,
@@ -43,6 +45,257 @@ pub(crate) struct Identity {
     pub(crate) batch_digest: [u8; 32],
     /// Parallel layout under which reductions ran ([`layout`]).
     pub(crate) layout: String,
+    /// Canonical SHA-256 digest of all weight-determining fields (`model.model`, `model.base`,
+    /// `model.lora_path`, `model.locks`, `model.root`, `load.format`, `model.dtype`).
+    /// Zero (`[0; 32]`) means unavailable (never skips verification).
+    #[serde(default)]
+    pub(crate) weights_digest: [u8; 32],
+    /// Canonical SHA-256 digest of all weight- and numerical-execution-determining fields of
+    /// [`EngineConfig`] (`executable`, `model.*`, `load`, `kv_cache.{dtype,dtypes,block_size}`,
+    /// `moe.{expert_parallel,beside_rows,expert_order}`, `builder.{read_only_roots,writable_root}`,
+    /// `device.device`, `layout`). Zero (`[0; 32]`) means unavailable (never skips verification).
+    #[serde(default)]
+    pub(crate) config_digest: [u8; 32],
+    /// Canonical SHA-256 digest of the compiler/target/device [`builder::Build`] (`toolchain`,
+    /// `target`, `device`, and per-kind toolchains). Zero (`[0; 32]`) means unavailable (never
+    /// skips verification).
+    #[serde(default)]
+    pub(crate) build_digest: [u8; 32],
+    /// Canonical SHA-256 digest of all resolved kernel keys / module artifacts for this epoch.
+    /// Zero (`[0; 32]`) means unavailable (never skips verification).
+    #[serde(default)]
+    pub(crate) kernel_digest: [u8; 32],
+    /// Canonical SHA-256 digest of numerical [`GraphOptions`] (excluding pure runtime knobs).
+    /// Zero (`[0; 32]`) means unavailable (never skips verification).
+    #[serde(default)]
+    pub(crate) options_digest: [u8; 32],
+}
+
+/// Normalizes a filesystem path string identically across `Identity`, `Session`, and Tier 1
+/// isomorphic skip: canonicalizes when the path exists on disk, otherwise normalizes lexical
+/// path components (removing redundant `.` and trailing separators).
+fn canonical_path_string(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let path = std::path::Path::new(raw);
+    let normalized = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.components().collect::<std::path::PathBuf>());
+    normalized.display().to_string()
+}
+
+/// Canonical resolved checkpoint string for `config`.
+pub(crate) fn checkpoint_of(config: &EngineConfig) -> String {
+    canonical_path_string(&config.model.model)
+}
+
+/// Canonical weight/load format string for `config`.
+pub(crate) fn format_of(config: &EngineConfig) -> String {
+    format!("{}:{:?}", config.load.format, config.model.dtype)
+}
+
+/// Computes a canonical SHA-256 digest over all weight-determining fields of `config`
+/// (canonicalized `model.model`, `model.base`, `model.lora_path`, `model.locks`, `model.root`,
+/// `load.format`, `model.dtype`). Returns `[0; 32]` on serialization failure (fail-closed).
+pub(crate) fn weights_digest_of(config: &EngineConfig) -> [u8; 32] {
+    #[derive(Serialize)]
+    struct WeightsKey<'a> {
+        checkpoint: String,
+        base: Option<String>,
+        lora_path: Option<String>,
+        locks: &'a proto::checkpoint::Locks,
+        root: &'a Option<proto::checkpoint::RootFile>,
+        load_format: &'a str,
+        dtype: proto::request::ModelDtype,
+    }
+
+    let key = WeightsKey {
+        checkpoint: checkpoint_of(config),
+        base: config.model.base.as_deref().map(canonical_path_string),
+        lora_path: config.model.lora_path.as_deref().map(canonical_path_string),
+        locks: &config.model.locks,
+        root: &config.model.root,
+        load_format: &config.load.format,
+        dtype: config.model.dtype,
+    };
+    let Ok(encoded) = service::msgpack::encode(&key) else {
+        return [0; 32];
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"hlse-sanitizer-weights-v1\0");
+    hasher.update(&encoded);
+    hasher.finalize().into()
+}
+
+/// Computes a canonical SHA-256 digest over all weight- and numerical-execution-determining fields
+/// of `config` (`executable`, `weights_digest`, `model.{max_model_len,generation_limits,bos,eos}`,
+/// `layout`, `load`, `kv_cache.{dtype,dtypes,block_size}`,
+/// `moe.{expert_parallel,beside_rows,expert_order}`, `builder.{read_only_roots,writable_root}`,
+/// `device.device`). Returns `[0; 32]` if any sub-digest or serialization fails (fail-closed).
+pub(crate) fn config_digest_of(config: &EngineConfig) -> [u8; 32] {
+    let weights_digest = weights_digest_of(config);
+    if weights_digest == [0; 32] {
+        return [0; 32];
+    }
+
+    #[derive(Serialize)]
+    struct ConfigKey<'a> {
+        executable: &'a str,
+        weights_digest: [u8; 32],
+        max_model_len: u32,
+        generation_limits: &'a proto::request::GenerationLimits,
+        bos: u32,
+        eos: &'a [u32],
+        layout: String,
+        load: &'a proto::config::LoadConfig,
+        kv_dtype: Option<proto::request::PrefixCacheDtype>,
+        kv_dtypes: &'a std::collections::BTreeMap<
+            proto::config::ContextKind,
+            proto::request::PrefixCacheDtype,
+        >,
+        kv_block_tokens: u32,
+        moe_expert_parallel: bool,
+        moe_beside_rows: u32,
+        moe_expert_order: &'a std::collections::BTreeMap<String, Vec<u32>>,
+        builder_read_only_roots: Vec<String>,
+        builder_writable_root: Option<String>,
+        device_kind: proto::config::DeviceKind,
+    }
+
+    let key = ConfigKey {
+        executable: &config.executable,
+        weights_digest,
+        max_model_len: config.model.max_model_len,
+        generation_limits: &config.model.generation_limits,
+        bos: config.model.bos,
+        eos: &config.model.eos,
+        layout: layout(config),
+        load: &config.load,
+        kv_dtype: config.kv_cache.dtype,
+        kv_dtypes: &config.kv_cache.dtypes,
+        kv_block_tokens: config.kv_cache.block_tokens(),
+        moe_expert_parallel: config.moe.expert_parallel,
+        moe_beside_rows: config.moe.beside_rows.get(),
+        moe_expert_order: &config.moe.expert_order,
+        builder_read_only_roots: config
+            .builder
+            .read_only_roots
+            .iter()
+            .map(|p| canonical_path_string(&p.to_string_lossy()))
+            .collect(),
+        builder_writable_root: config
+            .builder
+            .writable_root
+            .as_ref()
+            .map(|p| canonical_path_string(&p.to_string_lossy())),
+        device_kind: config.device.device,
+    };
+    let Ok(encoded) = service::msgpack::encode(&key) else {
+        return [0; 32];
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"hlse-sanitizer-config-v1\0");
+    hasher.update(&encoded);
+    hasher.finalize().into()
+}
+
+/// Computes a canonical SHA-256 digest of the compiler/target/device [`builder::Build`]
+/// (`toolchain`, `target`, `device`, and per-kind toolchains). Returns `[0; 32]` when the build
+/// lacks a populated toolchain or target (such as meta/uninitialized builds) or on encode error.
+pub(crate) fn build_digest_of(build: &builder::Build) -> [u8; 32] {
+    if build.toolchain.is_empty() || build.target.is_empty() {
+        return [0; 32];
+    }
+    let key = (
+        build.toolchain.as_str(),
+        build.target.as_str(),
+        build.device.as_str(),
+        build.toolchain_for(builder::Kind::Triton),
+        build.toolchain_for(builder::Kind::CuteDsl),
+        build.toolchain_for(builder::Kind::Nvcc),
+    );
+    let Ok(encoded) = service::msgpack::encode(&key) else {
+        return [0; 32];
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"hlse-sanitizer-build-v1\0");
+    hasher.update(&encoded);
+    hasher.finalize().into()
+}
+
+/// Computes a canonical SHA-256 digest over a sorted set of resolved kernel descriptors (operator
+/// keys, module build hashes, and package identifiers). Returns `[0; 32]` when `entries` is empty.
+pub(crate) fn kernel_digest_of(entries: &BTreeSet<String>) -> [u8; 32] {
+    if entries.is_empty() {
+        return [0; 32];
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"hlse-sanitizer-kernels-v1\0");
+    for entry in entries {
+        hasher.update((entry.len() as u64).to_le_bytes());
+        hasher.update(entry.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Computes a canonical SHA-256 digest over the numerical fields of [`GraphOptions`] (drafting,
+/// sampling rules, drafter path, builtin/package Wasm digests, and kernel source file digests),
+/// excluding pure runtime knobs (`cuda_graph`, `max_logprobs`).
+///
+/// Strictly fail-closed: returns `[0; 32]` whenever `builtins` lacks a populated digest/kernels,
+/// whenever `package` is `Some(pkg)` and `pkg` lacks a populated digest/kernels, or whenever
+/// MessagePack encoding fails.
+pub(crate) fn options_digest_of(options: &GraphOptions) -> [u8; 32] {
+    let builtins_populated =
+        !options.builtins.digest.is_empty() || !options.builtins.kernels.is_empty();
+    let package_valid = match &options.package {
+        None => true,
+        Some(pkg) => !pkg.digest.is_empty() || !pkg.kernels.is_empty(),
+    };
+    if !builtins_populated || !package_valid {
+        return [0; 32];
+    }
+    let mut normalized = options.clone();
+    normalized.cuda_graph = proto::config::CudaGraphConfig::default();
+    normalized.max_logprobs = 0;
+    let Ok(encoded) = service::msgpack::encode(&normalized) else {
+        return [0; 32];
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"hlse-sanitizer-options-v1\0");
+    hasher.update(&encoded);
+    hasher.finalize().into()
+}
+
+/// Evaluates whether a single-host successor epoch (`config`, `golden`, `own_build_digest`) is
+/// cryptographically isomorphic to a predecessor's published calibrated `GoldenRef` for Tier 1
+/// zero-GPU carry-forward. Fails closed (`false`) whenever any required digest or calibration
+/// field is missing, zero, non-finite, or mismatched.
+pub(crate) fn is_tier1_isomorphic(
+    config: &EngineConfig,
+    golden: &GraphOptions,
+    own_build_digest: [u8; 32],
+    predecessor: &Published,
+) -> bool {
+    let own_weights = weights_digest_of(config);
+    let own_config = config_digest_of(config);
+    let own_options = options_digest_of(golden);
+    checkpoint_of(config) == predecessor.identity.checkpoint
+        && format_of(config) == predecessor.identity.format
+        && layout(config) == predecessor.identity.layout
+        && own_weights != [0; 32]
+        && own_weights == predecessor.identity.weights_digest
+        && own_config != [0; 32]
+        && own_config == predecessor.identity.config_digest
+        && own_build_digest != [0; 32]
+        && own_build_digest == predecessor.identity.build_digest
+        && own_options != [0; 32]
+        && own_options == predecessor.identity.options_digest
+        && predecessor.identity.kernel_digest != [0; 32]
+        && predecessor.calibration.rows > 0
+        && predecessor.calibration.non_finite_rows == 0
+        && predecessor.calibration.eps_nat_max.is_finite()
+        && predecessor.calibration.eps_nat_mean.is_finite()
 }
 
 /// Canonical description of a deployment's parallel reduction layout, including tensor/pipeline
@@ -101,8 +354,18 @@ pub(crate) fn layout(config: &EngineConfig) -> String {
 }
 
 impl Identity {
-    /// Returns `Some(reason)` when `self` and `theirs` do not share the same checkpoint or weight
-    /// format (so `GoldenRef` must be rebuilt for the new epoch rather than cross-compared).
+    /// Returns whether `self` and `theirs` load the exact same checkpoint weights (canonical
+    /// checkpoint path, load/dtype format, and `weights_digest` covering `base`, `lora_path`,
+    /// `locks`, and `root`).
+    pub(crate) fn same_weights(&self, theirs: &Self) -> bool {
+        self.checkpoint == theirs.checkpoint
+            && self.format == theirs.format
+            && self.weights_digest == theirs.weights_digest
+    }
+
+    /// Returns `Some(reason)` when `self` and `theirs` do not share the same checkpoint weights,
+    /// weight format, or replay batch (so `GoldenRef` must be rebuilt for the new epoch rather
+    /// than cross-compared).
     pub(crate) fn uncompared(&self, theirs: &Self, predecessor: u64) -> Option<String> {
         if self.checkpoint != theirs.checkpoint {
             return Some(format!(
@@ -115,6 +378,12 @@ impl Identity {
                 "the weight/load format changed from epoch {predecessor}'s {} to {}: rebuilding \
                  GoldenRef",
                 theirs.format, self.format
+            ));
+        }
+        if self.weights_digest != theirs.weights_digest {
+            return Some(format!(
+                "the checkpoint weights (base, adapter, locks, or root) changed from epoch \
+                 {predecessor}'s reference: rebuilding GoldenRef"
             ));
         }
         if self.batch_digest != theirs.batch_digest {
@@ -136,6 +405,30 @@ impl Identity {
                 theirs.layout, self.layout
             )
         })
+    }
+
+    /// Returns whether `self` and `theirs` have cryptographically identical weights (`checkpoint`,
+    /// `format`, `weights_digest`), numerical execution configuration (`config_digest`), parallel
+    /// reduction layout (`layout`), compiler/device build (`build_digest`), active kernels
+    /// (`kernel_digest`), and numerical graph options (`options_digest`), allowing isomorphic
+    /// reuse of the already-verified conclusion without re-running GPU replay.
+    ///
+    /// Returns `false` if either side lacks any populated digest (`[0; 32]`), ensuring unknown or
+    /// partially-populated identities always run full `NumericGate` verification.
+    pub(crate) fn isomorphic_to(&self, theirs: &Self) -> bool {
+        self.checkpoint == theirs.checkpoint
+            && self.format == theirs.format
+            && self.layout == theirs.layout
+            && self.weights_digest != [0; 32]
+            && self.weights_digest == theirs.weights_digest
+            && self.config_digest != [0; 32]
+            && self.config_digest == theirs.config_digest
+            && self.build_digest != [0; 32]
+            && self.build_digest == theirs.build_digest
+            && self.kernel_digest != [0; 32]
+            && self.kernel_digest == theirs.kernel_digest
+            && self.options_digest != [0; 32]
+            && self.options_digest == theirs.options_digest
     }
 }
 

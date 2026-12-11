@@ -1748,11 +1748,13 @@ mod placement;
 impl Leader {
     /// Carries out every `Output::HoldSanitizer` effect the core [`crate::updates::Updater`]
     /// asks for: invokes `EngineOp::HoldSanitizer` on the serving world's engine and reports the
-    /// result by consuming the linear [`hlse_core::updater::HoldSanitizer`] token.
+    /// result by consuming the linear [`hlse_core::updater::HoldSanitizer`] token. Also spawns
+    /// the event-driven steady-state async `GoldenRef` pre-publisher.
     pub(crate) fn spawn_sanitizer_holder(
         self: &Arc<Self>,
         stop: &tokio_util::sync::CancellationToken,
     ) {
+        self.spawn_sanitizer_prepublisher(stop);
         let weak = Arc::downgrade(self);
         let stop = stop.clone();
         tokio::spawn(async move {
@@ -1809,6 +1811,82 @@ impl Leader {
                             }
                         }
                     });
+                }
+            }
+        });
+    }
+
+    /// Event-driven steady-state async `GoldenRef` pre-publisher: wakes whenever real traffic is
+    /// recorded into [`crate::leader::replay_buffer::ReplayBuffer`] (zero polling) and sends a
+    /// single non-holding `EngineOp::HoldSanitizer { held: false, replay_batches }` per serving
+    /// launch epoch so Gen 0 `GoldenRef` + `B/2` self-calibration is already warm on Storage
+    /// Server before any hot update arrives.
+    fn spawn_sanitizer_prepublisher(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
+        let weak = Arc::downgrade(self);
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut prepublished = std::collections::HashSet::<u64>::new();
+            loop {
+                let Some(leader) = weak.upgrade() else {
+                    return;
+                };
+                let buffer = Arc::clone(leader.replay_buffer());
+                let notified = buffer.notified();
+
+                if leader.updates.in_flight().is_none() {
+                    let replicas = leader.replicas.list();
+                    let active_launches: std::collections::HashSet<u64> = replicas
+                        .iter()
+                        .filter_map(|replica| replica.client()?.engine())
+                        .collect();
+                    prepublished.retain(|launch| active_launches.contains(launch));
+
+                    for replica in replicas {
+                        let Some(client) = replica.client() else {
+                            continue;
+                        };
+                        let Some(launch) = client.engine() else {
+                            continue;
+                        };
+                        if prepublished.contains(&launch) {
+                            continue;
+                        }
+                        let Ok(engine) = crate::config::engine_config(&replica.config()) else {
+                            continue;
+                        };
+                        if !sanitizer_uses_replay(&engine) {
+                            continue;
+                        }
+                        let Ok(replay_batches) =
+                            leader.snapshot_replay_batches(&engine, false).await
+                        else {
+                            continue;
+                        };
+                        if replay_batches.is_empty() {
+                            continue;
+                        }
+                        prepublished.insert(launch);
+                        tokio::spawn(async move {
+                            if let Err(error) = client
+                                .operate(EngineOp::HoldSanitizer {
+                                    held: false,
+                                    replay_batches,
+                                })
+                                .await
+                            {
+                                tracing::debug!(
+                                    launch,
+                                    %error,
+                                    "steady-state async GoldenRef pre-publish trigger declined"
+                                );
+                            }
+                        });
+                    }
+                }
+
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = notified => {}
                 }
             }
         });

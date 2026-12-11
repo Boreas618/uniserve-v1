@@ -123,7 +123,6 @@ struct EarlySanitizer {
 impl EarlySanitizer {
     fn spawn(launch: EngineArgs, storage: StorageLaunch, predecessor: u64) -> Result<Self> {
         let golden = launch.engine_config.graph_options();
-        let compile_timeout = launch.engine_config.builder.timeout;
         let sanitizer = crate::process::sanitizer::Sanitizer::for_start(
             launch,
             storage,
@@ -142,7 +141,7 @@ impl EarlySanitizer {
             .name("sanitizer-early-succeed".to_owned())
             .spawn(move || {
                 let _ctx = slot_ctx.enter();
-                worker.succeed_early(predecessor, compile_timeout)
+                worker.succeed_early(predecessor)
             })
             .context("spawning overlapped epoch-update sanitizer thread")?;
         Ok(Self {

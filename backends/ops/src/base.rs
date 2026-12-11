@@ -1300,15 +1300,31 @@ pub struct Group {
 }
 
 impl Group {
-    /// The group of `communicator`.
+    /// The group of `communicator` for live serving: its started-collective side stream runs at
+    /// [`Stream::with_side_priority`] (`greatest`, e.g. `-5` on GB200).
     ///
     /// # Errors
     ///
     /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
     pub fn new(communicator: Communicator) -> Result<Self> {
         let side = Stream::with_side_priority(communicator.device())?;
+        Ok(Self::with_side(communicator, side))
+    }
 
-        Ok(Self {
+    /// The group of `communicator` for colocated in-process sanitizer work: its started-collective
+    /// side stream runs at [`Stream::with_sanitizer_priority`] (`least`, e.g. `0` on GB200) in
+    /// `PrimaryContext` so sanitizer collectives never preempt live serving streams.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
+    pub fn with_least_priority(communicator: Communicator) -> Result<Self> {
+        let side = Stream::with_sanitizer_priority(communicator.device())?;
+        Ok(Self::with_side(communicator, side))
+    }
+
+    fn with_side(communicator: Communicator, side: Stream) -> Self {
+        Self {
             communicator: Arc::new(Mutex::new(communicator)),
             side,
             fork: CudaEvent::new(EventFlags::default()),
@@ -1317,7 +1333,7 @@ impl Group {
                 .collect(),
             end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
-        })
+        }
     }
 
     /// Makes `count` streams of `device` at the priority of a group's side stream and leaves them
@@ -1357,7 +1373,10 @@ impl Group {
     /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
     pub fn beside(&self) -> Result<Self> {
         let device = self.communicator().device();
-        let side = Stream::with_side_priority(device)?;
+        // Preserve the parent group's hardware stream priority so serving capture keeps
+        // `side_priority` while colocated sanitizer groups remain strictly at `least` priority.
+        let priority = self.side.priority()?;
+        let side = Stream::with_priority(device, priority)?;
 
         Ok(Self {
             communicator: Arc::clone(&self.communicator),

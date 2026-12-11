@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 
@@ -32,7 +31,6 @@ pub(super) fn verify(
     verifier: &Verifier,
     (generation, options): (u64, Option<&generation::Options>),
     replay_batches: Vec<proto::replay::ReplayBatch>,
-    bound: Duration,
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
     (probing, store, egress): (
         Option<&crate::probes::Probing>,
@@ -65,7 +63,7 @@ pub(super) fn verify(
             opens: 0,
         });
     }
-    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches, bound)?;
+    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches)?;
     let metrics = &outcome.metrics;
     let (worst_step, step_difference) = metrics
         .worst_step

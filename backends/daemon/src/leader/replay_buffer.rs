@@ -6,10 +6,11 @@
 //! [`ReplayBuffer::wait_for_matching`] waits until matching real traffic arrives (or times out).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow};
+use tokio::sync::Notify;
 
 /// Default host-RAM byte ceiling of the in-memory replay ring (64 MiB, exact byte accounting).
 pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 64 << 20;
@@ -45,6 +46,7 @@ pub struct ReplayBuffer {
     max_host_bytes: usize,
     state: Mutex<RingState>,
     non_empty: Condvar,
+    async_notify: Arc<Notify>,
 }
 
 impl Default for ReplayBuffer {
@@ -60,7 +62,14 @@ impl ReplayBuffer {
             max_host_bytes,
             state: Mutex::new(RingState::default()),
             non_empty: Condvar::new(),
+            async_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Returns an async future that resolves whenever new real traffic is recorded into the ring
+    /// (zero polling for steady-state async `GoldenRef` pre-publishing).
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.async_notify.notified()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RingState> {
@@ -101,6 +110,7 @@ impl ReplayBuffer {
         let seq = self.push_committed(&mut state, rows)?;
         drop(state);
         self.non_empty.notify_all();
+        self.async_notify.notify_waiters();
         Some(seq)
     }
 
@@ -143,6 +153,7 @@ impl ReplayBuffer {
         staged.push(row);
         drop(state);
         self.non_empty.notify_all();
+        self.async_notify.notify_waiters();
         committed
     }
 
@@ -153,6 +164,7 @@ impl ReplayBuffer {
         drop(state);
         if flushed {
             self.non_empty.notify_all();
+            self.async_notify.notify_waiters();
         }
     }
 
@@ -861,5 +873,32 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].rows.len(), 1);
         assert_eq!(single[0].total_tokens(), 5000);
+    }
+
+    #[tokio::test]
+    async fn notified_wakes_immediately_on_record_batch_and_record_request_step() {
+        let buf = Arc::new(ReplayBuffer::default());
+        let woken = buf.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+
+        let writer = Arc::clone(&buf);
+        let producer = tokio::spawn(async move {
+            writer
+                .record_batch(vec![row(1, &[10, 20], &[30], ReplayKind::Decode)])
+                .expect("batch recorded");
+        });
+        tokio::time::timeout(Duration::from_millis(200), woken)
+            .await
+            .expect("notified must wake immediately on record_batch");
+        producer.await.unwrap();
+
+        let woken_step = buf.notified();
+        tokio::pin!(woken_step);
+        woken_step.as_mut().enable();
+        buf.record_request_step(row(2, &[11, 22], &[33], ReplayKind::Prefill));
+        tokio::time::timeout(Duration::from_millis(200), woken_step)
+            .await
+            .expect("notified must wake immediately on record_request_step");
     }
 }

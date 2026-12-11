@@ -121,7 +121,7 @@ impl WeightStore {
 
     /// The key this device's copy of `weight` is retained under.
     pub(super) fn key(&self, weight: &WeightKey) -> Key {
-        storage::key::device_weight(&storage_key(weight), &self.gpu)
+        storage::key::device_weight(&storage_key(weight), &self.key_gpu)
     }
 
     /// Whether a weight of `length` bytes shares an allocation with other weights rather than

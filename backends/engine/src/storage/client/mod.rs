@@ -52,7 +52,7 @@ mod transport;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
@@ -66,7 +66,7 @@ use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
 pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo};
-use accounting::{DeltaLedger, DeviceAccounting, ServingAccounting, ShadowAccounting};
+use accounting::{DeviceAccounting, SanitizerAccounting, ServingAccounting};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
@@ -332,6 +332,36 @@ impl StorageClient {
     /// retiring slot cleanly zeroes its own `ProcessQuota` without tearing down accounting for
     /// surviving slots. Returns `Ok(None)` if another rank of the same epoch already registered
     /// `device`.
+    /// Registers the active isolated [`platform::private::PrivateScope`]'s sanitizer accounting
+    /// backend on `device`, enforcing `memory_limit` before any raising Storage Server reservation.
+    pub(crate) fn register_sanitizer_device(
+        self: &Arc<Self>,
+        device: DeviceId,
+        memory_limit: u64,
+    ) -> Result<Option<AccountingGuard>> {
+        let Some((socket, role)) = self.inner.window_launch.clone() else {
+            return Ok(None);
+        };
+        let gpu = self.gpu(device)?;
+        let total = device.total_memory()?;
+        let mut installed: Option<Arc<SanitizerAccounting>> = None;
+        let guard = platform::private::register_if_unregistered(device, || {
+            let dedicated = Client::connect(&socket, role)
+                .and_then(|c| FullDuplex::from_client(c, false))
+                .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
+            let backend = Arc::new(SanitizerAccounting::new(
+                gpu,
+                total,
+                memory_limit,
+                dedicated,
+            ));
+            installed = Some(Arc::clone(&backend));
+            Ok(backend as Arc<dyn StorageAccounting>)
+        })?;
+        Ok(guard
+            .and_then(|guard| installed.map(|backend| AccountingGuard::sanitizer(guard, backend))))
+    }
+
     pub(crate) fn register_private_device(
         self: &Arc<Self>,
         device: DeviceId,
@@ -344,21 +374,6 @@ impl StorageClient {
         let total = device.total_memory()?;
         let this = Arc::clone(self);
 
-        if tag == StorageTag::Sanitizer {
-            let guard = platform::private::register_if_unregistered(device, move || {
-                let dedicated = Client::connect(&socket, role)
-                    .and_then(|c| FullDuplex::from_client(c, false))
-                    .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
-                Ok(Arc::new(ShadowAccounting {
-                    gpu,
-                    total,
-                    ledger: Mutex::new(DeltaLedger::default()),
-                    driver_bytes: AtomicU64::new(0),
-                    client: dedicated,
-                }) as Arc<dyn StorageAccounting>)
-            })?;
-            return Ok(guard.map(AccountingGuard::standalone));
-        }
 
         let hub = DeviceAccounting::for_device(device);
         if lock(&hub.slots)

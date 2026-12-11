@@ -26,19 +26,78 @@
 
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
+use crossbeam_channel::{Receiver, Sender};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::process::control::host::CancelSignal;
 
 use super::progress::{Progress, Standing};
 use super::worker::Failure;
 use super::{SanitizerRequest, read_frame, write_frame};
+
+/// Polls `fd` for `events` (`POLLIN` / `POLLOUT`) until ready, `timeout` elapses, or `cancel`
+/// triggers via its `eventfd`. Returns `Ok(true)` when `fd` is ready, `Ok(false)` on timeout,
+/// and `Err` when cancelled or `poll(2)` fails.
+fn poll_fd_or_cancel(
+    fd: RawFd,
+    events: i16,
+    cancel: &CancelSignal,
+    timeout: Duration,
+) -> Result<bool> {
+    if cancel.is_cancelled() {
+        bail!("sanitizer cancelled while waiting on peer socket");
+    }
+    let deadline = Instant::now() + timeout;
+    let wake = cancel.wake_fd();
+    loop {
+        if cancel.is_cancelled() {
+            bail!("sanitizer cancelled while waiting on peer socket");
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        let timeout_ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.unwrap_or(-1),
+                events: if wake.is_some() { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if wake.is_some() { 2 } else { 1 };
+        // SAFETY: `fds` points to `nfds` initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        if wake.is_some() && (fds[1].revents & libc::POLLIN) != 0 || cancel.is_cancelled() {
+            bail!("sanitizer cancelled while waiting on peer socket");
+        }
+        if fds[0].revents != 0 {
+            return Ok(true);
+        }
+    }
+}
 
 /// A frame the leader sends a member.
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,16 +130,75 @@ pub(super) enum Up {
     Failed(String),
 }
 
-/// The other processes of the sandbox, as this process reaches them.
-pub(super) enum Peers {
-    /// The sandbox is this process: every rank lies on its host.
+/// The other hosts of the sanitizer session, as this host reaches them, bound to a shared
+/// [`CancelSignal`] for millisecond abort across agreements and connects.
+pub(super) struct Peers {
+    kind: PeerKind,
+    cancel: Arc<CancelSignal>,
+    cancel_rx: Receiver<()>,
+}
+
+enum PeerKind {
+    /// Every rank lies on this host.
     Alone,
-    /// This process leads the sandbox: it speaks with the engine and holds rank 0. The reader of
-    /// the engine's requests shares it to answer a diagnosis, and the grant to tell the members
-    /// of its passes.
+    /// This host leads the sanitizer session and holds rank 0.
     Leader(Arc<Leader>),
-    /// This process is a member, led over its link.
+    /// This host is a peer member, led over TCP by the leader engine.
     Member(Member),
+}
+
+impl Peers {
+    pub(super) fn alone(cancel: Arc<CancelSignal>) -> Self {
+        let cancel_rx = cancel.channel();
+        Self {
+            kind: PeerKind::Alone,
+            cancel,
+            cancel_rx,
+        }
+    }
+
+    pub(super) fn leader(leader: Arc<Leader>, cancel: Arc<CancelSignal>) -> Self {
+        let cancel_rx = cancel.channel();
+        Self {
+            kind: PeerKind::Leader(leader),
+            cancel,
+            cancel_rx,
+        }
+    }
+
+    pub(super) fn member(member: Member, cancel: Arc<CancelSignal>) -> Self {
+        let cancel_rx = cancel.channel();
+        Self {
+            kind: PeerKind::Member(member),
+            cancel,
+            cancel_rx,
+        }
+    }
+
+    pub(super) fn cancel_signal(&self) -> &Arc<CancelSignal> {
+        &self.cancel
+    }
+
+    pub(super) fn check_cancelled(&self) -> std::result::Result<(), Failure> {
+        if self.cancel.is_cancelled() {
+            return Err(Failure::cancelled("sanitizer run cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn as_leader(&self) -> Option<&Arc<Leader>> {
+        match &self.kind {
+            PeerKind::Leader(leader) => Some(leader),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_member(&self) -> Option<&Member> {
+        match &self.kind {
+            PeerKind::Member(member) => Some(member),
+            _ => None,
+        }
+    }
 }
 
 /// The leader's links to the members, in rank order.
@@ -132,34 +250,38 @@ impl Leader {
         (members, instance): (usize, u64),
         deadline: Instant,
         lost: &Lost,
+        cancel: &CancelSignal,
     ) -> Result<Self> {
         listener
             .set_nonblocking(true)
-            .context("polling the sandbox's member listener")?;
+            .context("polling the sanitizer's member listener")?;
         let mut accepted: Vec<(u32, String, TcpStream)> = Vec::with_capacity(members);
         while accepted.len() < members {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero()
-                || !service::poll_readable(listener.as_fd(), Some(left))
-                    .context("polling the sandbox's member listener")?
+                || !poll_fd_or_cancel(listener.as_fd().as_raw_fd(), libc::POLLIN, cancel, left)
+                    .context("polling the sanitizer's member listener")?
             {
                 bail!(
-                    "{} of the sandbox's {members} member processes connected in time",
+                    "{} of the sanitizer's {members} member hosts connected in time",
                     accepted.len()
                 );
             }
             let (mut stream, from) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(error).context("accepting a sandbox member"),
+                Err(error) => return Err(error).context("accepting a sanitizer member"),
             };
             stream
                 .set_nonblocking(false)
-                .context("taking a sandbox member's link")?;
+                .context("taking a sanitizer member's link")?;
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero()
+                || !poll_fd_or_cancel(stream.as_fd().as_raw_fd(), libc::POLLIN, cancel, left)
+                    .context("waiting for sanitizer member Hello")?
+            {
                 bail!(
-                    "{} of the sandbox's {members} member processes connected in time",
+                    "{} of the sanitizer's {members} member hosts connected in time",
                     accepted.len()
                 );
             }
@@ -174,7 +296,7 @@ impl Leader {
                     host,
                 }) if theirs == instance && build == proto::ENGINE_BUILD => {
                     if accepted.iter().any(|(first, ..)| *first == first_rank) {
-                        bail!("two sandbox members state rank {first_rank} as their first");
+                        bail!("two sanitizer members state rank {first_rank} as their first");
                     }
                     let _ = stream.set_nodelay(true);
                     accepted.push((first_rank, host, stream));
@@ -182,7 +304,7 @@ impl Leader {
                 other => tracing::warn!(
                     %from,
                     frame = ?other.map_err(|error| format!("{error:#}")),
-                    "a connection that is no member of this sandbox was closed"
+                    "a connection that is no member of this sanitizer was closed"
                 ),
             }
         }
@@ -266,8 +388,8 @@ impl Link {
         let mut reader = stream
             .try_clone()
             .context("sharing a sandbox member's link with its reader")?;
-        let (reported, reports) = std::sync::mpsc::channel();
-        let (answered, diagnoses) = std::sync::mpsc::channel();
+        let (reported, reports) = crossbeam_channel::unbounded();
+        let (answered, diagnoses) = crossbeam_channel::unbounded();
         let (named, lost) = (host.clone(), Arc::clone(lost));
         std::thread::Builder::new()
             .name(format!("sanitizer-member-{first_rank}"))
@@ -335,24 +457,31 @@ impl Member {
         deadline: Instant,
         progress: &Arc<Progress>,
         lost: &Lost,
+        cancel: &CancelSignal,
     ) -> Result<(Self, Receiver<SanitizerRequest>)> {
-        // The engine bound the leader's listener before starting any member process, so each
+        if cancel.is_cancelled() {
+            bail!("sanitizer member cancelled before connecting to leader");
+        }
+        // The engine bound the leader's listener before starting any member session, so each
         // resolved address accepts a bounded kernel TCP handshake directly without sleep retries.
         let addrs: Vec<std::net::SocketAddr> = endpoint
             .to_socket_addrs()
-            .with_context(|| format!("resolving the sandbox's leader at {endpoint}"))?
+            .with_context(|| format!("resolving the sanitizer's leader at {endpoint}"))?
             .collect();
         if addrs.is_empty() {
-            bail!("the sandbox's leader address {endpoint} resolved to no socket address");
+            bail!("the sanitizer's leader address {endpoint} resolved to no socket address");
         }
         let mut last_error = None;
         let mut connected = None;
         for addr in addrs {
+            if cancel.is_cancelled() {
+                bail!("sanitizer member cancelled while dialing leader at {endpoint}");
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            match TcpStream::connect_timeout(&addr, left) {
+            match TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(250))) {
                 Ok(stream) => {
                     connected = Some(stream);
                     break;
@@ -366,11 +495,11 @@ impl Member {
                 let error = last_error.unwrap_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "deadline expired before connecting to the sandbox's leader",
+                        "deadline expired before connecting to the sanitizer's leader",
                     )
                 });
                 return Err(error)
-                    .with_context(|| format!("reaching the sandbox's leader at {endpoint}"));
+                    .with_context(|| format!("reaching the sanitizer's leader at {endpoint}"));
             }
         };
         let _ = stream.set_nodelay(true);
@@ -383,15 +512,15 @@ impl Member {
                 host: host.to_owned(),
             },
         )
-        .context("stating this member to the sandbox's leader")?;
+        .context("stating this member to the sanitizer's leader")?;
 
         let mut reader = stream
             .try_clone()
-            .context("sharing the link to the sandbox's leader with its reader")?;
+            .context("sharing the link to the sanitizer's leader with its reader")?;
         let writer = Arc::new(Mutex::new(stream));
         let answering = Arc::clone(&writer);
-        let (requested, requests): (Sender<SanitizerRequest>, _) = std::sync::mpsc::channel();
-        let (decided, decisions) = std::sync::mpsc::channel();
+        let (requested, requests): (Sender<SanitizerRequest>, _) = crossbeam_channel::unbounded();
+        let (decided, decisions) = crossbeam_channel::unbounded();
         let (progress, lost) = (Arc::clone(progress), Arc::clone(lost));
         std::thread::Builder::new()
             .name("sanitizer-leader".to_owned())
@@ -441,26 +570,13 @@ impl Member {
 }
 
 impl Peers {
-    /// Whether the sandbox has processes beside this one.
+    /// Whether the sanitizer session spans multiple hosts.
     pub(super) fn spans_hosts(&self) -> bool {
-        !matches!(self, Self::Alone)
+        !matches!(self.kind, PeerKind::Alone)
     }
 
-    /// Whether this process speaks with the engine: the leader, or a sandbox of one process.
-    pub(super) fn speaks(&self) -> bool {
-        !matches!(self, Self::Member(_))
-    }
-
-    /// Agrees one decision across the sandbox's processes: every process states `local`, its
-    /// own part, and the leader decides from every process's part in rank order (its own first)
-    /// with `decide` and sends the decision to every member, so each process returns the same
-    /// decision. A sandbox of one process decides from its own part alone. Every process must
-    /// reach the same agreements in the same order.
-    ///
-    /// # Errors
-    ///
-    /// A poisoned failure when a link fails or a part cannot be encoded or decoded: the processes
-    /// no longer act as one, and the sandbox ends.
+    /// Agrees one decision across participating sanitizer hosts, aborting in microseconds if
+    /// [`CancelSignal`] fires while waiting for a peer's report or the leader's decision.
     pub(super) fn agree<L, D>(
         &self,
         local: L,
@@ -470,20 +586,31 @@ impl Peers {
         L: Serialize + DeserializeOwned,
         D: Serialize + DeserializeOwned,
     {
+        self.check_cancelled()?;
         let broken = |error: anyhow::Error| {
-            Failure::poisoned(format!("agreeing across the sandbox's hosts: {error:#}"))
+            Failure::poisoned(format!("agreeing across the sanitizer's hosts: {error:#}"))
         };
-        match self {
-            Self::Alone => Ok(decide(vec![local])),
-            Self::Leader(leader) => {
+        match &self.kind {
+            PeerKind::Alone => Ok(decide(vec![local])),
+            PeerKind::Leader(leader) => {
                 let mut parts = vec![local];
                 for member in &leader.members {
-                    let bytes = service::lock(&member.reports).recv().map_err(|_| {
-                        Failure::poisoned(format!(
-                            "the sandbox's process on host {} ended within an agreement",
-                            member.host
-                        ))
-                    })?;
+                    let reports = service::lock(&member.reports);
+                    let bytes = crossbeam_channel::select! {
+                        recv(reports) -> msg => msg.map_err(|_| {
+                            Failure::poisoned(format!(
+                                "the sanitizer session on host {} ended within an agreement",
+                                member.host
+                            ))
+                        })?,
+                        recv(self.cancel_rx) -> _ => {
+                            return Err(Failure::cancelled(format!(
+                                "sanitizer cancelled while waiting for host {} in agreement",
+                                member.host
+                            )));
+                        }
+                    };
+                    drop(reports);
                     parts.push(
                         service::msgpack::decode(&bytes).map_err(|error| broken(error.into()))?,
                     );
@@ -498,98 +625,32 @@ impl Peers {
                 }
                 Ok(decision)
             }
-            Self::Member(member) => {
+            PeerKind::Member(member) => {
                 let bytes =
                     service::msgpack::encode(&local).map_err(|error| broken(error.into()))?;
                 write_frame(&mut *service::lock(&member.writer), &Up::Report(bytes))
                     .map_err(broken)?;
-                let decision = service::lock(&member.decisions).recv().map_err(|_| {
-                    Failure::poisoned("the sandbox's leader ended within an agreement")
-                })?;
+                let decisions = service::lock(&member.decisions);
+                let decision = crossbeam_channel::select! {
+                    recv(decisions) -> msg => msg.map_err(|_| {
+                        Failure::poisoned("the sanitizer's leader ended within an agreement")
+                    })?,
+                    recv(self.cancel_rx) -> _ => {
+                        return Err(Failure::cancelled(
+                            "sanitizer member cancelled while waiting for leader decision",
+                        ));
+                    }
+                };
+                drop(decisions);
                 service::msgpack::decode(&decision).map_err(|error| broken(error.into()))
             }
-        }
-    }
-
-    /// Passively waits for idle GPUs on every participating host in parallel, agrees across
-    /// `Leader` and `Member`s, and immediately rechecks that EVERY host is still simultaneously
-    /// idle and unrevoked before entering a cross-host NCCL replay step.
-    ///
-    /// Live serving `Engine` threads NEVER wait for or yield to `Sanitizer`. If any host's idle
-    /// gate is revoked (either before or during the cross-host barrier), every host aborts cleanly
-    /// before entering collectives; if any host became busy again while waiting for a slower peer,
-    /// all hosts retry together within the shared `timeout` deadline.
-    pub(super) fn coordinate_turnstile_step(
-        &self,
-        client: Option<&super::turnstile::TurnstileClient>,
-        timeout: Duration,
-    ) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        let first_err = |parts: Vec<Option<String>>| -> std::result::Result<(), String> {
-            match parts.into_iter().flatten().next() {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
-        };
-        match self {
-            Self::Alone => client.map_or(Ok(()), |c| c.wait_idle(timeout)),
-            Self::Leader(_) | Self::Member(_) => loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let local_res = client.map_or(Ok(()), |c| c.wait_idle(remaining));
-                let local_err = local_res.as_ref().err().map(|e| format!("{e:#}"));
-                let decided = self
-                    .agree(local_err, first_err)
-                    .map_err(|f| anyhow!(f.reason))?;
-                match (local_res, decided) {
-                    (Ok(()), Ok(())) => {}
-                    (Ok(()), Err(reason)) => {
-                        bail!("cross-host sanitizer idle gate aborted: {reason}")
-                    }
-                    (Err(error), _) => return Err(error),
-                }
-
-                // Atomically recheck local idle/revoked state after the barrier so a host that
-                // became busy or was revoked while waiting on its peer never enters cross-host
-                // collectives blindly.
-                let recheck = client.map_or(Ok(true), |c| c.check_idle());
-                let recheck_msg: std::result::Result<bool, String> =
-                    recheck.as_ref().copied().map_err(|e| format!("{e:#}"));
-                let all_status = self
-                    .agree(recheck_msg, |parts| {
-                        let mut all_idle = true;
-                        for part in parts {
-                            match part {
-                                Ok(true) => {}
-                                Ok(false) => all_idle = false,
-                                Err(reason) => return Err(reason),
-                            }
-                        }
-                        Ok(all_idle)
-                    })
-                    .map_err(|f| anyhow!(f.reason))?;
-                match (recheck, all_status) {
-                    (Ok(true), Ok(true)) => return Ok(()),
-                    (Err(error), _) => return Err(error),
-                    (_, Err(reason)) => {
-                        bail!("cross-host sanitizer idle gate revoked before entry: {reason}")
-                    }
-                    (Ok(_), Ok(_)) => {
-                        if Instant::now() >= deadline {
-                            bail!(
-                                "timed out after {}ms waiting for simultaneous cross-host idle GPUs",
-                                timeout.as_millis()
-                            );
-                        }
-                    }
-                }
-            },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::RecvTimeoutError;
+    use crossbeam_channel::RecvTimeoutError;
 
     use super::*;
 
@@ -599,8 +660,8 @@ mod tests {
         Leader,
         Member,
         Receiver<SanitizerRequest>,
-        Receiver<String>,
-        Receiver<String>,
+        std::sync::mpsc::Receiver<String>,
+        std::sync::mpsc::Receiver<String>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
@@ -614,9 +675,18 @@ mod tests {
             let _ = member_lost_tx.send(reason);
         });
         let progress = Arc::new(Progress::default());
+        let cancel_leader = Arc::new(CancelSignal::default());
+        let cancel_member = Arc::new(CancelSignal::default());
 
         let accept_thread = std::thread::spawn(move || {
-            Leader::accept(&listener, (1, instance), deadline, &lost_leader).unwrap()
+            Leader::accept(
+                &listener,
+                (1, instance),
+                deadline,
+                &lost_leader,
+                &cancel_leader,
+            )
+            .unwrap()
         });
         let (member, requests) = Member::connect(
             &endpoint,
@@ -624,14 +694,13 @@ mod tests {
             deadline,
             &progress,
             &lost_member,
+            &cancel_member,
         )
         .unwrap();
         let leader = accept_thread.join().unwrap();
         (leader, member, requests, leader_lost_rx, member_lost_rx)
     }
 
-    /// An unexpected member disconnect before `SanitizerRequest::Shutdown` must fire the leader's
-    /// `lost` callback so the engine poisons and tears down the broken cross-host sandbox.
     #[test]
     fn member_disconnect_before_shutdown_triggers_lost() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -641,9 +710,11 @@ mod tests {
         let lost: Lost = Arc::new(move |reason| {
             let _ = lost_tx.send(reason);
         });
+        let cancel = Arc::new(CancelSignal::default());
+        let cancel_bg = Arc::clone(&cancel);
 
         let accept_thread = std::thread::spawn(move || {
-            Leader::accept(&listener, (1, 11), deadline, &lost).unwrap()
+            Leader::accept(&listener, (1, 11), deadline, &lost, &cancel_bg).unwrap()
         });
         let mut member_stream = TcpStream::connect(&endpoint).unwrap();
         write_frame(
@@ -658,7 +729,6 @@ mod tests {
         .unwrap();
         let leader = accept_thread.join().unwrap();
 
-        // Close the member TCP connection before any `Shutdown` is relayed.
         drop(member_stream);
 
         let reason = lost_rx
@@ -674,8 +744,6 @@ mod tests {
         ));
     }
 
-    /// Once `Leader::relay(SanitizerRequest::Shutdown)` runs, a member that completes orderly
-    /// teardown and closes its TCP link before the leader finishes must NOT trigger `lost`.
     #[test]
     fn member_eof_after_shutdown_does_not_trigger_lost() {
         let (leader, member, requests, leader_lost_rx, member_lost_rx) = connect_pair(12);
@@ -686,12 +754,9 @@ mod tests {
             .expect("member must receive relayed Shutdown");
         assert!(matches!(request, SanitizerRequest::Shutdown));
 
-        // Member's reader exited on `Shutdown`; dropping `member` closes the TCP link (EOF).
         drop(member);
         drop(requests);
 
-        // Wait deterministically for both reader threads to exit (dropping `reported` and both
-        // `lost` closures without ever sending a loss notification).
         assert!(matches!(
             service::lock(&leader.members[0].reports).recv_timeout(Duration::from_secs(5)),
             Err(RecvTimeoutError::Disconnected)
@@ -699,21 +764,19 @@ mod tests {
         assert!(
             matches!(
                 leader_lost_rx.recv_timeout(Duration::from_secs(5)),
-                Err(RecvTimeoutError::Disconnected)
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
             ),
             "member EOF after Shutdown must exit reader without firing leader lost"
         );
         assert!(
             matches!(
                 member_lost_rx.recv_timeout(Duration::from_secs(5)),
-                Err(RecvTimeoutError::Disconnected)
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
             ),
             "member must exit reader without firing lost on orderly Shutdown"
         );
     }
 
-    /// Even after `Leader::relay(SanitizerRequest::Shutdown)` arms `closing`, an explicit
-    /// `Up::Failed` frame sent by a member during teardown must still trigger `lost`.
     #[test]
     fn member_explicit_failure_during_shutdown_still_triggers_lost() {
         let (leader, member, requests, leader_lost_rx, _member_lost_rx) = connect_pair(13);
@@ -741,9 +804,6 @@ mod tests {
         ));
     }
 
-    /// Concurrent `Leader::diagnose` (causing the member reader thread to write
-    /// `Up::Diagnosis`) and `Peers::agree` (writing large `Up::Report` frames from the member's
-    /// main thread) serialize cleanly on `Member::writer` without corrupting TCP frame boundaries.
     #[test]
     fn concurrent_diagnose_and_agree_preserve_tcp_framing() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -762,9 +822,19 @@ mod tests {
         let progress = Arc::new(Progress::default());
         let watch = progress.watch(1);
         watch.phase("running concurrent framing test");
+        let cancel_leader = Arc::new(CancelSignal::default());
+        let cancel_member = Arc::new(CancelSignal::default());
+        let cancel_leader_bg = Arc::clone(&cancel_leader);
 
         let accept_thread = std::thread::spawn(move || {
-            Leader::accept(&listener, (1, 42), deadline, &lost_leader).unwrap()
+            Leader::accept(
+                &listener,
+                (1, 42),
+                deadline,
+                &lost_leader,
+                &cancel_leader_bg,
+            )
+            .unwrap()
         });
         let (member, _requests) = Member::connect(
             &endpoint,
@@ -772,17 +842,15 @@ mod tests {
             deadline,
             &progress,
             &lost_member,
+            &cancel_member,
         )
         .unwrap();
         let leader = Arc::new(accept_thread.join().unwrap());
 
-        let leader_peers = Peers::Leader(Arc::clone(&leader));
-        let member_peers = Peers::Member(member);
+        let leader_peers = Peers::leader(Arc::clone(&leader), cancel_leader);
+        let member_peers = Peers::member(member, cancel_member);
         let done = Arc::new(AtomicBool::new(false));
 
-        // Continuously fire `Leader::diagnose()` while both sides run 64 large `Peers::agree()`
-        // rounds (~32 KiB payload each) so `Up::Diagnosis` and `Up::Report` race heavily on the
-        // member's TCP socket.
         let rounds = 64_usize;
         let payload = vec![0xA5_u8; 32 * 1024];
         std::thread::scope(|scope| {
@@ -830,270 +898,55 @@ mod tests {
         );
     }
 
-    /// Real TCP loopback `Leader` + `Member` passively wait for idle GPUs on both independent
-    /// host `TurnstileHub`s and enter `work()` together once both hosts are idle (without ever
-    /// blocking live Engine workers).
     #[test]
-    fn cross_host_rank_gang_waits_for_idle_gpus_across_leader_and_member() {
-        use std::collections::BTreeSet;
-
-        use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub};
-
-        let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(71);
-        let leader_peers = Peers::Leader(Arc::new(leader));
-        let member_peers = Peers::Member(member);
-
-        let hub_leader = Arc::new(TurnstileHub::default());
-        let hub_member = Arc::new(TurnstileHub::default());
-        let reg_leader = hub_leader
-            .register_session(BTreeSet::from([[1_u8; 16]]))
-            .expect("register leader");
-        let reg_member = hub_member
-            .register_session(BTreeSet::from([[2_u8; 16]]))
-            .expect("register member");
-        let cli_leader = TurnstileClient::from_dup_fd(reg_leader.raw_fd()).unwrap();
-        let cli_member = TurnstileClient::from_dup_fd(reg_member.raw_fd()).unwrap();
-
-        let gang_leader = RankGang::new(
-            1,
-            Some(&cli_leader),
-            Some(&leader_peers),
-            Duration::from_secs(5),
-        );
-        let gang_member = RankGang::new(
-            1,
-            Some(&cli_member),
-            Some(&member_peers),
-            Duration::from_secs(5),
-        );
-
-        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ran_l = Arc::clone(&ran);
-        let ran_m = Arc::clone(&ran);
-        std::thread::scope(|scope| {
-            let l = scope.spawn(|| {
-                gang_leader.run_step(0, || {
-                    ran_l.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            });
-            let m = scope.spawn(|| {
-                gang_member.run_step(0, || {
-                    ran_m.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            });
-            l.join().unwrap().expect("leader step ok");
-            m.join().unwrap().expect("member step ok");
+    fn peers_agree_and_accept_abort_in_milliseconds_when_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel_accept = Arc::new(CancelSignal::default());
+        let cancel_trigger = Arc::clone(&cancel_accept);
+        let lost: Lost = Arc::new(|_| {});
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            cancel_trigger.trigger();
         });
-        assert_eq!(ran.load(Ordering::SeqCst), 2);
-    }
-
-    /// When Member's host revokes its idle gate while Leader's host is healthy, `Peers`
-    /// immediately aborts the step and neither host enters cross-host GPU work.
-    #[test]
-    fn cross_host_rank_gang_aborts_immediately_when_member_revoked() {
-        use std::collections::BTreeSet;
-
-        use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub};
-
-        let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(72);
-        let leader_peers = Peers::Leader(Arc::new(leader));
-        let member_peers = Peers::Member(member);
-
-        let hub_leader = Arc::new(TurnstileHub::default());
-        let hub_member = Arc::new(TurnstileHub::default());
-        let reg_leader = hub_leader
-            .register_session(BTreeSet::from([[3_u8; 16]]))
-            .expect("register leader");
-        let reg_member = hub_member
-            .register_session(BTreeSet::from([[4_u8; 16]]))
-            .expect("register member");
-        let cli_leader = TurnstileClient::from_dup_fd(reg_leader.raw_fd()).unwrap();
-        let cli_member = TurnstileClient::from_dup_fd(reg_member.raw_fd()).unwrap();
-
-        // Revoke Member's host idle gate before the step starts.
-        reg_member.revoke();
-
-        let gang_leader = RankGang::new(
-            1,
-            Some(&cli_leader),
-            Some(&leader_peers),
-            Duration::from_secs(5),
-        );
-        let gang_member = RankGang::new(
-            1,
-            Some(&cli_member),
-            Some(&member_peers),
-            Duration::from_secs(5),
-        );
-
-        let work_entered = Arc::new(AtomicBool::new(false));
-        let w_l = Arc::clone(&work_entered);
-        let w_m = Arc::clone(&work_entered);
         let began = Instant::now();
-        std::thread::scope(|scope| {
-            let l = scope.spawn(|| {
-                gang_leader.run_step(0, || {
-                    w_l.store(true, Ordering::SeqCst);
-                    Ok(())
-                })
-            });
-            let m = scope.spawn(|| {
-                gang_member.run_step(0, || {
-                    w_m.store(true, Ordering::SeqCst);
-                    Ok(())
-                })
-            });
-            assert!(l.join().unwrap().is_err(), "leader must abort cleanly");
-            assert!(m.join().unwrap().is_err(), "member must abort cleanly");
+        let err = Leader::accept(
+            &listener,
+            (1, 99),
+            Instant::now() + Duration::from_secs(30),
+            &lost,
+            &cancel_accept,
+        )
+        .err()
+        .expect("accept must abort on cancellation");
+        trigger_thread.join().unwrap();
+        assert!(
+            began.elapsed() < Duration::from_millis(500),
+            "Leader::accept took {:?} to abort on cancel",
+            began.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "unexpected accept error: {err:#}"
+        );
+
+        let (leader, _member, _requests, _l_lost, _m_lost) = connect_pair(100);
+        let cancel_agree = Arc::new(CancelSignal::default());
+        let leader_peers = Peers::leader(Arc::new(leader), Arc::clone(&cancel_agree));
+        let trigger_agree = Arc::clone(&cancel_agree);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            trigger_agree.trigger();
         });
+        let began = Instant::now();
+        let err = leader_peers
+            .agree(1_u32, |parts| parts.into_iter().sum::<u32>())
+            .expect_err("agree must abort immediately when cancelled");
+        trigger.join().unwrap();
         assert!(
-            began.elapsed() < Duration::from_secs(2),
-            "abort must complete promptly without stalling"
+            began.elapsed() < Duration::from_millis(500),
+            "Peers::agree took {:?} to abort on cancel",
+            began.elapsed()
         );
-        assert!(
-            !work_entered.load(Ordering::SeqCst),
-            "neither host may enter cross-host GPU work when one host was revoked"
-        );
-    }
-
-    /// Regression test for cross-host TOCTOU & mid-barrier revocation:
-    /// 1. Host A passes `wait_idle` while Host B is busy; before Host B finishes, Host A becomes
-    ///    busy again (`active_workers == 1`). The post-barrier recheck MUST catch Host A being
-    ///    busy and retry until BOTH hosts are simultaneously idle!
-    /// 2. Host A passes `wait_idle` while Host B is busy; before Host B finishes, Host A is
-    ///    revoked. The post-barrier recheck MUST abort BOTH hosts cleanly without entering `work()`.
-    #[test]
-    fn cross_host_rank_gang_rechecks_idle_and_revocation_after_barrier() {
-        use std::collections::BTreeSet;
-
-        use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub, WorkerTurnstile};
-
-        // Case 1: Host A becomes busy while waiting on Host B in `agree()`, forcing a retry until
-        // BOTH hosts are simultaneously idle.
-        {
-            let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(73);
-            let leader_peers = Peers::Leader(Arc::new(leader));
-            let member_peers = Peers::Member(member);
-
-            let dev_a = [5_u8; 16];
-            let dev_b = [6_u8; 16];
-            let hub_a = Arc::new(TurnstileHub::default());
-            let hub_b = Arc::new(TurnstileHub::default());
-            let mut worker_a = WorkerTurnstile::new(Arc::clone(&hub_a), dev_a);
-            let mut worker_b = WorkerTurnstile::new(Arc::clone(&hub_b), dev_b);
-            let reg_a = hub_a
-                .register_session(BTreeSet::from([dev_a]))
-                .expect("register a");
-            let reg_b = hub_b
-                .register_session(BTreeSet::from([dev_b]))
-                .expect("register b");
-            let cli_a = TurnstileClient::from_dup_fd(reg_a.raw_fd()).unwrap();
-            let cli_b = TurnstileClient::from_dup_fd(reg_b.raw_fd()).unwrap();
-
-            // Host B starts busy; Host A starts idle so Host A enters `agree()` first.
-            worker_b.before_execute();
-            let gang_a =
-                RankGang::new(1, Some(&cli_a), Some(&leader_peers), Duration::from_secs(5));
-            let gang_b =
-                RankGang::new(1, Some(&cli_b), Some(&member_peers), Duration::from_secs(5));
-
-            let leader_entered = Arc::new(AtomicBool::new(false));
-            let leader_entered_bg = Arc::clone(&leader_entered);
-            let member_entered = Arc::new(AtomicBool::new(false));
-            let member_entered_bg = Arc::clone(&member_entered);
-
-            std::thread::scope(|scope| {
-                let l = scope.spawn(move || {
-                    gang_a.run_step(0, || {
-                        leader_entered_bg.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
-                });
-                let m = scope.spawn(move || {
-                    gang_b.run_step(0, || {
-                        member_entered_bg.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
-                });
-
-                // Before releasing Host B, make Host A busy so post-barrier recheck sees Host A
-                // busy (`active_workers == 1`)!
-                worker_a.before_execute();
-                worker_b.after_step_completed();
-                // Wait briefly on a tight local recheck timeout: because Host A is busy, neither
-                // host may enter `work()` yet until Host A finishes its step!
-                assert!(!cli_a.check_idle().expect("a unrevoked"));
-                assert!(!leader_entered.load(Ordering::SeqCst));
-                assert!(!member_entered.load(Ordering::SeqCst));
-
-                // Now let Host A go idle too -> both hosts become simultaneously idle and succeed.
-                worker_a.after_step_completed();
-                l.join().unwrap().expect("leader succeeds once both idle");
-                m.join().unwrap().expect("member succeeds once both idle");
-            });
-            assert!(leader_entered.load(Ordering::SeqCst));
-            assert!(member_entered.load(Ordering::SeqCst));
-        }
-
-        // Case 2: Host A passes `wait_idle` while Host B is busy, then Host A is revoked before
-        // Host B finishes -> post-barrier recheck MUST abort BOTH hosts cleanly.
-        {
-            let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(74);
-            let leader_peers = Peers::Leader(Arc::new(leader));
-            let member_peers = Peers::Member(member);
-
-            let dev_a = [7_u8; 16];
-            let dev_b = [8_u8; 16];
-            let hub_a = Arc::new(TurnstileHub::default());
-            let hub_b = Arc::new(TurnstileHub::default());
-            let mut worker_b = WorkerTurnstile::new(Arc::clone(&hub_b), dev_b);
-            let reg_a = hub_a
-                .register_session(BTreeSet::from([dev_a]))
-                .expect("register a");
-            let reg_b = hub_b
-                .register_session(BTreeSet::from([dev_b]))
-                .expect("register b");
-            let cli_a = TurnstileClient::from_dup_fd(reg_a.raw_fd()).unwrap();
-            let cli_b = TurnstileClient::from_dup_fd(reg_b.raw_fd()).unwrap();
-
-            worker_b.before_execute();
-            let gang_a =
-                RankGang::new(1, Some(&cli_a), Some(&leader_peers), Duration::from_secs(5));
-            let gang_b =
-                RankGang::new(1, Some(&cli_b), Some(&member_peers), Duration::from_secs(5));
-
-            let work_entered = Arc::new(AtomicBool::new(false));
-            let w_a = Arc::clone(&work_entered);
-            let w_b = Arc::clone(&work_entered);
-            std::thread::scope(|scope| {
-                let l = scope.spawn(move || {
-                    gang_a.run_step(0, || {
-                        w_a.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
-                });
-                let m = scope.spawn(move || {
-                    gang_b.run_step(0, || {
-                        w_b.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
-                });
-
-                // Revoke Host A while Host B is still busy, then let Host B finish `wait_idle`.
-                reg_a.revoke();
-                worker_b.after_step_completed();
-                assert!(l.join().unwrap().is_err(), "revoked leader must abort");
-                assert!(
-                    m.join().unwrap().is_err(),
-                    "member must abort on leader revoke"
-                );
-            });
-            assert!(
-                !work_entered.load(Ordering::SeqCst),
-                "neither host may enter cross-host work after mid-barrier revocation"
-            );
-        }
+        assert!(err.cancelled);
     }
 }

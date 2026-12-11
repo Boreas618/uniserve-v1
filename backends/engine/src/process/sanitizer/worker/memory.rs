@@ -1,9 +1,10 @@
 //! Authoritative NVML accounting (`Item::Sanitizer`) and exact GPU memory sizing for the
 //! sanitizer worker.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use platform::DeviceId;
 
 use crate::process::topology::ranks::{Loaded, LoadedRank, ModelRunner};
@@ -24,6 +25,140 @@ pub(super) fn vmm_granularity(device: DeviceId) -> Result<usize> {
         .with_context(|| format!("reading device {}'s VMM allocation granularity", device.0))
 }
 
+/// Snapshot of one visible host GPU evaluated for automatic idle-GPU sanitizer offload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostGpuCandidate {
+    /// CUDA device ordinal on this host.
+    pub(crate) index: u32,
+    /// Currently free HBM bytes on this GPU.
+    pub(crate) free_bytes: u64,
+    /// Number of active CUDA compute processes currently occupying this GPU.
+    pub(crate) active_processes: usize,
+}
+
+/// Resolved placement for an in-process sanitizer session on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlacementPlan {
+    /// Target CUDA device ordinals for each local sanitizer rank (1:1 with `serving_devices`).
+    pub(crate) devices: Vec<u32>,
+    /// `true` when every sanitizer rank was offloaded onto disjoint idle GPUs outside the serving
+    /// deployment; `false` when colocated in-process on `serving_devices` using least-priority
+    /// full-SM `PrimaryContext` streams.
+    pub(crate) offloaded: bool,
+}
+
+/// Dynamically chooses whether to offload sanitizer ranks onto idle GPUs not occupied by the
+/// current deployment or run colocated in-process on `serving_devices` (zero hardcoding).
+///
+/// Offloads only when at least `serving_devices.len()` distinct GPUs outside `serving_devices`
+/// have zero active compute processes and at least `required_free_bytes` free HBM each.
+pub(crate) fn choose_sanitizer_devices(
+    serving_devices: &[u32],
+    host_gpus: &[HostGpuCandidate],
+    required_free_bytes: u64,
+) -> PlacementPlan {
+    if serving_devices.is_empty() {
+        return PlacementPlan {
+            devices: Vec::new(),
+            offloaded: false,
+        };
+    }
+    let occupied: BTreeSet<u32> = serving_devices.iter().copied().collect();
+    let mut idle: Vec<u32> = host_gpus
+        .iter()
+        .filter(|gpu| {
+            !occupied.contains(&gpu.index)
+                && gpu.active_processes == 0
+                && gpu.free_bytes >= required_free_bytes
+        })
+        .map(|gpu| gpu.index)
+        .collect();
+    idle.sort_unstable();
+    idle.dedup();
+    if idle.len() >= serving_devices.len() {
+        idle.truncate(serving_devices.len());
+        PlacementPlan {
+            devices: idle,
+            offloaded: true,
+        }
+    } else {
+        PlacementPlan {
+            devices: serving_devices.to_vec(),
+            offloaded: false,
+        }
+    }
+}
+
+/// Probes visible host GPUs via NVML to offload sanitizer onto idle GPUs when available, falling
+/// back to colocated in-process execution on `serving_devices` when no disjoint idle GPUs exist
+/// or NVML is unavailable.
+pub(crate) fn discover_sanitizer_placement(
+    serving_devices: &[u32],
+    memory_limit: u64,
+) -> PlacementPlan {
+    if serving_devices.is_empty() {
+        return PlacementPlan {
+            devices: Vec::new(),
+            offloaded: false,
+        };
+    }
+    let Ok(nvml) = platform::Nvml::init() else {
+        return PlacementPlan {
+            devices: serving_devices.to_vec(),
+            offloaded: false,
+        };
+    };
+    let Ok(visible_count) = platform::DeviceId::count() else {
+        return PlacementPlan {
+            devices: serving_devices.to_vec(),
+            offloaded: false,
+        };
+    };
+    let serving_devs: Vec<DeviceId> = serving_devices
+        .iter()
+        .filter_map(|&ord| i32::try_from(ord).ok().map(DeviceId))
+        .collect();
+    if serving_devs.len() != serving_devices.len() {
+        return PlacementPlan {
+            devices: serving_devices.to_vec(),
+            offloaded: false,
+        };
+    }
+    let occupied: BTreeSet<u32> = serving_devices.iter().copied().collect();
+    // An offloaded idle GPU maps serving weights read-only over P2P VMM (zero weight HBM copy),
+    // so it only requires P2P reachability to every serving GPU plus `memory_limit` free HBM.
+    let visible = usize::try_from(visible_count).unwrap_or(0);
+    let mut candidates = Vec::with_capacity(visible);
+    for idx in 0..visible {
+        let Ok(dev_i32) = i32::try_from(idx) else {
+            continue;
+        };
+        let dev = DeviceId(dev_i32);
+        let Ok(mem) = nvml.memory_info(dev) else {
+            continue;
+        };
+        let p2p_ok = occupied.contains(&(idx as u32))
+            || serving_devs
+                .iter()
+                .all(|&src| dev.can_access_peer(src).unwrap_or(false));
+        if !p2p_ok {
+            continue;
+        }
+        // Query NVML directly for all running compute and graphics processes on `dev` (own PID
+        // and any foreign PID regardless of memory footprint). Fail closed if NVML cannot inspect
+        // the device's running process list.
+        let Ok(active_processes) = nvml.active_process_count(dev) else {
+            continue;
+        };
+        candidates.push(HostGpuCandidate {
+            index: idx as u32,
+            free_bytes: mem.free,
+            active_processes,
+        });
+    }
+    choose_sanitizer_devices(serving_devices, &candidates, memory_limit)
+}
+
 /// Queries this process's exact GPU storage on `device` via NVML.
 pub(super) fn measure_nvml(device: DeviceId, phase: &str) -> Result<Option<u64>> {
     let nvml = match platform::Nvml::init() {
@@ -39,32 +174,76 @@ pub(super) fn measure_nvml(device: DeviceId, phase: &str) -> Result<Option<u64>>
     }
 }
 
+/// Measures the exact GPU footprint owned by the active in-process sanitizer session on `device`.
+///
+/// When colocated on a live serving GPU (`offloaded == false`), reads strictly from the isolated
+/// [`platform::private::PrivateScope`] (`reserved_bytes + delta_driver_bytes`) so live serving's
+/// weights, KV cache, and serving graphs are never attributed to the sanitizer. When offloaded
+/// onto a dedicated idle GPU (`offloaded == true`), takes the maximum of scope accounting and
+/// NVML process storage on that idle device.
+pub(super) fn measure_sanitizer_bytes(
+    device: DeviceId,
+    offloaded: bool,
+    phase: &str,
+) -> Result<Option<u64>> {
+    let scope_bytes = platform::private::current_scope().map(|scope| scope.total_bytes(device));
+    if !offloaded {
+        return Ok(scope_bytes);
+    }
+    let nvml = measure_nvml(device, phase)?;
+    Ok(match (scope_bytes, nvml) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
 /// Authoritatively reserves `bytes` of outside-quota `Item::Sanitizer` storage on `device` in
 /// Storage Server's `DeviceStorage` (enforcing `sanitizer_config.memory_limit` via `OutsideBound`
 /// and whole-GPU room via `DeviceBound`).
-pub(super) fn reserve_outside(
+///
+/// Fails fast immediately when `bytes > limit` instead of sending an unsatisfiable raising
+/// reservation into the Storage Server admission queue (`#2036` root fix).
+pub(in crate::process::sanitizer) fn reserve_outside(
     client: Option<&StorageClient>,
     device: DeviceId,
     bytes: u64,
     limit: u64,
 ) -> Result<()> {
+    if bytes > limit {
+        bail!(
+            "sanitizer storage on {device} ({bytes} bytes) exceeds configured \
+             sanitizer_config.memory_limit ({limit} bytes); failing fast without waiting on \
+             Storage Server reclaim"
+        );
+    }
     if let Some(client) = client {
         client.reserve_sanitizer(device, bytes, limit)?;
     }
     Ok(())
 }
 
-/// Measures exact NVML process storage on `device` (if NVML reports this process) and settles it
-/// into Storage Server's `DeviceStorage` (`Item::Sanitizer`).
+/// Measures exact sanitizer GPU storage on `device` (scope-isolated when colocated, NVML-backed
+/// when offloaded) and settles it into Storage Server's `DeviceStorage` (`Item::Sanitizer`),
+/// failing fast if the measured footprint exceeds `limit`.
 pub(super) fn settle_nvml_outside(
     client: Option<&StorageClient>,
     device: DeviceId,
+    offloaded: bool,
     phase: &str,
     limit: u64,
 ) -> Result<Option<u64>> {
-    let Some(measured) = measure_nvml(device, phase)? else {
+    let Some(measured) = measure_sanitizer_bytes(device, offloaded, phase)? else {
         return Ok(None);
     };
+    if measured > limit {
+        let _ = reserve_outside(client, device, 0, limit);
+        bail!(
+            "sanitizer storage on {device} after `{phase}` ({measured} bytes) exceeds configured \
+             sanitizer_config.memory_limit ({limit} bytes); failing fast"
+        );
+    }
     reserve_outside(client, device, measured, limit)?;
     Ok(Some(measured))
 }
@@ -91,7 +270,8 @@ pub(super) fn settle_sanitizer_device(device: DeviceId) {
 }
 
 /// Settles per-GPU driver-attributed NVML bytes into `Item::Sanitizer` in parallel across devices
-/// so per-GPU measurement windows do not serialize across ranks.
+/// so per-GPU measurement windows do not serialize across ranks, propagating the caller's active
+/// [`crate::process::control::host::EpochContext`] (and isolated `PrivateScope`) to every worker.
 pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) {
     if devices.len() <= 1 {
         for &device in devices {
@@ -100,10 +280,26 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) {
         return;
     }
     std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(devices.len());
         for &device in devices {
-            let _ = std::thread::Builder::new()
-                .name(format!("sanitizer-settle-{}", device.0))
-                .spawn_scoped(scope, move || settle_sanitizer_device(device));
+            match super::rank::spawn_scoped_with_scope(
+                scope,
+                format!("sanitizer-settle-{}", device.0),
+                move || settle_sanitizer_device(device),
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    tracing::debug!(
+                        device = %device,
+                        %error,
+                        "spawning sanitizer settle thread failed; settling inline"
+                    );
+                    settle_sanitizer_device(device);
+                }
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
         }
     });
 }
