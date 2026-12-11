@@ -846,8 +846,6 @@ impl Deployment {
             timing: None,
             reply_kind: None,
         };
-        // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
-        // recording, route `Lane::Cold` background maintenance requests (`Request::List`, batch
         // Every request admitted by `Turn::admit_request` carries its exact inline maintenance
         // budget inside `PoolInput::Request { budget, .. }`: cold-lane `Request::List` /
         // `Request::Evict` carry `0` (enqueue in O(1) and advance in bounded slices below),
@@ -915,7 +913,7 @@ impl Deployment {
                 }
             }
             turn.settle();
-            turn.busy |= more;
+            turn.busy |= more || self.pool.has_pending_maintenance();
         }
         let Turn {
             busy,
