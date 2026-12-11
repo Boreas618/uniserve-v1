@@ -26,9 +26,6 @@ pytestmark = [
     pytest.mark.model("minimax_h3"),
 ]
 
-#: The published Ulysses-4 deployment's package.
-ULYSSES4 = Path("configs", "minimax_h3", "ulysses4")
-
 PROMPT = (
     "A red fox trots across a snowy meadow at sunrise, its breath steaming, "
     "while birds call from the pines."
@@ -52,7 +49,7 @@ def test_base_text_to_video_at_every_768p_size(
     with (
         deployments.serve(
             merged(
-                packages.read(repository / ULYSSES4),
+                packages.minimax_h3_ulysses4(),
                 {
                     "model": assets.CHECKPOINTS["minimax-h3"].model,
                     "served_model_name": "MiniMax-H3",
@@ -141,7 +138,7 @@ def test_a_fasth3_adapter_over_the_base_release_serves_its_student(
     with (
         deployments.serve(
             merged(
-                packages.read(repository / ULYSSES4),
+                packages.minimax_h3_ulysses4(),
                 {
                     "model": assets.CHECKPOINTS["minimax-h3"].model,
                     "served_model_name": "FastH3",

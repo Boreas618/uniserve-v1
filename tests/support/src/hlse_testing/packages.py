@@ -156,6 +156,77 @@ def minimax_h3(repository: Path) -> dict[str, Any]:
     }
 
 
+def minimax_h3_ulysses4() -> dict[str, Any]:
+    """Base options for a four-GPU Ulysses-4 MiniMax-H3/FastH3 deployment on one
+    host (a TP4 text encoder, Ulysses-4 denoiser, and temporal-unit video/audio
+    decoders sharing one worker group).
+    """  # noqa: D205
+    return {
+        "model": "FastVideo/FastVideo-FastH3-8-Step-V2",
+        "served_model_name": "FastH3",
+        "worker_groups": [
+            {
+                "id": "model",
+                "ranks": ["cuda:0-3"],
+                "queue_depth": 6,
+                "blocks": {
+                    "transformer": {
+                        "sequence_parallel": {
+                            "kind": "ulysses",
+                            "ulysses_degree": 4,
+                        }
+                    },
+                    "text_encoder": {"tensor_parallel_size": 4},
+                    "video_decoder": {"distribution": "temporal_units"},
+                    "audio_decoder": {"distribution": "temporal_units"},
+                },
+            }
+        ],
+    }
+
+
+def minimax_h3_ulysses4x2_two_host() -> dict[str, Any]:
+    """Base options for a two-host, eight-GPU Ulysses-4x2 FastH3 deployment
+    with split ``text`` and ``flow`` worker groups across ``host-0`` and
+    ``host-1``.
+    """  # noqa: D205
+    return {
+        "model": "FastVideo/FastVideo-FastH3-8-Step-V2",
+        "served_model_name": "FastH3",
+        "hosts": ["host-0", "host-1"],
+        "worker_groups": [
+            {
+                "id": "text",
+                "copies": 2,
+                "ranks": ["host-0/cuda:0-3", "host-1/cuda:0-3"],
+                "queue_depth": 6,
+                "mem_fraction_static": 0.26,
+                "blocks": {
+                    "text_encoder": {"tensor_parallel_size": 4},
+                },
+            },
+            {
+                "id": "flow",
+                "copies": 2,
+                "ranks": ["host-0/cuda:0-3", "host-1/cuda:0-3"],
+                "queue_depth": 6,
+                "mem_fraction_static": 0.73,
+                "blocks": {
+                    "transformer": {
+                        "sequence_parallel": {
+                            "kind": "ulysses",
+                            "ulysses_degree": 4,
+                            "projection": "exchange",
+                        }
+                    },
+                    "video_decoder": {"distribution": "temporal_units"},
+                    "audio_decoder": {"distribution": "temporal_units"},
+                },
+            },
+        ],
+    }
+
+
 def dependencies(package: Path) -> dict[str, Any]:
     """The ``[dependencies]`` of the package in the directory `package`."""
     tree = tomllib.loads((package / MANIFEST).read_text())

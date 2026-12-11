@@ -31,7 +31,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from hlse_testing import admin, client, updates
+from hlse_testing import admin, chat, client, updates
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments
 
@@ -125,7 +125,7 @@ def test_a_stopped_deployment_leaves_no_nccl_files(
 ) -> None:
     before = nccl_files()
     with serve(deployments, "stopped") as server:
-        client.complete(server.base_url, "qwen3", "Hello", max_tokens=8)
+        chat.complete(server.base_url, chat.body("qwen3", "Hello", 8))
     left = left_since(before)
     assert not left, f"the stopped deployment left {sorted(left)}"
 
@@ -138,7 +138,7 @@ def test_an_epoch_change_leaves_none_of_the_previous_epochs_nccl_files(
         # Populate ReplayBuffer with a real request so the on-demand sanitizer
         # launches, forms its own NCCL communicators, judges the epoch change,
         # and tears down cleanly.
-        client.complete(server.base_url, "qwen3", "Hello", max_tokens=8)
+        chat.complete(server.base_url, chat.body("qwen3", "Hello", 8))
         serving = nccl_files() - before
 
         admin.revision(admin.change(server, updates.epoch_change(1)))
