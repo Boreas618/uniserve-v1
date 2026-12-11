@@ -28,7 +28,7 @@ pub mod plane;
 pub mod wire;
 pub mod worker;
 
-use hlse::handler::{Handler, Output};
+use hlse::handler::{AuthScope, Declaration, ErrorFormat, Framing, Handler, Output};
 use hlse::request::{Action, Generate, Prompt, ReplyTo, Request, SamplingParams, TokenBound};
 use serde_json::json;
 
@@ -46,6 +46,21 @@ const ACKNOWLEDGED: &[u8] = b"acknowledged";
 pub struct DynamoHandler;
 
 impl Handler for DynamoHandler {
+    fn declare(&self) -> Declaration {
+        Declaration {
+            framing: Framing::BinaryLengthPrefixed {
+                path_marker: "dynamo".to_owned(),
+                max_path_len: 512,
+                auth_header: "authorization".to_owned(),
+            },
+            auth: AuthScope::ApiKey,
+            error_format: ErrorFormat::BinaryPrefixed {
+                prefix: "Server unavailable: ".to_owned(),
+            },
+            ..Declaration::default()
+        }
+    }
+
     fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, frame)) = plane::decode_request_frame(bytes)? else {
             return Ok(None);

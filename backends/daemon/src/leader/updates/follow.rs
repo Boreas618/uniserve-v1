@@ -447,7 +447,7 @@ pub(super) struct EpochFollow {
     config: Config,
     epoch: u64,
     keep: bool,
-    raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
+    fraction_boosts: super::super::replica::FractionBoosts,
     observers: Vec<Arc<Observer>>,
     recorder: Recorder,
     // Post-switch follower-owned routing handles, populated once `served >= epoch`.
@@ -470,7 +470,7 @@ impl EpochFollow {
             config,
             epoch,
             keep,
-            raised_fractions,
+            fraction_boosts,
         } = target;
         let deployment: Vec<Arc<Replica>> = replicas.list();
         let previous: Vec<Arc<Replica>> = moved
@@ -493,7 +493,7 @@ impl EpochFollow {
             config: *config,
             epoch,
             keep,
-            raised_fractions,
+            fraction_boosts,
             observers,
             recorder: first.recorder(),
             before: Vec::new(),
@@ -551,21 +551,13 @@ impl EpochFollow {
                 "task expiring pending Storage Server requests failed"
             ),
         }
-        for (index, prev_dep, prev_groups) in &self.raised_fractions {
-            let Some(replica) = self.deployment.get(*index) else {
-                continue;
-            };
-            if kept.iter().any(|kept| Arc::ptr_eq(kept, replica)) {
-                continue;
-            }
-            if let Some(client) = replica.client() {
-                let _ = client
-                    .operate(EngineOp::LowerFractions {
-                        deployment: *prev_dep,
-                        groups: prev_groups.clone(),
-                    })
-                    .await;
-            }
+        let failures = self.fraction_boosts.restore_except(&kept).await;
+        if !failures.is_empty() {
+            tracing::error!(
+                epoch,
+                failures = ?failures,
+                "restoring temporarily raised GPU memory fractions failed on surviving replicas"
+            );
         }
     }
 
@@ -1132,6 +1124,7 @@ impl EpochFollow {
         clients: Vec<Arc<EngineClient>>,
     ) {
         if phase == Some(Stage::Committed) {
+            self.fraction_boosts.commit_all();
             first.wal.commit_trial(number);
             if !self.returned && self.routed.is_empty() {
                 self.make_whole(&clients);

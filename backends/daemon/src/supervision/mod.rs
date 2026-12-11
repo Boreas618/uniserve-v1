@@ -29,8 +29,8 @@ pub use supervisor::{ExitKind, Reaped};
 pub(crate) use supervisor::{PreviousImage, STOP_BOUND};
 
 pub(crate) use service::{
-    IncomingSwitchover, MemberExecReport, MemberState, ServiceSnapshot, Spoken, SwitchoverOutcome,
-    SwitchoverTarget,
+    IncomingSwitchover, LeaseRenewer, Local, MemberExecReport, MemberState, ServiceSnapshot,
+    Spoken, SwitchoverOutcome, SwitchoverTarget,
 };
 
 /// How a member daemon's service ended: stopped cleanly, received a planned leader switchover,
@@ -159,7 +159,7 @@ use anyhow::Context as _;
 use proto::process::{Hello, Join, Welcome, hello};
 
 use claims::ClaimHolder;
-use service::{Local, Stop};
+use service::Stop;
 use supervisor::Supervisor;
 
 /// How long the leader waits for every other node's daemon to join, and a
@@ -1547,7 +1547,8 @@ pub(super) fn join_endpoint(
         welcome.lease_ms > 0,
         "the leader at {address} granted no node lease (`lease_ms == 0`)"
     );
-    let lease = lease::Lease::new(Duration::from_millis(welcome.lease_ms), asked);
+    let config = lease::LeaseConfig::from_term(Duration::from_millis(welcome.lease_ms));
+    let lease = lease::Lease::with_config(config, asked);
     tracing::info!(leader = %address, node_rank, version, lease_ms = welcome.lease_ms, "joined the leader");
     Ok(Some((connection, version, lease)))
 }

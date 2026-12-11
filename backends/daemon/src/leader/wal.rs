@@ -18,19 +18,19 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
-use proto::replay::{ReplayKind, ReplayRow};
+use proto::replay::ReplayKind;
 use proto::request::{
     CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
     SamplingParams, wire,
 };
 use serde::{Deserialize, Serialize};
 
-use super::replay_buffer::ReplayBuffer;
+use super::replay_buffer::{ReplayBuffer, TokenRangeSource, WalRowRef};
 use crate::engine::client::{
     EngineClient, EventStream, StateSeeds, StreamCancelCause, SubmitError,
 };
@@ -1284,7 +1284,9 @@ impl Migrator {
             wal_id,
             wal: self.wal.clone(),
             replay_buffer: self.replay_buffer.clone(),
-            prefill_recorded: false,
+            replay_log: None,
+            prefill_epoch: 0,
+            decode_epoch: 0,
         };
         expected_guard.disarm();
         Ok((events, scheduler))
@@ -1412,7 +1414,15 @@ impl Migrator {
             wal_id,
             wal: self.wal.clone(),
             replay_buffer: self.replay_buffer.clone(),
-            prefill_recorded: consumed > 0,
+            replay_log: None,
+            prefill_epoch: if consumed > 0 {
+                self.replay_buffer
+                    .as_ref()
+                    .map_or(0, |replay| replay.recording_epoch())
+            } else {
+                0
+            },
+            decode_epoch: 0,
         })
     }
 }
@@ -1624,6 +1634,122 @@ pub(crate) struct RequestSnapshot {
     pub(crate) continuity: Continuity,
 }
 
+/// Shared backing token log for one request referenced by [`ReplayBuffer`].
+///
+/// While the request is live, borrows directly from [`WalEntry`]'s single authoritative
+/// `prompt_token_ids` and `generated_token_ids` buffers (zero copies per generated token). When
+/// the request finishes, cancels, or drops while [`ReplayBuffer`] still retains references,
+/// ownership of the existing `Vec<u32>` buffers moves here in O(1) without copying.
+///
+/// Lock order invariant: whenever both locks are acquired, `backing` is ALWAYS acquired before
+/// [`WalEntry`].
+struct WalTokenLog {
+    backing: Mutex<TokenBacking>,
+    /// Exclusive upper bound of token indices referenced by registered [`WalRowRef`] rows
+    /// (`max(prefix_len, step_start + step_len + MAX_FOLLOWUP_TOKENS)`). Detached buffers are
+    /// truncated and shrunk to this bound so resident host RAM stays strictly aligned with
+    /// `ReplayBuffer::used_bytes()`.
+    max_end: AtomicUsize,
+}
+
+enum TokenBacking {
+    Live(Weak<Mutex<WalEntry>>),
+    Detached {
+        prompt: Vec<u32>,
+        generated: Vec<u32>,
+    },
+}
+
+impl WalTokenLog {
+    fn live(entry: &Arc<Mutex<WalEntry>>) -> Self {
+        Self {
+            backing: Mutex::new(TokenBacking::Live(Arc::downgrade(entry))),
+            max_end: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn copy_token_slice_pair(
+    prompt: &[u32],
+    generated: &[u32],
+    start: usize,
+    len: usize,
+    out: &mut Vec<u32>,
+) {
+    if len == 0 {
+        return;
+    }
+    let prompt_len = prompt.len();
+    let mut remaining = len;
+    if start < prompt_len {
+        let take = (prompt_len - start).min(remaining);
+        out.extend_from_slice(&prompt[start..start + take]);
+        remaining -= take;
+    }
+    if remaining > 0 {
+        let gen_start = start.saturating_sub(prompt_len);
+        if gen_start < generated.len() {
+            let take = (generated.len() - gen_start).min(remaining);
+            out.extend_from_slice(&generated[gen_start..gen_start + take]);
+        }
+    }
+}
+
+impl TokenRangeSource for WalTokenLog {
+    fn total_len(&self) -> usize {
+        let backing = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*backing {
+            TokenBacking::Live(weak) => {
+                let Some(entry) = weak.upgrade() else {
+                    return 0;
+                };
+                let entry = lock_entry(&entry);
+                match &entry.request {
+                    Some(Request::Generation(req)) => req
+                        .prompt_token_ids
+                        .len()
+                        .saturating_add(req.generated_token_ids.len()),
+                    _ => 0,
+                }
+            }
+            TokenBacking::Detached { prompt, generated } => {
+                prompt.len().saturating_add(generated.len())
+            }
+        }
+    }
+
+    fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+        if len == 0 {
+            return;
+        }
+        let backing = self.backing.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*backing {
+            TokenBacking::Live(weak) => {
+                let Some(entry) = weak.upgrade() else {
+                    return;
+                };
+                let entry = lock_entry(&entry);
+                if let Some(Request::Generation(req)) = &entry.request {
+                    copy_token_slice_pair(
+                        &req.prompt_token_ids,
+                        &req.generated_token_ids,
+                        start,
+                        len,
+                        out,
+                    );
+                }
+            }
+            TokenBacking::Detached { prompt, generated } => {
+                copy_token_slice_pair(prompt, generated, start, len, out);
+            }
+        }
+    }
+
+    fn note_read_end(&self, end: usize) {
+        self.max_end.fetch_max(end, Ordering::AcqRel);
+    }
+}
+
 /// One request's events across the engines that serve it, sharing its single authoritative
 /// [`WalEntry`] with [`Wal`].
 ///
@@ -1677,8 +1803,13 @@ pub struct RequestEvents {
     wal: Option<Arc<Wal>>,
     /// Host-RAM replay ring buffer shared with the leader daemon, if attached.
     replay_buffer: Option<Arc<ReplayBuffer>>,
-    /// Whether this request's initial real prefill step has been recorded into [`Self::replay_buffer`].
-    prefill_recorded: bool,
+    /// Lazily allocated zero-copy WAL token range handle shared with [`Self::replay_buffer`] only
+    /// when replay recording is enabled.
+    replay_log: Option<Arc<WalTokenLog>>,
+    /// Last [`ReplayBuffer::recording_epoch`] in which this request registered its prefill ref.
+    prefill_epoch: u64,
+    /// Last [`ReplayBuffer::recording_epoch`] in which this request registered its decode ref.
+    decode_epoch: u64,
 }
 
 impl RequestEvents {
@@ -1851,8 +1982,9 @@ impl RequestEvents {
         }
     }
 
-    /// Appends generated tokens once to the single authoritative [`WalEntry`], records real
-    /// prefill/decode steps into [`ReplayBuffer`] if attached, and advances the recovery cursor.
+    /// Appends generated tokens once to the single authoritative [`WalEntry`], lazily registers
+    /// zero-copy [`WalRowRef`] ranges into [`ReplayBuffer`] when recording is enabled, and
+    /// advances the recovery cursor.
     fn keep(&mut self, ids: &[u32]) {
         let migrated = self.migrated_at.take();
         if let Some(migrated_at) = migrated {
@@ -1861,53 +1993,118 @@ impl RequestEvents {
                 "a migrated request generates on the engine that serves it"
             );
         }
-        let settled_handoff = {
+        let recording_epoch = self
+            .replay_buffer
+            .as_ref()
+            .map_or(0, |replay| replay.recording_epoch());
+        let need_prefill = recording_epoch != 0 && self.prefill_epoch != recording_epoch;
+        let need_decode = recording_epoch != 0 && self.decode_epoch != recording_epoch;
+
+        let (settled_handoff, replay_meta) = {
             let mut entry = lock_entry(&self.entry);
             let settled = migrated.is_some() && std::mem::take(&mut entry.resuming_handoff);
-            if let Some(Request::Generation(request)) = &entry.request
-                && let Some(replay) = &self.replay_buffer
+            let meta = if (need_prefill || need_decode)
+                && let Some(Request::Generation(request)) = &entry.request
             {
-                let has_multimodal = !request.multimodal_inputs.images.is_empty();
-                let seed = request.sampling.seed;
-                if !self.prefill_recorded && !request.prompt_token_ids.is_empty() {
-                    self.prefill_recorded = true;
-                    replay.record_request_step(ReplayRow {
+                Some((
+                    request.prompt_token_ids.len(),
+                    request.generated_token_ids.len(),
+                    request.sampling.seed,
+                    !request.multimodal_inputs.images.is_empty(),
+                ))
+            } else {
+                None
+            };
+            entry.record_tokens(ids, true);
+            (settled, meta)
+        };
+
+        // Acquire `ReplayBuffer` only after releasing `WalEntry` (strict lock DAG:
+        // `ReplayBuffer::state` -> `WalTokenLog::backing` -> `WalEntry`), at most once per
+        // prefill and once per decode in a recording epoch, with zero token copies.
+        if let (Some((prompt_len, gen_len, seed, has_multimodal)), Some(replay)) =
+            (replay_meta, &self.replay_buffer)
+        {
+            let record_prefill = need_prefill && prompt_len > 0;
+            let record_decode = need_decode && gen_len > 0;
+            if record_prefill || record_decode {
+                let log = self
+                    .replay_log
+                    .get_or_insert_with(|| Arc::new(WalTokenLog::live(&self.entry)));
+                let source: Arc<dyn TokenRangeSource> = Arc::<WalTokenLog>::clone(log);
+                if record_prefill {
+                    self.prefill_epoch = recording_epoch;
+                    replay.record_request_ref(WalRowRef {
                         request_id: self.wal_id.0,
-                        prefix_tokens: Vec::new(),
-                        step_tokens: request.prompt_token_ids.clone(),
-                        followup_tokens: Vec::new(),
+                        source: Arc::clone(&source),
+                        prefix_len: 0,
+                        step_start: 0,
+                        step_len: prompt_len,
                         seed,
                         kind: ReplayKind::Prefill,
                         has_multimodal,
                     });
                 }
-                if let Some(&prev) = request.generated_token_ids.last() {
-                    let prior_gen = &request.generated_token_ids
-                        [..request.generated_token_ids.len().saturating_sub(1)];
-                    let mut prefix = Vec::with_capacity(
-                        request
-                            .prompt_token_ids
-                            .len()
-                            .saturating_add(prior_gen.len()),
-                    );
-                    prefix.extend_from_slice(&request.prompt_token_ids);
-                    prefix.extend_from_slice(prior_gen);
-                    replay.record_request_step(ReplayRow {
+                if record_decode {
+                    self.decode_epoch = recording_epoch;
+                    let prefix_len = prompt_len.saturating_add(gen_len - 1);
+                    replay.record_request_ref(WalRowRef {
                         request_id: self.wal_id.0,
-                        prefix_tokens: prefix,
-                        step_tokens: vec![prev],
-                        followup_tokens: Vec::new(),
+                        source,
+                        prefix_len,
+                        step_start: prefix_len,
+                        step_len: 1,
                         seed,
                         kind: ReplayKind::Decode,
                         has_multimodal,
                     });
                 }
             }
-            entry.record_tokens(ids, true);
-            settled
-        };
+        }
         if settled_handoff && let Some(wal) = &self.wal {
             wal.notify_handoff_settled();
+        }
+    }
+
+    /// Clears the live [`WalEntry`] payload while transferring ownership of `prompt_token_ids` and
+    /// `generated_token_ids` into [`WalTokenLog`] by O(1) pointer move if [`ReplayBuffer`] still
+    /// holds references to this request.
+    fn detach_replay_log_and_clear_entry(&mut self) {
+        let live_log = self
+            .replay_log
+            .take()
+            .filter(|log| Arc::strong_count(log) > 1);
+        if let Some(log) = live_log {
+            let mut backing = log.backing.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut entry = lock_entry(&self.entry);
+            let cap_end = log.max_end.load(Ordering::Acquire);
+            let (mut prompt, mut generated) = match entry.request.take() {
+                Some(Request::Generation(mut req)) => (
+                    std::mem::take(&mut req.prompt_token_ids),
+                    std::mem::take(&mut req.generated_token_ids),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            let keep_prompt = prompt.len().min(cap_end);
+            let keep_gen = cap_end.saturating_sub(keep_prompt).min(generated.len());
+            if prompt.len() > keep_prompt || prompt.capacity() > keep_prompt {
+                prompt.truncate(keep_prompt);
+                prompt.shrink_to_fit();
+            }
+            if generated.len() > keep_gen || generated.capacity() > keep_gen {
+                generated.truncate(keep_gen);
+                generated.shrink_to_fit();
+            }
+            entry.placement = None;
+            entry.decode = None;
+            entry.cancel_active_follow();
+            *backing = TokenBacking::Detached { prompt, generated };
+        } else {
+            let mut entry = lock_entry(&self.entry);
+            entry.request = None;
+            entry.placement = None;
+            entry.decode = None;
+            entry.cancel_active_follow();
         }
     }
 
@@ -1917,13 +2114,7 @@ impl RequestEvents {
     fn close(&mut self, cause: StreamCancelCause) {
         self.open = false;
         self.pending = None;
-        {
-            let mut entry = lock_entry(&self.entry);
-            entry.request = None;
-            entry.placement = None;
-            entry.decode = None;
-            entry.cancel_active_follow();
-        }
+        self.detach_replay_log_and_clear_entry();
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
         }
@@ -2178,13 +2369,7 @@ impl RequestEvents {
     /// Ends the stream on its side.
     fn finish(&mut self) {
         self.open = false;
-        {
-            let mut entry = lock_entry(&self.entry);
-            entry.request = None;
-            entry.placement = None;
-            entry.decode = None;
-            entry.cancel_active_follow();
-        }
+        self.detach_replay_log_and_clear_entry();
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
         }
@@ -2196,7 +2381,9 @@ impl RequestEvents {
 
 impl Drop for RequestEvents {
     fn drop(&mut self) {
-        if self.open {
+        if self.replay_log.is_some() {
+            self.detach_replay_log_and_clear_entry();
+        } else if self.open {
             lock_entry(&self.entry).cancel_active_follow();
         }
         if let Some(wal) = &self.wal {
@@ -2300,7 +2487,34 @@ impl RequestEvents {
             Some(migration) => migration.provenance,
             None => self.stream.as_ref().and_then(EventStream::cache_resume),
         };
-        let (record, recovery, decode) = {
+        let live_log = self
+            .replay_log
+            .take()
+            .filter(|log| Arc::strong_count(log) > 1);
+        let (record, recovery, decode) = if let Some(log) = live_log {
+            let mut backing = log.backing.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut entry = lock_entry(&self.entry);
+            let cap_end = log.max_end.load(Ordering::Acquire);
+            let (prompt, generated) = match &entry.request {
+                Some(Request::Generation(req)) => {
+                    let keep_prompt = req.prompt_token_ids.len().min(cap_end);
+                    let keep_gen = cap_end
+                        .saturating_sub(keep_prompt)
+                        .min(req.generated_token_ids.len());
+                    (
+                        req.prompt_token_ids[..keep_prompt].to_vec(),
+                        req.generated_token_ids[..keep_gen].to_vec(),
+                    )
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            let record = entry.take_encoded_record(provenance);
+            let recovery = Some(entry.cursor.clone());
+            let decode = entry.decode.take();
+            entry.placement = None;
+            *backing = TokenBacking::Detached { prompt, generated };
+            (record, recovery, decode)
+        } else {
             let mut entry = lock_entry(&self.entry);
             let record = entry.take_encoded_record(provenance);
             let recovery = Some(entry.cursor.clone());

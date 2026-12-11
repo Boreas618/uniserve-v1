@@ -382,6 +382,10 @@ message EngineInfo {
   // How often each scheduler reports its statistics (`Stats`), in
   // milliseconds: the period whose interval each report covers. Positive.
   uint32 stats_period_ms = 12;
+  // JSON-encoded `hlse::handler::HostResponses` compiled from the active
+  // protocol `Handler::declare()` packages so the daemon formats host-level
+  // refusals without hardcoding client protocol framing or routes.
+  bytes host_responses = 13;
 }
 
 // The batch an engine's workers were started for.

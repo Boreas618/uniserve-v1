@@ -323,6 +323,9 @@ struct Shared {
     /// announces describes it (a generation's switch or rollback that changes its numerics, its
     /// page seeds with them, or its graphs' bounds).
     info: Mutex<EngineInfo>,
+    /// Latest protocol-owned `HostResponses` exported by this engine's registered `Handler`
+    /// packages; updated on attach, program swap, and fault fallback without per-request locks.
+    host_responses: watch::Sender<Option<Arc<hlse::handler::HostResponses>>>,
     /// Set once the client let go of the link without shutting the engine down
     /// ([`EngineClient::detach`]): the link's close is then the client's, not the engine's.
     detached: std::sync::atomic::AtomicBool,
@@ -627,6 +630,7 @@ impl EngineClient {
         let socket_fd = writer.as_fd().try_clone_to_owned()?;
         let write_queue = Arc::new(WriteQueue::new());
         let (state, _) = watch::channel(state);
+        let initial_host_responses = info.host_responses.clone();
         let shared = Arc::new(Shared {
             writer: Arc::clone(&write_queue),
             socket_fd,
@@ -638,6 +642,7 @@ impl EngineClient {
             responses: Mutex::default(),
             epoch,
             info: Mutex::new(info),
+            host_responses: watch::Sender::new(initial_host_responses),
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
             fault: Mutex::new(None),
@@ -824,6 +829,20 @@ impl EngineClient {
     /// ([`EngineInfo::prefix_seeds`]).
     pub fn prefix_seeds(&self) -> Vec<[u8; 32]> {
         lock(&self.shared.info).prefix_seeds.clone()
+    }
+
+    /// Protocol-owned host-response wire templates exported by this engine's registered
+    /// `Handler::declare()` packages, when reported. Cheap `Arc` clone with zero info-mutex lock.
+    pub fn host_responses(&self) -> Option<Arc<hlse::handler::HostResponses>> {
+        self.shared.host_responses.borrow().clone()
+    }
+
+    /// Watches updates to this engine's declared [`hlse::handler::HostResponses`] across program
+    /// swaps and fault fallbacks.
+    pub fn host_responses_changes(
+        &self,
+    ) -> watch::Receiver<Option<Arc<hlse::handler::HostResponses>>> {
+        self.shared.host_responses.subscribe()
     }
 
     /// The engine's state as of now.
@@ -2034,11 +2053,20 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), Stri
     if let Some(info) = state.info.clone() {
         let mut stated = EngineInfo::try_from(info)
             .map_err(|error| format!("the engine stated what it serves wrongly: {error}"))?;
+        let next_responses = stated.host_responses.clone();
         let mut recorded = lock(&shared.info);
         if stated.segments.is_empty() {
             stated.segments = std::mem::take(&mut recorded.segments);
         }
         *recorded = stated;
+        drop(recorded);
+        shared.host_responses.send_if_modified(|current| {
+            let changed = current.as_deref() != next_responses.as_deref();
+            if changed {
+                *current = next_responses;
+            }
+            changed
+        });
     }
     let announced = match wire::EngineState::try_from(state.state) {
         Ok(wire::EngineState::Starting) => EngineState::Starting,

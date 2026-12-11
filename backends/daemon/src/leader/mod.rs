@@ -649,7 +649,10 @@ impl Leader {
         let mut replica_options = options.clone();
         replica_options.checkpoint.served_model_name = Some(served_model_name.clone());
         let wal = Arc::new(Wal::new());
-        let replay_buffer = Arc::new(replay_buffer::ReplayBuffer::default());
+        let replay_buffer = Arc::new(replay_buffer::ReplayBuffer::with_recording(
+            replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+            options.diagnostics.sanitizer.enabled,
+        ));
         let replicas = Replicas::new_optional(
             clients,
             &replica_options,

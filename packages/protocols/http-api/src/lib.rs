@@ -6,7 +6,9 @@
 //! own) serves its paths first. The engine authenticates and admits a request, and keeps the admin
 //! paths to the admin listener, before any handler reads it.
 
-use hlse::handler::{Failure, Handler, Output, http};
+use hlse::handler::{
+    Declaration, ErrorFormat, Failure, Framing, Handler, HostResponses, Output, http,
+};
 use hlse::request::Request;
 use serde_json::json;
 
@@ -70,6 +72,15 @@ impl Handler for HttpApi {
     /// Every request this handler accepts is a reply it wrote whole.
     fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         openai::reply_only(request)
+    }
+
+    fn declare(&self) -> Declaration {
+        Declaration {
+            framing: Framing::Http1,
+            error_format: ErrorFormat::HttpJson,
+            host_responses: Some(HostResponses::http_json_default()),
+            ..Declaration::default()
+        }
     }
 }
 

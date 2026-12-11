@@ -53,6 +53,11 @@ impl HoldChanges {
 /// The leader's submissions and the engine that serves them.
 pub struct RequestHold {
     serving: watch::Sender<HoldTarget>,
+    /// Monotonic permanent-shutdown lock: once `close_permanently` records a shutdown reason,
+    /// `set_target` becomes a strict no-op so concurrent restarts cannot revert `Closed` back to
+    /// `Holding` or `Engine`. Only acquired on rare lifecycle transitions, never on request hot
+    /// paths.
+    shutdown: std::sync::Mutex<Option<String>>,
     /// Whether submissions wait although an engine serves.
     paused: watch::Sender<bool>,
     /// The state the requests migrating out of an epoch continue with
@@ -82,6 +87,7 @@ impl RequestHold {
     pub fn new() -> Self {
         Self {
             serving: watch::Sender::new(HoldTarget::Holding),
+            shutdown: std::sync::Mutex::new(None),
             paused: watch::Sender::new(false),
             kept: std::sync::Mutex::new(None),
         }
@@ -137,9 +143,23 @@ impl RequestHold {
     }
 
     /// Directs every held and later submission according to `target`: onto an engine,
-    /// back into holding, or closed with a failure reason.
+    /// back into holding, or closed with a failure reason. Once [`Self::close_permanently`] has
+    /// closed this hold for shutdown, later `set_target` calls are ignored so shutdown closure is
+    /// monotonically irreversible.
     pub fn set_target(&self, target: HoldTarget) {
+        let shutdown = ::service::lock(&self.shutdown);
+        if shutdown.is_some() {
+            return;
+        }
         self.serving.send_replace(target);
+    }
+
+    /// Permanently closes this hold for daemon shutdown; subsequent [`Self::set_target`] calls
+    /// cannot revert it back to [`HoldTarget::Holding`] or [`HoldTarget::Engine`].
+    pub fn close_permanently(&self, reason: String) {
+        let mut shutdown = ::service::lock(&self.shutdown);
+        *shutdown = Some(reason.clone());
+        self.serving.send_replace(HoldTarget::Closed(reason));
     }
 
     /// The engine that serves submissions, ready or not; `None` while the

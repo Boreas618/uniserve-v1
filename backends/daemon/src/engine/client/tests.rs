@@ -570,6 +570,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
                 segments: Vec::new(),
                 prefix_seeds: Vec::new(),
                 stats_period_ms: 1000,
+                host_responses: Vec::new(),
             }),
             error: String::new(),
             stage: String::new(),
@@ -1202,10 +1203,29 @@ fn an_engine_report_without_its_limits_capacity_or_whole_seeds_is_refused() {
     assert_eq!(
         EngineInfo::try_from(wire::EngineInfo {
             prefix_seeds: vec![vec![1; 31]],
-            ..reported
+            ..reported.clone()
         }),
         Err(InfoError::Seed(31))
     );
+    let mut responses = hlse::handler::HostResponses::http_json_default();
+    responses.add_unavailable_route(hlse::handler::UnavailableRoute {
+        path: "/admin/query".to_owned(),
+        message: "query package offline".to_owned(),
+    });
+    let encoded_responses = serde_json::to_vec(&responses).unwrap();
+    let with_responses = EngineInfo::try_from(wire::EngineInfo {
+        host_responses: encoded_responses,
+        ..reported.clone()
+    })
+    .expect("valid host_responses JSON decodes");
+    assert_eq!(with_responses.host_responses.as_deref(), Some(&responses));
+    assert!(matches!(
+        EngineInfo::try_from(wire::EngineInfo {
+            host_responses: b"{not-json".to_vec(),
+            ..reported
+        }),
+        Err(InfoError::HostResponses(_))
+    ));
 }
 
 /// A media request of two image keyframes, which states no container of its own.

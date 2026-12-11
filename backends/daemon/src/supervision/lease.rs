@@ -59,6 +59,85 @@ pub(crate) fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Shared lease timing contract agreed between leader and member daemons.
+///
+/// Both the leader (expiry, exec floor, and `LeaderExec` deadline) and the member (heartbeat
+/// cadence, self-fencing margin, and exec hold) derive every deadline from this single typed
+/// configuration rather than independent hardcoded constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseConfig {
+    /// Total leader-side lease term `L` (`admin_config.node_lease`).
+    term: Duration,
+    /// Member heartbeat cadence (`L / 10`).
+    heartbeat_interval: Duration,
+    /// Member self-fence margin after the last renewed heartbeat (`L / 3`).
+    member_margin: Duration,
+    /// Bounded hold duration `D` granted across a leader `exec` (`EXEC_DEADLINE`).
+    exec_hold: Duration,
+}
+
+impl LeaseConfig {
+    /// Derives the complete leader/member lease schedule from `term`.
+    pub(crate) const fn from_term(term: Duration) -> Self {
+        let term_nanos = term.as_nanos();
+        let heartbeat_nanos = term_nanos / 10;
+        let margin_nanos = term_nanos / 3;
+        Self {
+            term,
+            heartbeat_interval: Duration::from_nanos(if heartbeat_nanos > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                heartbeat_nanos as u64
+            }),
+            member_margin: Duration::from_nanos(if margin_nanos > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                margin_nanos as u64
+            }),
+            exec_hold: EXEC_DEADLINE,
+        }
+    }
+
+    /// Overrides the exec hold duration (for tests or custom hold policies).
+    #[cfg(test)]
+    pub(crate) const fn with_exec_hold(mut self, exec_hold: Duration) -> Self {
+        self.exec_hold = exec_hold;
+        self
+    }
+
+    /// Total lease term `L`.
+    pub(crate) const fn term(&self) -> Duration {
+        self.term
+    }
+
+    /// Interval between consecutive member heartbeats (`L / 10`).
+    pub(crate) const fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
+    /// Member self-fence margin past the last renewed heartbeat (`L / 3`).
+    pub(crate) const fn member_margin(&self) -> Duration {
+        self.member_margin
+    }
+
+    /// Exec hold duration encoded in wire milliseconds for `process::LeaderExec`.
+    pub(crate) fn exec_hold_ms(&self) -> u64 {
+        u64::try_from(self.exec_hold.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Leader's floor for a member stated an exec at `stated` (`stated + L + D`).
+    pub(crate) fn exec_floor(&self, stated: u64) -> u64 {
+        stated
+            .saturating_add(nanos(self.term))
+            .saturating_add(nanos(self.exec_hold))
+    }
+
+    /// Instant a lost member's launches are taken as ended at the leader (`(heard + L).max(held)`).
+    pub(crate) fn expiry(&self, heard: u64, held: u64) -> u64 {
+        heard.saturating_add(nanos(self.term)).max(held)
+    }
+}
+
 /// A member's side of its lease: when it sends its next heartbeat, the heartbeats it sent that the
 /// leader has not renewed yet, and the instant its lease runs out unless one of them is renewed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -83,19 +162,41 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    /// The lease of term `term` a member holds from `granted`, the instant it asked to join: the
+    /// The lease of `config` a member holds from `granted`, the instant it asked to join: the
     /// leader's welcome grants the lease as a renewal of that ask.
-    pub(crate) fn new(term: Duration, granted: u64) -> Self {
-        let term = nanos(term);
+    pub(crate) fn with_config(config: LeaseConfig, granted: u64) -> Self {
+        let term = nanos(config.term());
         Self {
             term,
             next: 1,
             beat_at: granted,
             sent: VecDeque::new(),
-            until: granted.saturating_add(term / 3),
+            until: granted.saturating_add(nanos(config.member_margin())),
             renewed_at: granted,
             held_since: None,
         }
+    }
+
+    /// Shared typed lease configuration matching this lease's term.
+    pub(crate) const fn config(&self) -> LeaseConfig {
+        LeaseConfig::from_term(Duration::from_nanos(self.term))
+    }
+
+    /// Emits a fresh heartbeat immediately at `now` regardless of `beat_at` so a member about to
+    /// cross an exec boundary can refresh its lease margin to a full `L / 3` window.
+    pub(crate) fn force_beat(&mut self, now: u64) -> u64 {
+        let sequence = self.next;
+        self.next += 1;
+        self.sent.push_back((sequence, now));
+        self.beat_at = now.saturating_add(nanos(self.config().heartbeat_interval()));
+        sequence
+    }
+
+    /// Whether the leader has already renewed heartbeat `sequence` (or a later one).
+    pub(crate) fn is_renewed_through(&self, sequence: u64) -> bool {
+        self.sent
+            .front()
+            .is_none_or(|&(oldest, _)| oldest > sequence)
     }
 
     /// The heartbeat to send at `now`, when one is due: its sequence number, which the leader's
@@ -165,22 +266,6 @@ impl Lease {
 /// ([`Lease::hold`]).
 pub(crate) const EXEC_DEADLINE: Duration = Duration::from_secs(120);
 
-/// The leader's floor for a member it stated an exec to at `stated`, a leader's instant: the
-/// term `term` and [`EXEC_DEADLINE`] past it, which [`expiry`] takes the member's lost launches
-/// as ended no earlier than.
-pub(crate) fn exec_floor(stated: u64, term: Duration) -> u64 {
-    stated
-        .saturating_add(nanos(term))
-        .saturating_add(nanos(EXEC_DEADLINE))
-}
-
-/// The instant a lost member's launches are taken as ended at the leader: the term `term` past
-/// `heard`, the instant the leader last heard the member, and no earlier than `held`, the floor
-/// of the last exec the leader stated to it ([`exec_floor`], 0 for none).
-pub(crate) fn expiry(heard: u64, term: Duration, held: u64) -> u64 {
-    heard.saturating_add(nanos(term)).max(held)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +278,7 @@ mod tests {
     /// member whose heartbeats go unrenewed runs out a third of the term after the last renewed.
     #[test]
     fn a_lease_runs_a_third_of_its_term_past_its_last_renewed_heartbeat() {
-        let mut lease = Lease::new(TERM, 100 * SECOND);
+        let mut lease = Lease::with_config(LeaseConfig::from_term(TERM), 100 * SECOND);
         assert_eq!(lease.beat(100 * SECOND), Some(1));
         assert_eq!(
             lease.beat(101 * SECOND),
@@ -226,7 +311,8 @@ mod tests {
     /// lease runs out two thirds of the term before the leader takes its launches as ended.
     #[test]
     fn the_leaders_expiry_follows_the_members_end_by_two_thirds_of_the_term() {
-        let mut lease = Lease::new(TERM, 0);
+        let cfg = LeaseConfig::from_term(TERM);
+        let mut lease = Lease::with_config(cfg, 0);
         let sent_at = 5 * SECOND;
         lease.beat(sent_at);
         lease.renewed(1);
@@ -235,7 +321,7 @@ mod tests {
             .map(|second| second * SECOND)
             .find(|now| lease.expired(*now))
             .unwrap();
-        assert_eq!(expiry(heard, TERM, 0) - end, 20 * SECOND + SECOND / 2);
+        assert_eq!(cfg.expiry(heard, 0) - end, 20 * SECOND + SECOND / 2);
     }
 
     /// A member the leader stated its exec to holds its lease the exec's deadline past a third of
@@ -245,8 +331,9 @@ mod tests {
     /// last renewed heartbeat again, not from the first hold's end.
     #[test]
     fn a_held_lease_ends_the_exec_s_deadline_late_and_before_the_leader_s_floor() {
+        let cfg = LeaseConfig::from_term(TERM);
         let third = nanos(TERM) / 3;
-        let mut lease = Lease::new(TERM, 0);
+        let mut lease = Lease::with_config(cfg, 0);
         let sent_at = 5 * SECOND;
         assert_eq!(lease.beat(sent_at), Some(1));
         lease.renewed(1);
@@ -259,8 +346,8 @@ mod tests {
         let held_end = sent_at + third + nanos(EXEC_DEADLINE);
         assert!(!lease.expired(held_end - 1));
         assert!(lease.expired(held_end));
-        let floor = exec_floor(stated, TERM);
-        assert_eq!(expiry(sent_at, TERM, floor), floor);
+        let floor = cfg.exec_floor(stated);
+        assert_eq!(cfg.expiry(sent_at, floor), floor);
         assert_eq!(floor - held_end, 2 * third + (stated - sent_at));
 
         // The exec lasts 30 s. The next image renews the heartbeat sent before the statement,
@@ -277,5 +364,35 @@ mod tests {
         let second_end = 36 * SECOND + third + nanos(EXEC_DEADLINE);
         assert!(!lease.expired(second_end - 1));
         assert!(lease.expired(second_end));
+    }
+
+    #[test]
+    fn shared_lease_config_keeps_leader_and_member_deadlines_consistent() {
+        let cfg = LeaseConfig::from_term(TERM).with_exec_hold(Duration::from_secs(45));
+        assert_eq!(cfg.term(), TERM);
+        assert_eq!(cfg.heartbeat_interval(), Duration::from_secs(3));
+        assert_eq!(cfg.member_margin(), Duration::from_secs(10));
+        assert_eq!(cfg.exec_hold_ms(), 45_000);
+
+        let mut lease = Lease::with_config(cfg, 10 * SECOND);
+        assert_eq!(lease.config().term(), TERM);
+        let seq = lease.force_beat(11 * SECOND);
+        assert!(!lease.is_renewed_through(seq));
+        lease.renewed(seq);
+        assert!(lease.is_renewed_through(seq));
+        assert!(!lease.expired(20 * SECOND));
+        assert!(lease.expired(21 * SECOND));
+
+        // Leader floor exceeds member held deadline by at least 2L/3.
+        let stated = 15 * SECOND;
+        let exec_hold = Duration::from_millis(cfg.exec_hold_ms());
+        lease.hold(stated, exec_hold);
+        let leader_floor = cfg.exec_floor(stated);
+        let member_held_end = 11 * SECOND + nanos(cfg.member_margin()) + nanos(exec_hold);
+        assert!(leader_floor > member_held_end);
+        assert_eq!(
+            leader_floor - member_held_end,
+            2 * nanos(cfg.member_margin()) + (stated - 11 * SECOND)
+        );
     }
 }
