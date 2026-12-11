@@ -188,6 +188,10 @@ struct RegionState {
 struct ScopeEntry {
     device: DeviceId,
     isolated: bool,
+    /// Owning [`DeviceEntry`] captured when an isolated [`PrivateScope`] creates this entry (`None`
+    /// for [`DeviceEntry::default_scope`] to avoid an `Arc` cycle). Keeping the owner directly lets
+    /// cross-thread drops update `isolated_driver_bytes` on the exact originating device state.
+    device_entry: Option<Arc<DeviceEntry>>,
     /// Delta-measured driver bytes attributed to this isolated scope on `device` (unused for the
     /// default process scope, whose serving total lives in [`DeviceEntry::process_bytes`]).
     driver_bytes: AtomicU64,
@@ -208,10 +212,11 @@ impl std::fmt::Debug for ScopeEntry {
 }
 
 impl ScopeEntry {
-    fn new(device: DeviceId, isolated: bool) -> Self {
+    fn new(device: DeviceId, isolated: bool, device_entry: Option<Arc<DeviceEntry>>) -> Self {
         Self {
             device,
             isolated,
+            device_entry,
             driver_bytes: AtomicU64::new(0),
             accounting: Mutex::new(AccountingState {
                 committed_bytes: 0,
@@ -225,6 +230,26 @@ impl ScopeEntry {
                 pending_unmaps: Vec::new(),
             }),
         }
+    }
+
+    fn reset(&self) {
+        self.driver_bytes.store(0, Ordering::Release);
+        {
+            let mut accounting = lock(&self.accounting);
+            accounting.committed_bytes = 0;
+            accounting.backend = None;
+            accounting.token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        let (segments, pending_unmaps) = {
+            let mut region = lock(&self.region);
+            region.granularity = None;
+            (
+                std::mem::take(&mut region.segments),
+                std::mem::take(&mut region.pending_unmaps),
+            )
+        };
+        drop(segments);
+        drop(pending_unmaps);
     }
 
     fn drain_pending_unmaps(&self) {
@@ -245,7 +270,9 @@ impl ScopeEntry {
             return;
         }
         let prev = self.driver_bytes.swap(new_bytes, Ordering::AcqRel);
-        let device_entry = entry_for(self.device);
+        let Some(device_entry) = self.device_entry.as_ref() else {
+            return;
+        };
         if new_bytes >= prev {
             device_entry
                 .isolated_driver_bytes
@@ -270,9 +297,9 @@ fn saturating_sub_atomic(counter: &AtomicU64, delta: u64) {
     }
 }
 
-/// Process-wide per-device state for physical NVML accounting and exclusive measurement windows,
-/// paired with the default serving [`ScopeEntry`].
-struct DeviceEntry {
+/// Per-device state for physical NVML accounting and exclusive measurement windows, paired with
+/// the default serving [`ScopeEntry`] and owned by [`crate::context::DeviceState`].
+pub(crate) struct DeviceEntry {
     /// Number of active [`MeasuredWindow`]s on this device (0 or 1 under `window_lock`).
     active_windows: AtomicUsize,
     /// Exact physical bytes mapped via `PrivateRegion` and `PrivateReservation(Counted)` across
@@ -293,16 +320,49 @@ struct DeviceEntry {
     window: (Mutex<bool>, std::sync::Condvar),
 }
 
+impl std::fmt::Debug for DeviceEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceEntry")
+            .field(
+                "active_windows",
+                &self.active_windows.load(Ordering::Relaxed),
+            )
+            .field(
+                "nvml_counted_bytes",
+                &self.nvml_counted_bytes.load(Ordering::Relaxed),
+            )
+            .field(
+                "isolated_driver_bytes",
+                &self.isolated_driver_bytes.load(Ordering::Relaxed),
+            )
+            .field("process_bytes", &self.process_bytes.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl DeviceEntry {
-    fn new(device: DeviceId) -> Self {
+    pub(crate) fn new(device: DeviceId) -> Self {
         Self {
             active_windows: AtomicUsize::new(0),
             nvml_counted_bytes: AtomicU64::new(0),
             isolated_driver_bytes: AtomicU64::new(0),
             process_bytes: AtomicU64::new(0),
-            default_scope: Arc::new(ScopeEntry::new(device, false)),
+            default_scope: Arc::new(ScopeEntry::new(device, false, None)),
             window: (Mutex::new(false), std::sync::Condvar::new()),
         }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.active_windows.store(0, Ordering::Release);
+        self.nvml_counted_bytes.store(0, Ordering::Release);
+        self.isolated_driver_bytes.store(0, Ordering::Release);
+        self.process_bytes.store(0, Ordering::Release);
+        self.default_scope.reset();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nvml_counted_bytes_for_test(&self) -> u64 {
+        self.nvml_counted_bytes.load(Ordering::Acquire)
     }
 
     fn drain_pending_unmaps(&self) {
@@ -318,9 +378,9 @@ impl PrivateScopeInner {
     fn entry_for(&self, device: DeviceId) -> Arc<ScopeEntry> {
         let mut entries = lock(&self.entries);
         Arc::clone(
-            entries
-                .entry(device.0)
-                .or_insert_with(|| Arc::new(ScopeEntry::new(device, true))),
+            entries.entry(device.0).or_insert_with(|| {
+                Arc::new(ScopeEntry::new(device, true, Some(entry_for(device))))
+            }),
         )
     }
 }
@@ -547,23 +607,13 @@ pub fn flush_releases() {
     RELEASE_DISPATCHER.flush();
 }
 
-static REGISTRY: LazyLock<Mutex<BTreeMap<i32, Arc<DeviceEntry>>>> = LazyLock::new(|| {
-    crate::context::on_reset(clear_registry);
-    Mutex::new(BTreeMap::new())
-});
-static SHARED_NVML: LazyLock<Mutex<Option<Arc<Nvml>>>> = LazyLock::new(|| {
-    crate::context::on_reset(clear_shared_nvml);
-    Mutex::new(None)
-});
+static SHARED_NVML: LazyLock<Mutex<Option<Arc<Nvml>>>> = LazyLock::new(|| Mutex::new(None));
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn clear_registry() {
-    let drained = std::mem::take(&mut *lock(&REGISTRY));
-    drop(drained);
-}
-
-fn clear_shared_nvml() {
-    let _ = lock(&SHARED_NVML).take();
+/// Releases the process-shared NVML session during [`crate::PrimaryContext::reset_all`].
+pub(crate) fn clear_shared_nvml() {
+    let shared = lock(&SHARED_NVML).take();
+    drop(shared);
 }
 
 /// Returns a process-shared [`Nvml`] handle so repeated `MeasuredWindow` samples reuse one NVML
@@ -583,12 +633,7 @@ fn shared_nvml() -> Result<Option<Arc<Nvml>>> {
 }
 
 fn entry_for(device: DeviceId) -> Arc<DeviceEntry> {
-    let mut guard = lock(&REGISTRY);
-    Arc::clone(
-        guard
-            .entry(device.0)
-            .or_insert_with(|| Arc::new(DeviceEntry::new(device))),
-    )
+    crate::context::device_state(device).private()
 }
 
 /// RAII guard unregistering a device's [`StorageAccounting`] backend when dropped (unless
@@ -762,13 +807,11 @@ impl Drop for DeviceWindow {
     }
 }
 
-/// Acquires the process-local exclusive device window lock for `device` (without contacting the
-/// Storage Server). Used around local `cuMemCreate` calls so they never race an active
-/// [`MeasuredWindow`] on the same device.
+/// Acquires the process-local exclusive device window lock on an explicit [`DeviceEntry`], keeping
+/// cross-thread drops and releases bound to the exact device state that created the resource.
 #[track_caller]
-pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
+pub(crate) fn lock_device_window_entry(entry: Arc<DeviceEntry>) -> DeviceWindow {
     let (entry, rank_guard) = crate::driver_gate::enter_device_window(|| {
-        let entry = entry_for(device);
         let mut held = lock(&entry.window.0);
         while *held {
             held = entry
@@ -785,6 +828,14 @@ pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
         entry,
         _rank_guard: rank_guard,
     }
+}
+
+/// Acquires the process-local exclusive device window lock for `device` (without contacting the
+/// Storage Server). Used around local `cuMemCreate` calls so they never race an active
+/// [`MeasuredWindow`] on the same device.
+#[track_caller]
+pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
+    lock_device_window_entry(entry_for(device))
 }
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
@@ -805,8 +856,8 @@ pub fn process_bytes(device: DeviceId) -> u64 {
     entry_for(device).process_bytes.load(Ordering::Acquire)
 }
 
-/// Updates the tracked [`StorageTag::Process`] total for `device` (called when settling an exact
-/// NVML measurement across the process).
+/// Updates the tracked [`StorageTag::Process`] total for `device` in pure-CPU unit tests.
+#[cfg(test)]
 pub(crate) fn set_process_bytes(device: DeviceId, bytes: u64) {
     entry_for(device)
         .process_bytes
@@ -822,6 +873,7 @@ pub(crate) fn set_process_bytes(device: DeviceId, bytes: u64) {
 #[derive(Debug)]
 pub struct PrivateReservation {
     device: DeviceId,
+    device_entry: Arc<DeviceEntry>,
     scope: Arc<ScopeEntry>,
     bytes: u64,
     nvml: NvmlPresence,
@@ -859,7 +911,7 @@ impl PrivateReservation {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    entry_for(self.device)
+                    self.device_entry
                         .nvml_counted_bytes
                         .fetch_add(added, Ordering::AcqRel);
                     return;
@@ -886,12 +938,9 @@ impl Drop for PrivateReservation {
             return;
         }
         self.released = true;
-        let device_entry = entry_for(self.device);
         let live = self.nvml_live_bytes.swap(0, Ordering::AcqRel);
         if live > 0 {
-            device_entry
-                .nvml_counted_bytes
-                .fetch_sub(live, Ordering::AcqRel);
+            saturating_sub_atomic(&self.device_entry.nvml_counted_bytes, live);
         }
         if crate::reclaim::discarding() {
             return;
@@ -923,10 +972,12 @@ impl Drop for PrivateReservation {
 /// once `cuMemCreate` succeeds and keep the returned guard alive until after `cuMemRelease` has
 /// completed.
 pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<PrivateReservation> {
+    let device_entry = entry_for(device);
     let scope = active_scope_entry(device);
     if bytes == 0 {
         return Ok(PrivateReservation {
             device,
+            device_entry,
             scope,
             bytes: 0,
             nvml,
@@ -948,6 +999,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
                 state.committed_bytes += bytes;
                 return Ok(PrivateReservation {
                     device,
+                    device_entry,
                     scope: Arc::clone(&scope),
                     bytes,
                     nvml,
@@ -972,6 +1024,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
                 .ok_or_else(|| Error::invalid("private device budget overflow"))?;
             return Ok(PrivateReservation {
                 device,
+                device_entry,
                 scope: Arc::clone(&scope),
                 bytes,
                 nvml,
@@ -1013,6 +1066,7 @@ fn local_granularity(device: DeviceId) -> Result<usize> {
 /// Inner owner shared by [`PrivateAllocation`] and every [`Lease`] minted from it.
 struct PrivateAllocationInner {
     device: DeviceId,
+    device_entry: Arc<DeviceEntry>,
     scope: Arc<ScopeEntry>,
     segment_id: usize,
     offset: usize,
@@ -1021,7 +1075,6 @@ struct PrivateAllocationInner {
 
 impl Drop for PrivateAllocationInner {
     fn drop(&mut self) {
-        let device_entry = entry_for(self.device);
         let empty_segment = {
             let mut region = lock(&self.scope.region);
             let mut take_empty = false;
@@ -1034,7 +1087,7 @@ impl Drop for PrivateAllocationInner {
             if take_empty {
                 let seg = region.segments[self.segment_id].take();
                 if let Some(seg) = seg {
-                    if device_entry.active_windows.load(Ordering::Acquire) > 0 {
+                    if self.device_entry.active_windows.load(Ordering::Acquire) > 0 {
                         // Defer teardown until the active measurement window completes.
                         region.pending_unmaps.push(seg);
                         None
@@ -1110,6 +1163,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     let aligned = bytes
         .checked_next_multiple_of(ALIGNMENT)
         .ok_or_else(|| Error::invalid("private allocation size overflow"))?;
+    let device_entry = entry_for(device);
     let scope = active_scope_entry(device);
 
     // Fast path: carve from an existing mapped segment in the active scope with no RPC or CUDA calls.
@@ -1123,6 +1177,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
                 return Ok(PrivateAllocation {
                     inner: Arc::new(PrivateAllocationInner {
                         device,
+                        device_entry,
                         scope: Arc::clone(&scope),
                         segment_id: seg_id,
                         offset,
@@ -1196,6 +1251,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     Ok(PrivateAllocation {
         inner: Arc::new(PrivateAllocationInner {
             device,
+            device_entry,
             scope,
             segment_id: seg_id,
             offset,
@@ -1278,8 +1334,7 @@ impl MeasuredWindow {
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
-        let entry = entry_for(device);
-        entry.active_windows.fetch_add(1, Ordering::AcqRel);
+        local.entry.active_windows.fetch_add(1, Ordering::AcqRel);
 
         let before = if scope.isolated {
             sample_raw_driver_bytes(device)
@@ -1299,19 +1354,19 @@ impl MeasuredWindow {
                 _local: local,
             }),
             Err(err) => {
-                entry.active_windows.fetch_sub(1, Ordering::AcqRel);
+                local.entry.active_windows.fetch_sub(1, Ordering::AcqRel);
                 if let Some(ref backend) = backend {
                     let _ = backend.end_window(device, effective_tag, effective_prior);
                 }
                 scope.drain_pending_unmaps();
-                entry.drain_pending_unmaps();
+                local.entry.drain_pending_unmaps();
                 Err(err)
             }
         }
     }
 
     /// Pure-CPU test helper entering `MeasuredWindow` with an explicit `before_driver` sample so
-    /// synthetic `DeviceId` unit tests never invoke `cuDeviceGet` on hosts with visible GPUs.
+    /// pure-CPU unit tests never invoke `cuDeviceGet` on hosts with visible GPUs.
     #[cfg(test)]
     fn enter_for_test(
         device: DeviceId,
@@ -1337,8 +1392,7 @@ impl MeasuredWindow {
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
-        let entry = entry_for(device);
-        entry.active_windows.fetch_add(1, Ordering::AcqRel);
+        local.entry.active_windows.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             device,
             scope,
@@ -1363,7 +1417,10 @@ impl MeasuredWindow {
         if self.scope.isolated {
             self.scope.set_isolated_driver_bytes(bytes);
         } else if self.tag == StorageTag::Process {
-            set_process_bytes(self.device, bytes);
+            self._local
+                .entry
+                .process_bytes
+                .store(bytes, Ordering::Release);
         }
     }
 
@@ -1411,7 +1468,7 @@ impl MeasuredWindow {
     /// raw NVML driver sample by subtracting live serving's settled `process_bytes` and all other
     /// active isolated scopes' tracked `driver_bytes`.
     fn isolated_observed_from_raw(&self, raw_driver: u64) -> u64 {
-        let entry = entry_for(self.device);
+        let entry = &self._local.entry;
         let serving = entry.process_bytes.load(Ordering::Acquire);
         let total_isolated = entry.isolated_driver_bytes.load(Ordering::Acquire);
         let own = self.scope.driver_bytes.load(Ordering::Acquire);
@@ -1493,7 +1550,7 @@ impl MeasuredWindow {
     }
 
     fn finish_local(&self) {
-        let entry = entry_for(self.device);
+        let entry = &self._local.entry;
         let prev = entry.active_windows.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.scope.drain_pending_unmaps();
@@ -1575,6 +1632,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::TestDeviceScope;
 
     #[test]
     fn free_list_allocates_coalesces_and_empties_completely() {
@@ -1676,8 +1734,9 @@ mod tests {
 
     #[test]
     fn private_reservation_prebooks_with_sequenced_deltas_and_releases_on_background_thread() {
-        // Use a synthetic high device ordinal unused by real GPUs so tests stay isolated.
-        let dev = DeviceId(9_001);
+        let test_scope = TestDeviceScope::new();
+        let _entered = test_scope.enter();
+        let dev = DeviceId(0);
         let backend = Arc::new(MockAccounting::new(4096, Vec::new()));
 
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
@@ -1730,7 +1789,9 @@ mod tests {
 
     #[test]
     fn private_reservation_add_nvml_live_clamps_and_reverts_exact_partial_bytes_on_drop() {
-        let dev = DeviceId(9_003);
+        let test_scope = TestDeviceScope::new();
+        let _entered = test_scope.enter();
+        let dev = DeviceId(0);
         let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
 
@@ -1757,7 +1818,9 @@ mod tests {
 
     #[test]
     fn measure_process_settles_window_on_success_and_exits_cleanly_on_error() {
-        let dev = DeviceId(9_002);
+        let test_scope = TestDeviceScope::new();
+        let _entered = test_scope.enter();
+        let dev = DeviceId(0);
         let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
         set_process_bytes(dev, 500);
@@ -1880,7 +1943,9 @@ mod tests {
 
     #[test]
     fn drop_never_blocks_when_release_rpc_is_stalled_and_delivers_on_worker_thread() {
-        let dev = DeviceId(9_004);
+        let test_scope = TestDeviceScope::new();
+        let _entered = test_scope.enter();
+        let dev = DeviceId(0);
         let (backend, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(-1024, Ok(()));
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
 
@@ -1907,8 +1972,11 @@ mod tests {
 
     #[test]
     fn concurrent_drop_during_blocked_reserve_settles_exact_on_success_and_quota_refusal() {
+        let test_scope = TestDeviceScope::new();
+        let _entered = test_scope.enter();
+
         // Case 1: concurrent drop while raising reserve succeeds -> net total stays exact.
-        let dev_ok = DeviceId(9_005);
+        let dev_ok = DeviceId(0);
         let (backend_ok, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(4096, Ok(()));
         let _reg_ok = register(
             dev_ok,
@@ -1918,7 +1986,11 @@ mod tests {
 
         let r1 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
         let r2 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
-        let reserver = std::thread::spawn(move || reserve(dev_ok, 4096, NvmlPresence::Counted));
+        let ok_scope = test_scope.clone();
+        let reserver = std::thread::spawn(move || {
+            let _entered = ok_scope.enter();
+            reserve(dev_ok, 4096, NvmlPresence::Counted)
+        });
         entered_rx.recv().unwrap();
 
         drop(r1);
@@ -1938,7 +2010,7 @@ mod tests {
         assert_eq!(backend_ok.server_bytes(), 0);
 
         // Case 2: concurrent drop while raising reserve hits Error::Quota -> surviving bytes exact.
-        let dev_err = DeviceId(9_006);
+        let dev_err = DeviceId(1);
         let (backend_err, entered_rx, unblock_tx) =
             BlockingDeltaAccounting::new(4096, Err(Error::Quota("device budget full".to_owned())));
         let _reg_err = register(
@@ -1949,7 +2021,11 @@ mod tests {
 
         let a1 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
         let a2 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
-        let reserver = std::thread::spawn(move || reserve(dev_err, 4096, NvmlPresence::Counted));
+        let err_scope = test_scope.clone();
+        let reserver = std::thread::spawn(move || {
+            let _entered = err_scope.enter();
+            reserve(dev_err, 4096, NvmlPresence::Counted)
+        });
         entered_rx.recv().unwrap();
 
         drop(a1);
@@ -1971,7 +2047,9 @@ mod tests {
 
     #[test]
     fn isolated_private_scope_separates_budget_and_routes_cross_thread_drops() {
-        let dev = DeviceId(9_008);
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
         let serving_backend = Arc::new(MockAccounting::new(100_000, vec![]));
         let sanitizer_backend = Arc::new(MockAccounting::new(8_192, vec![]));
         let _serving_reg = register(
@@ -2074,7 +2152,9 @@ mod tests {
     fn isolated_scope_settle_observed_and_current_attribute_out_of_window_driver_growth_without_polluting_serving()
      {
         const MIB: u64 = 1024 * 1024;
-        let dev = DeviceId(9_009);
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
         let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
         let sanitizer_a_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
         let sanitizer_b_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));

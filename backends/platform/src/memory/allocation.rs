@@ -245,7 +245,7 @@ impl DeviceAllocation {
             // attributes them to their creator until `cuMemRelease` runs in
             // `VirtualRange`'s teardown closure.
             range.track_created(rounded);
-            crate::memory::vmm::count_created(device, rounded, true);
+            context.state().add_created_bytes(rounded);
         }
 
         Ok(Self {
