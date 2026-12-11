@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use proto::config::GraphOptions;
+use proto::config::{DEFAULT_SANITIZER_TOLERANCE, GraphOptions, SanitizerConfig};
 use proto::request::StandbyStorage;
 use tensor::DType;
 
@@ -19,8 +19,8 @@ use crate::storage::pool::CacheLayout;
 
 use super::group::{Leader, Lost, Member, Peers};
 use super::numeric_gate::{
-    CATASTROPHIC_JS_CAP, CalibrationBaseline, DEFAULT_TOLERANCE, EPS_MIN_NATS, GateMetrics,
-    GateTally, SanitizerSettings, Verdict, evaluate_gate, row_jsd,
+    CATASTROPHIC_JS_CAP, CalibrationBaseline, EPS_MIN_NATS, GateMetrics, GateTally, Verdict,
+    evaluate_gate, row_jsd,
 };
 use super::poison::{
     POISON_BYTES, POISON_WORD, PoisonTampering, build_poison_layout, verify_poison_slice,
@@ -507,9 +507,13 @@ fn oob_write_to_bystander_poison_block_is_refused_with_exact_offset() {
     let mut candidate = golden.clone();
     candidate.oob_tamper = true;
 
-    let (metrics, verdict, _) =
-        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics, verdict, _) = drive_candidate_verification(
+        &mut golden,
+        &mut candidate,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(metrics.d_max < 1e-12);
     assert_eq!(metrics.poison_tampered_bytes, 2);
     let tampering = metrics
@@ -535,9 +539,13 @@ fn uninitialized_poison_nan_read_is_refused_by_finite_logits_gate() {
     let mut candidate = SimulatedModel::new(16);
     candidate.read_poison_nan = true;
 
-    let (metrics, verdict, _) =
-        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics, verdict, _) = drive_candidate_verification(
+        &mut golden,
+        &mut candidate,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(metrics.non_finite_rows > 0);
     assert!(
         matches!(verdict, Verdict::Refused(ref reason) if reason.contains("non-finite")),
@@ -563,9 +571,13 @@ fn batch_cross_talk_is_caught_by_self_calibrated_numeric_gate() {
     let mut candidate = golden.clone();
     candidate.cross_talk = 0.8;
 
-    let (metrics, verdict, _) =
-        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics, verdict, _) = drive_candidate_verification(
+        &mut golden,
+        &mut candidate,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(metrics.eps_nat_max > 0.0);
     assert!(metrics.d_max > metrics.max_bound);
     assert!(
@@ -590,9 +602,13 @@ fn ten_generation_cumulative_drift_is_caught_against_pinned_gen0() {
         let mut candidate = golden.clone();
         candidate.drift_logit = 0.045 * (generation as f32);
 
-        let (metrics, verdict, _) =
-            drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
-                .unwrap();
+        let (metrics, verdict, _) = drive_candidate_verification(
+            &mut golden,
+            &mut candidate,
+            &plan,
+            DEFAULT_SANITIZER_TOLERANCE,
+        )
+        .unwrap();
 
         if matches!(verdict, Verdict::Refused(_)) {
             first_refused_gen = Some(generation);
@@ -631,9 +647,13 @@ fn order_and_fusion_equivalence_passes_within_self_calibrated_bound() {
     let mut candidate = golden.clone();
     candidate.drift_logit = 0.015;
 
-    let (metrics, verdict, _) =
-        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics, verdict, _) = drive_candidate_verification(
+        &mut golden,
+        &mut candidate,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(
         metrics.d_max > 0.0,
         "fusion perturbation should be non-zero"
@@ -650,12 +670,14 @@ fn catastrophic_cap_refuses_even_when_eps_nat_is_large() {
         eps_nat_mean: 0.20,
         d_max: 0.26,
         d_mean: 0.10,
-        max_bound: (DEFAULT_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP),
-        mean_bound: (DEFAULT_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP),
+        max_bound: (DEFAULT_SANITIZER_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS))
+            .min(CATASTROPHIC_JS_CAP),
+        mean_bound: (DEFAULT_SANITIZER_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS))
+            .min(CATASTROPHIC_JS_CAP),
         rows: 16,
         ..GateMetrics::default()
     };
-    let verdict = evaluate_gate(&metrics, DEFAULT_TOLERANCE);
+    let verdict = evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE);
     assert!(
         matches!(verdict, Verdict::Refused(ref reason) if reason.contains("d_max")),
         "catastrophic 0.25 cap must refuse d_max=0.26 even when eps_nat=0.20; got {verdict:?}"
@@ -671,29 +693,33 @@ fn row_jsd_properties_and_settings_validation() {
     assert!(cmp.js > 0.0 && cmp.js <= std::f64::consts::LN_2 + 1e-6);
     assert!(row_jsd(&p, &[f32::NAN, 0.0, 0.0, 0.0]).is_none());
 
-    let defaults = SanitizerSettings::default();
+    let defaults = SanitizerConfig::default();
     assert!(defaults.enabled);
     assert_eq!(defaults.timeout, Duration::from_secs(300));
     assert_eq!(defaults.memory_limit, 2 * 1024 * 1024 * 1024);
-    assert_eq!(defaults.replay_tokens, 8192);
+    assert_eq!(defaults.replay_tokens.get(), 8192);
     assert!((defaults.tolerance - 2.0).abs() < 1e-12);
     defaults.validate().unwrap();
 
-    let mut bad = defaults.clone();
+    let mut bad = defaults;
     bad.tolerance = 0.0;
     assert!(bad.validate().is_err());
 
-    let mut bad_nan = defaults.clone();
+    let mut bad_nan = defaults;
     bad_nan.tolerance = f64::NAN;
     assert!(bad_nan.validate().is_err());
 
-    let mut bad_mem = defaults.clone();
+    let mut bad_mem = defaults;
     bad_mem.memory_limit = 0;
     assert!(bad_mem.validate().is_err());
 
-    let mut bad_tok = defaults;
-    bad_tok.replay_tokens = 0;
-    assert!(bad_tok.validate().is_err());
+    let mut bad_timeout = defaults;
+    bad_timeout.timeout = Duration::ZERO;
+    assert!(bad_timeout.validate().is_err());
+
+    let mut bad_wire = defaults.to_wire();
+    bad_wire.replay_tokens = 0;
+    assert!(SanitizerConfig::from_wire(&bad_wire).is_none());
 }
 
 // =========================================================================
@@ -1640,9 +1666,13 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     let mut golden = SimulatedModel::new(16);
     golden.batch_jitter = 0.03;
     let mut identical = golden.clone();
-    let (metrics, verdict, ran) =
-        drive_candidate_verification(&mut golden, &mut identical, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics, verdict, ran) = drive_candidate_verification(
+        &mut golden,
+        &mut identical,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(!ran, "exact zero match must skip redundant B/2 passes");
     assert_eq!(verdict, Verdict::Admitted);
     assert_eq!(metrics.d_max, 0.0);
@@ -1655,8 +1685,13 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     golden_oob.batch_jitter = 0.03;
     let mut oob = golden_oob.clone();
     oob.oob_tamper = true;
-    let (metrics, verdict, _) =
-        drive_candidate_verification(&mut golden_oob, &mut oob, &plan, DEFAULT_TOLERANCE).unwrap();
+    let (metrics, verdict, _) = drive_candidate_verification(
+        &mut golden_oob,
+        &mut oob,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(
         matches!(verdict, Verdict::Refused(_)),
         "PoisonPool tampering must be refused even when logits match bitwise"
@@ -1669,9 +1704,13 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     golden_ok.batch_jitter = 0.08;
     let mut benign = golden_ok.clone();
     benign.drift_logit = 0.05;
-    let (metrics_ok, verdict_ok, ran_ok) =
-        drive_candidate_verification(&mut golden_ok, &mut benign, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics_ok, verdict_ok, ran_ok) = drive_candidate_verification(
+        &mut golden_ok,
+        &mut benign,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(ran_ok, "non-zero d_max must trigger full B/2 calibration");
     assert!(metrics_ok.d_max > 0.0);
     assert!(metrics_ok.eps_nat_max > 0.0);
@@ -1681,9 +1720,13 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     golden_bad.batch_jitter = 0.02;
     let mut broken = golden_bad.clone();
     broken.drift_logit = 0.60;
-    let (metrics_bad, verdict_bad, ran_bad) =
-        drive_candidate_verification(&mut golden_bad, &mut broken, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+    let (metrics_bad, verdict_bad, ran_bad) = drive_candidate_verification(
+        &mut golden_bad,
+        &mut broken,
+        &plan,
+        DEFAULT_SANITIZER_TOLERANCE,
+    )
+    .unwrap();
     assert!(ran_bad, "diverging candidate must run full B/2 calibration");
     assert!(metrics_bad.d_max > metrics_bad.max_bound);
     assert!(matches!(verdict_bad, Verdict::Refused(_)));
@@ -2021,9 +2064,9 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             d_mean,
             eps_nat_max: cal.eps_nat_max,
             eps_nat_mean: cal.eps_nat_mean,
-            max_bound: (DEFAULT_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
+            max_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
                 .min(CATASTROPHIC_JS_CAP),
-            mean_bound: (DEFAULT_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
+            mean_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
                 .min(CATASTROPHIC_JS_CAP),
             l_inf: 0.0,
             l1_mean: 0.0,
@@ -2041,13 +2084,13 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
 
     let ok_cross_layout = make_metrics(0.019, 0.0030, merged);
     assert_eq!(
-        evaluate_gate(&ok_cross_layout, DEFAULT_TOLERANCE),
+        evaluate_gate(&ok_cross_layout, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Admitted
     );
 
     let broken_candidate = make_metrics(0.080, 0.0100, merged);
     assert!(matches!(
-        evaluate_gate(&broken_candidate, DEFAULT_TOLERANCE),
+        evaluate_gate(&broken_candidate, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(_)
     ));
 }
@@ -3294,11 +3337,11 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
             rows: 20,
             non_finite_rows: 0,
         },
-        DEFAULT_TOLERANCE,
+        DEFAULT_SANITIZER_TOLERANCE,
     );
     assert_eq!(metrics.d_max, 0.0);
     assert_eq!(
-        evaluate_gate(&metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Admitted
     );
 
@@ -3426,10 +3469,10 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
             rows: 20,
             non_finite_rows: 0,
         },
-        DEFAULT_TOLERANCE,
+        DEFAULT_SANITIZER_TOLERANCE,
     );
     assert!(matches!(
-        evaluate_gate(&bad_metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&bad_metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(_)
     ));
 }
@@ -3564,10 +3607,10 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
     );
     assert!(missing_rank.suite_mismatch);
     assert!(!missing_rank.is_exact_zero_match(false));
-    let missing_metrics = missing_rank.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    let missing_metrics = missing_rank.into_metrics(valid_cal, DEFAULT_SANITIZER_TOLERANCE);
     assert!(missing_metrics.d_max.is_nan());
     assert!(matches!(
-        evaluate_gate(&missing_metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&missing_metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(_)
     ));
 
@@ -3578,9 +3621,9 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
         &[Some(&ref_out)],
     );
     assert!(rank_mismatch.suite_mismatch);
-    let mismatch_metrics = rank_mismatch.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    let mismatch_metrics = rank_mismatch.into_metrics(valid_cal, DEFAULT_SANITIZER_TOLERANCE);
     assert!(matches!(
-        evaluate_gate(&mismatch_metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&mismatch_metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(_)
     ));
 
@@ -3595,10 +3638,10 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
         GateTally::of_refs(&plan.full, &[Some(&ref_out)], &[Some(&truncated_cand)]);
     assert!(truncated_tally.suite_mismatch);
     assert!(!truncated_tally.is_exact_zero_match(false));
-    let truncated_metrics = truncated_tally.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    let truncated_metrics = truncated_tally.into_metrics(valid_cal, DEFAULT_SANITIZER_TOLERANCE);
     assert!(truncated_metrics.d_max.is_nan());
     assert!(matches!(
-        evaluate_gate(&truncated_metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&truncated_metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(_)
     ));
 
@@ -3614,9 +3657,9 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
     assert!(merged_with_nan.eps_nat_mean.is_nan());
 
     let exact_tally = GateTally::of_refs(&plan.full, &[Some(&ref_out)], &[Some(&ref_out)]);
-    let bad_cal_metrics = exact_tally.into_metrics(merged_with_nan, DEFAULT_TOLERANCE);
+    let bad_cal_metrics = exact_tally.into_metrics(merged_with_nan, DEFAULT_SANITIZER_TOLERANCE);
     assert!(matches!(
-        evaluate_gate(&bad_cal_metrics, DEFAULT_TOLERANCE),
+        evaluate_gate(&bad_cal_metrics, DEFAULT_SANITIZER_TOLERANCE),
         Verdict::Refused(ref reason) if reason.contains("self-calibration")
     ));
 }

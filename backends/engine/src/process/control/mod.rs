@@ -1587,43 +1587,7 @@ impl EpochLoop {
         if self.telemetry.is_tuned_to(&tuning) {
             return;
         }
-        let config = &mut self.launch.engine_config;
-        config.max_num_batched_tokens = tuning.max_num_batched_tokens;
-        config.scheduler.chunked_prefill_size = tuning.chunked_prefill_size;
-        config.scheduler.max_batch = tuning.max_batch;
-        config.scheduler.max_queued_requests = tuning.max_queued_requests;
-        config.scheduler.schedule_fuel = tuning.schedule_fuel;
-        config.scheduler.starvation_timeout = tuning.starvation_timeout;
-        config.scheduler.prefetch_min_tokens = tuning.prefetch_min_tokens;
-        config.scheduler.balance_abs_threshold = tuning.balance_abs_threshold;
-        config.scheduler.balance_rel_threshold = tuning.balance_rel_threshold;
-        config.scheduler.prefetch_timeout_base = tuning.prefetch_timeout_base;
-        config.scheduler.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
-        config.scheduler.report_period = tuning.report_period;
-        config.scheduler.lease = tuning.lease;
-        config.kv_cache.prefix_caching = tuning.prefix_caching;
-        config.kv_cache.host_tier = tuning.host_tier;
-        config.kv_cache.boundary_interval = tuning.boundary_interval;
-        config.kv_cache.checkpoint_interval = tuning.checkpoint_interval;
-        config.kv_cache.prefetch_timeout_base = tuning.prefetch_timeout_base;
-        config.kv_cache.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
-        config.kv_cache.lease = tuning.lease;
-        config.worker.watchdog_timeout = tuning.watchdog_timeout;
-        config.worker.report_period = tuning.report_period;
-        config.sanitizer = tuning.sanitizer;
-        config.worker.copy_budget = tuning.copy_budget;
-        self.sanitizer.apply_settings(tuning.sanitizer);
-        config.profiling.nvtx_ranges = tuning.nvtx_ranges;
-        config
-            .profiling
-            .kernel_records
-            .clone_from(&tuning.kernel_records);
-        config.kv_events.clone_from(&tuning.kv_events);
-        for group in &mut config.parallel.worker_groups {
-            if let Some(depth) = tuning.queue_depths.get(group.id.0.as_str()) {
-                group.queue_depth = depth.get();
-            }
-        }
+        self.launch.engine_config.apply_tuning(&tuning);
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.apply_engine_config(&self.launch.engine_config);
         }
@@ -2215,6 +2179,8 @@ mod tests {
         let mut next_config = launch.engine_config.clone();
         next_config.scheduler.chunked_prefill_size = NonZeroUsize::new(512);
         next_config.sanitizer.tolerance = 3.5;
+        next_config.kv_cache.lease = Some(std::time::Duration::from_secs(19));
+        next_config.kv_cache.prefetch_timeout_base = Some(std::time::Duration::from_millis(250));
         let next_tuning = proto::config::Tuning::of(&next_config, launch.revision + 1);
         tuning_slot.store(Arc::new(next_tuning));
 
@@ -2223,6 +2189,14 @@ mod tests {
         assert_eq!(
             main.launch.engine_config.scheduler.chunked_prefill_size,
             NonZeroUsize::new(512)
+        );
+        assert_eq!(
+            main.launch.engine_config.scheduler.lease,
+            Some(std::time::Duration::from_secs(19))
+        );
+        assert_eq!(
+            main.launch.engine_config.kv_cache.prefetch_timeout_base,
+            Some(std::time::Duration::from_millis(250))
         );
         assert_eq!(
             sanitizer.launch_config().scheduler.chunked_prefill_size,

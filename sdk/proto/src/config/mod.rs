@@ -27,7 +27,7 @@ pub use device::{
 #[cfg(test)]
 pub(crate) use engine::sample_engine;
 pub use engine::{
-    BuildPart, DEFAULT_BALANCE_ABS_THRESHOLD, DEFAULT_BALANCE_REL_THRESHOLD, DEFAULT_MAX_BATCH,
+    DEFAULT_BALANCE_ABS_THRESHOLD, DEFAULT_BALANCE_REL_THRESHOLD, DEFAULT_MAX_BATCH,
     DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS, DEFAULT_SCHEDULE_FUEL,
     Describing, Description, EngineArgs, EngineConfig, Layout, ModelConfig, ParallelConfig,
     PolicyState, SchedulerConfig, Sockets, Tuning, World, budget_effect, fraction_effect,

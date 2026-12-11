@@ -88,7 +88,7 @@ pub(crate) enum LeaderRequest {
 /// its generation's graphs are captured with, the root package's module among them.
 pub(crate) fn target_digest(target: &Epoch) -> String {
     let engine = &target.engine;
-    trace::digest_of(&(engine.build_part().identity(), engine.graph_options()))
+    trace::digest_of(&(engine.build_identity(), engine.graph_options()))
 }
 
 /// One event of a wake as the model's `advance` input states it.

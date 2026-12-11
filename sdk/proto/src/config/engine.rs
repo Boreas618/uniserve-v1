@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::device::{
-    BuilderConfig, CudaGraphConfig, DeviceConfig, DeviceKind, GraphOptions, MoeConfig, Package,
+    BuilderConfig, CudaGraphConfig, DeviceConfig, GraphOptions, MoeConfig, Package,
     SanitizerConfig, WorkerConfig,
 };
 use super::media::{MediaConfig, VideoConfig};
@@ -85,22 +85,13 @@ pub fn worker_groups_effect(
     }
 }
 
-/// How a change of [`ParallelConfig`] takes effect: `Step` when only worker-group queue depths or
-/// lowered per-group GPU shares changed, and `Epoch` otherwise.
-fn parallel_effect(
-    previous: Option<&ParallelConfig>,
-    next: &ParallelConfig,
+/// Adapts `Option<&Vec<WorkerGroupConfig>>` from `#[derive(Reload)]` on [`ParallelConfig`] to
+/// [`worker_groups_effect`].
+fn parallel_worker_groups_effect(
+    previous: Option<&Vec<WorkerGroupConfig>>,
+    next: &[WorkerGroupConfig],
 ) -> crate::reload::Effect {
-    let Some(previous) = previous else {
-        return crate::reload::Effect::Epoch;
-    };
-    if previous.tensor_parallel_size != next.tensor_parallel_size
-        || previous.data_parallel_size != next.data_parallel_size
-        || previous.engine_host != next.engine_host
-    {
-        return crate::reload::Effect::Epoch;
-    }
-    worker_groups_effect(Some(&previous.worker_groups), &next.worker_groups)
+    worker_groups_effect(previous.map(Vec::as_slice), next)
 }
 
 /// Default maximum calls selected by one generation scheduling pass.
@@ -282,25 +273,46 @@ impl SchedulerConfig {
     /// chunk it states (the policy package's own when it states none), the drafter's tokens, the
     /// KV cache's copy timeouts and the workers' report period.
     pub fn of(engine: &EngineConfig, max_batch: usize, max_num_batched_tokens: usize) -> Self {
-        Self {
-            max_queued_requests: engine.scheduler.max_queued_requests,
-            chunked_prefill_size: engine.scheduler.chunked_prefill_size,
+        let mut config = Self {
             max_batch: positive(max_batch),
             max_num_batched_tokens,
             max_running_requests: engine.max_running_requests.get(),
             draft_tokens: engine.speculative.num_draft_tokens as usize,
-            schedule_fuel: engine.scheduler.schedule_fuel,
-            starvation_timeout: engine.scheduler.starvation_timeout,
-            prefetch_min_tokens: engine.scheduler.prefetch_min_tokens,
-            balance_abs_threshold: engine.scheduler.balance_abs_threshold,
-            balance_rel_threshold: engine.scheduler.balance_rel_threshold,
             block_tokens: engine.kv_cache.block_tokens(),
-            prefetch_timeout_base: engine.kv_cache.prefetch_timeout_base,
-            prefetch_timeout_per_ki_token: engine.kv_cache.prefetch_timeout_per_ki_token,
-            report_period: engine.worker.report_period,
-            lease: engine.kv_cache.lease,
-            storage: engine.scheduler.storage.clone(),
-        }
+            ..engine.scheduler.clone()
+        };
+        config.prefetch_timeout_base = engine.kv_cache.prefetch_timeout_base;
+        config.prefetch_timeout_per_ki_token = engine.kv_cache.prefetch_timeout_per_ki_token;
+        config.report_period = engine.worker.report_period;
+        config.lease = engine.kv_cache.lease;
+        config
+    }
+
+    /// Replaces the non-budget step-level policy fields read directly from [`SchedulerConfig`]
+    /// (`schedule_fuel`, `starvation_timeout`, `prefetch_min_tokens`, `balance_abs_threshold`,
+    /// `balance_rel_threshold`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token`,
+    /// `report_period`, `lease`) from `tuning`, preserving resolved epoch/generation limits and
+    /// bucket-clamped batch ceilings.
+    pub fn apply_step_policies(&mut self, tuning: &Tuning) {
+        self.schedule_fuel = tuning.schedule_fuel;
+        self.starvation_timeout = tuning.starvation_timeout;
+        self.prefetch_min_tokens = tuning.prefetch_min_tokens;
+        self.balance_abs_threshold = tuning.balance_abs_threshold;
+        self.balance_rel_threshold = tuning.balance_rel_threshold;
+        self.prefetch_timeout_base = tuning.prefetch_timeout_base;
+        self.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
+        self.report_period = tuning.report_period;
+        self.lease = tuning.lease;
+    }
+
+    /// Replaces every step-level field on this scheduler configuration with the values from
+    /// `tuning` (`Tuning`), leaving resolved epoch/generation fields (`max_num_batched_tokens`,
+    /// `max_running_requests`, `draft_tokens`, `block_tokens`, `storage`) untouched.
+    pub fn apply_tuning(&mut self, tuning: &Tuning) {
+        self.chunked_prefill_size = tuning.chunked_prefill_size;
+        self.max_batch = tuning.max_batch;
+        self.max_queued_requests = tuning.max_queued_requests;
+        self.apply_step_policies(tuning);
     }
 }
 
@@ -360,17 +372,21 @@ impl ModelConfig {
 }
 
 /// How an epoch's ranks divide the model and the requests.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
 pub struct ParallelConfig {
     /// Tensor-parallel workers of each scheduler's group when no deployment file is given.
+    #[reload(epoch)]
     pub tensor_parallel_size: NonZeroUsize,
     /// Schedulers, each with its own KV cache and worker groups.
+    #[reload(epoch)]
     pub data_parallel_size: NonZeroUsize,
     /// The host whose engine processes serve requests, where a rank without a host runs.
+    #[reload(epoch)]
     pub engine_host: String,
     /// The worker groups: the deployment file's, placed on their hosts, or the command line's
     /// shorthand ([`WorkerGroupConfig::shorthand`]).
+    #[reload(by = parallel_worker_groups_effect)]
     pub worker_groups: Vec<WorkerGroupConfig>,
 }
 
@@ -378,9 +394,8 @@ pub struct ParallelConfig {
 ///
 /// The leader daemon resolves it once from the serving options and hands the same value to every
 /// engine process of the epoch. [`crate::reload::Reload`] is the single authoritative
-/// classification of how each field change takes effect ([`EngineConfig::requires_epoch`]);
-/// [`EngineConfig::build_part`] hashes the fields that can build a new epoch into a deterministic
-/// build identity ([`BuildPart::identity`]).
+/// classification of how each field change takes effect ([`EngineConfig::requires_epoch`],
+/// [`EngineConfig::build_identity`], and [`EngineConfig::take_generation`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
@@ -396,7 +411,7 @@ pub struct EngineConfig {
     #[reload(epoch)]
     pub model: ModelConfig,
     /// The ranks' division of the model and the requests.
-    #[reload(by = parallel_effect)]
+    #[reload(fields)]
     pub parallel: ParallelConfig,
     /// Concurrently running requests: the request slots every rank holds, or the fewer its share
     /// of its GPU holds.
@@ -515,148 +530,77 @@ impl EngineConfig {
             .has(crate::reload::Effect::Epoch)
     }
 
-    /// The part of this configuration that can build an epoch ([`BuildPart`]), hashed into a
-    /// target's build identity ([`BuildPart::identity`]).
+    /// Deterministic SHA-256 identity of every option of `self` whose [`crate::reload::Reload`]
+    /// declaration can build a new epoch (`previous == None` yields [`crate::reload::Effect::Epoch`]).
     ///
-    /// Every field of [`EngineConfig`] whose [`crate::reload::Reload`] classification can yield
-    /// [`crate::reload::Effect::Epoch`] is included here, and the destructuring is exhaustive so
-    /// adding a field forces classification. To decide whether a transition from one
-    /// [`EngineConfig`] to another requires a new epoch (respecting directional switches such as
-    /// `kv_cache.prefix_caching`, `kv_cache.host_tier`, and `mem_fraction_static`), call
-    /// [`Self::requires_epoch`].
-    pub fn build_part(&self) -> BuildPart<'_> {
-        let Self {
-            executable,
-            model,
-            parallel,
-            max_running_requests,
+    /// Derived directly from the single `#[reload(...)]` attributes on [`EngineConfig`] and its
+    /// sub-configurations, so adding or reclassifying a field updates both
+    /// [`Self::requires_epoch`] and `build_identity` together.
+    pub fn build_identity(&self) -> String {
+        crate::reload::epoch_identity(self)
+    }
+
+    /// Replaces every live step-tuned field on `self` with `tuning` as one whole snapshot.
+    ///
+    /// Exhaustively destructures [`Tuning`] so adding a step-tuned field forces updating this
+    /// method at compile time.
+    pub fn apply_tuning(&mut self, tuning: &Tuning) {
+        let Tuning {
+            revision: _,
+            chunked_prefill_size: _,
+            max_batch: _,
             max_num_batched_tokens,
-            max_logprobs: _,
-            device,
-            scheduler: _,
-            media: _,
-            mem_fraction_static,
-            load,
-            kv_cache,
-            moe,
-            cuda_graph: _,
-            builder,
-            worker,
-            sanitizer: _,
-            speculative,
-            video,
-            processor_options,
-            chat,
-            profiling,
-            kv_events: _,
-            // The deployment's root crate and the built-in packages: a generation captures its
-            // graphs with the model and kernels their modules register.
-            package: _,
-            builtins: _,
-        } = self;
-        let MoeConfig {
-            expert_parallel,
-            beside_rows,
-            expert_order: _,
-        } = moe;
-        let WorkerConfig {
-            watchdog_timeout: _,
-            join_timeout: _,
-            standby,
-            standby_storage,
-            report_period: _,
-            copy_budget: _,
-            host_threads,
-            host_queue_depth,
-            device_check,
-        } = worker;
-        let KvCacheConfig {
-            arena_bytes,
-            block_size,
-            dtype,
-            dtypes,
+            max_queued_requests: _,
+            queue_depths,
             prefix_caching,
             host_tier,
-            host_ratio,
-            host_gib,
-            mooncake,
-            boundary_interval: _,
-            prefetch_timeout_base: _,
-            prefetch_timeout_per_ki_token: _,
-            lease: _,
-            write_protection,
-            checkpoint_interval: _,
-        } = kv_cache;
-        let DeviceConfig {
-            device,
-            devices,
-            worker_hosts,
-            queue_depth: _,
-        } = device;
-        let SpeculativeConfig {
-            num_draft_tokens: _,
-            rejection_sample_method: _,
-            draft_sample_method: _,
-            synthetic_acceptance_length: _,
-            // The drafter's checkpoint: a generation loads the model again with its weights.
-            model: _,
-            model_dir: _,
-        } = speculative;
-        let ProfilingConfig {
-            nvtx_ranges: _,
-            kernel_records: _,
-            span_window: _,
-            counters,
-        } = profiling;
-        BuildPart {
-            executable,
-            model,
-            parallel,
-            max_running_requests: *max_running_requests,
-            max_num_batched_tokens: *max_num_batched_tokens,
-            device: *device,
-            devices,
-            worker_hosts,
-            mem_fraction_static: *mem_fraction_static,
-            load,
-            kv_cache: KvCacheBuildPart {
-                arena_bytes: *arena_bytes,
-                block_size: *block_size,
-                dtype: *dtype,
-                dtypes,
-                prefix_caching: *prefix_caching,
-                host_tier: *host_tier,
-                host_ratio: *host_ratio,
-                host_gib: *host_gib,
-                mooncake: mooncake.as_ref(),
-                write_protection: *write_protection,
-            },
-            builder,
-            expert_parallel: *expert_parallel,
-            beside_rows: *beside_rows,
-            standby: *standby,
-            standby_storage: *standby_storage,
-            host_threads: *host_threads,
-            host_queue_depth: *host_queue_depth,
-            video,
-            processor_options,
-            chat,
-            counters: *counters,
-            device_check: *device_check,
+            copy_budget,
+            report_period,
+            watchdog_timeout,
+            sanitizer,
+            nvtx_ranges,
+            kernel_records,
+            kv_events,
+            starvation_timeout: _,
+            prefetch_min_tokens: _,
+            balance_abs_threshold: _,
+            balance_rel_threshold: _,
+            schedule_fuel: _,
+            prefetch_timeout_base,
+            prefetch_timeout_per_ki_token,
+            lease,
+            boundary_interval,
+            checkpoint_interval,
+        } = tuning;
+        self.max_num_batched_tokens = *max_num_batched_tokens;
+        self.scheduler.apply_tuning(tuning);
+        self.kv_cache.prefix_caching = *prefix_caching;
+        self.kv_cache.host_tier = *host_tier;
+        self.kv_cache.boundary_interval = *boundary_interval;
+        self.kv_cache.checkpoint_interval = *checkpoint_interval;
+        self.kv_cache.prefetch_timeout_base = *prefetch_timeout_base;
+        self.kv_cache.prefetch_timeout_per_ki_token = *prefetch_timeout_per_ki_token;
+        self.kv_cache.lease = *lease;
+        self.worker.watchdog_timeout = *watchdog_timeout;
+        self.worker.report_period = *report_period;
+        self.worker.copy_budget = *copy_budget;
+        self.sanitizer = *sanitizer;
+        self.profiling.nvtx_ranges = *nvtx_ranges;
+        self.profiling.kernel_records.clone_from(kernel_records);
+        self.kv_events.clone_from(kv_events);
+        for group in &mut self.parallel.worker_groups {
+            if let Some(depth) = queue_depths.get(group.id.0.as_str()) {
+                group.queue_depth = depth.get();
+            }
         }
     }
 
-    /// Takes from `target` the values a kernel generation moves the serving engines to (the graph
-    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts, acceptance rule and
-    /// drafter,
-    /// `package` and `builtins`): what a relaunch and a standby start from once the generation
-    /// committed.
+    /// Takes from `target` every option whose [`crate::reload::Reload`] effect is
+    /// [`crate::reload::Effect::Generation`] (the graph options: buckets, `max_logprobs`,
+    /// `speculative_config`, `package`, and `builtins`): what a relaunch and a standby start from
+    /// once the generation committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
-        self.cuda_graph.clone_from(&target.cuda_graph);
-        self.max_logprobs = target.max_logprobs;
-        self.speculative.clone_from(&target.speculative);
-        self.package.clone_from(&target.package);
-        self.builtins.clone_from(&target.builtins);
+        crate::reload::Reload::take(self, target, crate::reload::Effect::Generation);
     }
 
     /// The options this configuration's kernel generations capture the CUDA graphs for
@@ -688,139 +632,6 @@ impl EngineConfig {
     }
 }
 
-/// The subset of [`KvCacheConfig`] that shapes an epoch's KV memory layout or storage allocation.
-/// Step-level KV scheduling policies (`boundary_interval`,
-/// `prefetch_timeout_*`, `lease`) are excluded so changing them leaves [`BuildPart::identity`]
-/// unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct KvCacheBuildPart<'a> {
-    pub arena_bytes: Option<NonZeroU64>,
-    pub block_size: Option<NonZeroU32>,
-    pub dtype: Option<PrefixCacheDtype>,
-    /// Empty unless stated, and then not serialized, so a deployment that states no kind keeps
-    /// the identity it had before the option existed.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub dtypes: &'a BTreeMap<ContextKind, PrefixCacheDtype>,
-    pub prefix_caching: bool,
-    pub host_tier: bool,
-    pub host_ratio: f64,
-    pub host_gib: Option<NonZeroU64>,
-    pub mooncake: Option<&'a storage::connector::Settings>,
-    pub write_protection: WriteProtection,
-}
-
-/// The part of an [`EngineConfig`] that makes an epoch's build ([`EngineConfig::build_part`]),
-/// every field of it entering the build's identity ([`BuildPart::identity`]).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BuildPart<'a> {
-    pub executable: &'a str,
-    pub model: &'a ModelConfig,
-    pub parallel: &'a ParallelConfig,
-    pub max_running_requests: NonZeroUsize,
-    /// The token budget, which bounds the prefill tiers the ranks capture.
-    pub max_num_batched_tokens: Option<NonZeroUsize>,
-    pub device: DeviceKind,
-    pub devices: &'a [u32],
-    pub worker_hosts: &'a [String],
-    pub mem_fraction_static: f64,
-    pub load: &'a LoadConfig,
-    pub kv_cache: KvCacheBuildPart<'a>,
-    /// The builder cache's roots and job bounds, which an engine process reads at its start.
-    pub builder: &'a BuilderConfig,
-    pub expert_parallel: bool,
-    /// The expert union's middle capture class, which the captured graphs are shaped for.
-    pub beside_rows: NonZeroU32,
-    pub standby: bool,
-    pub standby_storage: StandbyStorage,
-    pub host_threads: Option<NonZeroUsize>,
-    pub host_queue_depth: NonZeroUsize,
-    pub video: &'a VideoConfig,
-    pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
-    pub chat: &'a hlse::processor::ChatOptions,
-    /// Whether the engine processes subscribe to CUPTI for their counters
-    /// (`profiling_config.counters`), which a process does only at its start. Serialized only
-    /// when off, so a deployment that keeps the default keeps the identity it had before the
-    /// option existed.
-    #[serde(skip_serializing_if = "is_on")]
-    pub counters: bool,
-    /// Whether the engine processes check their device interface (`worker_config.device_check`),
-    /// which a process starts only before its first device operation. Serialized only when on,
-    /// so a deployment that keeps the default keeps the identity it had before the option existed.
-    #[serde(skip_serializing_if = "is_off")]
-    pub device_check: bool,
-}
-
-/// Whether a switch is on: the default of [`BuildPart::counters`], which its identity omits.
-fn is_on(switch: &bool) -> bool {
-    *switch
-}
-
-/// Whether a switch is off: the default of [`BuildPart::device_check`], which its identity omits.
-fn is_off(switch: &bool) -> bool {
-    !*switch
-}
-
-/// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
-/// independent of `serde_json`'s `preserve_order` or `HashMap` iteration order, and returns the
-/// lowercase hexadecimal SHA-256 digest.
-#[expect(
-    clippy::expect_used,
-    reason = "a configuration is plain data with string keys, which canonical JSON always encodes"
-)]
-fn canonical_sha256(value: &impl Serialize) -> String {
-    fn write_value(value: &serde_json::Value, out: &mut Vec<u8>) {
-        match value {
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_) => {
-                serde_json::to_writer(&mut *out, value).expect("scalar JSON value encodes");
-            }
-            serde_json::Value::Array(items) => {
-                out.push(b'[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(b',');
-                    }
-                    write_value(item, out);
-                }
-                out.push(b']');
-            }
-            serde_json::Value::Object(map) => {
-                // Sort object keys lexicographically so hash identity never depends on map
-                // insertion or hash-table iteration order.
-                let mut entries: Vec<(&str, &serde_json::Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(k, _)| *k);
-                out.push(b'{');
-                for (index, (key, val)) in entries.into_iter().enumerate() {
-                    if index > 0 {
-                        out.push(b',');
-                    }
-                    serde_json::to_writer(&mut *out, key).expect("JSON object key encodes");
-                    out.push(b':');
-                    write_value(val, out);
-                }
-                out.push(b'}');
-            }
-        }
-    }
-
-    let json = serde_json::to_value(value).expect("a configuration serializes");
-    let mut bytes = Vec::new();
-    write_value(&json, &mut bytes);
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-impl BuildPart<'_> {
-    /// The build's identity: the SHA-256 digest of the canonical JSON encoding of the build part,
-    /// in lowercase hexadecimal.
-    pub fn identity(&self) -> String {
-        canonical_sha256(self)
-    }
-}
-
 /// What lays an epoch's device memory out: the
 /// parallel configuration, whose worker groups state the devices and the hosts; the request slots;
 /// and the KV cache's block size and element type. The graph buckets are not part of it: a kernel
@@ -848,7 +659,7 @@ impl Layout {
     /// The layout's identity: the SHA-256 digest of the canonical JSON encoding of the layout,
     /// in lowercase hexadecimal.
     pub fn identity(&self) -> String {
-        canonical_sha256(self)
+        crate::reload::canonical_sha256(self)
     }
 }
 
@@ -1199,51 +1010,68 @@ impl Tuning {
     pub fn command(&self, id: u64) -> crate::request::wire::Tune {
         let count = |value: NonZeroUsize| u64::try_from(value.get()).unwrap_or(u64::MAX);
         let millis = |value: Duration| u64::try_from(value.as_millis()).unwrap_or(u64::MAX);
+        let Self {
+            revision,
+            chunked_prefill_size,
+            max_batch,
+            max_num_batched_tokens,
+            max_queued_requests,
+            queue_depths,
+            prefix_caching,
+            host_tier,
+            copy_budget,
+            report_period,
+            watchdog_timeout,
+            sanitizer,
+            nvtx_ranges,
+            kernel_records,
+            kv_events,
+            starvation_timeout,
+            prefetch_min_tokens,
+            balance_abs_threshold,
+            balance_rel_threshold,
+            schedule_fuel,
+            prefetch_timeout_base,
+            prefetch_timeout_per_ki_token,
+            lease,
+            boundary_interval,
+            checkpoint_interval,
+        } = self;
         crate::request::wire::Tune {
             id,
-            revision: self.revision,
-            chunked_prefill_size: self.chunked_prefill_size.map(count),
-            max_batch: count(self.max_batch),
-            max_num_batched_tokens: self.max_num_batched_tokens.map(count),
-            max_queued_requests: self.max_queued_requests.map(count),
-            queue_depths: self
-                .queue_depths
+            revision: *revision,
+            chunked_prefill_size: chunked_prefill_size.map(count),
+            max_batch: count(*max_batch),
+            max_num_batched_tokens: max_num_batched_tokens.map(count),
+            max_queued_requests: max_queued_requests.map(count),
+            queue_depths: queue_depths
                 .iter()
                 .map(|(group, depth)| (group.clone(), count(*depth)))
                 .collect(),
-            prefix_caching: self.prefix_caching,
-            host_tier: self.host_tier,
-            copy_budget: self.copy_budget.unwrap_or(0),
-            report_period_ms: self.report_period.map(millis),
-            watchdog_timeout_ms: self.watchdog_timeout.map(millis),
-            sanitizer: Some(crate::request::wire::SanitizerConfig {
-                enabled: self.sanitizer.enabled,
-                timeout_ms: millis(self.sanitizer.timeout),
-                memory_limit: self.sanitizer.memory_limit,
-                replay_tokens: count(self.sanitizer.replay_tokens),
-                tolerance: self.sanitizer.tolerance,
-            }),
-            nvtx_ranges: self.nvtx_ranges,
-            kernel_records: self
-                .kernel_records
+            prefix_caching: *prefix_caching,
+            host_tier: *host_tier,
+            copy_budget: copy_budget.unwrap_or(0),
+            report_period_ms: report_period.map(millis),
+            watchdog_timeout_ms: watchdog_timeout.map(millis),
+            sanitizer: Some(sanitizer.to_wire()),
+            nvtx_ranges: *nvtx_ranges,
+            kernel_records: kernel_records
                 .as_ref()
                 .map(|directory| directory.to_string_lossy().into_owned()),
-            kv_events_endpoint: self.kv_events.endpoint.clone(),
-            kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
-            kv_events_topic: self.kv_events.topic.clone(),
-            kv_events_buffer_steps: count(self.kv_events.buffer_steps),
-            starvation_timeout_ms: self.starvation_timeout.map(millis),
-            prefetch_min_tokens: self.prefetch_min_tokens,
-            balance_abs_threshold: Some(
-                u32::try_from(self.balance_abs_threshold).unwrap_or(u32::MAX),
-            ),
-            balance_rel_threshold: Some(self.balance_rel_threshold),
-            schedule_fuel: Some(self.schedule_fuel.get()),
-            prefetch_timeout_base_ms: self.prefetch_timeout_base.map(millis),
-            prefetch_timeout_per_ki_token_ms: self.prefetch_timeout_per_ki_token.map(millis),
-            lease_ms: self.lease.map(millis),
-            boundary_interval: Some(self.boundary_interval.get()),
-            checkpoint_interval: Some(self.checkpoint_interval.get()),
+            kv_events_endpoint: kv_events.endpoint.clone(),
+            kv_events_replay_endpoint: kv_events.replay_endpoint.clone(),
+            kv_events_topic: kv_events.topic.clone(),
+            kv_events_buffer_steps: count(kv_events.buffer_steps),
+            starvation_timeout_ms: starvation_timeout.map(millis),
+            prefetch_min_tokens: *prefetch_min_tokens,
+            balance_abs_threshold: Some(u32::try_from(*balance_abs_threshold).unwrap_or(u32::MAX)),
+            balance_rel_threshold: Some(*balance_rel_threshold),
+            schedule_fuel: Some(schedule_fuel.get()),
+            prefetch_timeout_base_ms: prefetch_timeout_base.map(millis),
+            prefetch_timeout_per_ki_token_ms: prefetch_timeout_per_ki_token.map(millis),
+            lease_ms: lease.map(millis),
+            boundary_interval: Some(boundary_interval.get()),
+            checkpoint_interval: Some(checkpoint_interval.get()),
         }
     }
 
@@ -1289,17 +1117,7 @@ impl Tuning {
             report_period: command.report_period_ms.map(Duration::from_millis),
             watchdog_timeout: command.watchdog_timeout_ms.map(Duration::from_millis),
             sanitizer: match command.sanitizer.as_ref() {
-                Some(sanitizer) => {
-                    let config = SanitizerConfig {
-                        enabled: sanitizer.enabled,
-                        timeout: Duration::from_millis(sanitizer.timeout_ms),
-                        memory_limit: sanitizer.memory_limit,
-                        replay_tokens: count(sanitizer.replay_tokens)?,
-                        tolerance: sanitizer.tolerance,
-                    };
-                    config.validate().ok()?;
-                    config
-                }
+                Some(sanitizer) => SanitizerConfig::from_wire(sanitizer)?,
                 None => SanitizerConfig::default(),
             },
             nvtx_ranges: command.nvtx_ranges,
@@ -1397,7 +1215,10 @@ mod tests {
             serde_json::to_vec(&second).unwrap(),
             "serde_json preserve_order retains insertion order"
         );
-        assert_eq!(canonical_sha256(&first), canonical_sha256(&second));
+        assert_eq!(
+            crate::reload::canonical_sha256(&first),
+            crate::reload::canonical_sha256(&second)
+        );
     }
 
     #[test]
@@ -1419,7 +1240,7 @@ mod tests {
         assert!(lower_mem.requires_epoch(&base));
 
         // Worker group queue depth, schedule_fuel, and KV scheduling policies
-        // are all Step values and leave BuildPart unchanged.
+        // are all Step values and leave build_identity unchanged.
         let mut deeper = base.clone();
         deeper.parallel.worker_groups[0].queue_depth = 4;
         assert!(!base.requires_epoch(&deeper));
@@ -1434,10 +1255,7 @@ mod tests {
         step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
         step_policies.kv_cache.checkpoint_interval = NonZeroU32::new(128).unwrap();
         assert!(!base.requires_epoch(&step_policies));
-        assert_eq!(
-            base.build_part().identity(),
-            step_policies.build_part().identity()
-        );
+        assert_eq!(base.build_identity(), step_policies.build_identity());
         let step_changes = crate::reload::changes(Some(&base), &step_policies);
         assert_eq!(
             crate::reload::Effects::of(&step_changes).heaviest(),
@@ -1445,29 +1263,118 @@ mod tests {
         );
 
         // Epoch-shaping fields (e.g. standby, write_protection) still require an epoch and change
-        // BuildPart.
+        // build_identity.
         let mut standby = base.clone();
         standby.worker.standby = true;
         assert!(base.requires_epoch(&standby));
-        assert_ne!(
-            base.build_part().identity(),
-            standby.build_part().identity()
-        );
+        assert_ne!(base.build_identity(), standby.build_identity());
 
         let mut off_wp = base.clone();
         off_wp.kv_cache.write_protection = WriteProtection::Off;
         assert!(base.requires_epoch(&off_wp));
-        assert_ne!(base.build_part().identity(), off_wp.build_part().identity());
+        assert_ne!(base.build_identity(), off_wp.build_identity());
         assert_ne!(base.layout().identity(), off_wp.layout().identity());
 
-        // Generation options do not require an epoch and leave BuildPart unchanged.
+        // Generation options do not require an epoch and leave build_identity unchanged.
         let mut generation = base.clone();
         generation.max_logprobs = 5;
         assert!(!base.requires_epoch(&generation));
-        assert_eq!(
-            base.build_part().identity(),
-            generation.build_part().identity()
+        assert_eq!(base.build_identity(), generation.build_identity());
+    }
+
+    #[test]
+    fn tuning_wire_roundtrip_and_apply_tuning_replace_every_step_field() {
+        let base = sample_engine();
+        let mut target = base.clone();
+        target.max_num_batched_tokens = NonZeroUsize::new(2048);
+        target.scheduler.chunked_prefill_size = NonZeroUsize::new(512);
+        target.scheduler.max_batch = positive(32);
+        target.scheduler.max_queued_requests = NonZeroUsize::new(64);
+        target.scheduler.schedule_fuel = NonZeroU64::new(42_000_000).unwrap();
+        target.scheduler.starvation_timeout = Some(Duration::from_secs(11));
+        target.scheduler.prefetch_min_tokens = Some(256);
+        target.scheduler.balance_abs_threshold = 48;
+        target.scheduler.balance_rel_threshold = 2.5;
+        target.parallel.worker_groups[0].queue_depth = 6;
+        target.kv_cache.prefix_caching = false;
+        target.kv_cache.host_tier = false;
+        target.kv_cache.boundary_interval = NonZeroU32::new(16).unwrap();
+        target.kv_cache.checkpoint_interval = NonZeroU32::new(128).unwrap();
+        target.kv_cache.prefetch_timeout_base = Some(Duration::from_millis(300));
+        target.kv_cache.prefetch_timeout_per_ki_token = Some(Duration::from_millis(75));
+        target.kv_cache.lease = Some(Duration::from_secs(20));
+        target.worker.copy_budget = Some(16 << 20);
+        target.worker.report_period = Some(Duration::from_millis(500));
+        target.worker.watchdog_timeout = Some(Duration::from_secs(45));
+        target.sanitizer = SanitizerConfig {
+            enabled: false,
+            timeout: Duration::from_secs(90),
+            memory_limit: 1 << 30,
+            replay_tokens: positive(2048),
+            tolerance: 3.25,
+        };
+        target.profiling.nvtx_ranges = true;
+        target.profiling.kernel_records = Some(std::path::PathBuf::from("/tmp/records"));
+        target.kv_events = KvEventsConfig {
+            endpoint: Some("tcp://127.0.0.1:5557".to_owned()),
+            replay_endpoint: Some("tcp://127.0.0.1:5558".to_owned()),
+            topic: "kv.events".to_owned(),
+            buffer_steps: positive(64),
+        };
+        // Keep `target.scheduler` resolved copies aligned with `kv_cache` / `worker`.
+        target.scheduler.prefetch_timeout_base = target.kv_cache.prefetch_timeout_base;
+        target.scheduler.prefetch_timeout_per_ki_token =
+            target.kv_cache.prefetch_timeout_per_ki_token;
+        target.scheduler.report_period = target.worker.report_period;
+        target.scheduler.lease = target.kv_cache.lease;
+
+        let forward_changes = crate::reload::changes(Some(&base), &target);
+        assert!(
+            forward_changes
+                .iter()
+                .all(|change| change.effect == crate::reload::Effect::Step),
+            "every mutated field must be a Step change: {forward_changes:?}"
         );
+
+        let tuning = Tuning::of(&target, 9);
+        let wire = tuning.command(42);
+        let decoded = Tuning::of_command(&wire).expect("valid Tune wire command decodes");
+        assert_eq!(decoded, tuning);
+
+        let mut applied = base.clone();
+        applied.apply_tuning(&decoded);
+        assert_eq!(
+            crate::reload::changes(Some(&applied), &target),
+            Vec::new(),
+            "apply_tuning must converge every step-tuned EngineConfig field"
+        );
+        assert_eq!(applied, target);
+
+        // Guard against adding a new `#[reload(step)]` field to `EngineConfig` without either
+        // covering it in `Tuning` or explicitly classifying it as non-`Tune` (process-start or
+        // daemon-only).
+        let un_tuned_step_paths: std::collections::BTreeSet<&str> = [
+            "device.queue_depth",
+            "worker.join_timeout",
+            "profiling.span_window",
+        ]
+        .into_iter()
+        .collect();
+        let mutated_paths: std::collections::BTreeSet<&str> = forward_changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        for change in crate::reload::changes(None, &base) {
+            if change.effect == crate::reload::Effect::Step
+                && !un_tuned_step_paths.contains(change.path.as_str())
+            {
+                assert!(
+                    mutated_paths.contains(change.path.as_str()),
+                    "step field `{}` is not covered by Tuning round-trip test",
+                    change.path
+                );
+            }
+        }
     }
 
     #[test]

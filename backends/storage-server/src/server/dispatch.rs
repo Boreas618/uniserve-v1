@@ -722,9 +722,7 @@ impl Server {
             }
             Request::Publish { epochs } => {
                 let (handling, newly) = self.publish_epochs(id, deployment, epochs)?;
-                for published in newly {
-                    self.sessions.commit_update(deployment, published);
-                }
+                self.sessions.commit_updates(deployment, newly);
                 Ok(handling)
             }
             Request::Unclaim {
