@@ -727,7 +727,7 @@ impl Driver {
         self.number += 1;
         let mut record = Vec::new();
         request.encode(RequestId(self.number), &mut record);
-        Input::Request(queue, record)
+        Input::Request(queue, usize::MAX, record)
     }
 
     /// Acts on an input as the buffer pool's thread does, and counts the
@@ -1158,8 +1158,8 @@ impl Driver {
                 }
             }
             Step::Publish => return self.acted(Input::Publish(2)),
-            Step::Close(client) => return self.acted(Input::Close(client)),
-            Step::RollBack => return self.acted(Input::RollBack(2)),
+            Step::Close(client) => return self.acted(Input::Close(client, usize::MAX)),
+            Step::RollBack => return self.acted(Input::RollBack(2, usize::MAX)),
             Step::Deadline => return self.acted(Input::Tick(u64::MAX - 1)),
             Step::Done(task) => return self.acted(Input::Done(self.in_flight(true)[task], 64)),
             Step::Ended(task, ok) => {

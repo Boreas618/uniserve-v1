@@ -500,7 +500,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
     let mut reply = Vec::new();
     answer(second, 64).encode(RequestId(6), &mut reply);
     let queue = (1, 0);
-    let input = crate::buffer_pool::trace::Input::Request(queue, reply);
+    let input = crate::buffer_pool::trace::Input::Request(queue, usize::MAX, reply);
     log::apply(&mut pool, &mut held, &input).unwrap();
     let placed = std::iter::from_fn(|| pool.next_completion()).any(|(_, id, completion)| {
         id == RequestId(5) && matches!(completion, Completion::Place { .. })
@@ -612,7 +612,8 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
 
 /// Taking a switchover snapshot drains any mid-flight bounded maintenance first so `snapshot()`
 /// succeeds cleanly, and while the switchover log records (`watching() == true`), subsequent
-/// maintenance executes synchronously so `log::replay` reaches the exact predecessor image.
+/// maintenance continues executing on the exact same segmented path (`budget = 0` + recorded
+/// `Input::StepMaintenance` slices) so `log::replay` reproduces the exact predecessor image.
 #[test]
 fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
@@ -636,9 +637,11 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
         )
     );
 
-    // While the switchover log is recording, a cold Evict and hot Attach both execute
-    // synchronously; strict hot-before-cold routing executes Attach on `Lane::Hot` before Evict
-    // on `Lane::Cold`, and `log::replay` reproduces the exact predecessor pool image.
+    // While the switchover log is recording, a cold Evict and hot Attach still execute on the
+    // unified segmented path under `Duration::ZERO`: Turn 1 serves hot Attach on `Lane::Hot`,
+    // Turn 2 admits cold Evict with `budget = 0` and steps 1 slice before yielding, subsequent
+    // turns finish via recorded `Input::StepMaintenance` slices, and `log::replay` reproduces the
+    // exact predecessor pool image.
     engine.submit(2, Request::Evict { keys: keys(3, 3) });
     engine.submit(
         3,
@@ -647,12 +650,22 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
             group: GroupId(0),
         },
     );
-    settle(&mut hosted, 25);
-    assert!(!hosted.pool.has_pending_maintenance());
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
     assert_eq!(
         engine.completion_with_lane(),
         (Lane::Hot, (RequestId(3), Completion::Attached { slot: 1 }))
     );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 22);
+    assert!(busy);
+    assert!(
+        hosted.pool.has_pending_maintenance(),
+        "watching cold Evict must remain segmented rather than running synchronously"
+    );
+
+    settle(&mut hosted, 25);
+    assert!(!hosted.pool.has_pending_maintenance());
     assert_eq!(
         engine.completion_with_lane(),
         (
@@ -666,14 +679,15 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
     log::replay(&mut pool, &mut held, &rest).unwrap();
     assert!(
         image(&pool) == image(&hosted.pool),
-        "replayed pool after maintenance differs from predecessor"
+        "replayed pool after segmented maintenance differs from predecessor"
     );
 }
 
 /// Closing a session with cached blocks enqueues maintenance in O(1) (`budget = 0`), drains across
 /// turns under `Duration::ZERO`, serves sibling sessions' `Lane::Hot` online requests immediately
-/// on subsequent turns while hiding closed-region blocks, and runs synchronously under
-/// `watching() == true` so switchover log replay reproduces the exact predecessor image.
+/// on subsequent turns while hiding closed-region blocks, and executes the exact same segmented
+/// drain under `watching() == true` so switchover log replay reproduces the exact predecessor
+/// image.
 #[test]
 fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_replay_identical() {
     let custom_layout = |epoch: u64, kv_name: &str, rows_name: &str, units: u32| -> Open {
@@ -845,8 +859,9 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
     assert!(!hosted.pool.has_pending_maintenance());
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 
-    // Take a snapshot (enters `watching() == true`) and verify closing a session executes
-    // synchronously so `log::replay` reproduces the exact predecessor pool image.
+    // Take a snapshot (enters `watching() == true`) and verify closing a session STILL enqueues
+    // bounded maintenance (`budget = 0`), interleaves sibling online traffic mid-drain, drains
+    // across recorded `StepMaintenance` turns, and replays to the exact predecessor pool image.
     let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
     let watch_blocks = 4u32;
     let (client3, mut engine3) = open_with(
@@ -857,16 +872,68 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
     let (closed3, _) = hosted.close(DEPLOYMENT, client3);
     assert!(closed3);
     assert!(
-        !hosted.pool.has_pending_maintenance(),
-        "watching close must run synchronously for deterministic log replay"
+        hosted.pool.has_pending_maintenance(),
+        "watching close must use the unified segmented drain path"
     );
+
+    // Interleave a hot sibling Attach + Pin (closed keys invisible) + Detach mid-drain while
+    // recording.
+    let closed3_keys = keys(watch_blocks as usize, 0x33);
+    engine2.submit(
+        4,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    engine2.submit(
+        5,
+        Request::Pin {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![closed3_keys[0], closed3_keys[watch_blocks as usize - 1]],
+        },
+    );
+    engine2.submit(
+        6,
+        Request::Detach {
+            owner: OwnerId(2),
+            after: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 80);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert_eq!(
+        engine2.completion(),
+        (RequestId(4), Completion::Attached { slot: 1 })
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 81);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    match engine2.completion() {
+        (RequestId(5), Completion::Pinned { blocks, .. }) => {
+            assert!(
+                blocks.is_empty(),
+                "closed session 3 blocks must remain invisible during watched segmented drain"
+            );
+        }
+        other => panic!("expected empty Pinned completion, got {other:?}"),
+    }
+    let (busy, _) = hosted.turn(DEPLOYMENT, 82);
+    assert!(busy);
+    assert_eq!(engine2.completion(), (RequestId(6), Completion::Done));
+
+    settle(&mut hosted, 90);
+    assert!(!hosted.pool.has_pending_maintenance());
 
     let rest = hosted.close_log(DEPLOYMENT).unwrap();
     let (mut pool, mut held) = log::restore(&snapshot, LIMITS).unwrap();
     log::replay(&mut pool, &mut held, &rest).unwrap();
     assert!(
         image(&pool) == image(&hosted.pool),
-        "replayed pool after synchronous watching close differs from predecessor"
+        "replayed pool after segmented watching close differs from predecessor"
     );
 }
 
@@ -2635,26 +2702,157 @@ fn shrinking_set_target_preserves_fifo_against_subsequent_grow_set_target_and_sn
     assert_eq!(hosted.refused, 0);
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 
-    // Verify watch/log replay still executes SetTarget synchronously and replays identically.
+    // Verify watch/log replay executes shrinking SetTarget on the exact same bounded path,
+    // preserves strict FIFO against a subsequent grow SetTarget, and replays identically.
     let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
-    let sync_shrink_id = next_id;
+    let mut watched_next = next_id;
+    let watched_owner = OwnerId(2);
     engine.submit(
-        sync_shrink_id,
-        Request::SetTarget {
-            arena: 0,
-            bytes: 128,
+        watched_next,
+        Request::Attach {
+            owner: watched_owner,
+            group: GroupId(0),
         },
     );
+    watched_next += 1;
     settle(&mut hosted, 90);
+    assert!(matches!(
+        engine.completion(),
+        (_, Completion::Attached { .. })
+    ));
+    engine.submit(
+        watched_next,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(watched_owner, vec![(0, 7 * 64)])],
+        },
+    );
+    watched_next += 1;
+    settle(&mut hosted, 91);
+    let q = engine.question();
+    engine.submit(
+        watched_next,
+        Request::Reply {
+            question: q,
+            offsets: (1..=7u64).map(|i| Some(i * 64)).collect(),
+            moves: Vec::new(),
+        },
+    );
+    watched_next += 1;
+    settle(&mut hosted, 92);
+    let _ = drain_completions(&mut engine);
+    for (pos, k) in keys(7, 0x66).into_iter().enumerate() {
+        engine.submit(
+            watched_next,
+            Request::Commit {
+                owner: watched_owner,
+                class: 0,
+                at: pos as u32,
+                key: k,
+                tokens: 64,
+                after: vec![(GroupId(0), 2)],
+            },
+        );
+        watched_next += 1;
+    }
+    engine.complete(2);
+    settle(&mut hosted, 93);
+    for (_, (_, comp)) in drain_completions(&mut engine) {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                watched_next,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            watched_next += 1;
+        }
+    }
+    engine.submit(
+        watched_next,
+        Request::Detach {
+            owner: watched_owner,
+            after: Vec::new(),
+        },
+    );
+    watched_next += 1;
+    settle(&mut hosted, 94);
+    for (_, (_, comp)) in drain_completions(&mut engine) {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                watched_next,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            watched_next += 1;
+        }
+    }
+    settle(&mut hosted, 94);
+    let _ = drain_completions(&mut engine);
+
+    let watched_shrink_id = watched_next;
+    watched_next += 1;
+    engine.submit(
+        watched_shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let watched_regrow_id = watched_next;
+    engine.submit(
+        watched_regrow_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 384,
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 95);
+    assert!(busy);
+    assert!(
+        hosted.pool.has_pending_maintenance(),
+        "watching shrinking SetTarget must remain bounded"
+    );
+    let early_watched = drain_completions(&mut engine);
+    assert!(
+        !early_watched
+            .iter()
+            .any(|(_, (_, comp))| matches!(comp, Completion::Resized { .. })),
+        "watched regrow SetTarget must not overtake in-flight bounded shrink: {early_watched:?}"
+    );
+    settle(&mut hosted, 100);
+    let watched_resized: Vec<(RequestId, u64)> = drain_completions(&mut engine)
+        .iter()
+        .filter_map(|(lane, (id, comp))| match comp {
+            Completion::Resized { bytes } => {
+                assert_eq!(*lane, Lane::Hot);
+                Some((*id, *bytes))
+            }
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        engine.completion_with_lane(),
-        (
-            Lane::Hot,
-            (
-                RequestId(sync_shrink_id),
-                Completion::Resized { bytes: 128 }
-            )
-        )
+        watched_resized,
+        vec![
+            (RequestId(watched_shrink_id), 64),
+            (RequestId(watched_regrow_id), 384),
+        ]
     );
     let records = hosted.close_log(DEPLOYMENT).unwrap();
     let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
@@ -2663,9 +2861,9 @@ fn shrinking_set_target_preserves_fifo_against_subsequent_grow_set_target_and_sn
 }
 
 /// Publishing a trial epoch (`Deployment::commit_update`) promotes every trial-committed entry
-/// synchronously even under `maintenance_slice = Duration::ZERO` and `watching() == false`, so a
-/// `Lane::Hot` `Request::Pin` submitted immediately after publish hits on the very first turn
-/// without racing background maintenance slices.
+/// synchronously even under `maintenance_slice = Duration::ZERO`, so a `Lane::Hot` `Request::Pin`
+/// submitted immediately after publish hits on the very first turn without racing background
+/// maintenance slices.
 #[test]
 fn commit_update_publishes_trial_entries_before_next_hot_pin() {
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
@@ -2782,6 +2980,7 @@ fn commit_update_publishes_trial_entries_before_next_hot_pin() {
         "serving epoch must observe trial-committed entry on the very first turn after commit_update"
     );
 }
+
 /// Regression for Defect 4a (same-turn race): when a paged streaming-follow `Request::Import`
 /// completes allocator placement (`Reply`) earlier in a `Deployment::turn()` and its importing
 /// owner is detached (`Request::Detach`) later in the **same** turn, `Deployment::turn()` must
@@ -2949,4 +3148,213 @@ fn same_turn_import_start_and_owner_detach_settles_without_start_import_notice()
     let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
     log::replay(&mut replayed, &mut held, &records).unwrap();
     assert_eq!(image(&replayed), image(&hosted.pool));
+}
+
+/// End-to-end segmented maintenance regression under live `Trace` + switchover `Log`:
+/// cold `Evict` with interleaved hot traffic, bounded shrinking `SetTarget` with deferred grow,
+/// bounded `roll_back` sweep, and a mid-drain `close` flushed by `boundary()` all execute on the
+/// single segmented path, record `Input::StepMaintenance`, replay bit-identically via `log::replay`,
+/// and (under `--features verification`) replay cleanly via `replay::replay` with every completion
+/// matching and `step-maintenance` transitions emitted.
+#[test]
+fn segmented_maintenance_trace_and_log_replay_identical_across_slices_and_boundary() {
+    let trace_dir = tempfile::tempdir().unwrap();
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, Some(trace_dir.path()));
+
+    // Open serving epoch 1 with 16 KV units and populate 8 cached blocks.
+    let layout_e1 = arena_layout(16);
+    let mut engine1 = open_with_layout(&mut hosted, &layout_e1);
+    let mut next_id = populate_unheld_tail_blocks(&mut hosted, &mut engine1, 8);
+
+    // 1) Cold batch Evict spanning multiple turns with interleaved hot Attach/Detach.
+    let evict_id = next_id;
+    next_id += 1;
+    engine1.submit(
+        evict_id,
+        Request::Evict {
+            keys: keys(3, 0x91),
+        },
+    );
+    let attach_id = next_id;
+    next_id += 1;
+    engine1.submit(
+        attach_id,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 100);
+    assert!(busy);
+    assert_eq!(
+        engine1.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(attach_id), Completion::Attached { slot: 1 })
+        )
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 101);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    let detach_id = next_id;
+    next_id += 1;
+    engine1.submit(
+        detach_id,
+        Request::Detach {
+            owner: OwnerId(10),
+            after: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 102);
+    assert!(busy);
+    assert_eq!(
+        engine1.completion_with_lane(),
+        (Lane::Hot, (RequestId(detach_id), Completion::Done))
+    );
+    settle(&mut hosted, 105);
+    assert_eq!(
+        engine1.completion_with_lane(),
+        (
+            Lane::Cold,
+            (
+                RequestId(evict_id),
+                Completion::Evicted { keys: Vec::new() }
+            )
+        )
+    );
+
+    // 2) Start switchover snapshot + log while Trace is also active.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    // 3) Bounded shrinking SetTarget + deferred regrow SetTarget under both Trace and Log.
+    let shrink_id = next_id;
+    next_id += 1;
+    engine1.submit(
+        shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let regrow_id = next_id;
+    engine1.submit(
+        regrow_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 512,
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 110);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    settle(&mut hosted, 120);
+    let resized: Vec<(RequestId, u64)> = drain_completions(&mut engine1)
+        .iter()
+        .filter_map(|(lane, (id, comp))| match comp {
+            Completion::Resized { bytes } => {
+                assert_eq!(*lane, Lane::Hot);
+                Some((*id, *bytes))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resized,
+        vec![(RequestId(shrink_id), 64), (RequestId(regrow_id), 512)]
+    );
+
+    // Take an intermediate log batch mid-session.
+    let batch = hosted.take_log();
+    assert!(!batch.is_empty());
+
+    // 4) Open a trial epoch 2 sharing its own KV region, populate 4 trial blocks, close it
+    // (`budget = 0`) and immediately call `roll_back(2)` (`budget = 0`) so both `CloseRegion` and
+    // `RollBackSweep` are queued; step one turn, then place the handover boundary while
+    // maintenance is actively pending so `boundary()` drains via recorded
+    // `Input::StepMaintenance(usize::MAX)`.
+    let mut layout_e2 = arena_layout(8);
+    layout_e2.epoch = 2;
+    layout_e2.trial = true;
+    layout_e2.regions[0].name = "units-e2".into();
+    layout_e2.regions[0].space = "units-e2".into();
+    layout_e2.regions[1].name = "slots-e2".into();
+    layout_e2.regions[1].space = "slots-e2".into();
+    let (client2, opened2, descriptors2) = hosted.open(DEPLOYMENT, &layout_e2).unwrap();
+    let mut descriptors2 = descriptors2.into_iter();
+    let pair2 = QueuePair::open(QueueDescriptors::take(&mut descriptors2).unwrap(), true).unwrap();
+    let mut engine2 = Engine {
+        pair: pair2,
+        completed: opened2.registers[0].completed[0] as usize,
+    };
+    let _ = populate_unheld_tail_blocks(&mut hosted, &mut engine2, 4);
+
+    // Close trial session 2 (`budget = 0`), then roll back trial epoch 2 (`budget = 0`), step one
+    // bounded maintenance slice, and place the handover boundary mid-drain.
+    let (closed, _) = hosted.close(DEPLOYMENT, client2);
+    assert!(closed);
+    assert!(hosted.pool.has_pending_maintenance());
+    hosted.roll_back(DEPLOYMENT, 2);
+    assert!(hosted.pool.has_pending_maintenance());
+    let (busy, _) = hosted.turn(DEPLOYMENT, 130);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+
+    let mut fds = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut fds).unwrap();
+    assert!(
+        !hosted.pool.has_pending_maintenance(),
+        "boundary must drain queued maintenance via recorded StepMaintenance"
+    );
+
+    // Verify switchover log replay reproduces the exact predecessor pool image.
+    let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut replayed, &mut held, &batch).unwrap();
+    log::replay(&mut replayed, &mut held, &boundary.records).unwrap();
+    assert_eq!(
+        image(&replayed),
+        image(&hosted.pool),
+        "log replay after segmented maintenance + boundary drain diverged"
+    );
+
+    // Flush the Trace and verify recorded `Input::StepMaintenance` slices (both bounded and drain).
+    hosted.flush_watch(DEPLOYMENT);
+    let (inputs_path, _) = crate::buffer_pool::trace::files(trace_dir.path(), DEPLOYMENT);
+    let raw = std::fs::read(&inputs_path).unwrap();
+    let mut saw_bounded_step = false;
+    let mut saw_drain_step = false;
+    for (_, kind, body) in crate::buffer_pool::trace::frames(&raw).unwrap() {
+        if kind == crate::buffer_pool::trace::CLOCK {
+            continue;
+        }
+        if let crate::buffer_pool::trace::Input::StepMaintenance(budget) =
+            crate::buffer_pool::trace::Input::decode(kind, body).unwrap()
+        {
+            if budget == usize::MAX {
+                saw_drain_step = true;
+            } else if budget > 0 {
+                saw_bounded_step = true;
+            }
+        }
+    }
+    assert!(
+        saw_bounded_step,
+        "trace must record bounded Input::StepMaintenance slices"
+    );
+    assert!(
+        saw_drain_step,
+        "trace must record Input::StepMaintenance(usize::MAX) boundary drain"
+    );
+
+    #[cfg(feature = "verification")]
+    {
+        let mut states = Vec::new();
+        let (replayed_steps, _) =
+            crate::buffer_pool::replay::replay(&inputs_path, Some(&mut states)).unwrap();
+        assert!(replayed_steps > 0);
+        let text = String::from_utf8(states).unwrap();
+        assert!(
+            text.contains(" step-maintenance budget="),
+            "replay states must emit step-maintenance steps"
+        );
+    }
 }

@@ -5077,16 +5077,17 @@ proof fn lemma_step_loan_budget_zero_same_shapes(
     lemma_set_sum_zero(kept, |u: ObjectId| slot_update_gens(h_pre.slots[u], target[u]));
 }
 
-/// **Machine-Step Refinement**: every [`Machine::take`] step of [`BufferPool`] (all 26 [`Input`]
-/// variants) refines `ledger::model::reachable` directly on concrete [`BufferPool`] state.
+/// **Machine-Step Refinement**: every [`Machine::take`] step of [`BufferPool`] (all 27 [`Input`]
+/// variants, including segmented maintenance [`Input::StepMaintenance`]) refines
+/// `ledger::model::reachable` directly on concrete [`BufferPool`] state.
 ///
 /// - [`Input::BorrowerGone`] is proved to be an exact 0-step stutter (`h_post == h_pre`) directly
 ///   from `BufferPool::borrower_gone`'s executable frame (`borrower_gone_frame`), ending zero
 ///   loans.
 /// - [`Input::Revoked(answer)`] fences strictly the single revoked `ShareKey::CrossHostBorrow`
 ///   bound to `answer.spec_key()` via `Step::End { status: None }`.
-/// - Every other input (including [`Input::Lost`] and [`Input::Tick`]) performs zero unfenced
-///   ends (`fenced_excl = false`, `fenced_shares = false`).
+/// - Every other input (including [`Input::StepMaintenance`], [`Input::Lost`], and [`Input::Tick`])
+///   performs zero unfenced ends (`fenced_excl = false`, `fenced_shares = false`).
 pub proof fn lemma_machine_step_refines(
     pre: BufferPool,
     post: BufferPool,
@@ -5195,15 +5196,16 @@ pub proof fn lemma_admit_refines(
     lemma_machine_step_refines(pre, post, Input::Admit { client, open }, h_pre)
 }
 
-/// Per-operation refinement: session close (`Input::Close`).
+/// Per-operation refinement: session close (`Input::Close`, bounded or synchronous).
 pub proof fn lemma_close_refines(
     pre: BufferPool,
     post: BufferPool,
     client: ClientId,
+    budget: usize,
     h_pre: PoolLedger,
 ) -> (h_post: PoolLedger)
     requires
-        <BufferPool as Machine>::spec_step(pre, post, Input::Close(client)),
+        <BufferPool as Machine>::spec_step(pre, post, Input::Close { client, budget }),
         pool_track_inv(pre, h_pre),
         shares_within_whole(post),
         h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
@@ -5211,22 +5213,24 @@ pub proof fn lemma_close_refines(
         pool_track_inv(post, h_post),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
 {
-    lemma_machine_step_refines(pre, post, Input::Close(client), h_pre)
+    lemma_machine_step_refines(pre, post, Input::Close { client, budget }, h_pre)
 }
 
-/// Per-operation refinement: queue-pair request (`Input::Request`: `Attach`, `Detach`, `Grow`,
-/// `Truncate`, `Shrink`, `Commit`, `Pin`, `Unpin`, `Clone`, `Load`, `Store`, `Put`, `Prefetch`,
-/// `Save`, `Restore`, `Lend`, `Import`, `Take`, `Replicate`, `Finish`, `Evict`, `SetTarget`, ...).
+/// Per-operation refinement: queue-pair request (`Input::Request`, bounded or synchronous:
+/// `Attach`, `Detach`, `Grow`, `Truncate`, `Shrink`, `Commit`, `Pin`, `Unpin`, `Clone`, `Load`,
+/// `Store`, `Put`, `Prefetch`, `Save`, `Restore`, `Lend`, `Import`, `Take`, `Replicate`, `Finish`,
+/// `Evict`, `SetTarget`, ...).
 pub proof fn lemma_request_refines(
     pre: BufferPool,
     post: BufferPool,
     queue: QueueId,
     id: RequestId,
     request: crate::storage::Request,
+    budget: usize,
     h_pre: PoolLedger,
 ) -> (h_post: PoolLedger)
     requires
-        <BufferPool as Machine>::spec_step(pre, post, Input::Request { queue, id, request }),
+        <BufferPool as Machine>::spec_step(pre, post, Input::Request { queue, id, request, budget }),
         pool_track_inv(pre, h_pre),
         shares_within_whole(post),
         h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
@@ -5234,7 +5238,26 @@ pub proof fn lemma_request_refines(
         pool_track_inv(post, h_post),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
 {
-    lemma_machine_step_refines(pre, post, Input::Request { queue, id, request }, h_pre)
+    lemma_machine_step_refines(pre, post, Input::Request { queue, id, request, budget }, h_pre)
+}
+
+/// Per-operation refinement: bounded maintenance slice (`Input::StepMaintenance`).
+pub proof fn lemma_step_maintenance_refines(
+    pre: BufferPool,
+    post: BufferPool,
+    budget: usize,
+    h_pre: PoolLedger,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::StepMaintenance { budget }),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+{
+    lemma_machine_step_refines(pre, post, Input::StepMaintenance { budget }, h_pre)
 }
 
 /// Per-operation refinement: device completion stamp advance (`Input::Advance`), settling due
@@ -6608,6 +6631,132 @@ pub(crate) proof fn lemma_lost_preserves_copy_loan(
 {
     reveal(super::machine::spec_step_frame);
     lemma_live_copy_preserved_step(pre, post, Input::Lost { queue, request }, h_pre, task, bid, k, u)
+}
+
+/// **Segmented Maintenance Cross-Host Preservation (`Input::StepMaintenance`, Rule 3)** — zero
+/// post-state hypotheses:
+/// Advancing any bounded maintenance slice (`List`, shrinking `SetTarget`, batch `Evict`,
+/// `CloseRegion`, `RollBackSweep`, `CommitUpdate`) never ends any standing cross-host borrow:
+/// every `Term::CrossHost` loan `g` keeps its exact generation and fragment untouched and stays
+/// `!can_free`.
+pub(crate) proof fn lemma_step_maintenance_preserves_cross_host_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    budget: usize,
+    h_pre: PoolLedger,
+    bk: (u64, ClientId, OwnerId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::StepMaintenance { budget }),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        pre.handoffs.borrows.dom_spec().contains(bk),
+        bid_seq_count(pre.handoffs.borrows.map_view()[bk]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let raw_peer = borrow_peer(bk.0);
+            let sk = ShareKey::CrossHostBorrow(raw_peer, bk.1, bk.2);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Shared
+            &&& h_pre.slots[obj].state->shares.contains_key(sk)
+            &&& {
+                let g = h_pre.slots[obj].state->shares[sk];
+                &&& m_pre.loans.contains_key(g)
+                &&& m_pre.loans[g].holder == remote_holder(raw_peer)
+                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_post.loans.contains_key(g)
+                &&& m_post.loans[g] == m_pre.loans[g]
+                &&& m_post.fragments.contains_key((g, obj))
+                &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                &&& !can_free(m_post, obj)
+            }
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_preserved_borrow_step(pre, post, Input::StepMaintenance { budget }, h_pre, bk, bid, k, u)
+}
+
+/// **Segmented Maintenance Copy Preservation (`Input::StepMaintenance`, R9)** — zero post-state
+/// hypotheses:
+/// Advancing any bounded maintenance slice never releases blocks of a started live copy task or
+/// ends its `Term::Completion` loan (with exact generation preservation for read/fill/put copy
+/// references).
+pub(crate) proof fn lemma_step_maintenance_preserves_copy_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    budget: usize,
+    h_pre: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::StepMaintenance { budget }),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        copy_task_live(pre, task),
+        copy_list_refs(pre.workload.copies.map_view()[task]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& m_pre.resources.contains_key(obj)
+            &&& m_post.resources.contains_key(obj)
+            &&& !can_free(m_post, obj)
+            &&& exists|g: Generation, a: Access|
+                m_post.loans.contains_key(g)
+                && m_post.loans[g].holder == holder
+                && m_post.loans[g].term == Term::Completion
+                && #[trigger] allowed(m_post, holder, g, obj, a)
+                && m_post.fragments.contains_key((g, obj))
+            &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
+                    > copy_list_priv_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                        + copy_list_slot_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                ==> {
+                    let sk = ShareKey::CopyTask(task.0, task.1);
+                    &&& h_pre.slots.contains_key(obj)
+                    &&& h_pre.slots[obj].state is Shared
+                    &&& h_pre.slots[obj].state->shares.contains_key(sk)
+                    &&& {
+                        let g = h_pre.slots[obj].state->shares[sk];
+                        &&& m_pre.loans.contains_key(g)
+                        &&& m_pre.loans[g].holder == holder
+                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_post.loans.contains_key(g)
+                        &&& m_post.loans[g] == m_pre.loans[g]
+                        &&& m_post.fragments.contains_key((g, obj))
+                        &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                    }
+                })
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_live_copy_preserved_step(pre, post, Input::StepMaintenance { budget }, h_pre, task, bid, k, u)
 }
 
 /// **Exclusive Ownership Transfer Generation Rotation (Collision-Free [`ExclusiveKey`])**:

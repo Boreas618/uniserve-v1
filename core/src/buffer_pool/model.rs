@@ -453,11 +453,21 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
 impl BufferPool {
     /// What a state in the model's terms leaves out and the model has no terms for.
     pub fn replay_classes(&self, names: &SessionNames) -> String {
+        let entry_has_open_copy = |entry: &super::Entry| -> bool {
+            entry.remote
+                || entry
+                    .device
+                    .iter()
+                    .any(|&(bid, _)| !self.block_in_closed_region(bid))
+                || entry
+                    .host
+                    .is_some_and(|(bid, ..)| !self.block_in_closed_region(bid))
+        };
         let classes: BTreeMap<String, u8> = self
             .store
             .cache
             .iter()
-            .filter(|(_, entry)| entry.class != 0)
+            .filter(|(_, entry)| entry.class != 0 && entry_has_open_copy(entry))
             .map(|(key, entry)| (key.hex(), entry.class))
             .collect();
         let mut lines: Vec<String> = classes
@@ -468,8 +478,14 @@ impl BufferPool {
             .store
             .cache
             .iter()
-            .filter(|(_, entry)| entry.device.len() > 1)
-            .map(|(key, entry)| format!("# device {} {}", key.hex(), entry.device.len()))
+            .filter_map(|(key, entry)| {
+                let open_devices = entry
+                    .device
+                    .iter()
+                    .filter(|&&(bid, _)| !self.block_in_closed_region(bid))
+                    .count();
+                (open_devices > 1).then(|| format!("# device {} {open_devices}", key.hex()))
+            })
             .collect();
         copies.sort_unstable();
         lines.extend(copies);
@@ -630,12 +646,16 @@ impl BufferPool {
             .map(|(&epoch, _)| epoch)
             .collect();
         for (_, entry) in self.store.cache.iter() {
-            for &(_, maker) in &entry.device {
-                if let Some(ep) = maker {
+            for &(bid, maker) in &entry.device {
+                if !self.block_in_closed_region(bid)
+                    && let Some(ep) = maker
+                {
                     closed.insert(ep);
                 }
             }
-            if let Some((_, Some(ep), _)) = entry.host {
+            if let Some((bid, Some(ep), _)) = entry.host
+                && !self.block_in_closed_region(bid)
+            {
                 closed.insert(ep);
             }
         }
@@ -647,6 +667,9 @@ impl BufferPool {
 
         let mut free = Vec::new();
         for (id, region) in self.topology.regions.iter().enumerate() {
+            if region.is_closed() {
+                continue;
+            }
             // An arena's units are free where its ledger holds no range; a unit region's are its
             // free runs.
             let mut runs: Vec<(u32, u32)> = match self.arena_free_units(id as u8) {
@@ -731,30 +754,30 @@ impl BufferPool {
             }
         }
         for (key, entry) in self.store.cache.iter() {
-            for &(bid, _) in &entry.device {
-                note(bid);
+            let mut open_device: Option<(BlockId, Option<u64>)> = None;
+            for &(bid, maker) in &entry.device {
+                if !self.block_in_closed_region(bid) {
+                    note(bid);
+                    if open_device.is_none() {
+                        open_device = Some((bid, maker));
+                    }
+                }
             }
-            if let Some((bid, _, _)) = entry.host {
-                note(bid);
-            }
-            let device = entry
-                .device
-                .first()
-                .map_or("-".to_owned(), |&(bid, _)| unit(bid));
-            let host = entry
+            let open_host = entry
                 .host
-                .as_ref()
-                .map_or("-".to_owned(), |&(bid, ..)| unit(bid));
+                .filter(|&(bid, ..)| !self.block_in_closed_region(bid));
+            if let Some((bid, _, _)) = open_host {
+                note(bid);
+            }
+            if open_device.is_none() && open_host.is_none() && !entry.remote {
+                continue;
+            }
+            let device = open_device.map_or("-".to_owned(), |(bid, _)| unit(bid));
+            let host = open_host.map_or("-".to_owned(), |(bid, ..)| unit(bid));
             let maker =
                 |maker: Option<u64>| maker.map_or("-".to_owned(), |epoch| format!("e{epoch}"));
-            let made = entry
-                .device
-                .first()
-                .map_or("-".to_owned(), |&(_, of)| maker(of));
-            let host_made = entry
-                .host
-                .as_ref()
-                .map_or("-".to_owned(), |&(_, of, _)| maker(of));
+            let made = open_device.map_or("-".to_owned(), |(_, of)| maker(of));
+            let host_made = open_host.map_or("-".to_owned(), |(_, of, _)| maker(of));
             lines.push(format!(
                 "key {} d={device} h={host} remote={} vd={made} vh={host_made}",
                 key.hex(),

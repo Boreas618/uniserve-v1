@@ -64,7 +64,7 @@ pub(super) const WITHDRAW: u8 = 23;
 /// The kind of the records that state the host's real-time clock beside the pool's monotonic
 /// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
 /// other processes' records (`super::plane`). A replay skips them.
-pub(super) const CLOCK: u8 = 24;
+pub(crate) const CLOCK: u8 = 24;
 pub(super) const LOST: u8 = 26;
 /// The kind of the records of a peer's connection that closed, whose borrows the pool holds
 /// for their revocation from then on, and of the answer to one of those revocations.
@@ -76,6 +76,7 @@ pub(super) const DETACH_HOST: u8 = 31;
 pub(super) const BORROW_FOLLOW: u8 = 32;
 pub(super) const FOLLOW_REMOTE_BATCH: u8 = 33;
 pub(super) const FOLLOW_REMOTE_ENDED: u8 = 34;
+pub(super) const STEP_MAINTENANCE: u8 = 35;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -83,9 +84,15 @@ pub(crate) enum Input {
     Image(Vec<u8>),
     /// A session's `Open`, with the pool's response: admitted, or refused and why.
     Open(ClientId, Open, Result<(), String>),
-    Close(ClientId),
-    /// A request's record as it arrived on its queue pair, readable or not.
-    Request(QueueId, Vec<u8>),
+    /// Close session `ClientId`, advancing closing-region eviction by up to `usize` entries
+    /// inline ([`BufferPool::end_budgeted`]).
+    Close(ClientId, usize),
+    /// A request's record as it arrived on its queue pair, readable or not, with inline
+    /// maintenance work bounded by `usize` entries ([`BufferPool::take_budgeted`]).
+    Request(QueueId, usize, Vec<u8>),
+    /// Advance queued bounded maintenance work by up to `usize.max(1)` entries
+    /// ([`BufferPool::step_maintenance`]).
+    StepMaintenance(usize),
     /// A value of a group's `completed` word.
     Completed(ClientId, GroupId, u64),
     /// The host's monotonic clock, in nanoseconds.
@@ -98,9 +105,10 @@ pub(crate) enum Input {
     Ended(Task, bool),
     /// A task's executor was lost before it reported the task's end.
     Lost(Task),
-    /// The update of an epoch on trial is committed, or rolled back.
+    /// The update of an epoch on trial is committed, or rolled back with inline sweep budget
+    /// `usize` ([`BufferPool::roll_back_budgeted`]).
     Publish(u64),
-    RollBack(u64),
+    RollBack(u64, usize),
     /// A move of the KV program, by its holder number, holds host copies, or lets go of them.
     Hold(u64, Vec<Key>),
     ReleaseHolds(u64),
@@ -126,14 +134,16 @@ pub(crate) enum Input {
     BorrowerGone(u64),
     /// The revocation of a connection's borrow of a session's owner's lend is answered.
     Revoked(u64, (ClientId, OwnerId)),
-    /// The host region of this name, which no session names, is retired
-    /// ([`BufferPool::retire_region`]): the host tiers outgrew their share of the host's memory.
-    RetireRegion(String),
+    /// The host region of this name, which no session names, is retired with inline eviction
+    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): the host tiers outgrew their
+    /// share of the host's memory.
+    RetireRegion(String, usize),
     /// A temporary switch-time host region attached to open session `client`
     /// ([`BufferPool::attach_host`]).
     AttachHost(ClientId, HostAttachment),
-    /// A host region detached from open session `client` ([`BufferPool::detach_host`]).
-    DetachHost(ClientId, String),
+    /// A host region detached from open session `client` with inline eviction budget `usize`
+    /// ([`BufferPool::detach_host_budgeted`]).
+    DetachHost(ClientId, String, usize),
 }
 
 /// The directory the traces of the node `node` are recorded in under `directory`, the one a
@@ -159,14 +169,20 @@ impl Input {
                 body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
                 OPEN
             }
-            Self::Close(client) => {
+            Self::Close(client, budget) => {
                 body.extend_from_slice(&client.to_le_bytes());
+                budgeted(&mut body, *budget);
                 CLOSE
             }
-            Self::Request(queue, record) => {
+            Self::Request(queue, budget, record) => {
                 queued(&mut body, *queue);
+                budgeted(&mut body, *budget);
                 body.extend_from_slice(record);
                 REQUEST
+            }
+            Self::StepMaintenance(budget) => {
+                budgeted(&mut body, *budget);
+                STEP_MAINTENANCE
             }
             Self::Completed(client, group, value) => {
                 body.extend_from_slice(&client.to_le_bytes());
@@ -196,13 +212,14 @@ impl Input {
                 tasked(&mut body, *task);
                 LOST
             }
-            Self::Publish(epoch) | Self::RollBack(epoch) => {
+            Self::Publish(epoch) => {
                 body.extend_from_slice(&epoch.to_le_bytes());
-                if matches!(self, Self::Publish(_)) {
-                    PUBLISH
-                } else {
-                    ROLL_BACK
-                }
+                PUBLISH
+            }
+            Self::RollBack(epoch, budget) => {
+                body.extend_from_slice(&epoch.to_le_bytes());
+                budgeted(&mut body, *budget);
+                ROLL_BACK
             }
             Self::Hold(holder, keys) => {
                 body.extend_from_slice(&holder.to_le_bytes());
@@ -283,7 +300,8 @@ impl Input {
                 body.extend_from_slice(&owner.0.to_le_bytes());
                 REVOKED
             }
-            Self::RetireRegion(region) => {
+            Self::RetireRegion(region, budget) => {
+                budgeted(&mut body, *budget);
                 body.extend_from_slice(region.as_bytes());
                 RETIRE_REGION
             }
@@ -292,8 +310,9 @@ impl Input {
                 rmp_serde::encode::write(&mut body, attach).map_err(io::Error::other)?;
                 ATTACH_HOST
             }
-            Self::DetachHost(client, region) => {
+            Self::DetachHost(client, region, budget) => {
                 body.extend_from_slice(&client.to_le_bytes());
+                budgeted(&mut body, *budget);
                 body.extend_from_slice(region.as_bytes());
                 DETACH_HOST
             }
@@ -305,6 +324,11 @@ impl Input {
 fn queued(body: &mut Vec<u8>, queue: QueueId) {
     body.extend_from_slice(&queue.0.to_le_bytes());
     body.extend_from_slice(&queue.1.to_le_bytes());
+}
+
+fn budgeted(body: &mut Vec<u8>, budget: usize) {
+    let encoded = u64::try_from(budget).unwrap_or(u64::MAX);
+    body.extend_from_slice(&encoded.to_le_bytes());
 }
 
 fn tasked(body: &mut Vec<u8>, task: Task) {
@@ -343,7 +367,7 @@ pub(super) fn frame(file: &mut impl Write, kind: u8, body: &[u8]) -> io::Result<
 
 impl Input {
     /// The input of a record of the kind `kind` with the body `body`.
-    pub(super) fn decode(kind: u8, mut body: &[u8]) -> Result<Self, String> {
+    pub(crate) fn decode(kind: u8, mut body: &[u8]) -> Result<Self, String> {
         let body = &mut body;
         let input = match kind {
             IMAGE => Self::Image(rest(body)),
@@ -353,8 +377,9 @@ impl Input {
                 let open = rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
                 Self::Open(client, open, response)
             }
-            CLOSE => Self::Close(u32::from_le_bytes(field(body)?)),
-            REQUEST => Self::Request(queue(body)?, rest(body)),
+            CLOSE => Self::Close(u32::from_le_bytes(field(body)?), budget(body)?),
+            REQUEST => Self::Request(queue(body)?, budget(body)?, rest(body)),
+            STEP_MAINTENANCE => Self::StepMaintenance(budget(body)?),
             COMPLETED => Self::Completed(
                 u32::from_le_bytes(field(body)?),
                 GroupId(u8::from_le_bytes(field(body)?)),
@@ -366,7 +391,7 @@ impl Input {
             ENDED => Self::Ended(task(body)?, field::<1>(body)? != [0]),
             LOST => Self::Lost(task(body)?),
             PUBLISH => Self::Publish(u64::from_le_bytes(field(body)?)),
-            ROLL_BACK => Self::RollBack(u64::from_le_bytes(field(body)?)),
+            ROLL_BACK => Self::RollBack(u64::from_le_bytes(field(body)?), budget(body)?),
             HOLD => {
                 let holder = u64::from_le_bytes(field(body)?);
                 let mut keys = Vec::new();
@@ -441,7 +466,10 @@ impl Input {
                 }
             }
             BORROWER_GONE => Self::BorrowerGone(u64::from_le_bytes(field(body)?)),
-            RETIRE_REGION => Self::RetireRegion(named(body)?),
+            RETIRE_REGION => {
+                let limit = budget(body)?;
+                Self::RetireRegion(named(body)?, limit)
+            }
             ATTACH_HOST => {
                 let client = u32::from_le_bytes(field(body)?);
                 let attach =
@@ -450,7 +478,8 @@ impl Input {
             }
             DETACH_HOST => {
                 let client = u32::from_le_bytes(field(body)?);
-                Self::DetachHost(client, named(body)?)
+                let limit = budget(body)?;
+                Self::DetachHost(client, named(body)?, limit)
             }
             other => return Err(format!("no input is of the kind {other}")),
         };
@@ -481,6 +510,11 @@ pub(super) fn queue(body: &mut &[u8]) -> Result<QueueId, String> {
         u32::from_le_bytes(field(body)?),
         u16::from_le_bytes(field(body)?),
     ))
+}
+
+fn budget(body: &mut &[u8]) -> Result<usize, String> {
+    let raw = u64::from_le_bytes(field(body)?);
+    Ok(usize::try_from(raw).unwrap_or(usize::MAX))
 }
 
 fn task(body: &mut &[u8]) -> Result<Task, String> {
@@ -517,10 +551,10 @@ fn named(body: &mut &[u8]) -> Result<String, String> {
 }
 
 /// A record of a file: where it begins, in bytes, its kind and its body.
-pub(super) type Record<'a> = (u64, u8, &'a [u8]);
+pub(crate) type Record<'a> = (u64, u8, &'a [u8]);
 
 /// The records of a file.
-pub(super) fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
+pub(crate) fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -704,8 +738,9 @@ mod tests {
             Input::Image(vec![1, 2, 3]),
             Input::Open(1, open.clone(), Ok(())),
             Input::Open(2, open, Err("a name stated twice".into())),
-            Input::Close(1),
-            Input::Request((1, 0), vec![9; 12]),
+            Input::Close(1, 0),
+            Input::Request((1, 0), 1, vec![9; 12]),
+            Input::StepMaintenance(4),
             Input::Completed(1, GroupId(2), 7),
             Input::Tick(8),
             Input::Start(task),
@@ -713,7 +748,7 @@ mod tests {
             Input::Ended(task, true),
             Input::Lost(task),
             Input::Publish(12),
-            Input::RollBack(13),
+            Input::RollBack(13, 0),
             Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),
             Input::ReleaseHolds(15),
             Input::Grant(
@@ -738,7 +773,7 @@ mod tests {
             Input::ReleaseBorrows(20, (2, OwnerId(21))),
             Input::BorrowerGone(20),
             Input::Revoked(20, (2, OwnerId(21))),
-            Input::RetireRegion("host kv 0 0123456789abcdef".into()),
+            Input::RetireRegion("host kv 0 0123456789abcdef".into(), 0),
             Input::AttachHost(
                 2,
                 storage::runtime::HostAttachment {
@@ -758,7 +793,7 @@ mod tests {
                     parts: vec![(GroupId(0), vec![(0, vec![("h0".into(), 0)])])],
                 },
             ),
-            Input::DetachHost(2, "switch-host".into()),
+            Input::DetachHost(2, "switch-host".into(), 0),
         ];
         let mut kinds = std::collections::BTreeMap::new();
         for input in inputs {
