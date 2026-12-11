@@ -511,7 +511,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     // The profile run, over the built-in kernels: its launch table.
     crate::modules::kernels::ensure_base();
     let meta = ops::Context::meta(None);
-    meta.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+    meta.set_kernels(Arc::new(crate::modules::kernels::meta_generation(0)));
     meta.record_launches();
     {
         let _guard = meta.enter();

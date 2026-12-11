@@ -101,7 +101,7 @@ def test_streaming_kv_follow_reshards_multi_chunk_hybrid_prompt(
     with deployments.serve(
         merged(
             handoffs.HYBRID_OPTIONS,
-            {"chunked_prefill_size": 256},
+            {"scheduler_config": {"chunked_prefill_size": 256}},
             _degrees(prefill, decode),
         ),
         name=f"hybrid-follow-tp{prefill}-tp{decode}",

@@ -845,7 +845,29 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         write_protection: WriteProtection::Always,
     };
     let storage = crate::storage::exclusive::LocalStorage;
-    let mut cache = KvStorage::open(config, (device, &[], 1), &storage, &stream).unwrap();
+    // With `initial_rw_segments = None` and no explicit segment table, `KvStorage::open` reserves
+    // only 1 initial `MutableArena` segment and maps the remaining `units - 1` into
+    // `ImmutableArena` (no hardcoded 50% split cap).
+    {
+        let default_cache =
+            KvStorage::open(config.clone(), (device, &[], 1), &storage, &stream).unwrap();
+        assert!(default_cache.is_table_dual_protected());
+        assert_eq!(default_cache.dual_held_segments(), Some((7, 1)));
+    }
+
+    // Open with 4 owned `MutableArena` segments (`(4, 4)`) so multi-segment RW writes,
+    // `RoToRw`/`RwToRo` migrations, and owned-RW `prepare_releases`/`prepare_wake` all operate on
+    // owned segments 0..4.
+    let mut cache = KvStorage::open_with_rw(
+        config,
+        Some(4),
+        None,
+        None,
+        (device, &[], 1),
+        &storage,
+        &stream,
+    )
+    .unwrap();
     cache
         .set_regions(super::CacheRegions {
             arena: 0,
