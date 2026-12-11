@@ -3,7 +3,7 @@ use storage::Segment;
 use storage::protocol::TensorListing;
 
 use super::accounting::DeltaLedger;
-use super::accounting::{DeviceAccounting, ServingAccounting};
+use super::accounting::{DeviceAccounting, PredecessorTracking, ServingAccounting};
 use super::exclusive::untaken_device_bytes;
 use super::transport::FullDuplex;
 use super::*;
@@ -382,6 +382,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        predecessor: Mutex::new(PredecessorTracking::default()),
     };
 
     // Epoch 1 opens the exclusive GPU window on the real Storage Server.
@@ -528,6 +529,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        predecessor: Mutex::new(PredecessorTracking::default()),
     });
     let pguard =
         platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
@@ -702,12 +704,21 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        predecessor: Mutex::new(PredecessorTracking::default()),
     });
 
-    // Epoch 1 registers first, reserves 2 GiB Private via `platform::private::reserve`, and
-    // settles 5 GiB Process via `MeasuredWindow`.
+    // Epoch 1 registers first, records the shared primary-context baseline (512 MiB), reserves
+    // 2 GiB Private via `platform::private::reserve`, and settles 5 GiB Process via
+    // `MeasuredWindow`.
     let slot1 = connect_slot(1, claim1);
     let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+    let baseline_ctx = 512 << 20;
+    hub.record_baseline_process(baseline_ctx);
+    assert_eq!(
+        hub.co_resident_predecessor(1),
+        CoResidentPredecessor::default(),
+        "solo epoch 1 has no co-resident predecessor"
+    );
     let priv1 =
         platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
             .unwrap();
@@ -718,10 +729,26 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
 
     // Co-resident Epoch 2 registers on the same GPU: Epoch 1 must immediately be zeroed before
     // Epoch 2 assumes ownership, keeping total Process == 5 GiB and total Private == 2 GiB
-    // (never 10 GiB / 4 GiB).
+    // (never 10 GiB / 4 GiB), while snapshotting Epoch 1's retiring footprint (5 GiB - 512 MiB
+    // process above shared primary context, 2 GiB private) strictly for Epoch 2.
     let slot2 = connect_slot(2, claim2);
     let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
     assert_eq!(totals_by_tag(&slot2.this), (5 << 30, 2 << 30));
+    // Re-recording baseline on Epoch 2 must not overwrite Epoch 1's primary-context baseline.
+    hub.record_baseline_process(5 << 30);
+    assert_eq!(
+        hub.co_resident_predecessor(1),
+        CoResidentPredecessor::default(),
+        "older epoch 1 must never observe a predecessor snapshot"
+    );
+    assert_eq!(
+        hub.co_resident_predecessor(2),
+        CoResidentPredecessor {
+            process: (5 << 30) - baseline_ctx,
+            private: 2 << 30,
+        },
+        "co-resident epoch 2 must observe exact retiring epoch 1 footprint above baseline"
+    );
 
     // Epoch 2 grows Private by +1 GiB and Process to 6.5 GiB (e.g. NCCL comm + buffers).
     let priv2 =
@@ -733,19 +760,40 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
     assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
 
     // Co-resident Epoch 3 registers while both Epoch 1 and Epoch 2 still exist: neither Epoch 1
-    // nor Epoch 2 may retain duplicate reservations (zero triple-counting).
+    // nor Epoch 2 may retain duplicate reservations (zero triple-counting), and Epoch 3 captures
+    // the combined retiring footprint while preserving Epoch 2's snapshot.
     let slot3 = connect_slot(3, claim3);
     let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
     assert_eq!(totals_by_tag(&slot3.this), (6500 << 20, 3 << 30));
+    assert_eq!(
+        hub.co_resident_predecessor(3),
+        CoResidentPredecessor {
+            process: (6500 << 20) - baseline_ctx,
+            private: 3 << 30,
+        }
+    );
 
     // Epoch 3 fails and drops its guard: ownership returns cleanly to Epoch 2 with no duplicate
-    // reservations.
+    // reservations, Epoch 3's snapshot is cleared, and Epoch 2's snapshot stays intact because
+    // Epoch 1 is still co-resident.
     drop(guard3);
     drop(slot3);
     assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
+    assert_eq!(
+        hub.co_resident_predecessor(3),
+        CoResidentPredecessor::default()
+    );
+    assert_eq!(
+        hub.co_resident_predecessor(2),
+        CoResidentPredecessor {
+            process: (5 << 30) - baseline_ctx,
+            private: 2 << 30,
+        }
+    );
 
     // Epoch 2 aborts its communicator (settling Process back to 5 GiB) and drops its 1 GiB
-    // Private reservation before retiring: Epoch 1 regains ownership with exact (5 GiB, 2 GiB).
+    // Private reservation before retiring: Epoch 1 regains ownership with exact (5 GiB, 2 GiB),
+    // and Epoch 2's predecessor snapshot is cleared.
     let w3 =
         platform::private::MeasuredWindow::enter(device, StorageTag::Process, 5 << 30).unwrap();
     w3.settle_total(5 << 30).unwrap();
@@ -753,11 +801,233 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
     drop(guard2);
     drop(slot2);
     assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
+    assert_eq!(
+        hub.co_resident_predecessor(2),
+        CoResidentPredecessor::default()
+    );
 
-    // Final slot unwinds cleanly.
+    // Also verify the normal handoff path where Epoch 1 retires while Epoch 2 survives: once
+    // Epoch 1 drops, Epoch 2 is now solo and its co-resident predecessor snapshot must clear to
+    // zero immediately.
+    let slot2b = connect_slot(2, claim2);
+    let guard2b = hub.register_slot(2, Arc::clone(&slot2b)).unwrap().unwrap();
+    assert_eq!(
+        hub.co_resident_predecessor(2),
+        CoResidentPredecessor {
+            process: (5 << 30) - baseline_ctx,
+            private: 2 << 30,
+        }
+    );
     drop(priv1);
     drop(guard1);
     drop(slot1);
+    assert_eq!(
+        hub.co_resident_predecessor(2),
+        CoResidentPredecessor::default(),
+        "surviving epoch 2 must clear predecessor snapshot once epoch 1 retires"
+    );
+
+    // Final slot unwinds cleanly.
+    drop(guard2b);
+    drop(slot2b);
+}
+
+/// With three co-resident epochs `[E1, E2, E3]` sharing one OS process, retiring either `E1` first
+/// (leaving `[E2, E3]`) or `E2` first (leaving `[E1, E3]`) must subtract only the retired epoch's
+/// marginal `(process, private)` footprint from `E3`'s predecessor snapshot so `alone` sizing
+/// neither retains retired bytes nor under-counts the still-resident older epoch.
+#[test]
+fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order_retirement() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let baseline = 512 * MIB;
+    let e1_proc = 2 * GIB;
+    let e1_priv = GIB;
+    let e2_proc = GIB;
+    let e2_priv = 512 * MIB;
+
+    let run_scenario = |device: DeviceId, gpu_byte: u8, retire_e1_first: bool| {
+        let server = StorageServer::start();
+        let gpu = [gpu_byte; 16];
+        let total = 32 * GIB;
+        let limit = 24 * GIB;
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model".into(),
+            rank: 0,
+        };
+
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim1 = head
+            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim2 = head
+            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim3 = head
+            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        let connect_slot = |epoch: u64, claim: ::storage::Claim| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
+                epoch,
+            };
+            let main = Client::connect(&server.socket, role.clone()).unwrap();
+            let this = Arc::new(
+                StorageClient::over(
+                    main,
+                    DEPLOYMENT.into(),
+                    Some(scope.clone()),
+                    epoch,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            let _ = this
+                .inner
+                .transport
+                .reserve(gpu, total, Some(limit), None, Vec::new());
+            let dedicated =
+                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                    .unwrap();
+            Arc::new(ServingAccounting {
+                this,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: dedicated,
+                active: AtomicBool::new(false),
+            })
+        };
+
+        let hub = Arc::new(DeviceAccounting {
+            device,
+            slots: Mutex::new(Vec::new()),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+            ledger: Mutex::new(DeltaLedger::default()),
+            predecessor: Mutex::new(PredecessorTracking::default()),
+        });
+
+        // E1 starts: baseline + e1_proc, e1_priv.
+        let slot1 = connect_slot(1, claim1);
+        let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+        hub.record_baseline_process(baseline);
+        let priv1 =
+            platform::private::reserve(device, e1_priv, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        let w1 = platform::private::MeasuredWindow::enter(
+            device,
+            StorageTag::Process,
+            baseline + e1_proc,
+        )
+        .unwrap();
+        w1.settle_total(baseline + e1_proc).unwrap();
+
+        // E2 starts over E1, then adds e2_proc and e2_priv.
+        let slot2 = connect_slot(2, claim2);
+        let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor {
+                process: e1_proc,
+                private: e1_priv,
+            }
+        );
+        let priv2 =
+            platform::private::reserve(device, e2_priv, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        let w2 = platform::private::MeasuredWindow::enter(
+            device,
+            StorageTag::Process,
+            baseline + e1_proc + e2_proc,
+        )
+        .unwrap();
+        w2.settle_total(baseline + e1_proc + e2_proc).unwrap();
+
+        // E3 starts over [E1, E2].
+        let slot3 = connect_slot(3, claim3);
+        let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
+        assert_eq!(
+            hub.co_resident_predecessor(3),
+            CoResidentPredecessor {
+                process: e1_proc + e2_proc,
+                private: e1_priv + e2_priv,
+            }
+        );
+
+        if retire_e1_first {
+            // Retire E1 first -> [E2, E3]: E2 becomes solo-oldest (0 pred), E3 sees only E2.
+            drop(priv1);
+            drop(guard1);
+            drop(slot1);
+            assert_eq!(
+                hub.co_resident_predecessor(2),
+                CoResidentPredecessor::default()
+            );
+            assert_eq!(
+                hub.co_resident_predecessor(3),
+                CoResidentPredecessor {
+                    process: e2_proc,
+                    private: e2_priv,
+                }
+            );
+            // Retire E2 next -> [E3] solo: E3 clears to 0.
+            drop(priv2);
+            drop(guard2);
+            drop(slot2);
+            assert_eq!(
+                hub.co_resident_predecessor(3),
+                CoResidentPredecessor::default()
+            );
+        } else {
+            // Retire E2 first -> [E1, E3]: E2 cleared, E3 sees only E1.
+            drop(priv2);
+            drop(guard2);
+            drop(slot2);
+            assert_eq!(
+                hub.co_resident_predecessor(2),
+                CoResidentPredecessor::default()
+            );
+            assert_eq!(
+                hub.co_resident_predecessor(3),
+                CoResidentPredecessor {
+                    process: e1_proc,
+                    private: e1_priv,
+                }
+            );
+            // Retire E1 next -> [E3] solo: E3 clears to 0.
+            drop(priv1);
+            drop(guard1);
+            drop(slot1);
+            assert_eq!(
+                hub.co_resident_predecessor(3),
+                CoResidentPredecessor::default()
+            );
+        }
+
+        drop(guard3);
+        drop(slot3);
+    };
+
+    run_scenario(DeviceId(921), 0xA1, true);
+    run_scenario(DeviceId(922), 0xA2, false);
 }
 
 /// When the last serving slot on a device exits while cross-epoch resident private allocations

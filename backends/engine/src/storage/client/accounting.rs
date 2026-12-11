@@ -5,6 +5,7 @@
 //! ([`SanitizerAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,6 +18,7 @@ use storage::{Segment, StorageTag};
 
 use super::StorageClient;
 use super::transport::FullDuplex;
+use crate::storage::capacity::CoResidentPredecessor;
 
 /// Per-GPU Storage Server reclaim context read in one `usage(vec![gpu])` round-trip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +252,49 @@ impl ServingAccounting {
     }
 }
 
+/// Per-device baseline and co-resident predecessor byte snapshots inside [`DeviceAccounting`].
+///
+/// Always locked as a leaf behind `slots` (never held across RPCs or `lock_device_window`).
+#[derive(Debug, Default)]
+pub(super) struct PredecessorTracking {
+    /// CUDA primary-context driver bytes recorded once when the first serving slot on `device`
+    /// initializes (stays resident across epochs in this OS process).
+    baseline_process: Option<u64>,
+    /// Snapshotted retiring-predecessor `(process, private)` bytes keyed by the newer epoch that
+    /// superseded them, so every rank of that epoch excludes the same co-resident predecessor
+    /// footprint from `alone` sizing and a failed newer epoch never erases an earlier epoch's entry.
+    snapshots: BTreeMap<u64, CoResidentPredecessor>,
+}
+
+impl PredecessorTracking {
+    /// Updates co-resident predecessor snapshots when `retired_epoch` exits, leaving `min_epoch`
+    /// as the oldest remaining active epoch (if any).
+    ///
+    /// Because each snapshot `snapshots[ep]` records the cumulative retiring footprint of all
+    /// active epochs strictly older than `ep` at the moment `ep` registered, the marginal footprint
+    /// contributed by `retired_epoch` equals `snapshots[next_ep] - snapshots[retired_epoch]` for
+    /// the smallest surviving `next_ep > retired_epoch`. Subtracting that marginal delta from
+    /// every `ep >= next_ep` preserves exact predecessor accounting across arbitrary retirement
+    /// orders for any number of co-resident epochs.
+    pub(super) fn retire_epoch(&mut self, retired_epoch: u64, min_epoch: Option<u64>) {
+        let retired_below = self.snapshots.remove(&retired_epoch).unwrap_or_default();
+        if let Some((&next_ep, &next_snap)) = self
+            .snapshots
+            .range((Bound::Excluded(retired_epoch), Bound::Unbounded))
+            .next()
+        {
+            let delta_process = next_snap.process.saturating_sub(retired_below.process);
+            let delta_private = next_snap.private.saturating_sub(retired_below.private);
+            for (_, snap) in self.snapshots.range_mut(next_ep..) {
+                snap.process = snap.process.saturating_sub(delta_process);
+                snap.private = snap.private.saturating_sub(delta_private);
+            }
+        }
+        self.snapshots
+            .retain(|&ep, _| min_epoch.is_some_and(|min| min < ep));
+    }
+}
+
 /// Process-wide per-device multiplexer keeping `platform::private` accounting live across
 /// overlapping co-resident epochs inside one `hlse engine` host.
 ///
@@ -277,6 +322,7 @@ pub(super) struct DeviceAccounting {
     pub(super) window_holder: Mutex<Option<Arc<ServingAccounting>>>,
     pub(super) platform_guard: Mutex<Option<platform::private::AccountingGuard>>,
     pub(super) ledger: Mutex<DeltaLedger>,
+    pub(super) predecessor: Mutex<PredecessorTracking>,
 }
 
 impl DeviceAccounting {
@@ -291,8 +337,41 @@ impl DeviceAccounting {
                 window_holder: Mutex::new(None),
                 platform_guard: Mutex::new(None),
                 ledger: Mutex::new(DeltaLedger::default()),
+                predecessor: Mutex::new(PredecessorTracking::default()),
             })
         }))
+    }
+
+    /// Records the process's CUDA primary-context driver baseline on `self.device` once on initial
+    /// startup (idempotent; subsequent calls while slots remain active leave the baseline intact).
+    pub(super) fn record_baseline_process(&self, bytes: u64) {
+        let mut tracking = lock(&self.predecessor);
+        tracking.baseline_process.get_or_insert(bytes);
+    }
+
+    /// Returns the retiring same-process predecessor `(process, private)` bytes snapshotted when
+    /// `epoch` registered over an active older epoch on `self.device`, or zeros when `epoch` has no
+    /// older co-resident epoch in this process.
+    pub(super) fn co_resident_predecessor(&self, epoch: u64) -> CoResidentPredecessor {
+        lock(&self.predecessor)
+            .snapshots
+            .get(&epoch)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn capture_predecessor_snapshot(&self, epoch: u64) {
+        let live_process = platform::private::process_bytes(self.device);
+        let live_private = platform::private::reserved_bytes(self.device);
+        let mut tracking = lock(&self.predecessor);
+        let baseline = tracking.baseline_process.unwrap_or(0);
+        tracking.snapshots.insert(
+            epoch,
+            CoResidentPredecessor {
+                process: live_process.saturating_sub(baseline),
+                private: live_private,
+            },
+        );
     }
 
     /// Registers `backend` for `epoch` as the single active accounting owner of `self.device`.
@@ -316,6 +395,9 @@ impl DeviceAccounting {
             }
             let prevs: Vec<Arc<ServingAccounting>> =
                 slots.iter().map(|(_, _, slot)| Arc::clone(slot)).collect();
+            if slots.iter().any(|(_, existing, _)| *existing < epoch) {
+                self.capture_predecessor_snapshot(epoch);
+            }
             for prev in &prevs {
                 prev.active.store(false, Ordering::Release);
             }
@@ -337,6 +419,7 @@ impl DeviceAccounting {
                         if let Some((_, _, last)) = slots.last() {
                             last.active.store(true, Ordering::Release);
                         }
+                        lock(&self.predecessor).snapshots.remove(&epoch);
                         return Err(error);
                     }
                 }
@@ -347,6 +430,15 @@ impl DeviceAccounting {
                 prev.clear_reservations();
             }
             backend.sync_owner(self.device, &self.ledger);
+            // Refresh the snapshot with the live NVML process bytes settled by `sync_owner`
+            // (still strictly before the new epoch loads NCCL, modules, or private allocations)
+            // if an older co-resident epoch is still registered alongside `epoch`.
+            let slots = lock(&self.slots);
+            if slots.iter().any(|(_, existing, _)| *existing < epoch)
+                && slots.last().is_some_and(|(_, latest, _)| *latest == epoch)
+            {
+                self.capture_predecessor_snapshot(epoch);
+            }
         }
         Ok(Some(AccountingGuard::serving(Arc::clone(self), token)))
     }
@@ -467,16 +559,18 @@ impl Drop for AccountingGuard {
             let removed = slots
                 .iter()
                 .position(|(t, _, _)| *t == token)
-                .map(|idx| slots.remove(idx).2);
-            if let Some(ref retiring) = removed {
+                .map(|idx| slots.remove(idx));
+            if let Some((_, retired_epoch, ref retiring)) = removed {
                 retiring.active.store(false, Ordering::Release);
+                let min_epoch = slots.iter().map(|(_, ep, _)| *ep).min();
+                lock(&hub.predecessor).retire_epoch(retired_epoch, min_epoch);
             }
             let last_idx = slots.len().checked_sub(1);
             for (idx, (_, _, slot)) in slots.iter().enumerate() {
                 slot.active.store(Some(idx) == last_idx, Ordering::Release);
             }
             let survivor = slots.last().map(|(_, _, b)| Arc::clone(b));
-            (removed, survivor)
+            (removed.map(|(_, _, retiring)| retiring), survivor)
         };
         // Zero the retiring slot's process/private reservations on BOTH its main and dedicated
         // window connections BEFORE they disconnect so `StorageServer::DisconnectProc` records `0`
@@ -505,6 +599,7 @@ impl Drop for AccountingGuard {
                     drop(platform_guard.take());
                     platform::private::flush_releases();
                     *lock(&hub.ledger) = DeltaLedger::default();
+                    *lock(&hub.predecessor) = PredecessorTracking::default();
                 }
                 late
             };
