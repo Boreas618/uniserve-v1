@@ -996,6 +996,20 @@ impl EpochLoop {
                 self.broadcast(&from_engine::Kind::CacheDelta(delta));
             }
             Output::Idle(_) => {}
+            Output::DrainFailed(reason) => {
+                tracing::warn!(
+                    engine = self.launch.engine,
+                    epoch = self.launch.epoch,
+                    scheduler,
+                    %reason,
+                    "scheduler reported unrecoverable drain/migration failure; reporting FaultKind::Drain"
+                );
+                self.report(lifecycle::fault(
+                    proto::process::FaultKind::Drain,
+                    reason,
+                    None,
+                ));
+            }
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
                 self.fail(

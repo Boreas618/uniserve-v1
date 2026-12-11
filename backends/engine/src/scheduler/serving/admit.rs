@@ -104,7 +104,12 @@ impl Scheduler {
         };
         if let Some(refusal) = refusal {
             // The refused request holds no entry: its event takes no other request's credit.
+            // Return any standing lend immediately so it never leaks when `kv_cache_config.lease`
+            // is unset.
             if !warm_up {
+                if let Some(lend) = &entry.input.lend {
+                    self.return_unattached_lend(lend);
+                }
                 self.send_unheld(id, refusal);
             }
             return;
@@ -715,6 +720,15 @@ impl Scheduler {
         if entry.delivery.warm_up {
             self.arrive_behind_warm_up(id);
         } else {
+            if let Some(lend) = &entry.input.lend {
+                if self.is_cross_epoch_handoff(&entry.input) {
+                    self.emit(super::super::types::Output::DrainFailed(format!(
+                        "target cannot fit migrated cache for request {}: {EXCEEDS_CAPACITY}",
+                        id.0
+                    )));
+                }
+                self.return_unattached_lend(lend);
+            }
             let rejection = Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message: EXCEEDS_CAPACITY.to_owned(),
@@ -1039,7 +1053,11 @@ impl Scheduler {
                     };
                     self.requests.waiting.retain(|waiting| *waiting != id);
                     self.chains.cancel(id);
-                    let _ = self.remove_entry(id);
+                    if let Some(entry) = self.remove_entry(id)
+                        && let Some(lend) = &entry.input.lend
+                    {
+                        self.return_unattached_lend(lend);
+                    }
                     let rejection = Event::Rejected {
                         kind: RejectionKind::Rejected,
                         message: REJECTED.to_owned(),

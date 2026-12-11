@@ -38,8 +38,9 @@ pub(crate) struct Deployment {
     /// The units each group's KV region may grow to, when more than [`Deployment::kv_units`]: the
     /// region's limit, which the first session to name it opens it with.
     kv_limit: u32,
-    /// How long a lend's KV is kept for its importer (`kv_cache_config.lease`).
-    lease: Duration,
+    /// How long a lend's KV is kept for its importer (`kv_cache_config.lease`); `None` for
+    /// unbounded leases (`u64::MAX` in `BufferPool`).
+    lease: Option<Duration>,
     /// The TCP endpoint the Storage Server of the scheduler's host listens at, which its lends
     /// name (`SchedulerConfig::storage`); `None` for a server that listens on none.
     storage: Option<String>,
@@ -120,7 +121,7 @@ impl Deployment {
             kv_units: 256,
             dual_ro_units: None,
             kv_limit: 0,
-            lease: Duration::from_secs(30),
+            lease: Some(Duration::from_secs(30)),
             storage: None,
             pages: 1,
             page_bytes: KV_UNIT,
@@ -268,7 +269,14 @@ impl Deployment {
 
     /// Lends whose KV is kept for `lease` (`kv_cache_config.lease`).
     pub(crate) fn lease(mut self, lease: Duration) -> Self {
-        self.lease = lease;
+        self.lease = Some(lease);
+        self
+    }
+
+    /// Lends with no configured lease timeout (`kv_cache_config.lease == None`), matching
+    /// production `KvCacheConfig::default()` where lends persist until explicitly returned.
+    pub(crate) fn no_lease(mut self) -> Self {
+        self.lease = None;
         self
     }
 
@@ -923,7 +931,7 @@ impl Deployment {
             starvation_timeout: Some(Duration::from_secs(30)),
             prefetch_timeout_base: Some(Duration::from_millis(500)),
             prefetch_timeout_per_ki_token: Some(Duration::from_millis(50)),
-            lease: Some(self.lease),
+            lease: self.lease,
             storage: self.storage.clone(),
             ..SchedulerConfig::default()
         }
@@ -959,7 +967,7 @@ impl Deployment {
             schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
             prefetch_timeout_base: Some(Duration::from_millis(500)),
             prefetch_timeout_per_ki_token: Some(Duration::from_millis(50)),
-            lease: Some(self.lease),
+            lease: self.lease,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
             checkpoint_interval: proto::config::DEFAULT_CHECKPOINT_INTERVAL,
         }
