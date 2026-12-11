@@ -2142,6 +2142,7 @@ fn build_pieces(
         };
         let selected = select_remote_path(
             transport,
+            network.transports(),
             hardware,
             source.fabric.is_some(),
             hold.is_some(),
@@ -2948,7 +2949,7 @@ mod tests {
         };
 
         let network = Network::new(
-            ::storage::settings::Transports::Rdma,
+            ::storage::settings::Transports::Selected,
             "node".to_owned(),
             None,
         );
