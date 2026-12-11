@@ -431,12 +431,26 @@ fn a_generation_of_other_sources_supersedes_the_replaced_modules() {
     let launched = vec![vec![entries(&[1, 2, 3]), entries(&[3])]];
 
     let replaced = BTreeMap::from([(module(3), module(4))]);
-    let sourced = superseded(&launched, &Plan::Sources(Arc::new(replaced))).unwrap();
+    let sourced = superseded(
+        &launched,
+        &Plan::Sources {
+            replaced: Arc::new(replaced),
+            _pins: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(sourced, [keys(&[3])]);
 
     // Exchanging two modules' keys keeps both launched.
     let swapped = BTreeMap::from([(module(1), module(2)), (module(2), module(1))]);
-    let sourced = superseded(&launched, &Plan::Sources(Arc::new(swapped))).unwrap();
+    let sourced = superseded(
+        &launched,
+        &Plan::Sources {
+            replaced: Arc::new(swapped),
+            _pins: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(sourced, [BTreeSet::new()]);
 
     assert_eq!(

@@ -48,7 +48,6 @@
 //! queue. Its device work is the plan entries' runs, on streams no serving forward uses. A capture
 //! records and runs nothing.
 
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,9 +61,9 @@ use platform::DeviceId;
 use service::lock;
 
 use crate::batch::BatchOutput;
-use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, PlanLogitsTier, PlanModeClass, PlanTokenTier};
 use crate::runner::graphs::{BucketIds, FirstUses, Graph, Launches, Profiles, RetargetPlan};
+use crate::runner::{Forward, Retired};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -332,7 +331,7 @@ enum PriorityJob {
     FinishCommit {
         generation: u64,
         renews: Vec<RenewAction>,
-        kept_models: Vec<Box<dyn Any + Send>>,
+        retired: Vec<Retired>,
         prior_error: Option<Error>,
         completion: CommitCompletion,
     },
@@ -553,14 +552,15 @@ impl Capturer {
         self.readiness.cancel_background_older_than(next);
     }
 
-    /// Hands off post-commit capture-instance promotion/renewal and superseded model drops to the
-    /// capture thread so the serving worker thread resumes batches immediately while `completion`
-    /// still waits until every superseded handle is dropped before boundary reclamation.
+    /// Hands off post-commit capture-instance promotion/renewal and superseded resource drops to
+    /// the capture thread so the serving worker thread resumes batches immediately while
+    /// `completion` still waits until every superseded handle is dropped before boundary
+    /// reclamation.
     pub(crate) fn finish_commit(
         &self,
         generation: u64,
         renews: Vec<RenewAction>,
-        kept_models: Vec<Box<dyn Any + Send>>,
+        retired: Vec<Retired>,
         prior_error: Option<Error>,
         completion: CommitCompletion,
     ) {
@@ -571,7 +571,7 @@ impl Capturer {
                 for done_runner in enqueued {
                     self.readiness.run_renew_for(done_runner, generation);
                 }
-                drop(kept_models);
+                drop(retired);
                 let error = prior_error.unwrap_or(Error::State(
                     "cannot renew capture instances to a retired generation",
                 ));
@@ -583,7 +583,7 @@ impl Capturer {
         let job = PriorityJob::FinishCommit {
             generation,
             renews,
-            kept_models,
+            retired,
             prior_error,
             completion,
         };
@@ -734,7 +734,7 @@ fn handle_priority(
         PriorityJob::FinishCommit {
             generation,
             renews,
-            kept_models,
+            retired,
             prior_error,
             completion,
         } => {
@@ -804,7 +804,7 @@ fn handle_priority(
                 }
                 readiness.run_renew_for(runner, generation);
             }
-            drop(kept_models);
+            drop(retired);
             crate::heap::release_from_capture();
             completion.complete(result);
         }

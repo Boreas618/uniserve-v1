@@ -934,55 +934,22 @@ impl Runner for ModelRunner {
         }))
     }
 
-    /// Prepares the shape of `options` for generation `number`, whose kernels are `kernels`,
-    /// beside the serving one: its graphs over `region` (the runner's own when `None`) with an
-    /// input buffer of `values` bytes a slot, planning in `planning` bytes of planning
-    /// region ([`Graphs::over`]), and every storage of the shape
-    /// that differs from the serving one's allocated on the runner's device. The shape computes
-    /// with `model` when the generation loads one, else with the serving model.
-    ///
-    /// # Errors
-    ///
-    /// As [`ModelRunner::shape`]; [`Error::State`] while another shape is prepared or kept.
-    fn reshape(
-        &mut self,
-        number: u64,
-        (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
-        kernels: Arc<ops::Generation>,
-        (region, values, planning): (Option<platform::Lease>, u64, u64),
-    ) -> Result<bool> {
-        if slot_is_active(&self.shapes) {
-            return Err(Error::State(
-                "a runner prepares one shape at a time: a generation's shape is held",
-            ));
-        }
-
-        let Some(model) = model.map_or(Some(&self.active.model), crate::runner::model::Model::text)
-        else {
-            return Ok(false);
-        };
-        let model = Arc::clone(model);
-        let shape = self.shape(options, &model, true, |inputs| {
-            self.active
-                .graphs
-                .over(kernels, region, inputs, (values, planning))
-        })?;
-        let _ = self.shapes.prepare(Some((number, shape)));
-        Ok(true)
-    }
-
     fn reshaped(&self) -> Option<(u64, &Graphs)> {
-        slot_prepared(&self.shapes).map(|(number, shape)| (number, &shape.graphs))
+        self.shapes
+            .prepared()
+            .map(|(number, shape)| (number, &shape.graphs))
     }
 
     fn reshaped_functions(&self) -> &[String] {
-        slot_prepared(&self.shapes).map_or(&[], |(_, shape)| shape.config.functions.as_slice())
+        self.shapes
+            .prepared()
+            .map_or(&[], |(_, shape)| shape.config.functions.as_slice())
     }
 
     /// The forward of the prepared shape over `graphs`, backed by an isolated `PackageModel`
     /// clone so background capture/planning never contends on the serving worker's Wasm locks.
     fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        let Some((_, prepared)) = slot_prepared(&self.shapes) else {
+        let Some((_, prepared)) = self.shapes.prepared() else {
             return Err(Error::State("the runner prepares no shape"));
         };
         let model = prepared.model.clone_instance()?;
@@ -991,7 +958,7 @@ impl Runner for ModelRunner {
     }
 
     fn reshaped_capture_pair(&self) -> Result<(crate::runner::Pair, Vec<Bucket>)> {
-        let Some((_, prepared)) = slot_prepared(&self.shapes) else {
+        let Some((_, prepared)) = self.shapes.prepared() else {
             return Err(Error::State("the runner prepares no shape"));
         };
         let model = prepared.model.clone_instance()?;
@@ -1007,9 +974,9 @@ impl Runner for ModelRunner {
     }
 
     /// The capture and planning instances of the serving shape computing with an isolated clone of
-    /// `model` (disjoint from the serving instance held by [`Runner::prepare_model`]), each with
-    /// the runner policy of `model`'s modules: the buckets the capture instance states are those
-    /// that policy captures, or a vision runner's own fixed encoder buckets.
+    /// `model` (disjoint from the serving instance held by [`Runner::prepare_resource`]), each
+    /// with the runner policy of `model`'s modules: the buckets the capture instance states are
+    /// those that policy captures, or a vision runner's own fixed encoder buckets.
     fn instances(
         &self,
         model: &crate::runner::model::Model,
@@ -1028,172 +995,170 @@ impl Runner for ModelRunner {
         Ok(Some((capture, planning)))
     }
 
-    /// Holds the instance of the serving shape computing with `model` over graphs beside the
-    /// runner's ([`ModelRunner::next_model`]): the runner's own graphs prepare the generation's
-    /// buckets, and the instance writes the host values of the steps that compute at it.
-    fn prepare_model(&mut self, number: u64, model: &crate::runner::model::Model) -> Result<bool> {
-        let Some(model) = model.text() else {
-            return Ok(false);
-        };
-        if slot_is_active(&self.models) || slot_prepared(&self.shapes).is_some() {
-            return Err(Error::State(
-                "a runner computes with one other model at a time: a generation's model is held",
-            ));
-        }
-
-        let next = self.remodeled(model, self.active.graphs.beside()?)?;
-        let _ = self.models.prepare(Some((number, next)));
-        Ok(true)
-    }
-
-    /// The runner serves the prepared model and its policy, and the instance that held them
-    /// holds what served (`models` trial slot).
-    fn switch_model(&mut self, number: u64) -> Result<bool> {
-        match slot_prepared(&self.models) {
-            None => return Ok(false),
-            Some((prepared, _)) if prepared != number => {
-                return Err(Error::Invariant(format!(
-                    "generation {number} switches, and the runner prepared the model of generation \
-                     {prepared}"
-                )));
-            }
-            Some(_) => {}
-        }
-        if !self.models.switch() {
-            return Ok(false);
-        }
-        if let Some((_, kept)) = self.models.serving_mut().as_mut() {
-            std::mem::swap(&mut self.active.model, &mut kept.active.model);
-            std::mem::swap(&mut self.active.policy, &mut kept.active.policy);
-            std::mem::swap(&mut self.active.drafts, &mut kept.active.drafts);
-        }
-        Ok(true)
-    }
-
-    fn commit_model(&mut self, number: u64) -> bool {
-        self.take_committed_model(number).0
-    }
-
-    fn take_committed_model(
+    fn prepare_resource(
         &mut self,
         number: u64,
-    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
-        if !slot_kept(&self.models).is_some_and(|(kept, _)| kept == number) {
-            return (false, None);
-        }
-        let _ = self.models.commit();
-        match self.models.serving_mut().take() {
-            Some((_, kept)) => (true, Some(Box::new(kept))),
-            None => (false, None),
-        }
-    }
-
-    fn rollback_model(&mut self, number: u64) {
-        if take_slot_prepared(&mut self.models, number).is_some() {
-            return;
-        }
-        if let Some(mut instance) = take_slot_kept(&mut self.models, number) {
-            self.exchange_model(&mut instance);
-        }
-    }
-
-    fn begin_trial_protection(&mut self, number: u64) -> Result<()> {
-        if let Some(arena) = &self.arena {
-            service::lock(arena).begin_trial(number, self.stream.as_ref())?;
-        }
-        Ok(())
-    }
-
-    fn commit_trial_protection(&mut self, number: u64) -> Result<()> {
-        if let Some(arena) = &self.arena {
-            service::lock(arena).commit_trial(number, self.stream.as_ref())?;
-        }
-        Ok(())
-    }
-
-    fn rollback_trial_protection(&mut self, number: u64) -> Result<()> {
-        if let Some(arena) = &self.arena {
-            service::lock(arena).rollback_trial(number, self.stream.as_ref())?;
-        }
-        Ok(())
-    }
-
-    fn switch_shape(&mut self, number: u64) -> Result<bool> {
-        match slot_prepared(&self.shapes) {
-            None => return Ok(false),
-            Some((prepared, _)) if prepared != number => {
-                return Err(Error::Invariant(format!(
-                    "generation {number} switches, and the runner prepared the shape of \
-                     generation {prepared}"
-                )));
+        spec: crate::runner::PrepareSpec<'_>,
+    ) -> Result<bool> {
+        match spec {
+            crate::runner::PrepareSpec::Model(model) => {
+                let Some(model) = model.text() else {
+                    return Ok(false);
+                };
+                if self.models.is_active() || self.shapes.prepared().is_some() {
+                    return Err(Error::State(
+                        "a runner computes with one other model at a time: a generation's model is \
+                         held",
+                    ));
+                }
+                let next = self.remodeled(model, self.active.graphs.beside()?)?;
+                self.models.prepare(number, next)?;
+                Ok(true)
             }
-            Some(_) => {}
+            crate::runner::PrepareSpec::Shape {
+                options,
+                model,
+                kernels,
+                region: (region, values, planning),
+            } => {
+                if self.shapes.is_active() {
+                    return Err(Error::State(
+                        "a runner prepares one shape at a time: a generation's shape is held",
+                    ));
+                }
+                let Some(model) =
+                    model.map_or(Some(&self.active.model), crate::runner::model::Model::text)
+                else {
+                    return Ok(false);
+                };
+                let model = Arc::clone(model);
+                let shape = self.shape(options, &model, true, |inputs| {
+                    self.active
+                        .graphs
+                        .over(kernels, region, inputs, (values, planning))
+                })?;
+                self.shapes.prepare(number, shape)?;
+                Ok(true)
+            }
         }
-
-        self.settle(None)?;
-        self.active.graphs.rollback(number)?;
-
-        let Some((_, prepared)) = slot_prepared(&self.shapes) else {
-            return Err(Error::Invariant(format!(
-                "generation {number}'s prepared shape left the runner during its switch"
-            )));
-        };
-        prepared.graphs.take_over(&self.active.graphs)?;
-        if !self.shapes.switch() {
-            return Err(Error::Invariant(format!(
-                "generation {number}'s prepared shape left the runner during its switch"
-            )));
-        }
-        if let Some((_, kept)) = self.shapes.serving_mut().as_mut() {
-            std::mem::swap(&mut self.active, kept);
-            *self.cached_decision.borrow_mut() = None;
-            kept.slots.carry(&self.active.slots)?;
-        }
-        Ok(true)
     }
 
-    fn commit_shape(&mut self, number: u64) -> Result<bool> {
-        self.take_committed_shape(number)
-            .map(|(reshaped, _)| reshaped)
+    fn switch_resource(&mut self, resource: crate::runner::Resource, number: u64) -> Result<bool> {
+        match resource {
+            crate::runner::Resource::Model => {
+                let active = &mut self.active;
+                self.models.switch(number, |kept| {
+                    std::mem::swap(&mut active.model, &mut kept.active.model);
+                    std::mem::swap(&mut active.policy, &mut kept.active.policy);
+                    std::mem::swap(&mut active.drafts, &mut kept.active.drafts);
+                    Ok(())
+                })
+            }
+            crate::runner::Resource::Shape => {
+                // Validate candidate generation match and complete fallible pre-switch work
+                // (`settle`, `graphs.rollback`, `take_over`) before mutating `self.shapes`.
+                match self.shapes.prepared() {
+                    None => return Ok(false),
+                    Some((prepared, _)) if prepared != number => {
+                        return Err(Error::Invariant(format!(
+                            "generation {number} switches, and the runner prepared the shape of \
+                             generation {prepared}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                self.settle(None)?;
+                self.active.graphs.rollback(number)?;
+                if let Some((_, prepared)) = self.shapes.prepared() {
+                    prepared.graphs.take_over(&self.active.graphs)?;
+                }
+                let active = &mut self.active;
+                let cached_decision = &self.cached_decision;
+                let staged = &mut self.staged;
+                self.shapes.switch(number, |kept| {
+                    std::mem::swap(active, kept);
+                    *cached_decision.borrow_mut() = None;
+                    *staged = None;
+                    kept.slots.carry(&active.slots)
+                })
+            }
+        }
     }
 
-    fn take_committed_shape(
+    fn commit_resource(
         &mut self,
+        resource: crate::runner::Resource,
         number: u64,
-    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
-        if !slot_kept(&self.shapes).is_some_and(|(kept, _)| kept == number) {
-            return Ok((false, None));
+    ) -> Result<crate::runner::Committed> {
+        match resource {
+            crate::runner::Resource::Model => match self.models.commit(number) {
+                Some(kept) => Ok(crate::runner::Committed::new(
+                    true,
+                    Some(crate::runner::Retired::model(kept)),
+                )),
+                None => Ok(crate::runner::Committed::NONE),
+            },
+            crate::runner::Resource::Shape => match self.shapes.commit(number) {
+                Some(shape) => {
+                    shape.graphs.wait()?;
+                    Ok(crate::runner::Committed::new(
+                        true,
+                        Some(crate::runner::Retired::form(Box::new(shape))),
+                    ))
+                }
+                None => Ok(crate::runner::Committed::NONE),
+            },
         }
-        let _ = self.shapes.commit();
-        let Some((_, shape)) = self.shapes.serving_mut().take() else {
-            return Ok((false, None));
-        };
-        shape.graphs.wait()?;
-        Ok((true, Some(Box::new(shape))))
     }
 
-    fn rollback_shape(&mut self, number: u64) -> Result<bool> {
-        if let Some(shape) = take_slot_prepared(&mut self.shapes, number) {
-            shape.graphs.wait()?;
-            drop(shape);
-            return Ok(false);
+    fn rollback_resource(
+        &mut self,
+        resource: crate::runner::Resource,
+        number: u64,
+    ) -> Result<bool> {
+        match resource {
+            crate::runner::Resource::Model => {
+                let active = &mut self.active;
+                self.models.rollback(
+                    number,
+                    |_| Ok(()),
+                    || Ok(()),
+                    |mut kept| {
+                        std::mem::swap(&mut active.model, &mut kept.active.model);
+                        std::mem::swap(&mut active.policy, &mut kept.active.policy);
+                        std::mem::swap(&mut active.drafts, &mut kept.active.drafts);
+                        Ok(())
+                    },
+                )
+            }
+            crate::runner::Resource::Shape => {
+                if self.shapes.kept().is_some_and(|(kept, _)| kept == number) {
+                    self.settle(None)?;
+                }
+                let active = &mut self.active;
+                let cached_decision = &self.cached_decision;
+                let staged = &mut self.staged;
+                self.shapes.rollback(
+                    number,
+                    |shape| {
+                        shape.graphs.wait()?;
+                        drop(shape);
+                        Ok(())
+                    },
+                    || Ok(()),
+                    |mut shape| {
+                        shape.graphs.take_over(&active.graphs)?;
+                        std::mem::swap(active, &mut shape);
+                        *cached_decision.borrow_mut() = None;
+                        *staged = None;
+                        shape.slots.carry(&active.slots)?;
+                        shape.graphs.wait()?;
+                        drop(shape);
+                        Ok(())
+                    },
+                )
+            }
         }
-        if !slot_kept(&self.shapes).is_some_and(|(kept, _)| kept == number) {
-            return Ok(false);
-        }
-
-        self.settle(None)?;
-        let Some(mut shape) = take_slot_kept(&mut self.shapes, number) else {
-            return Err(Error::Invariant(format!(
-                "the shape generation {number} kept left the runner during its rollback"
-            )));
-        };
-        shape.graphs.take_over(&self.active.graphs)?;
-        self.exchange(&mut shape);
-        shape.slots.carry(&self.active.slots)?;
-        shape.graphs.wait()?;
-        drop(shape);
-        Ok(true)
     }
 
     /// Prepares the inputs of a step of `batch` over `tables`.

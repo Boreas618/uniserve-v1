@@ -16,17 +16,12 @@ impl KvStorage {
     /// Copies each page of `moves` to its new place, `(from, to)` across the arena's sub-region(s),
     /// with the per-page state of every page in an appended class's block, on `stream` (using the
     /// shared batched SM copy kernel in protected mode, never `cuMemcpyBatchAsync_v2`).
-    ///
-    /// Enforces the uncommitted-trial isolation barrier: while [`Self::begin_trial`] is active,
-    /// any cross-subregion move publishing into `ImmutableArena` is refused before any GPU work is
-    /// issued.
     pub fn move_pages(
         &mut self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
     ) -> Result<Option<Event<Pending>>> {
         let (arena_rw, arena_ro) = self.region_ids();
-        let trial_active = self.publisher.is_trial_active();
         let mut translated = Vec::with_capacity(moves.len());
         for (from, to) in moves {
             if from.bytes != to.bytes {
@@ -36,12 +31,6 @@ impl KvStorage {
                 )));
             }
             let dst_is_ro = self.arena.is_dual() && arena_ro == Some(to.arena);
-            if trial_active && dst_is_ro && arena_ro != Some(from.arena) {
-                return Err(Error::State(
-                    "trial blocks must stay in MutableArena and never publish to ImmutableArena \
-                     before generation::commit",
-                ));
-            }
             let from_off = self.arena.translate_page(from, arena_rw, arena_ro)?;
             let to_off = self.arena.translate_page(to, arena_rw, arena_ro)?;
             translated.push((from_off, to_off, from.bytes, dst_is_ro));

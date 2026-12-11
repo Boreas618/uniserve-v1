@@ -149,11 +149,12 @@ struct LoggingRunner {
     /// When `true`, `forward` appends a second `scaled` launch so candidate model updates produce
     /// a distinct launch table from the serving runner (mirroring a kernel-replacing package).
     extra_scale: bool,
-    /// When `true`, `prepare_model`/`switch_model`/`commit_model` accept a `Change::Model` update
-    /// so tests can exercise the live `Thread::prepare_runner` remodel path end-to-end.
+    /// When `true`, `prepare_resource`/`switch_resource`/`commit_resource` accept a `Change::Model`
+    /// update so tests can exercise the live `Thread::prepare_runner` remodel path end-to-end.
     accept_model: bool,
-    /// Optional kept-model handle returned by `take_committed_model` to test off-worker drop.
-    kept_model: Option<Box<dyn std::any::Any + Send>>,
+    /// Optional retired handle returned by `commit_resource(Resource::Model, _)` to test
+    /// off-worker drop.
+    kept_model: Option<crate::runner::Retired>,
     /// Channel gate invoked in `idle_inputs` during background capture to pause, release, or fail
     /// cold-bucket captures deterministically without sleeping.
     cold_gate: Option<Arc<ColdCaptureGate>>,
@@ -485,27 +486,31 @@ impl Runner for LoggingRunner {
         Ok(platform::Event::empty())
     }
 
-    fn prepare_model(
+    fn prepare_resource(
         &mut self,
         _number: u64,
-        _model: &crate::runner::model::Model,
+        spec: crate::runner::PrepareSpec<'_>,
     ) -> Result<bool> {
-        Ok(self.accept_model)
+        Ok(matches!(spec, crate::runner::PrepareSpec::Model(_)) && self.accept_model)
     }
 
-    fn switch_model(&mut self, _number: u64) -> Result<bool> {
-        Ok(self.accept_model)
+    fn switch_resource(&mut self, resource: crate::runner::Resource, _number: u64) -> Result<bool> {
+        Ok(resource == crate::runner::Resource::Model && self.accept_model)
     }
 
-    fn commit_model(&mut self, _number: u64) -> bool {
-        self.accept_model
-    }
-
-    fn take_committed_model(
+    fn commit_resource(
         &mut self,
+        resource: crate::runner::Resource,
         _number: u64,
-    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
-        (self.accept_model, self.kept_model.take())
+    ) -> Result<crate::runner::Committed> {
+        if resource == crate::runner::Resource::Model {
+            Ok(crate::runner::Committed::new(
+                self.accept_model,
+                self.kept_model.take(),
+            ))
+        } else {
+            Ok(crate::runner::Committed::NONE)
+        }
     }
 }
 
@@ -1915,9 +1920,11 @@ fn commit_drops_replaced_model_off_worker_without_stalling_batches() {
 
     let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
     runner.accept_model = true;
-    runner.kept_model = Some(Box::new(HeldModelDrop {
-        entered: drop_entered_tx,
-        release: drop_release_rx,
+    runner.kept_model = Some(crate::runner::Retired::on_drop(move || {
+        let _ = HeldModelDrop {
+            entered: drop_entered_tx,
+            release: drop_release_rx,
+        };
     }));
 
     let worker = Worker::spawn(
