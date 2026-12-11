@@ -598,8 +598,14 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
+        // Cancel any in-flight drain callbacks (`draining`, `idle_replies`, `drained`) before
+        // queuing `epoch::promote` (`Message::Resume`) on `Lane::Serial`.
+        self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
+        self.storage.promote_gen = self.storage.promote_gen.wrapping_add(1);
+        self.storage.promoting = true;
+        let promote_gen = self.storage.promote_gen;
         // A start readied before it parked is promoted once with what readying did; any later
-        // promotion (a rollback's, of the engine a drain parked) does all of it again.
+        // promotion (a rollback's, of an engine a drain parked or aborted) does all of it again.
         let readied = self.storage.readied.take().is_some();
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
@@ -623,11 +629,15 @@ impl EpochLoop {
                 }
                 opened
             },
-            |opened, proc: &mut EpochLoop| proc.opened(opened),
+            move |opened, proc: &mut EpochLoop| proc.opened(promote_gen, opened),
         ));
     }
 
-    pub(super) fn opened(&mut self, opened: Result<epoch::Opening>) {
+    pub(super) fn opened(&mut self, promote_gen: u64, opened: Result<epoch::Opening>) {
+        if self.storage.promote_gen != promote_gen {
+            return;
+        }
+        self.storage.promoting = false;
         let opening = match opened {
             Ok(opening) => opening,
             Err(error) => {
@@ -638,7 +648,10 @@ impl EpochLoop {
                 );
             }
         };
-        if !matches!(self.lifecycle, Lifecycle::Starting | Lifecycle::Parked) {
+        if !matches!(
+            self.lifecycle,
+            Lifecycle::Starting | Lifecycle::Parked | Lifecycle::Draining
+        ) {
             return;
         }
 
@@ -826,11 +839,19 @@ impl EpochLoop {
     /// every scheduler's reply and queues the drain's end on the operations thread, behind the
     /// releases of the `Shrunk`s that preceded it.
     pub(super) fn drain(&mut self, drain: proto::process::Drain) {
-        match lifecycle::drain(&mut self.lifecycle, drain.epoch) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(report) => return self.report(report),
+        let overtaking_promote = self.storage.promoting
+            && matches!(self.lifecycle, Lifecycle::Parked | Lifecycle::Draining);
+        if overtaking_promote {
+            self.lifecycle = Lifecycle::Draining;
+        } else {
+            match lifecycle::drain(&mut self.lifecycle, drain.epoch) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(report) => return self.report(report),
+            }
         }
+        self.storage.promoting = false;
+        self.storage.promote_gen = self.storage.promote_gen.wrapping_add(1);
         self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
         let drain_gen = self.storage.drain_gen;
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.generations.update) {
@@ -1010,12 +1031,7 @@ impl EpochLoop {
                 move |all_idle, proc: &mut EpochLoop| {
                     if !all_idle
                         || proc.storage.drain_gen != drain_gen
-                        || !matches!(
-                            proc.lifecycle,
-                            Lifecycle::Draining {
-                                serves_again: false
-                            }
-                        )
+                        || proc.lifecycle != Lifecycle::Draining
                     {
                         return;
                     }
@@ -1082,20 +1098,14 @@ impl EpochLoop {
                     return;
                 }
                 proc.outputs_sent();
-                let binding = if release_steps
-                    && has_schedulers
-                    && matches!(
-                        proc.lifecycle,
-                        Lifecycle::Draining {
-                            serves_again: false
-                        }
-                    ) {
-                    proc.engine
-                        .as_ref()
-                        .map(|engine| Arc::clone(&engine.execution.binding))
-                } else {
-                    None
-                };
+                let binding =
+                    if release_steps && has_schedulers && proc.lifecycle == Lifecycle::Draining {
+                        proc.engine
+                            .as_ref()
+                            .map(|engine| Arc::clone(&engine.execution.binding))
+                    } else {
+                        None
+                    };
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
                     move || binding.map(|binding| binding.release_step_pages()),
@@ -1138,9 +1148,7 @@ impl EpochLoop {
     }
 
     pub(super) fn drained(&mut self, epoch: u64, drain_gen: u64) {
-        if self.storage.drain_gen != drain_gen
-            || !matches!(self.lifecycle, Lifecycle::Draining { .. })
-        {
+        if self.storage.drain_gen != drain_gen || self.lifecycle != Lifecycle::Draining {
             return;
         }
         if lock(&self.storage.switch_host).has_attached_hosts()
@@ -1162,14 +1170,10 @@ impl EpochLoop {
                 }
             }));
         }
-        let serves_again =
-            lifecycle::drained(&mut self.lifecycle, &mut self.storage.growth.pending);
+        lifecycle::drained(&mut self.lifecycle, &mut self.storage.growth.pending);
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
         self.announce(false);
-        if serves_again {
-            self.open_admission();
-        }
     }
 
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
@@ -1511,11 +1515,10 @@ mod tests {
         main.requests.warmed = true;
         let done = main.jobs.completions();
 
-        // Drain #1 starts from Serving with a concurrent Promote (`serves_again = true`),
-        // allocating `drain_gen = 1`.
+        // Drain #1 starts from Serving (`drain_gen = 1`), and a rollback `Promote` cancels it
+        // immediately while both `drain1_tx` and `idle1_tx` are still stuck open.
         main.lifecycle = Lifecycle::Serving;
         assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
-        main.lifecycle = Lifecycle::Draining { serves_again: true };
         main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
         let gen1 = main.storage.drain_gen;
         assert_eq!(gen1, 1);
@@ -1531,26 +1534,31 @@ mod tests {
             Some(vec![idle1_rx]),
         );
 
-        // Drain #1's `replies` finishes FIRST while its `idle_replies` is still in flight:
-        // because `serves_again = true` (rollback Promote already arrived), Drain #1 must SKIP
-        // `release_step_pages` completely and transition straight back to `Lifecycle::Serving`.
-        drain1_tx.send(()).unwrap();
+        // Rollback `Promote` arrives while Drain #1 is still stuck (neither `drain1_tx` nor
+        // `idle1_tx` has fired): `open_admission()` bumps `drain_gen` to `2` and immediately
+        // transitions `Draining -> Serving` without waiting for `drain1_tx`!
+        let serving = lifecycle::serving(main.launch.engine, main.generations.generation);
+        assert_eq!(lifecycle::promote(&mut main.lifecycle, serving), Ok(true));
+        main.open_admission();
+        assert_eq!(main.storage.drain_gen, 2);
         while main.lifecycle != Lifecycle::Serving {
-            let finish = done.recv_timeout(LONG).expect("Drain #1 completion");
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("immediate Promote completion");
             finish.apply(&mut main);
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
             0,
-            "drain with serves_again=true must never release step pages right before re-promoting"
+            "cancelled Drain #1 must not have released step pages"
         );
 
-        // Drain #2 begins from Serving (`serves_again = false`), bumping `drain_gen` to `2` with
-        // active requests in flight (`drain2_tx` and `idle2_tx` both held open).
+        // Drain #2 begins from Serving, bumping `drain_gen` to `3` with active requests in flight
+        // (`drain2_tx` and `idle2_tx` both held open).
         assert_eq!(lifecycle::drain(&mut main.lifecycle, 2), Ok(true));
         main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
         let gen2 = main.storage.drain_gen;
-        assert_eq!(gen2, 2);
+        assert_eq!(gen2, 3);
         let (drain2_tx, drain2_rx) = crossbeam_channel::bounded(1);
         let (idle2_tx, idle2_rx) = crossbeam_channel::bounded(1);
         main.draining(
@@ -1562,12 +1570,15 @@ mod tests {
             Some(vec![idle2_rx]),
         );
 
-        // Stale `idle1_tx` from rolled-back Drain #1 now fires while Drain #2 is actively
-        // `Lifecycle::Draining`. Its detached callback must be dropped by `drain_gen != 2` and
-        // MUST NOT enqueue `binding.release_step_pages()`.
+        // Stale `idle1_tx` and `drain1_tx` from cancelled Drain #1 now fire while Drain #2 is
+        // actively `Lifecycle::Draining`. Both detached callbacks must be dropped by
+        // `drain_gen != 3` and MUST NOT release step pages or park Drain #2.
         idle1_tx.send(()).unwrap();
-        let stale_finish = done.recv_timeout(LONG).expect("stale idle1 completion");
-        stale_finish.apply(&mut main);
+        drain1_tx.send(()).unwrap();
+        for _ in 0..2 {
+            let stale_finish = done.recv_timeout(LONG).expect("stale Drain #1 completion");
+            stale_finish.apply(&mut main);
+        }
 
         // Flush `Lane::Serial` with a deterministic barrier job so any wrongly enqueued
         // `release_step_pages()` would have executed before we assert.
@@ -1586,14 +1597,9 @@ mod tests {
         assert_eq!(
             release_calls.load(Ordering::Acquire),
             0,
-            "stale Drain #1 idle_replies must never release step pages during active Drain #2"
+            "stale Drain #1 callbacks must never release step pages during active Drain #2"
         );
-        assert!(matches!(
-            main.lifecycle,
-            Lifecycle::Draining {
-                serves_again: false
-            }
-        ));
+        assert_eq!(main.lifecycle, Lifecycle::Draining);
 
         // Now Drain #2's own `idle_replies` fires while `serves_again = false`: must release step
         // pages immediately.
@@ -1620,7 +1626,7 @@ mod tests {
             complete: false,
         });
         assert_eq!(
-            main.storage.drain_gen, 3,
+            main.storage.drain_gen, 4,
             "EpochLoop::drain must monotonically increment drain_gen"
         );
         while main.lifecycle != Lifecycle::Parked {
@@ -2117,5 +2123,252 @@ mod tests {
         remote.close();
         peer_thread.join().unwrap();
         drop(server);
+    }
+
+    /// A `Drain` arriving while an immediate `Promote` (`open_admission`) is still queued on
+    /// `Lane::Serial` must invalidate the stale `opened()` callback (`promote_gen`), keep the
+    /// engine in `Lifecycle::Draining`, and run the new drain behind `epoch::promote` on
+    /// `Lane::Serial`.
+    #[test]
+    fn drain_overtaking_in_flight_promote_re_drains_and_ignores_stale_opened() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    Vec::new(),
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Draining;
+        let done = main.jobs.completions();
+
+        // Start immediate Promote from Draining, then before `opened()` applies on the control
+        // thread, issue a fresh Drain that overtakes it.
+        main.open_admission();
+        assert!(main.storage.promoting);
+        let stale_promote_gen = main.storage.promote_gen;
+        main.drain(proto::process::Drain {
+            epoch: 7,
+            shrink: false,
+            lend: false,
+            complete: true,
+        });
+        assert!(!main.storage.promoting);
+        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+
+        // Process all queued jobs (stale `opened(stale_promote_gen)` must be ignored, and the
+        // overtaking Drain #7 must complete and park the engine).
+        while main.lifecycle != Lifecycle::Parked {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("overtaking drain completion");
+            finish.apply(&mut main);
+        }
+        assert_eq!(main.lifecycle, Lifecycle::Parked);
+    }
+
+    /// `Drain` arriving while `Lifecycle::Parked && promoting` (overtaking an in-flight
+    /// `epoch::promote` queued on `Lane::Serial` from a freshly parked epoch) must NOT immediately
+    /// report `Drained` and let `epoch::promote` resume schedulers behind its back; it must
+    /// transition to `Draining`, invalidate `promote_gen`, enqueue `epoch::drain` behind
+    /// `epoch::promote`, ignore the stale `opened()` callback, and report `Drained` only once the
+    /// overtaking drain finishes.
+    #[test]
+    fn drain_overtaking_in_flight_promote_from_parked_re_drains_and_ignores_stale_opened() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    Vec::new(),
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Parked;
+        let done = main.jobs.completions();
+
+        // Start Promote from Parked, then issue Drain before `opened()` lands on the control
+        // thread.
+        main.open_admission();
+        assert!(main.storage.promoting);
+        assert_eq!(main.lifecycle, Lifecycle::Parked);
+        let stale_promote_gen = main.storage.promote_gen;
+
+        main.drain(proto::process::Drain {
+            epoch: 8,
+            shrink: false,
+            lend: false,
+            complete: true,
+        });
+        assert_eq!(
+            main.lifecycle,
+            Lifecycle::Draining,
+            "Drain overtaking Promote from Parked must enter Draining rather than staying Parked"
+        );
+        assert!(!main.storage.promoting);
+        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+
+        // Process queued jobs in order: stale `opened(stale_promote_gen)` must be ignored and
+        // Drain #8 must run behind Promote and park the engine before reporting `Drained(8)`.
+        while main.lifecycle != Lifecycle::Parked {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("overtaking drain completion from Parked");
+            finish.apply(&mut main);
+        }
+        assert_eq!(main.lifecycle, Lifecycle::Parked);
+
+        let mut daemon = Connection::new(daemon_process).unwrap();
+        let mut saw_drained = false;
+        while let Ok(Some(upstream)) =
+            daemon.recv::<proto::process::Upstream>(std::time::Duration::from_millis(200))
+        {
+            if let Some(proto::process::upstream::Kind::Report(proto::process::Report {
+                kind: Some(proto::process::report::Kind::Drained(drained)),
+            })) = upstream.kind
+                && drained.epoch == 8
+            {
+                saw_drained = true;
+                break;
+            }
+        }
+        assert!(
+            saw_drained,
+            "overtaking drain from Parked must report Drained(8) once finished"
+        );
+    }
+
+    /// `Output::DrainFailed` from a scheduler must report a non-fatal `FaultKind::Drain` to the
+    /// daemon without killing or ending the epoch so the daemon's `Updater` can roll back and
+    /// promote the previous engine cleanly.
+    #[test]
+    fn scheduler_drain_failed_output_reports_non_fatal_fault_kind_drain() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch,
+        )
+        .unwrap();
+        main.lifecycle = Lifecycle::Serving;
+
+        main.output(
+            0,
+            crate::scheduler::Output::DrainFailed("target cannot fit migrated cache".to_owned()),
+        );
+        assert!(
+            main.ending.is_none(),
+            "Output::DrainFailed must not terminate the epoch"
+        );
+        assert_eq!(main.lifecycle, Lifecycle::Serving);
+
+        let mut daemon = Connection::new(daemon_process).unwrap();
+        let upstream = daemon
+            .recv::<proto::process::Upstream>(LONG)
+            .expect("read upstream frame")
+            .expect("FaultKind::Drain upstream frame");
+        match upstream.kind {
+            Some(proto::process::upstream::Kind::Report(proto::process::Report {
+                kind: Some(proto::process::report::Kind::Fault(fault)),
+            })) => {
+                assert_eq!(
+                    proto::process::FaultKind::try_from(fault.kind),
+                    Ok(proto::process::FaultKind::Drain)
+                );
+                assert!(fault.reason.contains("target cannot fit migrated cache"));
+            }
+            other => panic!("expected FaultKind::Drain report, got {other:?}"),
+        }
     }
 }

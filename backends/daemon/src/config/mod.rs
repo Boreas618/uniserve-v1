@@ -805,15 +805,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             }
             load
         },
-        kv_cache: {
-            let mut kv_cache = config.engine.kv_cache.clone();
-            // Bound handoff lends, draining fallbacks, import waits, and pre-copy holders by
-            // `kv_cache_config.lease` when stated, or by `admin_config.node_lease` otherwise
-            // (matching `updates::observe::span`), so an unset KV lease never turns into an
-            // unbounded (`u64::MAX`) circular memory deadlock during epoch drain.
-            kv_cache.lease = kv_cache.lease.or(Some(config.service.admin.node_lease));
-            kv_cache
-        },
+        kv_cache: config.engine.kv_cache.clone(),
         moe: config.engine.moe.clone(),
         cuda_graph: config.engine.cuda_graph.clone(),
         builder: config.engine.builder.clone(),
@@ -1517,18 +1509,15 @@ mod tests {
     }
 
     #[test]
-    fn engine_config_bounds_unset_kv_cache_lease_by_node_lease() {
+    fn engine_config_preserves_unset_kv_cache_lease_without_substituting_node_lease() {
         let mut config = valid_config();
         config.service.admin.node_lease = Duration::from_secs(42);
         config.engine.kv_cache.lease = None;
         let engine = engine_config(&config).expect("default engine config");
-        assert_eq!(engine.kv_cache.lease, Some(Duration::from_secs(42)));
-        assert_eq!(
-            proto::config::Tuning::of(&engine, 1).lease,
-            Some(Duration::from_secs(42))
-        );
+        assert_eq!(engine.kv_cache.lease, None);
+        assert_eq!(proto::config::Tuning::of(&engine, 1).lease, None);
 
-        // An explicit `kv_cache_config.lease` is preserved over `admin_config.node_lease`.
+        // An explicit `kv_cache_config.lease` is preserved unchanged.
         config.engine.kv_cache.lease = Some(Duration::from_secs(75));
         let explicit = engine_config(&config).expect("explicit lease engine config");
         assert_eq!(explicit.kv_cache.lease, Some(Duration::from_secs(75)));

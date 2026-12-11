@@ -6973,3 +6973,684 @@ fn cache_reporting_emits_truthful_snapshot_deltas_and_respects_disable() {
         "disabling cache reporting must immediately stop delta emission"
     );
 }
+
+/// When `kv_cache_config.lease` is unset (`None`), a target scheduler whose settled arena cannot
+/// hold a migrated continuation's cache (`Message::Growing(None)` clears post-switch growth) must
+/// immediately emit `Output::DrainFailed` (so `EpochLoop` reports `FaultKind::Drain` for immediate
+/// rollback) and submit a zero-page `Request::Import { tables: [] }` to return the lender's
+/// standing lend instead of deadlocking forever.
+#[test]
+fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
+    use super::handoff::ImportPhase;
+
+    // Dual-arena target with `kv_rw = 2` pages, `kv_ro = 1` page (at its 1-segment floor,
+    // `free_pool = 0`), numbered up to 8 pages with post-switch growth initially outstanding.
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(2, 1);
+    sched.policy.config.lease = None;
+    sched.arenas.numbered_bytes.insert(0, 8 * PAGE);
+    sched.arenas.part_bytes.insert(0, PAGE);
+    sched.arenas.part_bytes.insert(1, PAGE);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 8;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.max_running_requests = 8;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // Post-switch growth is still outstanding up to 8 pages, so admission accepts a 4-page
+    // migrated continuation and parks its import waiting for room.
+    sched.apply(Message::Growing(0, Some(8)));
+    let cont = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(701),
+        trace: 0,
+        prompt_token_ids: vec![1; 65],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            resume: Some(proto::request::CacheResume {
+                epoch: sched.policy.epoch + 1,
+                request_id: 701,
+                num_computed_tokens: 64,
+            }),
+            ..proto::request::CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 9,
+            owner: 42,
+            tokens: 64,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(cont)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+
+    // Pump scheduler steps until off-thread chain hashing completes, answering pipelined
+    // `Attach` and `Take` requests so the handoff reaches `ImportPhase::Handoff`.
+    let mut attached_owner = None;
+    let mut take_answered = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (attached_owner.is_none() || !take_answered) && std::time::Instant::now() < deadline {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { owner, .. } => {
+                    attached_owner = Some(owner);
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    take_answered = true;
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+    let owner = attached_owner.expect("continuation attached");
+    sched.step();
+    assert!(
+        matches!(
+            sched.handoff.imports.get(&owner).map(|p| &p.phase),
+            Some(ImportPhase::Handoff { .. })
+        ),
+        "handoff must stay parked while post-switch growth is still outstanding"
+    );
+    while let Ok(out) = out_rx.try_recv() {
+        assert!(
+            !matches!(out, Output::DrainFailed(_)),
+            "must not emit DrainFailed while Message::Growing is still active"
+        );
+    }
+
+    // Post-switch growth and dual-arena expansion both settle without adding enough pages
+    // (`Message::CancelExpand` + `Message::Growing(0, None)`): 4-page import exceeds 2-page
+    // `kv_rw` capacity with `ro` at its 1-segment floor and `free_pool == 0` -> must immediately
+    // emit `Output::DrainFailed` and submit zero-page `Request::Import { tables: [] }` to return
+    // the standing lend.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        free_units: 0,
+        donor_pinned: true,
+    });
+    sched.apply(Message::Growing(0, None));
+    sched.step();
+
+    let mut saw_drain_failed = false;
+    while let Ok(out) = out_rx.try_recv() {
+        if matches!(out, Output::DrainFailed(_)) {
+            saw_drain_failed = true;
+        }
+    }
+    assert!(
+        saw_drain_failed,
+        "target unable to fit migrated cache after growth and expansion settle must emit \
+         Output::DrainFailed"
+    );
+    let return_req = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            Request::Import {
+                owner: rpc_owner,
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if rpc_owner == owner && tables.is_empty() && lender.owner == OwnerId(42) => Some(id),
+            _ => None,
+        });
+    let return_id = return_req.expect(
+        "unrecoverable handoff must submit zero-page Request::Import to return standing lend",
+    );
+    assert!(matches!(
+        sched.handoff.imports.get(&owner).map(|p| &p.phase),
+        Some(ImportPhase::Returning { .. })
+    ));
+
+    // Once the zero-page lend-return completes, `ImportPhase::Returning` cleans up cleanly.
+    push_completion(
+        &mut pool,
+        return_id,
+        Completion::Imported { pages: Vec::new() },
+    );
+    sched.step();
+    assert!(!sched.handoff.imports.contains_key(&owner));
+}
+
+/// Rollback `Message::Resume` during a stuck drain (including with `kv_cache_config.lease == None`)
+/// must immediately cancel `lifecycle.draining`, drop `drain.reply` and `drain.idle_reply` so
+/// detached waiters unblock, uncordon `Serving`, and resume accepting new requests.
+#[test]
+fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(8, 8);
+    sched.policy.config.lease = None;
+    sched.groups[0].capacity.slots = 8;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.max_running_requests = 8;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // Start a lending drain with a standing lent owner keeping the drain open, plus an active
+    // `AwaitDrainIdle` waiter still pending (because an in-flight batch is simulated on group 0).
+    let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
+    let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+    let mut drain = Drain::new(
+        MigrationCause::Drain,
+        Some(sched.clock.now()),
+        None,
+        true,
+        true,
+        drain_tx,
+    );
+    drain
+        .lent
+        .insert(OwnerId(99), proto::request::RequestId(501));
+    sched.lifecycle.draining = Some(drain);
+    sched.groups[0].in_flight = 1;
+    sched.apply(Message::AwaitDrainIdle(idle_tx));
+    sched.take(hlse_core::serving::Input::Drain {
+        deadline: None,
+        lend: true,
+        fallback: None,
+        wave_limit: Some(usize::MAX),
+    });
+    sched.perform();
+    // Neither waiter may have fired yet while the drain is stuck.
+    assert!(matches!(
+        drain_rx.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        idle_rx.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    ));
+
+    // Rollback `Message::Resume` arrives while the drain is still stuck:
+    // immediately cancels the drain, drops both waiters (disconnected, not parked), and uncordons.
+    sched.groups[0].in_flight = 0;
+    sched.apply(Message::Resume);
+    assert!(sched.lifecycle.draining.is_none());
+    assert!(!sched.lifecycle.paused);
+    assert!(matches!(
+        drain_rx.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    ));
+    assert!(matches!(
+        idle_rx.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    ));
+
+    // A fresh request submitted after rollback `Resume` is admitted immediately (not rejected as
+    // draining).
+    let fresh = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(702),
+        trace: 0,
+        prompt_token_ids: vec![1; 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(fresh)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    assert!(
+        sched.requests.contains_key(&proto::request::RequestId(702)),
+        "scheduler must admit fresh requests immediately after Resume cancels a stuck drain"
+    );
+}
+
+/// A same-epoch P/D continuation (`cache.resume.epoch == sched.policy.epoch`) that cannot fit —
+/// either rejected before `Attach` (`exceeds_capacity`) or settled in `submit_roomed_imports` —
+/// must return its standing lend via zero-page `Request::Import { tables: [] }` so `lease == None`
+/// never leaks prefill pages, yet must NEVER emit `Output::DrainFailed` (which would roll back an
+/// unrelated `Stage::Trial` update).
+#[test]
+fn same_epoch_pd_handoff_cannot_fit_returns_lend_without_drain_failed() {
+    let (mut sched, mut pool, out_rx, stamped) = make_dual_scheduler_stamped(2, 1);
+    sched.policy.config.lease = None;
+    sched.arenas.numbered_bytes.insert(0, 8 * PAGE);
+    sched.arenas.part_bytes.insert(0, PAGE);
+    sched.arenas.part_bytes.insert(1, PAGE);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 8;
+    sched.groups[0].mapped_slots = 8;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.max_running_requests = 8;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // 1. Pre-attach `exceeds_capacity` rejection for a same-epoch P/D continuation: prompt (256
+    //    tokens -> 16 pages) exceeds `numbered_bytes` (8 pages).
+    let oversized_pd = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(710),
+        trace: 0,
+        prompt_token_ids: vec![2; 256],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            resume: Some(proto::request::CacheResume {
+                epoch: sched.policy.epoch,
+                request_id: 710,
+                num_computed_tokens: 240,
+            }),
+            ..proto::request::CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 9,
+            owner: 7100,
+            tokens: 240,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(oversized_pd)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut returned_7100 = false;
+    let mut transient_owner = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !returned_7100 && std::time::Instant::now() < deadline {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { owner, .. } => {
+                    transient_owner = Some(owner);
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Import {
+                    owner,
+                    tables,
+                    lender,
+                    follow,
+                    ..
+                } if tables.is_empty() && !follow && lender.owner == OwnerId(7100) => {
+                    returned_7100 = true;
+                    assert_eq!(Some(owner), transient_owner);
+                    push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        returned_7100,
+        "exceeds_capacity rejection must return standing lend via zero-page Import"
+    );
+    // Transient returning owner must be detached and release its held slot.
+    sched.step();
+    let to_submit = std::mem::take(&mut *stamped.lock().unwrap());
+    if !to_submit.is_empty() {
+        sched.apply(Message::Submit(to_submit));
+    }
+    sched.step();
+    let detach_reqs = drain_requests(&mut pool);
+    let detach_id = detach_reqs
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::Detach { owner, .. } if Some(*owner) == transient_owner)
+                .then_some(*id)
+        })
+        .expect("transient returning owner must submit Request::Detach");
+    push_completion(&mut pool, detach_id, Completion::Done);
+    sched.step();
+    assert_eq!(
+        sched.groups[0].held, 0,
+        "transient return slot must be released"
+    );
+
+    // 2. Settled arena shortage for a same-epoch P/D continuation: returns lend, emits ZERO
+    //    `Output::DrainFailed`.
+    sched.apply(Message::Growing(0, Some(8)));
+    let settled_pd = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(711),
+        trace: 0,
+        prompt_token_ids: vec![3; 65],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            resume: Some(proto::request::CacheResume {
+                epoch: sched.policy.epoch,
+                request_id: 711,
+                num_computed_tokens: 64,
+            }),
+            ..proto::request::CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 9,
+            owner: 7110,
+            tokens: 64,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(settled_pd)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut attached = false;
+    let mut take_done = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (!attached || !take_done) && std::time::Instant::now() < deadline {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    attached = true;
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    take_done = true;
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+    sched.step();
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        free_units: 0,
+        donor_pinned: true,
+    });
+    sched.apply(Message::Growing(0, None));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    assert!(
+        reqs.iter().any(|(_, req)| matches!(
+            req,
+            Request::Import { tables, lender, follow: false, .. }
+                if tables.is_empty() && lender.owner == OwnerId(7110)
+        )),
+        "same-epoch P/D handoff must still return its standing lend when arena cannot fit: {reqs:?}"
+    );
+    while let Ok(out) = out_rx.try_recv() {
+        assert!(
+            !matches!(out, Output::DrainFailed(_)),
+            "same-epoch P/D handoff must never emit Output::DrainFailed: {out:?}"
+        );
+    }
+}
+
+/// Verifies P0-2 Path A (`Scheduler::resume` returns standing `drain.lent` owners via zero-page
+/// self-`Request::Import` so `kv_cache_config.lease == None` never leaks GPU KV pages or
+/// `handoffs.lends`) and P0-3a/b/c (`import_cannot_fit_settled` waits while `exec.detaching` is
+/// non-empty or dual partner `ro` is resizing, and `import_short` does not fast-retry livelock
+/// when `rollback_pages` yields zero net room gain).
+#[test]
+fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(4, 2);
+    sched.policy.config.lease = None;
+    sched.handoff.session = 55;
+    sched.arenas.numbered_bytes.insert(0, 8 * PAGE);
+    sched.arenas.part_bytes.insert(0, PAGE);
+    sched.arenas.part_bytes.insert(1, PAGE);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 8;
+    sched.groups[0].mapped_slots = 8;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.max_running_requests = 8;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // 1. P0-2 Path A: Drain with standing lent owner 9001 cancelled by `Message::Resume` must
+    //    attach a fresh transient (`moving == false`) owner and submit zero-page `Request::Import`
+    //    to `give_back` owner 9001 (never reusing `moving == true` owner 9001 itself).
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        proto::request::MigrationCause::Drain,
+        None,
+        true,
+        true,
+        reply_tx,
+    ));
+    sched
+        .lifecycle
+        .draining
+        .as_mut()
+        .expect("draining")
+        .lent
+        .insert(OwnerId(9001), proto::request::RequestId(9001));
+    sched.apply(Message::Resume);
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let transient = reqs
+        .iter()
+        .find_map(|(_, req)| match req {
+            Request::Attach { owner, .. } if *owner != OwnerId(9001) => Some(*owner),
+            _ => None,
+        })
+        .expect("Resume must attach a fresh transient owner for give_back");
+    assert!(
+        reqs.iter().any(|(_, req)| matches!(
+            req,
+            Request::Import {
+                owner,
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if *owner == transient
+                && tables.is_empty()
+                && lender.endpoint.is_none()
+                && lender.session == 55
+                && lender.owner == OwnerId(9001)
+        )),
+        "Resume cancelling a drain must return standing drain.lent via fresh transient owner: {reqs:?}"
+    );
+
+    // 2. P0-3a & P0-3b: Cross-epoch handoff needing 3 pages while 2 pages are held (4 total, 2
+    //    free) must NOT emit `Output::DrainFailed` while `exec.detaching` is non-empty (e.g.
+    //    just-abandoned follower) OR while dual partner `ro` (arena 1) is resizing.
+    let (h_id, h_owner) = (proto::request::RequestId(9002), OwnerId(9002));
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    sched.exec.detaching.insert(OwnerId(8888), 0);
+    let (resize_tx, _resize_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 1, resize_tx));
+    sched.step();
+    let resize_reqs = drain_requests(&mut pool);
+    let ro_resize_id = resize_reqs
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::SetTarget { arena: 1, .. }).then_some(*id))
+        .expect("partner ro SetTarget submitted");
+    let cont = proto::request::GenerationRequest {
+        request_id: h_id,
+        trace: 0,
+        prompt_token_ids: vec![4; 49],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            resume: Some(proto::request::CacheResume {
+                epoch: sched.policy.epoch + 1,
+                request_id: h_id.0,
+                num_computed_tokens: 48,
+            }),
+            ..proto::request::CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 9,
+            owner: h_owner.0,
+            tokens: 48,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(cont)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut attached_owner = None;
+    let mut take_done = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (attached_owner.is_none() || !take_done) && std::time::Instant::now() < deadline {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { owner, .. } => {
+                    attached_owner = Some(owner);
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    take_done = true;
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+    let owner = attached_owner.expect("attached");
+    sched.step();
+    while let Ok(out) = out_rx.try_recv() {
+        assert!(
+            !matches!(out, Output::DrainFailed(_)),
+            "must not emit DrainFailed while exec.detaching or partner ro resizing is active: {out:?}"
+        );
+    }
+
+    // Complete partner ro resizing while keeping exec.detaching non-empty -> STILL must not fail.
+    push_completion(&mut pool, ro_resize_id, Completion::Resized { bytes: PAGE });
+    sched.step();
+    while let Ok(out) = out_rx.try_recv() {
+        assert!(
+            !matches!(out, Output::DrainFailed(_)),
+            "must not emit DrainFailed while exec.detaching still holds pending freed pages: {out:?}"
+        );
+    }
+    assert!(
+        sched.handoff.imports.contains_key(&owner),
+        "handoff must remain pending while detaching is in flight"
+    );
+
+    // 3. P0-3c: Simulate a `Completion::Shortage` with non-empty `rollback_pages` that yields ZERO
+    //    net increase in available bytes (`avail_after <= submitted_avail`): `import_short` must
+    //    park `shortage_wait = true` rather than fast-retrying in a livelock.
+    // Free the 2 held pages so the import submits cleanly, then answer with a `Shortage` whose
+    // `rollback_pages` contains an unheld tentative page (zero net increase over `submitted_avail`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Freed {
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ],
+        },
+    );
+    sched.step();
+    let import_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::Import { owner: o, tables, .. } if o == owner && !tables.is_empty())
+                .then_some(id)
+        })
+        .expect("import submitted once room appeared");
+    push_completion(
+        &mut pool,
+        import_id,
+        Completion::Shortage {
+            owner: Some(owner),
+            rollback_pages: vec![Page {
+                arena: 0,
+                offset: 3 * PAGE,
+                bytes: PAGE,
+            }],
+        },
+    );
+    sched.step();
+    assert!(
+        sched
+            .handoff
+            .imports
+            .get(&owner)
+            .and_then(|p| p.transfer())
+            .is_some_and(|t| t.shortage_wait),
+        "Shortage with rollback_pages yielding zero net room gain must park shortage_wait = true"
+    );
+}

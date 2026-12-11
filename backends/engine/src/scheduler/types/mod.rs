@@ -285,6 +285,11 @@ pub enum Output {
     /// forgotten; or it holds one again (`false`). Sent at the end of the step that changed it,
     /// so the engine reads each change once, in order with the events before it.
     Idle(bool),
+    /// An epoch-switch drain or migrated-cache import hit an unrecoverable capacity/shrink failure
+    /// (for example, the target's arenas cannot fit migrated cache). Reported to the daemon as a
+    /// non-fatal `FaultKind::Drain` so `Updater` immediately rolls back and promotes the previous
+    /// epoch without killing the process.
+    DrainFailed(String),
     /// The scheduler stopped.
     Failed(Error),
 }
