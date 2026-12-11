@@ -45,11 +45,6 @@ use std::time::Duration;
 
 pub use crate::config::{DEFAULT_NODE_LEASE, MIN_NODE_LEASE};
 
-/// [`DEFAULT_NODE_LEASE`], as a handoff from an image that stated no lease takes it.
-pub(crate) fn default_node_lease() -> Duration {
-    DEFAULT_NODE_LEASE
-}
-
 /// The host's `CLOCK_MONOTONIC` now, in nanoseconds since an instant the host fixes at boot.
 pub(crate) fn monotonic_ns() -> u64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -80,13 +75,10 @@ pub(crate) struct Lease {
     /// heartbeat, or past that by an exec's deadline the leader stated ([`Lease::hold`]).
     until: u64,
     /// When the member sent the last heartbeat the leader renewed, or asked to join before any:
-    /// the instant a hold runs from. A handoff from an image that kept none holds from its next
-    /// renewal.
-    #[serde(default)]
+    /// the instant a hold runs from.
     renewed_at: u64,
     /// When the member took the statement of the leader's exec it holds its lease through, until
     /// a heartbeat sent from then on is renewed: the leader's next image serves.
-    #[serde(default)]
     held_since: Option<u64>,
 }
 

@@ -1486,6 +1486,7 @@ impl Engines {
                 generation,
                 status: status.to_owned(),
                 reason: reason.to_owned(),
+                retire_reason: proto::process::RetireReason::ProcessExited as i32,
             }));
     }
 

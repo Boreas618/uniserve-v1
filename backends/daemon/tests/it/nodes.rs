@@ -101,6 +101,7 @@ fn the_leader_routes_each_node_s_requests_to_its_daemon() {
             generation: 2,
             status: "exit status: 1".into(),
             reason: model::FAILURE.into(),
+            retire_reason: proto::process::RetireReason::ProcessExited as i32,
         }
     );
 

@@ -50,6 +50,8 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use hlse_core::updater::Scope;
+
 /// The node's registration file: one for the deployments of every user of the node, in the
 /// system's temporary directory, which every user writes.
 pub(crate) const NODE: &str = "hlse-gpus";
@@ -98,22 +100,14 @@ pub(crate) struct NeedsRecovery {
     pub(crate) action: storage_server::transfer::GpuRecoveryAction,
 }
 
-/// A rank of the deployment as the node's Storage Server retains its storage: its worker group,
-/// and its number among the ranks of the deployment's worker groups in their order (the scope of
-/// `proto::process::Claim`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Scope {
-    pub(crate) group: String,
-    pub(crate) rank: u32,
-}
-
-impl From<&proto::process::Scope> for Scope {
-    fn from(scope: &proto::process::Scope) -> Self {
-        Self {
-            group: scope.group.clone(),
-            rank: scope.rank,
-        }
-    }
+/// Authoritative retention state read from this node's Storage Server, used to reconcile local
+/// [`Retention::named`] entries so epochs or scopes the server no longer retains do not pin GPUs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StorageRetention {
+    /// `(epoch, claimant, scope)` claims currently held in the server's deployment ledger.
+    pub(crate) claimed: BTreeSet<(u64, storage::Claimant, Scope)>,
+    /// `(epoch, scope)` pairs currently retaining device storage bytes on the server.
+    pub(crate) device_scopes: BTreeSet<(u64, Scope)>,
 }
 
 /// A claim of the deployment's storage that the node's Storage Server took, as it bears on the
@@ -134,18 +128,16 @@ pub(crate) struct StorageClaim<'a> {
 /// The GPUs the deployment's epochs keep storage on, as the claims this daemon made at the
 /// node's Storage Server leave them: a scope of an epoch retains its storage while some claimant
 /// of the epoch names it (`storage::Claimant`), and that storage lies on the GPU the scope's rank
-/// was launched on. Only the claims this daemon makes end a retention here; whatever the server
-/// ended without one stating it (an epoch on trial that a new head's claim rolls back) stays
-/// kept, so a GPU may be kept longer than storage lies on it, never shorter.
+/// was launched on. [`Retention::reconcile`] periodically checks `named` against the Storage
+/// Server's authoritative ledger and device listings so any retention the server ended without an
+/// explicit `retire` (such as an uncommitted trial epoch rolled back on head takeover, or a
+/// partially failed claim) is pruned rather than pinning GPUs indefinitely.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Retention {
     /// Each rank of each epoch launched on the node, with the GPU it was launched on.
     placed: BTreeSet<Placed>,
     /// Each scope each claimant of each epoch names at the node's Storage Server.
     named: BTreeSet<Named>,
-    /// The GPUs a previous image of the daemon held without stating what keeps them (one that
-    /// predates releases): they are kept until the daemon stops.
-    unaccounted: BTreeSet<u32>,
 }
 
 /// A rank of an epoch, launched on a GPU of the node.
@@ -166,7 +158,7 @@ struct Named {
 
 impl Retention {
     /// The GPUs storage of an epoch may lie on: each GPU a rank was launched on whose scope a
-    /// claimant of its epoch names, and every GPU held without a record of what keeps it.
+    /// claimant of its epoch names.
     fn kept(&self) -> BTreeSet<u32> {
         let named: BTreeSet<(u64, &Scope)> = self
             .named
@@ -177,7 +169,6 @@ impl Retention {
             .iter()
             .filter(|placed| named.contains(&(placed.epoch, &placed.scope)))
             .map(|placed| placed.gpu)
-            .chain(self.unaccounted.iter().copied())
             .collect()
     }
 
@@ -200,6 +191,37 @@ impl Retention {
         self.named
             .retain(|named| named.epoch != claim.epoch || !claim.release.contains(&named.scope));
     }
+
+    /// Prunes any `named` entry no longer retained by the Storage Server (neither actively
+    /// claimed in the server's ledger nor holding device bytes), along with any `placed` entry
+    /// belonging to neither a still-retained scope nor a running epoch. Returns whether any entry
+    /// was removed.
+    fn reconcile(
+        &mut self,
+        authoritative: &StorageRetention,
+        running_epochs: &BTreeSet<u64>,
+    ) -> bool {
+        let before_named = self.named.len();
+        let before_placed = self.placed.len();
+        self.named.retain(|entry| {
+            authoritative
+                .claimed
+                .contains(&(entry.epoch, entry.claimant, entry.scope.clone()))
+                || authoritative
+                    .device_scopes
+                    .contains(&(entry.epoch, entry.scope.clone()))
+        });
+        let retained_scopes: BTreeSet<(u64, &Scope)> = self
+            .named
+            .iter()
+            .map(|entry| (entry.epoch, &entry.scope))
+            .collect();
+        self.placed.retain(|placed| {
+            running_epochs.contains(&placed.epoch)
+                || retained_scopes.contains(&(placed.epoch, &placed.scope))
+        });
+        self.named.len() != before_named || self.placed.len() != before_placed
+    }
 }
 
 /// Serializable snapshot of [`Gpus`] crossing a daemon checkpoint/restore boundary, storing the
@@ -209,10 +231,7 @@ pub(crate) struct GpusSnapshot {
     fd: usize,
     holder: String,
     held: BTreeSet<u32>,
-    /// Absent from a previous image that predates releases: the next image then keeps every GPU
-    /// held until it stops ([`Retention::unaccounted`]).
-    #[serde(default)]
-    retention: Option<Retention>,
+    retention: Retention,
 }
 
 impl Gpus {
@@ -387,49 +406,20 @@ impl Gpus {
         &self.held
     }
 
-    /// Whether this daemon holds GPUs inherited from an older image without a retention record.
-    pub(crate) fn has_unaccounted(&self) -> bool {
-        !self.retention.unaccounted.is_empty()
+    /// Whether any held GPU is not currently used by a supervised process and is pinned solely by
+    /// [`Retention`].
+    pub(crate) fn has_idle_retained(&self, running: &BTreeSet<u32>) -> bool {
+        self.held.iter().any(|gpu| !running.contains(gpu))
     }
 
-    /// Reconstructs retention records after adopting claims from an older image that predates
-    /// per-GPU release (`handoff.retention == None`).
-    ///
-    /// Each entry in `placements` supplies `(epoch, claimant, ranks)` from an adopted launch on
-    /// this node. `retained_epochs` lists every epoch currently retaining device storage at this
-    /// node's Storage Server (empty when no Storage Server is running; `None` if the server could
-    /// not be queried). Unaccounted GPUs are cleared only once every retained device epoch is
-    /// covered by the reconstructed placements; otherwise unaccounted GPUs stay conservatively
-    /// pinned until the daemon stops.
-    pub(crate) fn reconstruct(
+    /// Reconciles local retention entries against the node Storage Server's authoritative claims
+    /// and device storage, returning whether any stale entry was removed.
+    pub(crate) fn reconcile(
         &mut self,
-        placements: impl IntoIterator<Item = (u64, storage::Claimant, Vec<(Scope, u32)>)>,
-        retained_epochs: Option<&BTreeSet<u64>>,
-    ) {
-        if self.retention.unaccounted.is_empty() {
-            return;
-        }
-        let mut accounted_epochs = BTreeSet::new();
-        for (epoch, claimant, ranks) in placements {
-            accounted_epochs.insert(epoch);
-            for (scope, gpu) in ranks {
-                self.retention.placed.insert(Placed {
-                    epoch,
-                    scope: scope.clone(),
-                    gpu,
-                });
-                self.retention.named.insert(Named {
-                    epoch,
-                    claimant,
-                    scope,
-                });
-            }
-        }
-        if let Some(retained) = retained_epochs
-            && retained.is_subset(&accounted_epochs)
-        {
-            self.retention.unaccounted.clear();
-        }
+        authoritative: &StorageRetention,
+        running_epochs: &BTreeSet<u64>,
+    ) -> bool {
+        self.retention.reconcile(authoritative, running_epochs)
     }
 
     /// The holder `gpu`'s slot names.
@@ -452,7 +442,7 @@ impl Gpus {
             fd,
             holder: self.holder.clone(),
             held: std::mem::take(&mut self.held),
-            retention: Some(std::mem::take(&mut self.retention)),
+            retention: std::mem::take(&mut self.retention),
         })
     }
 }
@@ -468,15 +458,11 @@ impl service::Checkpointable for Gpus {
 
     fn restore(snap: GpusSnapshot, fds: &mut service::FdTable, _ctx: &()) -> io::Result<Self> {
         let descriptor = fds.take(snap.fd)?;
-        let retention = snap.retention.unwrap_or_else(|| Retention {
-            unaccounted: snap.held.clone(),
-            ..Retention::default()
-        });
         Ok(Self {
             file: File::from(descriptor),
             holder: snap.holder,
             held: snap.held,
-            retention,
+            retention: snap.retention,
         })
     }
 }
@@ -999,8 +985,8 @@ mod tests {
     }
 
     /// The next image of an exec releases what the previous image would have: what keeps each
-    /// GPU crosses the exec with the claims. A previous image that predates releases states
-    /// nothing of it, and the next image keeps every GPU it held until it stops.
+    /// GPU crosses the exec with the claims. A snapshot missing the required `retention` field is
+    /// rejected rather than falling back to pinning every GPU.
     #[test]
     fn what_keeps_a_gpu_crosses_the_exec() {
         use service::{Checkpointable as _, FdTable};
@@ -1024,71 +1010,72 @@ mod tests {
         let mut fds = FdTable::new();
         let snap = next.checkpoint(&mut fds).unwrap();
 
-        // The same snapshot as an image that predates releases writes it.
+        // Format 7 requires `retention` on `GpusSnapshot`; stripping it must fail deserialization.
         let mut stated = serde_json::to_value(&snap).unwrap();
         stated.as_object_mut().unwrap().remove("retention");
-        let older: GpusSnapshot = serde_json::from_value(stated).unwrap();
-        let mut next = Gpus::restore(older, &mut fds, &()).unwrap();
-        assert!(next.release(&BTreeSet::new()).is_empty());
-        assert_eq!(next.held(), &BTreeSet::from([1]));
+        assert!(
+            serde_json::from_value::<GpusSnapshot>(stated).is_err(),
+            "GpusSnapshot without retention must be rejected"
+        );
     }
 
-    /// Adopting from an older image without a retention record reconstructs GPU retention from
-    /// the adopted launches once every epoch retaining device storage at the Storage Server is
-    /// accounted for, allowing GPUs to be released when that epoch later retires. If the Storage
-    /// Server retains an unaccounted epoch (or cannot be queried), GPUs stay conservatively held.
+    /// Reconciling `Retention::named` against the Storage Server's authoritative claims and device
+    /// storage prunes stale entries (e.g., an uncommitted trial epoch rolled back without an
+    /// explicit `retire`) and releases their GPUs, while keeping GPUs backed by an active server
+    /// claim, live device storage during shootdown, or a still-running epoch.
     #[test]
-    fn an_older_images_claims_are_reconstructed_and_released_on_retirement() {
-        use service::{Checkpointable as _, FdTable};
-
+    fn reconcile_prunes_stale_named_entries_and_releases_gpus_while_keeping_server_retained_ones() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut previous = Gpus::open(&path, "first").unwrap();
-        serve(&mut previous, 1, 1, &[0, 1]);
-        let mut fds = FdTable::new();
-        let snap = previous.checkpoint(&mut fds).unwrap();
+        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut second = Gpus::open(&path, "second").unwrap();
 
-        // Strip `retention` to simulate an older daemon image.
-        let mut stated = serde_json::to_value(&snap).unwrap();
-        stated.as_object_mut().unwrap().remove("retention");
-        let older: GpusSnapshot = serde_json::from_value(stated).unwrap();
-        let mut next = Gpus::restore(older, &mut fds, &()).unwrap();
-        assert!(next.has_unaccounted());
+        // Epoch 1 on GPU 0 (still claimed on server), epoch 2 on GPU 1 (dropped from server ledger
+        // but still draining device bytes), epoch 3 on GPU 2 (rolled back completely on server).
+        serve(&mut first, 1, 1, &[0]);
+        serve(&mut first, 2, 2, &[1]);
+        serve(&mut first, 3, 3, &[2]);
+        // Also place epoch 4 on GPU 3 (running, not yet claimed) to verify running placements stay.
+        first.claim(&[3]).unwrap();
+        first.place(4, [(scope("engine", 0), 3)]);
 
-        let ranks = vec![(scope("engine", 0), 0), (scope("engine", 1), 1)];
+        assert!(first.has_idle_retained(&BTreeSet::from([3])));
+        assert!(first.release(&BTreeSet::from([3])).is_empty());
 
-        // Unknown extra retained epoch at the Storage Server keeps GPUs conservatively pinned.
-        next.reconstruct(
-            [
-                (1, storage::Claimant::Head, ranks.clone()),
-                (1, storage::Claimant::Engine(1), ranks.clone()),
-            ],
-            Some(&BTreeSet::from([1, 99])),
-        );
-        assert!(next.has_unaccounted());
-        assert!(next.release(&BTreeSet::new()).is_empty());
+        let authoritative = StorageRetention {
+            claimed: BTreeSet::from([(1, storage::Claimant::Engine(1), scope("engine", 0))]),
+            device_scopes: BTreeSet::from([(2, scope("engine", 0))]),
+        };
+        assert!(first.reconcile(&authoritative, &BTreeSet::from([4])));
+        // Epoch 3 was pruned, releasing GPU 2; GPUs 0 (claimed), 1 (device bytes), and 3 (running)
+        // stay held.
+        assert_eq!(first.release(&BTreeSet::from([3])), vec![2]);
+        assert_eq!(first.held(), &BTreeSet::from([0, 1, 3]));
+        second.claim(&[2]).unwrap();
+        assert!(matches!(second.claim(&[0]), Err(Refusal::Held(_))));
+        assert!(matches!(second.claim(&[1]), Err(Refusal::Held(_))));
 
-        // Once every retained device epoch is accounted for, unaccounted clears; epoch 1 still
-        // keeps GPUs 0 and 1 until retired, then releases both.
-        next.reconstruct(
-            [
-                (1, storage::Claimant::Head, ranks.clone()),
-                (1, storage::Claimant::Engine(1), ranks),
-            ],
-            Some(&BTreeSet::from([1])),
-        );
-        assert!(!next.has_unaccounted());
-        assert!(next.release(&BTreeSet::new()).is_empty());
+        // Once epoch 2's device bytes finish draining, a second reconciliation releases GPU 1.
+        let after_shootdown = StorageRetention {
+            claimed: BTreeSet::from([(1, storage::Claimant::Engine(1), scope("engine", 0))]),
+            device_scopes: BTreeSet::new(),
+        };
+        assert!(first.reconcile(&after_shootdown, &BTreeSet::from([4])));
+        assert_eq!(first.release(&BTreeSet::from([3])), vec![1]);
+        assert_eq!(first.held(), &BTreeSet::from([0, 3]));
+        second.claim(&[1]).unwrap();
 
-        next.claimed(StorageClaim {
+        // Epoch 4's placement survived reconciliation, so claiming epoch 4 keeps GPU 3 even after
+        // its process stops.
+        first.claimed(StorageClaim {
             claimant: storage::Claimant::Head,
-            epoch: 2,
-            scopes: &[],
-            retire: &[1],
+            epoch: 4,
+            scopes: &[scope("engine", 0)],
+            retire: &[],
             release: &[],
         });
-        assert_eq!(next.release(&BTreeSet::new()), vec![0, 1]);
-        assert!(next.held().is_empty());
+        assert!(first.release(&BTreeSet::new()).is_empty());
+        assert_eq!(first.held(), &BTreeSet::from([0, 3]));
     }
 
     /// A launch's ordinal names the device the daemon's visible devices list at it.

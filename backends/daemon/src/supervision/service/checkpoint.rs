@@ -46,7 +46,6 @@ pub(crate) enum ServiceSnapshot {
         stop_leases: Vec<StopLeaseSnapshot>,
         /// The lease the members that join from now on run their processes under; the next
         /// image grants its own (`Daemon::restore`), and a failed exec goes on with this one.
-        #[serde(default = "super::super::lease::default_node_lease")]
         node_lease: std::time::Duration,
         /// The node's local claims and supervised processes.
         local: Box<LocalSnapshot>,
@@ -56,10 +55,8 @@ pub(crate) enum ServiceSnapshot {
         leader: ConnectionSnapshot,
         /// The version of the engine interface the leader's connection agreed on at the join.
         version: u32,
-        /// The lease the member runs its processes under, as it stands ([`Lease`]); `None` for a
-        /// member that holds none.
-        #[serde(default)]
-        lease: Option<Lease>,
+        /// The lease the member runs its processes under, as it stands ([`Lease`]).
+        lease: Lease,
         local: Box<LocalSnapshot>,
     },
 }
@@ -128,15 +125,11 @@ pub(crate) struct MemberSnapshot {
     #[serde(default)]
     started: Vec<InDoubt>,
     /// The term of the member's lease, and when the leader last heard it.
-    #[serde(default)]
-    lease: Option<std::time::Duration>,
-    #[serde(default)]
+    lease: std::time::Duration,
     heard: u64,
     /// The leader's floor for the member's expiry from the exec it stated before this checkpoint
     /// ([`Membership::held`]).
-    #[serde(default)]
     held: u64,
-    #[serde(default)]
     supports_exec: bool,
 }
 
@@ -194,6 +187,7 @@ impl LeaderService {
             local: _,
             listener,
             joins,
+            node_lease,
             members,
             nodes,
             peers,
@@ -220,9 +214,7 @@ impl LeaderService {
             member_exec: _,
         } = self;
         let listener = listener.checkpoint(&mut fds)?;
-        let node_lease = joins
-            .as_ref()
-            .map_or_else(super::super::lease::default_node_lease, |joins| joins.lease);
+        let node_lease = joins.as_ref().map_or(node_lease, |joins| joins.lease);
         let joins = joins.map(|joins| joins.checkpoint(&mut fds)).transpose()?;
         let mut peer_snaps = Vec::with_capacity(peers.len());
         for (id, peer) in peers {
@@ -245,21 +237,19 @@ impl LeaderService {
             u64::try_from(super::super::lease::EXEC_DEADLINE.as_millis()).unwrap_or(u64::MAX);
         let mut member_snaps = Vec::with_capacity(members.len());
         for mut member in members {
-            if let Some(lease) = member.lease {
-                member.held = member
-                    .held
-                    .max(super::super::lease::exec_floor(stated, lease));
-                let statement = ToMember {
-                    kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
-                };
-                if let Err(error) = member.connection.deliver(&statement) {
-                    tracing::warn!(
-                        node_rank = member.node_rank,
-                        host = %member.host,
-                        %error,
-                        "the exec could not be stated to a member whose connection failed"
-                    );
-                }
+            member.held = member
+                .held
+                .max(super::super::lease::exec_floor(stated, member.lease));
+            let statement = ToMember {
+                kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
+            };
+            if let Err(error) = member.connection.deliver(&statement) {
+                tracing::warn!(
+                    node_rank = member.node_rank,
+                    host = %member.host,
+                    %error,
+                    "the exec could not be stated to a member whose connection failed"
+                );
             }
             let connection = member.connection.checkpoint(&mut fds)?;
             member_snaps.push(MemberSnapshot {
@@ -374,7 +364,6 @@ pub(crate) fn restore(
     adopted: super::super::AdoptedService,
     updater: Updater,
     network: Option<super::super::Network>,
-    adopted_launches: Vec<proto::config::EngineArgs>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     let super::super::AdoptedService {
@@ -444,15 +433,8 @@ pub(crate) fn restore(
                     supports_exec: member.supports_exec,
                 });
             }
-            let mut local = Local::restore_from(
-                host.clone(),
-                *local,
-                &mut fds,
-                &adopted_launches,
-                storage,
-                previous,
-                window,
-            )?;
+            let mut local =
+                Local::restore_from(host.clone(), *local, &mut fds, storage, previous, window)?;
             let deployment = local.claims.deployment().to_owned();
             if let Some(joins) = &mut joins {
                 joins.deployment = Some(deployment.clone());
@@ -544,6 +526,7 @@ pub(crate) fn restore(
                     local,
                     listener,
                     joins,
+                    node_lease,
                     members: adopted_members,
                     nodes,
                     peers: adopted,
@@ -570,15 +553,7 @@ pub(crate) fn restore(
             local,
         } => {
             let leader = Connection::restore(leader, &mut fds, &())?;
-            let local = Local::restore_from(
-                host,
-                *local,
-                &mut fds,
-                &adopted_launches,
-                storage,
-                previous,
-                window,
-            )?;
+            let local = Local::restore_from(host, *local, &mut fds, storage, previous, window)?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }

@@ -359,6 +359,14 @@ impl Names {
         self.claimants.push(((deployment, claimant), id));
         Some(id)
     }
+
+    /// The claimant deployment `deployment` knows by `id`.
+    pub(super) fn claimant(&self, deployment: DeploymentId, id: ClaimantId) -> Option<Claimant> {
+        self.claimants
+            .iter()
+            .find(|((of, _), known)| *of == deployment && *known == id)
+            .map(|((_, claimant), _)| *claimant)
+    }
 }
 
 /// The index of the entry `matches` finds in `known`, interning `value` when there is none.
