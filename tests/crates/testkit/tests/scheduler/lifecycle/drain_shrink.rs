@@ -1394,7 +1394,7 @@ fn continuations_admitted_together_while_an_import_is_short_each_finish() {
             .no_lease(),
     );
     let kv = dst.region("kv-dst-0");
-    dst.apply(Message::RegionSessions(kv, 1));
+    dst.apply(Message::RegionSessions(kv, 1, 1));
     let (caught_up, catching_up) = crossbeam_channel::bounded(1);
     dst.apply(Message::Precopy(caught_up));
     assert!(

@@ -1,6 +1,5 @@
 //! Cross-epoch migration, lending, in-place adoption, and shared-prefix handoff tracking.
 
-use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -8,7 +7,6 @@ use proto::request::{Event, RequestId};
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
-use super::catalogue::FastBuildHasher;
 use super::{Scheduler, prefix_seed, serving};
 
 /// Sorted, disjoint, non-adjacent half-open `[start, end)` block-position ranges per context class,
@@ -146,6 +144,17 @@ impl BlockRanges {
                 .iter()
                 .map(move |&(start, end)| (class, start, end.saturating_sub(start)))
         })
+    }
+
+    /// Iterates the half-open `[start, end)` block ranges stored for `class`.
+    pub(in crate::scheduler) fn class_runs(
+        &self,
+        class: u8,
+    ) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.by_class
+            .get(&class)
+            .into_iter()
+            .flat_map(|ranges| ranges.iter().copied())
     }
 
     /// Per-class count of covered block positions.
@@ -441,167 +450,6 @@ impl PendingImport {
     }
 }
 
-/// Tracks shared blocks held in-place by migrated continuations (`Request::Take` -> duplicate
-/// `Cell::Own` in `core::contexts`) so every holder-count and unheld-block query in the scheduler
-/// agrees with the BufferPool's reference counts without altering `core/`.
-#[derive(Default)]
-pub(super) struct AdoptedHolders {
-    /// `(group, key) -> (ctx, holder_count)` for active in-place adopted `Cell::Own` cells.
-    counts: HashMap<(usize, Key), (usize, usize), FastBuildHasher>,
-    /// `(group, ctx) -> keys` with `holder_count > 0`, enabling O(1) fast-path unheld checks.
-    by_ctx: HashMap<(usize, usize), HashSet<Key, FastBuildHasher>, FastBuildHasher>,
-}
-
-impl AdoptedHolders {
-    /// Records one in-place adopted holder of `key` in `(group, ctx)`.
-    pub(super) fn increment(&mut self, group: usize, ctx: usize, key: Key) {
-        match self.counts.entry((group, key)) {
-            MapEntry::Occupied(mut entry) => {
-                entry.get_mut().1 = entry.get().1.saturating_add(1);
-            }
-            MapEntry::Vacant(entry) => {
-                entry.insert((ctx, 1));
-                self.by_ctx.entry((group, ctx)).or_default().insert(key);
-            }
-        }
-    }
-
-    /// Removes one in-place adopted holder of `key` in `group` in a single hash lookup, pruning
-    /// zero-count entries and returning the remaining adopted holder count for `(group, key)`.
-    pub(super) fn decrement(&mut self, group: usize, key: Key) -> usize {
-        match self.counts.entry((group, key)) {
-            MapEntry::Occupied(mut entry) => {
-                let (recorded_ctx, count) = *entry.get();
-                let next = count.saturating_sub(1);
-                if next == 0 {
-                    entry.remove();
-                    let empty = if let Some(keys) = self.by_ctx.get_mut(&(group, recorded_ctx)) {
-                        keys.remove(&key);
-                        keys.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        self.by_ctx.remove(&(group, recorded_ctx));
-                    }
-                    0
-                } else {
-                    entry.get_mut().1 = next;
-                    next
-                }
-            }
-            MapEntry::Vacant(_) => 0,
-        }
-    }
-
-    /// O(1) check whether no in-place adopted holders are currently tracked.
-    #[inline]
-    pub(super) fn is_empty_fast(&self) -> bool {
-        self.counts.is_empty()
-    }
-
-    /// Iterates `(ctx, key)` currently held by at least one in-place adopted continuation on
-    /// `group`.
-    pub(super) fn keys_for_group(&self, group: usize) -> impl Iterator<Item = (usize, Key)> + '_ {
-        self.counts
-            .iter()
-            .filter(move |&(&(g, _), _)| g == group)
-            .map(|(&(_, key), &(ctx, _))| (ctx, key))
-    }
-
-    /// Number of active in-place adopted `Cell::Own` holders of `key` on `group`.
-    pub(super) fn holder_count(&self, group: usize, key: &Key) -> usize {
-        if self.counts.is_empty() {
-            return 0;
-        }
-        self.counts
-            .get(&(group, *key))
-            .map_or(0, |&(_, count)| count)
-    }
-
-    /// Combined holder count across `core::contexts` (`Cell::Shared`) and in-place adopted
-    /// continuations (`Cell::Own` in `Contexts`, shared `Request::Take` in `BufferPool`).
-    pub(super) fn effective_holder_count(
-        &self,
-        contexts: &hlse_core::contexts::Contexts,
-        group: usize,
-        key: &Key,
-    ) -> usize {
-        contexts
-            .holder_count(group, &hlse_core::key::Key(key.0))
-            .saturating_add(self.holder_count(group, key))
-    }
-
-    /// Number of published blocks in `(group, ctx)` that `contexts` currently counts as unheld
-    /// (`contexts.holder_count == 0`) while at least one in-place adopted continuation holds them.
-    pub(super) fn unheld_overlap(
-        &self,
-        contexts: &hlse_core::contexts::Contexts,
-        group: usize,
-        ctx: usize,
-    ) -> usize {
-        let Some(keys) = self.by_ctx.get(&(group, ctx)) else {
-            return 0;
-        };
-        keys.iter()
-            .filter(|key| contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0)
-            .count()
-    }
-
-    /// Exact count of named published blocks in `(group, ctx)` with zero effective holders.
-    pub(super) fn effective_unheld_named_count(
-        &self,
-        contexts: &hlse_core::contexts::Contexts,
-        group: usize,
-        ctx: usize,
-    ) -> usize {
-        let raw = contexts.unheld_named_count(group, ctx);
-        if raw == 0 || self.counts.is_empty() {
-            return raw;
-        }
-        raw.saturating_sub(self.unheld_overlap(contexts, group, ctx))
-    }
-
-    /// Whether `(group, ctx)` has at least one named published block with zero effective holders,
-    /// using an O(1) pigeonhole fast path whenever `raw > adopted_keys.len()`.
-    pub(super) fn has_effective_unheld_named(
-        &self,
-        contexts: &hlse_core::contexts::Contexts,
-        group: usize,
-        ctx: usize,
-    ) -> bool {
-        let raw = contexts.unheld_named_count(group, ctx);
-        if raw == 0 {
-            return false;
-        }
-        let Some(keys) = self.by_ctx.get(&(group, ctx)) else {
-            return true;
-        };
-        if raw > keys.len() {
-            return true;
-        }
-        let mut remaining_possible = keys.len();
-        let mut overlap = 0usize;
-        for key in keys {
-            if contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0 {
-                overlap += 1;
-            } else {
-                remaining_possible -= 1;
-                if raw > remaining_possible {
-                    return true;
-                }
-            }
-        }
-        raw > overlap
-    }
-
-    /// Whether no in-place adopted holders are currently tracked.
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.counts.is_empty() && self.by_ctx.is_empty()
-    }
-}
-
 /// Cross-epoch handoff, pre-copy, in-place adoption, prefix seeding, and cross-group move state.
 pub(super) struct HandoffState {
     /// `Migratable` terminals waiting for their owner's commits to finish before leaving.
@@ -624,8 +472,6 @@ pub(super) struct HandoffState {
     pub(super) adoptions_done: HashSet<OwnerId>,
     /// Blocks a continuation's owner took in place from its lent owner (`(class, position)`).
     pub(super) in_place: HashMap<OwnerId, BlockRanges>,
-    /// In-place `Request::Take` shared blocks whose `core::contexts` cells remained `Cell::Own`.
-    pub(super) adopted_holders: AdoptedHolders,
     /// Active pre-copy operation (`Message::Precopy`), if any.
     pub(super) precopy: Option<serving::Precopy>,
     /// Lenders whose streaming follow was abandoned due to target shortage (`noFollow` in
@@ -652,7 +498,6 @@ impl HandoffState {
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
-            adopted_holders: AdoptedHolders::default(),
             precopy: None,
             abandoned_follows: HashSet::new(),
             prefix_pin: None,
@@ -782,104 +627,6 @@ impl Scheduler {
             })
             .count();
         held.saturating_add(u32::try_from(pending_unfollowed).unwrap_or(u32::MAX))
-    }
-
-    /// Combined holder count of `key` on `group`, summing `core::contexts` (`Cell::Shared`) and
-    /// active in-place adopted continuations (`Request::Take` -> `Cell::Own` duplicates).
-    pub(in crate::scheduler) fn effective_holder_count(&self, group: usize, key: &Key) -> usize {
-        self.handoff
-            .adopted_holders
-            .effective_holder_count(self.serving.contexts(), group, key)
-    }
-
-    /// Exact count of named published blocks in `(group, ctx)` with zero effective holders.
-    pub(in crate::scheduler) fn effective_unheld_named_count(
-        &self,
-        group: usize,
-        ctx: usize,
-    ) -> usize {
-        self.handoff.adopted_holders.effective_unheld_named_count(
-            self.serving.contexts(),
-            group,
-            ctx,
-        )
-    }
-
-    /// Whether `(group, ctx)` holds at least one named published block with zero effective
-    /// holders.
-    pub(in crate::scheduler) fn has_effective_unheld_named(
-        &self,
-        group: usize,
-        ctx: usize,
-    ) -> bool {
-        self.handoff
-            .adopted_holders
-            .has_effective_unheld_named(self.serving.contexts(), group, ctx)
-    }
-
-    /// Records that request `id` holds each `(context, index, key)` on `group` via in-place
-    /// `Request::Take` while `core::contexts` kept the cell as a duplicate `Cell::Own`.
-    pub(in crate::scheduler) fn track_adopted_holders(
-        &mut self,
-        id: RequestId,
-        group: usize,
-        entries: &[(usize, usize, Key)],
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        let first_appended = (!self.arenas.overwritten.is_empty())
-            .then(|| self.first_appended())
-            .flatten();
-        let mut touched_first_appended = false;
-        if let Some(entry) = self.requests.get_mut(&id) {
-            entry.binding.adopted_shared.reserve(entries.len());
-            for &(context, index, key) in entries {
-                if let Some((old_group, old_key)) = entry
-                    .binding
-                    .adopted_shared
-                    .insert((context, index), (group, key))
-                {
-                    let _ = self.handoff.adopted_holders.decrement(old_group, old_key);
-                }
-                self.handoff.adopted_holders.increment(group, context, key);
-                if first_appended == Some(context) {
-                    touched_first_appended = true;
-                }
-            }
-        }
-        if touched_first_appended {
-            self.blocks.shared_snapshot_anchors_dirty = true;
-        }
-    }
-
-    /// Releases all in-place adopted holder counts owned by request `id` (for example after a
-    /// cross-group migration's old owner finishes lending and leaves the source group), updating
-    /// LRU order and active shrink bounds for any key that just lost its last effective holder.
-    pub(in crate::scheduler) fn clear_adopted_holders_for_request(&mut self, id: RequestId) {
-        let Some(entry) = self.requests.get_mut(&id) else {
-            return;
-        };
-        if entry.binding.adopted_shared.is_empty() {
-            return;
-        }
-        let adopted = std::mem::take(&mut entry.binding.adopted_shared);
-        let now = Instant::now();
-        let has_bounds = !self.arenas.bounds.is_empty();
-        let mut unheld_for_bounds = Vec::new();
-        let contexts = self.serving.contexts();
-        for (group, key) in adopted.into_descending_values() {
-            let rem = self.handoff.adopted_holders.decrement(group, key);
-            if rem == 0 && contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0 {
-                self.blocks.catalogue.release_by_key(&key, now);
-                if has_bounds {
-                    unheld_for_bounds.push(key);
-                }
-            }
-        }
-        for key in unheld_for_bounds {
-            self.note_unheld_key_for_bounds(key);
-        }
     }
 }
 

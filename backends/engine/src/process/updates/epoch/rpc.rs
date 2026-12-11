@@ -325,11 +325,17 @@ pub(in crate::process::updates) fn ask_resizes(
     // and `kv_ro` `Resize` to actual currently mapped segments so `BufferPool` never places a page
     // into an unmapped VA slot.
     for (scheduler, rw_num, ro_num, groups) in pairs {
-        if let Some((ro_units, rw_units, free_units, seg_units)) =
-            binding.dual_pool_units(&groups, rw_num)?
-        {
-            let ((rw_sessions, ro_sessions), (_, ro_active)) =
-                dual_pair_state(head, rw_num, ro_num)?;
+        if let Some(pool) = binding.dual_pool_units_versioned(&groups, rw_num)? {
+            let pair = dual_pair_state(head, rw_num, ro_num)?;
+            let ro_units = pool.ro_units;
+            let rw_units = pool.rw_units;
+            let free_units = pool.free_units;
+            let seg_units = pool.seg_units;
+            let pool_version = pool.version;
+            let rw_sessions = pair.rw_sessions;
+            let ro_sessions = pair.ro_sessions;
+            let ro_active = pair.ro_active;
+            let sessions_version = pair.version;
             let max_dual = targets
                 .iter()
                 .filter(|&&(sched, number, _, _)| {
@@ -346,13 +352,21 @@ pub(in crate::process::updates) fn ask_resizes(
                 .get(scheduler)
                 .ok_or_else(|| stopped(scheduler))?;
             inbox
-                .send(Message::RegionSessions(rw_num, rw_sessions))
+                .send(Message::RegionSessions(
+                    rw_num,
+                    rw_sessions,
+                    sessions_version,
+                ))
                 .map_err(|_| stopped(scheduler))?;
             inbox
-                .send(Message::RegionSessions(ro_num, ro_sessions))
+                .send(Message::RegionSessions(
+                    ro_num,
+                    ro_sessions,
+                    sessions_version,
+                ))
                 .map_err(|_| stopped(scheduler))?;
             inbox
-                .send(Message::PoolCapacity(rw_num, total_units))
+                .send(Message::PoolCapacity(rw_num, total_units, pool_version))
                 .map_err(|_| stopped(scheduler))?;
             let ro_granted = targets
                 .iter()

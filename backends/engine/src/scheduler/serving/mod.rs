@@ -558,11 +558,16 @@ impl Scheduler {
                 Some((step(Some(width))?.to_owned(), width))
             }
         };
-        named
-            .map(|named| self.end_at_reach(id, view, named))
-            .map(|named| self.fit_mutable_arena(id, home, view, named))
-            .map(|named| self.fit_images(id, view, named))
-            .map(|(function, positions)| (self.function_number(&function), positions))
+        let named = named.map(|named| self.end_at_reach(id, view, named))?;
+        let named = match self.fit_mutable_arena(id, home, view, named) {
+            Ok(named) => named,
+            Err(error) => {
+                self.fail(error);
+                return None;
+            }
+        };
+        let (function, positions) = self.fit_images(id, view, named);
+        Some((self.function_number(&function), positions))
     }
 
     /// Bounds a single prefill chunk on a dual-arena group (`[rw, ro]`) to at most the blocks that
@@ -577,20 +582,20 @@ impl Scheduler {
         home: usize,
         view: hlse_core::serving::RequestView,
         (function, positions): (String, u32),
-    ) -> (String, u32) {
+    ) -> Result<(String, u32), super::Error> {
         let issued = view.computed.saturating_add(view.in_flight);
         if issued >= view.prompt || positions <= 1 {
-            return (function, positions);
+            return Ok((function, positions));
         }
         if !self
             .requests
             .get(&id)
             .is_some_and(|entry| entry.binding.writes)
         {
-            return (function, positions);
+            return Ok((function, positions));
         }
         let Some(group) = self.groups.get(home) else {
-            return (function, positions);
+            return Ok((function, positions));
         };
         let block_size = self.arenas.block_size.max(1);
         let first_block = issued / block_size;
@@ -611,7 +616,7 @@ impl Scheduler {
             let rw_bytes = self
                 .allocator
                 .bytes(rw)
-                .saturating_add(self.free_pool_bytes(rw, ro));
+                .saturating_add(self.free_pool_bytes(rw, ro)?);
             let Some(places) = self.class_places(home, class) else {
                 continue;
             };
@@ -631,7 +636,7 @@ impl Scheduler {
                 .max(1);
             cap = cap.min(max_positions);
         }
-        (function, positions.min(cap))
+        Ok((function, positions.min(cap)))
     }
 
     /// The prompt step `named` of request `id`, asked over `view`, ending at the nearest block
@@ -1422,29 +1427,19 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
-        // The shared blocks it still held may have lost their last holder. First drop any in-place
-        // adopted holder counts so the effective holder check below observes the true post-forget
-        // count, then release in descending `(context, index)` order so leaf/tail blocks enter the
-        // oldest end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0
-        // of a prefix hash chain).
-        let (adopted_shared, shared) = entry.binding.into_release_order();
-        for (group, key) in adopted_shared {
-            let _ = self.handoff.adopted_holders.decrement(group, key);
-        }
+        // The shared blocks it still held may have lost their last holder. Release in descending
+        // `(context, index)` order so leaf/tail blocks enter the oldest end of each class's LRU
+        // queue ahead of earlier prefix blocks (protecting block 0 of a prefix hash chain).
+        let shared = entry.binding.into_release_order();
         let now = Instant::now();
         let has_bounds = !self.arenas.bounds.is_empty();
         let mut unheld_shared = false;
         let mut unheld_for_bounds: Vec<Key> = Vec::new();
         if !shared.is_empty() {
             let contexts = self.serving.contexts();
-            let any_global_adopted = !self.handoff.adopted_holders.is_empty_fast();
             for key in shared {
                 let now_unheld = match home {
-                    Some(h) => {
-                        contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0
-                            && (!any_global_adopted
-                                || self.handoff.adopted_holders.holder_count(h, &key) == 0)
-                    }
+                    Some(h) => contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0,
                     None => true,
                 };
                 if now_unheld && self.blocks.catalogue.release_by_key(&key, now) {
@@ -1771,9 +1766,18 @@ impl Scheduler {
                             .requests
                             .get(&id)
                             .is_none_or(|entry| entry.binding.writes);
-                        if cause == runtime::Cause::Size && self.fits(index, top, writes) {
-                            short.push((id, index, top, credited));
-                            continue;
+                        if cause == runtime::Cause::Size {
+                            match self.fits(index, top, writes) {
+                                Ok(true) => {
+                                    short.push((id, index, top, credited));
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    self.fail(error);
+                                    return;
+                                }
+                            }
                         }
                         self.refuse(
                             id,
@@ -2243,10 +2247,17 @@ impl Scheduler {
                         if let Some((rw, ro)) = self.dual_pair(arena) {
                             if arena == ro {
                                 self.relieve_immutable_publish(ro, &unplaced);
-                            } else if self.free_pool_bytes(rw, ro) > 0
-                                || self.allocator.bytes(ro) > 0
-                            {
-                                self.request_arena_expansion(rw, missing_bytes, false, 0);
+                            } else {
+                                let free_pool = match self.free_pool_bytes(rw, ro) {
+                                    Ok(bytes) => bytes,
+                                    Err(error) => {
+                                        self.fail(error);
+                                        return;
+                                    }
+                                };
+                                if free_pool > 0 || self.allocator.bytes(ro) > 0 {
+                                    self.request_arena_expansion(rw, missing_bytes, false, 0);
+                                }
                             }
                         }
                     }

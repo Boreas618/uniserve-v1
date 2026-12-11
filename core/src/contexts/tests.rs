@@ -50,7 +50,7 @@ fn add(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
 
 /// Adds a request of isolation key `salt`.
 fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) -> usize {
-    let input = Input::AddRequest {
+    let input = Input::AddRequest(NewRequest {
         home,
         prompt,
         inputs: Vec::new(),
@@ -58,7 +58,7 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    };
+    });
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
         other => panic!("expected Added, got {other:?}"),
@@ -67,7 +67,7 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
 
 /// Adds a request that writes nothing to the prefix cache.
 fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
-    let input = Input::AddRequest {
+    let input = Input::AddRequest(NewRequest {
         home,
         prompt,
         inputs: Vec::new(),
@@ -75,7 +75,7 @@ fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
         skip_reading_prefix_cache: false,
         no_write: true,
         chain: None,
-    };
+    });
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
         other => panic!("expected Added, got {other:?}"),
@@ -118,9 +118,25 @@ struct Landed {
 }
 
 fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
-    match take(m, Input::Commit { request, snapshots })
-        .into_iter()
-        .next()
+    commit_with(m, request, snapshots, Vec::new())
+}
+
+fn commit_with(
+    m: &mut Contexts,
+    request: usize,
+    snapshots: Vec<usize>,
+    adopted: Vec<CellRange>,
+) -> Landed {
+    match take(
+        m,
+        Input::Commit {
+            request,
+            snapshots,
+            adopted,
+        },
+    )
+    .into_iter()
+    .next()
     {
         Some(Output::Committed {
             committed_pos,
@@ -246,7 +262,7 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
 
 /// Adds a request whose chain values and block digests were hashed beforehand as `chain`.
 fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> usize {
-    let input = Input::AddRequest {
+    let input = Input::AddRequest(NewRequest {
         home: 0,
         prompt,
         inputs: Vec::new(),
@@ -254,7 +270,7 @@ fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> 
         skip_reading_prefix_cache: false,
         no_write: false,
         chain,
-    };
+    });
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
         other => panic!("expected Added, got {other:?}"),
@@ -436,6 +452,7 @@ fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
         Input::Commit {
             request: unwritten,
             snapshots: vec![1],
+            adopted: Vec::new(),
         },
     );
     assert!(refused(&snapshot));
@@ -536,6 +553,7 @@ fn a_commit_that_crosses_no_boundary_takes_no_snapshot() {
         Input::Commit {
             request: a,
             snapshots: vec![0],
+            adopted: Vec::new(),
         },
     );
     assert!(refused(&refused_kv));
@@ -671,7 +689,8 @@ fn forward_of_an_unplaced_step_is_refused_and_changes_nothing() {
         &mut m,
         Input::Commit {
             request: a,
-            snapshots: Vec::new()
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
         }
     )));
     assert_eq!(m, before);
@@ -1413,6 +1432,7 @@ fn footprint_grows_linearly_with_committed_tokens() {
             Input::Commit {
                 request: r,
                 snapshots: Vec::new(),
+                adopted: Vec::new(),
             },
         ];
         for input in inputs {
@@ -1906,7 +1926,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
         prompt[shared_len] = 1_000_000 + r as Token;
         let out = take_raw(
             &mut m,
-            Input::AddRequest {
+            Input::AddRequest(NewRequest {
                 home: 0,
                 prompt,
                 inputs: Vec::new(),
@@ -1914,7 +1934,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
                 skip_reading_prefix_cache: false,
                 no_write: false,
                 chain: None,
-            },
+            }),
         );
         let slot = match out.as_slice() {
             [Output::Added { request }] => *request,
@@ -2420,7 +2440,7 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
     let mut m_ref = Contexts::new(block, 64, 64, 2, decls.clone(), 1, comp(1));
     let r_ref = match take(
         &mut m_ref,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: prompt.clone(),
             inputs: Vec::new(),
@@ -2428,7 +2448,7 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
             skip_reading_prefix_cache: true,
             no_write: false,
             chain: None,
-        },
+        }),
     )
     .as_slice()
     {
@@ -2451,7 +2471,7 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
     );
     let r_memo = match take(
         &mut m_memo,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: prompt.clone(),
             inputs: Vec::new(),
@@ -2459,7 +2479,7 @@ fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
             skip_reading_prefix_cache: true,
             no_write: false,
             chain,
-        },
+        }),
     )
     .as_slice()
     {
@@ -2602,6 +2622,7 @@ fn set_publishing_false_keeps_filled_blocks_private_and_blocks_snapshots_and_kee
         Input::Commit {
             request: r0,
             snapshots: vec![1],
+            adopted: Vec::new(),
         }
     )));
     // Empty-snapshot commit succeeds, leaves blocks 0 and 1 as `Cell::Own`, and publishes nothing.
@@ -2709,4 +2730,105 @@ fn prefix_hit_depth_matches_append_sliding_window_and_hybrid_overwrite() {
         ),
         0
     );
+}
+
+/// A duplicate filled block covered by `adopted` transitions directly to `Cell::Shared(d)` inside
+/// `Contexts`, incrementing `holder_count`, decrementing `unheld_named_count`, and decrementing
+/// cleanly on `Preempt` and `Forget`, while non-adopted duplicate blocks stay `Cell::Own`.
+#[test]
+fn adopted_duplicate_commit_counts_as_shared_holder_and_releases_on_preempt_and_forget() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
+    let prompt = vec![1, 2, 3, 4, 5, 6, 7];
+
+    // Seed blocks 0, 1, 2 into the catalogue and learn their pool identities, then drop the
+    // initial request so all three blocks start named and unheld (`unheld_named_count == 3`).
+    let seed = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, seed), (0, Vec::new()));
+    let top = pick(&mut m, seed, 4);
+    place(&mut m, seed, top);
+    forward(&mut m, seed, Vec::new());
+    let first = commit(&mut m, seed, Vec::new());
+    let top2 = pick(&mut m, seed, 2);
+    place(&mut m, seed, top2);
+    forward(&mut m, seed, Vec::new());
+    let second = commit(&mut m, seed, Vec::new());
+    let mut keys: Vec<BlockKey> = first.published.into_iter().map(|(_, _, k)| k).collect();
+    keys.extend(second.published.into_iter().map(|(_, _, k)| k));
+    assert_eq!(keys.len(), 3);
+    for (id, key) in keys.iter().enumerate() {
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 100 + id,
+                key: key.clone(),
+            },
+        );
+    }
+    take(&mut m, Input::Discard { request: seed });
+    take(&mut m, Input::Forget { request: seed });
+    assert_eq!(m.unheld_named_count(0, 0), 3);
+    for key in &keys {
+        assert_eq!(m.holder_count(0, &key.digest), 0);
+    }
+
+    // Continuation imports blocks 0..3 with `skip_reading_prefix_cache = true`, adopting [0, 2)
+    // in place via `Take` while block 2 was copied privately (not adopted).
+    let cont = match take(
+        &mut m,
+        Input::AddRequest(NewRequest {
+            home: 0,
+            prompt,
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        }),
+    )
+    .as_slice()
+    {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    };
+    assert_eq!(admit_request(&mut m, cont), (0, Vec::new()));
+    take(
+        &mut m,
+        Input::Import {
+            request: cont,
+            through: 6,
+        },
+    );
+    place(&mut m, cont, 6);
+    forward(&mut m, cont, Vec::new());
+    let landed = commit_with(
+        &mut m,
+        cont,
+        Vec::new(),
+        vec![CellRange {
+            context: 0,
+            start: 0,
+            end: 2,
+        }],
+    );
+    assert_eq!(landed.published.len(), 3);
+    // Blocks 0 and 1 (adopted in place) became `Cell::Shared` and are held by `cont`; block 2
+    // (non-adopted duplicate) stayed `Cell::Own` with 0 holders.
+    assert_eq!(cell(&m, cont, 0, 0), Cell::Shared(keys[0].digest));
+    assert_eq!(cell(&m, cont, 0, 1), Cell::Shared(keys[1].digest));
+    assert_eq!(cell(&m, cont, 0, 2), Cell::Own);
+    assert_eq!(m.holder_count(0, &keys[0].digest), 1);
+    assert_eq!(m.holder_count(0, &keys[1].digest), 1);
+    assert_eq!(m.holder_count(0, &keys[2].digest), 0);
+    assert_eq!(m.unheld_named_count(0, 0), 1);
+    assert!(refused(&take(&mut m, Input::Reclaim { block: 100 })));
+    assert!(refused(&take(&mut m, Input::Reclaim { block: 101 })));
+    m.check().unwrap();
+
+    // Preempting `cont` releases its adopted shared holders directly in `Contexts`.
+    take(&mut m, Input::Preempt { request: cont });
+    assert_eq!(m.holder_count(0, &keys[0].digest), 0);
+    assert_eq!(m.holder_count(0, &keys[1].digest), 0);
+    assert_eq!(m.unheld_named_count(0, 0), 3);
+    m.check().unwrap();
 }

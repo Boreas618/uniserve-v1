@@ -97,8 +97,8 @@ use requests::RequestRegistry;
 use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
-    Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor, GraphLimits, ModelCheckpoint, Output,
-    TailState, ceilings,
+    BatchFailure, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor, ExpandFlightId,
+    FailureSource, GraphLimits, ModelCheckpoint, Output, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -203,19 +203,23 @@ pub enum Message {
     /// The region (by number) has growth outstanding toward `Some(units)`.
     Growing(u8, Option<u32>),
     /// Sets the total physical units (`ro + rw + free`) backing the dual-arena pool whose mutable
-    /// region is numbered `u8`.
-    PoolCapacity(u8, u32),
+    /// region is numbered `u8`, tagged with a monotonic mirror version (`u64`) so stale
+    /// out-of-order receipts are rejected.
+    PoolCapacity(u8, u32, u64),
     /// Updates the unmapped free-pool units backing the dual-arena pool whose region is numbered
-    /// `u8`.
-    PoolFree(u8, u32),
-    /// Cancels an in-flight dual-arena expansion for `target` locally on the scheduler.
+    /// `u8`, tagged with a monotonic mirror version (`u64`).
+    PoolFree(u8, u32, u64),
+    /// Cancels an in-flight dual-arena expansion for `target` locally on the scheduler, matching
+    /// only `flight_id` and optionally applying a real versioned `free_units` observation.
     CancelExpand {
         target: u8,
-        free_units: u32,
+        flight_id: ExpandFlightId,
+        free_units: Option<(u32, u64)>,
         donor_pinned: bool,
     },
-    /// Reports the open session count naming device region `u8`.
-    RegionSessions(u8, u32),
+    /// Reports the open session count naming device region `u8`, tagged with a monotonic mirror
+    /// version (`u64`) so stale out-of-order RPC receipts cannot overwrite newer counts.
+    RegionSessions(u8, u32, u64),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past.
     Bound(u8, u32, Option<Instant>, bool, Sender<Bounded>),
     /// Store to the host tier the cached blocks the shrink to `units` evicts that have no host
@@ -636,7 +640,7 @@ impl Scheduler {
             },
             region_numbers,
             &mut allocator,
-        );
+        )?;
         let hosted: Vec<u8> = (0u8..)
             .zip(&layout.classes)
             .filter(|(_, class)| class.context.is_some() && class.host.is_some())
@@ -1063,12 +1067,14 @@ impl Scheduler {
             Message::Growing(region, units) => {
                 let arena = u32::from(region);
                 match units {
-                    Some(units) => {
-                        let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
-                        self.arenas
-                            .growth
-                            .insert(arena, u64::from(units).saturating_mul(part));
-                    }
+                    Some(units) => match self.arenas.part_bytes_of(arena) {
+                        Ok(part) => {
+                            self.arenas
+                                .growth
+                                .insert(arena, u64::from(units).saturating_mul(part));
+                        }
+                        Err(error) => self.fail(error),
+                    },
                     None => {
                         self.arenas.growth.remove(&arena);
                         self.take(Input::WakeShortage { group: None });
@@ -1077,52 +1083,34 @@ impl Scheduler {
                     }
                 }
             }
-            Message::PoolCapacity(region, units) => {
-                self.expand_take(ExpandInput::SetPoolCapacity {
+            Message::PoolCapacity(region, units, version) => {
+                if let Err(error) = self.arenas.expand_take_dual(ExpandInput::SetPoolCapacity {
                     rw_arena: u32::from(region),
                     pool_units: units,
-                });
+                    version,
+                }) {
+                    self.fail(error);
+                }
             }
-            Message::PoolFree(region, free_units) => {
-                self.sync_free_pool(region, free_units);
+            Message::PoolFree(region, free_units, version) => {
+                if let Err(error) = self.sync_free_pool(region, free_units, version) {
+                    self.fail(error);
+                }
             }
             Message::CancelExpand {
                 target,
+                flight_id,
                 free_units,
                 donor_pinned,
             } => {
-                let arena = u32::from(target);
-                self.sync_free_pool(target, free_units);
-                let was_expanding = self.arenas.is_expanding(arena);
-                if donor_pinned {
-                    let part = self
-                        .arenas
-                        .part_bytes
-                        .get(&arena)
-                        .copied()
-                        .unwrap_or(0)
-                        .max(1);
-                    let mapped =
-                        u32::try_from(self.allocator.bytes(arena) / part).unwrap_or(u32::MAX);
-                    self.expand_take(ExpandInput::Resized {
-                        arena,
-                        units: mapped,
-                        given_units: mapped,
-                    });
-                } else {
-                    self.expand_take(ExpandInput::CancelInFlight { arena });
-                }
-                if was_expanding && !self.arenas.is_expanding(arena) {
-                    self.wake_short_imports();
-                    self.submit_roomed_imports();
+                if let Err(error) = self.cancel_expand(target, flight_id, free_units, donor_pinned)
+                {
+                    self.fail(error);
                 }
             }
-            Message::RegionSessions(region, sessions) => {
-                let arena = u32::from(region);
-                let prev = self.arenas.region_sessions.insert(arena, sessions);
-                self.expand_take(ExpandInput::SetSessions { arena, sessions });
-                if prev.map_or(sessions <= 1, |old| sessions < old) {
-                    self.trigger_hold_shrink(&[]);
+            Message::RegionSessions(region, sessions, version) => {
+                if let Err(error) = self.apply_region_sessions(region, sessions, version) {
+                    self.fail(error);
                 }
             }
             Message::Demote(_, _, reply) => self.demote(reply),

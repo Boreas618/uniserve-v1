@@ -15,6 +15,15 @@ use super::transport::unexpected_response;
 use super::{StorageClient, storage_error};
 use crate::error::Result;
 
+/// Monotonically versioned Storage Server state for a dual-arena `(rw, ro)` region pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DualRegionStates {
+    pub(crate) rw_sessions: Option<u32>,
+    pub(crate) ro_sessions: Option<u32>,
+    pub(crate) ro_active: Option<u32>,
+    pub(crate) version: u64,
+}
+
 /// The head's session with the deployment's buffer pool, and what the head states of the
 /// memory spaces of its device regions.
 impl StorageClient {
@@ -448,6 +457,30 @@ impl StorageClient {
                 )),
             ),
         }
+    }
+
+    /// Queries the authoritative region state for dual-arena pair `(rw_name, ro_name)` under a
+    /// dedicated per-client serialization lock and stamps the observation with a strictly
+    /// monotonic mirror version (`>= 1`).
+    ///
+    /// Serializes only dual-pair session queries against each other (never blocks unrelated
+    /// Storage Server RPCs, the scheduler loop, or worker steps) so out-of-order delivery to the
+    /// scheduler's lock-free mirror can never overwrite newer session counts with stale ones.
+    pub(crate) fn dual_region_states_versioned(
+        &self,
+        rw_name: &str,
+        ro_name: &str,
+    ) -> anyhow::Result<DualRegionStates> {
+        let mut seq = service::lock(&self.inner.dual_sessions_seq);
+        let (_, _, rw_sessions) = self.server_region_state(rw_name)?;
+        let (_, ro_active, ro_sessions) = self.server_region_state(ro_name)?;
+        *seq = seq.saturating_add(1);
+        Ok(DualRegionStates {
+            rw_sessions,
+            ro_sessions,
+            ro_active,
+            version: *seq,
+        })
     }
 
     /// Replaces the local cached segment table for the memory space of `region` with `entries`

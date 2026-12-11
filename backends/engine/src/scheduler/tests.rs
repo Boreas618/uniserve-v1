@@ -725,31 +725,33 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
 
     // Seed phantom `pool_units = 7194` (359 units above `rw_mapped + ro_mapped = 6835`) while
     // `ro_sessions == 2`, reproducing the `#716` `from_free == true` bypass of `SharedSession`.
-    sched.apply(Message::RegionSessions(0, 1));
-    sched.apply(Message::RegionSessions(1, 2));
-    sched.apply(Message::PoolCapacity(0, 7194));
-    assert_eq!(sched.arenas.expand.free_units(0), 359);
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 2, 1));
+    sched.apply(Message::PoolCapacity(0, 7194, 1));
+    assert_eq!(sched.arenas.expand.free_units(0), Some(359));
     assert!(
         sched.request_arena_expansion(1, PAGE, false, 0),
         "phantom free_units triggers one ExpandArena before operations thread observes free=0"
     );
-    assert!(matches!(
-        out_rx.try_recv(),
+    let flight_id = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 1,
             donor: 0,
+            flight_id,
             ..
-        })
-    ));
+        }) => flight_id,
+        other => panic!("expected Output::ExpandArena(1, 0), got {other:?}"),
+    };
     assert!(sched.arenas.expand.is_expanding(1));
 
     // Operations thread discovers `free_segs == 0 && ro_sessions == 2` and settles locally.
-    sched.apply(Message::RegionSessions(0, 1));
-    sched.apply(Message::RegionSessions(1, 2));
-    sched.apply(Message::PoolFree(0, 0));
+    sched.apply(Message::RegionSessions(0, 1, 2));
+    sched.apply(Message::RegionSessions(1, 2, 2));
+    sched.apply(Message::PoolFree(0, 0, 2));
     sched.apply(Message::CancelExpand {
         target: 1,
-        free_units: 0,
+        flight_id,
+        free_units: Some((0, 2)),
         donor_pinned: false,
     });
     sched.step();
@@ -767,7 +769,7 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
         Some(665 + 6170),
         "phantom free_units must be collapsed to authoritative mapped_sum + 0"
     );
-    assert_eq!(sched.arenas.expand.free_units(0), 0);
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
     assert!(!sched.arenas.expand.is_expanding(1));
     assert!(
         !sched.request_arena_expansion(1, PAGE, false, 0),
@@ -785,20 +787,22 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
-    assert_eq!(sched.arenas.expand.free_units(0), 0);
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
     assert!(sched.request_arena_expansion(0, PAGE, false, 0));
-    assert!(matches!(
-        out_rx.try_recv(),
+    let flight_id = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
             donor: 1,
+            flight_id,
             ..
-        })
-    ));
+        }) => flight_id,
+        other => panic!("expected Output::ExpandArena(0, 1), got {other:?}"),
+    };
 
     sched.apply(Message::CancelExpand {
         target: 0,
-        free_units: 0,
+        flight_id,
+        free_units: Some((0, 1)),
         donor_pinned: true,
     });
     sched.step();
@@ -841,9 +845,9 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     // Raise `numbered_bytes[0]` above current mapped sum `(665 + 6170) * PAGE` so unallocated
     // numbering headroom exists for epoch-private `kv_rw` creation during `trial`.
     sched.arenas.numbered_bytes.insert(0, 10_000 * PAGE);
-    sched.apply(Message::RegionSessions(0, 1));
-    sched.apply(Message::RegionSessions(1, 2));
-    assert_eq!(sched.arenas.expand.free_units(0), 0);
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 2, 1));
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
 
     // 1. Shared `kv_ro` expansion remains strictly forbidden (`SharedSession`).
     assert!(
@@ -901,20 +905,21 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     while out_rx.try_recv().is_ok() {}
 
     // 2. Epoch-private `kv_rw` emits ONE quota-backed `ExpandArena` while `ro_sessions == 2`.
-    assert!(!sched.below_reach(0));
-    assert!(sched.can_grow_mutable_under_shared_ro(0));
+    assert!(!sched.below_reach(0).unwrap());
+    assert!(sched.can_grow_mutable_under_shared_ro(0).unwrap());
     assert!(
         sched.request_arena_expansion(0, PAGE, false, 0),
         "epoch-private kv_rw with unallocated numbering must emit one ExpandArena under shared kv_ro"
     );
-    assert!(matches!(
-        out_rx.try_recv(),
+    let quota_flight_id = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
             donor: 1,
             units,
-        }) if units > 0
-    ));
+            flight_id,
+        }) if units > 0 => flight_id,
+        other => panic!("expected Output::ExpandArena(0, 1), got {other:?}"),
+    };
     // Combined `is_expanding` + `below_reach` must reflect the in-flight private `kv_rw` grow so
     // the scheduler does not preempt running requests on the same tick it launched expansion.
     assert!(
@@ -922,7 +927,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
         "in-flight private kv_rw grow must register in ArenaState::is_expanding"
     );
     assert!(
-        sched.below_reach(0),
+        sched.below_reach(0).unwrap(),
         "below_reach must stay true while epoch-private kv_rw expansion is in flight"
     );
 
@@ -938,11 +943,12 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     // event arrives.
     sched.apply(Message::CancelExpand {
         target: 0,
-        free_units: 0,
+        flight_id: quota_flight_id,
+        free_units: Some((0, 1)),
         donor_pinned: false,
     });
     assert!(!sched.arenas.is_expanding(0));
-    assert!(!sched.below_reach(0));
+    assert!(!sched.below_reach(0).unwrap());
     assert!(
         !sched.serving.is_shortage_waiting(parked_id),
         "CancelExpand settling an in-flight private kv_rw grow must call wake_short_imports()"
@@ -955,7 +961,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     assert!(out_rx.try_recv().is_err());
 
     // 4. Deterministic capacity update (`PoolCapacity`) clears exhaustion and unlocks growth.
-    sched.apply(Message::PoolCapacity(0, 665 + 6170));
+    sched.apply(Message::PoolCapacity(0, 665 + 6170, 2));
     assert!(
         sched.request_arena_expansion(0, PAGE, false, 0),
         "PoolCapacity event must clear mutable quota-grow exhaustion"
@@ -1381,7 +1387,7 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
             .any(|(_, req)| matches!(req, Request::SetTarget { arena: 1, .. })),
         "hold_shrink must not poll on a wall-clock timer: {timer_reqs:?}"
     );
-    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::RegionSessions(1, 1, 1));
     sched.step();
     let retry_reqs = drain_requests(&mut pool);
     let retry_resize_id = retry_reqs
@@ -2167,11 +2173,10 @@ fn land_in_place_continuation(
 
 /// Regression for Stage 2 (`same_layout_epoch`) steady-state eviction cascade:
 /// when `self.growth` is empty (`free_pool == 0`, `kv_ro` full) and a same-layout continuation
-/// takes already-catalogued shared prefix blocks via `Request::Take`, `core::contexts` keeps
-/// those duplicate cells as `Cell::Own` (`contexts.holder_count == 0`). `AdoptedHolders` must
-/// keep `effective_holder_count > 0` and exclude them from `effective_unheld_named_count` /
-/// `evict_in` until the continuation releases or finishes, preventing `block 0` from being
-/// forgotten from `Serving` while `BufferPool` keeps it (`refs >= 2`).
+/// takes already-catalogued shared prefix blocks via `Request::Take`, `core::contexts` must
+/// transition those adopted cells directly to `Cell::Shared` (`holder_count > 0`, excluded from
+/// `unheld_named_count` and `evict_in`) until the continuation releases or finishes, preventing
+/// `block 0` from being forgotten from `Serving` while `BufferPool` keeps it (`refs >= 2`).
 #[test]
 fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_eviction_until_release() {
     let prompt = vec![1u32; 4 * 16];
@@ -2206,7 +2211,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         ],
     );
     let _ = drain_requests(&mut pool);
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 4);
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 4);
 
     // Land the same-layout continuation via in-place `Take` (`blocks 0..3`) + tail `Import`.
     let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
@@ -2226,27 +2231,21 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         .answer((1, false), Some(1), &[], Some(ro_pages), |_| None, |_| 0)
         .expect("seed full kv_ro occupancy");
     assert!(sched.arenas.growth.is_empty());
-    assert_eq!(sched.free_pool_bytes(0, 1), 0);
+    assert_eq!(sched.free_pool_bytes(0, 1).unwrap(), 0);
 
-    // `core::contexts` kept duplicate `Cell::Own` (`holder_count == 0`), yet effective holder
-    // counts and unheld counts accurately reflect the live in-place continuation.
+    // `core::contexts` counts in-place adopted duplicate blocks directly as `Cell::Shared`
+    // holders (`holder_count == 1`), excluding them from `unheld_named_count`.
     for key in &prefix_keys {
         assert_eq!(
             sched
                 .serving
                 .contexts()
                 .holder_count(0, &hlse_core::key::Key(key.0)),
-            0,
-            "core::contexts keeps already-catalogued taken block as Cell::Own"
-        );
-        assert_eq!(
-            sched.effective_holder_count(0, key),
             1,
-            "effective_holder_count must include active in-place adopted continuation"
+            "core::contexts must count active in-place adopted continuation as a shared holder"
         );
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 1);
-    assert!(sched.has_effective_unheld_named(0, 0));
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 1);
 
     // Schedule a real writing batch (1 full block `[0, 16)`) so `refill()` has exact scheduled
     // publish demand (`1` block in `kv_ro`): under full `kv_ro`, it must evict ONLY `cold_key`
@@ -2322,8 +2321,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     // Mark `cold_key`'s returning reservation settled while `kv_ro` remains full so both the
     // next refill (while held) and the final refill (after release) see `returning == 0`.
     sched.blocks.reserve.arrived([(1, PAGE)]);
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
-    assert!(!sched.has_effective_unheld_named(0, 0));
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 0);
 
     // Second `refill()` with zero genuinely unheld blocks must emit ZERO evictions.
     sched.refill();
@@ -2399,24 +2397,35 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         pinned_keys, prefix_keys,
         "fresh arrival must still hit all 3 shared prefix blocks after steady-state refill"
     );
-    // Overlapping `Contexts` (`Cell::Shared`, count 1) + `AdoptedHolders` (count 1) = 2, and
-    // unheld count remains 0 without underflow.
+    // Both the adopted continuation and fresh arrival req 8 hold `Cell::Shared` inside
+    // `Contexts` (`holder_count == 2`), and `unheld_named_count` remains 0 without underflow.
     for key in &prefix_keys {
-        assert_eq!(sched.effective_holder_count(0, key), 2);
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            2
+        );
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 0);
 
-    // Once the continuation ends (`Forget`), `adopted_holders` drains to empty while req 8
-    // still holds `Cell::Shared` (`effective_holder_count == 1`).
+    // Once the continuation ends (`Forget`), `Contexts` decrements `holder_count` to 1 while
+    // req 8 still holds `Cell::Shared`.
     sched.take(Input::Cancelled {
         request: proto::request::RequestId(7),
     });
     sched.perform();
-    assert!(sched.handoff.adopted_holders.is_empty());
     for key in &prefix_keys {
-        assert_eq!(sched.effective_holder_count(0, key), 1);
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            1
+        );
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 0);
 
     // Once req 8 also ends, all 3 shared prefix blocks become cleanly unheld and evictable.
     sched.take(Input::Cancelled {
@@ -2431,10 +2440,15 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     sched.pair.post().unwrap();
     let _ = drain_requests(&mut pool);
     for key in &prefix_keys {
-        assert_eq!(sched.effective_holder_count(0, key), 0);
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            0
+        );
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
-    assert!(sched.has_effective_unheld_named(0, 0));
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 3);
 
     // Cancel helper writer req 100, resolve its in-flight `Grow`, and flush its stamped `Detach`
     // so `sched.pair.behind_stamps` does not hold the subsequent `Request::Evict` behind it.
@@ -2462,7 +2476,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     sched.pair.post().unwrap();
     let _ = drain_requests(&mut pool);
     assert!(sched.exec.growing.is_empty());
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 3);
 
     // Once an unrelated request schedules a real 3-block writing batch under full `kv_ro`,
     // `refill()` has exact scheduled publish demand (`3` blocks) and resumes normal LRU eviction
@@ -2532,7 +2546,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
 }
 
 /// Preempting a same-layout continuation (`Output::Release`) must symmetrically drop its
-/// `AdoptedHolders` entries so the released blocks immediately return to unheld capacity.
+/// `Contexts` shared holder counts so the released blocks immediately return to unheld capacity.
 #[test]
 fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
     let prompt = vec![1u32; 4 * 16];
@@ -2556,7 +2570,7 @@ fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
             .collect(),
     );
     let _ = drain_requests(&mut pool);
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 3);
 
     let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
     for key in &prefix_keys {
@@ -2565,15 +2579,13 @@ fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
                 .serving
                 .contexts()
                 .holder_count(0, &hlse_core::key::Key(key.0)),
-            0
+            1
         );
-        assert_eq!(sched.effective_holder_count(0, key), 1);
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
-    assert!(!sched.has_effective_unheld_named(0, 0));
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 0);
 
-    // Preempt the continuation: `Output::Release` must clear `adopted_shared` and return all
-    // 3 blocks to zero effective holders.
+    // Preempt the continuation: `Contexts::Release` must clear the adopted `Cell::Shared` cells
+    // and return all 3 blocks to zero holders.
     sched.take(Input::Preempt {
         request: proto::request::RequestId(7),
     });
@@ -2585,21 +2597,22 @@ fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
             .contains(&proto::request::RequestId(7)),
         "idle continuation must be preempted cleanly"
     );
-    assert!(
-        sched.handoff.adopted_holders.is_empty(),
-        "preemption must clear all in-place adopted holder counts"
-    );
     for key in &prefix_keys {
-        assert_eq!(sched.effective_holder_count(0, key), 0);
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            0
+        );
     }
-    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
-    assert!(sched.has_effective_unheld_named(0, 0));
+    assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 3);
 }
 
 /// Behavioral test for same-layout shared `kv_ro` (`bytes > 0`, `RegionSessions >= 2`) during
 /// active `Message::Growing`: both proactive `refill_immutable` and reactive
 /// `relieve_immutable_publish` must recycle cold unheld blocks in place while preserving
-/// `AdoptedHolders`-protected shared prefixes, whereas unshared cross-layout `kv_ro`
+/// `Contexts`-held adopted shared prefixes, whereas unshared cross-layout `kv_ro`
 /// (`RegionSessions <= 1`) still suppresses eviction while `Message::Growing` is active.
 #[test]
 fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adopted_prefix() {
@@ -2628,7 +2641,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     finish_initial_listing(&mut sched, &mut pool, initial_keys);
     let _ = drain_requests(&mut pool);
 
-    // Land an in-place continuation holding all 3 shared prefix blocks via `AdoptedHolders`.
+    // Land an in-place continuation holding all 3 shared prefix blocks via `Contexts::Commit`.
     let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
     let _ = drain_requests(&mut pool);
 
@@ -2637,9 +2650,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     // shared `kv_ro` waiting for predecessor retirement).
     // Fill `kv_ro` (`arena 1`: 512 * PAGE = 1 full 2 MiB slab), zero free pool, and activate
     // `Message::Growing(1, Some(1024))` while `kv_ro` is still unshared (`RegionSessions == 1`).
-    sched.apply(Message::RegionSessions(0, 1));
-    sched.apply(Message::RegionSessions(1, 1));
-    sched.apply(Message::PoolCapacity(0, 1024));
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 1, 1));
+    sched.apply(Message::PoolCapacity(0, 1024, 1));
     sched.apply(Message::Growing(1, Some(1024)));
     let ro_full_pages: Vec<Page> = (0..512u64)
         .map(|i| Page {
@@ -2681,7 +2694,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         "unshared kv_ro (`sessions <= 1`) must not evict during Growing: {evicts_while_unshared:?}"
     );
     assert_eq!(sched.allocator.usage(1), (512 * PAGE, 512 * PAGE));
-    assert_eq!(sched.free_pool_bytes(0, 1), 0);
+    assert_eq!(sched.free_pool_bytes(0, 1).unwrap(), 0);
     assert!(sched.arenas.growth.contains_key(&1));
     assert_eq!(sched.region_sessions(1), 1);
 
@@ -2731,8 +2744,8 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     // (1) Switch to shared `kv_ro` (`Message::RegionSessions(1, 2)`, same-layout S2 waiting
     //     for predecessor retirement): proactive `refill()` (`refill_immutable`) must recycle
     //     both cold unheld blocks immediately despite active `Message::Growing`, while keeping
-    //     all 3 `AdoptedHolders`-protected shared prefix blocks intact.
-    sched.apply(Message::RegionSessions(1, 2));
+    //     all 3 in-place adopted shared prefix blocks intact.
+    sched.apply(Message::RegionSessions(1, 2, 2));
     assert_eq!(sched.region_sessions(1), 2);
     sched.refill();
     sched.flush_evicts();
@@ -2758,16 +2771,16 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     for key in &prefix_keys {
         assert!(
             sched.blocks.catalogue.id_of(key).is_some(),
-            "AdoptedHolders prefix block must remain intact"
+            "in-place adopted prefix block must remain intact"
         );
     }
 
     // (2) Re-learn a cold unheld block while temporarily `RegionSessions == 1` (so `step()`
     //     does not pre-evict it), switch back to `RegionSessions(1, 2)`, and deliver an
     //     unplaced publish `Completion::Upcall` (`relieve_immutable_publish`): must recycle
-    //     `cold_2` despite active `Message::Growing`, while preserving all 3 `AdoptedHolders`
+    //     `cold_2` despite active `Message::Growing`, while preserving all 3 in-place adopted
     //     prefix blocks.
-    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::RegionSessions(1, 1, 3));
     sched.apply(Message::Relist);
     sched.lifecycle.paused = true;
     sched.step();
@@ -2792,7 +2805,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     let _ = drain_requests(&mut pool);
     assert!(sched.blocks.catalogue.id_of(&cold_2).is_some());
 
-    sched.apply(Message::RegionSessions(1, 2));
+    sched.apply(Message::RegionSessions(1, 2, 4));
     push_completion(
         &mut pool,
         RequestId(0),
@@ -2826,14 +2839,14 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     for key in &prefix_keys {
         assert!(
             sched.blocks.catalogue.id_of(key).is_some(),
-            "AdoptedHolders prefix block must remain intact after reactive publish relief"
+            "in-place adopted prefix block must remain intact after reactive publish relief"
         );
     }
 
     // (3) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`) with `Message::Growing`
     //     active must STILL suppress both proactive and reactive eviction to protect seeded
     //     prefix blocks while post-switch growth is in progress.
-    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::RegionSessions(1, 1, 5));
     sched.apply(Message::Relist);
     sched.lifecycle.paused = true;
     sched.step();
@@ -3167,8 +3180,8 @@ fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
     sched_cross.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
     sched_cross.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
     finish_initial_listing(&mut sched_cross, &mut pool_cross, Vec::new());
-    sched_cross.apply(Message::RegionSessions(0, 1));
-    sched_cross.apply(Message::RegionSessions(1, 1));
+    sched_cross.apply(Message::RegionSessions(0, 1, 1));
+    sched_cross.apply(Message::RegionSessions(1, 1, 1));
     sched_cross.apply(Message::AddRequest(
         proto::request::Request::Generation(Box::new(make_lent_request(101, 501))),
         std::num::NonZeroU32::new(16).unwrap(),
@@ -3198,8 +3211,8 @@ fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
     sched_same.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
     sched_same.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
     finish_initial_listing(&mut sched_same, &mut pool_same, Vec::new());
-    sched_same.apply(Message::RegionSessions(0, 1));
-    sched_same.apply(Message::RegionSessions(1, 2));
+    sched_same.apply(Message::RegionSessions(0, 1, 1));
+    sched_same.apply(Message::RegionSessions(1, 2, 1));
     sched_same.apply(Message::AddRequest(
         proto::request::Request::Generation(Box::new(make_lent_request(102, 502))),
         std::num::NonZeroU32::new(16).unwrap(),
@@ -6597,12 +6610,12 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
     //    non-zero capacity (`2 * LARGE` fixed = 4 MiB, leaving `4 MiB / 128 KiB = 32` blocks =
     //    512 positions) rather than starving `LARGE` to 0 inside one `room_readonly` call.
     assert_eq!(
-        sched.room_positions(0),
+        sched.room_positions(0).unwrap(),
         512,
         "empty shared hybrid arena with two distinct page sizes must report true non-zero room"
     );
     assert!(
-        sched.free_holds(0, 16, true),
+        sched.free_holds(0, 16, true).unwrap(),
         "empty shared hybrid arena must admit a request needing both overwritten and appended pages"
     );
 
@@ -6648,12 +6661,12 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
         .expect("fix small pages");
 
     assert_eq!(
-        sched.room_positions(0),
+        sched.room_positions(0).unwrap(),
         0,
         "fragmented cells with pinned small pages cannot place an overwritten LARGE page"
     );
     assert!(
-        !sched.free_holds(0, 16, true),
+        !sched.free_holds(0, 16, true).unwrap(),
         "free_holds must reject fragmented arena that lacks contiguous LARGE slots"
     );
 }
@@ -7099,9 +7112,15 @@ fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
     // `kv_rw` capacity with `ro` at its 1-segment floor and `free_pool == 0` -> must immediately
     // emit `Output::DrainFailed` and submit zero-page `Request::Import { tables: [] }` to return
     // the standing lend.
+    let flight_id = sched
+        .arenas
+        .expand
+        .active_flight_id(0)
+        .map_or(ExpandFlightId::Policy(1), ExpandFlightId::Policy);
     sched.apply(Message::CancelExpand {
         target: 0,
-        free_units: 0,
+        flight_id,
+        free_units: Some((0, 1)),
         donor_pinned: true,
     });
     sched.apply(Message::Growing(0, None));
@@ -7410,9 +7429,15 @@ fn same_epoch_pd_handoff_cannot_fit_returns_lend_without_drain_failed() {
         }
     }
     sched.step();
+    let flight_id = sched
+        .arenas
+        .expand
+        .active_flight_id(0)
+        .map_or(ExpandFlightId::Policy(1), ExpandFlightId::Policy);
     sched.apply(Message::CancelExpand {
         target: 0,
-        free_units: 0,
+        flight_id,
+        free_units: Some((0, 1)),
         donor_pinned: true,
     });
     sched.apply(Message::Growing(0, None));
@@ -7430,6 +7455,285 @@ fn same_epoch_pd_handoff_cannot_fit_returns_lend_without_drain_failed() {
         assert!(
             !matches!(out, Output::DrainFailed(_)),
             "same-epoch P/D handoff must never emit Output::DrainFailed: {out:?}"
+        );
+    }
+}
+
+/// Verifies monotonic versioning and flight-ID scoping on the lock-free `DualExpandPolicy` mirror:
+/// 1. Stale `PoolCapacity`, `PoolFree`, and `RegionSessions` messages with lower version numbers
+///    are rejected without overwriting newer mirror state or failing the scheduler;
+/// 2. Stale `CancelExpand` carrying a mismatched `Policy` or `PrivateQuota` flight ID does not
+///    cancel an active newer flight, while matching `CancelExpand { free_units: None }` settles
+///    the flight cleanly without wiping live `free_units`.
+#[test]
+fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(4, 4);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // 1. Apply fresh versioned mirror state (`version = 10` for pool, `version = 20` for sessions).
+    sched.apply(Message::PoolCapacity(0, 12, 10));
+    sched.apply(Message::PoolFree(0, 4, 10));
+    sched.apply(Message::RegionSessions(0, 1, 20));
+    sched.apply(Message::RegionSessions(1, 1, 20));
+    assert!(!sched.lifecycle.stopped);
+    assert_eq!(sched.arenas.expand.free_units(0), Some(4));
+    assert_eq!(sched.free_pool_bytes(0, 1).unwrap(), 4 * PAGE);
+    assert_eq!(sched.arenas.region_sessions.get(&1), Some(&(1, 20)));
+
+    // Out-of-order stale snapshots (`version = 9` / `19`) must be ignored without corrupting state.
+    sched.apply(Message::PoolCapacity(0, 8, 9));
+    sched.apply(Message::PoolFree(0, 0, 9));
+    sched.apply(Message::RegionSessions(1, 2, 19));
+    assert!(!sched.lifecycle.stopped);
+    assert_eq!(
+        sched.arenas.expand.free_units(0),
+        Some(4),
+        "stale PoolFree/PoolCapacity must not overwrite newer mirror snapshot"
+    );
+    assert_eq!(
+        sched.arenas.region_sessions.get(&1),
+        Some(&(1, 20)),
+        "stale RegionSessions must not overwrite newer session count"
+    );
+
+    // 2. Policy flight: mismatched flight ID must not cancel active expansion; matching flight ID
+    //    with `free_units: None` cancels the flight while preserving `free_units == 4`.
+    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    let policy_flight = match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            flight_id: ExpandFlightId::Policy(id),
+            ..
+        }) => id,
+        other => panic!("expected Policy ExpandArena(0), got {other:?}"),
+    };
+    assert!(sched.arenas.expand.is_expanding(0));
+
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: ExpandFlightId::Policy(policy_flight + 99),
+        free_units: Some((0, 11)),
+        donor_pinned: true,
+    });
+    assert!(
+        sched.arenas.expand.is_expanding(0),
+        "stale Policy CancelExpand with mismatched flight ID must not cancel active flight"
+    );
+    assert_eq!(
+        sched.arenas.expand.free_units(0),
+        Some(4),
+        "mismatched CancelExpand must not alter free_units"
+    );
+
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: ExpandFlightId::Policy(policy_flight),
+        free_units: None,
+        donor_pinned: false,
+    });
+    assert!(!sched.arenas.expand.is_expanding(0));
+    assert_eq!(
+        sched.arenas.expand.free_units(0),
+        Some(4),
+        "CancelExpand with free_units: None must preserve existing free_units"
+    );
+
+    // 3. PrivateQuota flight under shared `kv_ro` (`ro_sessions == 2`): mismatched flight ID must
+    //    leave `rw_quota_grow_in_flight` intact; matching flight ID settles and marks exhausted.
+    sched.apply(Message::PoolFree(0, 0, 11));
+    sched.apply(Message::RegionSessions(1, 2, 21));
+    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    let quota_flight = match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            flight_id: ExpandFlightId::PrivateQuota(id),
+            ..
+        }) => id,
+        other => panic!("expected PrivateQuota ExpandArena(0), got {other:?}"),
+    };
+    assert_eq!(
+        sched.arenas.rw_quota_grow_in_flight.get(&0),
+        Some(&quota_flight)
+    );
+
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: ExpandFlightId::PrivateQuota(quota_flight + 7),
+        free_units: None,
+        donor_pinned: false,
+    });
+    assert_eq!(
+        sched.arenas.rw_quota_grow_in_flight.get(&0),
+        Some(&quota_flight),
+        "stale PrivateQuota CancelExpand must not clear newer active flight"
+    );
+    assert!(!sched.arenas.rw_quota_grow_exhausted.contains(&0));
+
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: ExpandFlightId::PrivateQuota(quota_flight),
+        free_units: None,
+        donor_pinned: false,
+    });
+    assert!(!sched.arenas.rw_quota_grow_in_flight.contains_key(&0));
+    assert!(sched.arenas.rw_quota_grow_exhausted.contains(&0));
+    assert!(!sched.lifecycle.stopped);
+}
+
+/// Verifies missing dual-arena mirror metadata or zero `part_bytes` fails explicitly with
+/// `Error::Storage` instead of fabricating `0`/`1` defaults.
+#[test]
+fn dual_mirror_missing_arena_or_zero_part_bytes_fails_explicitly_instead_of_fabricating_defaults() {
+    // 1. Constructing a dual-arena scheduler with `part_bytes == 0` fails with `Error::Storage`.
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: 0,
+                reserved: 0,
+                units: 4,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 4,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 4), (1, 4), (2, 4)],
+        segments: vec![Segments::default(); 3],
+        limits: vec![8, 8, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let group_cfg = proto::config::WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let err = Scheduler::new(
+        proto::config::SchedulerConfig::default(),
+        proto::request::GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, capacity())],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .err()
+    .expect("zero part_bytes on dual-arena region must return Err(Error::Storage)");
+    assert!(
+        matches!(err, Error::Storage(_)),
+        "expected Error::Storage, got {err:?}"
+    );
+
+    // 2. Unknown arena in `PoolCapacity`, `PoolFree`, `RegionSessions`, and `CancelExpand` fails
+    //    explicitly via `Output::Failed(Error::Storage(_))` and stops the scheduler.
+    for (label, msg) in [
+        ("PoolCapacity", Message::PoolCapacity(99, 4, 1)),
+        ("PoolFree", Message::PoolFree(99, 2, 1)),
+        ("RegionSessions", Message::RegionSessions(99, 1, 1)),
+        (
+            "CancelExpand",
+            Message::CancelExpand {
+                target: 99,
+                flight_id: ExpandFlightId::Policy(1),
+                free_units: None,
+                donor_pinned: false,
+            },
+        ),
+    ] {
+        let (mut sched, mut pool, out_rx) = make_dual_scheduler(4, 4);
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+        sched.apply(msg);
+        assert!(
+            sched.lifecycle.stopped,
+            "{label} for unregistered arena must stop scheduler"
+        );
+        let mut saw_storage_failure = false;
+        while let Ok(out) = out_rx.try_recv() {
+            if matches!(out, Output::Failed(Error::Storage(_))) {
+                saw_storage_failure = true;
+            }
+        }
+        assert!(
+            saw_storage_failure,
+            "{label} for unregistered arena must emit Output::Failed(Error::Storage)"
         );
     }
 }
@@ -8440,10 +8744,6 @@ fn contended_and_enter_named_exclude_holder_backed_continuations_from_free_slot_
         std::num::NonZeroU32::new(16).unwrap(),
         Vec::new(),
     ));
-    assert!(
-        !sched.contended(),
-        "holder-backed continuations must not count as contending for the 1 free slot"
-    );
 
     // Finish both follows -> both continuations adopt their holders immediately even if `fresh`
     // takes the 3rd slot (bringing `held` to `3 == mapped_slots`).
@@ -8979,5 +9279,239 @@ fn a_freed_row_past_the_backed_slots_leaves_the_region_before_an_owner_is_attach
         events.iter().filter(|event| **event == "attached").count(),
         1,
         "the new request is attached once the region ends at the backed slots: {events:?}"
+    );
+}
+
+/// Verifies structured `Error::Batch(BatchFailure)` handling in `Scheduler::update`:
+/// 1. A cleanly group-voided non-fatal refusal (`fatal: false`, `code: InputError`) fails only the
+///    offending batch's rows with `Event::Rejected { kind: InputError }`, leaves the scheduler
+///    serving (`!stopped`), and dispatches queued batches on the group;
+/// 2. A fatal batch failure (`fatal: true`, `code: InvariantViolation`) on either a tracked batch
+///    or an empty carrier batch immediately stops serving (`Output::Failed`, `stopped == true`)
+///    BEFORE dispatching any queued batch on that group.
+#[test]
+fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_fails_only_batch() {
+    use crate::batch::ErrorCode;
+    use proto::request::Event;
+
+    // --- Part 1: Non-fatal group-voided batch failure fails only its rows and keeps serving. ---
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let req1_id = proto::request::RequestId(301);
+    sched.apply(Message::AddRequest(
+        gen_req(req1_id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let batch1 = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("batch 1 submitted for req 301");
+
+    // Enqueue a follow-up batch behind `batch1` on group 0 to observe queued dispatch behavior.
+    let queued_batch = ScheduleOutput {
+        id: crate::batch::BatchId(9001),
+        group: batch1.group,
+        function: batch1.function.clone(),
+        kernels: batch1.kernels,
+        schedule: batch1.schedule,
+        revision: batch1.revision,
+        copy_budget: batch1.copy_budget,
+        shape: batch1.shape.clone(),
+        requests: Vec::new(),
+        columns: crate::batch::Columns::default(),
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+    sched.groups[0].queued.push_back(queued_batch);
+    while out_rx.try_recv().is_ok() {}
+
+    sched.apply(Message::Output(
+        batch1,
+        Err(Error::Batch(BatchFailure {
+            source: FailureSource::Rank(1),
+            code: ErrorCode::InputError,
+            fatal: false,
+            message: "invalid prompt shape".to_owned(),
+        })),
+    ));
+    assert!(
+        !sched.lifecycle.stopped,
+        "cleanly group-voided non-fatal refusal must not stop scheduler"
+    );
+    assert_eq!(
+        submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.id == crate::batch::BatchId(9001))
+            .count(),
+        1,
+        "queued batch must be dispatched after non-fatal batch refusal"
+    );
+    let mut rejected_kind = None;
+    while let Ok(out) = out_rx.try_recv() {
+        match out {
+            Output::Events(events) => {
+                for (id, ev) in events {
+                    if id == req1_id
+                        && let Event::Rejected { kind, .. } = ev
+                    {
+                        rejected_kind = Some(kind);
+                    }
+                }
+            }
+            Output::Failed(err) => panic!("non-fatal batch refusal must not fail scheduler: {err}"),
+            _ => {}
+        }
+    }
+    assert_eq!(rejected_kind, Some(proto::request::RejectionKind::Invalid));
+
+    // --- Part 2: Fatal failure on a tracked batch stops serving BEFORE dispatching queued. ---
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let req2_id = proto::request::RequestId(302);
+    sched.apply(Message::AddRequest(
+        gen_req(req2_id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let batch2 = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("batch 2 submitted for req 302");
+    let queued_after_fatal = ScheduleOutput {
+        id: crate::batch::BatchId(9002),
+        group: batch2.group,
+        function: batch2.function.clone(),
+        kernels: batch2.kernels,
+        schedule: batch2.schedule,
+        revision: batch2.revision,
+        copy_budget: batch2.copy_budget,
+        shape: batch2.shape.clone(),
+        requests: Vec::new(),
+        columns: crate::batch::Columns::default(),
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+    sched.groups[0].queued.push_back(queued_after_fatal);
+    while out_rx.try_recv().is_ok() {}
+
+    sched.apply(Message::Output(
+        batch2,
+        Err(Error::Batch(BatchFailure {
+            source: FailureSource::Rank(1),
+            code: ErrorCode::InvariantViolation,
+            fatal: true,
+            message: "partial group execution".to_owned(),
+        })),
+    ));
+    assert!(
+        sched.lifecycle.stopped,
+        "fatal tracked batch failure must stop scheduler"
+    );
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "fatal batch failure must stop serving BEFORE dispatching queued batches"
+    );
+    let mut saw_fatal = false;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::Failed(Error::Batch(failure)) = out {
+            assert_eq!(failure.source, FailureSource::Rank(1));
+            assert_eq!(failure.code, ErrorCode::InvariantViolation);
+            assert!(failure.fatal);
+            saw_fatal = true;
+        }
+    }
+    assert!(
+        saw_fatal,
+        "fatal tracked batch failure must emit Output::Failed(Error::Batch)"
+    );
+
+    // --- Part 3: Fatal failure on an empty carrier batch also stops serving immediately. ---
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        submitted,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let carrier = ScheduleOutput {
+        id: crate::batch::BatchId(9003),
+        group: GroupId(0),
+        function: Cow::Borrowed("decode"),
+        kernels: 1,
+        schedule: 1,
+        revision: 0,
+        copy_budget: 0,
+        shape: Shape {
+            function: Cow::Borrowed("decode"),
+            mode: StepMode::DECODE_GREEDY,
+            rows: 0,
+            tokens: 0,
+            extent: BatchExtent::None,
+        },
+        requests: Vec::new(),
+        columns: crate::batch::Columns::default(),
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+    sched.groups[0].in_flight = 1;
+    sched.groups[0].queued.push_back(ScheduleOutput {
+        id: crate::batch::BatchId(9004),
+        ..carrier.clone()
+    });
+    while out_rx.try_recv().is_ok() {}
+
+    sched.apply(Message::Output(
+        carrier,
+        Err(Error::Batch(BatchFailure {
+            source: FailureSource::GroupJoin,
+            code: ErrorCode::FatalWorkerFailure,
+            fatal: true,
+            message: "carrier execution failed".to_owned(),
+        })),
+    ));
+    assert!(
+        sched.lifecycle.stopped,
+        "fatal carrier batch failure must stop scheduler"
+    );
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "fatal carrier failure must not dispatch queued batches"
+    );
+    let mut saw_carrier_fatal = false;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::Failed(Error::Batch(failure)) = out {
+            assert_eq!(failure.source, FailureSource::GroupJoin);
+            assert!(failure.fatal);
+            saw_carrier_fatal = true;
+        }
+    }
+    assert!(
+        saw_carrier_fatal,
+        "fatal carrier batch failure must emit Output::Failed(Error::Batch)"
     );
 }

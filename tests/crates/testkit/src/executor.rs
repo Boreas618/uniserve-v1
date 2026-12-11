@@ -51,7 +51,7 @@ use engine::batch::{
     BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, ScheduleOutput, TimingCounters,
 };
 use engine::executor::Executor;
-use engine::scheduler::Message;
+use engine::scheduler::{BatchFailure, Message};
 use proto::request::RequestId;
 use service::lock;
 use storage::runtime::{self, Completion, GroupId, Location, OwnerId, Page, Request, Stamps};
@@ -324,13 +324,25 @@ impl FakeExecutor {
     }
 
     /// Ends every held batch with `Error::Executor(message)`: its device was lost after it
-    /// launched them. Returns how many.
+    /// launched them (fatal to the scheduler). Returns how many.
     pub fn fail_held(&self, message: &str) -> usize {
         let mut state = self.lock();
         let held: Vec<(u64, ScheduleOutput)> = state.held.drain(..).collect();
         let count = held.len();
         for (sequence, batch) in held {
             state.end(sequence, batch, Err(Error::Executor(message.to_owned())));
+        }
+        count
+    }
+
+    /// Ends every held batch with a structured [`BatchFailure`] carrying source, protocol
+    /// [`ErrorCode`], and fatality. Returns how many.
+    pub fn fail_held_with(&self, failure: BatchFailure) -> usize {
+        let mut state = self.lock();
+        let held: Vec<(u64, ScheduleOutput)> = state.held.drain(..).collect();
+        let count = held.len();
+        for (sequence, batch) in held {
+            state.end(sequence, batch, Err(Error::Batch(failure.clone())));
         }
         count
     }

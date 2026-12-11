@@ -1285,7 +1285,7 @@ fn dual_arena_mixed_hybrid_publish_eviction_preserves_small_context_prefix_cache
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(engine::scheduler::Message::PoolCapacity(rw, 72));
+    harness.apply(engine::scheduler::Message::PoolCapacity(rw, 72, 1));
 
     // Seed a 16-token shared prefix (4 blocks across all 6 contexts) and let its publish into `ro`
     // settle completely.

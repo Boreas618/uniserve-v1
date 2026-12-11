@@ -2165,8 +2165,9 @@ impl Group {
             }
             dispatched += 1;
 
+            let part = part.for_rank(link.rank());
             if link_pass {
-                passing.push(part);
+                passing.push(part.passing());
             } else {
                 remote.push(part);
             }
@@ -2226,10 +2227,11 @@ impl Group {
                 }
             };
             dispatched += 1;
+            let part = part.for_rank(worker.global_rank());
             if runs {
                 running.push(part);
             } else {
-                passing.push(part);
+                passing.push(part.passing());
             }
         }
 

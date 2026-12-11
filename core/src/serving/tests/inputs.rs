@@ -46,17 +46,19 @@ const IMAGE_PROMPT: [Token; 9] = [1, 2, 7, 7, 7, 7, 3, 4, 5];
 fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
-        prompt: IMAGE_PROMPT.to_vec(),
         seed: 0,
         stop: stop(2),
-        home: 0,
-        inputs,
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: IMAGE_PROMPT.to_vec(),
+            inputs,
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: None,
-        chain: None,
     }));
     settled(s)
 }

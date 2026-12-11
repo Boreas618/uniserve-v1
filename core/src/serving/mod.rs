@@ -165,7 +165,7 @@ use crate::collections::{DenseMap, FifoQueue, copy_vec, vec_replace};
 use crate::contexts::{
     BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
-pub use crate::contexts::{Chained, Placeholder};
+pub use crate::contexts::{CellRange, Chained, NewRequest, Placeholder};
 use crate::fault::{Fault, GroupId, RequestId};
 use crate::key::Key;
 use crate::machine::Machine;
@@ -221,29 +221,12 @@ pub struct ShortagePlan {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arrival {
     pub request: RequestId,
-    /// The prompt's tokens (non-empty, shorter than the length limit).
-    pub prompt: Vec<Token>,
     pub seed: u64,
     /// The stop facts the protocol package stated for the request.
     pub stop: Stop,
-    /// The group whose ranks compute the request's steps.
-    pub home: GroupId,
-    /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that
-    /// no other input takes, at least one.
-    pub inputs: Vec<Placeholder>,
-    /// The request's isolation key, opaque to the core: an adapter's identity, a client's cache
-    /// salt, or empty for none. Every key the request's blocks are published and looked up under
-    /// covers it, so requests of different salts never share a cached block.
-    pub salt: Vec<u8>,
-    /// The request skips reading the prefix cache (vLLM's `Request.skip_reading_prefix_cache`:
-    /// its cache policy reads nothing, or it scores its prompt): every admission of it maps no
-    /// cached block and no host-tier block, and starts at position 0; it still publishes what it
-    /// commits.
-    pub skip_reading_prefix_cache: bool,
-    /// The request writes nothing to the prefix cache (its cache policy writes nothing): its
-    /// commits publish no block and take no snapshot, and the blocks they fill stay its own; it
-    /// still maps what the cache holds unless it also skips reading it.
-    pub no_write: bool,
+    /// The request's context registration parameters (home group, prompt, placeholders, isolation
+    /// salt, prefix-cache flags, and optional precomputed chain).
+    pub context: NewRequest,
     /// The request continues a record another engine computed: its prompt holds the tokens a
     /// migrated request generated there (a drain, the loss of its engine). The blocks that
     /// engine published in the pool after the group's catalogue was learned ([`Catalogue`]) are
@@ -257,10 +240,6 @@ pub struct Arrival {
     /// request imports the positions past the prefix it maps as one step that host computed
     /// ([`Import`]); `None` computes the prompt here.
     pub import: Option<usize>,
-    /// The chain values of the prompt under `salt` (with `inputs`), computed beforehand off the
-    /// thread that steps this machine ([`Chained`]): registering a long prompt then hashes
-    /// none of its blocks' chain values. `None`, or one of another record, is computed here.
-    pub chain: Option<Chained>,
 }
 
 /// Why a request's record ended.
@@ -422,14 +401,16 @@ pub struct Lent {
     taken: bool,
 }
 
-/// The end of an [`Import`]: the tokens the other host committed past the record, or none when
-/// the copy failed. Only [`Import::imported`] and [`Import::failed`] construct one.
+/// The end of an [`Import`]: the tokens the other host committed past the record (and the block
+/// ranges already held shared in place by the buffer pool via `Take`), or none when the copy
+/// failed. Only [`Import::imported`] and [`Import::failed`] construct one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Imported {
     request: RequestId,
     slot: usize,
     top: usize,
     tokens: Option<Vec<Token>>,
+    adopted: Vec<CellRange>,
 }
 
 /// Everything that reaches [`Serving`].
@@ -1120,14 +1101,27 @@ impl Import {
 
     /// The pool placed and filled the positions: `tokens` are the tokens the other host
     /// committed past the record (the token it sampled when `top` is the prompt's length, else
-    /// none).
-    pub fn imported(self, tokens: Vec<Token>) -> Input {
-        Input::Imported(Imported { request: self.request, slot: self.slot, top: self.top, tokens: Some(tokens) })
+    /// none), and `adopted` names any appended-context block ranges the pool already holds shared
+    /// in place (via `Take`) so duplicate cells count as shared holders directly in `Contexts`.
+    pub fn imported(self, tokens: Vec<Token>, adopted: Vec<CellRange>) -> Input {
+        Input::Imported(Imported {
+            request: self.request,
+            slot: self.slot,
+            top: self.top,
+            tokens: Some(tokens),
+            adopted,
+        })
     }
 
     /// The pool could not place or fill the positions: the request computes them here.
     pub fn failed(self) -> Input {
-        Input::Imported(Imported { request: self.request, slot: self.slot, top: self.top, tokens: None })
+        Input::Imported(Imported {
+            request: self.request,
+            slot: self.slot,
+            top: self.top,
+            tokens: None,
+            adopted: Vec::new(),
+        })
     }
 }
 

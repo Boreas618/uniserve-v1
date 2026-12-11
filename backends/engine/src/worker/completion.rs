@@ -40,6 +40,13 @@ pub(crate) struct SubmissionId(pub u64);
 /// of its ranks ([`Submission::joined`]): it completes when every rank's did.
 pub struct Submission {
     id: SubmissionId,
+    /// Rank index attributed to this part when part of a worker group (`None` for unattributed
+    /// internal completions).
+    rank: Option<u32>,
+    /// Whether this part only advances its sequence watermark without executing model work
+    /// (`worker.pass_guarded` / `link_pass`), so its `Status::Success` does not contradict a
+    /// pre-execution refusal on executing ranks.
+    passing: bool,
     state: Arc<SubmissionState>,
     /// The same job on the other ranks of the group: the submission completes when they all did.
     peers: Vec<Submission>,
@@ -60,11 +67,28 @@ impl Submission {
         (
             Self {
                 id,
+                rank: None,
+                passing: false,
                 state: Arc::clone(&state),
                 peers: Vec::new(),
             },
             state,
         )
+    }
+
+    /// Attributes this submission part to `rank`.
+    #[must_use]
+    pub(crate) fn for_rank(mut self, rank: u32) -> Self {
+        self.rank = Some(rank);
+        self
+    }
+
+    /// Marks this submission part as a passing rank that advances its watermark without executing
+    /// model work.
+    #[must_use]
+    pub(crate) fn passing(mut self) -> Self {
+        self.passing = true;
+        self
     }
 
     /// This submission and the same job's on `peers`, the other ranks of its group, as one.
@@ -86,41 +110,16 @@ impl Submission {
 
     /// Waits until the submission completed and returns its status.
     ///
-    /// Short-circuits immediately if this submission or any earlier peer fails or is cancelled
-    /// without carrying stamped copy/move completions (`Error::Copies`), avoiding blocking
-    /// indefinitely on a faulted peer rank. When a failure carries stamped copy/move completions
-    /// (`Error::finished`), waits for every remaining peer so the group's watermark covers every
-    /// stamp before the caller submits those completions.
+    /// Short-circuits immediately on any fatal failure or cancellation without stamped copy/move
+    /// completions (`Error::Copies`) so a faulted peer rank cannot block exit. On a non-fatal
+    /// failure (or secondary prepare-barrier abort) in a multi-rank group, waits for every peer
+    /// to verify group-wide consistency: if any executing rank succeeded alongside a failure,
+    /// upgrades to fatal [`Error::Invariant`]; if any peer had a fatal failure, preserves that
+    /// fatal failure; and prefers a primary rank failure over a secondary [`Error::PrepareAborted`].
     pub(crate) fn wait(&self) -> Status<(BatchOutput, Vec<Request>), Fault> {
-        let own = self.state.completion.wait();
-        let Status::Success((mut output, mut requests)) = own else {
-            if carries_finished(&own) {
-                for peer in &self.peers {
-                    let _ = peer.wait();
-                }
-            }
-            return own;
-        };
-        for (index, peer) in self.peers.iter().enumerate() {
-            match peer.wait() {
-                Status::Success((theirs, returned)) => {
-                    if let Err(error) = join_requests(&mut requests, returned)
-                        .and_then(|()| join_output(&mut output, theirs))
-                    {
-                        return Status::Failed(Arc::new(error));
-                    }
-                }
-                failed => {
-                    if carries_finished(&failed) {
-                        for remaining in &self.peers[index + 1..] {
-                            let _ = remaining.wait();
-                        }
-                    }
-                    return failed;
-                }
-            }
-        }
-        Status::Success((output, requests))
+        let Ok(status) =
+            self.join_with(&|part| Ok::<_, std::convert::Infallible>(part.state.completion.wait()));
+        status
     }
 
     /// Waits at most `timeout` for the submission's completion.
@@ -129,87 +128,162 @@ impl Submission {
         timeout: Duration,
     ) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
         let deadline = Instant::now() + timeout;
-        let own = self
-            .state
-            .completion
-            .wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        let Status::Success((mut output, mut requests)) = own else {
-            if carries_finished(&own) {
-                for peer in &self.peers {
-                    peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
-                }
-            }
-            return Some(own);
-        };
-
-        for (index, peer) in self.peers.iter().enumerate() {
-            let status = peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
-            match status {
-                Status::Success((theirs, returned)) => {
-                    if let Err(error) = join_requests(&mut requests, returned)
-                        .and_then(|()| join_output(&mut output, theirs))
-                    {
-                        return Some(Status::Failed(Arc::new(error)));
-                    }
-                }
-                failed => {
-                    if carries_finished(&failed) {
-                        for remaining in &self.peers[index + 1..] {
-                            remaining
-                                .wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
-                        }
-                    }
-                    return Some(failed);
-                }
-            }
-        }
-        Some(Status::Success((output, requests)))
+        self.join_with(&|part| {
+            part.state
+                .completion
+                .wait_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok_or(())
+        })
+        .ok()
     }
 
-    /// The submission's status, once every part completed (or once a part failed/cancelled
-    /// without stamped copy/move completions).
+    /// The submission's status, once every required part has completed.
     pub(crate) fn status(&self) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
-        let own = self.state.completion.status()?;
-        let Status::Success((mut output, mut requests)) = own else {
-            if carries_finished(&own) {
-                for peer in &self.peers {
-                    peer.status()?;
-                }
-            }
-            return Some(own);
-        };
-        for (index, peer) in self.peers.iter().enumerate() {
-            match peer.status()? {
-                Status::Success((theirs, returned)) => {
-                    if let Err(error) = join_requests(&mut requests, returned)
-                        .and_then(|()| join_output(&mut output, theirs))
-                    {
-                        return Some(Status::Failed(Arc::new(error)));
-                    }
-                }
-                failed => {
-                    if carries_finished(&failed) {
-                        for remaining in &self.peers[index + 1..] {
-                            remaining.status()?;
+        self.join_with(&|part| part.state.completion.status().ok_or(()))
+            .ok()
+    }
+
+    /// Joins `self` and all `self.peers` using `poll` to obtain each part's status, preserving
+    /// rank attribution, fatal-over-non-fatal priority, primary-over-abort priority, partial-group
+    /// execution detection, and copy-completion watermark barriers uniformly across `wait`,
+    /// `wait_timeout`, and `status`.
+    fn join_with<E>(
+        &self,
+        poll: &impl Fn(
+            &Submission,
+        ) -> std::result::Result<Status<(BatchOutput, Vec<Request>), Fault>, E>,
+    ) -> std::result::Result<Status<(BatchOutput, Vec<Request>), Fault>, E> {
+        let own = stamp_rank(poll(self)?, self.rank);
+        let mut outcome = match own {
+            Status::Success((output, requests)) => JoinOutcome::Succeeded {
+                output: Box::new(output),
+                requests,
+                executed_rank: (!self.passing).then_some(self.rank),
+            },
+            Status::Failed(fault) => {
+                if is_fatal_fault(&fault) {
+                    if carries_finished_fault(&fault) {
+                        for peer in &self.peers {
+                            peer.drain_with(poll)?;
                         }
                     }
-                    return Some(failed);
+                    return Ok(Status::Failed(fault));
+                }
+                JoinOutcome::Failed(fault)
+            }
+            Status::Cancelled => return Ok(Status::Cancelled),
+        };
+
+        for (index, peer) in self.peers.iter().enumerate() {
+            let status = stamp_rank(peer.join_with(poll)?, peer.rank);
+            match (&mut outcome, status) {
+                (
+                    JoinOutcome::Succeeded {
+                        output,
+                        requests,
+                        executed_rank,
+                    },
+                    Status::Success((theirs, returned)),
+                ) => {
+                    if !peer.passing && executed_rank.is_none() {
+                        *executed_rank = Some(peer.rank);
+                    }
+                    if let Err(error) =
+                        join_requests(requests, returned).and_then(|()| join_output(output, theirs))
+                    {
+                        return Ok(Status::Failed(Arc::new(error)));
+                    }
+                }
+                (JoinOutcome::Succeeded { executed_rank, .. }, Status::Failed(fault)) => {
+                    if let Some(ok_rank) = *executed_rank
+                        && !is_fatal_fault(&fault)
+                    {
+                        outcome = JoinOutcome::Failed(partial_group_divergence(
+                            ok_rank, peer.rank, &fault,
+                        ));
+                    } else {
+                        // A passing rank did not execute the batch. A later executing peer
+                        // can still expose partial execution or a primary failure.
+                        outcome = JoinOutcome::Failed(fault);
+                    }
+                }
+                (JoinOutcome::Failed(best), Status::Success(_)) => {
+                    if !peer.passing {
+                        *best = partial_group_divergence(peer.rank, self.rank, best);
+                    }
+                }
+                (JoinOutcome::Failed(best), Status::Failed(fault)) => {
+                    if is_fatal_fault(&fault) || prefer_failure(&fault, best) {
+                        *best = merge_finished_into(fault, best);
+                    } else if carries_finished_fault(&fault) {
+                        *best = merge_finished_into(Arc::clone(best), &fault);
+                    }
+                }
+                (_, Status::Cancelled) => {
+                    if let JoinOutcome::Failed(best) = &outcome
+                        && carries_finished_fault(best)
+                    {
+                        for remaining in &self.peers[index + 1..] {
+                            remaining.drain_with(poll)?;
+                        }
+                    }
+                    return Ok(Status::Cancelled);
                 }
             }
+
+            if let JoinOutcome::Failed(best) = &outcome
+                && is_fatal_fault(best)
+            {
+                if carries_finished_fault(best) {
+                    for remaining in &self.peers[index + 1..] {
+                        remaining.drain_with(poll)?;
+                    }
+                }
+                return Ok(Status::Failed(Arc::clone(best)));
+            }
         }
-        Some(Status::Success((output, requests)))
+
+        Ok(match outcome {
+            JoinOutcome::Succeeded {
+                output, requests, ..
+            } => Status::Success((*output, requests)),
+            JoinOutcome::Failed(best) => Status::Failed(best),
+        })
+    }
+
+    /// Waits for `self` and all `self.peers` to settle when a failure carries stamped copy/move
+    /// completions that require every rank's watermark to advance before returning.
+    fn drain_with<E>(
+        &self,
+        poll: &impl Fn(
+            &Submission,
+        ) -> std::result::Result<Status<(BatchOutput, Vec<Request>), Fault>, E>,
+    ) -> std::result::Result<(), E> {
+        let _ = poll(self)?;
+        for peer in &self.peers {
+            peer.drain_with(poll)?;
+        }
+        Ok(())
+    }
+
+    /// A peer may have reported copy completions before this rank failed. Publishing
+    /// the failure must then wait for every rank to advance its watermark.
+    fn has_finished_copies(&self) -> bool {
+        matches!(self.state.completion.status(),
+            Some(Status::Failed(error)) if carries_finished_fault(&error))
+            || self.peers.iter().any(Self::has_finished_copies)
     }
 
     /// Flattens every leaf [`SubmissionState`] in this submission tree into `out`.
-    fn collect_states(&self, out: &mut Vec<Arc<SubmissionState>>) {
-        out.push(Arc::clone(&self.state));
+    fn collect_states(&self, out: &mut Vec<(Arc<SubmissionState>, Option<u32>)>) {
+        out.push((Arc::clone(&self.state), self.rank));
         for peer in &self.peers {
             peer.collect_states(out);
         }
     }
 
     /// Invokes `callback` exactly once when every part of this submission has settled, or
-    /// immediately upon the first non-`Error::Copies` failure/cancellation, driven by an atomic
+    /// immediately upon a fatal failure without pending copy completions or a cancellation, driven by an atomic
     /// remaining-part counter without spawning or blocking any waiter thread.
     pub(crate) fn on_complete(
         self,
@@ -225,7 +299,7 @@ impl Submission {
         let remaining = Arc::new(AtomicUsize::new(states.len()));
         let slot: Arc<Mutex<Slot>> = Arc::new(Mutex::new(Some((self, Box::new(callback)))));
 
-        for state in states {
+        for (state, rank) in states {
             if lock(&slot).is_none() {
                 break;
             }
@@ -234,11 +308,19 @@ impl Submission {
             let leaf = Arc::clone(&state);
             let waker: Waker = Arc::new(move || {
                 let short_circuit = match leaf.completion.status() {
-                    Some(Status::Success(_)) => None,
-                    Some(status) if !carries_finished(&status) => Some(status),
+                    Some(Status::Cancelled) => Some(Status::Cancelled),
+                    Some(Status::Failed(fault))
+                        if is_fatal_fault(&fault) && !carries_finished_fault(&fault) =>
+                    {
+                        Some(stamp_rank(Status::Failed(fault), rank))
+                    }
                     _ => None,
                 };
-                if let Some(status) = short_circuit {
+                if let Some(status) = short_circuit.filter(|_| {
+                    !lock(&slot)
+                        .as_ref()
+                        .is_some_and(|(group, _)| group.has_finished_copies())
+                }) {
                     let taken = lock(&slot).take();
                     if let Some((_, callback)) = taken {
                         callback(status);
@@ -470,17 +552,116 @@ impl ColdAck {
     }
 }
 
-/// Whether `status` is a batch failure carrying stamped copy/move completions (`Error::Copies`)
-/// that require every peer rank in the group to have ended the batch and advanced its watermark
-/// before being observed by the caller.
-fn carries_finished(status: &Status<(BatchOutput, Vec<Request>), Fault>) -> bool {
-    matches!(
-        status,
-        Status::Failed(fault)
-            if fault
+enum JoinOutcome {
+    Succeeded {
+        output: Box<BatchOutput>,
+        requests: Vec<Request>,
+        /// `Some(rank_opt)` once at least one non-passing (executing) rank returned `Success`.
+        executed_rank: Option<Option<u32>>,
+    },
+    Failed(Arc<Fault>),
+}
+
+/// Attaches `rank` to a failed `Status` when the underlying error is not already rank-attributed.
+fn stamp_rank(
+    status: Status<(BatchOutput, Vec<Request>), Fault>,
+    rank: Option<u32>,
+) -> Status<(BatchOutput, Vec<Request>), Fault> {
+    let Some(rank) = rank else {
+        return status;
+    };
+    match status {
+        Status::Failed(fault) => {
+            let already_attributed = fault
                 .downcast_ref::<Error>()
-                .is_some_and(|error| !error.finished().is_empty())
-    )
+                .and_then(Error::source_rank)
+                .is_some();
+            if already_attributed {
+                Status::Failed(fault)
+            } else {
+                Status::Failed(Arc::new(Error::AtRank {
+                    rank,
+                    error: Box::new(Error::Shared(fault)),
+                }))
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether `fault` classifies as fatal.
+fn is_fatal_fault(fault: &Arc<Fault>) -> bool {
+    fault.downcast_ref::<Error>().is_none_or(Error::is_fatal)
+}
+
+/// Whether `fault` is a secondary Phase-1 prepare-barrier abort.
+fn is_prepare_aborted_fault(fault: &Arc<Fault>) -> bool {
+    fault
+        .downcast_ref::<Error>()
+        .is_some_and(Error::is_prepare_aborted)
+}
+
+/// Whether `candidate` should replace `current` when merging two non-fatal failures across ranks:
+/// primary rank errors beat secondary prepare-barrier aborts.
+fn prefer_failure(candidate: &Arc<Fault>, current: &Arc<Fault>) -> bool {
+    !is_prepare_aborted_fault(candidate) && is_prepare_aborted_fault(current)
+}
+
+/// Preserves stamped copy/move completions (`Error::Copies`) from `other` onto `primary` when
+/// `primary` itself carries none.
+fn merge_finished_into(primary: Arc<Fault>, other: &Arc<Fault>) -> Arc<Fault> {
+    if carries_finished_fault(&primary) {
+        return primary;
+    }
+    let Some(finished) = other
+        .downcast_ref::<Error>()
+        .map(Error::finished)
+        .filter(|list| !list.is_empty())
+    else {
+        return primary;
+    };
+    Arc::new(Error::Copies {
+        error: Box::new(Error::Shared(primary)),
+        finished: finished.to_vec(),
+    })
+}
+
+/// Constructs a fatal [`Error::Invariant`] when one executing rank succeeded while another rank
+/// failed on the same batch, preserving any stamped copy completions carried by `fault`.
+fn partial_group_divergence(
+    ok_rank: Option<u32>,
+    failed_rank: Option<u32>,
+    fault: &Arc<Fault>,
+) -> Arc<Fault> {
+    let ok_label = ok_rank.map_or_else(|| "one rank".to_owned(), |r| format!("rank {r}"));
+    let fail_rank = fault
+        .downcast_ref::<Error>()
+        .and_then(Error::source_rank)
+        .or(failed_rank);
+    let fail_label = fail_rank.map_or_else(|| "another rank".to_owned(), |r| format!("rank {r}"));
+    let invariant = Error::Invariant(format!(
+        "ranks of a worker group disagreed on batch execution: {ok_label} succeeded while \
+         {fail_label} failed: {fault}"
+    ));
+    let finished = fault
+        .downcast_ref::<Error>()
+        .map(Error::finished)
+        .filter(|list| !list.is_empty());
+    match finished {
+        Some(list) => Arc::new(Error::Copies {
+            error: Box::new(invariant),
+            finished: list.to_vec(),
+        }),
+        None => Arc::new(invariant),
+    }
+}
+
+/// Whether `fault` carries stamped copy/move completions (`Error::Copies`) that require every
+/// peer rank in the group to have ended the batch and advanced its watermark before returning.
+fn carries_finished_fault(fault: &Arc<Fault>) -> bool {
+    fault
+        .downcast_ref::<Error>()
+        .is_some_and(|error| !error.finished().is_empty())
 }
 
 impl SubmissionState {
@@ -1054,6 +1235,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fatal_callback_reports_the_failing_rank_and_respects_outstanding_copies() {
+        let finish = Request::Finish {
+            copy: RequestId(42),
+            ok: false,
+            after: vec![(GroupId(7), 1)],
+        };
+        for has_copies in [false, true] {
+            let (first, rejected) = Submission::pending(SubmissionId(0));
+            let (second, failed) = Submission::pending(SubmissionId(1));
+            let (third, pending) = Submission::pending(SubmissionId(2));
+            let (tx, rx) = std::sync::mpsc::channel();
+            first
+                .for_rank(0)
+                .joined(vec![second.for_rank(1), third.for_rank(2)])
+                .on_complete(move |status| tx.send(status).unwrap());
+            if has_copies {
+                rejected.finish(Status::Failed(Arc::new(Error::Copies {
+                    error: Box::new(Error::Invalid("rejected".into())),
+                    finished: vec![finish.clone()],
+                })));
+            }
+            failed.finish(Status::Failed(Arc::new(Error::State("lost device"))));
+            if has_copies {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                pending.finish(Status::Failed(Arc::new(Error::State("lost peer"))));
+            }
+            let Status::Failed(fault) = rx.try_recv().unwrap() else {
+                panic!("the fatal failure must reach the callback");
+            };
+            let error = fault.downcast_ref::<Error>().unwrap();
+            assert_eq!(error.source_rank(), Some(1));
+            assert_eq!(
+                error.finished(),
+                if has_copies {
+                    std::slice::from_ref(&finish)
+                } else {
+                    &[]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn cold_ack_consensus_requires_every_rank_installed_and_handles_drop_or_cancel() {
         // All installed -> Installed.
         let (a0, sa0) = ColdAck::pending();
@@ -1087,5 +1314,120 @@ mod tests {
             tx2.send(ack).unwrap();
         });
         assert_eq!(rx2.recv().unwrap(), ColdInstallAck::Dropped);
+    }
+
+    #[test]
+    fn joined_submission_detects_partial_group_divergence_and_prioritizes_fatal_and_primary_rank_failures()
+     {
+        use crate::batch::ErrorCode;
+
+        let ok_rank = |rank: u32, passing: bool| {
+            let (submission, state) = Submission::pending(SubmissionId(0));
+            state.finish(Status::Success((BatchOutput::default(), Vec::new())));
+            let sub = submission.for_rank(rank);
+            if passing { sub.passing() } else { sub }
+        };
+        let fail_rank = |rank: u32, error: Error| {
+            let (submission, state) = Submission::pending(SubmissionId(0));
+            state.finish(Status::Failed(Arc::new(error)));
+            submission.for_rank(rank)
+        };
+
+        // 1. Executing rank 0 succeeded while executing rank 1 failed non-fatally: partial group
+        //    execution must upgrade to fatal `Error::Invariant` (in both rank orders).
+        let div_a =
+            ok_rank(0, false).joined(vec![fail_rank(1, Error::Invalid("bad input".into()))]);
+        let Status::Failed(fault_a) = div_a.wait() else {
+            panic!("partial group divergence must fail");
+        };
+        let err_a = fault_a.downcast_ref::<Error>().expect("engine Error");
+        assert!(err_a.is_fatal(), "partial execution must be fatal: {err_a}");
+        assert_eq!(err_a.code(), ErrorCode::InvariantViolation);
+
+        let div_b =
+            fail_rank(0, Error::Invalid("bad input".into())).joined(vec![ok_rank(1, false)]);
+        let Status::Failed(fault_b) = div_b.wait() else {
+            panic!("symmetric partial group divergence must fail");
+        };
+        let err_b = fault_b.downcast_ref::<Error>().expect("engine Error");
+        assert!(
+            err_b.is_fatal(),
+            "symmetric partial execution must be fatal: {err_b}"
+        );
+        assert_eq!(err_b.code(), ErrorCode::InvariantViolation);
+
+        // 2. Passing rank succeeded while executing rank failed non-fatally: stays non-fatal and
+        //    preserves the failing executing rank's attribution and `ErrorCode::InputError`.
+        let pass_a =
+            ok_rank(0, true).joined(vec![fail_rank(1, Error::Invalid("bad input".into()))]);
+        let Status::Failed(fault_pa) = pass_a.wait() else {
+            panic!("executing rank failure must propagate");
+        };
+        let err_pa = fault_pa.downcast_ref::<Error>().expect("engine Error");
+        assert!(
+            !err_pa.is_fatal(),
+            "passing rank must not trigger divergence: {err_pa}"
+        );
+        assert_eq!(err_pa.source_rank(), Some(1));
+        assert_eq!(err_pa.code(), ErrorCode::InputError);
+
+        let pass_then_execution = ok_rank(0, true).joined(vec![
+            fail_rank(1, Error::Invalid("bad input".into())),
+            ok_rank(2, false),
+        ]);
+        let Status::Failed(fault) = pass_then_execution.wait() else {
+            panic!("executing ranks disagreed on whether the batch ran");
+        };
+        assert!(fault.downcast_ref::<Error>().unwrap().is_fatal());
+
+        let pass_b =
+            fail_rank(0, Error::Invalid("bad input".into())).joined(vec![ok_rank(1, true)]);
+        let Status::Failed(fault_pb) = pass_b.wait() else {
+            panic!("executing rank 0 failure must propagate");
+        };
+        let err_pb = fault_pb.downcast_ref::<Error>().expect("engine Error");
+        assert!(!err_pb.is_fatal());
+        assert_eq!(err_pb.source_rank(), Some(0));
+        assert_eq!(err_pb.code(), ErrorCode::InputError);
+
+        // 3. Fatal failure on rank 1 beats non-fatal failure on rank 0 while preserving stamped
+        //    copy-failure completions from rank 0.
+        let finish = Request::Finish {
+            copy: RequestId(99),
+            ok: false,
+            after: vec![(GroupId(3), 7)],
+        };
+        let r0_copies = fail_rank(
+            0,
+            Error::Copies {
+                error: Box::new(Error::Invalid("rank 0 input".into())),
+                finished: vec![finish.clone()],
+            },
+        );
+        let r1_fatal = fail_rank(1, Error::Invariant("rank 1 invariant".into()));
+        let Status::Failed(fault_fatal) = r0_copies.joined(vec![r1_fatal]).wait() else {
+            panic!("joined fatal failure must fail");
+        };
+        let err_fatal = fault_fatal.downcast_ref::<Error>().expect("engine Error");
+        assert!(err_fatal.is_fatal());
+        assert_eq!(err_fatal.source_rank(), Some(1));
+        assert_eq!(err_fatal.code(), ErrorCode::InvariantViolation);
+        assert_eq!(err_fatal.finished(), &[finish][..]);
+
+        // 4. Primary non-fatal failure on rank 1 beats secondary `PrepareAborted` on rank 0.
+        let aborted_r0 = fail_rank(
+            0,
+            Error::PrepareAborted {
+                reason: "peer aborted prepare".into(),
+            },
+        );
+        let primary_r1 = fail_rank(1, Error::Invalid("shape mismatch".into()));
+        let Status::Failed(fault_prim) = aborted_r0.joined(vec![primary_r1]).wait() else {
+            panic!("joined primary failure must fail");
+        };
+        let err_prim = fault_prim.downcast_ref::<Error>().expect("engine Error");
+        assert!(!err_prim.is_fatal());
+        assert_eq!(err_prim.source_rank(), Some(1));
+        assert_eq!(err_prim.code(), ErrorCode::InputError);
     }
 }

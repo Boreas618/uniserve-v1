@@ -71,10 +71,19 @@ impl Scheduler {
                 || self.requests.homes.iter().any(|(&request, group)| {
                     *group == home && self.serving.view(request).is_some()
                 });
-            if busy && self.spare_positions(home) < self.waiting_record(id) {
-                blocked_groups.insert(home);
-                index += 1;
-                continue;
+            if busy {
+                let spare = match self.spare_positions(home) {
+                    Ok(positions) => positions,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                };
+                if spare < self.waiting_record(id) {
+                    blocked_groups.insert(home);
+                    index += 1;
+                    continue;
+                }
             }
             let Some(load) = self.tier.loads_waiting.remove(index) else {
                 break;
@@ -242,11 +251,11 @@ impl Scheduler {
         group: usize,
         ctx: usize,
     ) -> usize {
-        let base = self.effective_unheld_named_count(group, ctx);
+        let contexts = self.serving.contexts();
+        let base = contexts.unheld_named_count(group, ctx);
         if base == 0 || self.tier.loading.is_empty() {
             return base;
         }
-        let contexts = self.serving.contexts();
         let active_loads: Vec<&Loading> = self
             .tier
             .loading
@@ -266,7 +275,7 @@ impl Scheduler {
                 if contexts
                     .shared_entry(group, &core_key)
                     .is_some_and(|e| e.id.is_some())
-                    && self.effective_holder_count(group, &key) == 0
+                    && contexts.holder_count(group, &core_key) == 0
                 {
                     protected += 1;
                 }
@@ -282,7 +291,7 @@ impl Scheduler {
                     if contexts
                         .shared_entry(group, &core_key)
                         .is_some_and(|e| e.id.is_some())
-                        && self.effective_holder_count(group, &key) == 0
+                        && contexts.holder_count(group, &core_key) == 0
                     {
                         protected += 1;
                     }
@@ -299,9 +308,6 @@ impl Scheduler {
         group: usize,
         ctx: usize,
     ) -> bool {
-        if self.tier.loading.is_empty() {
-            return self.has_effective_unheld_named(group, ctx);
-        }
         self.evictable_unheld_named_count(group, ctx) > 0
     }
 

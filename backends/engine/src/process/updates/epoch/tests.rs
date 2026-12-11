@@ -609,12 +609,12 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
     };
 
     assert_eq!(
-        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        super::dual_pair_sessions(&head2, rw2, ro2).unwrap().0,
         (1, 1),
         "cross-layout successor owns its kv_rw/kv_ro privately even while predecessor holds GPU"
     );
     assert_eq!(
-        super::dual_pair_sessions(&head1, rw1, ro1).unwrap(),
+        super::dual_pair_sessions(&head1, rw1, ro1).unwrap().0,
         (1, 1),
         "predecessor owns its own TP4 kv_rw/kv_ro privately while cross-layout target warms up"
     );
@@ -688,8 +688,9 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
         (opened.regions[0].0, opened.regions[1].0)
     };
 
+    let (shared_sessions, v1) = super::dual_pair_sessions(&head2, rw2, ro2).unwrap();
     assert_eq!(
-        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        shared_sessions,
         (1, 2),
         "shared kv_ro must report 2 open sessions while same-layout predecessor is open"
     );
@@ -697,10 +698,15 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
     // Once epoch 1 ends its buffer-pool session, epoch 2 is the sole session on `kv_ro` even
     // though epoch 1's weight reservation stays on the GPU.
     head1.close().unwrap();
+    let (solo_sessions, v2) = super::dual_pair_sessions(&head2, rw2, ro2).unwrap();
     assert_eq!(
-        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        solo_sessions,
         (1, 1),
         "closing the predecessor session must immediately report (1, 1) despite retained GPU weights"
+    );
+    assert!(
+        v2 > v1,
+        "dual_pair_sessions must advance monotonic mirror version across queries"
     );
     drop(retained_weights);
 }
@@ -1542,7 +1548,19 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
 
     // 2. `expand_arena(RwToRo)` while pool is below `max_dual` must defer via
     //    `CancelExpand { donor_pinned: true }` without touching `kv_rw`.
-    super::expand_arena(&tx, &head, &binding, false, ro_num, rw_num, SEGMENT_UNITS).unwrap();
+    super::expand_arena(
+        &tx,
+        &head,
+        &binding,
+        false,
+        super::ExpandRequest {
+            target: ro_num,
+            donor: rw_num,
+            units: SEGMENT_UNITS,
+            flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+        },
+    )
+    .unwrap();
     let mut cancelled = None;
     while let Ok(msg) = rx.try_recv() {
         if let Message::CancelExpand {

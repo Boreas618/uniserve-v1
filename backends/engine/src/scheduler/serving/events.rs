@@ -33,6 +33,24 @@ impl Scheduler {
             self.retire(index);
         }
         let Some((key, positions)) = self.exec.batches.remove(&batch.id) else {
+            // A fatal failure on a carrier batch leaves the group unsafe to serve; stop before
+            // dispatching any queued batch.
+            if let Err(error) = output {
+                if error.is_fatal() {
+                    return self.fail(error);
+                }
+                tracing::error!(batch = batch.id.0, %error, "a copy-carrier batch failed");
+                if !self.lifecycle.stopped
+                    && let Some(index) = group_index
+                {
+                    self.submit_queued(index);
+                }
+                self.evict_kept();
+                if !self.lifecycle.stopped {
+                    self.settle_drain_if_idle();
+                }
+                return;
+            }
             // Submit the next queued batch immediately so the device never idles behind host
             // observation or kept-block eviction work.
             if !self.lifecycle.stopped
@@ -52,29 +70,38 @@ impl Scheduler {
             return;
         };
 
-        // Validate fatal executor contract violations (mismatched row count or fatal worker
-        // invariant error) before dispatching any queued work, then immediately submit the next
-        // queued batch BEFORE output accounting, logprob formatting, client event emission, and
-        // launch settlement so the device never waits on host-side output processing.
-        if let Ok(output) = &output {
-            if output.calls.len() != batch.requests.len() {
-                return self.fail(Error::Executor(format!(
-                    "batch {} was answered with {} calls for its {} rows",
-                    batch.id.0,
-                    output.calls.len(),
-                    batch.requests.len()
-                )));
+        // Validate fatal batch failures and fatal executor contract violations (mismatched row
+        // count or fatal worker invariant error) uniformly across BOTH `Err` and `Ok` branches
+        // before dispatching any queued work, so invariant/group-divergence/device faults stop the
+        // group cleanly instead of dispatching queued batches onto a diverged group.
+        match &output {
+            Err(error) if error.is_fatal() => {
+                if let Err(fatal) = output {
+                    return self.fail(fatal);
+                }
+                return;
             }
-            if let Some((row, call)) = output.calls.iter().enumerate().find(|(_, call)| {
-                call.status != CallStatus::Ok && call.error_code.is_some_and(ErrorCode::fatal)
-            }) {
-                let message = call.error_message.as_deref().unwrap_or("no message");
-                return self.fail(Error::Executor(format!(
-                    "a worker's control-plane invariant failed in batch {}, call {row}: \
-                     {message}",
-                    batch.id.0
-                )));
+            Ok(output) => {
+                if output.calls.len() != batch.requests.len() {
+                    return self.fail(Error::Executor(format!(
+                        "batch {} was answered with {} calls for its {} rows",
+                        batch.id.0,
+                        output.calls.len(),
+                        batch.requests.len()
+                    )));
+                }
+                if let Some((row, call)) = output.calls.iter().enumerate().find(|(_, call)| {
+                    call.status != CallStatus::Ok && call.error_code.is_some_and(ErrorCode::fatal)
+                }) {
+                    let message = call.error_message.as_deref().unwrap_or("no message");
+                    return self.fail(Error::Executor(format!(
+                        "a worker's control-plane invariant failed in batch {}, call {row}: \
+                         {message}",
+                        batch.id.0
+                    )));
+                }
             }
+            Err(_) => {}
         }
         // Early-submit any front queued batch that is independent of the landing launch BEFORE
         // output accounting, logprob formatting, client event emission, and launch settlement so
@@ -101,14 +128,52 @@ impl Scheduler {
         let mut outcomes: Vec<RowOutcome> = Vec::with_capacity(positions.len());
         match output {
             Err(error) => {
-                tracing::error!(batch = batch.id.0, %error, "a batch failed: its rows fail");
+                // Only cleanly group-voided non-fatal refusals reach here; fatal errors exited
+                // serving above before dispatching any queued batch. Classify client terminals
+                // using the same `ErrorCode` mapping as the `Ok(output)` branch.
+                let code = match &error {
+                    Error::Batch(failure) => {
+                        tracing::error!(
+                            batch = batch.id.0,
+                            source = %failure.source,
+                            code = %failure.code,
+                            message = %failure.message,
+                            "a batch was consistently voided across the group: its rows fail"
+                        );
+                        Some(failure.code)
+                    }
+                    other => {
+                        tracing::error!(batch = batch.id.0, %other, "a batch failed: its rows fail");
+                        None
+                    }
+                };
+                let mut faulted = Vec::new();
                 for id in &batch.requests {
-                    if let Some(entry) = self.requests.get_mut(id) {
-                        entry.delivery.terminal.get_or_insert(Event::Error {
+                    if code == Some(ErrorCode::NumericalFault) {
+                        faulted.push(*id);
+                    }
+                    let terminal = match code {
+                        Some(ErrorCode::NumericalFault) => {
+                            super::super::types::migratable(proto::request::MigrationCause::Loss)
+                        }
+                        Some(ErrorCode::InputError) => Event::Rejected {
+                            kind: RejectionKind::Invalid,
+                            message: match &error {
+                                Error::Batch(failure) => failure.message.clone(),
+                                other => other.to_string(),
+                            },
+                        },
+                        _ => Event::Error {
                             message: format!("batch {} failed: {error}", batch.id.0),
-                        });
+                        },
+                    };
+                    if let Some(entry) = self.requests.get_mut(id) {
+                        entry.delivery.terminal.get_or_insert(terminal);
                     }
                     outcomes.push(RowOutcome::Failed);
+                }
+                if !faulted.is_empty() {
+                    self.emit(super::super::Output::NumericalFault(batch.id, faulted));
                 }
             }
             Ok(output) => {

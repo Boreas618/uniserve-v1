@@ -93,12 +93,13 @@ impl Scheduler {
                 }
             }
         }
-        let group_index = usize::try_from(publish.group()).ok();
-        let slot = publish.slot();
+        let first_appended = (!self.arenas.overwritten.is_empty())
+            .then(|| self.first_appended())
+            .flatten();
+        let mut touched_first_appended = false;
         let mut in_place = self.handoff.in_place.remove(&owner);
         let mut blocks = Vec::with_capacity(publish.blocks().len());
         let mut all_in_place = true;
-        let mut adopted_own: Vec<(usize, usize, Key)> = Vec::new();
         let now = Instant::now();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.arenas.contexts.get(*context) else {
@@ -117,21 +118,8 @@ impl Scheduler {
                 if self.arenas.overwritten.contains(&class) {
                     self.checkpoint_published(owner, at, identity);
                 }
-                // When the block was already in the group's catalogue before this import commit,
-                // `core::contexts` keeps the cell as `Cell::Own` (duplicate) without incrementing
-                // `holder_count`, even though `Request::Take` holds a shared reference (`refs >=
-                // 2`) in the BufferPool. Record it in a single batched update below so large
-                // same-layout imports avoid thousands of per-block cache/holder lookups.
-                let is_own_in_contexts = self
-                    .serving
-                    .contexts()
-                    .requests()
-                    .get(slot)
-                    .and_then(|req| req.tab.get(*context))
-                    .and_then(|row| row.get(*index))
-                    .is_some_and(|cell| matches!(cell, hlse_core::contexts::Cell::Own));
-                if is_own_in_contexts && group_index.is_some() {
-                    adopted_own.push((*context, *index, key));
+                if first_appended == Some(*context) {
+                    touched_first_appended = true;
                 }
                 blocks.push((owner, class, at, key, Some(Some(identity))));
                 continue;
@@ -152,10 +140,8 @@ impl Scheduler {
         {
             self.handoff.in_place.insert(owner, remaining);
         }
-        if !adopted_own.is_empty()
-            && let Some(group) = group_index
-        {
-            self.track_adopted_holders(id, group, &adopted_own);
+        if touched_first_appended {
+            self.blocks.shared_snapshot_anchors_dirty = true;
         }
         if blocks.is_empty() {
             self.take(publish.learned(Vec::new()));
@@ -209,7 +195,12 @@ impl Scheduler {
         {
             self.blocks.catalogue.supersede(previous);
             if let Some(key) = self.blocks.catalogue.key_of(previous)
-                && (0..self.groups.len()).all(|group| self.effective_holder_count(group, &key) == 0)
+                && (0..self.groups.len()).all(|group| {
+                    self.serving
+                        .contexts()
+                        .holder_count(group, &hlse_core::key::Key(key.0))
+                        == 0
+                })
             {
                 self.take(Input::Reclaim { block: previous });
                 return true;
@@ -942,46 +933,18 @@ impl Scheduler {
         let mut unheld_for_bounds: Vec<Key> = Vec::new();
         if let Some(entry) = self.requests.get_mut(&id) {
             let contexts = self.serving.contexts();
-            let has_adopted = !entry.binding.adopted_shared.is_empty();
-            let any_global_adopted = !self.handoff.adopted_holders.is_empty_fast();
             // Release in descending `(context, index)` order so leaf/tail blocks enter the oldest
             // end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0 of
             // a prefix hash chain when a request releases its full range together). `cells` stays
             // sorted ascending for coalesced span release below.
             for cell in cells.iter().rev() {
-                let adopted =
-                    if has_adopted {
-                        entry.binding.adopted_shared.remove(cell).map(
-                            |(adopted_group, adopted_key)| {
-                                let rem = self
-                                    .handoff
-                                    .adopted_holders
-                                    .decrement(adopted_group, adopted_key);
-                                (adopted_group, adopted_key, rem)
-                            },
-                        )
-                    } else {
-                        None
-                    };
                 if let Some(key) = entry.binding.shared.remove(cell) {
                     // Only touch the global LRU catalogue when the block actually drops to zero
-                    // effective holders (or when `home` is unknown), avoiding O(shared_prefix)
-                    // redundant `VecDeque` pushes and catalogue probes while sibling requests
-                    // still hold the shared prefix.
+                    // holders (or when `home` is unknown), avoiding O(shared_prefix) redundant
+                    // `VecDeque` pushes and catalogue probes while sibling requests still hold the
+                    // shared prefix.
                     let now_unheld = match home {
-                        Some(h) => {
-                            let ctx_holders = contexts.holder_count(h, &hlse_core::key::Key(key.0));
-                            if ctx_holders > 0 {
-                                false
-                            } else {
-                                let adopted_holders = match adopted {
-                                    Some((ag, ak, rem)) if ag == h && ak == key => rem,
-                                    _ if !any_global_adopted => 0,
-                                    _ => self.handoff.adopted_holders.holder_count(h, &key),
-                                };
-                                adopted_holders == 0
-                            }
-                        }
+                        Some(h) => contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0,
                         None => true,
                     };
                     if now_unheld && self.blocks.catalogue.release_by_key(&key, now) {
@@ -991,16 +954,6 @@ impl Scheduler {
                         if has_bounds {
                             unheld_for_bounds.push(key);
                         }
-                    }
-                } else if let Some((ag, ak, 0)) = adopted
-                    && contexts.holder_count(ag, &hlse_core::key::Key(ak.0)) == 0
-                    && self.blocks.catalogue.release_by_key(&ak, now)
-                {
-                    if home == Some(ag) {
-                        unheld_shared = true;
-                    }
-                    if has_bounds {
-                        unheld_for_bounds.push(ak);
                     }
                 }
             }
@@ -1478,9 +1431,31 @@ impl Scheduler {
                         .saturating_add(u64::from(added_hits));
                 }
             }
+            let adopted_ranges: Vec<hlse_core::serving::CellRange> = self
+                .handoff
+                .in_place
+                .get(&owner)
+                .map(|ranges| {
+                    self.arenas
+                        .contexts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, class)| !self.arenas.overwritten.contains(class))
+                        .flat_map(|(context, &class)| {
+                            ranges.class_runs(class).map(move |(start, end)| {
+                                hlse_core::serving::CellRange {
+                                    context,
+                                    start: start as usize,
+                                    end: end as usize,
+                                }
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             self.handoff.adopted.remove(&owner);
             self.handoff.adoptions_done.remove(&owner);
-            import.imported(Vec::new())
+            import.imported(Vec::new(), adopted_ranges)
         } else {
             self.count_import(None);
             self.release_adopted(owner);
@@ -1700,9 +1675,9 @@ impl Scheduler {
         needs: &HashMap<u32, u64>,
         in_flight: &HashMap<u32, u64>,
         pool_rejected: bool,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         if needs.is_empty()
-            || self.below_reach(index)
+            || self.below_reach(index)?
             || needs.keys().any(|&arena| {
                 self.resizing(arena)
                     || self.arenas.is_expanding(arena)
@@ -1711,7 +1686,7 @@ impl Scheduler {
                         .is_some_and(|(rw, ro)| self.resizing(rw) || self.resizing(ro))
             })
         {
-            return false;
+            return Ok(false);
         }
         if !pool_rejected {
             let fits_now = needs.iter().all(|(&arena, &need)| {
@@ -1720,26 +1695,27 @@ impl Scheduler {
                 need <= capacity.saturating_sub(held).saturating_sub(reserved)
             });
             if fits_now {
-                return false;
+                return Ok(false);
             }
         }
         // (a) Single import exceeds total mapped capacity of an arena that cannot expand further:
         // even draining every running request and cached block on the engine can never fit it.
-        let exceeds_total_capacity = needs.iter().any(|(&arena, &need)| {
+        for (&arena, &need) in needs {
             let (_, capacity) = self.allocator.usage(arena);
             if need <= capacity {
-                return false;
+                continue;
             }
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                self.free_pool_bytes(rw, ro) == 0 && self.allocator.bytes(ro) <= self.part(ro)
+                if self.free_pool_bytes(rw, ro)? == 0
+                    && self.allocator.bytes(ro) <= self.arenas.part_bytes_of(ro)?
+                {
+                    return Ok(true);
+                }
             } else {
-                true
+                return Ok(true);
             }
-        });
-        if exceeds_total_capacity {
-            return true;
         }
         // (b) Arena is at steady state with zero in-flight imports, zero pending evictions,
         // stores, detaches (e.g. just-abandoned followers or preempted requests whose
@@ -1760,7 +1736,7 @@ impl Scheduler {
                     && pending.transfer_request_id() == Some(id)
             })
         });
-        zero_in_flight
+        Ok(zero_in_flight
             && self.exec.detaching.is_empty()
             && !self.pair.has_moves()
             && !self.pair.evicting()
@@ -1771,7 +1747,7 @@ impl Scheduler {
             && self
                 .groups
                 .iter()
-                .all(|group| group.in_flight == 0 && group.queued.is_empty())
+                .all(|group| group.in_flight == 0 && group.queued.is_empty()))
     }
 
     /// Submits pending room-gated imports (both cross-replica `Handoff` imports in
@@ -2014,7 +1990,17 @@ impl Scheduler {
                 .get(&owner)
                 .and_then(PendingImport::transfer)
                 .is_some_and(|transfer| !transfer.needs.is_empty());
-            let exceeds_numbered = has_needs && !self.numbered_holds(index, top, writes);
+            let exceeds_numbered = if has_needs {
+                match self.numbered_holds(index, top, writes) {
+                    Ok(holds) => !holds,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
             let never = exceeds_numbered || self.lifecycle.draining.is_some();
             if never {
                 if is_move {
@@ -2198,9 +2184,15 @@ impl Scheduler {
             pool_rejected,
         } in short_handoffs
         {
-            if self.import_cannot_fit_settled(index, &needs, &in_flight, pool_rejected)
-                && let Some(pending) = self.handoff.imports.remove(&owner)
-            {
+            let cannot_fit =
+                match self.import_cannot_fit_settled(index, &needs, &in_flight, pool_rejected) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                };
+            if cannot_fit && let Some(pending) = self.handoff.imports.remove(&owner) {
                 if let ImportPhase::Handoff { token, transfer } = pending.phase {
                     if self.is_cross_epoch_request(req_id) {
                         let reason = format!(
@@ -2276,13 +2268,12 @@ impl Scheduler {
                 self.ensure_shared_prefix_snapshots_anchored();
             }
             let contexts = self.serving.contexts();
-            let adopted_holders = &self.handoff.adopted_holders;
             let eviction_demotes = &self.tier.eviction_demotes;
             let storing = &self.tier.storing;
             let oldest = self.blocks.catalogue.oldest_unheld_skipping(
                 class,
                 want.max(1),
-                |key| adopted_holders.effective_holder_count(contexts, index, key),
+                |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
                 |key| {
                     eviction_demotes.contains(key)
                         || storing.get(key).is_some_and(|store| store.demotes())
@@ -2337,10 +2328,25 @@ impl Scheduler {
             }
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
-                && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > self.part(ro))
             {
-                let entry = deficits.entry(rw).or_default();
-                *entry = (*entry).max(deficit);
+                let free_pool = match self.free_pool_bytes(rw, ro) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.fail(error);
+                        return false;
+                    }
+                };
+                let ro_part = match self.arenas.part_bytes_of(ro) {
+                    Ok(part) => part,
+                    Err(error) => {
+                        self.fail(error);
+                        return false;
+                    }
+                };
+                if free_pool > 0 || self.allocator.bytes(ro) > ro_part {
+                    let entry = deficits.entry(rw).or_default();
+                    *entry = (*entry).max(deficit);
+                }
             }
         }
         let mut emitted = false;
@@ -2555,7 +2561,6 @@ impl Scheduler {
             if let Some(entry) = self.requests.get_mut(&id) {
                 entry.apply_group_move_owner();
             }
-            self.clear_adopted_holders_for_request(id);
             self.take(migrate.migrated(Vec::new()));
             self.perform();
             self.release_held(id);
@@ -2902,9 +2907,6 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&moving_req) {
             entry.binding.strays.extend(live);
         }
-        // The cross-group import released the old owner's lend on the source group; any in-place
-        // adopted shared references it held on that source group are now gone.
-        self.clear_adopted_holders_for_request(moving_req);
         if let Some(pending) = self.handoff.imports.get_mut(&owner) {
             for (class, at, count) in imported_runs {
                 pending.held.insert_range(class, at, count);

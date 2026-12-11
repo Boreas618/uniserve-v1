@@ -15,9 +15,9 @@ use hlse_core::serving::{Answer, Arrival, Input};
 use proto::request::{Event, RejectionKind, RequestId};
 use storage::runtime;
 
-use super::super::Scheduler;
 use super::super::entry::Entry;
 use super::super::package::Fault;
+use super::super::{Error, Scheduler};
 
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
@@ -208,11 +208,7 @@ impl Scheduler {
         let len = app_digests.len();
         let mut prev_holders = 0usize;
         for (idx, digest) in app_digests.iter().enumerate() {
-            let h = self.handoff.adopted_holders.effective_holder_count(
-                contexts,
-                home,
-                &storage::Key(digest.0),
-            );
+            let h = contexts.holder_count(home, digest);
             if prev_holders >= 1 && h < prev_holders {
                 boundaries.push(idx - 1);
             }
@@ -304,12 +300,7 @@ impl Scheduler {
                 let Some(&block0) = entry.binding.shared.get(&(first_appended, 0)) else {
                     continue;
                 };
-                if self
-                    .handoff
-                    .adopted_holders
-                    .effective_holder_count(contexts, home, &block0)
-                    < 2
-                {
+                if contexts.holder_count(home, &hlse_core::key::Key(block0.0)) < 2 {
                     continue;
                 }
                 let mut lo = 0usize;
@@ -321,10 +312,7 @@ impl Scheduler {
                         .shared
                         .get(&(first_appended, mid))
                         .is_some_and(|key| {
-                            self.handoff
-                                .adopted_holders
-                                .effective_holder_count(contexts, home, key)
-                                >= 2
+                            contexts.holder_count(home, &hlse_core::key::Key(key.0)) >= 2
                         });
                     if shared {
                         lo = mid;
@@ -396,9 +384,7 @@ impl Scheduler {
                     .shared
                     .get(&(first_appended, idx))
                     .map_or(0, |key| {
-                        self.handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, home, key)
+                        contexts.holder_count(home, &hlse_core::key::Key(key.0))
                     });
                 if prev_holders >= 1 && h < prev_holders {
                     boundaries.push(idx - 1);
@@ -608,10 +594,18 @@ impl Scheduler {
                 if self.lifecycle.stopped {
                     return;
                 }
-                if self.requests.waiting.contains(&id)
-                    && self.ready_adoptable_holder_home(id).is_some()
-                {
-                    let _ = self.enter(id, None);
+                if !self.requests.waiting.contains(&id) {
+                    continue;
+                }
+                match self.ready_adoptable_holder_home(id) {
+                    Ok(Some(_)) => {
+                        let _ = self.enter(id, None);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
                 }
             }
             if self.requests.waiting.is_empty() {
@@ -649,12 +643,24 @@ impl Scheduler {
             }
             return;
         }
-        if self.contended() {
+        let contended = match self.contended() {
+            Ok(contended) => contended,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
+        if !contended.is_empty() {
             // A prompt no group can ever hold still ends now, not when a schedule names it.
             let ids: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
             for id in ids {
-                if self.homes(id).is_none() {
-                    self.exceeds_capacity(id);
+                match self.homes(id) {
+                    Ok(None) => self.exceeds_capacity(id),
+                    Ok(Some(_)) => {}
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
                 }
             }
             return;
@@ -719,18 +725,25 @@ impl Scheduler {
     /// can adopt on a valid home group without acquiring a new slot, or `None` if `id` must
     /// acquire a free slot on admission (including when no matching holder exists or the holder
     /// sits on a group outside `self.homes(id)`).
-    fn adoptable_holder_home(&self, id: RequestId) -> Option<usize> {
-        let lend = self.requests.get(&id)?.input.lend.as_ref()?;
-        let holder_home = self.follower_home_for(lend)?;
-        let homes = self.homes(id)?;
-        homes.contains(&holder_home).then_some(holder_home)
+    fn adoptable_holder_home(&self, id: RequestId) -> Result<Option<usize>, Error> {
+        let Some(holder) = self
+            .requests
+            .get(&id)
+            .and_then(|entry| entry.input.lend.as_ref())
+            .and_then(|lend| self.follower_home_for(lend))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .homes(id)?
+            .and_then(|homes| homes.contains(&holder).then_some(holder)))
     }
 
     /// Like [`Self::adoptable_holder_home`], additionally requiring that `id`'s prompt hash and
     /// streaming follower have settled so [`Self::enter`] can adopt the holder immediately.
-    fn ready_adoptable_holder_home(&mut self, id: RequestId) -> Option<usize> {
+    fn ready_adoptable_holder_home(&mut self, id: RequestId) -> Result<Option<usize>, Error> {
         if self.chains.is_hashing(id) || self.waiting_on_active_follow(id) {
-            return None;
+            return Ok(None);
         }
         self.adoptable_holder_home(id)
     }
@@ -745,20 +758,26 @@ impl Scheduler {
     /// whenever the slots bind. With no slot free nothing can enter, and the waiting requests are
     /// not lent; with a slot for every one, each enters at once and computes in the step it
     /// arrived for.
-    pub(in crate::scheduler) fn contended(&self) -> bool {
+    fn contended(&self) -> Result<Vec<RequestId>, Error> {
         let free: usize = (0..self.groups.len())
             .map(|index| {
                 let held = self.group_slot_demand(index);
                 self.slots(index).saturating_sub(held) as usize
             })
             .sum();
-        let slot_acquiring = self
-            .requests
-            .waiting
-            .iter()
-            .filter(|&&id| self.adoptable_holder_home(id).is_none())
-            .count();
-        free > 0 && slot_acquiring > free
+        if free == 0 || self.requests.waiting.len() <= free {
+            return Ok(Vec::new());
+        }
+        let mut arrivals = Vec::new();
+        for &id in &self.requests.waiting {
+            if self.adoptable_holder_home(id)?.is_none() {
+                arrivals.push(id);
+            }
+        }
+        if arrivals.len() <= free {
+            arrivals.clear();
+        }
+        Ok(arrivals)
     }
 
     /// The waiting requests the decision's answer named, each admitted on the group the answer
@@ -777,8 +796,15 @@ impl Scheduler {
             if !self.requests.waiting.contains(&id) {
                 continue;
             }
-            if blocked.contains(&group) && self.ready_adoptable_holder_home(id) != Some(group) {
-                continue;
+            if blocked.contains(&group) {
+                match self.ready_adoptable_holder_home(id) {
+                    Ok(Some(home)) if home == group => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                }
             }
             // It waits for its holder's step pages, not for the group's slots or room.
             if self.awaits_step_pages(id) {
@@ -803,38 +829,38 @@ impl Scheduler {
     /// arena does once it grew into its predecessor's memory, though it holds its first segments
     /// alone now. `None` for a prompt no serving group can ever hold; an empty list for a
     /// request no group serves (yet) or one the scheduler no longer holds.
-    fn homes(&self, id: RequestId) -> Option<Vec<usize>> {
+    fn homes(&self, id: RequestId) -> Result<Option<Vec<usize>>, super::super::Error> {
         let caching = self.policy.budget.prefix_caching;
         let Some((prompt, writes)) = self
             .requests
             .get(&id)
             .map(|entry| (entry.prompt.len(), entry.binding.writes && caching))
         else {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         };
         let serving: Vec<usize> = (0..self.groups.len())
             .filter(|&index| self.homes_request(index, id))
             .collect();
-        let holding: Vec<usize> = serving
-            .iter()
-            .copied()
-            .filter(|&index| self.shortfall(index, prompt, writes).is_none())
-            .collect();
-        let numbered: Vec<usize> = serving
-            .iter()
-            .copied()
-            .filter(|&index| self.numbered_holds(index, prompt, writes))
-            .collect();
+        let mut holding = Vec::new();
+        let mut numbered = Vec::new();
+        for &index in &serving {
+            if self.shortfall(index, prompt, writes)?.is_none() {
+                holding.push(index);
+            }
+            if self.numbered_holds(index, prompt, writes)? {
+                numbered.push(index);
+            }
+        }
         if !serving.is_empty() && numbered.is_empty() {
-            return None;
+            return Ok(None);
         }
         // A prompt only the numbered size holds is admitted as one within reach, and waits for
         // the room or ends with the pool's refusal for size as the growth then stated decides.
-        Some(if holding.is_empty() {
+        Ok(Some(if holding.is_empty() {
             numbered
         } else {
             holding
-        })
+        }))
     }
 
     /// Takes request `id` out of the waiting queue, where it is most often the first. Returns
@@ -908,9 +934,16 @@ impl Scheduler {
         if !self.serving.allow_admission(is_continuation) {
             return Entering::Waits;
         }
-        let Some(homes) = self.homes(id) else {
-            self.exceeds_capacity(id);
-            return Entering::Ended;
+        let homes = match self.homes(id) {
+            Ok(Some(homes)) => homes,
+            Ok(None) => {
+                self.exceeds_capacity(id);
+                return Entering::Ended;
+            }
+            Err(error) => {
+                self.fail(error);
+                return Entering::Waits;
+            }
         };
         // A continuation of a request the predecessor of an epoch update ran, whose committed
         // blocks a holder copied before the switch, takes that holder: already attached and
@@ -1054,7 +1087,17 @@ impl Scheduler {
         let prompt_len = prompt.len();
         let arrival = Arrival {
             request: id,
-            prompt,
+            context: hlse_core::serving::NewRequest {
+                home,
+                prompt,
+                inputs,
+                salt,
+                skip_reading_prefix_cache,
+                // A request whose policy writes no cache, or one admitted while the deployment
+                // caches no prefixes, publishes nothing it commits.
+                no_write: !writes,
+                chain,
+            },
             seed,
             stop: Stop {
                 max_tokens,
@@ -1062,13 +1105,6 @@ impl Scheduler {
                 eos,
                 ignore_eos,
             },
-            home: u32::try_from(home).unwrap_or(u32::MAX),
-            inputs,
-            salt,
-            skip_reading_prefix_cache,
-            // A request whose policy writes no cache, or one admitted while the deployment
-            // caches no prefixes, publishes nothing it commits.
-            no_write: !writes,
             // A migrated request's prompt holds what another engine generated: its blocks
             // are in the pool, published through that engine's catalogue after this scheduler
             // learned it (`Scheduler::learn_catalogue`).
@@ -1076,7 +1112,6 @@ impl Scheduler {
             // P/D: a request whose prompt a prefill replica computed imports the positions
             // its lend holds.
             import,
-            chain,
         };
         // A holder was counted on its group when it was attached.
         if !adopted {
@@ -1121,17 +1156,22 @@ impl Scheduler {
             previous = inputs.set_decode_probe(id.0, u32::try_from(prompt_len).unwrap_or(u32::MAX));
         });
         let budget = self.step_budget();
-        let groups: Vec<Group> = (0..self.groups.len())
-            .map(|pos| {
-                let free = self.room_positions(pos);
-                let running = if pos == home {
-                    vec![View::new(id, Some(pos))]
-                } else {
-                    Vec::new()
-                };
-                Group::new(pos, free, running)
-            })
-            .collect();
+        let mut groups: Vec<Group> = Vec::with_capacity(self.groups.len());
+        for pos in 0..self.groups.len() {
+            let free = match self.room_positions(pos) {
+                Ok(positions) => positions,
+                Err(error) => {
+                    self.fail(error);
+                    return None;
+                }
+            };
+            let running = if pos == home {
+                vec![View::new(id, Some(pos))]
+            } else {
+                Vec::new()
+            };
+            groups.push(Group::new(pos, free, running));
+        }
         let views = vec![View::new(id, Some(home))];
         let answered = self.schedule.pick(views, groups, budget).ok();
         self.schedule.update_inputs(|inputs| {
@@ -1375,46 +1415,61 @@ impl Scheduler {
         // requests currently awaiting an emitted host-tier `Load` or arrival `List`. While
         // handoff imports are pending, defer re-admitting brand-new non-continuations so they do
         // not re-fill `kv_rw` ahead of imports.
-        let mut preempted: Vec<RequestId> = self
-            .resumable_preempted()
-            .into_iter()
-            .filter(|&req_id| {
-                let is_continuation = self
-                    .requests
-                    .get(&req_id)
-                    .is_some_and(|entry| entry.input.lend.is_some());
-                if !self.serving.allow_admission(is_continuation) {
-                    return false;
+        let mut preempted: Vec<RequestId> = Vec::new();
+        for req_id in self.resumable_preempted() {
+            let is_continuation = self
+                .requests
+                .get(&req_id)
+                .is_some_and(|entry| entry.input.lend.is_some());
+            if !self.serving.allow_admission(is_continuation) {
+                continue;
+            }
+            // While arena growth is still outstanding, do not immediately re-admit a
+            // preempted prompt whose full prompt still exceeds the arena's current mapped
+            // capacity; doing so would thrash it back into `Shortage` before smaller
+            // requests finish and before growth arrives.
+            if let (Some(&home), Some(entry)) =
+                (self.requests.homes.get(&req_id), self.requests.get(&req_id))
+            {
+                let below = match self.below_reach(home) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        self.fail(error);
+                        return false;
+                    }
+                };
+                if below {
+                    let fits_now =
+                        match self.fits_now(home, entry.prompt.len(), entry.binding.writes) {
+                            Ok(v) => v,
+                            Err(error) => {
+                                self.fail(error);
+                                return false;
+                            }
+                        };
+                    if !fits_now {
+                        continue;
+                    }
                 }
-                // While arena growth is still outstanding, do not immediately re-admit a
-                // preempted prompt whose full prompt still exceeds the arena's current mapped
-                // capacity; doing so would thrash it back into `Shortage` before smaller
-                // requests finish and before growth arrives.
-                if let (Some(&home), Some(entry)) =
-                    (self.requests.homes.get(&req_id), self.requests.get(&req_id))
-                    && self.below_reach(home)
-                    && !self.fits_now(home, entry.prompt.len(), entry.binding.writes)
-                {
-                    return false;
-                }
-                true
-            })
-            .collect();
+            }
+            preempted.push(req_id);
+        }
         preempted.sort_unstable();
         // The slot-acquiring arrivals that contend for the slots, in arrival order
         // ([`Scheduler::contended`]): the answer chooses which enter, as it chooses a preempted
         // request's readmission. Waiting continuations backed by an attached follower holder on a
         // valid home already own their slot and are admitted through Pass 1 once their follow ends.
         // A drain admits nothing.
-        let arrivals: Vec<RequestId> = if self.lifecycle.draining.is_none() && self.contended() {
-            self.requests
-                .waiting
-                .iter()
-                .copied()
-                .filter(|&id| self.adoptable_holder_home(id).is_none())
-                .collect()
-        } else {
+        let arrivals = if self.lifecycle.draining.is_some() {
             Vec::new()
+        } else {
+            match self.contended() {
+                Ok(arrivals) => arrivals,
+                Err(error) => {
+                    self.fail(error);
+                    return false;
+                }
+            }
         };
         if (active_requests.is_empty() && preempted.is_empty() && arrivals.is_empty())
             || groups.is_empty()
@@ -1443,10 +1498,17 @@ impl Scheduler {
                 (id, u32::try_from(home).unwrap_or(u32::MAX))
             })
             .collect();
-        let frees: HashMap<u32, u32> = groups
-            .iter()
-            .map(|&group| (group, self.room_positions(group as usize)))
-            .collect();
+        let mut frees: HashMap<u32, u32> = HashMap::with_capacity(groups.len());
+        for &group in &groups {
+            let free = match self.room_positions(group as usize) {
+                Ok(positions) => positions,
+                Err(error) => {
+                    self.fail(error);
+                    return false;
+                }
+            };
+            frees.insert(group, free);
+        }
         // A request whose positions are being copied to another group is lent to no decision
         // until the copy ends. Prune the incrementally-tracked `moving` set in O(moving.len()).
         self.requests.prune_moving();

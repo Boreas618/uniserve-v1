@@ -26,7 +26,7 @@ use hlse_core::connections::{
     ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput, recorded,
 };
 use hlse_core::contexts::{
-    BlockKey, Cell, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
+    BlockKey, Cell, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind, NewRequest,
     Output as CtxOutput, RequestState,
 };
 use hlse_core::fault::{Fault, RequestId};
@@ -3605,7 +3605,7 @@ impl ContextsDriver {
             comp_key(1),
         );
         for (slot, (home, prompt)) in arrivals.iter().enumerate() {
-            machine.take(CtxInput::AddRequest {
+            machine.take(CtxInput::AddRequest(NewRequest {
                 home: *home,
                 prompt: prompt.clone(),
                 inputs: Vec::new(),
@@ -3613,7 +3613,7 @@ impl ContextsDriver {
                 skip_reading_prefix_cache: false,
                 no_write: false,
                 chain: None,
-            });
+            }));
             assert_eq!(
                 drain(&mut machine),
                 vec![CtxOutput::Added { request: slot }]
@@ -3826,7 +3826,7 @@ impl ContextsDriver {
     fn describe(&self, input: &CtxInput) -> (&'static str, Json) {
         let r = |request: &usize| ("r", Json::usize(*request));
         match input {
-            CtxInput::AddRequest { home, prompt, .. } => {
+            CtxInput::AddRequest(NewRequest { home, prompt, .. }) => {
                 let free = self
                     .machine
                     .requests()
@@ -3873,7 +3873,11 @@ impl ContextsDriver {
                 "Forward",
                 Json::obj(vec![r(request), ("tokens", tokens_json(tokens))]),
             ),
-            CtxInput::Commit { request, snapshots } => (
+            CtxInput::Commit {
+                request,
+                snapshots,
+                adopted: _,
+            } => (
                 "Commit",
                 Json::obj(vec![
                     r(request),
@@ -4150,6 +4154,7 @@ impl ContextsDriver {
             .accept(CtxInput::Commit {
                 request: r,
                 snapshots,
+                adopted: Vec::new(),
             })
             .as_slice()
         {
@@ -4239,6 +4244,7 @@ fn export_contexts_traces() {
     text.refuse(CtxInput::Commit {
         request: 0,
         snapshots: Vec::new(),
+        adopted: Vec::new(),
     });
     text.refuse(CtxInput::Placed {
         request: 0,
@@ -4299,7 +4305,7 @@ fn export_contexts_traces() {
     text.pick(1, 1);
     text.accept(CtxInput::Discard { request: 1 });
     text.accept(CtxInput::Forget { request: 1 });
-    text.accept(CtxInput::AddRequest {
+    text.accept(CtxInput::AddRequest(NewRequest {
         home: 0,
         prompt: vec![1, 2, 4],
         inputs: Vec::new(),
@@ -4307,7 +4313,7 @@ fn export_contexts_traces() {
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    });
+    }));
     assert_eq!(text.admit(1), 2);
     text.accept(CtxInput::Forget { request: 0 });
     write_jsonl(
@@ -4483,6 +4489,7 @@ fn export_contexts_traces() {
         .accept(CtxInput::Commit {
             request: 1,
             snapshots: Vec::new(),
+            adopted: Vec::new(),
         })
         .as_slice()
     {
@@ -4675,7 +4682,7 @@ fn export_contexts_traces() {
     assert_eq!(mtp.machine.requests()[1].tab[0][0], Cell::Own);
     mtp.accept(CtxInput::Reclaim { block: 1 });
     mtp.accept(CtxInput::Forget { request: 0 });
-    mtp.accept(CtxInput::AddRequest {
+    mtp.accept(CtxInput::AddRequest(NewRequest {
         home: 0,
         prompt: vec![1, 2, 3],
         inputs: Vec::new(),
@@ -4683,7 +4690,7 @@ fn export_contexts_traces() {
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    });
+    }));
     assert_eq!(mtp.admit(0), 2);
     write_jsonl("context-layer", "pos_mtp_ahead_after", &mtp.lines);
 
@@ -4974,7 +4981,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         )
     }
     let ctx_inputs = vec![
-        CtxInput::AddRequest {
+        CtxInput::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4],
             inputs: Vec::new(),
@@ -4982,7 +4989,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
         CtxInput::Admit { request: 0 },
         CtxInput::Pick {
             request: 0,
@@ -4999,6 +5006,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         CtxInput::Commit {
             request: 0,
             snapshots: vec![],
+            adopted: Vec::new(),
         },
     ];
     let ctx_mut = harness::mutate(
@@ -5080,7 +5088,6 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
             }
             inputs.push_back(ServInput::Arrived(Arrival {
                 request: RequestId(next_id),
-                prompt,
                 seed: next_id,
                 stop: Stop {
                     max_tokens: 1 + choices.below(8) as u32,
@@ -5088,14 +5095,17 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                     eos: vec![7],
                     ignore_eos: false,
                 },
-                home: 0,
-                inputs: Vec::new(),
-                salt: Vec::new(),
-                skip_reading_prefix_cache: false,
-                no_write: false,
+                context: NewRequest {
+                    home: 0,
+                    prompt,
+                    inputs: Vec::new(),
+                    salt: Vec::new(),
+                    skip_reading_prefix_cache: false,
+                    no_write: false,
+                    chain: None,
+                },
                 continues: false,
                 import: None,
-                chain: None,
             }));
             next_id += 1;
         }

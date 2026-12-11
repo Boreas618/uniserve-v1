@@ -404,7 +404,7 @@ impl Scheduler {
         let mut unheld_bytes: HashMap<u32, u64> = HashMap::new();
         for (index, group) in self.groups.iter().enumerate() {
             for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
-                let unheld = self.effective_unheld_named_count(index, ctx) as u64;
+                let unheld = self.serving.contexts().unheld_named_count(index, ctx) as u64;
                 if unheld == 0 {
                     continue;
                 }
@@ -491,13 +491,32 @@ impl Scheduler {
         report.num_waiting_reqs = self.requests.waiting.len() as u64;
         let device = self.arenas(runtime::Medium::Device);
         let host = self.arenas(runtime::Medium::Host);
-        report.device_pages = self.pages(&device);
+        report.device_pages = match self.pages(&device) {
+            Ok(pages) => pages,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         report.device_pages.reclaimable = self.reclaimable_pages(&device);
-        report.device_pages.positions = (0..self.groups.len())
-            .map(|index| u64::from(self.room_positions(index)))
-            .max()
-            .unwrap_or(0);
-        report.host_pages = self.pages(&host);
+        let mut max_positions = 0u64;
+        for index in 0..self.groups.len() {
+            match self.room_positions(index) {
+                Ok(positions) => max_positions = max_positions.max(u64::from(positions)),
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            }
+        }
+        report.device_pages.positions = max_positions;
+        report.host_pages = match self.pages(&host) {
+            Ok(pages) => pages,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         report.prefix_cache_usage = usage(report.device_pages);
         report.queued_tokens = self.queued_tokens();
         report.avg_queue_wait_us = report
@@ -583,7 +602,7 @@ impl Scheduler {
     /// The pages of `arenas` held and their capacity, in units of each arena's part bytes.
     /// Dual-arena pairs `[rw, ro]` share one physical pool and are counted once at their joint
     /// held bytes and total physical capacity (including unmapped segments in the shared pool).
-    fn pages(&self, arenas: &[u32]) -> Pages {
+    fn pages(&self, arenas: &[u32]) -> Result<Pages, super::Error> {
         let mut pages = Pages::default();
         let mut counted_rw: Vec<u32> = Vec::new();
         for &arena in arenas {
@@ -592,24 +611,18 @@ impl Scheduler {
                     continue;
                 }
                 counted_rw.push(rw);
-                let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-                let (held, bytes) = self.joint_usage(rw);
+                let part = self.arenas.part_bytes_of(rw)?;
+                let (held, bytes) = self.joint_usage(rw)?;
                 pages.capacity += bytes / part;
                 pages.used += held.div_ceil(part);
             } else {
-                let part = self
-                    .arenas
-                    .part_bytes
-                    .get(&arena)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(1);
+                let part = self.arenas.part_bytes_of(arena)?;
                 let (held, bytes) = self.allocator.usage(arena);
                 pages.capacity += bytes / part;
                 pages.used += held.div_ceil(part);
             }
         }
-        pages
+        Ok(pages)
     }
 }
 
