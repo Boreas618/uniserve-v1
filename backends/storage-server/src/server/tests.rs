@@ -736,33 +736,6 @@ fn retained_weights_cache_serves_repeated_queries_and_invalidates_on_ledger_muta
 }
 
 #[test]
-fn bounded_notice_draining_dispatches_one_heavy_plan_per_turn_while_draining_lightweight_immediately()
- {
-    use super::sessions::Pending;
-
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
-    let mut server = server_on(listener);
-
-    // Enqueue 3 heavy copy-plan notices in `pending_plan_notices`; each `take_notices()` turn
-    // must dispatch exactly 1 heavy notice and leave the rest queued without dropping any.
-    for i in 0..3u64 {
-        let notice = Pending::test_heavy_plan(i);
-        assert!(notice.is_heavy_plan());
-        server.pending_plan_notices.push_back(notice);
-    }
-    let cancel = Pending::test_lightweight(99);
-    assert!(!cancel.is_heavy_plan());
-
-    server.take_notices();
-    assert_eq!(server.pending_plan_notices.len(), 2);
-    server.take_notices();
-    assert_eq!(server.pending_plan_notices.len(), 1);
-    server.take_notices();
-    assert_eq!(server.pending_plan_notices.len(), 0);
-}
-
-#[test]
 fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
     use ::storage::protocol::{ContextBytes, Request};
 

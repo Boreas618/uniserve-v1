@@ -47,21 +47,22 @@ pub(crate) proof fn lemma_take_derive(
     key: TensorKey,
     location: LocationId,
     bytes: u64,
+    len: u64,
     sources: Vec<TensorId>,
     meta: Vec<u8>,
     tag: u64,
 )
     requires
-        spec_derive(pre, post, proc_id, s, key, location, bytes as nat, sources@.to_set()),
+        spec_derive(pre, post, proc_id, s, key, location, bytes as nat, len as nat, sources@.to_set()),
     ensures
-        spec_take(pre, post, Input::Derive { proc_id, key, location, bytes, sources, meta, tag }),
+        spec_take(pre, post, Input::Derive { proc_id, key, location, bytes, len, sources, meta, tag }),
 {
     // `spec_take` reads the input's fields through its pattern: name them the same way so the
     // witness matches the existential's trigger.
-    let input = Input::Derive { proc_id, key, location, bytes, sources, meta, tag };
+    let input = Input::Derive { proc_id, key, location, bytes, len, sources, meta, tag };
     match input {
-        Input::Derive { proc_id: p, key: k, location: l, bytes: b, sources: srcs, .. } => {
-            assert(spec_derive(pre, post, p, s, k, l, b as nat, srcs@.to_set()));
+        Input::Derive { proc_id: p, key: k, location: l, bytes: b, len: ln, sources: srcs, .. } => {
+            assert(spec_derive(pre, post, p, s, k, l, b as nat, ln as nat, srcs@.to_set()));
         }
         _ => {}
     }
@@ -164,6 +165,7 @@ proof fn lemma_do_derive_step(
     key: TensorKey,
     location: LocationId,
     bytes: u64,
+    len: u64,
     given_sources: Vec<TensorId>,
     given_meta: Vec<u8>,
     tag: u64,
@@ -172,6 +174,7 @@ proof fn lemma_do_derive_step(
 )
     requires
         pre.spec_inv(),
+        len <= bytes,
         pre.is_connected(proc_id),
         pre.is_held(proc_id),
         pre.procs[proc_id].identity.deployment == d,
@@ -190,7 +193,7 @@ proof fn lemma_do_derive_step(
                 owner: d,
                 state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
                 origin: None,
-                derive: Some((key, given_sources@.to_set())),
+                derive: Some((key, len as nat, given_sources@.to_set())),
             }),
             ..pre
         }),
@@ -204,6 +207,7 @@ proof fn lemma_do_derive_step(
             key,
             location,
             bytes,
+            len,
             sources: given_sources,
             meta: given_meta,
             tag,
@@ -216,18 +220,18 @@ proof fn lemma_do_derive_step(
         owner: d,
         state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
         origin: None,
-        derive: Some((key, srcs)),
+        derive: Some((key, len as nat, srcs)),
     };
     let out0 = Output::Derive(Derive { storage: s, location, bytes, tag });
     lemma_storage_fits(pre, post, s, st, 0);
-    assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, srcs));
-    lemma_step_derive_preserves(pre, post, proc_id, s, key, location, bytes as nat, srcs);
+    assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, len as nat, srcs));
+    lemma_step_derive_preserves(pre, post, proc_id, s, key, location, bytes as nat, len as nat, srcs);
     lemma_grew_refl(q0);
     lemma_grew_push(q0, q0, out0);
     let out = appended(q0, q1);
     assert(out =~= seq![out0]);
     lemma_effects_derive(pre, post, out, Derive { storage: s, location, bytes, tag });
-    lemma_take_derive(pre, post, proc_id, s, key, location, bytes, given_sources, given_meta, tag);
+    lemma_take_derive(pre, post, proc_id, s, key, location, bytes, len, given_sources, given_meta, tag);
 }
 
 /// Proves that publishing a derivation keeps its quota and calibrated GPU room.
@@ -241,6 +245,7 @@ proof fn lemma_publish_derived_fits(
     size: u64,
     observed: u64,
     key: TensorKey,
+    len: u64,
 )
     requires
         mid.spec_inv(),
@@ -256,7 +261,7 @@ proof fn lemma_publish_derived_fits(
         mid.device_room.contains_key(location) ==>
             mid.device_usage(location) - size + observed <= mid.device_room[location],
         post == (DeviceStorageSpec {
-            tensors: mid.tensors.insert((key, location), spec_derived_tensor(mid, s, holder)),
+            tensors: mid.tensors.insert((key, location), spec_derived_tensor(mid, s, holder, len as nat)),
             storages: mid.storages.insert(
                 s,
                 SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] },
@@ -350,7 +355,7 @@ impl DeviceStorage {
     pub(crate) fn do_derive(
         &mut self,
         proc_id: ProcId,
-        target: (TensorKey, LocationId, u64),
+        target: (TensorKey, LocationId, u64, u64),
         sources: Vec<TensorId>,
         meta: Vec<u8>,
         tag: u64,
@@ -367,15 +372,20 @@ impl DeviceStorage {
                     key: target.0,
                     location: target.1,
                     bytes: target.2,
+                    len: target.3,
                     sources,
                     meta,
                     tag,
                 },
             ),
     {
-        let (key, location, bytes) = target;
+        let (key, location, bytes, len) = target;
         let ghost given_sources = sources;
         let ghost given_meta = meta;
+        if len > bytes {
+            self.refuse(Refusal::NotDerivable);
+            return;
+        }
         if !self.is_connected(proc_id) {
             self.refuse(Refusal::UnknownProcess);
             return;
@@ -434,7 +444,7 @@ impl DeviceStorage {
         // The copies of a key are looked for at every location a storage was asked for at.
         self.ensure_location(location);
         let ghost srcs = sources@.to_set();
-        let derivation = Derivation { key, sources, meta, tag };
+        let derivation = Derivation { key, len, sources, meta, tag };
         self.add_storage(s, (location, bytes, d), StorageState::Allocating(StorageHolder::Derive(proc_id)), None, Some(derivation));
         self.outputs.push_back(Output::Derive(Derive { storage: s, location, bytes, tag }));
         proof {
@@ -445,11 +455,11 @@ impl DeviceStorage {
                 owner: d,
                 state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
                 origin: None,
-                derive: Some((key, srcs)),
+                derive: Some((key, len as nat, srcs)),
             };
             assert(post.storages =~= pre.storages.insert(s, st));
             assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
-            lemma_do_derive_step(pre, post, proc_id, d, s, key, location, bytes, given_sources, given_meta, tag, q0, self.queued());
+            lemma_do_derive_step(pre, post, proc_id, d, s, key, location, bytes, len, given_sources, given_meta, tag, q0, self.queued());
         }
     }
 
@@ -597,6 +607,7 @@ impl DeviceStorage {
             old(self).spec_view().storages[s].owner == storage_spec.0,
             old(self).spec_view().storages[s].size == storage_spec.2 as nat,
             old(self).spec_view().storages[s].pending(),
+            derivation.len <= storage_spec.2,
             storage_spec.2 <= observed,
             old(self).spec_view().is_connected(holder),
             old(self).spec_view().procs[holder].identity.deployment == storage_spec.0,
@@ -615,7 +626,7 @@ impl DeviceStorage {
             final(self).spec_view() == (DeviceStorageSpec {
                 tensors: old(self).spec_view().tensors.insert(
                     (derivation.key, storage_spec.1),
-                    spec_derived_tensor(old(self).spec_view(), s, holder),
+                    spec_derived_tensor(old(self).spec_view(), s, holder, derivation.len as nat),
                 ),
                 storages: old(self).spec_view().storages.insert(
                     s,
@@ -628,7 +639,7 @@ impl DeviceStorage {
             grew(old(self).queued(), final(self).queued()),
             appended(old(self).queued(), final(self).queued()) == seq![Output::Done(Done::Derived { tag: derivation.tag })],
     {
-        let (owner, location, size) = storage_spec;
+        let (owner, location, _size) = storage_spec;
         let ghost mid = old(self).spec_view();
         let p_idx = match self.find_proc(holder) {
             Some(i) => i,
@@ -647,6 +658,7 @@ impl DeviceStorage {
         let mut retainers: Vec<Retainer> = Vec::new();
         retainers.push(ret);
         let tag = derivation.tag;
+        let len = derivation.len;
         let x = (derivation.key, location);
         let rec = TensorRecord {
             access: TensorAccess::Shared,
@@ -657,14 +669,14 @@ impl DeviceStorage {
             storage: s,
             wrote: Vec::new(),
             offset: 0,
-            len: size,
+            len,
             meta: derivation.meta,
         };
         proof {
             assert(rec.retainers@.to_set() =~= Set::empty().insert(ret));
             assert(rec.standby@.to_set() =~= Set::<ProcId>::empty());
             assert(rec.wrote@.to_set() =~= Set::<ProcId>::empty());
-            assert(rec.spec_view() == spec_derived_tensor(mid, s, holder));
+            assert(rec.spec_view() == spec_derived_tensor(mid, s, holder, len as nat));
             assert(rec.wf());
         }
         // The copies of a key are looked for at every location a storage was asked for at.
@@ -675,9 +687,9 @@ impl DeviceStorage {
             let post = self.spec_view();
             let st = SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] };
             assert(post.storages =~= mid.storages.insert(s, st));
-            assert(post.tensors =~= mid.tensors.insert(x, spec_derived_tensor(mid, s, holder)));
+            assert(post.tensors =~= mid.tensors.insert(x, spec_derived_tensor(mid, s, holder, len as nat)));
             assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..mid }));
-            lemma_publish_derived_fits(mid, post, s, holder, owner, location, size, observed, x.0);
+            lemma_publish_derived_fits(mid, post, s, holder, owner, location, _size, observed, x.0, len);
         }
     }
 
@@ -728,7 +740,8 @@ impl DeviceStorage {
         let ghost mid = self.spec_view();
         let ghost srcs = derivation.sources@.to_set();
         proof {
-            assert(pre.storages[s].derive == Some((derivation.key, srcs)));
+            assert(pre.storages[s].derive == Some((derivation.key, derivation.len as nat, srcs)));
+            assert(derivation.len as nat <= pre.storages[s].size);
             assert(mid.storages =~= pre.storages.insert(s, SpecStorage { derive: None, ..pre.storages[s] }));
             assert(mid == (DeviceStorageSpec { storages: mid.storages, ..pre }));
             lemma_derivation_taken(pre, mid, s);
@@ -766,13 +779,14 @@ impl DeviceStorage {
                 };
                 let ghost tag = derivation.tag;
                 let ghost key = derivation.key;
+                let ghost len = derivation.len as nat;
                 self.publish_derived(s, holder, (owner, location, size), observed, derivation);
                 proof {
                     let post = self.spec_view();
-                    assert(spec_derived_tensor(mid, s, holder) == spec_derived_tensor(pre, s, holder));
+                    assert(spec_derived_tensor(mid, s, holder, len) == spec_derived_tensor(pre, s, holder, len));
                     let st = SpecStorage { size: observed as nat, state: StorageState::Retained, derive: None, ..pre.storages[s] };
                     assert(post.storages =~= pre.storages.insert(s, st));
-                    assert(post.tensors =~= pre.tensors.insert((key, location), spec_derived_tensor(pre, s, holder)));
+                    assert(post.tensors =~= pre.tensors.insert((key, location), spec_derived_tensor(pre, s, holder, len)));
                     assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }));
                     assert(spec_derive_ok(pre, s, observed as nat));
                     assert(spec_derived(pre, post, s, Some(observed as nat)));

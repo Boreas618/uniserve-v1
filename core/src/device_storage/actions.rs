@@ -497,8 +497,8 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             Some(b) => spec_relocate(pre, post, m.source, m.target, b as nat) || spec_unallocate(pre, post, m.target),
             None => spec_unallocate(pre, post, m.target),
         },
-        Input::Derive { proc_id, key, location, bytes, sources, .. } =>
-            exists|s: StorageId| spec_derive(pre, post, proc_id, s, key, location, bytes as nat, sources@.to_set()),
+        Input::Derive { proc_id, key, location, bytes, len, sources, .. } =>
+            exists|s: StorageId| spec_derive(pre, post, proc_id, s, key, location, bytes as nat, len as nat, sources@.to_set()),
         Input::Derived(dv) => spec_derived(pre, post, dv.storage, match dv.bytes {
             Some(b) => Some(b as nat),
             None => None,
@@ -739,8 +739,8 @@ impl Machine for DeviceStorage {
             Input::Offload { head, epoch, host, tag } => self.do_move(head, epoch, Some(host), tag),
             Input::Restore { head, epoch, tag } => self.do_move(head, epoch, None, tag),
             Input::Moved(m) => self.do_moved(m),
-            Input::Derive { proc_id, key, location, bytes, sources, meta, tag } =>
-                self.do_derive(proc_id, (key, location, bytes), sources, meta, tag),
+            Input::Derive { proc_id, key, location, bytes, len, sources, meta, tag } =>
+                self.do_derive(proc_id, (key, location, bytes, len), sources, meta, tag),
             Input::Derived(dv) => self.do_derived(dv),
             Input::OpenSession { head, epoch, generation, token } =>
                 self.do_open_session(head, epoch, generation, token),

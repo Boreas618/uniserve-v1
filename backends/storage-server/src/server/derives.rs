@@ -112,36 +112,16 @@ impl Derives {
 }
 
 impl Server {
-    /// Exact unbooked hardware-granularity rounding bytes (`observed - tensor.bytes`) already
-    /// committed to active in-flight derivations on `location`. While a derivation is allocating
-    /// and copying, `DeviceStorage` books each pending storage at its logical `tensor.bytes` until
-    /// `Derive::done(observed)` publishes it; counting this exact delta prevents concurrent
-    /// allocations (such as predecessor KV segment growth) from taking the rounding slack and
-    /// failing `Derive::done` with `QuotaExceeded`.
+    /// Physical-byte rounding slack outside the ledger for active derivations on `location`.
+    ///
+    /// Always `0` because `begin_derive_inner` admits every derived storage into `DeviceStorage`
+    /// directly at its exact physical hardware-granularity-aligned byte count (leaving no unbooked
+    /// rounding slack outside the ledger). Retained for callers outside this change scope.
     pub(super) fn pending_derive_rounding(
         &self,
-        location: hlse_core::device_storage::LocationId,
+        _location: hlse_core::device_storage::LocationId,
     ) -> u64 {
-        let gran = self
-            .store
-            .names
-            .gpu(location)
-            .map_or(1, |gpu| self.gpu_granularity(gpu));
-        let mut total: u64 = 0;
-        for deriving in self.derives.active.values() {
-            for (_, derive) in &deriving.targets {
-                if derive.location() != location {
-                    continue;
-                }
-                let physical = deriving
-                    .observed
-                    .get(&derive.storage())
-                    .copied()
-                    .unwrap_or_else(|| derive.bytes().max(1).next_multiple_of(gran));
-                total = total.saturating_add(physical.saturating_sub(derive.bytes()));
-            }
-        }
-        total
+        0
     }
 
     /// Reports that a pending derivation `derive` will not be carried out, freeing its pending
@@ -282,20 +262,33 @@ impl Server {
             )));
         }
 
-        // Compute each target GPU's exact physical allocation demand (rounded up per tensor to the
-        // Transfer Server's exact hardware VMM granularity, matching `device_storage()` and
-        // `Input::Derived { observed }`) in deterministic `LocationId` order. If any target GPU
-        // faces a shortfall or active measurement window / FIFO entry, suspend through
-        // `ReclaimQueue` so older epochs reclaim KV cache instead of refusing cross-layout weight
-        // derivation.
+        // Compute each target tensor's exact physical allocation size (rounded up to the Transfer
+        // Server's startup-reported hardware VMM granularity, matching `device_storage()` and
+        // `Input::Derived { observed }`) and aggregate per target GPU in deterministic
+        // `LocationId` order. Every target is admitted directly at its physical bytes in
+        // `DeviceStorage` so no unbooked rounding slack exists outside the ledger.
+        let mut physical_sizes = Vec::with_capacity(tensors.len());
         let mut gpu_demands = Vec::with_capacity(tensors.len());
         for (location, tensor) in tensors {
-            if matches!(location, Location::Device { .. }) {
-                let loc = self.store.names.location_id(*location)?;
-                gpu_demands.push((loc, tensor.bytes));
-            }
+            let Location::Device { gpu } = location else {
+                unreachable!("validated device locations above");
+            };
+            let loc = self.store.names.location_id(*location)?;
+            let gran = self.try_gpu_granularity(*gpu)?;
+            let physical = tensor
+                .bytes
+                .max(1)
+                .checked_next_multiple_of(gran)
+                .ok_or_else(|| {
+                    (
+                        ErrorKind::Resource,
+                        format!("{what}: physical byte alignment overflow"),
+                    )
+                })?;
+            physical_sizes.push((loc, physical));
+            gpu_demands.push((loc, tensor.bytes));
         }
-        let per_gpu_bytes = self.align_gpu_demands(gpu_demands);
+        let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
         let caller = self.proc_caller(id);
         let build_operation = || super::reclaim::SuspendedOperation::Derive {
@@ -318,13 +311,15 @@ impl Server {
         let tag = self.derives.next;
         self.derives.next += 1;
         let mut targets: Vec<(Region, Derive)> = Vec::with_capacity(tensors.len());
-        for ((location, tensor), sources) in tensors.iter().zip(sources) {
-            let location_id = self.store.names.location_id(*location)?;
+        for (((location, tensor), sources), (location_id, physical_bytes)) in
+            tensors.iter().zip(sources).zip(physical_sizes)
+        {
             let input = Input::Derive {
                 proc_id: id,
                 key: tensor.key,
                 location: location_id,
-                bytes: tensor.bytes,
+                bytes: physical_bytes,
+                len: tensor.bytes,
                 sources: sources.into_iter().collect(),
                 meta: Meta::of(tensor).encode(),
                 tag,

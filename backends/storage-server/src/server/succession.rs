@@ -60,7 +60,9 @@ use ::storage::protocol::{
     Allocation, Child, PeerSecret, Role, StorageRecord, TaskTotal, VERSIONS,
 };
 use ::storage::runtime::{self, RequestId};
-use hlse_core::device_storage::{DeviceStorage, Image as LedgerImage};
+use hlse_core::device_storage::{
+    DeploymentId, DeviceStorage, Image as LedgerImage, LocationId, ReclaimImage,
+};
 use serde::{Deserialize, Serialize};
 use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
@@ -185,6 +187,7 @@ pub(in crate::server) struct State {
     /// Polling thread boundaries and queue-pair [`FdTable`] descriptor slots.
     session_pools: PoolBoundaries,
     session_open: BTreeMap<Engine, (ClientId, PoolSession)>,
+    session_gone: BTreeMap<Engine, PoolSession>,
     session_hosts: BTreeMap<(String, String), HostRegion>,
     session_part_bytes: BTreeMap<(String, String), u64>,
     session_parts: BTreeMap<(String, String, u32), Part>,
@@ -215,6 +218,11 @@ pub(in crate::server) struct State {
     transfers_calibration: HostCalibration,
     transfers_exposures: Exposures,
     transfers_totals: Vec<(String, Vec<TaskTotal>)>,
+    /// Verus-verified reclaim queue state (live procs, measured GPU overruns, reclaimable epochs,
+    /// and standing reclaim demands) plus active in-flight reclaim markers carried across handover.
+    reclaim: ReclaimImage,
+    reclaim_in_flight: Vec<(LocationId, DeploymentId, u64, u64)>,
+    reclaim_transfer_in_flight: BTreeSet<LocationId>,
 }
 
 /// A client's connection as the boundary passes it, embedding its [`ConnectionSnapshot`].
@@ -990,6 +998,7 @@ impl Server {
                 next_part: self.store.next_part,
                 session_pools,
                 session_open: self.sessions.open.clone(),
+                session_gone: self.sessions.gone.clone(),
                 session_hosts: self.sessions.hosts.clone(),
                 session_part_bytes: self.sessions.part_bytes.clone(),
                 session_parts: self.sessions.parts.clone(),
@@ -1022,6 +1031,9 @@ impl Server {
                 transfers_calibration: self.transfers.calibration.clone(),
                 transfers_exposures: self.transfers.exposures.clone_quiescent(),
                 transfers_totals: self.transfers.all_totals(),
+                reclaim: self.reclaim.image(),
+                reclaim_in_flight: self.reclaim.in_flight_reclaim(),
+                reclaim_transfer_in_flight: self.reclaim.transfer_reclaim_in_flight(),
             };
             Ok((state, wire_fds))
         })();
@@ -1417,6 +1429,11 @@ impl Server {
             pidfd,
         )?;
         let shootdowns = ShootDowns::new(state.settings.server.shoot_down())?;
+        let reclaim = super::reclaim::Coordinator::restore(
+            state.reclaim,
+            state.reclaim_in_flight,
+            state.reclaim_transfer_in_flight,
+        )?;
         let directory = crate::directory::Directory::new(node.clone(), &state.settings)?;
         // The pools are served from here on: nothing above may refuse the boundary after the
         // successor's first ring operation.
@@ -1428,6 +1445,7 @@ impl Server {
             &state.settings.server,
         )?;
         sessions.open = state.session_open;
+        sessions.gone = state.session_gone;
         sessions.hosts = state.session_hosts;
         sessions.part_bytes = state.session_part_bytes;
         sessions.parts = state.session_parts;
@@ -1449,7 +1467,7 @@ impl Server {
         let mut server = Self {
             connections: Connections::from_parts(listener, tcp, clients, state.next_client, peers),
             store: Store::from_parts(storages, state.next_part, ledger, names, tally, totals),
-            reclaim: super::reclaim::Coordinator::new()?,
+            reclaim,
             shootdowns,
             kv_storage,
             transfers,
@@ -1465,7 +1483,6 @@ impl Server {
             directory,
             settings: state.settings.clone(),
             node,
-            pending_plan_notices: std::collections::VecDeque::new(),
             host_fd_closer: None,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.

@@ -172,6 +172,8 @@ pub enum StorageHolder {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Derivation {
     pub key: TensorKey,
+    /// Logical byte length of the derived tensor (`<=` its physical storage's `size`).
+    pub len: u64,
     pub sources: Vec<TensorId>,
     pub meta: Vec<u8>,
     pub tag: u64,
@@ -409,18 +411,20 @@ pub enum Input {
     },
     /// A move's copy ended: [`Move::done`] or [`Move::failed`].
     Moved(Moved),
-    /// A worker derives the read-only `key` at `location`, `bytes` long, from the read-only
-    /// tensors `sources` of this host its scope and epoch retains: the server creates a storage
-    /// for it, counted on the quota at once, which a Transfer Server task fills; the key is put in
-    /// it, with the worker's retainer, only once every copy landed ([`Input::Derived`]). A
-    /// derivation whose copies read another host's storage alone names no source here: that
-    /// host's server answers for those bytes, and the copies' end decides the derivation. `meta`
-    /// is the key's DLPack record; `tag` names the request for the response.
+    /// A worker derives the read-only `key` at `location`, with physical storage size `bytes` and
+    /// logical tensor byte length `len` (`len <= bytes`), from the read-only tensors `sources` of
+    /// this host its scope and epoch retains: the server creates a storage of `bytes` physical
+    /// bytes, counted on the quota at once, which a Transfer Server task fills; the key is put in
+    /// it with length `len` and the worker's retainer only once every copy landed
+    /// ([`Input::Derived`]). A derivation whose copies read another host's storage alone names no
+    /// source here: that host's server answers for those bytes, and the copies' end decides the
+    /// derivation. `meta` is the key's DLPack record; `tag` names the request for the response.
     Derive {
         proc_id: ProcId,
         key: TensorKey,
         location: LocationId,
         bytes: u64,
+        len: u64,
         sources: Vec<TensorId>,
         meta: Vec<u8>,
         tag: u64,

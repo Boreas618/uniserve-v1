@@ -32,9 +32,7 @@ use storage::Location;
 use storage::key::Digest;
 use storage::manifest::pages::{Held, Part, Piece};
 use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Request, Storage};
-use storage::protocol::{
-    ArenaClass, Link, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
-};
+use storage::protocol::{ArenaClass, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span};
 
 use super::Calibration;
 use super::placement::{self, Rank, RunIndex};
@@ -175,62 +173,27 @@ fn build_links(
         calibration.reads,
     );
     // Symmetrically, importing GPUs of another host (e.g. a TP4 -> TP8 expansion whose added
-    // ranks live on a peer host) do not appear in this host's `calibration.links` or
-    // `calibration.reads`. Connect every source GPU to each remote importing GPU whenever this
-    // host timed at least one remote READ, keeping an uncalibrated host (`reads.is_empty()`)
-    // unreachable.
+    // ranks live on a peer host) are connected only when a real cross-host READ bandwidth has
+    // been measured into each remote destination GPU (fetched from that peer's `TransferListing`
+    // before planning). Unmeasured destination GPUs receive no fabricated link.
     let remote_targets: Vec<Gpu> = destination
         .values()
         .zip(&target_epoch.ranks)
         .filter(|(rank, _)| rank.endpoint.is_some())
         .filter_map(|(_, stated)| stated.gpu)
         .collect();
-    if !remote_targets.is_empty()
-        && let Some(fallback_bps) = calibration
-            .reads
-            .iter()
-            .map(|read| read.bytes_per_second)
-            .filter(|&bps| bps > 0)
-            .min()
-    {
-        let self_bps = calibration
-            .links
-            .iter()
-            .filter(|measured| measured.link.source == measured.link.destination)
-            .map(|measured| measured.bytes_per_second)
-            .max()
-            .unwrap_or(fallback_bps);
+    if !remote_targets.is_empty() {
         let source_gpus: Vec<Gpu> = source_epoch
             .ranks
             .iter()
             .filter_map(|stated| stated.gpu)
             .collect();
-        for &src in &source_gpus {
-            let remote_bps = calibration
-                .reads
-                .iter()
-                .find(|read| read.destination == LinkEnd::Device { gpu: src })
-                .map_or(fallback_bps, |read| read.bytes_per_second);
-            for &dst in &remote_targets {
-                let stated = links.iter().any(|measured| {
-                    let matches_source = match &measured.link.source {
-                        LinkEnd::Device { gpu } => *gpu == src,
-                        LinkEnd::Remote { gpu: Some(gpu), .. } => *gpu == src,
-                        _ => false,
-                    };
-                    matches_source && measured.link.destination == LinkEnd::Device { gpu: dst }
-                });
-                if !stated {
-                    links.push(LinkBandwidth {
-                        link: Link {
-                            source: LinkEnd::Device { gpu: src },
-                            destination: LinkEnd::Device { gpu: dst },
-                        },
-                        bytes_per_second: if src == dst { self_bps } else { remote_bps },
-                    });
-                }
-            }
-        }
+        storage::manifest::weights::add_remote_links(
+            &mut links,
+            &source_gpus,
+            &remote_targets,
+            calibration.reads,
+        );
     }
     links
 }
@@ -2202,9 +2165,9 @@ mod tests {
     }
 
     /// A local lender whose importing layout spans onto remote ranks of another host (for example
-    /// expanding TP4 on this host into TP8 across this host and a peer host) reaches every remote
-    /// importing rank at the calibrated cross-host READ rate and tags those spans for the remote
-    /// endpoint; without any calibrated remote READ it is still refused as unreachable.
+    /// expanding TP4 on this host into TP8 across this host and a peer host) refuses unmeasured
+    /// remote destination GPUs rather than fabricating a fallback bandwidth from local reads, and
+    /// plans once real cross-host READ rates for those remote destination GPUs are measured.
     #[test]
     fn a_local_lender_reaches_remote_importing_ranks() {
         let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
@@ -2241,7 +2204,29 @@ mod tests {
             })
             .collect();
 
+        // With only this host's calibration (even though host 2 has local reads), the remote
+        // destination GPUs `(3, 2)` and `(3, 3)` are unmeasured and MUST be refused rather than
+        // synthesized from the minimum local read rate.
         let mut measured = Measured::of(2);
+        let Err(refused) = super::plan(
+            &source,
+            &destination,
+            std::slice::from_ref(&blocks),
+            (8, Transport::Nixl),
+            measured.calibration(),
+        ) else {
+            panic!("unmeasured remote importing GPUs must be refused without fabricated fallback");
+        };
+        assert!(refused.contains("Unreachable"), "{refused}");
+
+        // Once the peer host's real measured cross-host READ rates for GPUs `(3, 2)` and `(3, 3)`
+        // are merged into the calibration, planning succeeds and routes those spans to `peer:1`.
+        for p in 2..4u32 {
+            measured.reads.push(ReadBandwidth {
+                destination: LinkEnd::Device { gpu: gpu(3, p) },
+                bytes_per_second: 12_500_000_000,
+            });
+        }
         let planned = super::plan(
             &source,
             &destination,
@@ -2249,7 +2234,7 @@ mod tests {
             (8, Transport::Nixl),
             measured.calibration(),
         )
-        .expect("local lender must reach remote importing ranks");
+        .expect("local lender must reach remote importing ranks once peer reads are measured");
         assert!(
             planned.spans.iter().any(|span| matches!(
                 &span.destination,
@@ -2266,19 +2251,6 @@ mod tests {
             "local importing ranks must keep local Tensor spans: {:?}",
             planned.spans
         );
-
-        // Removing all measured remote reads still refuses the remote targets as unreachable.
-        measured.reads.clear();
-        let Err(refused) = super::plan(
-            &source,
-            &destination,
-            std::slice::from_ref(&blocks),
-            (8, Transport::Nixl),
-            measured.calibration(),
-        ) else {
-            panic!("uncalibrated host must refuse remote importing ranks");
-        };
-        assert!(refused.contains("Unreachable"), "{refused}");
     }
 
     /// An E4M3 page of other heads, or a part of another element type, converts, which copies
@@ -2544,7 +2516,13 @@ mod tests {
                 (p as u32, rank(host_tag, p as u32, ep, vec![c]))
             })
             .collect();
-        let measured = Measured::of(2);
+        let mut measured = Measured::of(2);
+        for p in 2..4u32 {
+            measured.reads.push(ReadBandwidth {
+                destination: LinkEnd::Device { gpu: gpu(3, p) },
+                bytes_per_second: 12_500_000_000,
+            });
+        }
         let uncached_remote = super::plan(
             &local_src,
             &mixed_dst,

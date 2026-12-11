@@ -142,7 +142,7 @@ impl Server {
                     gpu_demands.push((origin, storage.size));
                 }
             }
-            let per_gpu_bytes = self.align_gpu_demands(gpu_demands);
+            let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             // `Request::Restore` is an unepoched daemon control-plane operation restoring weights
             // (which may belong to an older epoch being woken or rolled back to), not an engine

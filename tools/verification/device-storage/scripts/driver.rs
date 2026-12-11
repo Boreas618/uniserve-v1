@@ -130,25 +130,29 @@ fn input(w: &[&str]) -> Input {
         "restore" => Input::Restore { head: num(w[1]), epoch: num(w[2]), tag: num(w[3]) },
         "calibrate" => Input::Calibrate { gpu: num(w[1]), bytes: num(w[2]) },
         "set_outside_limit" => Input::SetOutsideLimit { deployment: num(w[1]), gpu: num(w[2]), bytes: num(w[3]) },
-        "derive" => Input::Derive {
-            proc_id: num(w[1]),
-            key: Key([num(w[2]); 32]),
-            location: num(w[3]),
-            bytes: num(w[4]),
-            sources: if w[5] == "-" {
-                Vec::new()
-            } else {
-                w[5]
-                    .split(',')
-                    .map(|x| {
-                        let f: Vec<&str> = x.split(':').collect();
-                        (Key([num(f[0]); 32]), num(f[1]))
-                    })
-                    .collect()
-            },
-            meta: Vec::new(),
-            tag: num(w[6]),
-        },
+        "derive" => {
+            let bytes = num(w[4]);
+            Input::Derive {
+                proc_id: num(w[1]),
+                key: Key([num(w[2]); 32]),
+                location: num(w[3]),
+                bytes,
+                len: bytes,
+                sources: if w[5] == "-" {
+                    Vec::new()
+                } else {
+                    w[5]
+                        .split(',')
+                        .map(|x| {
+                            let f: Vec<&str> = x.split(':').collect();
+                            (Key([num(f[0]); 32]), num(f[1]))
+                        })
+                        .collect()
+                },
+                meta: Vec::new(),
+                tag: num(w[6]),
+            }
+        }
         "open" => Input::OpenSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]), token: token(w[4]) },
         "close" => Input::CloseSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]) },
         "prune" => Input::Prune,

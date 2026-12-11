@@ -974,6 +974,7 @@ mod tests {
             key: Key([3u8; 32]),
             location: gpu,
             bytes: 128,
+            len: 128,
             sources: vec![(key2, gpu)],
             meta: Vec::new(),
             tag: 3,

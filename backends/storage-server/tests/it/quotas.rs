@@ -3024,6 +3024,200 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
     let _target_worker = target_thread.join().unwrap();
 }
 
+/// Regression test (`HANDOFF.md:1094-1098`): when a target GPU's VMM allocation granularity was
+/// not reported by the Transfer Server at startup, `Request::Derive` MUST fail explicitly with
+/// `ErrorKind::Unavailable` rather than falling back to granularity `1`.
+#[test]
+fn derive_refuses_gpu_without_startup_granularity_instead_of_falling_back_to_one() {
+    use ::storage::protocol::{
+        ErrorKind, Link, LinkBandwidth, LinkEnd, Location, Region, Request as ServerRequest,
+        Rounds, Span, TensorRecord,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let host_link = Link {
+        source: LinkEnd::Host,
+        destination: LinkEnd::Host,
+    };
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: host_link,
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    transfer.wait_response(meas_id, None, None).unwrap();
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    let host_loc = Location::Host { numa_node: None };
+    let gpu_loc = Location::Device { gpu: GPU };
+    let src_fd = memfd(&[0x5a; 16]);
+    let mut src_tensor = tensor(key(1), "src", 0, 0, Sharing::Shared);
+    src_tensor.bytes = 16;
+    src_tensor.shape = vec![16];
+    let _ = publish(&mut worker, vec![src_tensor], &[(host(16), src_fd.as_fd())]);
+    let (found, _) = worker
+        .get(vec![key(1)], Mode::Read, vec![host_loc])
+        .unwrap();
+    assert_eq!(found.tensors.len(), 1);
+
+    let err = worker
+        .derive(
+            vec![(
+                gpu_loc,
+                TensorRecord {
+                    key: key(2),
+                    name: "d_0".to_owned(),
+                    storage: 0,
+                    offset: 0,
+                    bytes: 16,
+                    dtype: "uint8".to_owned(),
+                    shape: vec![16],
+                    strides: vec![1],
+                    access: Sharing::Shared,
+                },
+            )],
+            vec![Span {
+                source: Region::Tensor {
+                    key: key(1),
+                    at: Some(host_loc),
+                },
+                source_offset: 0,
+                source_pitch: 16,
+                destination: Region::Tensor {
+                    key: key(2),
+                    at: Some(gpu_loc),
+                },
+                destination_offset: 0,
+                destination_pitch: 16,
+                bytes: 16,
+                rows: 1,
+            }],
+            Rounds::default(),
+        )
+        .expect_err("derive targeting a GPU without startup granularity must fail explicitly");
+    assert!(
+        matches!(
+            err,
+            ::storage::Error::Server {
+                kind: ErrorKind::Unavailable,
+                ..
+            }
+        ),
+        "expected ErrorKind::Unavailable when startup granularity is absent, got {err:?}"
+    );
+}
+
+/// Regression test (`#2174`/`#2175` Defect A):
+/// 1. When `window_end` encounters `Refusal::OutsideExceeded`, it MUST still execute
+///    `ReclaimInput::ExitWindow` unconditionally so the GPU's exclusive `MeasuredWindow` never
+///    leaks permanently and subsequent `window_begin` / `reserve` callers proceed cleanly.
+/// 2. When `Request::Quota` (`reserve_with_outside_limit`) already violates `OutsideBound`, it
+///    MUST fail immediately with `ErrorKind::Quota` even while another process holds an active
+///    `MeasuredWindow`, rather than queuing in `Waiter::Quota`.
+#[test]
+fn window_end_outside_exceeded_releases_window_and_reserve_fails_fast_on_outside_bound() {
+    use ::storage::protocol::ErrorKind;
+
+    let server = crate::server::with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker_win = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut worker_main = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Establish a 1000-byte outside-quota cap (`StorageTag::Sanitizer`) on `GPU`.
+    worker_main
+        .reserve_with_outside_limit(
+            GPU,
+            2000,
+            Some(1000),
+            Some(1000),
+            vec![(StorageTag::Sanitizer, 200)],
+        )
+        .unwrap();
+
+    // 1. `worker_win` enters the GPU measurement window and settles 1500 B (`> 1000` outside cap):
+    //    `window_end` must refuse with `ErrorKind::Quota` AND unconditionally exit the window.
+    worker_win.window_begin(GPU).unwrap();
+    let err = worker_win
+        .window_end(GPU, 2000, StorageTag::Sanitizer, 1500)
+        .expect_err("window_end past outside_limit must be refused");
+    assert!(
+        matches!(
+            err,
+            ::storage::Error::Server {
+                kind: ErrorKind::Quota,
+                ..
+            }
+        ),
+        "expected ErrorKind::Quota on OutsideExceeded window_end, got {err:?}"
+    );
+
+    // Because `window_end` exited the exclusive window on error, `worker_main` immediately enters
+    // and exits a new window (previously this deadlocked forever on the leaked `window_holder`).
+    worker_main.window_begin(GPU).unwrap();
+    worker_main
+        .window_end(GPU, 2000, StorageTag::Sanitizer, 300)
+        .unwrap();
+
+    // 2. While `worker_win` actively holds the exclusive `MeasuredWindow`, a `reserve` on
+    //    `worker_main` that exceeds `OutsideBound` (1500 > 1000) MUST fail fast without blocking
+    //    behind `worker_win`'s window in `Waiter::Quota`.
+    worker_win.window_begin(GPU).unwrap();
+    let fast_err = worker_main
+        .reserve_with_outside_limit(
+            GPU,
+            2000,
+            Some(1000),
+            Some(1000),
+            vec![(StorageTag::Sanitizer, 1500)],
+        )
+        .expect_err("reserve exceeding OutsideBound must fail fast while another window is held");
+    assert!(
+        matches!(
+            fast_err,
+            ::storage::Error::Server {
+                kind: ErrorKind::Quota,
+                ..
+            }
+        ),
+        "expected immediate ErrorKind::Quota on OutsideBound violation, got {fast_err:?}"
+    );
+
+    // Closing `worker_win`'s window lets a valid in-bounds `reserve` succeed cleanly.
+    worker_win
+        .window_end(GPU, 2000, StorageTag::Sanitizer, 400)
+        .unwrap();
+    worker_main
+        .reserve_with_outside_limit(
+            GPU,
+            2000,
+            Some(1000),
+            Some(1000),
+            vec![(StorageTag::Sanitizer, 800)],
+        )
+        .unwrap();
+}
+
 /// Regression test: when the Transfer Server retains its CUDA context during an epoch switch
 /// (`WindowEnd(StorageTag::TransferContext)` creating an overrun while epoch 1 holds `CacheSegment`s and
 /// starting epoch 2 holds only non-segment storage), `ReclaimQueue`'s overrun demand must target

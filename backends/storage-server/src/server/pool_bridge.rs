@@ -425,27 +425,13 @@ impl Server {
         Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
     }
 
-    /// Runs the notices of the buffer pool's thread and its remote helpers.
+    /// Runs all notices waiting from the buffer pool's thread and its remote helpers.
     ///
-    /// Lightweight notices (`StopTask`, `TaskEnded`, `PartsLost`, `PagesMoved`, `Returned`,
-    /// `PeerWeights`, `RegionCapLifted`, `Release`, etc.) drain immediately in full, whereas heavy
-    /// copy-manifest planning notices (`StartImport`, `StartTask`, `Borrowed`) dispatch one per
-    /// `Server::turn` (matching low-priority request fairness) and continue on the next zero-wait
-    /// poll so switchover bursts never monopolize the event loop.
+    /// Copy-manifest planning runs off the main loop on the buffer-pool thread (`Pools::plan_import`)
+    /// and peer calibration runs on helper threads (`measure_peer_at`), so every notice arriving
+    /// here performs only lightweight main-loop state transitions and drains immediately.
     pub(super) fn take_notices(&mut self) {
-        let incoming = self.sessions.take_notices();
-        let mut immediate = Vec::new();
-        for notice in incoming {
-            if notice.is_heavy_plan() {
-                self.pending_plan_notices.push_back(notice);
-            } else {
-                immediate.push(notice);
-            }
-        }
-        for notice in immediate {
-            self.dispatch_notice(notice);
-        }
-        if let Some(notice) = self.pending_plan_notices.pop_front() {
+        for notice in self.sessions.take_notices() {
             self.dispatch_notice(notice);
         }
     }
