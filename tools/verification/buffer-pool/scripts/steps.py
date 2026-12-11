@@ -1255,7 +1255,7 @@ def step_windows(step, before, after, layouts_of, text):
         if any(before.free.runs.get(region) != after.free.runs.get(region) for region in lacked):
             raise Outside("units of a region the model lacks taken or freed")
         chunks, partners, mixed = memory_of(layouts_of[0])
-        if mixed and text.startswith(("resize", "set_target")):
+        if mixed and text.startswith(("resize", "set_target", "step-maintenance")):
             raise Outside("a resize over KV regions of two unit sizes in one memory")
     except Outside as reason:
         return [], str(reason), None

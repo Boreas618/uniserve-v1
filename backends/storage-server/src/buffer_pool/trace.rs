@@ -40,16 +40,16 @@ use super::{BufferPool, ClientId, QueueId};
 pub(super) type Task = (QueueId, RequestId);
 
 // The kinds of the records of a trace's inputs.
+// Retired kinds (never reused): 1, 2 (legacy unbudgeted CLOSE), 3 (legacy unbudgeted REQUEST),
+// 9, 11 (legacy unbudgeted ROLL_BACK), 14, 15, 17, 25, 29 (legacy unbudgeted RETIRE_REGION),
+// 31 (legacy unbudgeted DETACH_HOST).
 pub(super) const IMAGE: u8 = 0;
-pub(super) const CLOSE: u8 = 2;
-pub(super) const REQUEST: u8 = 3;
 pub(super) const COMPLETED: u8 = 4;
 pub(super) const TICK: u8 = 5;
 pub(super) const START: u8 = 6;
 pub(super) const DONE: u8 = 7;
 pub(super) const ENDED: u8 = 8;
 pub(super) const PUBLISH: u8 = 10;
-pub(super) const ROLL_BACK: u8 = 11;
 pub(super) const HOLD: u8 = 12;
 pub(super) const RELEASE_HOLDS: u8 = 13;
 /// The kind of the records of the completions beside the inputs.
@@ -70,13 +70,16 @@ pub(super) const LOST: u8 = 26;
 /// for their revocation from then on, and of the answer to one of those revocations.
 pub(super) const BORROWER_GONE: u8 = 27;
 pub(super) const REVOKED: u8 = 28;
-pub(super) const RETIRE_REGION: u8 = 29;
 pub(super) const ATTACH_HOST: u8 = 30;
-pub(super) const DETACH_HOST: u8 = 31;
 pub(super) const BORROW_FOLLOW: u8 = 32;
 pub(super) const FOLLOW_REMOTE_BATCH: u8 = 33;
 pub(super) const FOLLOW_REMOTE_ENDED: u8 = 34;
 pub(super) const STEP_MAINTENANCE: u8 = 35;
+pub(super) const CLOSE: u8 = 36;
+pub(super) const REQUEST: u8 = 37;
+pub(super) const ROLL_BACK: u8 = 38;
+pub(super) const RETIRE_REGION: u8 = 39;
+pub(super) const DETACH_HOST: u8 = 40;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -805,5 +808,27 @@ mod tests {
         // Each input has a kind of its own: no two kinds read back as one.
         let distinct: std::collections::HashSet<_> = kinds.values().collect();
         assert_eq!(distinct.len(), kinds.len(), "{kinds:?}");
+    }
+
+    /// Retired unbudgeted record kinds (`2/3/11/29/31`) must always fail decoding rather than
+    /// silently swallowing leading payload bytes as a budget field across version boundaries.
+    #[test]
+    fn retired_unbudgeted_record_kinds_are_rejected() {
+        let legacy_request_payload = [0u8; 32];
+        for (kind, payload) in [
+            (2u8, &1u32.to_le_bytes()[..]),
+            (3u8, &legacy_request_payload[..]),
+            (11u8, &2u64.to_le_bytes()[..]),
+            (29u8, b"host kv 0 0123456789abcdef"),
+            (31u8, b"\x02\x00\x00\x00switch-host-region"),
+        ] {
+            let err = Input::decode(kind, payload)
+                .err()
+                .unwrap_or_else(|| panic!("retired record kind {kind} must fail decoding"));
+            assert!(
+                err.contains(&format!("kind {kind}")),
+                "unexpected error for retired kind {kind}: {err}"
+            );
+        }
     }
 }
