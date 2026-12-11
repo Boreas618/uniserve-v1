@@ -10,10 +10,10 @@
 //! FastH3 checkpoint (`crate::process::ranks::tests::fast_h3`) served by the MiniMax-H3 package
 //! (`testkit::layouts::package`) and the model with a vision tower
 //! a released Qwen3.6 checkpoint ([`qwen_vision`]), neither of which the repository holds, each
-//! loaded from its shard headers alone, and the schedule the built-in one; no GPU and no Build
-//! Server is touched.
+//! loaded from its shard headers alone. The model package reads the device properties of a
+//! visible GPU even when the ranks use the meta device.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
@@ -124,19 +124,15 @@ fn close(engine: Engine) {
     );
 }
 
-/// The regions `engine`'s session names, by name, each with the units the session states the
-/// region serves: what the engine sizes it to once it is promoted.
-fn stated(engine: &Engine) -> BTreeMap<String, u32> {
-    let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
-    open.regions
-        .iter()
-        .map(|region| (region.name.clone(), region.units))
-        .collect()
-}
+/// A separate session observes the actual capacities of the shared regions. Its own
+/// writable arena starts empty. The serving session's read-only capacity is bounded
+/// by both the granted immutable segments and its requested arena size.
+fn held(server: &StorageServer, open: &Open, engine: &Engine) -> BTreeMap<String, u32> {
+    let (active, session) = engine.execution.head.as_ref().unwrap().session().unwrap();
+    let kv = kv_regions(&active);
+    let (rw, ro) = (kv[0], kv[1]);
+    let granted: u32 = session.segments[ro].iter().map(|(_, _, units)| units).sum();
 
-/// The units in each region of `names` that the reader's layout `open` names: what a session of
-/// that layout, of epoch [`READER`], opened now at `server` is responded to.
-fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeMap<String, u32> {
     let reader = StorageClient::connect_head(
         &server.socket,
         DEPLOYMENT,
@@ -148,15 +144,30 @@ fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeM
     .unwrap();
     let _pairs = reader.open(open.clone()).unwrap();
     let (_, opened) = reader.session().unwrap();
-    let held = open
-        .regions
+    reader.close().unwrap();
+
+    assert_ne!(open.regions[rw].name, active.regions[rw].name);
+    assert_eq!(opened.regions[rw].1, 0);
+    assert_eq!(open.regions[ro].name, active.regions[ro].name);
+    assert_eq!(opened.regions[ro].1, granted.min(active.regions[ro].units));
+
+    // Each shared host region must reflect the promoted engine's requested size.
+    open.regions
         .iter()
         .zip(&opened.regions)
-        .filter(|(region, _)| names.contains(&region.name))
-        .map(|(region, &(_, units))| (region.name.clone(), units))
-        .collect();
-    reader.close().unwrap();
-    held
+        .filter(|(region, _)| active.regions.iter().any(|r| r.name == region.name))
+        .map(|(region, &(_, units))| {
+            if region.tier == storage::runtime::Medium::Host {
+                let expected = active
+                    .regions
+                    .iter()
+                    .find(|r| r.name == region.name)
+                    .unwrap();
+                assert_eq!(units, expected.units, "{}", region.name);
+            }
+            (region.name.clone(), units)
+        })
+        .collect()
 }
 
 /// The parts of an update of the device arena's size (`kv_cache_config.arena_bytes`) over the
@@ -188,64 +199,22 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     (engine, target, reader)
 }
 
-/// The names of the regions both engines' sessions name, which the buffer pool holds once for
-/// both: the device arena of the KV cache among them, the target stating half the serving
-/// engine's units of it.
-fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
-    let (theirs, ours) = (stated(serving), stated(target));
-    let shared: BTreeSet<String> = theirs
-        .keys()
-        .filter(|name| ours.contains_key(*name))
-        .cloned()
-        .collect();
-
-    let (open, _) = serving.execution.head.as_ref().unwrap().session().unwrap();
-    let kv = &open.regions[kv_regions(&open)[0]].name;
-    assert!(shared.contains(kv), "{shared:?}");
-    assert_eq!(ours[kv], theirs[kv] / 2, "{kv}");
-    shared
+/// Same-layout engines share the immutable cache and retain separate writable arenas.
+/// The target requests half the physical capacity of the serving engine.
+fn assert_layout(serving: &Engine, target: &Engine) {
+    let (old, _) = serving.execution.head.as_ref().unwrap().session().unwrap();
+    let (next, _) = target.execution.head.as_ref().unwrap().session().unwrap();
+    let kv = kv_regions(&old);
+    assert_eq!(kv.len(), 2);
+    assert_eq!(kv_regions(&next), kv);
+    let (rw, ro) = (kv[0], kv[1]);
+    assert_ne!(old.regions[rw].name, next.regions[rw].name);
+    assert_eq!(old.regions[ro].name, next.regions[ro].name);
+    assert_eq!(next.regions[rw].units, old.regions[rw].units / 2);
 }
 
-/// The units `engine`'s session states of each region of `names`.
-fn stated_of(engine: &Engine, names: &BTreeSet<String>) -> BTreeMap<String, u32> {
-    stated(engine)
-        .into_iter()
-        .filter(|(name, _)| names.contains(name))
-        .collect()
-}
-
-/// Verifies that `actual` (`held` units reported by the buffer pool) matches `engine`'s stated
-/// served sizes: non-KV shared regions (e.g. host KV) match `stated` exactly, while a dual-arena
-/// `[kv_rw, kv_ro]` pair sharing one physical pool conserves `actual[kv_rw] + actual[kv_ro] ==
-/// stated[kv_rw]`.
-fn assert_matches_stated(
-    engine: &Engine,
-    shared: &BTreeSet<String>,
-    actual: &BTreeMap<String, u32>,
-) {
-    let expected = stated_of(engine, shared);
-    let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
-    let kv = kv_regions(&open);
-    if kv.len() == 2 {
-        let rw_name = &open.regions[kv[0]].name;
-        let ro_name = &open.regions[kv[1]].name;
-        assert_eq!(
-            actual[rw_name] + actual[ro_name],
-            expected[rw_name],
-            "dual-arena physical conservation mismatch: actual={actual:?} expected={expected:?}"
-        );
-        for (name, &units) in &expected {
-            if name != rw_name && name != ro_name {
-                assert_eq!(actual.get(name), Some(&units), "{name}");
-            }
-        }
-    } else {
-        assert_eq!(actual, &expected);
-    }
-}
-
-/// The cache's size is no layout: a target of the serving epoch's layout that states half its
-/// arena names the regions the serving engine's session names, and its start parks it with
+/// A target with half the cache capacity still shares the immutable arena and host
+/// regions with the serving epoch. The target starts parked and leaves
 /// every region the two share at the serving epoch's size, so the serving epoch keeps its
 /// capacity while the target prepares. Its promotion resizes them to its own sizes, and a commit,
 /// which drains the serving engine beside it and ends it, keeps them.
@@ -253,25 +222,19 @@ fn assert_matches_stated(
 fn a_target_of_the_same_layout_resizes_the_shared_regions_once_it_is_promoted() {
     let server = StorageServer::start();
     let (serving, target, reader) = update(&server);
-    let before = held(&server, &reader, &stated(&serving).into_keys().collect());
+    let before = held(&server, &reader, &serving);
     let target = start_on_meta(&server, &target);
-    let shared = shared(&serving, &target);
-    let before: BTreeMap<String, u32> = before
-        .into_iter()
-        .filter(|(name, _)| shared.contains(name))
-        .collect();
-    assert_matches_stated(&serving, &shared, &before);
-    assert_eq!(held(&server, &reader, &shared), before);
+    assert_layout(&serving, &target);
+    assert_eq!(held(&server, &reader, &serving), before);
 
     // The switch: the target opens admission, sized as it states.
     open_admission(&target);
-    let ours = held(&server, &reader, &shared);
-    assert_matches_stated(&target, &shared, &ours);
+    let ours = held(&server, &reader, &target);
 
     // The commit: the serving engine drains beside the target and ends.
     drain_beside(&serving);
     close(serving);
-    assert_eq!(held(&server, &reader, &shared), ours);
+    assert_eq!(held(&server, &reader, &target), ours);
     close(target);
 }
 
@@ -282,17 +245,12 @@ fn a_target_of_the_same_layout_resizes_the_shared_regions_once_it_is_promoted() 
 fn a_target_abandoned_before_its_promotion_leaves_every_shared_region_at_the_serving_size() {
     let server = StorageServer::start();
     let (serving, target, reader) = update(&server);
-    let everything: BTreeSet<String> = stated(&serving).into_keys().collect();
-    let before = held(&server, &reader, &everything);
+    let before = held(&server, &reader, &serving);
 
     let target = start_on_meta(&server, &target);
-    let shared = shared(&serving, &target);
+    assert_layout(&serving, &target);
     close(target);
-    let before: BTreeMap<String, u32> = before
-        .into_iter()
-        .filter(|(name, _)| shared.contains(name))
-        .collect();
-    assert_eq!(held(&server, &reader, &shared), before);
+    assert_eq!(held(&server, &reader, &serving), before);
     close(serving);
 }
 
@@ -304,27 +262,21 @@ fn a_target_abandoned_before_its_promotion_leaves_every_shared_region_at_the_ser
 fn a_rollback_restores_the_serving_size_of_every_shared_region() {
     let server = StorageServer::start();
     let (serving, target, reader) = update(&server);
-    let before = held(&server, &reader, &stated(&serving).into_keys().collect());
+    let before = held(&server, &reader, &serving);
     let target = start_on_meta(&server, &target);
-    let shared = shared(&serving, &target);
-    let before: BTreeMap<String, u32> = before
-        .into_iter()
-        .filter(|(name, _)| shared.contains(name))
-        .collect();
-    assert_matches_stated(&serving, &shared, &before);
-    assert_eq!(held(&server, &reader, &shared), before);
+    assert_layout(&serving, &target);
+    assert_eq!(held(&server, &reader, &serving), before);
 
     open_admission(&target);
-    let ours = held(&server, &reader, &shared);
-    assert_matches_stated(&target, &shared, &ours);
+    held(&server, &reader, &target);
     drain_beside(&serving);
 
     // The rollback: the drained serving engine is promoted again, and the target drains and ends.
     open_admission(&serving);
-    assert_eq!(held(&server, &reader, &shared), before);
+    assert_eq!(held(&server, &reader, &serving), before);
     drain_beside(&target);
     close(target);
-    assert_eq!(held(&server, &reader, &shared), before);
+    assert_eq!(held(&server, &reader, &serving), before);
     close(serving);
 }
 
@@ -383,10 +335,17 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let kv = regions[0];
     let kv_ro = regions[1];
 
-    // Once admission opened, a successor epoch of the layout finds the dual KV regions holding
-    // every unit past those reserved (conserving exact physical units across `[kv_rw, kv_ro]`),
-    // over the segments the start's rank created and its head granted.
+    // Check the serving engine's actual arena sizes before observing what a new
+    // session inherits. Only immutable segments pass to the successor.
     open_admission(&engine);
+    let mut reader = launch.clone();
+    reader.epoch = READER;
+    reader.engine = READER;
+    held(
+        &server,
+        &layout(&reader, &loaded(&reader)).unwrap(),
+        &engine,
+    );
     let mut successor = launch.clone();
     successor.epoch = 2;
     let next_ranks = loaded(&successor);
@@ -403,11 +362,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
-    assert_eq!(
-        next_opened.regions[kv].1 + next_opened.regions[kv_ro].1,
-        limit - open.regions[kv].reserved
-    );
-    assert_eq!(next_opened.regions[kv].0, opened.regions[kv].0);
+    assert_eq!(next_opened.regions[kv].1, 0);
+    assert_ne!(next_opened.regions[kv].0, opened.regions[kv].0);
     assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
     // Epoch-private `kv_rw` stays unsegmented; shared `kv_ro` holds the granted ImmutableArena
     // segments (`ro_units == limit - expected_rw`).
@@ -476,9 +432,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
 }
 
 /// The standby of the serving engine is another engine of the serving epoch (its own launch
-/// generation, started parked beside it): its start opens a session of its own beside the serving
-/// engine's, names the epoch's KV region and maps the segments the serving engine's rank created,
-/// creating none, and keeps slot rows of its own. Each engine's close ends its own session.
+/// generation, started parked beside it). It shares immutable cache segments while keeping
+/// its mutable cache and slot rows private. Each engine's close ends its own session.
 #[test]
 fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region() {
     let server = StorageServer::start();
@@ -534,8 +489,10 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     )
     .unwrap();
     let (standby_open, standby_opened) = session(&standby);
-    assert_eq!(standby_open.regions[kv].name, open.regions[kv].name);
-    assert_eq!(standby_opened.regions[kv].0, opened.regions[kv].0);
+    assert_ne!(standby_open.regions[kv].name, open.regions[kv].name);
+    assert_ne!(standby_opened.regions[kv].0, opened.regions[kv].0);
+    assert_eq!(standby_open.regions[kv_ro].name, open.regions[kv_ro].name);
+    assert_eq!(standby_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
     assert!(opened.segments[kv].is_empty());
     assert!(standby_opened.segments[kv].is_empty());
     assert_eq!(standby_opened.segments[kv_ro], opened.segments[kv_ro]);
