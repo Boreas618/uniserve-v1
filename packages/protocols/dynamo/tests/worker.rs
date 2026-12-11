@@ -353,6 +353,8 @@ fn the_planners_decode_workers_become_the_replicas_and_are_acknowledged_once_the
         kept: options.clone(),
         since: Instant::from_nanos(0),
         phase: TrialPhase::Trial,
+        requests_ended: 0,
+        requests_failed: 0,
     }));
     assert_eq!(base.run(|| worker.tune(&proposed)), None);
     assert_eq!(acknowledged(&cluster), None);
@@ -448,6 +450,8 @@ fn the_card_states_the_ranks_the_deployment_serves_once_they_change() {
         kept: options.clone(),
         since: Instant::from_nanos(0),
         phase: TrialPhase::Trial,
+        requests_ended: 0,
+        requests_failed: 0,
     }));
     base.run(|| worker.tune(&scaled));
     assert_eq!(ranks(&cluster), (json!(1), Some(id as i64)));
