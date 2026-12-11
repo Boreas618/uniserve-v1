@@ -665,8 +665,14 @@ impl Sessions {
                 .into_iter()
                 .map(|(part, rank)| (part, rank.clone()))
                 .collect();
-            if from_ranks.is_empty() || to_ranks.is_empty() {
-                return Err("a side of the handoff placed no unit".into());
+            if from_ranks.is_empty() {
+                return Err(format!("the lender placed no unit of {from_region}"));
+            }
+            if to_ranks.is_empty() {
+                return Err(format!(
+                    "the importer placed no unit of {to_region} in memory '{}'",
+                    work.memory
+                ));
             }
             regions.push(PlanRegion {
                 from_region,
