@@ -8,9 +8,10 @@
 //! `Controller` package interface.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use hlse::controller::{Controller, Event, TargetLost, Trial};
 use hlse::objects::{Metrics, Scheduler};
 use hlse::observation::{EventRow, Instrument, StatRow};
@@ -632,6 +633,149 @@ impl ControllerHost {
     }
 }
 
+struct VersionedController<H> {
+    version: u64,
+    host: Mutex<H>,
+}
+
+/// Lock-free versioned slot for the engine's WebAssembly [`ControllerHost`].
+///
+/// The control thread publishes new program versions exclusively through wait-free atomic
+/// operations ([`Self::invalidate`]) and never blocks behind an in-flight WebAssembly build or
+/// `tune` call. Background `AdminPool` workers compile and open replacement modules completely
+/// outside any lock, then publish the built host with a single atomic compare-and-swap
+/// (discarding stale builds if the control thread published a newer version while compilation was
+/// in flight).
+pub(crate) struct ControllerSlot<H = ControllerHost> {
+    version: AtomicU64,
+    active: ArcSwapOption<VersionedController<H>>,
+}
+
+impl<H: Send + 'static> ControllerSlot<H> {
+    /// Creates an empty slot starting at version 0.
+    pub(crate) fn new() -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            active: ArcSwapOption::empty(),
+        }
+    }
+
+    /// Current program version published by the control thread.
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Publishes a new program version without acquiring any lock and detaches any superseded
+    /// host for off-control-thread teardown (`crate::reaper::reap`), ensuring program swaps never
+    /// stall request ingress, token streaming, or fault reporting.
+    pub(crate) fn invalidate(&self) -> u64 {
+        // `SeqCst` pairs with the post-CAS `version.load(SeqCst)` in `install_if_current` so a
+        // concurrent stale build can never remain installed after `invalidate` returns.
+        let next = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(stale) = self.active.swap(None) {
+            crate::reaper::reap(stale);
+        }
+        next
+    }
+
+    /// Runs `f` on the currently published host only if it matches `expected_version`, without
+    /// triggering a WebAssembly build (used by `snapshot_only`).
+    pub(crate) fn with_loaded<R>(
+        &self,
+        expected_version: u64,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> Option<R> {
+        let current = self.active.load_full()?;
+        if current.version != expected_version
+            || self.version.load(Ordering::Acquire) != expected_version
+        {
+            return None;
+        }
+        let mut guard = service::lock(&current.host);
+        Some(f(&mut guard))
+    }
+
+    /// Runs `use_host(&mut host, fresh)` against the controller host for `expected_version`.
+    ///
+    /// - Fast path: if the atomically published host already matches `expected_version`, locks
+    ///   only that version's host mutex (never blocking the control thread's `invalidate`).
+    /// - Slow path (cold start or after program swap): runs `build()` **holding zero locks**,
+    ///   atomically installs the built host when `expected_version` is still current (converging
+    ///   on a concurrent sibling's winning instance if one beat us to install the same version),
+    ///   and leaves `active` untouched if the control thread already published a newer version
+    ///   while `build()` ran.
+    pub(crate) fn with_host<E, R>(
+        &self,
+        expected_version: u64,
+        build: impl FnOnce() -> Result<H, E>,
+        use_host: impl FnOnce(&mut H, bool) -> R,
+    ) -> Result<R, E> {
+        if let Some(existing) = self.active.load_full()
+            && existing.version == expected_version
+        {
+            let mut guard = service::lock(&existing.host);
+            return Ok(use_host(&mut guard, false));
+        }
+
+        // Compile and instantiate Wasm modules completely outside any lock.
+        let built = build()?;
+        let (entry, fresh) = self.install_if_current(expected_version, built);
+        let mut guard = service::lock(&entry.host);
+        Ok(use_host(&mut guard, fresh))
+    }
+
+    fn install_if_current(
+        &self,
+        expected_version: u64,
+        built: H,
+    ) -> (Arc<VersionedController<H>>, bool) {
+        let candidate = Arc::new(VersionedController {
+            version: expected_version,
+            host: Mutex::new(built),
+        });
+        loop {
+            if self.version.load(Ordering::SeqCst) != expected_version {
+                // Control thread already moved past `expected_version`: keep `candidate` local to
+                // this in-flight call without publishing it into `active`.
+                return (candidate, true);
+            }
+            let current = self.active.load();
+            if let Some(existing) = current.as_ref() {
+                if existing.version == expected_version {
+                    // A sibling worker already published an instance for this exact version:
+                    // converge on that single shared instance so periodic timers and synced
+                    // policy state remain coherent across calls, and reap the redundant build.
+                    let shared = Arc::clone(existing);
+                    crate::reaper::reap(candidate);
+                    return (shared, false);
+                }
+                if existing.version > expected_version {
+                    // Never roll `active` backward past a newer program version.
+                    return (candidate, true);
+                }
+            }
+            let prev = self
+                .active
+                .compare_and_swap(&current, Some(Arc::clone(&candidate)));
+            let installed = prev.as_ref().map(Arc::as_ptr) == current.as_ref().map(Arc::as_ptr);
+            if installed {
+                // Re-check version after CAS (`SeqCst`): if `invalidate` raced right ahead of
+                // our CAS, clear `candidate` (only if still installed) so zero stale host lingers.
+                if self.version.load(Ordering::SeqCst) != expected_version {
+                    let check = self.active.load();
+                    if check
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &candidate))
+                    {
+                        let _ = self.active.compare_and_swap(&check, None);
+                    }
+                }
+                return (candidate, true);
+            }
+        }
+    }
+}
+
 /// Builds the deployment [`Options`] exposed to controllers from an engine config: the
 /// thresholds they judge an update by are their own parameters.
 pub(crate) fn engine_options(config: &proto::config::EngineConfig) -> Options {
@@ -1245,5 +1389,169 @@ mod tests {
                 .any(|p| p.interface == INTERFACE && p.key == "layout" && !p.state.is_empty()),
             "synced host must emit layout state on snapshot_only"
         );
+    }
+
+    /// Control-thread `invalidate()` never blocks behind an in-flight WebAssembly build, a new
+    /// version publishes immediately without waiting on the superseded build, and the slow stale
+    /// build can never clobber the newer published version once it finishes.
+    #[test]
+    fn controller_slot_invalidate_never_blocks_during_build_and_rejects_stale_publish() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = Arc::new(ControllerSlot::<(u64, usize)>::new());
+        let v0 = slot.version();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let builds = Arc::new(AtomicUsize::new(0));
+
+        let stale_worker = {
+            let slot = Arc::clone(&slot);
+            let builds = Arc::clone(&builds);
+            std::thread::spawn(move || {
+                slot.with_host(
+                    v0,
+                    move || -> Result<(u64, usize), ()> {
+                        let id = builds.fetch_add(1, Ordering::SeqCst);
+                        let _ = entered_tx.send(());
+                        release_rx.recv().unwrap();
+                        Ok((v0, id))
+                    },
+                    |host, fresh| {
+                        assert!(fresh);
+                        *host
+                    },
+                )
+                .unwrap()
+            })
+        };
+
+        // Wait until `stale_worker` is actively inside `build()`.
+        entered_rx.recv().unwrap();
+
+        // Control thread publishes `v1` wait-free while `v0` build is blocked.
+        let v1 = slot.invalidate();
+        assert_eq!(v1, v0 + 1);
+
+        // New-version call builds and publishes `v1` without waiting on `v0`.
+        let got_v1 = slot
+            .with_host(
+                v1,
+                || -> Result<(u64, usize), ()> { Ok((v1, builds.fetch_add(1, Ordering::SeqCst))) },
+                |host, fresh| {
+                    assert!(fresh);
+                    *host
+                },
+            )
+            .unwrap();
+        assert_eq!(got_v1.0, v1);
+
+        // Unblock the stale `v0` build: it completes its own call locally without clobbering `v1`.
+        release_tx.send(()).unwrap();
+        let got_v0 = stale_worker.join().unwrap();
+        assert_eq!(got_v0.0, v0);
+
+        // Subsequent `v1` call hits the cached `v1` instance (zero rebuild).
+        let cached = slot
+            .with_host(
+                v1,
+                || -> Result<(u64, usize), ()> {
+                    panic!("v1 host must stay published and not be clobbered by stale v0 build")
+                },
+                |host, fresh| {
+                    assert!(!fresh);
+                    *host
+                },
+            )
+            .unwrap();
+        assert_eq!(cached, got_v1);
+    }
+
+    /// Control-thread `invalidate()` never blocks while a worker is executing inside a controller
+    /// `tune` call, and `with_loaded` (used by `snapshot_only`) skips the invalidated host.
+    #[test]
+    fn controller_slot_invalidate_never_blocks_during_tune_and_skips_stale_snapshot() {
+        let slot = Arc::new(ControllerSlot::<u64>::new());
+        let v0 = slot.version();
+        slot.with_host(v0, || Ok::<_, ()>(100), |_, _| ()).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let tuning = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                slot.with_host(
+                    v0,
+                    || -> Result<u64, ()> { panic!("must hit cached v0 host") },
+                    |host, fresh| {
+                        assert!(!fresh);
+                        let _ = entered_tx.send(());
+                        release_rx.recv().unwrap();
+                        *host += 1;
+                        *host
+                    },
+                )
+                .unwrap()
+            })
+        };
+
+        entered_rx.recv().unwrap();
+
+        // Control thread invalidates immediately while `tuning` still holds `v0`'s host mutex.
+        let v1 = slot.invalidate();
+        assert_eq!(v1, v0 + 1);
+        assert!(
+            slot.with_loaded(v1, |h| *h).is_none(),
+            "snapshot_only after invalidate must not read stale v0 host"
+        );
+        assert!(
+            slot.with_loaded(v0, |h| *h).is_none(),
+            "stale version snapshot must return None after invalidate"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(tuning.join().unwrap(), 101);
+    }
+
+    /// Concurrent cold-start workers racing to open the same program version converge onto one
+    /// single published host instance so timers and synced state stay coherent across calls.
+    #[test]
+    fn controller_slot_concurrent_same_version_open_converges_on_single_instance() {
+        use std::sync::Barrier;
+
+        let slot = Arc::new(ControllerSlot::<u64>::new());
+        let v0 = slot.version();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let (a, b) = std::thread::scope(|scope| {
+            let run = |initial: u64| {
+                let slot = Arc::clone(&slot);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    slot.with_host(
+                        v0,
+                        || -> Result<u64, ()> {
+                            barrier.wait();
+                            Ok(initial)
+                        },
+                        |host, _| {
+                            *host += 1;
+                            *host
+                        },
+                    )
+                    .unwrap()
+                })
+            };
+            let h1 = run(10);
+            let h2 = run(20);
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        // Both workers ran on the single winning instance (`10 -> 11 -> 12` or `20 -> 21 -> 22`).
+        let mut pair = [a, b];
+        pair.sort_unstable();
+        assert_eq!(pair[0] + 1, pair[1]);
+        assert!(pair == [11, 12] || pair == [21, 22]);
+        assert_eq!(slot.with_loaded(v0, |h| *h), Some(pair[1]));
     }
 }

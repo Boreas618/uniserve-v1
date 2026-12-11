@@ -116,7 +116,12 @@ enum Plan {
     /// mapped to the generation's). Nothing is loaded, profiled or measured: the replaced keys
     /// are compiled and loaded, and each graph that launches them is copied with its kernel
     /// nodes launching the new modules ([`Change::Sources`]).
-    Sources(Arc<BTreeMap<builder::Key, builder::Key>>),
+    Sources {
+        replaced: Arc<BTreeMap<builder::Key, builder::Key>>,
+        /// Catalog pins keeping every replaced key's compile request alive from [`sourced`]
+        /// through [`stage_modules`] even if sibling slots reclaim unused images concurrently.
+        _pins: Vec<ops::compute::KernelHandle>,
+    },
 }
 
 /// Prepared worker-boundary payload assembled by [`kernels`] and executed inside a single
@@ -166,7 +171,7 @@ fn build_nexts(
 /// `Model`) without doing any I/O or device work.
 fn build_in_place_changes(worker_count: usize, plan: Plan, recapture: bool) -> Vec<Change> {
     match plan {
-        Plan::Sources(replaced) => {
+        Plan::Sources { replaced, .. } => {
             let sources = Arc::new(crate::worker::Sources {
                 replaced: (*replaced).clone(),
             });
@@ -784,13 +789,19 @@ fn sourced(
     let keys = crate::modules::kernels::module_keys(&records)?;
     let next = serving.next(generation).with_sources(Arc::clone(sources));
     let replaced = next.replaced(&keys)?;
+    // Pin every replaced key before `next` drops so concurrent reclamation on sibling slots
+    // cannot drop their compile requests before `stage_modules` stages them.
+    let pins = ops::compute::pin_keys(replaced.values());
     tracing::info!(
         generation,
         files = ?serving.sources().changed(sources),
         replaced = replaced.len(),
         "the generation computes the serving modules with other kernel sources"
     );
-    Ok(Some(Plan::Sources(Arc::new(replaced))))
+    Ok(Some(Plan::Sources {
+        replaced: Arc::new(replaced),
+        _pins: pins,
+    }))
 }
 
 /// The plan of a generation of other modules that keeps the shapes ([`kernels`]): its model,
@@ -928,7 +939,7 @@ fn stage_modules(
     moved: bool,
 ) -> Result<Option<PreparedWorkerModules>> {
     let keys = match plan {
-        Plan::Kernels | Plan::Sources(_) => serving_keys.clone(),
+        Plan::Kernels | Plan::Sources { .. } => serving_keys.clone(),
         Plan::Shapes(shapes) => shaped_keys(serving_keys, shapes),
         Plan::Model(_, profiles) => {
             let mut keys = serving_keys.clone();
@@ -963,7 +974,7 @@ fn stage_modules(
     }
     // A generation of other kernel sources launches the modules of the replaced keys in place of
     // the serving ones, which it changes whether or not a device holds them already.
-    if let Plan::Sources(replaced) = plan {
+    if let Plan::Sources { replaced, .. } = plan {
         if replaced.is_empty() && !moved {
             return Ok(None);
         }
@@ -1300,7 +1311,7 @@ fn superseded(
             // profiles nor measures launches what it serves.
             let next = match plan {
                 Plan::Kernels => return Ok(BTreeSet::new()),
-                Plan::Sources(replaced) => serving
+                Plan::Sources { replaced, .. } => serving
                     .iter()
                     .map(|keys| sourced_modules(keys, replaced))
                     .collect(),

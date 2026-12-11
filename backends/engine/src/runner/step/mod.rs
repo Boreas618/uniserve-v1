@@ -313,42 +313,6 @@ impl State {
     }
 }
 
-/// Dual-generation slot backed by [`hlse_core::registry::Binding`]: holds `None` when idle,
-/// `Prepared(Some((generation, candidate)))` before switching, and `Trial`
-/// (`serving = Some((generation, kept))`) while the generation serves on trial.
-type GenerationSlot<T> = hlse_core::registry::Binding<Option<(u64, T)>>;
-
-fn slot_is_active<T>(slot: &GenerationSlot<T>) -> bool {
-    slot.prepared().is_some() || slot.on_trial()
-}
-
-fn slot_prepared<T>(slot: &GenerationSlot<T>) -> Option<(u64, &T)> {
-    slot.prepared()
-        .and_then(Option::as_ref)
-        .map(|(number, value)| (*number, value))
-}
-
-fn slot_kept<T>(slot: &GenerationSlot<T>) -> Option<(u64, &T)> {
-    slot.on_trial()
-        .then(|| slot.serving().as_ref())
-        .flatten()
-        .map(|(number, value)| (*number, value))
-}
-
-fn take_slot_prepared<T>(slot: &mut GenerationSlot<T>, number: u64) -> Option<T> {
-    if !slot_prepared(slot).is_some_and(|(prepared, _)| prepared == number) {
-        return None;
-    }
-    slot.rollback().flatten().map(|(_, value)| value)
-}
-
-fn take_slot_kept<T>(slot: &mut GenerationSlot<T>, number: u64) -> Option<T> {
-    if !slot_kept(slot).is_some_and(|(kept, _)| kept == number) {
-        return None;
-    }
-    slot.rollback().flatten().map(|(_, value)| value)
-}
-
 /// Async step-readback and lander-thread pipeline owned by [`ModelRunner`].
 struct StepFlight {
     /// The page-locked memory each step's outputs are copied to behind it, which the runner's
@@ -477,10 +441,10 @@ pub struct ModelRunner {
     inputs: Vec<u8>,
     /// Async readback ring, in-flight launched batches, and dedicated lander thread.
     flight: StepFlight,
-    /// Live shape-update trial state (`prepared` / `kept` [`Form`]).
-    shapes: GenerationSlot<Form>,
-    /// Live model-update trial state (`prepared` / `kept` [`ModelRunner`] writer instance).
-    models: GenerationSlot<Box<ModelRunner>>,
+    /// Live shape-update two-phase slot (`prepared` / `kept` [`Form`]).
+    shapes: super::Staged<Form>,
+    /// Live model-update two-phase slot (`prepared` / `kept` [`ModelRunner`] writer instance).
+    models: super::Staged<Box<ModelRunner>>,
     /// Slot-owned metrics store recording per-step GPU queue/exec/gap timings.
     store: Arc<crate::stats::Store>,
     /// Per-slot dirty flag tracking whether the slot has executed a strided step (`stride > 1`)
@@ -510,7 +474,7 @@ struct StagedBatch {
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
 /// for them (module documentation, "Shapes"), which a switch exchanges whole.
-struct Form {
+pub(in crate::runner) struct Form {
     model: Arc<crate::package::PackageModel>,
     config: StepConfig,
     graphs: Graphs,
@@ -922,8 +886,8 @@ impl ModelRunner {
             stream,
             inputs: Vec::new(),
             flight: StepFlight::new(readback),
-            shapes: GenerationSlot::new(None),
-            models: GenerationSlot::new(None),
+            shapes: super::Staged::new("shape"),
+            models: super::Staged::new("model"),
             store,
             slot_rotated: RefCell::new(vec![false; slot_count]),
             staged: None,
@@ -1289,21 +1253,13 @@ impl ModelRunner {
             stream: None,
             inputs: Vec::new(),
             flight: StepFlight::new(None),
-            shapes: GenerationSlot::new(None),
-            models: GenerationSlot::new(None),
+            shapes: super::Staged::new("shape"),
+            models: super::Staged::new("model"),
             store: Arc::clone(&self.store),
             slot_rotated: RefCell::new(vec![false; slot_count]),
             staged: None,
             union: None,
         }
-    }
-
-    /// Exchanges the serving shape with `shape`: the runner serves `shape` from its next step on,
-    /// and `shape` holds what served.
-    fn exchange(&mut self, shape: &mut Form) {
-        std::mem::swap(&mut self.active, shape);
-        *self.cached_decision.borrow_mut() = None;
-        self.staged = None;
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1608,12 +1564,12 @@ impl ModelRunner {
     /// whichever generation serves it: both models' launches of it are equal, fingerprints and
     /// input copies included, so either writes host values its graph reads.
     fn writer(&self, bucket: &Bucket) -> &dyn Forward {
-        if !slot_is_active(&self.models) {
+        if !self.models.is_active() {
             return self;
         }
 
         let at = self.active.graphs.computes_at(bucket);
-        match (slot_prepared(&self.models), slot_kept(&self.models)) {
+        match (self.models.prepared(), self.models.kept()) {
             (Some((number, next)), _) if number == at => &**next,
             (_, Some((number, kept))) if at < number => &**kept,
             _ => self,
@@ -1643,14 +1599,6 @@ impl ModelRunner {
         shape.drafts = drafts;
 
         Ok(Box::new(self.instance(shape)))
-    }
-
-    /// Exchanges the model and the runner policy the runner serves with `other`'s: what a switch
-    /// of models, and its rollback, does ([`Runner::switch_model`]).
-    fn exchange_model(&mut self, other: &mut ModelRunner) {
-        std::mem::swap(&mut self.active.model, &mut other.active.model);
-        std::mem::swap(&mut self.active.policy, &mut other.active.policy);
-        std::mem::swap(&mut self.active.drafts, &mut other.active.drafts);
     }
 
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to

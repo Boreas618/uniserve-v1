@@ -17,8 +17,7 @@
 //! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to
 //! the record.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{BTreeSet, HashMap};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,19 +27,12 @@ use crate::process::control::host::CancelSignal;
 use anyhow::{Context as _, Result, bail};
 use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
-use ops::compute::StagedModule;
+use ops::compute::{KernelCatalog, KernelHandle, StagedArtifact};
 use ops::{Image, LaunchRecord};
 use platform::DeviceId;
 use proto::config::EngineArgs;
 
-/// Per-device loaded module map paired with its monotonic LRU tick.
-type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
-
-/// Verified host-side artifact for one compiled module key: its cache directory and staged payload
-/// ready to load onto any GPU context in this process.
-type StagedEntry = (PathBuf, Arc<StagedModule>);
-
-/// Terminal state of an in-flight [`StageCache`] build slot.
+/// Terminal state of an in-flight [`SingleFlight`] build slot.
 enum FlightOutcome<V> {
     Ready(Arc<V>),
     Failed(String),
@@ -122,7 +114,7 @@ impl<V> FlightSlot<V> {
         };
 
         let (pipe_read, pipe_write) =
-            flight_wakeup_pipe().context("creating StageCache wakeup pipe")?;
+            flight_wakeup_pipe().context("creating SingleFlight wakeup pipe")?;
         let write_fd = pipe_write.as_raw_fd();
         {
             let mut guard = service::lock(&self.state);
@@ -172,84 +164,83 @@ impl<V> FlightSlot<V> {
     }
 }
 
-enum CacheEntry<V> {
-    Ready(Arc<V>),
-    InFlight(Arc<FlightSlot<V>>),
-}
-
-/// Process-local single-flight cache deduplicating expensive batch construction (compile cache
-/// lookup, compilation, seal verification, and disk reads) across concurrent rank threads while
-/// reusing verified artifacts across devices.
+/// Process-local single-flight coordinator deduplicating expensive batch construction (compile
+/// cache lookup, compilation, seal verification, and disk reads) across concurrent rank threads
+/// while storing completed host-staged artifacts directly inside [`KernelCatalog`].
+///
+/// Lock order is strictly acyclic: `SingleFlight::in_flight` -> [`KernelCatalog`]'s internal
+/// mutex (never reversed; [`KernelCatalog`] has no knowledge of [`SingleFlight`]).
 ///
 /// Deadlock-free across arbitrary overlapping batches: a caller always completes or aborts every
 /// key it claimed before waiting on any key owned by another thread.
-pub(crate) struct StageCache<K, V> {
-    entries: Mutex<HashMap<K, CacheEntry<V>>>,
+pub(crate) struct SingleFlight<V> {
+    in_flight: Mutex<HashMap<Key, Arc<FlightSlot<V>>>>,
 }
 
-impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
+impl<V> SingleFlight<V> {
     pub(crate) fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Number of entries currently stored (both ready and in-flight).
+    /// Resolves every key in `keys` against `catalog`, invoking `build` once for the subset
+    /// neither staged in `catalog` nor currently in flight, and waiting on any entries already
+    /// being built by concurrent callers.
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        service::lock(&self.entries).len()
-    }
-
-    /// Resolves every key in `keys`, invoking `build` once for the subset neither cached nor
-    /// currently in flight, and waiting on any entries already being built by concurrent callers.
-    #[cfg(test)]
-    pub(crate) fn resolve_batch(
+    pub(crate) fn resolve_batch<I>(
         &self,
-        keys: &[K],
-        build: impl FnOnce(&[K]) -> Result<Vec<V>>,
-    ) -> Result<Vec<Arc<V>>> {
+        catalog: &KernelCatalog<I, V>,
+        keys: &[Key],
+        build: impl FnOnce(&[Key]) -> Result<Vec<V>>,
+    ) -> Result<Vec<(Arc<V>, KernelHandle)>> {
         let mut build = Some(build);
-        self.resolve_batch_cancellable(keys, None, |owned| {
+        self.resolve_batch_cancellable(catalog, keys, None, |owned| {
             let f = build
                 .take()
-                .context("StageCache::resolve_batch invoked build more than once")?;
+                .context("SingleFlight::resolve_batch invoked build more than once")?;
             f(owned)
         })
     }
 
-    /// Resolves every key in `keys`, honoring `cancel` while waiting on sibling builds and
-    /// releasing any keys owned by a cancelled caller as [`FlightOutcome::Cancelled`] so healthy
-    /// sibling epochs retry and compile them without inheriting a peer's cancellation.
-    pub(crate) fn resolve_batch_cancellable(
+    /// Resolves every key in `keys` against `catalog`, honoring `cancel` while waiting on sibling
+    /// builds and releasing any keys owned by a cancelled caller as [`FlightOutcome::Cancelled`]
+    /// so healthy sibling epochs retry and compile them without inheriting a peer's cancellation.
+    ///
+    /// Every requested key stays pinned in `catalog` across waiting, build execution, and
+    /// owner-cancellation retry loops so concurrent reclamation on sibling slots can never evict
+    /// its compile request or named-source metadata mid-flight.
+    pub(crate) fn resolve_batch_cancellable<I>(
         &self,
-        keys: &[K],
+        catalog: &KernelCatalog<I, V>,
+        keys: &[Key],
         cancel: Option<&CancelSignal>,
-        mut build: impl FnMut(&[K]) -> Result<Vec<V>>,
-    ) -> Result<Vec<Arc<V>>> {
-        struct FlightGuard<'a, K: Eq + Hash, V> {
-            entries: &'a Mutex<HashMap<K, CacheEntry<V>>>,
-            owned: Vec<(usize, K, Arc<FlightSlot<V>>)>,
+        mut build: impl FnMut(&[Key]) -> Result<Vec<V>>,
+    ) -> Result<Vec<(Arc<V>, KernelHandle)>> {
+        struct FlightGuard<'a, V> {
+            in_flight: &'a Mutex<HashMap<Key, Arc<FlightSlot<V>>>>,
+            owned: Vec<(usize, Key, Arc<FlightSlot<V>>, KernelHandle)>,
         }
 
-        impl<K: Eq + Hash, V> FlightGuard<'_, K, V> {
+        impl<V> FlightGuard<'_, V> {
             fn clear_and_complete(&mut self, mut outcome: impl FnMut() -> FlightOutcome<V>) {
                 let pending = std::mem::take(&mut self.owned);
                 if pending.is_empty() {
                     return;
                 }
                 {
-                    let mut map = service::lock(self.entries);
-                    for (_, key, slot) in &pending {
-                        let same_slot = matches!(
-                            map.get(key),
-                            Some(CacheEntry::InFlight(current)) if Arc::ptr_eq(current, slot)
-                        );
+                    let mut map = service::lock(self.in_flight);
+                    for (_, key, slot, _) in &pending {
+                        let same_slot = map
+                            .get(key)
+                            .is_some_and(|current| Arc::ptr_eq(current, slot));
                         if same_slot {
                             map.remove(key);
                         }
                     }
                 }
-                for (_, _, slot) in pending {
+                for (_, _, slot, pin) in pending {
+                    drop(pin);
                     slot.complete(outcome());
                 }
             }
@@ -263,7 +254,7 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
             }
         }
 
-        impl<K: Eq + Hash, V> Drop for FlightGuard<'_, K, V> {
+        impl<V> Drop for FlightGuard<'_, V> {
             fn drop(&mut self) {
                 if !self.owned.is_empty() {
                     self.abort_with("concurrent module staging panicked".to_owned());
@@ -271,182 +262,134 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
             }
         }
 
-        let mut resolved: Vec<Option<Arc<V>>> = vec![None; keys.len()];
-        loop {
-            if cancel.is_some_and(CancelSignal::is_cancelled) {
-                return Err(builder::Error::Cancelled.into());
-            }
-            let mut waiting: Vec<(usize, Arc<FlightSlot<V>>)> = Vec::new();
-            let mut owned_keys: Vec<K> = Vec::new();
-            let mut owned_slots: Vec<(usize, K, Arc<FlightSlot<V>>)> = Vec::new();
-            {
-                let mut map = service::lock(&self.entries);
-                for (position, key) in keys.iter().enumerate() {
-                    if resolved[position].is_some() {
-                        continue;
-                    }
-                    match map.get(key) {
-                        Some(CacheEntry::Ready(value)) => {
-                            resolved[position] = Some(Arc::clone(value));
-                        }
-                        Some(CacheEntry::InFlight(slot)) => {
-                            waiting.push((position, Arc::clone(slot)));
-                        }
-                        None => {
+        let initial_pins = catalog.pin_keys(keys);
+        let outcome = (|| -> Result<Vec<(Arc<V>, KernelHandle)>> {
+            let mut resolved: Vec<Option<(Arc<V>, KernelHandle)>> = vec![None; keys.len()];
+            loop {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(builder::Error::Cancelled.into());
+                }
+                let mut waiting: Vec<(usize, Arc<FlightSlot<V>>, KernelHandle)> = Vec::new();
+                let mut owned_keys: Vec<Key> = Vec::new();
+                let mut owned_slots: Vec<(usize, Key, Arc<FlightSlot<V>>, KernelHandle)> =
+                    Vec::new();
+                {
+                    let mut map = service::lock(&self.in_flight);
+                    let unresolved_positions: Vec<usize> = resolved
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, entry)| entry.is_none().then_some(pos))
+                        .collect();
+                    let unresolved_keys: Vec<Key> = unresolved_positions
+                        .iter()
+                        .map(|&pos| keys[pos].clone())
+                        .collect();
+                    let catalog_hits = catalog.lookup_staged_and_pin(&unresolved_keys);
+                    for (position, (staged, pin)) in
+                        unresolved_positions.into_iter().zip(catalog_hits)
+                    {
+                        if let Some(value) = staged {
+                            resolved[position] = Some((value, pin));
+                        } else if let Some(slot) = map.get(&keys[position]) {
+                            waiting.push((position, Arc::clone(slot), pin));
+                        } else {
                             let slot = Arc::new(FlightSlot::new());
-                            map.insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
-                            owned_keys.push(key.clone());
-                            owned_slots.push((position, key.clone(), slot));
+                            map.insert(keys[position].clone(), Arc::clone(&slot));
+                            owned_keys.push(keys[position].clone());
+                            owned_slots.push((position, keys[position].clone(), slot, pin));
                         }
                     }
                 }
-            }
 
-            if !owned_keys.is_empty() {
-                let mut guard = FlightGuard {
-                    entries: &self.entries,
-                    owned: owned_slots,
-                };
-                match build(&owned_keys) {
-                    Ok(values) if values.len() == owned_keys.len() => {
-                        let built: Vec<Arc<V>> = values.into_iter().map(Arc::new).collect();
-                        let completed = std::mem::take(&mut guard.owned);
-                        {
-                            let mut map = service::lock(&self.entries);
-                            for ((_, key, _), value) in completed.iter().zip(&built) {
-                                map.insert(key.clone(), CacheEntry::Ready(Arc::clone(value)));
+                if !owned_keys.is_empty() {
+                    let mut guard = FlightGuard {
+                        in_flight: &self.in_flight,
+                        owned: owned_slots,
+                    };
+                    match build(&owned_keys) {
+                        Ok(values) if values.len() == owned_keys.len() => {
+                            let built: Vec<Arc<V>> = values.into_iter().map(Arc::new).collect();
+                            let completed = std::mem::take(&mut guard.owned);
+                            {
+                                let mut map = service::lock(&self.in_flight);
+                                let to_install: Vec<(Key, Arc<V>)> = completed
+                                    .iter()
+                                    .zip(&built)
+                                    .map(|((_, key, _, _), value)| (key.clone(), Arc::clone(value)))
+                                    .collect();
+                                catalog.install_staged(&to_install);
+                                for (_, key, slot, _) in &completed {
+                                    if map
+                                        .get(key)
+                                        .is_some_and(|current| Arc::ptr_eq(current, slot))
+                                    {
+                                        map.remove(key);
+                                    }
+                                }
+                            }
+                            for ((position, _, slot, pin), value) in
+                                completed.into_iter().zip(built)
+                            {
+                                slot.complete(FlightOutcome::Ready(Arc::clone(&value)));
+                                resolved[position] = Some((value, pin));
                             }
                         }
-                        for ((position, _, slot), value) in completed.into_iter().zip(built) {
-                            slot.complete(FlightOutcome::Ready(Arc::clone(&value)));
-                            resolved[position] = Some(value);
+                        Ok(values) => {
+                            let message = format!(
+                                "module staging returned {} entries for {} requested keys",
+                                values.len(),
+                                owned_keys.len()
+                            );
+                            guard.abort_with(message.clone());
+                            bail!("{message}");
+                        }
+                        Err(error) => {
+                            let is_cancelled = error
+                                .downcast_ref::<builder::Error>()
+                                .is_some_and(|err| matches!(err, builder::Error::Cancelled))
+                                || cancel.is_some_and(CancelSignal::is_cancelled);
+                            if is_cancelled {
+                                guard.abort_cancelled();
+                            } else {
+                                guard.abort_with(format!("{error:#}"));
+                            }
+                            return Err(error);
                         }
                     }
-                    Ok(values) => {
-                        let message = format!(
-                            "module staging returned {} entries for {} requested keys",
-                            values.len(),
-                            owned_keys.len()
-                        );
-                        guard.abort_with(message.clone());
-                        bail!("{message}");
-                    }
-                    Err(error) => {
-                        let is_cancelled = error
-                            .downcast_ref::<builder::Error>()
-                            .is_some_and(|err| matches!(err, builder::Error::Cancelled))
-                            || cancel.is_some_and(CancelSignal::is_cancelled);
-                        if is_cancelled {
-                            guard.abort_cancelled();
-                        } else {
-                            guard.abort_with(format!("{error:#}"));
-                        }
-                        return Err(error);
+                }
+
+                let mut retry_cancelled = false;
+                for (position, slot, pin) in waiting {
+                    match slot.wait(cancel)? {
+                        Some(value) => resolved[position] = Some((value, pin)),
+                        None => retry_cancelled = true,
                     }
                 }
-            }
-
-            let mut retry_cancelled = false;
-            for (position, slot) in waiting {
-                match slot.wait(cancel)? {
-                    Some(value) => resolved[position] = Some(value),
-                    None => retry_cancelled = true,
+                if !retry_cancelled {
+                    break;
                 }
             }
-            if !retry_cancelled {
-                break;
-            }
+
+            resolved
+                .into_iter()
+                .map(|entry| entry.context("missing staged module entry"))
+                .collect()
+        })();
+
+        drop(initial_pins);
+        if outcome.is_err() {
+            // Reclaim any catalog entries that only existed for this failed/cancelled call while
+            // preserving any key still pinned by another caller, generation, or device image.
+            let _ = catalog.prune_unpinned(keys);
         }
-
-        resolved
-            .into_iter()
-            .map(|entry| entry.context("missing staged module entry"))
-            .collect()
+        outcome
     }
-
-    /// Removes completed entries for `keys` only when no caller holds an `Arc` handle to the
-    /// staged value (`Arc::strong_count == 1`), leaving both `InFlight` slots and actively held
-    /// `Ready` values intact. Returns the subset of `keys` safe to forget (absent or removed).
-    pub(crate) fn evict_unused(&self, keys: &[K]) -> Vec<K> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        let mut map = service::lock(&self.entries);
-        let mut evicted = Vec::with_capacity(keys.len());
-        for key in keys {
-            match map.get(key) {
-                Some(CacheEntry::InFlight(_)) => {}
-                Some(CacheEntry::Ready(value)) if Arc::strong_count(value) > 1 => {}
-                Some(CacheEntry::Ready(_)) => {
-                    map.remove(key);
-                    evicted.push(key.clone());
-                }
-                None => evicted.push(key.clone()),
-            }
-        }
-        evicted
-    }
-}
-
-/// Derives the unreferenced-image retention budget when device memory is within reservation:
-/// retains at most one rollback generation's worth of unreferenced images (matching the currently
-/// active generation's loaded image count, or `0` when idle or when memory reservation is exceeded).
-fn unused_image_retention_target<T>(
-    entries: &HashMap<(DeviceId, Key), (Arc<T>, u64)>,
-    exceeded: bool,
-) -> usize {
-    if exceeded {
-        return 0;
-    }
-    entries
-        .values()
-        .filter(|(image, _)| Arc::strong_count(image) > 1)
-        .count()
-}
-
-/// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused` (at most
-/// `max_evict` entries when bounded), returning the evicted image handles (to be dropped inside a
-/// quiescent batch boundary outside the lock) and keys no longer cached on any device.
-fn prune_unused_entries<T>(
-    entries: &mut HashMap<(DeviceId, Key), (Arc<T>, u64)>,
-    max_unused: usize,
-    max_evict: Option<usize>,
-) -> (Vec<Arc<T>>, Vec<Key>) {
-    let mut unused: Vec<((DeviceId, Key), u64)> = entries
-        .iter()
-        .filter(|(_, (image, _))| Arc::strong_count(image) == 1)
-        .map(|((device, key), (_, last_used))| ((*device, key.clone()), *last_used))
-        .collect();
-    if unused.len() <= max_unused {
-        return (Vec::new(), Vec::new());
-    }
-
-    unused.sort_by_key(|(_, last_used)| *last_used);
-    let mut evict_count = unused.len() - max_unused;
-    if let Some(limit) = max_evict {
-        evict_count = evict_count.min(limit);
-    }
-    if evict_count == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut dropped = Vec::with_capacity(evict_count);
-    let mut candidate_keys = HashSet::with_capacity(evict_count);
-    for ((device, key), _) in unused.into_iter().take(evict_count) {
-        if let Some((image, _)) = entries.remove(&(device, key.clone())) {
-            dropped.push(image);
-            candidate_keys.insert(key);
-        }
-    }
-
-    let remaining_keys: HashSet<&Key> = entries.keys().map(|(_, key)| key).collect();
-    let evicted_keys = candidate_keys
-        .into_iter()
-        .filter(|key| !remaining_keys.contains(key))
-        .collect();
-    (dropped, evicted_keys)
 }
 
 /// What compiles and loads the modules of the process's devices.
+///
+/// Durable per-key state (compile requests, named-source metadata, host-staged artifacts, and
+/// per-device loaded images) is owned by the single process-wide [`ops::compute::KernelCatalog`].
 pub(crate) struct Compiler {
     jobs: Jobs,
     /// The keys the revision(s) hosted in this process record: each is looked up in the cache's
@@ -455,29 +398,21 @@ pub(crate) struct Compiler {
     recorded: Mutex<BTreeSet<Key>>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
     loaded: Mutex<BTreeSet<Key>>,
-    /// Modules loaded into each device's primary context. An entry no generation references any
-    /// more (`Arc::strong_count == 1`) stays loaded until a quiescent generation commit or
-    /// rollback boundary unloads it ([`Self::reclaim_unused_images`]), bounded by count and by the
-    /// process's reservation in each GPU's quota.
-    ///
-    /// Retaining images here while serving serves two invariants on TP2+/TP4+:
-    /// 1. Dropping a rolled-back or superseded generation during active traffic never triggers
-    ///    `cuLibraryUnload` or `dlclose` while NCCL collectives run (unloading happens only
-    ///    inside quiescent batch boundaries followed by `platform::reclaim::flush()`).
-    /// 2. Re-attaching a recently loaded module reuses the loaded image without touching CUDA.
-    images: Mutex<ImageMap<Image>>,
-    /// Single-flight cache of verified, host-staged module artifacts shared across all devices and
-    /// concurrent rank threads in this process.
-    staged: StageCache<Key, StagedEntry>,
+    /// Single-flight coordinator deduplicating concurrent compile/stage jobs across rank threads
+    /// while publishing verified host-staged artifacts into [`ops::compute::catalog`].
+    flight: SingleFlight<StagedArtifact>,
 }
 
-/// Modules staged on the host for one device: already-loaded images reused from the process cache
-/// plus newly compiled/read modules awaiting CUDA driver load ([`Compiler::finish_load`]).
+/// Modules staged on the host for one device: already-loaded images reused from the process
+/// catalog plus newly compiled/read modules awaiting CUDA driver load ([`Compiler::finish_load`]).
+///
+/// Holds a [`KernelHandle`] for every key so concurrent reclamation on sibling slots cannot evict
+/// any key's catalog entry between [`Compiler::prepare_load`] and [`Compiler::finish_load`].
 #[derive(Clone)]
 pub(crate) struct PreparedModules {
     device: DeviceId,
-    cached: Vec<(Key, Arc<Image>)>,
-    staged: Vec<(Key, Arc<StagedEntry>)>,
+    cached: Vec<(Key, Arc<Image>, KernelHandle)>,
+    staged: Vec<(Key, Arc<StagedArtifact>, KernelHandle)>,
 }
 
 impl PreparedModules {
@@ -731,7 +666,7 @@ pub fn generation(number: u64) -> ops::Generation {
 /// Single-flight initialization of a process-wide shared [`Arc<T>`] stored in `slot`: fast-path
 /// lock-free read once initialized, serialized under `init_lock` while the first caller constructs
 /// the instance so concurrent co-resident epochs (e.g., DP2 startup inside one resident engine
-/// process) never construct duplicate compilers, `StageCache`s, or compile-job pools.
+/// process) never construct duplicate compilers, `SingleFlight` coordinators, or compile-job pools.
 ///
 /// Returns `(instance, reused)` where `reused == true` when an already-initialized instance was
 /// returned without invoking `init`.
@@ -774,7 +709,7 @@ fn reuse_compiler(
     scope.set_build(Arc::new(existing.jobs.build().clone()));
     tracing::info!(
         added,
-        cached_images = service::lock(&existing.images).1.len(),
+        cached_images = ops::compute::catalog().cached_image_count(),
         "reusing resident process compiler and loaded module cache for co-resident epoch slot"
     );
     Ok(Arc::clone(existing))
@@ -864,8 +799,7 @@ pub(crate) fn start_in(
             jobs,
             recorded: Mutex::new(recorded),
             loaded: Mutex::new(BTreeSet::new()),
-            images: Mutex::new((0, HashMap::new())),
-            staged: StageCache::new(),
+            flight: SingleFlight::new(),
         }))
     })?;
     if reused {
@@ -1020,21 +954,8 @@ impl Compiler {
         keys: &BTreeSet<Key>,
         max_jobs: Option<usize>,
     ) -> Result<PreparedModules> {
-        let mut cached = Vec::with_capacity(keys.len());
-        let mut missing = Vec::new();
-        {
-            let mut guard = service::lock(&self.images);
-            let (tick, entries) = &mut *guard;
-            for key in keys {
-                if let Some((image, last_used)) = entries.get_mut(&(device, key.clone())) {
-                    *tick = tick.saturating_add(1);
-                    *last_used = *tick;
-                    cached.push((key.clone(), Arc::clone(image)));
-                } else {
-                    missing.push(key.clone());
-                }
-            }
-        }
+        let ops::compute::ImageLookup { cached, missing } =
+            ops::compute::catalog().lookup_images(device, keys);
         if missing.is_empty() {
             return Ok(PreparedModules {
                 device,
@@ -1043,15 +964,21 @@ impl Compiler {
             });
         }
 
+        let missing_keys: Vec<Key> = missing.iter().map(|(key, _)| key.clone()).collect();
         let entries = self
-            .stage_keys(device, &missing, max_jobs, |key| {
+            .stage_keys(device, &missing_keys, max_jobs, |key| {
                 ops::compute::request(key).with_context(|| {
                     format!("module {key} was named by no profile run of this process")
                 })
             })
             .context("compiling the modules the profile runs name")?;
 
-        let staged = missing.into_iter().zip(entries).collect();
+        let staged = missing_keys
+            .into_iter()
+            .zip(entries)
+            .map(|(key, (artifact, pin))| (key, artifact, pin))
+            .collect();
+        drop(missing);
 
         Ok(PreparedModules {
             device,
@@ -1061,7 +988,7 @@ impl Compiler {
     }
 
     /// Loads any uncached modules in `prepared` into their device's primary context, records them
-    /// in the process cache, and returns every `(Key, Arc<Image>)` requested.
+    /// in the process catalog, and returns every `(Key, Arc<Image>)` requested.
     ///
     /// When [`PreparedModules::needs_load`] is false, this returns the cached images without
     /// calling CUDA.
@@ -1084,28 +1011,25 @@ impl Compiler {
         prepared: &PreparedModules,
     ) -> Result<Vec<(Key, Arc<Image>)>> {
         let device_id = prepared.device;
-        let mut cached = prepared.cached.clone();
+        let mut cached: Vec<(Key, Arc<Image>)> = prepared
+            .cached
+            .iter()
+            .map(|(key, image, _)| (key.clone(), Arc::clone(image)))
+            .collect();
         if prepared.staged.is_empty() {
             return Ok(cached);
         }
 
         let device = platform::Device::new(device_id)?;
         let mut loaded_now = Vec::with_capacity(prepared.staged.len());
-        for (key, entry) in &prepared.staged {
+        for (key, entry, _) in &prepared.staged {
             let (directory, module) = entry.as_ref();
             let image = ops::compute::load_staged(&device, module)
                 .with_context(|| format!("loading module {key} from {}", directory.display()))?;
             loaded_now.push((key.clone(), Arc::new(image)));
         }
 
-        {
-            let mut guard = service::lock(&self.images);
-            let (tick, entries) = &mut *guard;
-            for (key, image) in &loaded_now {
-                *tick = tick.saturating_add(1);
-                entries.insert((device_id, key.clone()), (Arc::clone(image), *tick));
-            }
-        }
+        ops::compute::catalog().install_images(device_id, &loaded_now);
         // Record keys as loaded only once every staged module has actually loaded onto the device.
         service::lock(&self.loaded).extend(loaded_now.iter().map(|(key, _)| key.clone()));
         cached.extend(loaded_now);
@@ -1113,69 +1037,32 @@ impl Compiler {
     }
 
     /// Unloads up to `max_evict` (or all, when `None`) excess unreferenced images that a quiescent
-    /// batch boundary does not keep for a re-attach, and forgets their remembered compile requests.
+    /// batch boundary does not keep for a re-attach, and atomically reclaims catalog entries
+    /// (`request`, `named`, `staged`) that hold no device images and zero live handles.
     ///
     /// While the process stays within its GPU quota reservation (`!exceeded`), retains at most one
     /// rollback generation's worth of recently unused images (sized dynamically from the currently
     /// referenced active image working set, or `0` when idle). When `exceeded`, retains `0` so
     /// every unreferenced image is unloaded to reclaim device memory.
     pub(crate) fn reclaim_unused_images(&self, exceeded: bool, max_evict: Option<usize>) -> usize {
-        self.unload_unused_images_for(exceeded, max_evict)
+        ops::compute::catalog().reclaim_unused(exceeded, max_evict)
     }
 
     /// How many unreferenced images currently exceed the boundary retention target (`0` when
     /// `exceeded`, otherwise the active working-set size).
     pub(crate) fn excess_unused_images(&self, exceeded: bool) -> usize {
-        let guard = service::lock(&self.images);
-        let kept = unused_image_retention_target(&guard.1, exceeded);
-        let unused = guard
-            .1
-            .values()
-            .filter(|(image, _)| Arc::strong_count(image) == 1)
-            .count();
-        unused.saturating_sub(kept)
+        ops::compute::catalog().excess_unused_images(exceeded)
     }
 
     /// Whether any loaded image is referenced by no generation: what a boundary may unload.
     pub(crate) fn holds_unused_images(&self) -> bool {
-        service::lock(&self.images)
-            .1
-            .values()
-            .any(|(image, _)| Arc::strong_count(image) == 1)
+        ops::compute::catalog().holds_unused_images()
     }
 
     /// Unloads every image no generation references any more, between requests where no forward
     /// runs and no image is kept for a re-attach. Returns the number of images unloaded.
     pub(crate) fn release_unused_images(&self) -> usize {
-        self.unload_unused_images_for(true, None)
-    }
-
-    /// Unloads the oldest unreferenced images above the retention target (capped at `max_evict`),
-    /// outside the cache lock, and forgets their remembered compile requests unless another thread
-    /// concurrently re-staged or reloaded the same key.
-    fn unload_unused_images_for(&self, exceeded: bool, max_evict: Option<usize>) -> usize {
-        let (evicted_images, evicted_keys) = {
-            let mut guard = service::lock(&self.images);
-            let kept = unused_image_retention_target(&guard.1, exceeded);
-            prune_unused_entries(&mut guard.1, kept, max_evict)
-        };
-        let unloaded = evicted_images.len();
-        drop(evicted_images);
-        if evicted_keys.is_empty() {
-            return unloaded;
-        }
-        // Re-check `self.images` after dropping handles outside the lock, and skip any key that
-        // is concurrently in-flight or held by a `PreparedModules` in `self.staged`.
-        let still_absent: Vec<Key> = {
-            let guard = service::lock(&self.images);
-            evicted_keys
-                .into_iter()
-                .filter(|key| !guard.1.keys().any(|(_, cached)| cached == key))
-                .collect()
-        };
-        let safe_to_forget = self.staged.evict_unused(&still_absent);
-        ops::compute::Module::forget_requests(&safe_to_forget);
-        unloaded
+        ops::compute::catalog().reclaim_unused(true, None)
     }
 
     /// The modules of `source` compiled for each constant set in `variants`, loaded on `device`:
@@ -1214,7 +1101,7 @@ impl Compiler {
         let device = platform::Device::new(device)?;
         let loaded = staged
             .iter()
-            .map(|entry| {
+            .map(|(entry, _)| {
                 let (directory, module) = entry.as_ref();
                 let image = ops::compute::load_staged(&device, module)
                     .with_context(|| format!("loading the module in {}", directory.display()))?;
@@ -1226,18 +1113,22 @@ impl Compiler {
     }
 
     /// Resolves, compiles, verifies, and stages each key of `keys` once per process via
-    /// [`StageCache`], coalescing concurrent rank requests, staging missing artifacts in parallel
-    /// across host threads, and observing the active epoch's [`CancelSignal`].
+    /// [`SingleFlight`] into [`ops::compute::catalog`], coalescing concurrent rank requests,
+    /// staging missing artifacts in parallel across host threads, and observing the active epoch's
+    /// [`CancelSignal`].
     fn stage_keys(
         &self,
         device: DeviceId,
         keys: &[Key],
         max_jobs: Option<usize>,
         request: impl Fn(&Key) -> Result<builder::Request> + Sync,
-    ) -> Result<Vec<Arc<StagedEntry>>> {
+    ) -> Result<Vec<(Arc<StagedArtifact>, KernelHandle)>> {
         let cancel = crate::process::control::host::EpochContext::current().cancel;
-        self.staged
-            .resolve_batch_cancellable(keys, cancel.as_deref(), |owned| {
+        self.flight.resolve_batch_cancellable(
+            ops::compute::catalog(),
+            keys,
+            cancel.as_deref(),
+            |owned| {
                 let directories =
                     self.directories(device, owned, max_jobs, cancel.as_deref(), &request)?;
                 let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
@@ -1249,7 +1140,8 @@ impl Compiler {
                 })
                 .into_iter()
                 .collect::<Result<Vec<_>>>()
-            })
+            },
+        )
     }
 
     /// The directory of each module of `keys`, in their order, for `device`, and every key
@@ -1357,14 +1249,15 @@ impl Compiler {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
     use builder::Key;
+    use ops::compute::KernelCatalog;
     use platform::DeviceId;
 
-    use super::{StageCache, Syncing, prune_unused_entries, unused_image_retention_target};
+    use super::{SingleFlight, Syncing};
 
     fn key(byte: char) -> Key {
         Key::parse(&byte.to_string().repeat(64)).unwrap()
@@ -1376,80 +1269,92 @@ mod tests {
 
     #[test]
     fn image_cache_preserves_in_use_entries_and_evicts_oldest_unused() {
-        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let catalog = KernelCatalog::<u64, String>::new();
         let dev0 = DeviceId(0);
         let k1 = key('1');
         let k2 = key('2');
         let k3 = key('3');
         let k4 = key('4');
 
-        // Insert 4 images; hold an external Arc on k1 so it stays active (strong_count == 2).
+        // Insert 4 images; hold an external Arc on k1 so it stays active (strong_count == 2),
+        // and install k2 last so it has the highest LRU tick among unused images.
         let active_k1 = Arc::new(1);
-        entries.insert((dev0, k1.clone()), (Arc::clone(&active_k1), 1));
-        entries.insert((dev0, k2.clone()), (Arc::new(2), 5)); // touched most recently
-        entries.insert((dev0, k3.clone()), (Arc::new(3), 3));
-        entries.insert((dev0, k4.clone()), (Arc::new(4), 4));
+        catalog.install_images(dev0, &[(k1.clone(), Arc::clone(&active_k1))]);
+        catalog.install_images(dev0, &[(k3.clone(), Arc::new(3))]);
+        catalog.install_images(dev0, &[(k4.clone(), Arc::new(4))]);
+        catalog.install_images(dev0, &[(k2.clone(), Arc::new(2))]);
 
-        // Retaining 1 unused image keeps k1 (active) + k2 (most recently used unused), evicts k3 & k4.
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1, None);
-        assert_eq!(dropped.len(), 2);
-        assert_eq!(evicted_keys.len(), 2);
-        assert!(entries.contains_key(&(dev0, k1.clone())));
-        assert!(entries.contains_key(&(dev0, k2.clone())));
-        assert!(!entries.contains_key(&(dev0, k3)));
-        assert!(!entries.contains_key(&(dev0, k4)));
-        assert!(prune_unused_entries(&mut entries, 1, None).0.is_empty());
+        // Retaining 1 unused image (matching active count == 1) keeps k1 (active) + k2 (most
+        // recently used unused), evicts k3 & k4.
+        assert_eq!(catalog.reclaim_unused(false, None), 2);
+        assert_eq!(catalog.cached_image_count(), 2);
+        assert_eq!(catalog.entry_count(), 2);
+        let ops::compute::ImageLookup { cached, missing } =
+            catalog.lookup_images(dev0, &BTreeSet::from([k1.clone(), k2.clone()]));
+        assert_eq!(cached.len(), 2);
+        assert!(missing.is_empty());
+        drop(cached);
+        assert_eq!(catalog.reclaim_unused(false, None), 0);
 
         // A boundary whose process exceeds its reservation keeps no unused image: dropping
         // active_k1 makes k1 unused, and it goes with k2 while a referenced image stays.
         drop(active_k1);
         let held_k3 = Arc::new(3);
-        entries.insert((dev0, key('3')), (Arc::clone(&held_k3), 6));
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0, None);
-        assert_eq!(dropped.len(), 2);
-        assert_eq!(evicted_keys.len(), 2);
-        assert_eq!(entries.len(), 1);
-        assert!(entries.contains_key(&(dev0, key('3'))));
+        catalog.install_images(dev0, &[(key('3'), Arc::clone(&held_k3))]);
+        assert_eq!(catalog.reclaim_unused(true, None), 2);
+        assert_eq!(catalog.cached_image_count(), 1);
+        assert_eq!(catalog.entry_count(), 1);
+        let lookup = catalog.lookup_images(dev0, &BTreeSet::from([key('3')]));
+        assert_eq!(lookup.cached.len(), 1);
+        drop(lookup);
+        drop(held_k3);
     }
 
     #[test]
     fn prune_unused_entries_respects_per_boundary_eviction_cap() {
-        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let catalog = KernelCatalog::<u64, String>::new();
         let dev0 = DeviceId(0);
+        // Hold 2 active images so the non-exceeded retention target (`max_unused`) is 2.
+        let active_a = Arc::new(100);
+        let active_b = Arc::new(101);
+        catalog.install_images(
+            dev0,
+            &[
+                (key_index(100), Arc::clone(&active_a)),
+                (key_index(101), Arc::clone(&active_b)),
+            ],
+        );
         for index in 0..10_usize {
-            entries.insert(
-                (dev0, key_index(index)),
-                (Arc::new(index as u64), index as u64),
-            );
+            catalog.install_images(dev0, &[(key_index(index), Arc::new(index as u64))]);
         }
 
-        // First bounded wave evicts only the 3 oldest unused entries.
-        let (dropped_first, _) = prune_unused_entries(&mut entries, 2, Some(3));
-        assert_eq!(dropped_first.len(), 3);
-        assert_eq!(entries.len(), 7);
-        assert!(!entries.contains_key(&(dev0, key_index(0))));
-        assert!(!entries.contains_key(&(dev0, key_index(2))));
-        assert!(entries.contains_key(&(dev0, key_index(3))));
+        // First bounded wave evicts only the 3 oldest unused entries (`0, 1, 2`).
+        assert_eq!(catalog.reclaim_unused(false, Some(3)), 3);
+        assert_eq!(catalog.cached_image_count(), 9);
+        assert_eq!(catalog.excess_unused_images(false), 5);
 
-        // Second bounded wave evicts the next 3 oldest, leaving 4.
-        let (dropped_second, _) = prune_unused_entries(&mut entries, 2, Some(3));
-        assert_eq!(dropped_second.len(), 3);
-        assert_eq!(entries.len(), 4);
+        // Second bounded wave evicts the next 3 oldest (`3, 4, 5`).
+        assert_eq!(catalog.reclaim_unused(false, Some(3)), 3);
+        assert_eq!(catalog.cached_image_count(), 6);
+        assert_eq!(catalog.excess_unused_images(false), 2);
 
-        // Final wave evicts the remaining 2 excess entries to reach `max_unused = 2`.
-        let (dropped_third, _) = prune_unused_entries(&mut entries, 2, Some(3));
-        assert_eq!(dropped_third.len(), 2);
-        assert_eq!(entries.len(), 2);
-        assert!(entries.contains_key(&(dev0, key_index(8))));
-        assert!(entries.contains_key(&(dev0, key_index(9))));
+        // Final wave evicts the remaining 2 excess entries (`6, 7`), retaining `8` and `9`.
+        assert_eq!(catalog.reclaim_unused(false, Some(3)), 2);
+        assert_eq!(catalog.cached_image_count(), 4);
+        assert_eq!(catalog.excess_unused_images(false), 0);
+
+        let ops::compute::ImageLookup { cached, missing } =
+            catalog.lookup_images(dev0, &BTreeSet::from([key_index(8), key_index(9)]));
+        assert_eq!(cached.len(), 2);
+        assert!(missing.is_empty());
+        drop((cached, active_a, active_b));
     }
 
     #[test]
     fn image_cache_bounds_memory_across_repeated_generation_churn() {
-        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let catalog = KernelCatalog::<u64, String>::new();
         let dev0 = DeviceId(0);
         let mut active = Vec::new();
-        let mut tick = 0_u64;
 
         // Simulate 200 sequential hot-update generations replacing 2 kernels per iteration: the
         // working-set retention target keeps at most one rollback generation (`active.len()`).
@@ -1458,49 +1363,57 @@ mod tests {
             for slot in 0..2_usize {
                 let k = key_index(generation * 2 + slot);
                 let img = Arc::new((generation * 2 + slot) as u64);
-                tick += 1;
-                entries.insert((dev0, k), (Arc::clone(&img), tick));
+                catalog.install_images(dev0, &[(k, Arc::clone(&img))]);
                 next_active.push(img);
             }
             // Previous generation retires at commit/rollback; boundary prune runs.
             active = next_active;
-            let kept = unused_image_retention_target(&entries, false);
-            assert_eq!(kept, active.len());
-            let _ = prune_unused_entries(&mut entries, kept, None);
-            assert!(entries.len() <= active.len() * 2);
+            let _ = catalog.reclaim_unused(false, None);
+            assert!(catalog.cached_image_count() <= active.len() * 2);
+            assert!(catalog.entry_count() <= active.len() * 2);
         }
-        assert_eq!(entries.len(), active.len() * 2);
+        assert_eq!(catalog.cached_image_count(), active.len() * 2);
 
         // Dropping the last active generation drops retention to 0 so idle memory is reclaimed.
         active.clear();
-        let kept = unused_image_retention_target(&entries, false);
-        assert_eq!(kept, 0);
-        let _ = prune_unused_entries(&mut entries, kept, None);
-        assert!(entries.is_empty());
+        let _ = catalog.reclaim_unused(false, None);
+        assert_eq!(catalog.cached_image_count(), 0);
+        assert_eq!(catalog.entry_count(), 0);
     }
 
     #[test]
-    fn image_cache_reports_key_evicted_only_when_absent_on_all_devices() {
-        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+    fn image_cache_keeps_catalog_entry_while_cached_on_any_device() {
+        let catalog = KernelCatalog::<u64, String>::new();
         let shared = key('a');
         let only_dev0 = key('b');
 
-        // Hold shared active on dev1, unused on dev0.
+        // Hold `shared` active on dev1, unused on dev0, and `only_dev0` unused on dev0.
         let held_dev1 = Arc::new(10);
-        entries.insert((DeviceId(0), shared.clone()), (Arc::new(10), 1));
-        entries.insert((DeviceId(1), shared.clone()), (Arc::clone(&held_dev1), 2));
-        entries.insert((DeviceId(0), only_dev0.clone()), (Arc::new(20), 3));
+        catalog.install_staged(&[
+            (shared.clone(), Arc::new("staged-shared".to_owned())),
+            (only_dev0.clone(), Arc::new("staged-dev0".to_owned())),
+        ]);
+        catalog.install_images(DeviceId(0), &[(shared.clone(), Arc::new(10))]);
+        catalog.install_images(DeviceId(1), &[(shared.clone(), Arc::clone(&held_dev1))]);
+        catalog.install_images(DeviceId(0), &[(only_dev0.clone(), Arc::new(20))]);
 
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0, None);
-        assert_eq!(dropped.len(), 2);
-        // `shared` is still cached on dev1, so only `only_dev0` is fully evicted.
-        assert_eq!(evicted_keys, vec![only_dev0]);
-        drop(held_dev1);
+        assert_eq!(catalog.reclaim_unused(true, None), 2);
+        // `shared` is still cached on dev1 so its catalog entry and staged artifact survive;
+        // `only_dev0` is absent on all devices and unpinned so its entry is reclaimed.
+        assert_eq!(catalog.cached_image_count(), 1);
+        assert_eq!(catalog.entry_count(), 1);
+        let (staged, pin) = catalog
+            .lookup_staged_and_pin(std::slice::from_ref(&shared))
+            .pop()
+            .unwrap();
+        assert_eq!(staged.as_deref().map(String::as_str), Some("staged-shared"));
+        drop((staged, pin, held_dev1));
     }
 
     #[test]
     fn stage_cache_coalesces_concurrent_identical_batches_into_one_build() {
-        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let catalog: Arc<KernelCatalog<u64, String>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<String>> = Arc::new(SingleFlight::new());
         let shared = vec![key('1'), key('2'), key('3')];
         let sentinels = [key('a'), key('b'), key('c')];
         let shared_builds = Arc::new(AtomicUsize::new(0));
@@ -1509,18 +1422,19 @@ mod tests {
 
         let results = std::thread::scope(|scope| {
             let leader = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let shared = shared.clone();
                 let shared_builds = Arc::clone(&shared_builds);
                 let in_flight = Arc::clone(&in_flight);
                 scope.spawn(move || {
-                    cache
-                        .resolve_batch(&shared, |owned| {
+                    flight
+                        .resolve_batch(&catalog, &shared, |owned| {
                             assert_eq!(owned, shared.as_slice());
                             shared_builds.fetch_add(1, Ordering::SeqCst);
                             let _ = entered_tx.send(());
                             // Hold shared keys `InFlight` until every follower has inspected the
-                            // cache and queued onto the same `FlightSlot`s.
+                            // coordinator and queued onto the same `FlightSlot`s.
                             in_flight.wait();
                             Ok(owned.iter().map(|k| format!("staged:{k}")).collect())
                         })
@@ -1533,14 +1447,15 @@ mod tests {
             let followers: Vec<_> = sentinels
                 .iter()
                 .map(|sentinel| {
-                    let cache = Arc::clone(&cache);
+                    let catalog = Arc::clone(&catalog);
+                    let flight = Arc::clone(&flight);
                     let mut batch = shared.clone();
                     batch.push(sentinel.clone());
                     let sentinel = sentinel.clone();
                     let in_flight = Arc::clone(&in_flight);
                     scope.spawn(move || {
-                        let out = cache
-                            .resolve_batch(&batch, |owned| {
+                        let out = flight
+                            .resolve_batch(&catalog, &batch, |owned| {
                                 // Only the follower's disjoint sentinel is uncached; the shared
                                 // keys must have coalesced onto the leader's in-flight entries.
                                 assert_eq!(owned, std::slice::from_ref(&sentinel));
@@ -1561,7 +1476,7 @@ mod tests {
         assert_eq!(shared_builds.load(Ordering::SeqCst), 1);
         for one in &results {
             assert_eq!(one.len(), 3);
-            for (a, b) in one.iter().zip(&results[0]) {
+            for ((a, _), (b, _)) in one.iter().zip(&results[0]) {
                 assert!(Arc::ptr_eq(a, b));
             }
         }
@@ -1569,7 +1484,8 @@ mod tests {
 
     #[test]
     fn stage_cache_handles_overlapping_batches_without_deadlock_or_duplication() {
-        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let catalog: Arc<KernelCatalog<u64, String>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<String>> = Arc::new(SingleFlight::new());
         let built_counts: Arc<std::sync::Mutex<HashMap<Key, usize>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let k_a = key('a');
@@ -1582,15 +1498,16 @@ mod tests {
 
         let (res_ab, res_bc) = std::thread::scope(|scope| {
             let h1 = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let built_counts = Arc::clone(&built_counts);
                 let start = Arc::clone(&start);
                 let in_build = Arc::clone(&in_build);
                 let batch = vec![k_a.clone(), k_b.clone()];
                 scope.spawn(move || {
                     start.wait();
-                    cache
-                        .resolve_batch(&batch, |owned| {
+                    flight
+                        .resolve_batch(&catalog, &batch, |owned| {
                             in_build.wait();
                             let mut counts = built_counts.lock().unwrap();
                             for k in owned {
@@ -1602,15 +1519,16 @@ mod tests {
                 })
             };
             let h2 = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let built_counts = Arc::clone(&built_counts);
                 let start = Arc::clone(&start);
                 let in_build = Arc::clone(&in_build);
                 let batch = vec![k_b.clone(), k_c.clone()];
                 scope.spawn(move || {
                     start.wait();
-                    cache
-                        .resolve_batch(&batch, |owned| {
+                    flight
+                        .resolve_batch(&catalog, &batch, |owned| {
                             in_build.wait();
                             let mut counts = built_counts.lock().unwrap();
                             for k in owned {
@@ -1624,7 +1542,7 @@ mod tests {
             (h1.join().unwrap(), h2.join().unwrap())
         });
 
-        assert!(Arc::ptr_eq(&res_ab[1], &res_bc[0]));
+        assert!(Arc::ptr_eq(&res_ab[1].0, &res_bc[0].0));
         let counts = built_counts.lock().unwrap();
         assert_eq!(counts.get(&k_a), Some(&1));
         assert_eq!(counts.get(&k_b), Some(&1));
@@ -1633,7 +1551,8 @@ mod tests {
 
     #[test]
     fn stage_cache_propagates_errors_and_recovers_on_retry_and_eviction() {
-        let cache: Arc<StageCache<Key, usize>> = Arc::new(StageCache::new());
+        let catalog: Arc<KernelCatalog<u64, usize>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<usize>> = Arc::new(SingleFlight::new());
         let keys = vec![key('d'), key('e')];
         let sentinel = key('f');
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -1641,11 +1560,12 @@ mod tests {
 
         let outcomes = std::thread::scope(|scope| {
             let leader = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let keys = keys.clone();
                 let in_flight = Arc::clone(&in_flight);
                 scope.spawn(move || {
-                    cache.resolve_batch(&keys, |owned| {
+                    flight.resolve_batch(&catalog, &keys, |owned| {
                         assert_eq!(owned, keys.as_slice());
                         let _ = entered_tx.send(());
                         in_flight.wait();
@@ -1655,13 +1575,14 @@ mod tests {
             };
             entered_rx.recv().unwrap();
             let follower = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let mut batch = keys.clone();
                 batch.push(sentinel.clone());
                 let sentinel = sentinel.clone();
                 let in_flight = Arc::clone(&in_flight);
                 scope.spawn(move || {
-                    cache.resolve_batch(&batch, |owned| {
+                    flight.resolve_batch(&catalog, &batch, |owned| {
                         // Confirms `keys` are observed as `InFlight` by the follower before the
                         // leader fails, so the error is propagated via the shared `FlightSlot`.
                         assert_eq!(owned, std::slice::from_ref(&sentinel));
@@ -1676,37 +1597,36 @@ mod tests {
 
         // Retry after failure must succeed without stale in-flight entries blocking it.
         let calls = AtomicUsize::new(0);
-        let first = cache
-            .resolve_batch(&keys, |owned| {
+        let first = flight
+            .resolve_batch(&catalog, &keys, |owned| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok((0..owned.len()).collect())
             })
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Second request hits Ready cache; once caller drops `keys[0]` handles, `evict_unused`
-        // drops only `keys[0]` and leaves held `keys[1]` cached.
-        let second = cache
-            .resolve_batch(&keys, |_| panic!("should hit cache"))
+        // Second request hits the catalog; once caller drops `keys[0]` handles, pruning removes
+        // only `keys[0]` and leaves held `keys[1]` cached.
+        let second = flight
+            .resolve_batch(&catalog, &keys, |_| panic!("should hit catalog"))
             .unwrap();
-        assert!(Arc::ptr_eq(&first[0], &second[0]));
-        assert!(Arc::ptr_eq(&first[1], &second[1]));
-        let keep_second = Arc::clone(&first[1]);
+        assert!(Arc::ptr_eq(&first[0].0, &second[0].0));
+        assert!(Arc::ptr_eq(&first[1].0, &second[1].0));
+        let keep_second = first[1].clone();
         drop(first);
         drop(second);
 
-        let evicted = cache.evict_unused(&[keys[0].clone()]);
-        assert_eq!(evicted, vec![keys[0].clone()]);
-        let third = cache
-            .resolve_batch(&keys, |owned| {
+        assert_eq!(catalog.prune_unpinned(std::slice::from_ref(&keys[0])), 1);
+        let third = flight
+            .resolve_batch(&catalog, &keys, |owned| {
                 assert_eq!(owned, std::slice::from_ref(&keys[0]));
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(vec![42])
             })
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(*third[0], 42);
-        assert!(Arc::ptr_eq(&keep_second, &third[1]));
+        assert_eq!(*third[0].0, 42);
+        assert!(Arc::ptr_eq(&keep_second.0, &third[1].0));
     }
 
     #[test]
@@ -1749,28 +1669,27 @@ mod tests {
 
     #[test]
     fn stage_cache_evict_unused_preserves_held_entries_and_bounds_cache() {
-        let cache: StageCache<Key, usize> = StageCache::new();
+        let catalog: KernelCatalog<u64, usize> = KernelCatalog::new();
+        let flight: SingleFlight<usize> = SingleFlight::new();
         let k1 = key('1');
         let k2 = key('2');
         let k3 = key('3');
 
-        let held = cache
-            .resolve_batch(&[k1.clone(), k2.clone()], |owned| {
+        let held = flight
+            .resolve_batch(&catalog, &[k1.clone(), k2.clone()], |owned| {
                 Ok((0..owned.len()).collect())
             })
             .unwrap();
-        // Hold an external Arc to k1 (strong_count == 2), drop k2 (strong_count == 1).
-        let keep_k1 = Arc::clone(&held[0]);
+        // Hold external staged Arc + handle to k1, drop k2 completely.
+        let keep_k1 = held[0].clone();
         drop(held);
 
-        let evicted = cache.evict_unused(&[k1.clone(), k2.clone(), k3.clone()]);
-        assert_eq!(evicted, vec![k2.clone(), k3.clone()]);
-        assert_eq!(cache.len(), 1);
+        assert_eq!(catalog.prune_unpinned(&[k1.clone(), k2, k3]), 1);
+        assert_eq!(catalog.entry_count(), 1);
         drop(keep_k1);
 
-        let evicted = cache.evict_unused(std::slice::from_ref(&k1));
-        assert_eq!(evicted, vec![k1]);
-        assert_eq!(cache.len(), 0);
+        assert_eq!(catalog.prune_unpinned(std::slice::from_ref(&k1)), 1);
+        assert_eq!(catalog.entry_count(), 0);
     }
 
     /// Concurrent co-resident epochs racing to initialize the process compiler (e.g., DP2 startup
@@ -1811,11 +1730,12 @@ mod tests {
         }
     }
 
-    /// Cancelling a waiting sibling epoch wakes it immediately out of `StageCache` without
+    /// Cancelling a waiting sibling epoch wakes it immediately out of `SingleFlight` without
     /// disturbing the healthy owner currently compiling the shared key.
     #[test]
     fn stage_cache_waiter_unblocks_immediately_on_own_cancel_without_failing_owner() {
-        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let catalog: Arc<KernelCatalog<u64, String>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<String>> = Arc::new(SingleFlight::new());
         let shared = vec![key('a')];
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -1823,10 +1743,11 @@ mod tests {
 
         std::thread::scope(|scope| {
             let owner = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let shared = shared.clone();
                 scope.spawn(move || {
-                    cache.resolve_batch_cancellable(&shared, None, |owned| {
+                    flight.resolve_batch_cancellable(&catalog, &shared, None, |owned| {
                         let _ = entered_tx.send(());
                         finish_rx.recv().unwrap();
                         Ok(owned.iter().map(|k| format!("ok:{k}")).collect())
@@ -1836,11 +1757,12 @@ mod tests {
             entered_rx.recv().unwrap();
 
             let waiter = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let shared = shared.clone();
                 let cancel = Arc::clone(&waiter_cancel);
                 scope.spawn(move || {
-                    cache.resolve_batch_cancellable(&shared, Some(&cancel), |_| {
+                    flight.resolve_batch_cancellable(&catalog, &shared, Some(&cancel), |_| {
                         panic!("waiter must coalesce onto owner's in-flight slot")
                     })
                 })
@@ -1871,10 +1793,11 @@ mod tests {
 
     /// If the owning epoch compiling a shared key is cancelled, healthy sibling epochs waiting on
     /// that key must NOT inherit the cancellation error — they must seamlessly reclaim and compile
-    /// the key themselves.
+    /// the key themselves without losing the key's catalog entry.
     #[test]
     fn stage_cache_owner_cancel_lets_healthy_sibling_reclaim_and_succeed() {
-        let cache: Arc<StageCache<Key, String>> = Arc::new(StageCache::new());
+        let catalog: Arc<KernelCatalog<u64, String>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<String>> = Arc::new(SingleFlight::new());
         let shared = vec![key('b')];
         let sentinel = vec![key('c')];
         let owner_cancel = Arc::new(super::CancelSignal::new().unwrap());
@@ -1884,11 +1807,12 @@ mod tests {
 
         std::thread::scope(|scope| {
             let owner = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let shared = shared.clone();
                 let cancel = Arc::clone(&owner_cancel);
                 scope.spawn(move || {
-                    cache.resolve_batch_cancellable(&shared, Some(&cancel), |_| {
+                    flight.resolve_batch_cancellable(&catalog, &shared, Some(&cancel), |_| {
                         let _ = owner_entered_tx.send(());
                         sibling_queued_rx.recv().unwrap();
                         cancel.trigger();
@@ -1899,11 +1823,12 @@ mod tests {
             owner_entered_rx.recv().unwrap();
 
             let sibling = {
-                let cache = Arc::clone(&cache);
+                let catalog = Arc::clone(&catalog);
+                let flight = Arc::clone(&flight);
                 let batch = vec![shared[0].clone(), sentinel[0].clone()];
                 let sibling_builds = Arc::clone(&sibling_builds);
                 scope.spawn(move || {
-                    cache.resolve_batch_cancellable(&batch, None, |owned| {
+                    flight.resolve_batch_cancellable(&catalog, &batch, None, |owned| {
                         let pass = sibling_builds.fetch_add(1, Ordering::SeqCst);
                         if pass == 0 {
                             // Pass 0 owns only `sentinel`; `shared[0]` is InFlight under `owner`.
@@ -1933,9 +1858,121 @@ mod tests {
                 .unwrap()
                 .expect("healthy sibling must reclaim cancelled key and succeed");
             assert_eq!(sibling_out.len(), 2);
-            assert!(sibling_out[0].starts_with("reclaimed:"));
+            assert!(sibling_out[0].0.starts_with("reclaimed:"));
             assert_eq!(sibling_builds.load(Ordering::SeqCst), 2);
         });
+    }
+
+    /// Concurrent pressure reclamation on a sibling slot must never drop staged artifacts or
+    /// catalog pins while another slot stages and installs images through `SingleFlight` and
+    /// `KernelCatalog`, and once all slots finish, a final pressure reclaim drains to zero.
+    #[test]
+    fn single_flight_and_catalog_prevent_eviction_during_concurrent_compile_and_reclaim() {
+        let catalog: Arc<KernelCatalog<u64, String>> = Arc::new(KernelCatalog::new());
+        let flight: Arc<SingleFlight<String>> = Arc::new(SingleFlight::new());
+        let keys: Vec<Key> = (1..=16).map(key_index).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+
+        std::thread::scope(|scope| {
+            let evictor = {
+                let catalog = Arc::clone(&catalog);
+                let keys = keys.clone();
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || {
+                    let mut round = 0_u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let k = &keys[(round as usize) % keys.len()];
+                        catalog.install_images(dev1, &[(k.clone(), Arc::new(round))]);
+                        let _ = catalog.reclaim_unused(true, None);
+                        round = round.wrapping_add(1);
+                    }
+                })
+            };
+
+            let workers: Vec<_> = (0..3_usize)
+                .map(|worker| {
+                    let catalog = Arc::clone(&catalog);
+                    let flight = Arc::clone(&flight);
+                    let keys = keys.clone();
+                    scope.spawn(move || {
+                        for iter in 0..48_usize {
+                            let start = (worker * 5 + iter) % keys.len();
+                            let batch = [
+                                keys[start].clone(),
+                                keys[(start + 1) % keys.len()].clone(),
+                            ];
+                            let profile_pins: Vec<_> = batch
+                                .iter()
+                                .map(|k| {
+                                    catalog.remember_request(
+                                        k,
+                                        builder::Request {
+                                            key: k.clone(),
+                                            source: hlse::compute::Source::Triton {
+                                                module: "m".to_owned(),
+                                                kernel: "k".to_owned(),
+                                                files: vec![builder::File {
+                                                    path: "m.py".to_owned(),
+                                                    text: format!("body-{worker}-{iter}"),
+                                                }],
+                                            },
+                                            constants: Vec::new(),
+                                        },
+                                    )
+                                })
+                                .collect();
+                            let set: BTreeSet<Key> = batch.iter().cloned().collect();
+                            let ops::compute::ImageLookup { cached, missing } =
+                                catalog.lookup_images(dev0, &set);
+                            // Drop profile pins early so only `lookup_images` / `SingleFlight`
+                            // pins protect the compile requests during concurrent reclamation.
+                            drop(profile_pins);
+                            if !missing.is_empty() {
+                                let missing_keys: Vec<Key> =
+                                    missing.iter().map(|(k, _)| k.clone()).collect();
+                                let staged = flight
+                                    .resolve_batch_cancellable(
+                                        &catalog,
+                                        &missing_keys,
+                                        None,
+                                        |owned| {
+                                            for k in owned {
+                                                assert!(
+                                                    catalog.request(k).is_some(),
+                                                    "concurrent reclaim dropped compile request for {k}"
+                                                );
+                                            }
+                                            Ok(owned.iter().map(|k| format!("ok:{k}")).collect())
+                                        },
+                                    )
+                                    .unwrap();
+                                assert_eq!(staged.len(), missing_keys.len());
+                                let loaded: Vec<(Key, Arc<u64>)> = missing_keys
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, k)| (k.clone(), Arc::new((iter + i) as u64)))
+                                    .collect();
+                                catalog.install_images(dev0, &loaded);
+                                drop(staged);
+                            }
+                            drop((cached, missing));
+                        }
+                    })
+                })
+                .collect();
+
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            evictor.join().unwrap();
+        });
+
+        let _ = catalog.reclaim_unused(true, None);
+        assert_eq!(catalog.cached_image_count(), 0);
+        assert_eq!(catalog.entry_count(), 0);
     }
 
     #[test]

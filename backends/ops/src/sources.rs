@@ -12,11 +12,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use builder::{Build, Key, Kind};
 use hlse::compute::{Constant, File as KernelFile, Source};
+use platform::DeviceId;
 
+use crate::dispatch::StagedModule;
 use crate::kernel::Image;
 use crate::{Error, Result};
 
@@ -208,85 +211,476 @@ pub(crate) type NamedCall = (
     Vec<Constant<String>>,
 );
 
-/// Single process-wide registry of remembered compile requests and named-source metadata.
-///
-/// Keeping both maps under one mutex prevents concurrent `remember_once` and `forget_requests`
-/// calls from leaving a key in one map without the other.
-#[derive(Default)]
-struct Remembered {
-    requests: HashMap<Key, builder::Request>,
-    named: HashMap<Key, NamedCall>,
+/// Verified host-side artifact for one compiled module key: its cache directory and staged
+/// payload ready to load onto any GPU context in this process.
+pub type StagedArtifact = (PathBuf, Arc<StagedModule>);
+
+/// Result of looking up a batch of keys on one device inside [`KernelCatalog::lookup_images`].
+pub struct ImageLookup<I = Image> {
+    /// Keys already loaded on the device, each pinned by its [`KernelHandle`].
+    pub cached: Vec<(Key, Arc<I>, KernelHandle)>,
+    /// Keys not yet loaded on the device, each pinned by its [`KernelHandle`] until loaded.
+    pub missing: Vec<(Key, KernelHandle)>,
 }
 
-/// What every module key this process computed stands for: its compile request and, for named
-/// package sources, the source by name and constants.
-static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
+/// Reference-counted pin keeping a kernel key's catalog entry (its compile request, named-source
+/// metadata, and host-staged artifact) alive across concurrent slot preparation and reclamation.
+///
+/// Dropping a handle only decrements an atomic reference count with zero lock acquisition and zero
+/// CUDA calls during active serving. The catalog reclaims an entry only at explicit reclaim
+/// boundaries once no device holds a loaded image for that key and zero external handles remain.
+#[derive(Clone, Debug)]
+pub struct KernelHandle {
+    pin: Arc<Key>,
+}
 
-/// Records what `key`, the key of a source a package names, stands for: the compile request of
-/// the files' texts, and the source by name with its constants.
-fn remember_named(key: &Key, request: builder::Request, named: NamedCall) {
-    let mut table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
-    table.requests.entry(key.clone()).or_insert(request);
-    table.named.entry(key.clone()).or_insert(named);
+impl KernelHandle {
+    /// The compile key pinned by this handle.
+    pub fn key(&self) -> &Key {
+        &self.pin
+    }
+}
+
+/// One unified reference-counted entry in [`KernelCatalog`] owning every piece of durable state
+/// associated with a single module key.
+struct CatalogEntry<I, S> {
+    /// Shared pin token handed out via [`KernelHandle`]. The entry has external owners whenever
+    /// `Arc::strong_count(&self.pin) > 1`.
+    pin: Arc<Key>,
+    /// Compile request remembered when a profile run or source replacement keyed this module.
+    request: Option<builder::Request>,
+    /// Named package source and compile constants used by [`Generation::replaced`].
+    named: Option<NamedCall>,
+    /// Verified host-side staged artifact shared across all devices in this process.
+    staged: Option<Arc<S>>,
+    /// Loaded per-device images, each paired with its last-used monotonic LRU tick.
+    images: HashMap<DeviceId, (Arc<I>, u64)>,
+}
+
+impl<I, S> CatalogEntry<I, S> {
+    fn new(key: &Key) -> Self {
+        Self {
+            pin: Arc::new(key.clone()),
+            request: None,
+            named: None,
+            staged: None,
+            images: HashMap::new(),
+        }
+    }
+
+    fn handle(&self) -> KernelHandle {
+        KernelHandle {
+            pin: Arc::clone(&self.pin),
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        Arc::strong_count(&self.pin) > 1
+    }
+
+    fn is_reclaimable(&self) -> bool {
+        self.images.is_empty()
+            && !self.is_pinned()
+            && self
+                .staged
+                .as_ref()
+                .is_none_or(|staged| Arc::strong_count(staged) == 1)
+    }
+}
+
+struct CatalogState<I, S> {
+    tick: u64,
+    entries: HashMap<Key, CatalogEntry<I, S>>,
+}
+
+impl<I, S> Default for CatalogState<I, S> {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+/// Single process-wide reference-counted catalog owning every kernel key's compile request,
+/// named-source metadata, host-staged artifact, and per-device loaded images under one mutex.
+///
+/// Unifying every kernel-key table behind one reference-counted entry prevents cross-slot eviction
+/// races: a quiescent boundary may unload an unreferenced device image (`Arc::strong_count == 1`)
+/// to reclaim device memory, while the entry itself (`request`, `named`, `staged`) is reclaimed if
+/// and only if no device holds an image and zero live [`KernelHandle`] or staged-artifact handles
+/// remain.
+pub struct KernelCatalog<I = Image, S = StagedArtifact> {
+    state: Mutex<CatalogState<I, S>>,
+}
+
+impl<I, S> Default for KernelCatalog<I, S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<I, S> KernelCatalog<I, S> {
+    /// Creates an empty kernel catalog.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(CatalogState::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CatalogState<I, S>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn entry_mut<'a>(
+        entries: &'a mut HashMap<Key, CatalogEntry<I, S>>,
+        key: &Key,
+    ) -> &'a mut CatalogEntry<I, S> {
+        entries
+            .entry(key.clone())
+            .or_insert_with(|| CatalogEntry::new(key))
+    }
+
+    /// Derives the unreferenced-image retention budget when device memory is within reservation:
+    /// retains at most one rollback generation's worth of unreferenced images (matching the
+    /// currently referenced active image working set, or `0` when idle or when `exceeded`).
+    fn image_retention_target(entries: &HashMap<Key, CatalogEntry<I, S>>, exceeded: bool) -> usize {
+        if exceeded {
+            return 0;
+        }
+        entries
+            .values()
+            .flat_map(|entry| entry.images.values())
+            .filter(|(image, _)| Arc::strong_count(image) > 1)
+            .count()
+    }
+
+    /// Pins `key` in the catalog, creating an entry if absent, and returns its handle.
+    pub fn pin_key(&self, key: &Key) -> KernelHandle {
+        let mut state = self.lock();
+        Self::entry_mut(&mut state.entries, key).handle()
+    }
+
+    /// Pins every key in `keys` under a single lock acquisition, creating entries if absent.
+    pub fn pin_keys<'a>(&self, keys: impl IntoIterator<Item = &'a Key>) -> Vec<KernelHandle> {
+        let mut state = self.lock();
+        keys.into_iter()
+            .map(|key| Self::entry_mut(&mut state.entries, key).handle())
+            .collect()
+    }
+
+    /// Clones a handle for each key in `keys` that already has a catalog entry, without creating
+    /// stub entries for unknown keys.
+    pub(crate) fn try_pin_batch<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Key>,
+    ) -> Vec<Option<KernelHandle>> {
+        let state = self.lock();
+        keys.into_iter()
+            .map(|key| state.entries.get(key).map(CatalogEntry::handle))
+            .collect()
+    }
+
+    /// Records what `key` stands for (its compile request and named package source/constants) and
+    /// returns a [`KernelHandle`] keeping the entry alive.
+    pub(crate) fn remember_named(
+        &self,
+        key: &Key,
+        request: builder::Request,
+        named: NamedCall,
+    ) -> KernelHandle {
+        let mut state = self.lock();
+        let entry = Self::entry_mut(&mut state.entries, key);
+        entry.request.get_or_insert(request);
+        entry.named.get_or_insert(named);
+        entry.handle()
+    }
+
+    /// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands
+    /// for, unless already remembered, and returns a [`KernelHandle`] keeping the entry alive.
+    pub(crate) fn remember_once(
+        &self,
+        generation: &Generation,
+        key: &Key,
+        source: &Source<String, Vec<KernelFile<String>>>,
+        constants: &[Constant<String>],
+    ) -> Result<KernelHandle> {
+        {
+            let state = self.lock();
+            if let Some(entry) = state.entries.get(key)
+                && entry.named.is_some()
+                && entry.request.is_some()
+            {
+                return Ok(entry.handle());
+            }
+        }
+        let request = generation.named_request(key, source, constants)?;
+        Ok(self.remember_named(key, request, (source.clone(), constants.to_vec())))
+    }
+
+    /// Records `request` for `key` if not already present and returns a [`KernelHandle`] keeping
+    /// the entry alive.
+    pub fn remember_request(&self, key: &Key, request: builder::Request) -> KernelHandle {
+        let mut state = self.lock();
+        let entry = Self::entry_mut(&mut state.entries, key);
+        entry.request.get_or_insert(request);
+        entry.handle()
+    }
+
+    /// Returns the compile request remembered for `key`, if any.
+    pub fn request(&self, key: &Key) -> Option<builder::Request> {
+        self.lock()
+            .entries
+            .get(key)
+            .and_then(|entry| entry.request.clone())
+    }
+
+    /// Returns the named package source and constants remembered for `key`, if any.
+    pub(crate) fn named(&self, key: &Key) -> Option<NamedCall> {
+        self.lock()
+            .entries
+            .get(key)
+            .and_then(|entry| entry.named.clone())
+    }
+
+    /// Looks up cached images on `device` for every key in `keys`, bumping each hit's LRU tick
+    /// and returning pinned cached and missing partitions under one lock acquisition.
+    ///
+    /// Both cached and missing keys receive a [`KernelHandle`] so concurrent reclamation cannot
+    /// drop any key's compile request or staged artifact before loading completes.
+    pub fn lookup_images(&self, device: DeviceId, keys: &BTreeSet<Key>) -> ImageLookup<I> {
+        let mut state = self.lock();
+        let CatalogState { tick, entries } = &mut *state;
+        let mut cached = Vec::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        for key in keys {
+            let entry = Self::entry_mut(entries, key);
+            let pin = entry.handle();
+            if let Some((image, last_used)) = entry.images.get_mut(&device) {
+                *tick = tick.saturating_add(1);
+                *last_used = *tick;
+                cached.push((key.clone(), Arc::clone(image), pin));
+            } else {
+                missing.push((key.clone(), pin));
+            }
+        }
+        ImageLookup { cached, missing }
+    }
+
+    /// Inserts newly loaded device images for `device`, advancing the LRU tick for each entry.
+    pub fn install_images(&self, device: DeviceId, loaded: &[(Key, Arc<I>)]) {
+        if loaded.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for (key, image) in loaded {
+            state.tick = state.tick.saturating_add(1);
+            let tick = state.tick;
+            let entry = Self::entry_mut(&mut state.entries, key);
+            entry.images.insert(device, (Arc::clone(image), tick));
+        }
+    }
+
+    /// Looks up cached host-staged artifacts for `keys` and returns `(staged, handle)` for each
+    /// key under one lock acquisition.
+    pub fn lookup_staged_and_pin(&self, keys: &[Key]) -> Vec<(Option<Arc<S>>, KernelHandle)> {
+        let mut state = self.lock();
+        keys.iter()
+            .map(|key| {
+                let entry = Self::entry_mut(&mut state.entries, key);
+                (entry.staged.as_ref().map(Arc::clone), entry.handle())
+            })
+            .collect()
+    }
+
+    /// Stores verified host-staged artifacts into their catalog entries under one lock.
+    pub fn install_staged(&self, items: &[(Key, Arc<S>)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for (key, staged) in items {
+            let entry = Self::entry_mut(&mut state.entries, key);
+            entry.staged = Some(Arc::clone(staged));
+        }
+    }
+
+    /// Total number of per-device loaded images currently cached across all entries.
+    pub fn cached_image_count(&self) -> usize {
+        self.lock()
+            .entries
+            .values()
+            .map(|entry| entry.images.len())
+            .sum()
+    }
+
+    /// Total number of kernel-key entries currently tracked in the catalog.
+    pub fn entry_count(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    /// Whether any cached device image has no external generation reference
+    /// (`Arc::strong_count == 1`).
+    pub fn holds_unused_images(&self) -> bool {
+        self.lock()
+            .entries
+            .values()
+            .flat_map(|entry| entry.images.values())
+            .any(|(image, _)| Arc::strong_count(image) == 1)
+    }
+
+    /// Number of unreferenced device images exceeding the retention target (`0` when `exceeded`,
+    /// otherwise the currently referenced active working-set size).
+    pub fn excess_unused_images(&self, exceeded: bool) -> usize {
+        let state = self.lock();
+        let kept = Self::image_retention_target(&state.entries, exceeded);
+        let unused = state
+            .entries
+            .values()
+            .flat_map(|entry| entry.images.values())
+            .filter(|(image, _)| Arc::strong_count(image) == 1)
+            .count();
+        unused.saturating_sub(kept)
+    }
+
+    /// Reclaims up to `max_evict` (or all, when `None`) oldest unreferenced device images above
+    /// the retention target, and atomically removes any catalog entry (`request`, `named`,
+    /// `staged`) that holds no device images, no live [`KernelHandle`], and no external holder of
+    /// its staged artifact.
+    ///
+    /// Evicted device images and staged artifacts are dropped outside the catalog lock so CUDA
+    /// driver unloads (`cuLibraryUnload` / `dlclose`) never contend with concurrent lookups.
+    /// Returns the number of device images unloaded.
+    pub fn reclaim_unused(&self, exceeded: bool, max_evict: Option<usize>) -> usize {
+        let (dropped_images, dropped_staged) = {
+            let mut state = self.lock();
+            let max_unused = Self::image_retention_target(&state.entries, exceeded);
+            let mut unused: Vec<(bool, u64, DeviceId, Key)> = Vec::new();
+            for (key, entry) in &state.entries {
+                let pinned = entry.is_pinned();
+                for (&device, (image, last_used)) in &entry.images {
+                    if Arc::strong_count(image) == 1 {
+                        unused.push((pinned, *last_used, device, key.clone()));
+                    }
+                }
+            }
+
+            let mut dropped_images = Vec::new();
+            if unused.len() > max_unused {
+                // Evict unpinned keys before keys actively pinned by another slot, oldest first.
+                unused.sort_by_key(|&(pinned, last_used, _, _)| (pinned, last_used));
+                let mut evict_count = unused.len() - max_unused;
+                if let Some(limit) = max_evict {
+                    evict_count = evict_count.min(limit);
+                }
+                dropped_images.reserve(evict_count);
+                for (_, _, device, key) in unused.into_iter().take(evict_count) {
+                    if let Some(entry) = state.entries.get_mut(&key)
+                        && let Some((image, _)) = entry.images.remove(&device)
+                    {
+                        dropped_images.push(image);
+                    }
+                }
+            }
+
+            let mut dropped_staged = Vec::new();
+            state.entries.retain(|_, entry| {
+                if entry.is_reclaimable() {
+                    if let Some(staged) = entry.staged.take() {
+                        dropped_staged.push(staged);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            (dropped_images, dropped_staged)
+        };
+
+        let unloaded = dropped_images.len();
+        drop(dropped_images);
+        drop(dropped_staged);
+        unloaded
+    }
+
+    /// Reclaims catalog entries for `keys` that hold no device images, no live [`KernelHandle`],
+    /// and no external holder of their staged artifact. Entries that are still pinned or cached on
+    /// any device are preserved. Returns the number of entries removed.
+    pub fn prune_unpinned(&self, keys: &[Key]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let mut dropped_staged = Vec::new();
+        let removed = {
+            let mut state = self.lock();
+            let mut removed = 0_usize;
+            for key in keys {
+                let reclaimable = state
+                    .entries
+                    .get(key)
+                    .is_some_and(CatalogEntry::is_reclaimable);
+                if reclaimable && let Some(mut entry) = state.entries.remove(key) {
+                    if let Some(staged) = entry.staged.take() {
+                        dropped_staged.push(staged);
+                    }
+                    removed += 1;
+                }
+            }
+            removed
+        };
+        drop(dropped_staged);
+        removed
+    }
+}
+
+/// Process-wide unified kernel catalog owning compile requests, named-source metadata, staged
+/// artifacts, and loaded device images under one reference-counted table.
+static CATALOG: LazyLock<KernelCatalog> = LazyLock::new(KernelCatalog::new);
+
+/// Returns the process-wide unified [`KernelCatalog`].
+pub fn catalog() -> &'static KernelCatalog {
+    &CATALOG
+}
+
+/// Pins every key in `keys` inside the process-wide [`KernelCatalog`].
+pub fn pin_keys<'a>(keys: impl IntoIterator<Item = &'a Key>) -> Vec<KernelHandle> {
+    CATALOG.pin_keys(keys)
+}
+
+/// Pins every existing catalog entry named by a launch table entry
+/// (`"<path> <identity> <key>..."`), without creating entries for synthetic/unknown keys.
+pub(crate) fn pin_launch_entry(entry: &str) -> Vec<KernelHandle> {
+    let keys: Vec<Key> = entry
+        .split(' ')
+        .skip(2)
+        .filter_map(|word| Key::parse(word).ok())
+        .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    CATALOG
+        .try_pin_batch(keys.iter())
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands for,
-/// unless it is remembered: a key [`forget_requests`] dropped is remembered again by the next call
-/// that reaches it.
+/// returning a [`KernelHandle`] keeping its catalog entry alive.
 pub(crate) fn remember_once(
     generation: &Generation,
     key: &Key,
     source: &Source<String, Vec<KernelFile<String>>>,
     constants: &[Constant<String>],
-) -> Result<()> {
-    let already_present = {
-        let table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
-        table.named.contains_key(key) && table.requests.contains_key(key)
-    };
-    if !already_present {
-        let request = generation.named_request(key, source, constants)?;
-        remember_named(key, request, (source.clone(), constants.to_vec()));
-    }
-    Ok(())
-}
-
-/// The source by name and the constants `key` was computed from, for a key of a source a
-/// package names; `None` for any other key.
-fn named(key: &Key) -> Option<NamedCall> {
-    REMEMBERED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .named
-        .get(key)
-        .cloned()
+) -> Result<KernelHandle> {
+    CATALOG.remember_once(generation, key, source, constants)
 }
 
 /// What `key` stands for: the source and constants a `module` call of this process computed it
-/// from, or `None` for a key no call of this process computed.
+/// from, or `None` for a key no live entry of this process remembers.
 pub fn request(key: &Key) -> Option<builder::Request> {
-    REMEMBERED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .requests
-        .get(key)
-        .cloned()
-}
-
-/// Drops remembered compile requests for `keys` whose loaded images have been evicted from
-/// every device cache. A future profile run reaching any of these keys re-records its request.
-pub(crate) fn forget_requests(keys: &[Key]) -> usize {
-    if keys.is_empty() {
-        return 0;
-    }
-    let mut table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut removed = 0_usize;
-    for key in keys {
-        table.named.remove(key);
-        if table.requests.remove(key).is_some() {
-            removed += 1;
-        }
-    }
-    removed
+    CATALOG.request(key)
 }
 
 type ScopeSnapshot = (Option<Arc<Build>>, Option<Arc<Sources>>);
@@ -417,6 +811,7 @@ impl SourceScope {
         Generation {
             number,
             modules: HashMap::new(),
+            replaced_pins: Mutex::default(),
             build,
             sources,
             message_keys: MessageKeys::default(),
@@ -492,8 +887,12 @@ pub fn current_scope() -> Option<SourceScope> {
 /// it to the runner at a step boundary.
 pub struct Generation {
     number: u64,
-    /// The modules this generation loaded, by key ([`crate::compute::module_named`]).
-    modules: HashMap<Key, Arc<Image>>,
+    /// The modules this generation loaded, by key ([`crate::compute::module_named`]), each paired
+    /// with its catalog pin when present in the process catalog.
+    modules: HashMap<Key, (Arc<Image>, Option<KernelHandle>)>,
+    /// Catalog pins for replacement keys computed by [`Self::replaced`] under this generation's
+    /// sources, keeping their compile requests alive across compilation and staging.
+    replaced_pins: Mutex<HashMap<Key, KernelHandle>>,
     /// What a module's key is computed against: the toolchain and the device this generation's
     /// modules are compiled for.
     build: Option<Arc<Build>>,
@@ -532,6 +931,7 @@ impl Generation {
             None => Self {
                 number,
                 modules: HashMap::new(),
+                replaced_pins: Mutex::default(),
                 build: None,
                 sources: Arc::new(Sources::default()),
                 message_keys: MessageKeys::default(),
@@ -564,7 +964,17 @@ impl Generation {
     /// This generation with `modules` loaded beside the ones it holds, by key.
     #[must_use]
     pub fn with_modules(mut self, modules: impl IntoIterator<Item = (Key, Arc<Image>)>) -> Self {
-        self.modules.extend(modules);
+        let pairs: Vec<(Key, Arc<Image>)> = modules.into_iter().collect();
+        let pins = CATALOG.try_pin_batch(pairs.iter().map(|(key, _)| key));
+        let mut replaced = self
+            .replaced_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for ((key, image), pin) in pairs.into_iter().zip(pins) {
+            replaced.remove(&key);
+            self.modules.insert(key, (image, pin));
+        }
+        drop(replaced);
         self
     }
 
@@ -573,9 +983,15 @@ impl Generation {
     /// module is not kept loaded by every later generation.
     #[must_use]
     pub fn without_modules<'k>(mut self, keys: impl IntoIterator<Item = &'k Key>) -> Self {
+        let mut replaced = self
+            .replaced_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for key in keys {
             self.modules.remove(key);
+            replaced.remove(key);
         }
+        drop(replaced);
         self
     }
 
@@ -655,15 +1071,26 @@ impl Generation {
         keys: impl IntoIterator<Item = &'k Key>,
     ) -> Result<BTreeMap<Key, Key>> {
         let mut replaced = BTreeMap::new();
+        let mut new_pins = Vec::new();
         for key in keys {
-            let Some((source, constants)) = named(key) else {
+            let Some((source, constants)) = CATALOG.named(key) else {
                 continue;
             };
             let next = self.named_key(&source, &constants)?;
             if next != *key {
                 let request = self.named_request(&next, &source, &constants)?;
-                remember_named(&next, request, (source, constants));
+                let handle = CATALOG.remember_named(&next, request, (source, constants));
+                new_pins.push((next.clone(), handle));
                 replaced.insert(key.clone(), next);
+            }
+        }
+        if !new_pins.is_empty() {
+            let mut pins = self
+                .replaced_pins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (key, handle) in new_pins {
+                pins.insert(key, handle);
             }
         }
         Ok(replaced)
@@ -671,7 +1098,7 @@ impl Generation {
 
     /// The module of `key` this generation loaded.
     pub fn module(&self, key: &Key) -> Option<Arc<Image>> {
-        self.modules.get(key).cloned()
+        self.modules.get(key).map(|(image, _)| Arc::clone(image))
     }
 
     /// The keys of every module this generation loaded.
@@ -708,7 +1135,7 @@ impl Generation {
         key.split(' ')
             .skip(2)
             .filter_map(|word| Key::parse(word).ok())
-            .filter_map(|key| self.modules.get(&key).cloned())
+            .filter_map(|key| self.modules.get(&key).map(|(image, _)| Arc::clone(image)))
             .collect()
     }
 
@@ -725,6 +1152,7 @@ impl Generation {
         Generation {
             number,
             modules: self.modules.clone(),
+            replaced_pins: Mutex::default(),
             build: self.build.clone(),
             sources: Arc::clone(&self.sources),
             message_keys: MessageKeys::default(),
@@ -898,29 +1326,47 @@ mod generation_tests {
             let by_source = crate::compute::module_named(&named, &constants).unwrap();
             assert_eq!(first.key(), again.key());
             assert_eq!(first.key(), by_source.key());
-            first.key().clone()
+            first
         };
-        let served = keyed(&serving);
+        let served_module = keyed(&serving);
+        let served = served_module.key().clone();
 
         let edited = Arc::new(serving.next(2).with_sources(Arc::new(Sources::of([(
             "kernels",
             "c.py",
             "three, edited",
         )]))));
-        let replaced = keyed(&edited);
+        let replaced_module = keyed(&edited);
+        let replaced = replaced_module.key().clone();
         assert_ne!(replaced, served);
         assert_eq!(
             crate::compute::request(&replaced).unwrap().source.files()[0].text,
             "three, edited"
         );
 
-        crate::compute::Module::forget_requests(std::slice::from_ref(&served));
+        // While a handle (`Module`) is live, pruning must preserve the entry.
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&served)),
+            0
+        );
+        assert!(crate::compute::request(&served).is_some());
+
+        // Dropping the last handle allows atomic reclamation; the next call remembers it again.
+        drop(served_module);
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&served)),
+            1
+        );
         assert!(crate::compute::request(&served).is_none());
-        assert_eq!(keyed(&serving), served);
+        let rekeyed = keyed(&serving);
+        assert_eq!(rekeyed.key(), &served);
         assert_eq!(
             crate::compute::request(&served).unwrap().source.files()[0].text,
             "three"
         );
+        drop(rekeyed);
+        drop(replaced_module);
+        let _ = crate::compute::catalog().prune_unpinned(&[served, replaced]);
     }
 
     /// A message that does not decode is refused with what its decoding refuses.
@@ -1129,5 +1575,203 @@ mod generation_tests {
         );
         drop(g_inner);
         assert!(current_scope().is_none());
+    }
+
+    fn test_request(key: &builder::Key, text: &str) -> builder::Request {
+        builder::Request {
+            key: key.clone(),
+            source: Source::Triton {
+                module: "m".to_owned(),
+                kernel: "k".to_owned(),
+                files: vec![builder::File {
+                    path: "m.py".to_owned(),
+                    text: text.to_owned(),
+                }],
+            },
+            constants: Vec::new(),
+        }
+    }
+
+    fn test_named(file: &str) -> super::NamedCall {
+        (
+            Source::Triton {
+                module: "m".to_owned(),
+                kernel: "k".to_owned(),
+                files: vec![KernelFile {
+                    path: "m.py".to_owned(),
+                    package: "kernels".to_owned(),
+                    file: file.to_owned(),
+                }],
+            },
+            Vec::new(),
+        )
+    }
+
+    fn test_key(index: usize) -> builder::Key {
+        builder::Key::parse(&format!("{index:064x}")).unwrap()
+    }
+
+    /// Under device-memory pressure (`exceeded = true`), reclaiming an unreferenced GPU image
+    /// unloads the image to free VRAM while keeping the key's catalog entry (`request`, `named`,
+    /// `staged`) intact whenever another slot holds a [`KernelHandle`]. Once the last handle drops,
+    /// reclamation removes the entire entry atomically.
+    #[test]
+    fn catalog_preserves_pinned_request_across_image_eviction_and_reclaims_when_unpinned() {
+        let catalog = super::KernelCatalog::<u64, String>::new();
+        let dev0 = platform::DeviceId(0);
+        let key = test_key(1);
+
+        // Slot A remembers the key and holds its handle (as a `LaunchRecord` or `Module` does).
+        let slot_a_handle =
+            catalog.remember_named(&key, test_request(&key, "v1"), test_named("a.py"));
+        let staged = Arc::new("staged-cubin".to_owned());
+        catalog.install_staged(&[(key.clone(), Arc::clone(&staged))]);
+        drop(staged);
+
+        // Slot B loads the image on dev0, then retires its generation (image strong_count == 1).
+        catalog.install_images(dev0, &[(key.clone(), Arc::new(42))]);
+        assert_eq!(catalog.cached_image_count(), 1);
+        assert!(catalog.holds_unused_images());
+
+        // Pressure reclaim unloads the unreferenced GPU image, but MUST keep `request`, `named`,
+        // and `staged` alive because `slot_a_handle` is still held.
+        assert_eq!(catalog.reclaim_unused(true, None), 1);
+        assert_eq!(catalog.cached_image_count(), 0);
+        assert_eq!(catalog.entry_count(), 1);
+        assert_eq!(catalog.request(&key).unwrap().source.files()[0].text, "v1");
+        assert!(catalog.named(&key).is_some());
+        let (found_staged, lookup_handle) = catalog
+            .lookup_staged_and_pin(std::slice::from_ref(&key))
+            .pop()
+            .unwrap();
+        assert_eq!(
+            found_staged.as_deref().map(String::as_str),
+            Some("staged-cubin")
+        );
+        drop(found_staged);
+
+        // Dropping Slot A's handle while `lookup_handle` remains still protects the entry.
+        drop(slot_a_handle);
+        assert_eq!(catalog.reclaim_unused(true, None), 0);
+        assert!(catalog.request(&key).is_some());
+
+        // Dropping the last handle allows atomic reclamation of the entire entry.
+        drop(lookup_handle);
+        assert_eq!(catalog.reclaim_unused(false, None), 0);
+        assert_eq!(catalog.entry_count(), 0);
+        assert!(catalog.request(&key).is_none());
+        assert!(catalog.named(&key).is_none());
+    }
+
+    /// Interleaved prepare-vs-reclaim sequence on a single catalog: even when a sibling slot
+    /// repeatedly installs unreferenced images and runs pressure reclamation between `remember`
+    /// and `lookup_images` -> `request`, pinned entries retain their compile requests until every
+    /// handle drops.
+    #[test]
+    fn catalog_interleaved_reclaim_never_evicts_request_while_pinned() {
+        let catalog = super::KernelCatalog::<u64, String>::new();
+        let dev0 = platform::DeviceId(0);
+        let dev1 = platform::DeviceId(1);
+        let mut active_dev0 = Vec::new();
+        for index in 1..=16_usize {
+            let key = test_key(index);
+            let text = format!("kernel-{index}");
+            let profile_handle =
+                catalog.remember_named(&key, test_request(&key, &text), test_named("race.py"));
+            // Sibling slot loads and immediately reclaims under pressure on dev1.
+            catalog.install_images(dev1, &[(key.clone(), Arc::new(index as u64))]);
+            assert_eq!(catalog.reclaim_unused(true, None), 1);
+
+            let lookup =
+                catalog.lookup_images(dev0, &std::collections::BTreeSet::from([key.clone()]));
+            drop(profile_handle);
+            // Pressure reclaim after profile handle drops must still preserve `request` because
+            // `lookup.missing` carries a `KernelHandle`.
+            assert_eq!(catalog.reclaim_unused(true, None), 0);
+            assert_eq!(catalog.request(&key).unwrap().source.files()[0].text, text);
+            let active = Arc::new(index as u64);
+            catalog.install_images(dev0, &[(key.clone(), Arc::clone(&active))]);
+            active_dev0.push(active);
+            drop(lookup);
+        }
+        drop(active_dev0);
+        assert_eq!(catalog.reclaim_unused(true, None), 16);
+        assert_eq!(catalog.cached_image_count(), 0);
+        assert_eq!(catalog.entry_count(), 0);
+    }
+
+    /// A recorded [`crate::LaunchRecord`] and its [`crate::LaunchRecord::key_only`] copy keep
+    /// their module keys pinned in the global catalog until dropped, and [`Generation::replaced`]
+    /// keeps newly computed replacement keys pinned while the successor generation lives.
+    #[test]
+    fn launch_record_and_generation_replaced_pin_compile_requests_until_dropped() {
+        let build = Arc::new(builder::Build::new(
+            "pin-test-tc",
+            "sm_100a",
+            "NVIDIA GB200",
+        ));
+        let serving = Arc::new(
+            Generation::new(1)
+                .with_build(Arc::clone(&build))
+                .with_sources(Arc::new(Sources::of([(
+                    "pin_pkg",
+                    "pin_kernel.py",
+                    "v1_body",
+                )]))),
+        );
+        let source = Source::Triton {
+            module: "pin_mod".to_owned(),
+            kernel: "pin_k".to_owned(),
+            files: vec![KernelFile {
+                path: "pin_kernel.py".to_owned(),
+                package: "pin_pkg".to_owned(),
+                file: "pin_kernel.py".to_owned(),
+            }],
+        };
+
+        let context = crate::Context::meta(None);
+        context.set_kernels(Arc::clone(&serving));
+        context.record_launches();
+        let key_v1 = {
+            let _guard = context.enter();
+            let module = crate::compute::module_named(&source, &[]).unwrap();
+            module.key().clone()
+        };
+        let launches = context.take_launches();
+        assert_eq!(launches.len(), 1);
+        let key_only = launches[0].key_only();
+        drop(launches);
+
+        // `Module` has dropped, yet `key_only` (`LaunchRecord`) still pins `key_v1`.
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&key_v1)),
+            0
+        );
+        assert!(crate::compute::request(&key_v1).is_some());
+
+        // `next.replaced` pins the newly computed `key_v2` for the lifetime of `next`.
+        let next = serving.next(2).with_sources(Arc::new(Sources::of([(
+            "pin_pkg",
+            "pin_kernel.py",
+            "v2_body",
+        )])));
+        let replaced = next.replaced(std::slice::from_ref(&key_v1)).unwrap();
+        let key_v2 = replaced[&key_v1].clone();
+        assert_ne!(key_v1, key_v2);
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(std::slice::from_ref(&key_v2)),
+            0
+        );
+        assert!(crate::compute::request(&key_v2).is_some());
+
+        // Dropping `key_only` and `next` releases both pins so pruning reclaims both cleanly.
+        drop(key_only);
+        drop(next);
+        assert_eq!(
+            crate::compute::catalog().prune_unpinned(&[key_v1.clone(), key_v2.clone()]),
+            2
+        );
+        assert!(crate::compute::request(&key_v1).is_none());
+        assert!(crate::compute::request(&key_v2).is_none());
     }
 }
