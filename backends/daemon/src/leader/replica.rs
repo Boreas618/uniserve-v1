@@ -30,6 +30,7 @@ use crate::engine::client::{
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
 use crate::epoch::Epochs;
+use crate::node::switchover::ReplicaSnapshot;
 use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
@@ -78,29 +79,6 @@ pub(crate) struct Standby {
     /// The packages this standby's engines serve with, the built-in packages and the
     /// deployment's.
     program: Program,
-}
-
-/// A replica's engine state captured for a checkpoint or switchover (`Leader::engine_snapshot`).
-/// `client` is `None` (`engine == 0`) when the replica's engine was lost and closed before exec,
-/// so an exec to a fixed binary can still proceed and recover the replica in place.
-pub(crate) struct EngineSnapshot {
-    pub(crate) client: Option<Arc<EngineClient>>,
-    pub(crate) engine: u64,
-    pub(crate) next_engine: u64,
-    /// Every `(host, engine_id)` process of this replica's world, scheduler node first.
-    pub(crate) processes: Vec<(String, u64)>,
-    pub(crate) served: proto::config::EngineArgs,
-    pub(crate) config: Config,
-    /// New requests wait (`Replica::pause`).
-    pub(crate) paused: bool,
-    /// The engine sleeps, and whether its sleep paused new requests.
-    pub(crate) asleep: bool,
-    pub(crate) sleep_paused: bool,
-    /// The configurations a rollback marked unavailable.
-    pub(crate) unavailable: Vec<proto::admin::Unavailable>,
-    /// The replica's engine was lost, its end proven, after a rollback was decided: the image
-    /// the rollback executes again starts it ([`Replica::relaunch_lost`]).
-    pub(crate) relaunch: bool,
 }
 
 /// What one replica serves, of which the deployment's status is made.
@@ -779,7 +757,7 @@ impl Replica {
         self.epochs.get(served).is_some_and(|record| {
             matches!(
                 record.status,
-                proto::admin::EpochState::Serving | proto::admin::EpochState::Trial
+                core::EpochStatus::Serving | core::EpochStatus::Trial
             )
         })
     }
@@ -1079,7 +1057,7 @@ impl Replica {
                 .flatten()
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut actions = standbys.serve(proto::admin::EpochState::Serving, options, &rooms);
+            let mut actions = standbys.serve(core::EpochStatus::Serving, options, &rooms);
             if actions
                 .iter()
                 .any(|action| matches!(action, Action::Allocate { .. }))
@@ -1089,7 +1067,7 @@ impl Replica {
                         standbys.allocated(host, control.launch_number());
                     }
                 }
-                actions = standbys.serve(proto::admin::EpochState::Serving, options, &rooms);
+                actions = standbys.serve(core::EpochStatus::Serving, options, &rooms);
             }
             let spawns: Vec<(String, u64, Storage)> = actions
                 .into_iter()
@@ -1505,10 +1483,13 @@ impl Replica {
         }
     }
 
-    /// Captures this replica's engine state for a daemon checkpoint or leader switchover. When the
-    /// replica has no serving engine (e.g. closed after repeated crashes), yields `client: None`
-    /// (`engine: 0`) so `hlse serve` can still exec to a fixed binary and recover in place.
-    pub(crate) fn engine_snapshot(&self) -> anyhow::Result<EngineSnapshot> {
+    /// Captures this replica's serializable snapshot and live client for a daemon checkpoint or
+    /// leader switchover. When the replica has no serving engine (e.g. closed after repeated
+    /// crashes), yields `client: None` (`engine: 0`) so `hlse serve` can still exec to a fixed
+    /// binary and recover in place.
+    pub(crate) fn engine_snapshot(
+        &self,
+    ) -> anyhow::Result<(ReplicaSnapshot, Option<Arc<EngineClient>>)> {
         let client = self.hold.client();
         let engine = match &client {
             Some(client) => client
@@ -1528,6 +1509,7 @@ impl Replica {
                 .context("this leader starts no engine of its own")?;
             (served, serving.1.clone())
         };
+        let config = crate::config::printed(&config)?;
         let processes = client
             .as_ref()
             .map(|client| {
@@ -1538,9 +1520,10 @@ impl Replica {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(EngineSnapshot {
+        let snapshot = ReplicaSnapshot {
+            control: None,
+            peer_controls: Vec::new(),
             next_engine: control.next_engine(),
-            client,
             engine,
             processes,
             served,
@@ -1554,7 +1537,8 @@ impl Replica {
                 .map(|updater| updater.unavailable_marks())
                 .unwrap_or_default(),
             relaunch: self.relaunch.load(Ordering::SeqCst),
-        })
+        };
+        Ok((snapshot, client))
     }
 
     /// Holds this image's engine launches for the replica once a rollback is decided: an engine
@@ -2060,7 +2044,7 @@ struct EngineLoss {
 }
 
 /// Publishes the epoch `served` names at the Storage Server of every host of its world, when the
-/// deployment's records state it committed (`EpochState::Serving`). Returns whether it did.
+/// deployment's records state it committed (`CoreEpochStatus::Serving`). Returns whether it did.
 ///
 /// A committed epoch is published on every host its world claimed it on: a first start publishes
 /// it (`Leader::start`) and an update's commit does. A host can still hold it private, claimed
@@ -2084,7 +2068,7 @@ pub(crate) fn publish_committed(
 ) -> anyhow::Result<bool> {
     let committed = epochs
         .get(served.epoch)
-        .is_some_and(|record| matches!(record.status, proto::admin::EpochState::Serving));
+        .is_some_and(|record| matches!(record.status, core::EpochStatus::Serving));
     if !committed {
         return Ok(false);
     }
@@ -2203,7 +2187,8 @@ fn domain_processes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::admin::{EpochState, Failure, FailureKind};
+    use hlse_core::updater::EpochStatus;
+    use proto::admin::{Failure, FailureKind};
     use proto::common::FaultKind;
     use proto::request::StandbyStorage;
 
@@ -2245,7 +2230,7 @@ mod tests {
             ),
         ]);
         let spawned = standbys.serve(
-            EpochState::Serving,
+            EpochStatus::Serving,
             StandbyOptions {
                 enabled: true,
                 storage: StandbyStorage::Auto,

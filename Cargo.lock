@@ -3512,6 +3512,7 @@ dependencies = [
  "anyhow",
  "bitflags",
  "hlse",
+ "hlse-core",
  "prost",
  "prost-build",
  "proto-derive",

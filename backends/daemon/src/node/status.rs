@@ -525,8 +525,9 @@ mod tests {
         let epochs = leader.epochs();
         let engine_config =
             crate::config::engine_config(&crate::test_support::default_config()).unwrap();
-        let record = |status| crate::epoch::EpochRecord {
-            config: engine_config.clone(),
+        let record = |epoch, status| proto::admin::EpochStatus {
+            epoch,
+            engine_config: engine_config.clone(),
             previous: None,
             status,
             generation: Some(1),
@@ -550,15 +551,15 @@ mod tests {
             states
         };
 
-        epochs.record(4, record(proto::admin::EpochState::Serving));
+        epochs.record(4, record(4, hlse_core::updater::EpochStatus::Serving));
         sample(&leader, recorder);
         assert_eq!(
             exposed_epochs(recorder),
             [("4".to_owned(), "serving".to_owned(), 1.0)]
         );
 
-        epochs.record(4, record(proto::admin::EpochState::Released));
-        epochs.record(5, record(proto::admin::EpochState::Serving));
+        epochs.record(4, record(4, hlse_core::updater::EpochStatus::Released));
+        epochs.record(5, record(5, hlse_core::updater::EpochStatus::Serving));
         sample(&leader, recorder);
         assert_eq!(
             exposed_epochs(recorder),

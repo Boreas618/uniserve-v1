@@ -8,7 +8,7 @@ mod egress;
 pub(crate) mod responses;
 pub(crate) mod serve;
 pub(crate) mod status;
-mod switchover;
+pub(crate) mod switchover;
 #[cfg(test)]
 mod tests;
 
@@ -32,14 +32,22 @@ pub mod succession {
     /// Fails when `channel` is not the predecessor's, or the deployment fails once this process
     /// serves it.
     pub async fn succeed(channel: OwnedFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let resumed = super::checkpoint::succeed(channel, &shutdown).await?;
+        let resumed = super::checkpoint::succeed(channel, shutdown.clone()).await?;
         // The shell runs the image the serving process runs, so the two speak one build's link.
         tokio::task::spawn_blocking(super::checkpoint::follow_shell)
             .await
             .map_err(|error| anyhow::anyhow!("the shell's follow panicked: {error}"))?;
         match resumed {
             super::checkpoint::ResumedNode::Leader(resumed) => {
-                super::serve::run_resumed(*resumed, shutdown).await
+                let (start, deployment, listener, admin, command) = *resumed;
+                super::serve::run_with_admin(
+                    start,
+                    listener,
+                    admin,
+                    command,
+                    super::serve::First::Serving(Box::new(deployment)),
+                )
+                .await
             }
             super::checkpoint::ResumedNode::Member(resumed) => {
                 Box::pin(super::serve::run_resumed_member(*resumed, shutdown)).await

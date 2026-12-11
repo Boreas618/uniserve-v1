@@ -15,24 +15,23 @@ pub(crate) mod observe;
 pub(crate) mod steer;
 pub(crate) mod update;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hlse_core::Machine as _;
 use hlse_core::updater as core;
-use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
+use proto::admin::{EpochStatus, Failure, Stage, StepTime, Unavailable, UpdateReport};
 use proto::process::{self, report};
 use serde_json::{Value, json};
 
 use crate::epoch::{Epoch, Epochs};
 use crate::package::trace;
-use crate::supervision::processes::{Event, Processes};
+use crate::supervision::processes::{Event, Launch, Processes};
 use observe::{Trial, TrialSample};
 use update::{
-    ActivePayload, Update, active_model_json, command_from_core, epoch_state_to_status,
-    epoch_status_to_state, event_to_core, failure_from_core, failure_to_core, snapshot_to_report,
-    stage_to_phase,
+    ActivePayload, active_model_json, apply_json, command_from_core, event_to_core,
+    failure_from_core, failure_to_core, snapshot_to_report,
 };
 
 /// Why applying a configuration change did not start an update.
@@ -57,13 +56,32 @@ pub(crate) enum UpdateError {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Transition {
     pub(crate) update: u64,
-    /// The phase the update entered, or the one it is in when a target was `lost`.
-    pub(crate) phase: Phase,
+    /// The stage the update entered, or the one it is in when a target was `lost`.
+    pub(crate) phase: Stage,
     /// The update as it stood then.
     pub(crate) report: UpdateReport,
     /// The launch of the update's target engine lost on trial, which starts again in its place
-    /// (`None` for a phase entered).
+    /// (`None` for a stage entered).
     pub(crate) lost: Option<u64>,
+}
+
+/// One ordered request emitted by [`hlse_core::updater::Updater`] for the leader to execute and
+/// report back by consuming its inner completion receipt.
+pub(crate) enum LeaderRequest {
+    /// Start an engine of the previous epoch (rollback) or a lost target again.
+    Relaunch(core::Relaunch),
+    /// Swap the host-side package program on a replica's engine or standby.
+    Program(core::Program),
+    /// Start a replica's engine directly at a recovery epoch.
+    Restart(core::Restart),
+    /// Detach a target whose stop ended without proof once no replica routes to its epoch.
+    Revoke(core::Revoke),
+    /// Hold or release a serving engine's sanitizer, carrying captured `ReplayBuffer` batches
+    /// when `hold.held()` is true.
+    HoldSanitizer {
+        hold: core::HoldSanitizer,
+        replay_batches: Vec<u8>,
+    },
 }
 
 /// The digest of what `target` moves a deployment to: its build configuration and the options
@@ -224,24 +242,13 @@ pub(crate) struct Updater {
     module_keys: Arc<ModuleKeysWriter>,
     origin: Instant,
     state: Mutex<State>,
-    phase: tokio::sync::watch::Sender<Option<(u64, Phase)>>,
+    phase: tokio::sync::watch::Sender<Option<(u64, Stage)>>,
     quiescent: tokio::sync::watch::Sender<bool>,
     transitions: tokio::sync::mpsc::UnboundedSender<Transition>,
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
-    /// Woken whenever the machine asks the leader to start an engine of the previous epoch
-    /// again ([`Self::relaunches`]).
-    relaunch: tokio::sync::Notify,
-    /// Woken whenever the machine asks a replica's engine to take a program
-    /// ([`Self::programs`]).
-    program: tokio::sync::Notify,
-    /// Woken whenever a recovery asks the leader to start a replica's engine again
-    /// ([`Self::restarts`]).
-    restart: tokio::sync::Notify,
-    /// Woken whenever a rollback asks the leader to revoke a target ([`Self::revocations`]).
-    revocation: tokio::sync::Notify,
-    /// Woken whenever an epoch update asks a serving world to hold or release its sanitizer
-    /// ([`Self::hold_sanitizers`]).
-    hold_sanitizer: tokio::sync::Notify,
+    /// Monotonic counter bumped whenever the machine appends a [`LeaderRequest`] to the single
+    /// ordered leader request queue (`State::requests`).
+    requests: tokio::sync::watch::Sender<u64>,
     /// Optional observation recorder used to mark stale package/probe gauges (such as
     /// `prefill_groups`) when a program/generation/epoch switch replaces the active schedule.
     recorder: Option<crate::observation::record::Recorder>,
@@ -255,26 +262,16 @@ struct State {
     trial: Option<Trial>,
     transfers: Option<Arc<Mutex<StepTime>>>,
     last: Option<UpdateReport>,
-    /// Failure recorded for each ended update by update number, so async followers observing
-    /// rollback/abandonment after a subsequent update starts still read the exact cause.
-    ended_failures: BTreeMap<u64, Failure>,
+    /// Final core snapshot and whether trial observation had begun for each ended update, by
+    /// update number, so followers inspecting terminal updates read the state machine's exact
+    /// decisions without duplicating state locally.
+    ended: BTreeMap<u64, (core::UpdateSnapshot, bool)>,
     unavailable: BTreeMap<String, Unavailable>,
     /// The effects whose requests are at the nodes, awaiting their replies.
     awaiting: Vec<effects::Awaiting>,
-    /// The engines of the previous epoch the machine asked to start again, which the leader
-    /// starts and reports.
-    relaunches: Vec<core::Relaunch>,
-    /// The programs the machine asked replicas' engines to take, which the leader has them take
-    /// and reports.
-    programs: Vec<core::Program>,
-    /// The replicas' engines a recovery asked to start, which the leader starts and reports.
-    restarts: Vec<core::Restart>,
-    /// The targets whose stop ended without proof that a rollback asked to revoke, which the
-    /// leader revokes once no replica routes to their epoch, and reports.
-    revocations: Vec<core::Revoke>,
-    /// The serving engines whose sanitizers an epoch update asked to hold or release, which the
-    /// leader executes via `EngineOp::HoldSanitizer` and reports.
-    hold_sanitizers: Vec<core::HoldSanitizer>,
+    /// Single FIFO queue of pending [`LeaderRequest`]s emitted by the core machine in output
+    /// order; consumers filter by request variant via [`Updater::take_requests`].
+    requests: VecDeque<LeaderRequest>,
     /// The version of the engine interface each engine a recovery started agreed on, by launch,
     /// which the engine's row in the process table states once the machine adopts it.
     interfaces: BTreeMap<u64, Option<u32>>,
@@ -292,7 +289,7 @@ struct State {
 /// Notifications accumulated while the machine takes inputs.
 #[derive(Default)]
 struct Driven {
-    entered: Vec<(u64, Phase)>,
+    entered: Vec<(u64, Stage)>,
     ended: Option<(u64, UpdateReport)>,
     /// The targets lost on trial, each by its update and launch.
     lost: Vec<(u64, u64)>,
@@ -300,11 +297,7 @@ struct Driven {
     /// because they did not start again ([`core::Output::TargetServes`]).
     kept: Vec<u64>,
     refused_in_progress: bool,
-    relaunch: bool,
-    program: bool,
-    restart: bool,
-    revocation: bool,
-    hold_sanitizer: bool,
+    requests_added: bool,
     expire_probed_gauges: bool,
 }
 
@@ -339,11 +332,11 @@ impl State {
 
     /// The update in flight while no update is active in the machine: a committed generation
     /// update whose engines still release what it kept.
-    fn releasing(&self) -> Option<(u64, Phase)> {
+    fn releasing(&self) -> Option<(u64, Stage)> {
         self.releasing_commit
             .as_ref()
             .filter(|(_, engines)| !engines.is_empty())
-            .map(|(update, _)| (*update, Phase::Committed))
+            .map(|(update, _)| (*update, Stage::Committed))
     }
 
     /// Whether no update, effect, retention, continuation, or post-commit release is in flight.
@@ -360,7 +353,7 @@ impl State {
         self.payload
             .as_ref()
             .and_then(|p| p.epoch_record.as_ref())
-            .map(|r| r.config.executable.clone())
+            .map(|r| r.engine_config.executable.clone())
     }
 }
 
@@ -387,14 +380,10 @@ impl Updater {
                 trial: None,
                 transfers: None,
                 last: None,
-                ended_failures: BTreeMap::new(),
+                ended: BTreeMap::new(),
                 unavailable: BTreeMap::new(),
                 awaiting: Vec::new(),
-                relaunches: Vec::new(),
-                programs: Vec::new(),
-                restarts: Vec::new(),
-                revocations: Vec::new(),
-                hold_sanitizers: Vec::new(),
+                requests: VecDeque::new(),
                 interfaces: BTreeMap::new(),
                 retained: None,
                 opens: (0, 0),
@@ -404,11 +393,7 @@ impl Updater {
             quiescent: tokio::sync::watch::Sender::new(true),
             transitions,
             entered: Mutex::new(Some(entered)),
-            relaunch: tokio::sync::Notify::new(),
-            program: tokio::sync::Notify::new(),
-            restart: tokio::sync::Notify::new(),
-            revocation: tokio::sync::Notify::new(),
-            hold_sanitizer: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::Sender::new(0),
             recorder: None,
             trace: OnceLock::new(),
         }
@@ -521,7 +506,7 @@ impl Updater {
                     let build = self
                         .epochs
                         .get(epoch)
-                        .map(|record| record.config.executable)
+                        .map(|record| record.engine_config.executable)
                         .unwrap_or_default();
                     (epoch, build, state.interfaces.remove(&launch).flatten())
                 });
@@ -625,28 +610,39 @@ impl Updater {
                 now_ns,
             ),
             core::Output::Relaunch(relaunch) => {
-                state.relaunches.push(relaunch);
-                driven.relaunch = true;
+                state.requests.push_back(LeaderRequest::Relaunch(relaunch));
+                driven.requests_added = true;
                 return None;
             }
             core::Output::Program(program) => {
-                state.programs.push(program);
-                driven.program = true;
+                state.requests.push_back(LeaderRequest::Program(program));
+                driven.requests_added = true;
                 return None;
             }
             core::Output::Restart(restart) => {
-                state.restarts.push(restart);
-                driven.restart = true;
+                state.requests.push_back(LeaderRequest::Restart(restart));
+                driven.requests_added = true;
                 return None;
             }
             core::Output::Revoke(revoke) => {
-                state.revocations.push(revoke);
-                driven.revocation = true;
+                state.requests.push_back(LeaderRequest::Revoke(revoke));
+                driven.requests_added = true;
                 return None;
             }
             core::Output::HoldSanitizer(hold) => {
-                state.hold_sanitizers.push(hold);
-                driven.hold_sanitizer = true;
+                let replay_batches = if hold.held() {
+                    state
+                        .payload
+                        .as_ref()
+                        .map_or_else(Vec::new, |payload| payload.replay_batches.clone())
+                } else {
+                    Vec::new()
+                };
+                state.requests.push_back(LeaderRequest::HoldSanitizer {
+                    hold,
+                    replay_batches,
+                });
+                driven.requests_added = true;
                 return None;
             }
             other => {
@@ -674,7 +670,7 @@ impl Updater {
     ) {
         match output {
             core::Output::StageEntered { update, stage } => {
-                driven.entered.push((update, stage_to_phase(stage)));
+                driven.entered.push((update, stage));
             }
             core::Output::EpochSwitched { epoch } => {
                 if let Some(target_engine) = state.payload.as_ref().map(|p| p.target.engine.clone())
@@ -723,9 +719,8 @@ impl Updater {
                         },
                     );
                 }
-                if let Some(failure) = report.failure.clone() {
-                    state.ended_failures.insert(number, failure);
-                }
+                let trial_began = state.trial.is_some();
+                state.ended.insert(number, (*snapshot, trial_began));
                 state.last = Some(report.clone());
                 state.payload = None;
                 state.trial = None;
@@ -790,12 +785,12 @@ impl Updater {
         };
         let record = match target {
             Some(record) => {
-                record.status = epoch_status_to_state(status);
+                record.status = status;
                 if generation.is_some() {
                     record.generation = generation;
                 }
                 if let Some(executable) = build {
-                    record.config.executable = executable;
+                    record.engine_config.executable = executable;
                 }
                 record.clone()
             }
@@ -807,12 +802,12 @@ impl Updater {
                     );
                     return;
                 };
-                record.status = epoch_status_to_state(status);
+                record.status = status;
                 if generation.is_some() {
                     record.generation = generation;
                 }
                 if let Some(executable) = build {
-                    record.config.executable = executable;
+                    record.engine_config.executable = executable;
                 }
                 record
             }
@@ -886,22 +881,8 @@ impl Updater {
         } else {
             None
         };
-        // One reader takes each kind of effect: a wake that finds it not waiting is kept for its
-        // next wait.
-        if driven.relaunch {
-            self.relaunch.notify_one();
-        }
-        if driven.program {
-            self.program.notify_one();
-        }
-        if driven.restart {
-            self.restart.notify_one();
-        }
-        if driven.revocation {
-            self.revocation.notify_one();
-        }
-        if driven.hold_sanitizer {
-            self.hold_sanitizer.notify_one();
+        if driven.requests_added {
+            self.requests.send_modify(|seq| *seq = seq.wrapping_add(1));
         }
         let is_quiescent = state.is_quiescent();
         self.quiescent.send_if_modified(|current| {
@@ -957,8 +938,7 @@ impl Updater {
                 });
             }
         }
-        self.phase
-            .send_replace(Some((snap.number, stage_to_phase(snap.stage))));
+        self.phase.send_replace(Some((snap.number, snap.stage)));
         deferred_expire
     }
 
@@ -1080,53 +1060,62 @@ impl Updater {
         kept
     }
 
+    /// Subscribes to the unified leader request queue notification sequence.
+    ///
+    /// Callers call `borrow_and_update()` before draining matching requests via
+    /// [`Self::take_requests`] so concurrent pushes emitted while draining never miss a wake.
+    pub(crate) fn watch_requests(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.requests.subscribe()
+    }
+
+    /// Drains every queued [`LeaderRequest`] accepted by `select` in FIFO order, leaving
+    /// non-matching requests in their original relative order for their own consumers.
+    pub(crate) fn take_requests<T>(
+        &self,
+        mut select: impl FnMut(LeaderRequest) -> Result<T, LeaderRequest>,
+    ) -> Vec<T> {
+        let mut state = self.lock();
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(state.requests.len());
+        for request in state.requests.drain(..) {
+            match select(request) {
+                Ok(item) => taken.push(item),
+                Err(other) => kept.push_back(other),
+            }
+        }
+        state.requests = kept;
+        taken
+    }
+
     /// The engines of the previous epoch the update in flight asks to start again, each of which
     /// the leader starts and reports by consuming it ([`core::Relaunch::started`],
     /// [`core::Relaunch::failed`], [`Self::relaunch_failed`]).
     pub(crate) fn relaunches(&self) -> Vec<core::Relaunch> {
-        std::mem::take(&mut self.lock().relaunches)
-    }
-
-    /// Resolves once the machine asks for another relaunch.
-    pub(crate) async fn relaunch_wanted(&self) {
-        self.relaunch.notified().await;
+        self.take_requests(|request| match request {
+            LeaderRequest::Relaunch(relaunch) => Ok(relaunch),
+            other => Err(other),
+        })
     }
 
     /// The targets a rollback asks to revoke, each of which the leader revokes once no replica
     /// routes to its epoch and reports by consuming it ([`core::Revoke::revoked`]).
     pub(crate) fn revocations(&self) -> Vec<core::Revoke> {
-        std::mem::take(&mut self.lock().revocations)
-    }
-
-    /// Resolves once the machine asks for another revocation.
-    pub(crate) async fn revocation_wanted(&self) {
-        self.revocation.notified().await;
+        self.take_requests(|request| match request {
+            LeaderRequest::Revoke(revoke) => Ok(revoke),
+            other => Err(other),
+        })
     }
 
     /// The serving engines whose sanitizers an epoch update asks to hold or release, paired with
     /// the update's captured real `ReplayBuffer` batches when `held == true` (empty on release).
     pub(crate) fn hold_sanitizers(&self) -> Vec<(core::HoldSanitizer, Vec<u8>)> {
-        let mut state = self.lock();
-        let replay = state
-            .payload
-            .as_ref()
-            .map_or_else(Vec::new, |payload| payload.replay_batches.clone());
-        std::mem::take(&mut state.hold_sanitizers)
-            .into_iter()
-            .map(|hold| {
-                let batches = if hold.held() {
-                    replay.clone()
-                } else {
-                    Vec::new()
-                };
-                (hold, batches)
-            })
-            .collect()
-    }
-
-    /// Resolves once the machine asks to hold or release another serving engine's sanitizer.
-    pub(crate) async fn hold_sanitizer_wanted(&self) {
-        self.hold_sanitizer.notified().await;
+        self.take_requests(|request| match request {
+            LeaderRequest::HoldSanitizer {
+                hold,
+                replay_batches,
+            } => Ok((hold, replay_batches)),
+            other => Err(other),
+        })
     }
 
     /// The programs the machine asks engines `takes` selects to take, each of which the leader
@@ -1134,28 +1123,42 @@ impl Updater {
     /// [`core::Program::declined`], [`core::Program::failed`]): a program update's replicas and
     /// parked standbys, or a promoted standby. The others stay for their own taker.
     pub(crate) fn programs(&self, takes: impl Fn(&core::Program) -> bool) -> Vec<core::Program> {
-        let mut state = self.lock();
-        let (taken, kept) = std::mem::take(&mut state.programs)
-            .into_iter()
-            .partition(|program| takes(program));
-        state.programs = kept;
-        taken
-    }
-
-    /// Resolves once the machine asks a replica's engine to take another program.
-    pub(crate) async fn program_wanted(&self) {
-        self.program.notified().await;
+        self.take_requests(|request| match request {
+            LeaderRequest::Program(program) if takes(&program) => Ok(program),
+            other => Err(other),
+        })
     }
 
     /// The replicas' engines the recovery in flight asks to start, each of which the leader
     /// starts and reports by consuming it ([`Self::restarted`], [`core::Restart::failed`]).
     pub(crate) fn restarts(&self) -> Vec<core::Restart> {
-        std::mem::take(&mut self.lock().restarts)
+        self.take_requests(|request| match request {
+            LeaderRequest::Restart(restart) => Ok(restart),
+            other => Err(other),
+        })
     }
 
-    /// Resolves once the machine asks the leader to start another replica's engine.
-    pub(crate) async fn restart_wanted(&self) {
-        self.restart.notified().await;
+    /// Returns the core machine's snapshot for update `number`, whether active or ended.
+    pub(crate) fn snapshot_of(&self, number: u64) -> Option<core::UpdateSnapshot> {
+        let state = self.lock();
+        if let Some(snap) = state.core.snapshot()
+            && snap.number == number
+        {
+            return Some(snap);
+        }
+        state.ended.get(&number).map(|(snap, _)| snap.clone())
+    }
+
+    /// Whether trial observation began for update `number` (either while active or before it
+    /// ended).
+    pub(crate) fn trial_began(&self, number: u64) -> bool {
+        let state = self.lock();
+        if let Some(snap) = state.core.snapshot()
+            && snap.number == number
+        {
+            return state.core.trial_observing();
+        }
+        state.ended.get(&number).is_some_and(|(_, began)| *began)
     }
 
     /// Gives the machine the end of `restart`: the replica's engine started at launch `launch`,
@@ -1226,14 +1229,14 @@ impl Updater {
 
     /// Every launch this updater knows, which the leader's next image takes over
     /// ([`Self::adopt_launches`]).
-    pub(crate) fn launch_records(&self) -> Vec<crate::supervision::processes::LaunchRecord> {
+    pub(crate) fn launch_records(&self) -> Vec<Launch> {
         self.lock().processes.launch_records()
     }
 
     /// Takes over the launches the leader's previous image knew, before this image's updater
     /// reads any event: a closed epoch whose engines that image saw end stays retainable here,
     /// and its storage returns at the next retention instead of staying held for good.
-    pub(crate) fn adopt_launches(&self, records: Vec<crate::supervision::processes::LaunchRecord>) {
+    pub(crate) fn adopt_launches(&self, records: Vec<Launch>) {
         self.lock().processes.adopt_launches(records);
     }
 
@@ -1278,13 +1281,13 @@ impl Updater {
         end
     }
 
-    /// The number and phase of the update in flight, as they change.
-    pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<Option<(u64, Phase)>> {
+    /// The number and stage of the update in flight, as they change.
+    pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<Option<(u64, Stage)>> {
         self.phase.subscribe()
     }
 
-    /// The number and phase of the update in flight.
-    pub(crate) fn in_flight(&self) -> Option<(u64, Phase)> {
+    /// The number and stage of the update in flight.
+    pub(crate) fn in_flight(&self) -> Option<(u64, Stage)> {
         *self.phase.borrow()
     }
 
@@ -1304,7 +1307,7 @@ impl Updater {
         loop {
             match *phase.borrow_and_update() {
                 None => break,
-                Some((_, Phase::Committed | Phase::RolledBack | Phase::Abandoned)) => {}
+                Some((_, Stage::Committed | Stage::RolledBack | Stage::Abandoned)) => {}
                 Some((number, active)) => {
                     anyhow::bail!(
                         "update {number} is {}: the operation waits until the update ends",
@@ -1356,7 +1359,7 @@ impl Updater {
         loop {
             match *phase.borrow_and_update() {
                 None => return Ok(()),
-                Some((_, Phase::Committed)) => {}
+                Some((_, Stage::Committed)) => {}
                 Some(_) => return Err(UpdateError::InProgress),
             }
             if phase.changed().await.is_err() {
@@ -1369,7 +1372,7 @@ impl Updater {
     /// update once the continuation and the cleanup of its committed phase ended too, which
     /// release what it kept, as a change that follows it converges then. `None` for a number the
     /// updater never ran an update of, or once the updater ended.
-    pub(crate) async fn settled(&self, number: u64) -> Option<Phase> {
+    pub(crate) async fn settled(&self, number: u64) -> Option<Stage> {
         let mut phases = self.phase.subscribe();
         loop {
             // The update in flight is read before the phase: an update that ends between the two
@@ -1378,7 +1381,7 @@ impl Updater {
                 .borrow_and_update()
                 .is_some_and(|(flying, _)| flying == number);
             match self.phase_of(number)? {
-                ended @ (Phase::Committed | Phase::RolledBack | Phase::Abandoned) if !flying => {
+                ended @ (Stage::Committed | Stage::RolledBack | Stage::Abandoned) if !flying => {
                     return Some(ended);
                 }
                 _ => {}
@@ -1391,42 +1394,41 @@ impl Updater {
     /// as soon as it commits, while the effects that release what it kept may still be in
     /// flight. `None` for a number the updater never ran an update of, or once the updater
     /// ended.
-    pub(crate) async fn ended(&self, number: u64) -> Option<Phase> {
+    pub(crate) async fn ended(&self, number: u64) -> Option<Stage> {
         let mut phases = self.phase.subscribe();
         loop {
             phases.borrow_and_update();
             match self.phase_of(number)? {
-                ended @ (Phase::Committed | Phase::RolledBack | Phase::Abandoned) => {
+                ended @ (Stage::Committed | Stage::RolledBack | Stage::Abandoned) => {
                     return Some(ended);
                 }
-                Phase::Preparing | Phase::Switching | Phase::Trial => {}
+                Stage::Preparing | Stage::Switching | Stage::Trial => {}
             }
             phases.changed().await.ok()?;
         }
     }
 
-    /// The phase of update `number`: where it is while it is in flight, and how it ended
+    /// The stage of update `number`: where it is while it is in flight, and how it ended
     /// afterwards, however many updates ended since (the updater keeps every end); `None` only
     /// for a number the updater never ran an update of.
-    pub(crate) fn phase_of(&self, number: u64) -> Option<Phase> {
-        self.lock().core.stage_of(number).map(stage_to_phase)
+    pub(crate) fn phase_of(&self, number: u64) -> Option<Stage> {
+        self.lock().core.stage_of(number)
     }
 
     /// The failure that rolled back or abandoned update `number`, whether the update is still in
     /// flight (draining/cleaning up) or has already ended; `None` if no failure was recorded.
     pub(crate) fn failure_of(&self, number: u64) -> Option<Failure> {
-        let state = self.lock();
-        if let Some(snap) = state.core.snapshot()
-            && snap.number == number
-        {
-            return snap.failure.map(failure_from_core);
-        }
-        state.ended_failures.get(&number).cloned()
+        self.snapshot_of(number)
+            .and_then(|snap| snap.failure)
+            .map(failure_from_core)
     }
 
-    /// Starts `update`: its `Preparing` begins, and its acknowledgements arrive through
-    /// [`Self::advance`].
-    pub(crate) fn apply(&self, update: Update) -> Result<UpdateReport, UpdateError> {
+    /// Starts the update `(spec, payload)`: its `Preparing` begins, and its acknowledgements
+    /// arrive through [`Self::advance`].
+    pub(crate) fn apply(
+        &self,
+        (spec, payload): (core::UpdateSpec, ActivePayload),
+    ) -> Result<UpdateReport, UpdateError> {
         let (report, expire) = {
             let mut state = self.lock();
             if state.core.is_active() {
@@ -1435,7 +1437,7 @@ impl Updater {
             state.trial = None;
             state.transfers = None;
             let now_ns = self.now_ns();
-            let (spec, payload, input_json) = update.into_core(state.core.retiring());
+            let input_json = apply_json(&spec, state.core.retiring());
             state.payload = Some(payload);
             let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, input_json);
             if driven.refused_in_progress {
@@ -1752,10 +1754,11 @@ impl Updater {
     /// Records epoch `epoch` as serving `deployment`, as the deployment's first launch serves it:
     /// the machine takes the record, and the epoch table is written from its output.
     pub(crate) fn install(&self, epoch: u64, deployment: &Epoch) {
-        let record = crate::epoch::EpochRecord {
-            config: deployment.engine.clone(),
+        let record = EpochStatus {
+            epoch,
+            engine_config: deployment.engine.clone(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: core::EpochStatus::Serving,
             generation: None,
         };
         self.adopt(vec![(epoch, record)], Vec::new());
@@ -1769,7 +1772,7 @@ impl Updater {
         self.adopt(records, marks);
     }
 
-    fn adopt(&self, records: Vec<(u64, crate::epoch::EpochRecord)>, marks: Vec<Unavailable>) {
+    fn adopt(&self, records: Vec<(u64, EpochStatus)>, marks: Vec<Unavailable>) {
         let expire = {
             let mut state = self.lock();
             let now_ns = self.now_ns();
@@ -1778,8 +1781,8 @@ impl Updater {
                 core_records.push((
                     epoch,
                     core::EpochRecord {
-                        status: epoch_state_to_status(record.status),
-                        modules: trace::config_name(&record.config),
+                        status: record.status,
+                        modules: trace::config_name(&record.engine_config),
                         previous: record.previous.as_ref().map(trace::config_name),
                         generation: record.generation,
                     },

@@ -690,12 +690,14 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
                             .map(|(_, phase)| phase);
                         if let Some(phase) = phase && last != Some(phase) {
                             last = Some(phase);
-                            if phase == proto::admin::Phase::Switching && switched.is_none() {
+                            if phase == proto::admin::Stage::Switching && switched.is_none() {
                                 let at = i64::try_from(crate::clock::now_unix_nanos())
                                     .unwrap_or(i64::MAX);
                                 switched = Some((std::time::Instant::now(), at));
                             }
-                            let report = Report::Phase { phase: phase_name(phase) };
+                            let report = Report::Phase {
+                                phase: phase.name().to_owned(),
+                            };
                             let _ = write(&mut writer, &report).await;
                         }
                     }
@@ -724,13 +726,6 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
     node.on_ended();
 }
 
-fn phase_name(phase: proto::admin::Phase) -> String {
-    serde_json::to_value(phase)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{phase:?}").to_lowercase())
-}
-
 /// A command's connection the process's previous image passed on with the change it follows.
 pub(crate) struct Connection {
     writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
@@ -739,11 +734,11 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// Goes on with the command's connection at `descriptor`, reporting each phase `phases`
+    /// Goes on with the command's connection at `descriptor`, reporting each stage `phases`
     /// states from now on.
     pub(crate) fn resume(
         descriptor: OwnedFd,
-        phases: Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Phase)>>>,
+        phases: Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Stage)>>>,
     ) -> anyhow::Result<Self> {
         let stream = std::os::unix::net::UnixStream::from(descriptor);
         stream.set_nonblocking(true)?;
@@ -767,7 +762,7 @@ impl Connection {
                     {
                         last = Some(phase);
                         let report = Report::Phase {
-                            phase: phase_name(phase),
+                            phase: phase.name().to_owned(),
                         };
                         let _ = write(&mut *writer.lock().await, &report).await;
                     }

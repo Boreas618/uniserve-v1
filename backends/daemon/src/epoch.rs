@@ -2,44 +2,24 @@
 //!
 //! An epoch is one engine build with its build configuration, executed: its
 //! engines on every node, their graphs and the storage they create. The
-//! leader's daemon keeps one [`EpochRecord`] per epoch: the
-//! [`proto::config::EngineConfig`] it executes and its [`EpochState`].
+//! leader's daemon keeps one [`EpochStatus`] per epoch: the
+//! [`proto::config::EngineConfig`] it executes and its [`CoreEpochStatus`].
 //!
-//! A configuration change is routed by comparing what it moves ([`change`]):
-//! with the build configuration unchanged and only the root package's module or
-//! the graphs' options different, the serving engines take them as a generation;
-//! with a
+//! A configuration change is routed by comparing what it moves: with the build
+//! configuration unchanged and only the root package's module or the graphs'
+//! options different, the serving engines take them as a generation; with a
 //! different build configuration or engines of another build, a new epoch is started
 //! beside the serving one; a change of the daemon's own options is an exec
-//! of the daemon. Nothing about a change is declared by the change itself. The
-//! update that moves the deployment is `crate::updates::update::Update`; this
-//! module holds the records it writes.
+//! of the daemon. Nothing about a change is declared by the change itself. This
+//! module holds the epoch records the updater writes.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use proto::admin::{EpochState, EpochStatus, ManagedProcess};
+use hlse_core::updater::EpochStatus as CoreEpochStatus;
+use proto::admin::{EpochStatus, ManagedProcess};
 
 use crate::config::Config;
-
-/// What the leader's daemon records of one epoch.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EpochRecord {
-    /// What built the epoch, with the build its engines run (`executable`): the generation it
-    /// executes now.
-    pub config: proto::config::EngineConfig,
-    /// The build configuration a generation's trial keeps as the previous generation's: a
-    /// rollback returns to it, and a commit drops it.
-    pub previous: Option<proto::config::EngineConfig>,
-    /// Where the epoch is in its life.
-    pub status: EpochState,
-    /// The generation: the number the epoch's own engines gave the package
-    /// module they execute, read from their `Parked` or `Serving` report and never
-    /// invented here. It is not a process's identity: that is
-    /// [`ManagedProcess::generation`], the launch generation, allocated by
-    /// the deployment's engine control (`EngineControl::launch_number`).
-    pub generation: Option<u64>,
-}
 
 /// The identity of an epoch the daemon keeps a record of. Records are never removed, so an
 /// operation on an `EpochId`'s record always finds it: only [`Epochs`] makes one, when it records
@@ -58,7 +38,7 @@ impl EpochId {
 /// or observed for this deployment.
 #[derive(Debug, Default)]
 struct EpochTable {
-    records: BTreeMap<u64, EpochRecord>,
+    records: BTreeMap<u64, EpochStatus>,
     highest: u64,
 }
 
@@ -127,7 +107,8 @@ impl Epochs {
 
     /// Records `record` as epoch `epoch`'s, replacing what was recorded of
     /// that epoch before, and advances the monotonic epoch high-water mark.
-    pub fn record(&self, epoch: u64, record: EpochRecord) -> EpochId {
+    pub fn record(&self, epoch: u64, mut record: EpochStatus) -> EpochId {
+        record.epoch = epoch;
         let mut table = service::lock(&self.records);
         table.highest = table.highest.max(epoch);
         table.records.insert(epoch, record);
@@ -177,7 +158,7 @@ impl Epochs {
         reason = "an `EpochId`'s record exists: only `Epochs` makes one, and no record is \
                   ever removed"
     )]
-    fn change_record(&self, epoch: EpochId, change: impl FnOnce(&mut EpochRecord)) {
+    fn change_record(&self, epoch: EpochId, change: impl FnOnce(&mut EpochStatus)) {
         let mut table = service::lock(&self.records);
         let record = table
             .records
@@ -190,9 +171,9 @@ impl Epochs {
     /// keeping the configuration it executed before as the previous generation's.
     pub fn switched(&self, epoch: EpochId, config: proto::config::EngineConfig) {
         self.change_record(epoch, |record| {
-            record.previous = Some(std::mem::replace(&mut record.config, config));
-            if record.status == EpochState::Serving {
-                record.status = EpochState::Trial;
+            record.previous = Some(std::mem::replace(&mut record.engine_config, config));
+            if record.status == CoreEpochStatus::Serving {
+                record.status = CoreEpochStatus::Trial;
             }
         });
     }
@@ -202,7 +183,7 @@ impl Epochs {
     pub fn committed(&self, epoch: EpochId) {
         self.change_record(epoch, |record| {
             record.previous = None;
-            record.status = EpochState::Serving;
+            record.status = CoreEpochStatus::Serving;
         });
     }
 
@@ -212,30 +193,35 @@ impl Epochs {
     pub fn rolled_back(&self, epoch: EpochId) {
         self.change_record(epoch, |record| {
             if let Some(previous) = record.previous.take() {
-                record.config = previous;
+                record.engine_config = previous;
             }
-            record.status = EpochState::Serving;
+            record.status = CoreEpochStatus::Serving;
         });
     }
 
     /// Epoch `epoch`'s record, if the daemon keeps one.
-    pub fn get(&self, epoch: u64) -> Option<EpochRecord> {
+    pub fn get(&self, epoch: u64) -> Option<EpochStatus> {
         service::lock(&self.records).records.get(&epoch).cloned()
     }
 
     /// Every epoch the daemon keeps, by number.
-    pub fn records(&self) -> BTreeMap<u64, EpochRecord> {
+    pub fn records(&self) -> BTreeMap<u64, EpochStatus> {
         service::lock(&self.records).records.clone()
     }
 
     /// The epoch that serves requests: the highest numbered one that is
     /// serving or on trial.
-    pub fn serving(&self) -> Option<(EpochId, EpochRecord)> {
+    pub fn serving(&self) -> Option<(EpochId, EpochStatus)> {
         service::lock(&self.records)
             .records
             .iter()
             .rev()
-            .find(|(_, record)| matches!(record.status, EpochState::Serving | EpochState::Trial))
+            .find(|(_, record)| {
+                matches!(
+                    record.status,
+                    CoreEpochStatus::Serving | CoreEpochStatus::Trial
+                )
+            })
             .map(|(epoch, record)| (EpochId(*epoch), record.clone()))
     }
 
@@ -276,13 +262,8 @@ impl Epochs {
     pub fn statuses(&self) -> Vec<EpochStatus> {
         service::lock(&self.records)
             .records
-            .iter()
-            .map(|(epoch, record)| EpochStatus {
-                epoch: *epoch,
-                engine_config: record.config.clone(),
-                generation: record.generation,
-                status: record.status,
-            })
+            .values()
+            .cloned()
             .collect()
     }
 }
@@ -319,13 +300,15 @@ mod tests {
     use super::*;
 
     /// A serving epoch's record at the default configuration.
-    fn record() -> EpochRecord {
+    fn record() -> EpochStatus {
         let mut config = Config::default();
         config.engine.mem_fraction_static = Some(0.7);
-        EpochRecord {
-            config: crate::config::engine_config(&config).expect("the configuration resolves"),
+        EpochStatus {
+            epoch: 0,
+            engine_config: crate::config::engine_config(&config)
+                .expect("the configuration resolves"),
             previous: None,
-            status: EpochState::Serving,
+            status: CoreEpochStatus::Serving,
             generation: None,
         }
     }
@@ -768,16 +751,16 @@ mod tests {
     fn epochs_are_reported_by_status() {
         let epochs = Epochs::default();
         let mut first = record();
-        first.status = EpochState::Trial;
+        first.status = CoreEpochStatus::Trial;
         epochs.record(1, first);
         let mut second = record();
-        second.status = EpochState::Preparing;
+        second.status = CoreEpochStatus::Preparing;
         epochs.record(2, second);
         assert_eq!(
             epochs
                 .serving()
                 .map(|(epoch, record)| (epoch.number(), record.status)),
-            Some((1, EpochState::Trial))
+            Some((1, CoreEpochStatus::Trial))
         );
 
         // The epochs are reported ascending, each naming its number.
@@ -787,7 +770,7 @@ mod tests {
                 .iter()
                 .map(|status| (status.epoch, status.status))
                 .collect::<Vec<_>>(),
-            vec![(1, EpochState::Trial), (2, EpochState::Preparing)]
+            vec![(1, CoreEpochStatus::Trial), (2, CoreEpochStatus::Preparing)]
         );
     }
 

@@ -1289,56 +1289,57 @@ impl Tuning {
 }
 
 #[cfg(test)]
+pub(crate) fn sample_engine() -> EngineConfig {
+    let device = DeviceConfig::default();
+    let groups = WorkerGroupConfig::shorthand("host-0", &device, 1, 1).unwrap();
+    EngineConfig {
+        executable: "1.0.0+0".to_owned(),
+        model: ModelConfig {
+            model: "org/model".to_owned(),
+            root: None,
+            locks: crate::checkpoint::Locks::default(),
+            base: None,
+            lora_path: None,
+            max_model_len: 4096,
+            dtype: crate::request::ModelDtype::BFloat16,
+            generation_limits: crate::request::GenerationLimits::default(),
+            bos: 1,
+            eos: vec![2],
+        },
+        parallel: ParallelConfig {
+            tensor_parallel_size: NonZeroUsize::MIN,
+            data_parallel_size: NonZeroUsize::MIN,
+            engine_host: "host-0".to_owned(),
+            worker_groups: groups,
+        },
+        max_running_requests: positive(128),
+        max_num_batched_tokens: None,
+        max_logprobs: 20,
+        device,
+        scheduler: SchedulerConfig::default(),
+        media: MediaConfig::default(),
+        mem_fraction_static: 0.7,
+        load: LoadConfig::default(),
+        kv_cache: KvCacheConfig::default(),
+        moe: MoeConfig::default(),
+        cuda_graph: CudaGraphConfig::default(),
+        builder: BuilderConfig::default(),
+        worker: WorkerConfig::default(),
+        sanitizer: SanitizerConfig::default(),
+        speculative: SpeculativeConfig::default(),
+        video: VideoConfig::default(),
+        processor_options: serde_json::Map::new(),
+        chat: Default::default(),
+        profiling: ProfilingConfig::default(),
+        kv_events: KvEventsConfig::default(),
+        package: None,
+        builtins: Package::default(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_engine() -> EngineConfig {
-        let device = DeviceConfig::default();
-        let groups = WorkerGroupConfig::shorthand("host-0", &device, 1, 1).unwrap();
-        EngineConfig {
-            executable: "1.0.0+0".to_owned(),
-            model: ModelConfig {
-                model: "org/model".to_owned(),
-                root: None,
-                locks: crate::checkpoint::Locks::default(),
-                base: None,
-                lora_path: None,
-                max_model_len: 4096,
-                dtype: crate::request::ModelDtype::BFloat16,
-                generation_limits: crate::request::GenerationLimits::default(),
-                bos: 1,
-                eos: vec![2],
-            },
-            parallel: ParallelConfig {
-                tensor_parallel_size: NonZeroUsize::MIN,
-                data_parallel_size: NonZeroUsize::MIN,
-                engine_host: "host-0".to_owned(),
-                worker_groups: groups,
-            },
-            max_running_requests: positive(128),
-            max_num_batched_tokens: None,
-            max_logprobs: 20,
-            device,
-            scheduler: SchedulerConfig::default(),
-            media: MediaConfig::default(),
-            mem_fraction_static: 0.7,
-            load: LoadConfig::default(),
-            kv_cache: KvCacheConfig::default(),
-            moe: MoeConfig::default(),
-            cuda_graph: CudaGraphConfig::default(),
-            builder: BuilderConfig::default(),
-            worker: WorkerConfig::default(),
-            sanitizer: SanitizerConfig::default(),
-            speculative: SpeculativeConfig::default(),
-            video: VideoConfig::default(),
-            processor_options: serde_json::Map::new(),
-            chat: Default::default(),
-            profiling: ProfilingConfig::default(),
-            kv_events: KvEventsConfig::default(),
-            package: None,
-            builtins: Package::default(),
-        }
-    }
 
     #[test]
     fn canonical_sha256_is_independent_of_object_key_insertion_order() {

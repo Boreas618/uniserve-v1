@@ -65,10 +65,10 @@ pub(super) async fn member(
 
 /// Continues serving a member daemon restored from its predecessor's succession.
 pub(crate) async fn run_resumed_member(
-    resumed: checkpoint::ResumedMember,
+    resumed: checkpoint::RestoredMember,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let checkpoint::ResumedMember {
+    let checkpoint::RestoredMember {
         config,
         deployment,
         identity,
@@ -114,7 +114,10 @@ async fn member_loop(
     mut command_task: tokio::task::JoinHandle<command::Listener>,
     mut member_command_stop: CancellationToken,
     mut daemon: Daemon,
-    mut previous: Option<checkpoint::Previous>,
+    mut previous: Option<(
+        crate::supervision::PreviousImage,
+        crate::supervision::Within,
+    )>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     loop {
@@ -145,7 +148,7 @@ async fn member_loop(
                     .context("resuming member daemon after upgrade commit")?;
             }
             MemberEnded::ExecRollback { id, mut state } => {
-                let Some(prev) = previous.take() else {
+                let Some((prev, _within)) = previous.take() else {
                     if let Err(error) = state.reply_member_exec(id, true, String::new()) {
                         warn!(id, host = %identity.host, "replying to member rollback failed: {error:#}");
                     }
@@ -153,7 +156,11 @@ async fn member_loop(
                         .context("resuming member daemon after no-op rollback")?;
                     continue;
                 };
-                let (prev_image, prev_sysroot, _within) = prev.into_parts();
+                let crate::supervision::PreviousImage {
+                    image: prev_image,
+                    sysroot: prev_sysroot,
+                    ..
+                } = prev;
                 member_command_stop.cancel();
                 let command = command_task
                     .await
@@ -262,8 +269,7 @@ async fn member_loop(
                         // Preserve the original committed rollback image/sysroot across chained execs
                         // rather than overwriting it with an uncommitted intermediate binary.
                         let backup = match previous.as_ref() {
-                            Some(held) => held
-                                .clone_backup()
+                            Some((held, _)) => checkpoint::clone_previous_image(held)
                                 .context("cloning held member rollback image")?,
                             None => {
                                 let own = service::image::resident_running().context(

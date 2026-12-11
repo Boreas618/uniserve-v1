@@ -27,15 +27,15 @@ use crate::engine::control::{EngineControl, WorldControls};
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
-use crate::supervision::processes::LaunchRecord;
+use crate::supervision::processes::Launch;
 use crate::supervision::{self, Daemon, ServiceSnapshot};
 use crate::updates::{Updater, spawn_advancer};
 
 pub(crate) use super::switchover::{
-    FORMATS, SwitchoverPayload, SwitchoverReplica, adopt_switchover_replicas, build_adopted_leader,
+    FORMATS, ReplicaSnapshot, SwitchoverPayload, adopt_switchover_replicas, build_adopted_leader,
     decode_and_validate_switchover, encode_switchover,
 };
-use super::switchover::{ReplicaSnapshot, adopt_replicas, read_config, replica_options};
+use super::switchover::{adopt_replicas, read_config, replica_options};
 #[cfg(test)]
 use super::switchover::{adopted_epoch, resolved_adopted_processes};
 pub use succession::OPTION;
@@ -84,7 +84,7 @@ pub(crate) struct Submitted {
 }
 
 /// What the next image does once it goes on with the deployment an exec handed it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Next {
     /// It serves the deployment as it was handed over.
     Serve,
@@ -192,31 +192,9 @@ pub(crate) struct ExecContext {
     pub(crate) stated: Stated,
 }
 
-/// Everything the successor restored from its predecessor's boundary, ready for the node loop to
-/// serve.
-pub(crate) struct Resumed {
-    pub(crate) config: Config,
-    pub(crate) stated: Stated,
-    pub(crate) deployment: String,
-    pub(crate) revisions: Arc<Revisions>,
-    pub(crate) recorder: Recorder,
-    pub(crate) instance: service::Instance,
-    pub(crate) ready: Ready,
-    pub(crate) leader: Arc<Leader>,
-    pub(crate) connections: Arc<ConnectionManager>,
-    pub(crate) streams: Vec<StreamSnapshot>,
-    pub(crate) daemon: Daemon,
-    pub(crate) listener: Listener,
-    pub(crate) admin: Listener,
-    pub(crate) command: crate::connections::command::Listener,
-    pub(crate) next: Next,
-    pub(crate) commanded: Option<OwnedFd>,
-    pub(crate) previous: Option<Previous>,
-}
-
 /// Everything a member's successor restored from its predecessor's boundary, ready to continue
 /// serving.
-pub(crate) struct ResumedMember {
+pub(crate) struct RestoredMember {
     pub(crate) config: Config,
     pub(crate) deployment: String,
     pub(crate) identity: crate::config::Identity,
@@ -224,13 +202,21 @@ pub(crate) struct ResumedMember {
     pub(crate) ready: Ready,
     pub(crate) command: crate::connections::command::Listener,
     pub(crate) daemon: Daemon,
-    pub(crate) previous: Option<Previous>,
+    pub(crate) previous: Option<(supervision::PreviousImage, supervision::Within)>,
 }
 
 /// Which node role a succession restored.
 pub(crate) enum ResumedNode {
-    Leader(Box<Resumed>),
-    Member(Box<ResumedMember>),
+    Leader(
+        Box<(
+            super::serve::Start,
+            super::serve::Deployment,
+            Listener,
+            Listener,
+            crate::connections::command::Listener,
+        )>,
+    ),
+    Member(Box<RestoredMember>),
 }
 
 /// Plain snapshot of live member state passed into [`exec_member`].
@@ -243,54 +229,16 @@ pub(crate) struct MemberExecContext {
     pub(crate) state: supervision::MemberState,
 }
 
-/// The image whose daemon passed the deployment on to this one for a change, which this daemon
-/// passes it back to, in a successor of that image, should the change not converge. While it is
-/// held the daemon greets every connection within the versions that image speaks too
-/// ([`supervision::Within`]), so the image takes each connection back; dropping it, once the
-/// change converged, widens the window again.
-#[derive(Debug)]
-pub(crate) struct Previous {
-    image: OwnedFd,
-    sysroot: Option<Named>,
-    build: Option<String>,
-    within: supervision::Within,
-}
-
-impl Previous {
-    /// The image `image`, which served with the sysroot its environment stated as `sysroot`
-    /// (`None` for an image that handed over none), engine build `build` (when stated by the
-    /// handoff or inferred from adopted launches), and speaks the engine interface's `versions`.
-    pub(crate) fn new(
-        image: OwnedFd,
-        sysroot: Option<Named>,
-        build: Option<String>,
-        versions: service::Versions,
-        window: &supervision::VersionWindow,
-    ) -> Self {
-        Self {
-            image,
-            sysroot,
-            build,
-            within: window.narrow(versions),
-        }
-    }
-
-    /// Clones the held previous executable descriptor, sysroot, and build identity so a chained
-    /// succession preserves the original rollback target and the supervisor can restart adopted
-    /// engines of that build.
-    pub(crate) fn clone_backup(&self) -> std::io::Result<supervision::PreviousImage> {
-        Ok(supervision::PreviousImage {
-            build: self.build.clone(),
-            image: self.image.try_clone()?,
-            sysroot: self.sysroot.clone(),
-        })
-    }
-
-    /// The image's descriptor, the sysroot its successor starts with, and the narrowed window,
-    /// which the caller keeps until a successor of the image either served or did not.
-    pub(crate) fn into_parts(self) -> (OwnedFd, Option<Named>, supervision::Within) {
-        (self.image, self.sysroot, self.within)
-    }
+/// Duplicates `previous` so chained successions and supervisor restoration share the same
+/// rollback executable descriptor, sysroot, and build identity.
+pub(crate) fn clone_previous_image(
+    previous: &supervision::PreviousImage,
+) -> std::io::Result<supervision::PreviousImage> {
+    Ok(supervision::PreviousImage {
+        build: previous.build.clone(),
+        image: previous.image.try_clone()?,
+        sysroot: previous.sysroot.clone(),
+    })
 }
 
 /// What a daemon proposes to its successor before anything crosses: everything the successor
@@ -373,7 +321,7 @@ struct LeaderCheckpoint {
     /// Client/admin/command listeners, OS connections, active streams, and retained job records.
     ingress: IngressState,
     /// Pending revision convergence or deferred submission carried across the exec boundary.
-    pending: PendingUpdate,
+    pending: Next,
 }
 
 /// Deployment identity, runtime paths, and agreed interface versions at the checkpoint boundary.
@@ -405,7 +353,7 @@ struct ServingState {
     /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
     /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    launches: Vec<LaunchRecord>,
+    launches: Vec<Launch>,
     /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -441,28 +389,6 @@ struct IngressState {
     /// The leader's job records, in creation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     jobs: Vec<JobSnapshot>,
-}
-
-/// Revision convergence or deferred package submission carried into the successor image.
-#[derive(Debug, Serialize, Deserialize)]
-struct PendingUpdate {
-    then: Option<Change>,
-    /// The submission the successor reads and applies ([`Next::Apply`]); a checkpoint that states
-    /// none carries a revision this daemon began, in `then`, or nothing to converge.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    submitted: Option<Submitted>,
-}
-
-impl PendingUpdate {
-    /// Resolves what the successor does once resumed: apply a deferred package submission,
-    /// converge an in-flight revision, or serve as handed over.
-    fn into_next(self) -> Next {
-        match (self.then, self.submitted) {
-            (_, Some(submitted)) => Next::Apply(submitted),
-            (Some(change), None) => Next::Converge(change),
-            (None, None) => Next::Serve,
-        }
-    }
 }
 
 /// One polled background job record carried across either an in-place daemon succession or a
@@ -657,11 +583,6 @@ pub(crate) async fn exec(
         sysroot,
         members,
     } = target;
-    let (then, submitted) = match next {
-        Next::Serve => (None, None),
-        Next::Converge(change) => (Some(change), None),
-        Next::Apply(submitted) => (None, Some(submitted)),
-    };
     let ExecContext {
         address,
         deployment,
@@ -678,7 +599,7 @@ pub(crate) async fn exec(
     // What the successor would go on with, which it checks while the deployment serves.
     let own_sysroot = Named::of_process()?;
     let engines = leader.engine_snapshot()?;
-    let serving = engines[0].config.clone();
+    let serving = leader.serving_config();
     let node = crate::config::leader_host(&serving);
     let options = config.unwrap_or_else(|| serving.clone());
     let proposal = Proposal::Leader(LeaderProposal {
@@ -689,8 +610,8 @@ pub(crate) async fn exec(
         config: crate::config::printed(&options)?,
         replicas: engines
             .iter()
-            .map(|replica| crate::config::printed(&replica.config))
-            .collect::<anyhow::Result<Vec<_>>>()?,
+            .map(|(replica, _)| replica.config.clone())
+            .collect(),
         address,
     });
     let began = std::time::Instant::now();
@@ -756,14 +677,10 @@ pub(crate) async fn exec(
             let control = leader
                 .control()
                 .context("this leader starts no engine of its own")?;
-            let replica_configs = engines
-                .iter()
-                .map(|replica| crate::config::printed(&replica.config))
-                .collect::<anyhow::Result<Vec<_>>>()?;
             let requests = control.checkpoint_requests(&mut fds)?;
-            anyhow::Ok((engines, processes, control, replica_configs, requests))
+            anyhow::Ok((engines, processes, control, requests))
         })();
-        let (engines, processes, control, replica_configs, requests) = match prepared {
+        let (engines, processes, control, requests) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return Err(abandon(successor, &daemon, &node, error)),
         };
@@ -785,10 +702,12 @@ pub(crate) async fn exec(
             Err(error) => return Err(abandon(successor, &daemon, &node, error)),
         };
 
+        // Capture spoken interface versions before moving snapshots into `checkpoint_controls`.
+        let spoken = spoken_versions(&daemon, &engines);
+
         // The engines' control connections: each is given back to its client unless the successor
         // serves.
-        let (replicas, controlled) = match checkpoint_controls(&engines, replica_configs, &mut fds)
-        {
+        let (replicas, controlled) = match checkpoint_controls(engines, &mut fds) {
             Ok(checkpointed) => checkpointed,
             Err(error) => return Err(abandon(successor, &daemon, &node, error)),
         };
@@ -832,7 +751,7 @@ pub(crate) async fn exec(
                 instance,
                 deployment,
                 versions: proto::ENGINE_INTERFACE,
-                spoken: spoken_versions(&daemon, &engines),
+                spoken,
                 storage: storage_version(&daemon),
             },
             serving: ServingState {
@@ -860,15 +779,13 @@ pub(crate) async fn exec(
                 streams,
                 jobs,
             },
-            pending: PendingUpdate { then, submitted },
+            pending: next,
         };
         // The engines dial the request socket again once the successor goes on; the dial waits in
         // its backlog until the successor accepts it.
         let request_address = control.request_address();
-        for replica in &engines {
-            if let Some(client) = &replica.client {
-                client.attach(request_address);
-            }
+        for (_, client) in &controlled {
+            client.attach(request_address);
         }
         let t_encode = std::time::Instant::now();
         let mut checkpoint_bytes = 0usize;
@@ -926,7 +843,10 @@ pub(crate) async fn exec(
 /// daemon's service keeps (`Daemon::spoken`) and those of `engines`' request links.
 fn spoken_versions(
     daemon: &Mutex<Option<Daemon>>,
-    engines: &[crate::leader::replica::EngineSnapshot],
+    engines: &[(
+        ReplicaSnapshot,
+        Option<Arc<crate::engine::client::EngineClient>>,
+    )],
 ) -> Vec<u32> {
     let spoken = service::lock(daemon)
         .as_ref()
@@ -936,9 +856,8 @@ fn spoken_versions(
         .engine
         .iter()
         .copied()
-        .chain(engines.iter().flat_map(|replica| {
-            replica
-                .client
+        .chain(engines.iter().flat_map(|(_, client)| {
+            client
                 .as_ref()
                 .into_iter()
                 .flat_map(|client| client.interfaces().collect::<Vec<_>>())
@@ -1033,31 +952,20 @@ type Controlled = Vec<(usize, Arc<crate::engine::client::EngineClient>)>;
 /// A control connection that cannot be checkpointed, or has frames still to write; every
 /// connection taken before it is given back first.
 fn checkpoint_controls(
-    engines: &[crate::leader::replica::EngineSnapshot],
-    configs: Vec<String>,
+    engines: Vec<(
+        ReplicaSnapshot,
+        Option<Arc<crate::engine::client::EngineClient>>,
+    )>,
     fds: &mut FdTable,
 ) -> anyhow::Result<(Vec<ReplicaSnapshot>, Controlled)> {
     let mut controlled = Vec::new();
-    let mut replicas = Vec::new();
-    for (index, (replica, config)) in engines.iter().zip(configs).enumerate() {
-        let mut snapshot = ReplicaSnapshot {
-            control: None,
-            peer_controls: Vec::new(),
-            engine: replica.engine,
-            next_engine: replica.next_engine,
-            processes: replica.processes.clone(),
-            served: replica.served.clone(),
-            config,
-            paused: replica.paused,
-            asleep: replica.asleep,
-            sleep_paused: replica.sleep_paused,
-            unavailable: replica.unavailable.clone(),
-            relaunch: replica.relaunch,
-        };
-        let taken = match replica.client.as_ref() {
+    let mut replicas = Vec::with_capacity(engines.len());
+    for (index, (mut snapshot, client)) in engines.into_iter().enumerate() {
+        let taken = match client {
             Some(client) => {
-                controlled.push((index, Arc::clone(client)));
-                take_world_controls(client, &mut snapshot, fds)
+                let result = take_world_controls(&client, &mut snapshot, fds);
+                controlled.push((index, client));
+                result
             }
             None => Ok(()),
         };
@@ -1358,7 +1266,7 @@ pub(crate) fn follow_shell() {
 /// Fails, before anything was taken over, when `channel` is not the predecessor's.
 pub(crate) async fn succeed(
     channel: OwnedFd,
-    shutdown: &CancellationToken,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<ResumedNode> {
     let began = std::time::Instant::now();
     let mut predecessor = Predecessor::new(channel)?;
@@ -1425,45 +1333,8 @@ pub(crate) async fn succeed(
                     .context("decoding the member checkpoint"),
             );
             let storage = predecessor.take_storage();
-            let mut restored = restore_member(checkpoint, config, fds, storage, &mut predecessor);
-            info!(
-                exec_id = restored.exec_id,
-                restore_ms = boundary.elapsed().as_millis() as u64,
-                "this process serves the member the boundary checkpointed"
-            );
-            predecessor.serve();
-            if let Err(error) =
-                restored
-                    .state
-                    .reply_member_exec(restored.exec_id, true, String::new())
-            {
-                warn!(
-                    exec_id = restored.exec_id,
-                    "answering the leader's exec failed: {error:#}"
-                );
-            }
-            let RestoredMember {
-                config,
-                deployment,
-                identity,
-                instance,
-                ready,
-                command,
-                previous,
-                state,
-                ..
-            } = restored;
-            let daemon = Daemon::resume_member_state(state)?;
-            Ok(ResumedNode::Member(Box::new(ResumedMember {
-                config,
-                deployment,
-                identity,
-                instance,
-                ready,
-                command,
-                daemon,
-                previous,
-            })))
+            let restored = restore_member(checkpoint, config, fds, storage, boundary, predecessor)?;
+            Ok(ResumedNode::Member(Box::new(restored)))
         }
     }
 }
@@ -1490,30 +1361,17 @@ fn accepts_member(proposal: &MemberProposal) -> anyhow::Result<Config> {
     read_config(&proposal.config).context("reading the member's configuration")
 }
 
-/// A member restored from its predecessor's boundary, whose daemon goes on from `state` once it
-/// answered the leader's exec `exec_id`.
-struct RestoredMember {
-    config: Config,
-    deployment: String,
-    identity: crate::config::Identity,
-    instance: service::Instance,
-    ready: Ready,
-    command: crate::connections::command::Listener,
-    previous: Option<Previous>,
-    state: supervision::MemberState,
-    exec_id: u64,
-}
-
 /// Restores the member checkpointed in `checkpoint` with its descriptor table `fds`, the
 /// configuration its proposal stated, and `storage`, the storage server switched over before.
-/// Every failure refuses the succession ([`Predecessor::refuse`]).
+/// Every failure before `predecessor.serve()` refuses the succession ([`Predecessor::refuse`]).
 fn restore_member(
     checkpoint: MemberCheckpoint,
     config: Config,
     mut fds: FdTable,
     storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
-    predecessor: &mut Predecessor,
-) -> RestoredMember {
+    boundary: std::time::Instant,
+    mut predecessor: Predecessor,
+) -> anyhow::Result<RestoredMember> {
     let MemberCheckpoint {
         deployment,
         host,
@@ -1548,16 +1406,26 @@ fn restore_member(
     let window = supervision::VersionWindow::new();
     let previous = predecessor.require(
         previous
-            .map(|slot| {
-                fds.take(slot)
-                    .map(|image| Previous::new(image, sysroot, previous_build, versions, &window))
+            .map(|slot| -> anyhow::Result<_> {
+                let build = previous_build.context(
+                    "member checkpoint carrying a previous rollback image must state previous_build",
+                )?;
+                let image = fds.take(slot)?;
+                Ok((
+                    supervision::PreviousImage {
+                        build: Some(build),
+                        image,
+                        sysroot,
+                    },
+                    window.narrow(versions),
+                ))
             })
             .transpose(),
     );
     let supervisor_previous = predecessor.require(
         previous
             .as_ref()
-            .map(Previous::clone_backup)
+            .map(|(held, _)| clone_previous_image(held))
             .transpose()
             .context("duplicating the previous member executable for supervision"),
     );
@@ -1565,7 +1433,7 @@ fn restore_member(
         crate::connections::command::Listener::restore(command, &mut fds, &deployment)
             .context("restoring the member command socket"),
     );
-    let state = predecessor.require(supervision::MemberState::restore(
+    let mut state = predecessor.require(supervision::MemberState::restore(
         host,
         service,
         &mut fds,
@@ -1576,17 +1444,26 @@ fn restore_member(
     let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());
     ready.report(service::State::Serving);
-    RestoredMember {
+    info!(
+        exec_id,
+        restore_ms = boundary.elapsed().as_millis() as u64,
+        "this process serves the member the boundary checkpointed"
+    );
+    predecessor.serve();
+    if let Err(error) = state.reply_member_exec(exec_id, true, String::new()) {
+        warn!(exec_id, "answering the leader's exec failed: {error:#}");
+    }
+    let daemon = Daemon::resume_member_state(state)?;
+    Ok(RestoredMember {
         config,
         deployment,
         identity,
         instance,
         ready,
         command,
+        daemon,
         previous,
-        state,
-        exec_id,
-    }
+    })
 }
 
 /// The sockets the other nodes reach this node at, bound when the configuration this image serves
@@ -1723,7 +1600,7 @@ struct RestoredIngress {
 struct RestoredSupervision {
     service: ServiceSnapshot,
     service_fds: Vec<usize>,
-    previous: Option<Previous>,
+    previous: Option<(supervision::PreviousImage, supervision::Within)>,
     supervisor_previous: Option<supervision::PreviousImage>,
 }
 
@@ -1732,7 +1609,6 @@ struct RestoredSupervision {
 /// snapshot and descriptor slot indices alongside it.
 fn restore_previous_image(
     supervision: SupervisionState,
-    replicas: &[ReplicaSnapshot],
     versions: service::Versions,
     next: &Next,
     window: &supervision::VersionWindow,
@@ -1745,24 +1621,32 @@ fn restore_previous_image(
         sysroot,
         previous_build,
     } = supervision;
-    // An older daemon image that predates `previous_build` still records each replica's engine
-    // build in `served.engine_config.executable`; infer the previous build from adopted replicas
-    // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
-    let current_build = builder::sysroot::engine_build();
-    let previous_build =
-        previous_build.or_else(|| inferred_previous_build(replicas, &current_build));
     // The image whose daemon passed the deployment on is held while a change it was passed on
     // for may still roll back to it; one passed on to serve is not.
-    let previous = previous_slot
-        .map(|slot| fds.take(slot))
-        .transpose()?
-        .and_then(|image| {
-            (*next != Next::Serve)
-                .then(|| Previous::new(image, sysroot, previous_build, versions, window))
-        });
+    let previous = match previous_slot {
+        Some(slot) => {
+            let image = fds.take(slot)?;
+            if *next != Next::Serve {
+                let build = previous_build.context(
+                    "leader checkpoint carrying a previous rollback image must state previous_build",
+                )?;
+                Some((
+                    supervision::PreviousImage {
+                        build: Some(build),
+                        image,
+                        sysroot,
+                    },
+                    window.narrow(versions),
+                ))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let supervisor_previous = previous
         .as_ref()
-        .map(Previous::clone_backup)
+        .map(|(held, _)| clone_previous_image(held))
         .transpose()
         .context("duplicating the previous leader executable for supervision")?;
     Ok(RestoredSupervision {
@@ -1836,11 +1720,17 @@ async fn restore(
     checkpoint: LeaderCheckpoint,
     mut config: Config,
     mut fds: FdTable,
-    shutdown: &CancellationToken,
+    shutdown: CancellationToken,
     moved: Option<Listener>,
     storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
     predecessor: &mut Predecessor,
-) -> Resumed {
+) -> (
+    super::serve::Start,
+    super::serve::Deployment,
+    Listener,
+    Listener,
+    crate::connections::command::Listener,
+) {
     let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
     let LeaderCheckpoint {
@@ -1866,13 +1756,12 @@ async fn restore(
             },
         supervision,
         ingress,
-        pending,
+        pending: next,
     } = checkpoint;
 
     // The sockets of a leader that begins to lead several nodes are bound before anything is
     // taken over.
     let network = predecessor.require(bind_network(&supervision.service, &config));
-    let next = pending.into_next();
     config.service.server.api_key = api_key;
     let stated = Stated::from_paths(stated);
     let window = supervision::VersionWindow::new();
@@ -1883,7 +1772,6 @@ async fn restore(
         supervisor_previous,
     } = predecessor.require(restore_previous_image(
         supervision,
-        &replicas,
         versions,
         &next,
         &window,
@@ -2042,25 +1930,35 @@ async fn restore(
         "this process goes on with the deployment the boundary checkpointed"
     );
 
-    Resumed {
-        config,
-        stated,
+    let token = shutdown.clone();
+    let start = super::serve::Start {
+        options: config.clone(),
         deployment,
         revisions,
         recorder,
         instance,
         ready,
-        leader,
         connections,
+        shutdown,
+    };
+    let deployment = super::serve::Deployment {
+        config,
+        stated,
+        leader,
+        daemon: Some(daemon),
         streams: restored_ingress.streams,
-        daemon,
-        listener: restored_ingress.listener,
-        admin: restored_ingress.admin,
-        command: restored_ingress.command,
+        token,
         next,
         commanded: restored_ingress.commanded,
         previous,
-    }
+    };
+    (
+        start,
+        deployment,
+        restored_ingress.listener,
+        restored_ingress.admin,
+        restored_ingress.command,
+    )
 }
 
 /// The client listener the boundary checkpointed; or `moved`, the one this image bound at the
@@ -2134,16 +2032,6 @@ fn restore_controls(
             Ok((replica, WorldControls { head, peers }))
         })
         .collect()
-}
-
-/// Infers the previous daemon's engine build from adopted replicas when resuming a checkpoint
-/// written by an older daemon that did not record `previous_build`.
-fn inferred_previous_build(replicas: &[ReplicaSnapshot], current_build: &str) -> Option<String> {
-    replicas
-        .iter()
-        .map(|replica| replica.served.engine_config.executable.as_str())
-        .find(|build| !build.is_empty() && *build != current_build)
-        .map(str::to_owned)
 }
 
 /// Rewrites a single-node launch's recorded host identity (`host`, `engine_host`, and matching
