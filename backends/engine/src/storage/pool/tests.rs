@@ -359,7 +359,7 @@ fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
     let mut cache = KvStorage::open(
         config,
         (device, &[], 1),
-        &crate::storage::exclusive::LocalStorage,
+        &crate::storage::exclusive::LocalStorage::default(),
         &stream,
     )
     .unwrap();
@@ -844,7 +844,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         queue_depth: 2,
         write_protection: WriteProtection::Always,
     };
-    let storage = crate::storage::exclusive::LocalStorage;
+    let storage = crate::storage::exclusive::LocalStorage::default();
     // With `initial_rw_segments = None` and no explicit segment table, `KvStorage::open` reserves
     // only 1 initial `MutableArena` segment and maps the remaining `units - 1` into
     // `ImmutableArena` (no hardcoded 50% split cap).
@@ -1103,7 +1103,7 @@ fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
                 write_protection: WriteProtection::Always,
             },
             (device, &[], 1),
-            &crate::storage::exclusive::LocalStorage,
+            &crate::storage::exclusive::LocalStorage::default(),
             &stream,
         )
         .unwrap();
@@ -1149,7 +1149,7 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
             write_protection: WriteProtection::Off,
         },
         (device, &[], 1),
-        &crate::storage::exclusive::LocalStorage,
+        &crate::storage::exclusive::LocalStorage::default(),
         &stream,
     )
     .unwrap();

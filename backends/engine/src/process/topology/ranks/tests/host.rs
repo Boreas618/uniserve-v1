@@ -205,6 +205,7 @@ fn no_two_layouts_state_one_host_region_with_two_shapes_and_an_epoch_of_each_ope
             epoch,
             epoch,
             server.claim(epoch),
+            crate::storage::client::StorageContext::default(),
         )
         .unwrap();
         if let Err(error) = head.open(open) {
@@ -266,6 +267,7 @@ fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_besid
             epoch,
             epoch,
             server.claim(epoch),
+            crate::storage::client::StorageContext::default(),
         )
         .unwrap();
         if let Err(error) = head.open(open) {

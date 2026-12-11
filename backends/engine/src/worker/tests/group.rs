@@ -993,7 +993,7 @@ impl HeldArena {
         let cache = KvStorage::open(
             config,
             (device, &[], 1),
-            &crate::storage::exclusive::LocalStorage,
+            &crate::storage::exclusive::LocalStorage::default(),
             &stream,
         )
         .unwrap();

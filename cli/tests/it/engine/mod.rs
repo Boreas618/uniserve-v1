@@ -353,6 +353,7 @@ fn holds_session(
         epoch,
         generation,
         claim.0,
+        engine::storage::client::StorageContext::default(),
     )
     .unwrap();
     let empty = storage::runtime::Open {

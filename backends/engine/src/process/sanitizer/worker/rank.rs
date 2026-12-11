@@ -313,10 +313,13 @@ fn open_sanitizer_rank(
     );
     let mut booked = baseline.saturating_add(kv_total_bytes);
     reserve_outside(client, device, booked, memory_limit)?;
+    let local_storage = crate::storage::exclusive::LocalStorage::with_cancel(
+        client.and_then(|c| c.cancel().cloned()),
+    );
     let mut cache = KvStorage::open(
         cache_config,
         (device, &[], super::super::SANITIZER_ENGINE_ID),
-        &crate::storage::exclusive::LocalStorage,
+        &local_storage,
         &stream,
     )
     .context("opening the sanitizer rank's PoisonPool arena")?;

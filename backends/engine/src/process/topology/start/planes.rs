@@ -244,12 +244,19 @@ impl StorageTeardown {
             session,
         } = self;
         let mut result: Result<()> = Ok(());
-        // When running under a resident `Process` (`has_runtime()`), sibling epochs may still own
-        // active device streams and pooled slabs on the shared `DeviceRuntime`, so only standalone
-        // (non-hosted) engines enter `begin_discard` or `PrimaryContext::reset_all` here. Under a
-        // resident `Process`, final runtime shutdown and `reset_devices_on_exit` occur strictly
-        // when the last active epoch exits.
-        let hosted = crate::process::control::host::has_runtime();
+        // When running under a resident `Process` (an explicit `DeviceRuntime` bound to the
+        // epoch's storage clients), sibling epochs may still own active device streams and pooled
+        // slabs on the shared `DeviceRuntime`, so only standalone (non-hosted) engines enter
+        // `begin_discard` or `PrimaryContext::reset_all` here. Under a resident `Process`, final
+        // runtime shutdown and `reset_devices_on_exit` occur strictly when the last active epoch
+        // exits.
+        let hosted = head
+            .as_ref()
+            .is_some_and(|client| client.runtime().is_some())
+            || peer_hosts
+                .as_ref()
+                .is_some_and(|client| client.runtime().is_some())
+            || binding.has_runtime();
         if devices && !hosted {
             platform::reclaim::begin_discard();
         }

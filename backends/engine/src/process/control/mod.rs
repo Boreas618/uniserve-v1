@@ -544,6 +544,9 @@ pub(crate) struct EpochLoop {
     /// in-flight rank startup and `HostGroup` collectives unwind immediately when `StopEpoch`,
     /// `SIGTERM`, or `Shutdown` arrives.
     pub(in crate::process) cancel: Arc<CancelSignal>,
+    /// Resident host [`platform::runtime::DeviceRuntime`] captured at epoch creation (if hosted)
+    /// so fault health checks do not depend on thread-local state.
+    runtime: Option<Arc<dyn platform::runtime::DeviceRuntime>>,
     /// Current startup stage label reported in `EngineState::Starting` progress frames.
     pub(in crate::process) start_stage: &'static str,
     /// Sender dropped when startup ends, fails, or is cancelled so multi-host startup `Select`
@@ -593,6 +596,7 @@ impl EpochLoop {
     ) -> Result<Self> {
         let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
         let mut ctx = host::EpochContext::current();
+        let runtime = ctx.runtime.clone();
         let cancel = match ctx.cancel.clone() {
             Some(cancel) => cancel,
             None => Arc::new(CancelSignal::new().context("creating epoch cancel signal")?),
@@ -647,6 +651,7 @@ impl EpochLoop {
             terminated: false,
             sticky_fault: false,
             cancel,
+            runtime,
             start_stage: "starting",
             start_cancel_tx: Some(start_cancel_tx),
             start_cancel_rx,
@@ -656,6 +661,14 @@ impl EpochLoop {
             start_done: None,
             announced_handler_metadata: 0,
         })
+    }
+
+    /// Returns `true` when either no resident host runtime is bound to this epoch or the bound
+    /// runtime reports healthy status.
+    fn runtime_healthy(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.health().is_healthy())
     }
 
     /// Returns a [`StartProgress`] handle bound to this control loop's inbox and startup
@@ -1114,7 +1127,7 @@ impl EpochLoop {
                 .workers
                 .iter()
                 .any(|worker| worker.fault().is_some())
-        }) || !host::runtime_healthy()
+        }) || !self.runtime_healthy()
         {
             self.sticky_fault = true;
         }
@@ -1245,7 +1258,7 @@ impl EpochLoop {
             }),
             (Err(error), Ok(())) => {
                 // Escalate only if a host runtime fault surfaced while closing the slot.
-                let sticky_fault = !host::runtime_healthy();
+                let sticky_fault = !self.runtime_healthy();
                 Err(Failed {
                     error,
                     engine: None,

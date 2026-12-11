@@ -795,7 +795,10 @@ pub(crate) fn load_ranks_with_hook(
     // When the host runtime opened with deferred context retention (after startup OOM), ensure
     // every managed device's context is recorded and symmetric local P2P access is enabled once
     // rank loading has reclaimed room and retained primary contexts.
-    if let Some(runtime) = crate::process::control::host::current_runtime() {
+    if let Some(runtime) = ranks
+        .iter()
+        .find_map(|rank| rank.client.as_deref().and_then(StorageClient::runtime))
+    {
         runtime
             .ensure_peer_access()
             .context("enabling local peer-to-peer access across runtime devices")?;
@@ -1248,6 +1251,7 @@ fn load_rank(
     // Exchange Step 1 readiness across `host` before entering Step 3 (`communicator_over`) so a
     // single-rank storage/context failure never strands peer ranks inside the first collective.
     let step1_local = (|| -> Result<_> {
+        let storage_ctx = crate::process::control::host::EpochContext::current().storage_context();
         let state = match backing {
             Backing::Serving { storage, .. } => {
                 let client = StorageClient::connect_rank(
@@ -1255,6 +1259,7 @@ fn load_rank(
                     model_runner.group(),
                     model_runner.rank(),
                     model_runner.engine_id(),
+                    storage_ctx,
                 )
                 .context("connecting to the Storage Server")?;
                 let (_, fraction) = model_runner.fractions()?;
@@ -1302,6 +1307,7 @@ fn load_rank(
                     model_runner.group(),
                     model_runner.rank(),
                     engine_id,
+                    storage_ctx,
                 )
                 .context("connecting the sanitizer rank to the Storage Server")?;
                 let private = client
@@ -1865,10 +1871,17 @@ fn load_rank(
             // colocated or P2P VMM when offloaded onto an idle GPU), and any other weight (one
             // the model writes after its load) lies in this process's own memory.
             let weight_source = weight_sources.get(host_share.0).copied().unwrap_or(device);
+            let serving = if weight_source == device {
+                crate::process::control::host::serving_weight_stores(device)
+            } else {
+                Vec::new()
+            };
             let store = Arc::new(WeightStore::new_readonly_from(
                 Arc::clone(&client),
                 device,
                 weight_source,
+                &serving,
+                platform::current_stream_scope(),
             )?);
             let (model, _) =
                 load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
@@ -2356,7 +2369,7 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
-    let unit = model_runner.segment_granularity(device)?;
+    let unit = model_runner.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
     let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,

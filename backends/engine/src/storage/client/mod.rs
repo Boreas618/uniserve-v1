@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use anyhow::Context as _;
 use platform::DeviceId;
 use platform::private::StorageAccounting;
+use platform::runtime::DeviceRuntime;
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
@@ -72,10 +73,37 @@ pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
 
 use crate::error::{Error, Result};
+use crate::process::control::host::CancelSignal;
 use crate::storage::allocation::Storage;
 use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFootprint};
 use crate::storage::exclusive::{CachePlaneRun, SegmentPart};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
+
+/// Explicit host-level execution context passed into [`StorageClient`] and its owned storage
+/// objects at construction time so the storage layer never reads thread-local process-control
+/// state.
+#[derive(Clone, Default)]
+pub struct StorageContext {
+    pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
+    pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
+    pub(crate) cancel: Option<Arc<CancelSignal>>,
+}
+
+impl StorageContext {
+    /// Constructs a storage context carrying explicit host runtime, device buffer registry, and
+    /// epoch cancellation handles.
+    pub(crate) fn new(
+        runtime: Option<Arc<dyn DeviceRuntime>>,
+        device_buffers: Option<Arc<DeviceBufferRegistry>>,
+        cancel: Option<Arc<CancelSignal>>,
+    ) -> Self {
+        Self {
+            runtime,
+            device_buffers,
+            cancel,
+        }
+    }
+}
 
 /// The Storage Server a rank retains its storage at, and its deployment's claim there: what a
 /// rank's connection is made from ([`StorageClient::connect_rank`]).
@@ -153,9 +181,15 @@ struct StorageClientInner {
     /// `platform::private` (`WindowBegin`/`WindowEnd`/`RequestReclaim`) with its own server-side
     /// `WindowOwner` identity.
     window_launch: Option<(PathBuf, Role)>,
+    /// Resident host [`DeviceRuntime`] providing pooled VMM slabs and local peer device discovery;
+    /// `None` for standalone engines outside a hosted `Process`.
+    runtime: Option<Arc<dyn DeviceRuntime>>,
     /// Host-owned registry of live in-process device buffers for zero-IPC P2P copies across
-    /// co-resident co-resident epochs.
+    /// co-resident epochs.
     buffers: Arc<DeviceBufferRegistry>,
+    /// Epoch cancellation signal propagated into owned segmented storages, extents, and buffer
+    /// drains so waits unwind promptly on shutdown without reading thread-local state.
+    cancel: Option<Arc<CancelSignal>>,
     /// Single-owner per-device [`SanitizerAccounting`] handles registered by this client so
     /// explicit `reserve_sanitizer` calls route over the exact same Storage Server connection
     /// (`WindowOwner`) as private VMM deltas and `MeasuredWindow` settlements.
@@ -228,6 +262,7 @@ impl StorageClient {
         epoch: u64,
         generation: u64,
         claim: [u8; 16],
+        context: StorageContext,
     ) -> anyhow::Result<Self> {
         let role = Role::Head {
             deployment: deployment.to_owned(),
@@ -242,8 +277,16 @@ impl StorageClient {
             )
         })?;
 
-        Self::over(client, deployment.to_owned(), None, epoch, None, true)
-            .context("starting full-duplex Storage Server head transport")
+        Self::over(
+            client,
+            deployment.to_owned(),
+            None,
+            epoch,
+            None,
+            true,
+            context,
+        )
+        .context("starting full-duplex Storage Server head transport")
     }
 
     /// Connects as rank `rank` of worker group `group`, started by the group's launch
@@ -257,6 +300,7 @@ impl StorageClient {
         group: &str,
         rank: u32,
         generation: u64,
+        context: StorageContext,
     ) -> Result<Arc<Self>> {
         let scope = Scope {
             deployment: launch.deployment.clone(),
@@ -281,6 +325,7 @@ impl StorageClient {
                 launch.epoch,
                 Some((socket, role)),
                 false,
+                context,
             )
             .map_err(|error| storage_error("starting full-duplex storage transport", error))?,
         ))
@@ -295,9 +340,11 @@ impl StorageClient {
         epoch: u64,
         window_launch: Option<(PathBuf, Role)>,
         buffer_events: bool,
+        context: StorageContext,
     ) -> storage::Result<Self> {
         let transport = FullDuplex::from_client(client, buffer_events)?;
-        let buffers = crate::process::control::host::current_device_buffers()
+        let buffers = context
+            .device_buffers
             .unwrap_or_else(|| Arc::new(DeviceBufferRegistry::new()));
         Ok(Self {
             inner: Arc::new(StorageClientInner {
@@ -315,14 +362,26 @@ impl StorageClient {
                 }),
                 session: RwLock::new(None),
                 window_launch,
+                runtime: context.runtime,
                 buffers,
+                cancel: context.cancel,
                 sanitizer_accounting: Mutex::new(BTreeMap::new()),
             }),
         })
     }
 
-    /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident co-resident epochs
-    /// bound to this client's `hlse engine` host (or a client-local registry outside a host).
+    /// Returns the resident [`DeviceRuntime`] bound to this client at construction, if any.
+    pub(crate) fn runtime(&self) -> Option<&Arc<dyn DeviceRuntime>> {
+        self.inner.runtime.as_ref()
+    }
+
+    /// Returns the epoch [`CancelSignal`] bound to this client at construction, if any.
+    pub(crate) fn cancel(&self) -> Option<&Arc<CancelSignal>> {
+        self.inner.cancel.as_ref()
+    }
+
+    /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident epochs bound to
+    /// this client's `hlse engine` host (or a client-local registry outside a host).
     pub(crate) fn device_buffers(&self) -> &Arc<DeviceBufferRegistry> {
         &self.inner.buffers
     }
