@@ -291,6 +291,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _ = self.handoffs.imports.insert(task, imp);
     }
@@ -302,6 +305,8 @@ impl BufferPool {
             final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -381,6 +386,8 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let ghost pre_keys = self.handoffs.imported_sources.keys_spec();
@@ -582,6 +589,8 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _idx = match self.handoffs.imported_sources.find(key) {
@@ -807,6 +816,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.store.refs(id) != 1 {
@@ -1028,6 +1039,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            reclaim_frame(*old(self), *final(self)),
     {
         let mut stale: Vec<ImportSourceKey> = Vec::new();
         if let Some(bucket) = self.handoffs.imported_by_client_region.get(&(client, region)) {
@@ -1064,6 +1076,7 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                reclaim_frame(*old(self), *self),
                 0 <= k <= stale@.len(),
             decreases stale@.len() - k,
         {
@@ -1128,6 +1141,8 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1158,6 +1173,9 @@ impl BufferPool {
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _ = self.handoffs.lends.insert((queue.0, owner), (deadline, queue.1));
@@ -1177,6 +1195,11 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         match self.handoffs.lends.remove(&(client, owner)) {
             Some((_, queue)) => Some((client, queue)),
@@ -1242,10 +1265,19 @@ impl BufferPool {
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             !old(self).handoffs.borrows.dom_spec().contains(key) ==> res.is_none(),
+            final(self).handoffs.borrows.dom_spec() =~= old(self).handoffs.borrows.dom_spec().insert(key),
+            final(self).handoffs.borrows.map_view() =~= old(self).handoffs.borrows.map_view().insert(key, held),
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
         let ghost pre_gh = self._ghost_held@;
@@ -1357,10 +1389,23 @@ impl BufferPool {
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             !final(self).handoffs.borrows.dom_spec().contains(key),
+            borrows_removed_key(old(self).handoffs.borrows, final(self).handoffs.borrows, key),
+            match res {
+                Some(blks) => old(self).handoffs.borrows.dom_spec().contains(key)
+                    && old(self).handoffs.borrows.map_view()[key] == blks,
+                None => !old(self).handoffs.borrows.dom_spec().contains(key),
+            },
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
         let ghost pre_gh = self._ghost_held@;
@@ -1468,6 +1513,15 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.borrows.dom_spec() =~= old(self).handoffs.borrows.dom_spec(),
+            forall|k2: (u64, ClientId, OwnerId)|
+                old(self).handoffs.borrows.dom_spec().contains(k2) && k2 != key ==>
+                    final(self).handoffs.borrows.map_view()[k2] == old(self).handoffs.borrows.map_view()[k2],
+            final(self).handoffs.borrows.map_view()[key]@ =~= old(self).handoffs.borrows.map_view()[key]@ + extra@,
     {
         let idx = match self.handoffs.borrows.find(&key) {
             Some(i) => i,
@@ -1559,6 +1613,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).handoffs.follows.dom_spec().contains(task),
     {
@@ -1583,6 +1639,8 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         self.handoffs.follows.remove(&task)
@@ -1606,6 +1664,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _ = self.handoffs.peer_follows.insert(key, follow);
@@ -1630,6 +1690,11 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).paging.placing == old(self).paging.placing,
     {
         self.handoffs.peer_follows.remove(&key)
     }

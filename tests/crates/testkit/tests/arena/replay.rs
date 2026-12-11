@@ -259,13 +259,14 @@ impl Backend<'_> {
                                 "the arena holds nothing before its first question"
                             );
                         }
-                        let demands: Vec<Demand> = question.demands().iter().map(demand).collect();
+                        let demands: Vec<Demand> =
+                            question.demands().iter().map(|(_, d)| demand(d)).collect();
                         let offsets = self.allocator.allocate(&demands);
                         inputs.push_back(question.answer(offsets));
                     }
                     Output::Migrate(question) => {
                         let unplaced: Vec<Demand> =
-                            question.unplaced().iter().map(demand).collect();
+                            question.unplaced().iter().map(|(_, d)| demand(d)).collect();
                         let moves: Vec<_> = self
                             .allocator
                             .migrate(&unplaced)

@@ -322,12 +322,9 @@ impl Fixture {
                     while d < demands.len() {
                         // The demands of one page set are listed one after another, all in one
                         // arena: the set is placed whole or not at all.
-                        let block = demands[d].block;
-                        let size = demands[d..]
-                            .iter()
-                            .take_while(|demand| demand.block == block)
-                            .count();
-                        let free = self.free_pages.get_mut(&demands[d].arena).unwrap();
+                        let block = demands[d].0;
+                        let size = demands[d..].iter().take_while(|(b, _)| *b == block).count();
+                        let free = self.free_pages.get_mut(&demands[d].1.arena).unwrap();
                         let taken: Vec<u64> = free.iter().copied().take(size).collect();
                         if taken.len() == size {
                             for offset in &taken {

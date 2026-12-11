@@ -763,13 +763,13 @@ pub(super) open spec fn spec_flight_index_wf(
 }
 
 /// Count of demands in `ds` whose `copy_of` references page key `k`.
-pub(super) open spec fn spec_demands_page_count(ds: Seq<Demand>, k: (u32, u64, u64)) -> nat
+pub(super) open spec fn spec_demands_page_count(ds: Seq<(BlockId, Demand)>, k: (u32, u64, u64)) -> nat
     decreases ds.len(),
 {
     if ds.len() == 0 {
         0
     } else {
-        let hit: nat = match ds.last().copy_of {
+        let hit: nat = match ds.last().1.copy_of {
             Some(Location::Page(p)) if spec_page_key(p) == k => 1,
             _ => 0,
         };
@@ -778,7 +778,7 @@ pub(super) open spec fn spec_demands_page_count(ds: Seq<Demand>, k: (u32, u64, u
 }
 
 /// Count of queued publish demands across `batches` whose `copy_of` references page key `k`.
-pub(super) open spec fn spec_batches_page_count(bs: Seq<Vec<Demand>>, k: (u32, u64, u64)) -> nat
+pub(super) open spec fn spec_batches_page_count(bs: Seq<Vec<(BlockId, Demand)>>, k: (u32, u64, u64)) -> nat
     decreases bs.len(),
 {
     if bs.len() == 0 {
@@ -801,7 +801,7 @@ pub(super) open spec fn spec_question_page_count(q: Question, k: (u32, u64, u64)
 #[verifier::opaque]
 pub(super) open spec fn spec_publish_index_wf(
     q: Question,
-    pending_publishes: Seq<Vec<Demand>>,
+    pending_publishes: Seq<Vec<(BlockId, Demand)>>,
     counts: Map<(u32, u64, u64), u64>,
 ) -> bool {
     forall|k: (u32, u64, u64)| {
@@ -815,8 +815,8 @@ pub(super) open spec fn spec_publish_index_wf(
 
 /// Adding a batch at the tail of `bs` adds its page counts cleanly.
 pub(super) proof fn lemma_batches_page_count_push(
-    bs: Seq<Vec<Demand>>,
-    batch: Vec<Demand>,
+    bs: Seq<Vec<(BlockId, Demand)>>,
+    batch: Vec<(BlockId, Demand)>,
     k: (u32, u64, u64),
 )
     ensures
@@ -828,8 +828,8 @@ pub(super) proof fn lemma_batches_page_count_push(
         let p = bs.push(batch);
         assert(p.len() == 1);
         assert(p[0] == batch);
-        assert(p.subrange(1, 1) =~= Seq::<Vec<Demand>>::empty());
-        assert(spec_batches_page_count(Seq::<Vec<Demand>>::empty(), k) == 0);
+        assert(p.subrange(1, 1) =~= Seq::<Vec<(BlockId, Demand)>>::empty());
+        assert(spec_batches_page_count(Seq::<Vec<(BlockId, Demand)>>::empty(), k) == 0);
         assert(spec_batches_page_count(p, k) == spec_demands_page_count(p[0]@, k) + spec_batches_page_count(p.subrange(1, 1), k));
     } else {
         let p = bs.push(batch);
@@ -1136,7 +1136,7 @@ pub(super) proof fn lemma_flight_index_same_sources(
 
 /// A demand slice whose `spec_demands_page_count(ds, k) == 0` contains no demand referencing `k`.
 pub(super) proof fn lemma_demands_page_count_zero(
-    ds: Seq<Demand>,
+    ds: Seq<(BlockId, Demand)>,
     k: (u32, u64, u64),
     i: int,
 )
@@ -1144,7 +1144,7 @@ pub(super) proof fn lemma_demands_page_count_zero(
         spec_demands_page_count(ds, k) == 0,
         0 <= i < ds.len(),
     ensures
-        match ds[i].copy_of {
+        match ds[i].1.copy_of {
             Some(Location::Page(p)) => spec_page_key(p) != k,
             _ => true,
         },
@@ -1160,7 +1160,7 @@ pub(super) proof fn lemma_demands_page_count_zero(
 
 /// A batch queue whose `spec_batches_page_count(bs, k) == 0` has count 0 in every batch.
 pub(super) proof fn lemma_batches_page_count_zero(
-    bs: Seq<Vec<Demand>>,
+    bs: Seq<Vec<(BlockId, Demand)>>,
     k: (u32, u64, u64),
     b: int,
 )
@@ -1465,11 +1465,11 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
 /// only a step's proof reveals it, so the proofs of the other inputs do not instantiate its
 /// quantifiers.
 #[verifier::opaque]
-pub open spec fn step_named(pre: ArenasView, post: ArenasView, stamp: Stamp, queue: QueueId, demands: Seq<Demand>) -> bool {
+pub open spec fn step_named(pre: ArenasView, post: ArenasView, stamp: Stamp, queue: QueueId, demands: Seq<(BlockId, Demand)>) -> bool {
     &&& names_kept(pre.names, post.names)
-    &&& stamp.0 != pre.lessee.0 ==> forall|i: int| 0 <= i < demands.len() ==> named(post, #[trigger] demands[i].block, queue)
+    &&& stamp.0 != pre.lessee.0 ==> forall|i: int| 0 <= i < demands.len() ==> named(post, #[trigger] demands[i].0, queue)
     &&& forall|b: BlockId, q: QueueId| #[trigger] named(post, b, q) ==> named(pre, b, q) || (q == queue && stamp.0 != pre.lessee.0
-        && exists|i: int| 0 <= i < demands.len() && (#[trigger] demands[i]).block == b)
+        && exists|i: int| 0 <= i < demands.len() && (#[trigger] demands[i]).0 == b)
 }
 
 /// The names after a pin of `block` by queue pair `queue`: every name is kept, and a queue pair
@@ -1522,6 +1522,7 @@ pub open spec fn close_named(pre: ArenasView, post: ArenasView, client: ClientId
 /// What a step leaves as it was, or only lets grow.
 pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     &&& post.owner == pre.owner
+    &&& post.tag == pre.tag
     &&& match input {
         Input::Lease { .. } => true,
         Input::Step { stamp, queue, demands } => post.lessee == pre.lessee && post.lessee_open == pre.lessee_open
@@ -1659,8 +1660,8 @@ pub open spec fn fresh_one(pre: ArenasView, post: ArenasView, input: Input, a: i
         Hold::Live(b) => match input {
             Input::Answered(ans) => match pre.question {
                 Question::Allocate { id, demands, .. } => id == ans.spec_id() && exists|d: int|
-                    0 <= d < demands@.len() && (#[trigger] demands@[d]).block == b && demands@[d].arena
-                        == pre.arenas[a].index && demands@[d].bytes == x.bytes && demands@[d].align == x.align,
+                    0 <= d < demands@.len() && (#[trigger] demands@[d]).0 == b && demands@[d].1.arena
+                        == pre.arenas[a].index && demands@[d].1.bytes == x.bytes && demands@[d].1.align == x.align,
                 _ => false,
             },
             _ => false,
@@ -1696,12 +1697,14 @@ pub open spec fn spec_fresh(pre: ArenasView, post: ArenasView, input: Input) -> 
 /// What one output the step queued states of the ledger after it.
 pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o: Output) -> bool {
     match o {
-        Output::Allocate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
+        Output::Allocate(q) => pre.next_id <= q.spec_id() < post.next_id && q.spec_ledger() == (post.owner, post.tag)
+            && match post.question {
             Question::Allocate { id, demands, .. } | Question::Publish { id, demands } =>
                 id == q.spec_id() && demands@ == q.spec_demands(),
             _ => false,
         },
-        Output::Migrate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
+        Output::Migrate(q) => pre.next_id <= q.spec_id() < post.next_id && q.spec_ledger() == (post.owner, post.tag)
+            && match post.question {
             Question::Migrate { id, unplaced, .. } => id == q.spec_id() && unplaced@ == q.spec_unplaced(),
             _ => false,
         },
@@ -1710,6 +1713,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
         Output::Move(m) => {
             &&& (is_migrated(input) || is_answered(input))
             &&& pre.next_id <= m.spec_id()
+            &&& m.spec_ledger() == (post.owner, post.tag)
             &&& m.spec_after() == post.writers
             &&& exists|j: int|
                 0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == m.spec_id() && post.flights[j].block
@@ -1833,13 +1837,13 @@ pub open spec fn spec_frees(pre: ArenasView, post: ArenasView, input: Input) -> 
 
 /// An offset that breaks I1 against what the arena held: the demand names no arena, or the page
 /// would be empty, reach past the arena, sit off its alignment, or meet a held range.
-pub open spec fn breaks(pre: ArenasView, d: Demand, offset: Option<u64>) -> bool {
+pub open spec fn breaks(pre: ArenasView, d: (BlockId, Demand), offset: Option<u64>) -> bool {
     match offset {
         Some(o) => !exists|a: int| {
-            &&& #[trigger] at_arena(pre, a, d.arena)
-            &&& d.bytes > 0
-            &&& within(Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) }, pre.arenas[a].bytes)
-            &&& free_in(pre.arenas[a].held, o as int, d.bytes as int)
+            &&& #[trigger] at_arena(pre, a, d.1.arena)
+            &&& d.1.bytes > 0
+            &&& within(Held { offset: o, bytes: d.1.bytes, align: d.1.align, hold: Hold::Live(d.0) }, pre.arenas[a].bytes)
+            &&& free_in(pre.arenas[a].held, o as int, d.1.bytes as int)
         },
         None => false,
     }
@@ -2192,11 +2196,11 @@ pub(super) fn contains_block(blocks: &Vec<BlockId>, b: BlockId) -> (yes: bool)
     false
 }
 
-pub(super) fn copy_demands(s: &Vec<Demand>) -> (t: Vec<Demand>)
+pub(super) fn copy_demands(s: &Vec<(BlockId, Demand)>) -> (t: Vec<(BlockId, Demand)>)
     ensures
         t@ == s@,
 {
-    let mut t: Vec<Demand> = Vec::new();
+    let mut t: Vec<(BlockId, Demand)> = Vec::new();
     let mut i: usize = 0;
     while i < s.len()
         invariant
@@ -2367,7 +2371,7 @@ pub(super) fn page_eq(p: Page, q: Page) -> (yes: bool)
 
 /// `post` is `pre` with `allocate(demands)` asked under `pre`'s next number: the question is open
 /// and its one output queued (the waiting demands are stated apart).
-pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<Demand>, second: bool) -> bool {
+pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<(BlockId, Demand)>, second: bool) -> bool {
     &&& post == (ArenasView {
         question: post.question,
         next_id: (pre.next_id + 1) as u64,
@@ -2385,14 +2389,14 @@ pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<
     &&& post.outputs.len() == pre.outputs.len() + 1
     &&& super::seq_extends(pre.outputs, post.outputs)
     &&& match post.outputs.last() {
-        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_demands() == demands,
+        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_ledger() == (pre.owner, pre.tag) && q.spec_demands() == demands,
         _ => false,
     }
 }
 
 /// `post` is `pre` with publish relocation `allocate(demands)` asked under `pre`'s next number:
 /// the question is open and its one output queued (the waiting demands are stated apart).
-pub open spec fn asked_publish(pre: ArenasView, post: ArenasView, demands: Seq<Demand>) -> bool {
+pub open spec fn asked_publish(pre: ArenasView, post: ArenasView, demands: Seq<(BlockId, Demand)>) -> bool {
     &&& post == (ArenasView {
         question: post.question,
         next_id: (pre.next_id + 1) as u64,
@@ -2410,14 +2414,14 @@ pub open spec fn asked_publish(pre: ArenasView, post: ArenasView, demands: Seq<D
     &&& post.outputs.len() == pre.outputs.len() + 1
     &&& super::seq_extends(pre.outputs, post.outputs)
     &&& match post.outputs.last() {
-        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_demands() == demands,
+        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_ledger() == (pre.owner, pre.tag) && q.spec_demands() == demands,
         _ => false,
     }
 }
 
 /// `post` is `pre` with `migrate(unplaced)` asked under `pre`'s next number, `allocate(retry)` to
 /// be asked again once its moves are done.
-pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<Demand>, retry: Seq<Demand>) -> bool {
+pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<(BlockId, Demand)>, retry: Seq<(BlockId, Demand)>) -> bool {
     &&& post == (ArenasView { question: post.question, next_id: (pre.next_id + 1) as u64, outputs: post.outputs, ..pre })
     &&& pre.next_id < u64::MAX
     &&& match post.question {
@@ -2427,7 +2431,7 @@ pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<
     &&& post.outputs.len() == pre.outputs.len() + 1
     &&& super::seq_extends(pre.outputs, post.outputs)
     &&& match post.outputs.last() {
-        Output::Migrate(q) => q.spec_id() == pre.next_id && q.spec_unplaced() == unplaced,
+        Output::Migrate(q) => q.spec_id() == pre.next_id && q.spec_ledger() == (pre.owner, pre.tag) && q.spec_unplaced() == unplaced,
         _ => false,
     }
 }
@@ -2462,7 +2466,7 @@ pub open spec fn exhausted(pre: ArenasView, post: ArenasView) -> bool {
 }
 
 /// The demands the shortage episode asks for again.
-pub open spec fn waiting_demands(q: Question) -> Seq<Demand> {
+pub open spec fn waiting_demands(q: Question) -> Seq<(BlockId, Demand)> {
     match q {
         Question::Waiting { retry, .. } => retry@,
         _ => Seq::empty(),

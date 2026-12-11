@@ -254,7 +254,7 @@ impl ResizeRig {
         while let Some(out) = Machine::next(&mut self.pool) {
             match out {
                 Output::Allocate(q) => {
-                    let arena = q.demands()[0].arena;
+                    let arena = q.demands()[0].1.arena;
                     let mut answers = Vec::with_capacity(q.demands().len());
                     for _ in q.demands() {
                         if arena == u32::from(self.rw) {

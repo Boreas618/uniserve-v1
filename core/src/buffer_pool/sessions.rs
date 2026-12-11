@@ -188,6 +188,8 @@ impl BufferPool {
             final(self).topology.memories@ == old(self).topology.memories@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
     {
         while self.topology.quota.len() <= space as usize
             invariant
@@ -207,6 +209,8 @@ impl BufferPool {
                 self.topology.memories@ == old(self).topology.memories@,
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
             decreases (space as int) + 1 - self.topology.quota@.len(),
         {
             let empty: Vec<(u64, u64)> = Vec::new();
@@ -237,6 +241,8 @@ impl BufferPool {
             final(self).topology.memories@ == old(self).topology.memories@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).topology.quota@.len() == old(self).topology.quota@.len(),
     {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -1098,6 +1104,9 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut i: usize = 0;
         while i < before.len()
@@ -1115,6 +1124,9 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= before@.len(),
             decreases before@.len() - i,
         {
@@ -3667,13 +3679,16 @@ impl BufferPool {
                 }
             } else if shared.len() > 0 {
                 if let Some(ledger) =
-                    super::arena::Arenas::new_with_first_id(queue, &shared, 0)
+                    super::arena::Arenas::new_with_tag(queue, LEDGER_SHARED, &shared, 0)
                 {
                     let key = (queue, LEDGER_SHARED);
                     let ghost before = self.paging.ledgers.map_view();
                     let _ = self.paging.ledgers.insert(key, ledger);
                     proof {
-                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
+                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies {
+                            &&& self.paging.ledgers.map_view()[q].wf()
+                            &&& self.paging.ledgers.map_view()[q].spec_ledger() == q
+                        } by {
                             if q != key {
                                 assert(before.dom().contains(q));
                             }
@@ -3711,8 +3726,9 @@ impl BufferPool {
             // 2. Epoch-private dual-mutable (`kv_rw`) ledger (`LEDGER_MUTABLE`, IDs starting at
             //    `MUTABLE_LEDGER_FIRST_ID` so they never collide with `LEDGER_SHARED` IDs).
             if private_rw.len() > 0 {
-                if let Some(ledger) = super::arena::Arenas::new_with_first_id(
+                if let Some(ledger) = super::arena::Arenas::new_with_tag(
                     queue,
+                    LEDGER_MUTABLE,
                     &private_rw,
                     MUTABLE_LEDGER_FIRST_ID,
                 ) {
@@ -3720,7 +3736,10 @@ impl BufferPool {
                     let ghost before = self.paging.ledgers.map_view();
                     let _ = self.paging.ledgers.insert(key, ledger);
                     proof {
-                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
+                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies {
+                            &&& self.paging.ledgers.map_view()[q].wf()
+                            &&& self.paging.ledgers.map_view()[q].spec_ledger() == q
+                        } by {
                             if q != key {
                                 assert(before.dom().contains(q));
                             }

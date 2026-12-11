@@ -1998,7 +1998,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(19, 19)
+        crate::storage::Versions::new(20, 20)
     );
     let snap = fixture
         .pool

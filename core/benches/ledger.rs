@@ -31,18 +31,20 @@ const ARENA: u32 = 0;
 const PAGE: u64 = 704 << 10;
 const ALIGN: u64 = 4096;
 
-fn demand(block: usize, bytes: u64) -> Demand {
-    Demand {
+fn demand(block: usize, bytes: u64) -> (usize, Demand) {
+    (
         block,
-        owner: OwnerId(block as u64),
-        context: 0,
-        position: 64,
-        arena: ARENA,
-        bytes,
-        align: ALIGN,
-        optional: false,
-        copy_of: None,
-    }
+        Demand {
+            owner: OwnerId(block as u64),
+            context: 0,
+            position: 64,
+            arena: ARENA,
+            bytes,
+            align: ALIGN,
+            optional: false,
+            copy_of: None,
+        },
+    )
 }
 
 /// Times of one input kind.
@@ -143,7 +145,7 @@ impl Bench {
         for output in self.drain() {
             match output {
                 Output::Migrate(q) if q.unplaced().is_empty() => {
-                    self.arenas.take(q.answer(Vec::new()));
+                    self.arenas.take(q.answer_ledger(Vec::new()));
                     kept.extend(self.drain());
                 }
                 other => kept.push(other),
@@ -212,7 +214,7 @@ fn main() {
             }
             slot += 1;
         }
-        let input = question.answer(pages.iter().map(|p| Some(p.offset)).collect());
+        let input = question.answer_ledger(pages.iter().map(|p| Some(p.offset)).collect());
         let times = if b.live.len() + n >= held * 9 / 10 {
             &mut t_answer_full
         } else {
@@ -243,7 +245,7 @@ fn main() {
         t_return_due.time(|| b.return_due());
         let first = b.next_block;
         let question = allocate(b.step(1)).expect("an allocate question");
-        let input = question.answer(vec![Some(page.offset)]);
+        let input = question.answer_ledger(vec![Some(page.offset)]);
         t_answer_full.time(|| b.arenas.take(input));
         b.drain();
         b.live.push((first, page));
@@ -268,7 +270,8 @@ fn main() {
                 b.return_due();
             }
             let question = allocate(b.step(1)).expect("an allocate question");
-            b.arenas.take(question.answer(vec![Some(page.offset)]));
+            b.arenas
+                .take(question.answer_ledger(vec![Some(page.offset)]));
             b.drain()
         });
         assert!(
@@ -294,7 +297,7 @@ fn main() {
         demands: vec![big],
     });
     let question = allocate(b.drain()).expect("an allocate question");
-    b.arenas.take(question.answer(vec![None]));
+    b.arenas.take(question.answer_ledger(vec![None]));
     let migrate = b
         .drain()
         .into_iter()
@@ -318,7 +321,7 @@ fn main() {
             )
         })
         .collect();
-    let input = migrate.answer(chosen);
+    let input = migrate.answer_ledger(chosen);
     let outputs = t_migrated.time(|| {
         b.arenas.take(input);
         b.drain()
@@ -333,7 +336,7 @@ fn main() {
     assert_eq!(started.len(), moves, "every move is accepted");
     for m in started {
         let after = vec![b.stamp(b.completed)];
-        let input = m.finished(true, after);
+        let input = m.finished_ledger(true, after);
         t_finished.time(|| b.arenas.take(input));
         b.drain();
         t_return_due_move.time(|| b.return_due());

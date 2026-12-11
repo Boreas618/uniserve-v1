@@ -338,6 +338,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
     {
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
@@ -355,6 +358,9 @@ impl BufferPool {
                         self.workload.groups == old(self).workload.groups,
                         self.workload.owners == old(self).workload.owners,
                         self.workload.copies == old(self).workload.copies,
+                        self.handoffs.borrows == old(self).handoffs.borrows,
+                        self.paging.placing == old(self).paging.placing,
+                        blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                         self._ghost_priv@ == pre_gp,
                         self._ghost_commit@ == pre_gc,
                         0 <= bi <= blocks@.len(),
@@ -1162,6 +1168,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).workload.copies.map_view() =~= old(self).workload.copies.map_view().insert(task, copies),
     {
@@ -1648,6 +1656,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies.map_view() =~= old(self).workload.copies.map_view().remove(task),
     {
         let ghost pre_vals = self.workload.copies.vals_spec();
@@ -1863,6 +1873,9 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _ = self.workload.responses.insert(task, keys);
@@ -1881,6 +1894,9 @@ impl BufferPool {
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let _ = self.workload.responses.insert_or_get_index(task, Vec::new());
@@ -1903,6 +1919,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         self.workload.responses.remove(&task)

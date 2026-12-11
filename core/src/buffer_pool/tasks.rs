@@ -633,6 +633,8 @@ impl BufferPool {
                 None => true,
                 _ => false,
             },
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let (queue, request, owner, class, at, block_id, from, to) = match work {
             Deferred::Replicate {
@@ -681,6 +683,9 @@ impl BufferPool {
             ri = ri + 1;
         }
         if filled {
+            proof {
+                super::lemma_preserved_refl(*self);
+            }
             return Some(Deferred::Replicate {
                 queue,
                 request,
@@ -763,6 +768,9 @@ impl BufferPool {
             };
             self.reclaim(block_id);
             self.complete(queue, request, completion);
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return None;
         }
         proof {
@@ -842,6 +850,14 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < old(self).store.blocks@.len() ==> {
+                    &&& self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                    &&& (old(self).store.blocks@[b].is_some() ==>
+                        self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@)
+                },
                 (block_id as int) < self.store.blocks@.len(),
                 self.store.blocks@[block_id as int].is_some(),
                 0 <= ti <= target_list@.len(),
@@ -984,10 +1000,26 @@ impl BufferPool {
             };
         }
         self.hold_copies((queue, request), copies);
+        let ghost after_hold = *self;
+        proof {
+            assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(*old(self), t) implies ({
+                &&& !super::task_is_placing(after_hold.paging.placing, t)
+                &&& after_hold.workload.copies.dom_spec().contains(t)
+                &&& after_hold.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+            }) by {
+                assert(t != (queue, request));
+            };
+            super::lemma_monotone_alloc_preserves(*old(self), after_hold);
+        }
         // Release the `Deferred::Replicate` holder reference; the task's copies hold it now.
         self.reclaim(block_id);
         self.responses_ensure_empty((queue, request));
         self.outbox.started.push_back((queue, request));
+        proof {
+            super::lemma_reclaim_frame_preserves(after_hold, *self);
+            super::lemma_borrows_preserved_trans(*old(self), after_hold, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), after_hold, *self);
+        }
         None
     }
 
@@ -2072,9 +2104,20 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == now,
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         self.workload.now = now;
+        let ghost after_now = *self;
+        proof {
+            super::lemma_reclaim_frame_preserves(*old(self), after_now);
+        }
         let expired = self.expire_lends(now);
+        let ghost after_exp = *self;
+        proof {
+            super::lemma_borrows_preserved_trans(*old(self), after_now, after_exp);
+            super::lemma_live_copies_preserved_trans(*old(self), after_now, after_exp);
+        }
         let mut due: Vec<DeadlineTask> = Vec::new();
         let mut i: usize = 0;
         while i < self.workload.copies.len()
@@ -2115,14 +2158,27 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
                 0 <= di <= due@.len(),
             decreases due@.len() - di,
         {
+            let ghost pre_pd = *self;
             self.pass_deadline((due[di].1.0, RequestId(due[di].1.1)));
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), pre_pd, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), pre_pd, *self);
+            }
             di = di + 1;
         }
+        let ghost pre_ret = *self;
         // The pages of a lend whose lease passed return now.
         self.return_due();
+        proof {
+            super::lemma_reclaim_frame_preserves(pre_ret, *self);
+            super::lemma_borrows_preserved_trans(*old(self), pre_ret, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), pre_ret, *self);
+        }
         passed || expired
     }
 
@@ -2144,10 +2200,17 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let cidx = match self.workload.copies_find(task) {
             Some(i) => i,
-            None => return,
+            None => {
+                proof {
+                    super::lemma_preserved_refl(*self);
+                }
+                return;
+            }
         };
         let list = self.workload.copies.val_at(cidx);
         let due = list.len() > 0 && match list[0].deadline {
@@ -2156,7 +2219,12 @@ impl BufferPool {
         };
         if due {
             self.pass_deadline(task);
+        } else {
+            proof {
+                super::lemma_preserved_refl(*self);
+            }
         }
+        let ghost after_pd = *self;
         if self.handoffs.imports_find(task).is_some() {
             let response = self.responses_remove(task);
             let none: Vec<Copy> = Vec::new();
@@ -2176,7 +2244,17 @@ impl BufferPool {
                     self.complete(task.0, task.1, comp);
                 }
             }
+            let ghost before_settle = *self;
+            proof {
+                super::lemma_reclaim_frame_preserves(after_pd, before_settle);
+                super::lemma_borrows_preserved_trans(*old(self), after_pd, before_settle);
+                super::lemma_live_copies_preserved_trans(*old(self), after_pd, before_settle);
+            }
             self.settle();
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), before_settle, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), before_settle, *self);
+            }
         }
     }
 
@@ -2194,12 +2272,22 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let cidx = match self.workload.copies_find(task) {
             Some(idx) => idx,
-            None => return,
+            None => {
+                proof {
+                    super::lemma_preserved_refl(*self);
+                }
+                return;
+            }
         };
         if self.workload.copies.val_at(cidx).len() == 0 || self.workload.copies.val_at(cidx)[0].deadline.is_none() {
+            proof {
+                super::lemma_preserved_refl(*self);
+            }
             return;
         }
         let ghost pre_copies_vals = self.workload.copies.vals_spec();
@@ -2498,6 +2586,79 @@ impl BufferPool {
         self.outbox.stopped.push_back(task);
         if let Some(comp) = completion {
             self.complete(task.0, task.1, comp);
+        }
+        proof {
+            assert(super::borrows_preserved(*old(self), *self)) by {
+                assert forall|k: (u64, ClientId, OwnerId)|
+                    #[trigger] old(self).handoffs.borrows.dom_spec().contains(k)
+                implies ({
+                    &&& self.handoffs.borrows.dom_spec().contains(k)
+                    &&& forall|bid: BlockId|
+                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                            &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                            &&& (bid as int) < old(self).store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& old(self).store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                        }
+                }) by {
+                    assert forall|bid: BlockId|
+                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0
+                    implies ({
+                        &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                        &&& (bid as int) < old(self).store.blocks@.len()
+                        &&& (bid as int) < self.store.blocks@.len()
+                        &&& old(self).store.blocks@[bid as int].is_some()
+                        &&& self.store.blocks@[bid as int].is_some()
+                        &&& self.store.blocks@[bid as int].unwrap().runs@
+                            == old(self).store.blocks@[bid as int].unwrap().runs@
+                    }) by {
+                        super::lemma_borrow_bid_live(*old(self), k, bid);
+                    };
+                };
+            };
+            assert(super::live_copies_preserved(*old(self), *self)) by {
+                assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(*old(self), t)
+                implies ({
+                    &&& super::copy_task_live(*self, t)
+                    &&& super::copy_list_refs_eq(
+                        old(self).workload.copies.map_view()[t]@,
+                        self.workload.copies.map_view()[t]@,
+                    )
+                    &&& forall|bid: BlockId|
+                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0 ==> {
+                            &&& (bid as int) < old(self).store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& old(self).store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                        }
+                }) by {
+                    assert(self.workload.copies.map_view() =~= pre_copies_map.insert(task, new_list));
+                    if t == task {
+                        old(self).workload.copies.lemma_map_view_at(cidx as int);
+                        assert(pre_copies_map[task]@ == orig_list);
+                        assert(self.workload.copies.map_view()[t]@ == new_list@);
+                    } else {
+                        assert(self.workload.copies.map_view()[t] == pre_copies_map[t]);
+                    }
+                    assert forall|bid: BlockId|
+                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0
+                    implies ({
+                        &&& (bid as int) < old(self).store.blocks@.len()
+                        &&& (bid as int) < self.store.blocks@.len()
+                        &&& old(self).store.blocks@[bid as int].is_some()
+                        &&& self.store.blocks@[bid as int].is_some()
+                        &&& self.store.blocks@[bid as int].unwrap().runs@
+                            == old(self).store.blocks@[bid as int].unwrap().runs@
+                    }) by {
+                        super::lemma_copy_bid_live(*old(self), t, bid);
+                    };
+                };
+            };
         }
     }
 }

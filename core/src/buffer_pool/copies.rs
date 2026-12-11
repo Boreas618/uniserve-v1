@@ -455,6 +455,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -484,6 +486,8 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 forall|b: int| 0 <= b < self.store.blocks@.len() ==> {
                     &&& self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -578,6 +582,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
                 &&& (b as int) < final(self).store.blocks@.len()
@@ -651,6 +658,9 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 0 <= r <= copy.reads@.len(),
                 pre_gh == old(self)._ghost_held@,
@@ -3459,6 +3469,9 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
     {
         let client = queue.0;
@@ -3571,6 +3584,9 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
@@ -3777,6 +3793,9 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != cp.write ==>
                 held_at(final(self)._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b),
@@ -3964,6 +3983,9 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != held.block_id_spec() ==>
                 held_at(final(self)._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b),
@@ -4082,6 +4104,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -4223,6 +4247,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
