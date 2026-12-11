@@ -1198,10 +1198,6 @@ pub struct Slabs {
     /// Shared per-arena state table with lazy `held` adoption (WASM) or direct arena management
     /// (native Rust).
     arenas: ArenaTable<Mirror>,
-    /// Per-arena mapped physical ceiling in bytes (native mode, defaults to `u64::MAX` when
-    /// unset): tail evacuation strictly targets `(limit_bytes, mapped]` and never touches pages
-    /// above `mapped`.
-    mapped: BTreeMap<u32, u64>,
     /// The sizes whose room at the last `room` fell short of what a compaction makes, by arena,
     /// slot size and page bytes, with the cells to empty for each beyond those emptying: the
     /// next `migrate` with nothing unplaced empties them ([`Mirror::compact_bounded`]).
@@ -1226,7 +1222,6 @@ impl Slabs {
                 copy_budget
             },
             arenas: ArenaTable::new(),
-            mapped: BTreeMap::new(),
             short: Vec::new(),
         }
     }
@@ -1256,13 +1251,6 @@ impl Slabs {
     /// Updates `arena`'s effective placement byte ceiling directly (native mode).
     pub fn set_arena_quota(&mut self, arena: u32, bytes: u64) {
         self.arenas.update_arena_bytes(arena, bytes);
-    }
-
-    /// Updates `arena`'s physically mapped ceiling in bytes (native mode) so tail evacuation only
-    /// moves pages in `(limit_bytes, mapped]` and never touches unmapped tail pages above
-    /// `mapped`.
-    pub fn set_arena_mapped(&mut self, arena: u32, mapped: u64) {
-        self.mapped.insert(arena, mapped);
     }
 
     /// Replaces `arena`'s authoritative mirror from a pool `held` snapshot directly (native mode).
@@ -1378,15 +1366,21 @@ impl Slabs {
         }
     }
 
-    /// Native in-process `migrate` driven by `copy_budget` (`0` = unbounded).
-    pub fn migrate_native(&mut self, unplaced: &[Demand], copy_budget: u64) -> Vec<Move> {
+    /// Native in-process `migrate` driven by `copy_budget` (`0` = unbounded) and the caller's
+    /// authoritative per-arena mapped ceilings (`mapped`; unset arenas default to `u64::MAX`).
+    pub fn migrate_native(
+        &mut self,
+        unplaced: &[Demand],
+        copy_budget: u64,
+        mapped: &BTreeMap<u32, u64>,
+    ) -> Vec<Move> {
         let budget = if copy_budget == 0 {
             u64::MAX
         } else {
             copy_budget
         };
         if unplaced.iter().all(|demand| demand.optional) {
-            return self.compact_with_budget(budget, false);
+            return self.compact_with_budget(budget, false, mapped);
         }
         self.migrate_unplaced(unplaced, true)
     }
@@ -1394,6 +1388,79 @@ impl Slabs {
     /// Native in-process `room` without WebAssembly host-object crossings.
     pub fn room_native(&mut self, sizes: &[Room]) -> Vec<Fit> {
         self.room_impl(sizes, true)
+    }
+
+    /// Pure read-only native slot-level room query without mutating `self.short` or crossing the
+    /// WebAssembly host boundary, so admission/relief queries observe the exact same slab capacity
+    /// model as [`Self::room_native`] — both before first allocation (uninitialized empty arena)
+    /// and after live allocations or fragmentation.
+    pub fn room_readonly_native(&self, sizes: &[Room]) -> Vec<Fit> {
+        let mut promised: Vec<(u32, Promised)> = Vec::new();
+        let mut fits = Vec::with_capacity(sizes.len());
+        for asked in sizes {
+            let size = aligned_size(asked.bytes, asked.align);
+            if size == 0 {
+                fits.push(Fit {
+                    now: asked.enough,
+                    after_moves: asked.enough,
+                });
+                continue;
+            }
+            let at = match promised.iter().position(|(arena, _)| *arena == asked.arena) {
+                Some(at) => at,
+                None => {
+                    promised.push((asked.arena, Promised::default()));
+                    promised.len() - 1
+                }
+            };
+            if let Some(mirror) = self.arenas.get(asked.arena) {
+                if !mirror.unit.is_multiple_of(asked.align.max(1)) {
+                    fits.push(Fit::default());
+                    continue;
+                }
+                let (fit, _) =
+                    mirror.room_beside(size, asked.bytes, asked.enough, &mut promised[at].1);
+                fits.push(fit);
+            } else {
+                // Mirror has not yet been lazily materialized because zero pages have been placed
+                // or adopted in this arena; compute the exact empty-arena capacity from the
+                // descriptor so admission and relief never treat an empty arena as full.
+                let Some(known) = self
+                    .arenas
+                    .arenas()
+                    .iter()
+                    .find(|known| known.index == asked.arena)
+                else {
+                    fits.push(Fit::default());
+                    continue;
+                };
+                let unit = cell_of(known.pages.as_slice(), known.granularity, known.bytes);
+                if !unit.is_multiple_of(asked.align.max(1)) {
+                    fits.push(Fit::default());
+                    continue;
+                }
+                let span = span_of(size, unit);
+                if span == 0 {
+                    fits.push(Fit::default());
+                    continue;
+                }
+                let span_u64 = span as u64;
+                let unused = known.bytes / unit;
+                let slots = (span_u64.saturating_mul(unit) / size).max(1);
+                let free = unused.saturating_sub(promised[at].1.free);
+                let runs = asked.enough.div_ceil(slots).min(free / span_u64);
+                let now = runs.saturating_mul(slots).min(asked.enough);
+                promised[at].1.free = promised[at]
+                    .1
+                    .free
+                    .saturating_add(runs.saturating_mul(span_u64));
+                fits.push(Fit {
+                    now,
+                    after_moves: now,
+                });
+            }
+        }
+        fits
     }
 
     /// Native in-process `fix` without WebAssembly host-object crossings.
@@ -1578,7 +1645,8 @@ impl Allocator for Slabs {
         self.begin(unplaced.iter().map(|demand| demand.arena));
         if unplaced.iter().all(|demand| demand.optional) {
             let budget = self.copy_budget;
-            return self.compact_with_budget(budget, true);
+            let no_mapped = BTreeMap::new();
+            return self.compact_with_budget(budget, true, &no_mapped);
         }
         self.migrate_unplaced(unplaced, false)
     }
@@ -1624,8 +1692,14 @@ impl Allocator for Slabs {
 
 impl Slabs {
     /// Background compaction and tail evacuation driven strictly by `copy_budget` bytes (`u64::MAX`
-    /// for unbounded) with zero hardcoded cell or page caps.
-    fn compact_with_budget(&mut self, copy_budget: u64, sync_wasm: bool) -> Vec<Move> {
+    /// for unbounded) and the caller's authoritative per-arena `mapped` ceiling table, with zero
+    /// hardcoded cell or page caps.
+    fn compact_with_budget(
+        &mut self,
+        copy_budget: u64,
+        sync_wasm: bool,
+        mapped_limits: &BTreeMap<u32, u64>,
+    ) -> Vec<Move> {
         if sync_wasm {
             self.arenas.sync_all();
         }
@@ -1646,7 +1720,10 @@ impl Slabs {
             if rem_bytes == 0 {
                 break;
             }
-            let mapped = self.mapped.get(&mirror.arena).copied().unwrap_or(u64::MAX);
+            let mapped = mapped_limits
+                .get(&mirror.arena)
+                .copied()
+                .unwrap_or(u64::MAX);
             let (moved, bytes_used) = mirror.evacuate_tail(rem_bytes, mapped);
             rem_bytes = rem_bytes.saturating_sub(bytes_used);
             moves.extend(moved);

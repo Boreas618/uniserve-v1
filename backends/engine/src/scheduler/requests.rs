@@ -16,9 +16,77 @@ use storage::runtime::{GroupId, OwnerId};
 
 use super::entry::Entry;
 
+/// Tracks the home group index of each admitted request together with a compact change log so
+/// incremental schedule-input synchronization can update or remove `(home, request)` hit entries
+/// in O(changed) time without rescanning every live request on each step.
+#[derive(Default)]
+pub(super) struct HomeMap {
+    map: HashMap<RequestId, usize>,
+    changes: Vec<(RequestId, Option<usize>)>,
+}
+
+impl HomeMap {
+    pub(super) fn get(&self, id: &RequestId) -> Option<&usize> {
+        self.map.get(id)
+    }
+
+    pub(super) fn insert(&mut self, id: RequestId, home: usize) -> Option<usize> {
+        let prev = self.map.insert(id, home);
+        if prev != Some(home) {
+            self.changes.push((id, prev));
+        }
+        prev
+    }
+
+    pub(super) fn remove(&mut self, id: &RequestId) -> Option<usize> {
+        let prev = self.map.remove(id);
+        if prev.is_some() {
+            self.changes.push((*id, prev));
+        }
+        prev
+    }
+
+    pub(super) fn iter(&self) -> std::collections::hash_map::Iter<'_, RequestId, usize> {
+        self.map.iter()
+    }
+
+    pub(super) fn keys(&self) -> std::collections::hash_map::Keys<'_, RequestId, usize> {
+        self.map.keys()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.changes.clear();
+    }
+
+    pub(super) fn take_changes(&mut self) -> Vec<(RequestId, Option<usize>)> {
+        std::mem::take(&mut self.changes)
+    }
+}
+
+impl<'a> IntoIterator for &'a HomeMap {
+    type Item = (&'a RequestId, &'a usize);
+    type IntoIter = std::collections::hash_map::Iter<'a, RequestId, usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+/// Delta of request record mutations collected since the last incremental sync into [`super::package::Inputs`].
+pub(super) struct RecordDelta {
+    pub(super) full_resync: bool,
+    pub(super) removed: Vec<RequestId>,
+    pub(super) home_changes: Vec<(RequestId, Option<usize>)>,
+    pub(super) dirty: HashSet<RequestId>,
+}
+
 /// Request-lifecycle tables owned by one [`super::Scheduler`], maintaining a strict bijection
 /// between every live `Entry::owner` and the reverse `OwnerId -> RequestId` lookup index.
-#[derive(Default)]
 pub(super) struct RequestRegistry {
     /// The execution cache: each request's immutable inputs and domain bookkeeping, from arrival
     /// to `Forget`.
@@ -35,13 +103,37 @@ pub(super) struct RequestRegistry {
         Vec<Arc<proto::MappedMedia>>,
     )>,
     /// The home group (its index in `groups`) of each request the machine holds.
-    pub(super) homes: HashMap<RequestId, usize>,
-    /// The requests the scheduler preempted, for room or by a replacement of the declarations,
-    /// and has not admitted again.
-    pub(super) preempted: HashSet<RequestId>,
+    pub(super) homes: HomeMap,
     /// Since when each ready request has been passed over by every decision lent it while a group
     /// had room (`SchedulerConfig::starvation_timeout`).
     pub(super) passed_over: HashMap<RequestId, Instant>,
+    /// Requests currently undergoing cross-group migration (`entry.handoff.moving == true`),
+    /// maintained incrementally so steady-state `dispatch` avoids scanning every live request.
+    pub(super) moving: HashSet<u64>,
+    /// Requests whose [`super::package::Inputs`] fields changed since the last schedule sync.
+    dirty_records: HashSet<RequestId>,
+    /// Requests removed from `cache` since the last schedule sync.
+    removed_records: Vec<RequestId>,
+    /// Forces a one-time full rebuild of [`super::package::Inputs`] after global transitions
+    /// (startup, `Replace`, `Drain`, `Withdraw`, `Invalidate`, `clear_on_fail`).
+    records_full_resync: bool,
+}
+
+impl Default for RequestRegistry {
+    fn default() -> Self {
+        Self {
+            cache: HashMap::new(),
+            owner_to_request: HashMap::new(),
+            waiting: VecDeque::new(),
+            behind_warm_up: Vec::new(),
+            homes: HomeMap::default(),
+            passed_over: HashMap::new(),
+            moving: HashSet::new(),
+            dirty_records: HashSet::new(),
+            removed_records: Vec::new(),
+            records_full_resync: true,
+        }
+    }
 }
 
 impl RequestRegistry {
@@ -56,6 +148,7 @@ impl RequestRegistry {
         if let Some(owner) = new_owner {
             self.owner_to_request.insert(owner, id);
         }
+        self.dirty_records.insert(id);
         replaced
     }
 
@@ -77,7 +170,53 @@ impl RequestRegistry {
         if let Some((owner, _)) = entry.owner {
             self.owner_to_request.remove(&owner);
         }
+        self.moving.remove(&id.0);
+        self.dirty_records.remove(&id);
+        self.removed_records.push(id);
         Some(entry)
+    }
+
+    /// Marks `id` as needing an incremental field/hit refresh before the next schedule/allocator
+    /// call.
+    #[inline]
+    pub(super) fn mark_record_dirty(&mut self, id: RequestId) {
+        if !self.records_full_resync {
+            self.dirty_records.insert(id);
+        }
+    }
+
+    /// Requests a one-time full rebuild of schedule/allocator inputs on the next sync.
+    #[inline]
+    pub(super) fn mark_records_full_resync(&mut self) {
+        self.records_full_resync = true;
+        self.dirty_records.clear();
+        self.removed_records.clear();
+        let _ = self.homes.take_changes();
+    }
+
+    /// Drains all pending incremental schedule-input changes since the previous sync.
+    pub(super) fn take_record_delta(&mut self) -> RecordDelta {
+        let full_resync = std::mem::take(&mut self.records_full_resync);
+        let removed = std::mem::take(&mut self.removed_records);
+        let home_changes = self.homes.take_changes();
+        let dirty = std::mem::take(&mut self.dirty_records);
+        RecordDelta {
+            full_resync,
+            removed,
+            home_changes,
+            dirty,
+        }
+    }
+
+    /// Prunes `self.moving` against live `entry.handoff.moving` flags in O(moving.len()) time
+    /// (zero work in steady state when no cross-group moves are active).
+    pub(super) fn prune_moving(&mut self) {
+        if self.moving.is_empty() {
+            return;
+        }
+        let cache = &self.cache;
+        self.moving
+            .retain(|&id| cache.get(&RequestId(id)).is_some_and(|e| e.handoff.moving));
     }
 
     /// Looks up the request currently bound to `owner` in O(1).
@@ -122,11 +261,17 @@ impl RequestRegistry {
             && self.homes.is_empty()
     }
 
-    /// Drops cached entries, owner mappings, and waiting requests after an unrecoverable fault.
+    /// Drops all per-request lifecycle tables after an unrecoverable fault so no stale home,
+    /// preemption, starvation, warm-up, or migration state survives.
     pub(super) fn clear_on_fail(&mut self) {
         self.cache.clear();
         self.owner_to_request.clear();
         self.waiting.clear();
+        self.behind_warm_up.clear();
+        self.homes.clear();
+        self.passed_over.clear();
+        self.moving.clear();
+        self.mark_records_full_resync();
     }
 }
 

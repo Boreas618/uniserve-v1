@@ -112,12 +112,7 @@ impl Scheduler {
         let Some(view) = self.serving.view(row.request) else {
             return row.base;
         };
-        let before: usize = self
-            .exec
-            .launched
-            .values()
-            .map(|launched| launched.pending_bound(row.request, step))
-            .sum();
+        let before = self.exec.pending_bound_for(row.request, step);
         view.computed.saturating_add(before).min(row.base)
     }
 

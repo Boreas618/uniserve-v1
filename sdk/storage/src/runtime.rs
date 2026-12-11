@@ -20,6 +20,138 @@ impl From<WireError> for Error {
     }
 }
 
+/// Authoritative maximum wire byte lengths for [`Completion`] payloads and framed queue records,
+/// derived directly from the `hlse_core::storage` wire encoding specification and verified by
+/// round-trip encoding parity tests in this module.
+pub mod wire {
+    /// Fixed byte width of one 256-bit block [`crate::Key`].
+    pub const KEY_BYTES: usize = 32;
+    /// Fixed byte width of one [`super::Page`] (`arena: u32` + `offset: u64` + `bytes: u64`).
+    pub const PAGE_BYTES: usize = 4 + 8 + 8;
+    /// Fixed byte width of every wire list length prefix (`u32`).
+    pub const LIST_LEN_BYTES: usize = 4;
+    /// Maximum encoded byte width of one [`super::Location`] (`Page`: 1-byte tag + 20-byte page;
+    /// `Tier`: 1-byte tag + 4-byte tier id).
+    pub const MAX_LOCATION_BYTES: usize = 1 + PAGE_BYTES;
+    /// Maximum encoded byte width of one [`super::Demand`] (including `copy_of = Some(Page)`):
+    /// `owner(8) + context(4) + position(4) + arena(4) + bytes(8) + align(8) + optional(1)
+    ///  + copy_of_tag(1) + location(21)`.
+    pub const MAX_DEMAND_BYTES: usize = 8 + 4 + 4 + 4 + 8 + 8 + 1 + 1 + MAX_LOCATION_BYTES;
+    /// Byte width of the record header preceding every [`super::Completion`] variant's payload
+    /// (`request_id: u64` + `variant_tag: u8`).
+    pub const RECORD_HEADER_BYTES: usize = 8 + 1;
+    /// Byte alignment of every framed record in the queue ring.
+    pub const RECORD_ALIGN_BYTES: usize = 8;
+    /// Byte width of the ring frame length word (`crate::queue::LENGTH_WORD`).
+    pub const FRAME_LENGTH_BYTES: usize = crate::queue::LENGTH_WORD;
+
+    /// Total ring bytes occupied by one completion record carrying `payload_bytes` after the
+    /// 9-byte `request_id + tag` header, padded to 8 bytes plus its ring length word, capped at
+    /// `ring`.
+    pub const fn framed_record_bytes(ring: usize, payload_bytes: usize) -> usize {
+        let raw = RECORD_HEADER_BYTES.saturating_add(payload_bytes);
+        match raw.checked_next_multiple_of(RECORD_ALIGN_BYTES) {
+            Some(padded) => {
+                let total = padded.saturating_add(FRAME_LENGTH_BYTES);
+                if total < ring { total } else { ring }
+            }
+            None => ring,
+        }
+    }
+
+    /// Worst-case payload bytes for status-only completions (`Done` = 0, `Refused { cause }` = 1,
+    /// `Committed`/`Duplicate`/`Cloned`/`Loaded`/`Saved`/`Restored`/`Failed` = 0).
+    pub const fn max_status_payload() -> usize {
+        1
+    }
+
+    /// Worst-case payload bytes for `Request::Finish` (`Stored { keys: [] }` = 4 bytes vs status).
+    pub const fn max_finish_payload() -> usize {
+        LIST_LEN_BYTES
+    }
+
+    /// Worst-case payload bytes for `Completion::Attached { slot: u32 }`.
+    pub const fn max_attached_payload() -> usize {
+        4
+    }
+
+    /// Worst-case payload bytes for `Completion::Resized { bytes: u64 }`.
+    pub const fn max_resized_payload() -> usize {
+        8
+    }
+
+    /// Worst-case payload bytes for `Completion::Evicted { keys }` or `Completion::Stored { keys }`.
+    pub const fn max_evicted_payload(keys: usize) -> usize {
+        LIST_LEN_BYTES.saturating_add(KEY_BYTES.saturating_mul(keys))
+    }
+
+    /// Worst-case payload bytes for `Completion::Copy` answering `Request::Store { keys, .. }`:
+    /// `group(1) + keys(4 + 32*k) + from(4 + 20*k*p) + to(4 + 20*k*p) + encodings(1 + 64)
+    ///  + parts(4 + 8*k)`.
+    pub const fn max_store_copy_payload(keys: usize, pages_per_key: usize) -> usize {
+        let per_key = KEY_BYTES
+            .saturating_add(
+                2usize
+                    .saturating_mul(PAGE_BYTES)
+                    .saturating_mul(pages_per_key),
+            )
+            .saturating_add(8);
+        let fixed = 1 + 4 * LIST_LEN_BYTES + (1 + 2 * KEY_BYTES);
+        fixed.saturating_add(per_key.saturating_mul(keys))
+    }
+
+    /// Worst-case payload bytes for `Completion::Pinned { blocks, host }`:
+    /// `blocks_len(4) + keys * (pages_len(4) + 20 * pages_per_key) + host(4)`.
+    pub const fn max_pinned_payload(keys: usize, pages_per_key: usize) -> usize {
+        let per_block = LIST_LEN_BYTES.saturating_add(PAGE_BYTES.saturating_mul(pages_per_key));
+        LIST_LEN_BYTES
+            .saturating_add(per_block.saturating_mul(keys))
+            .saturating_add(4)
+    }
+
+    /// Worst-case payload bytes for `Completion::Taken { blocks }`:
+    /// `blocks_len(4) + blocks * (pages_len(4) + 20 * pages_per_block)`.
+    pub const fn max_taken_payload(blocks: usize, pages_per_block: usize) -> usize {
+        let per_block = LIST_LEN_BYTES.saturating_add(PAGE_BYTES.saturating_mul(pages_per_block));
+        LIST_LEN_BYTES.saturating_add(per_block.saturating_mul(blocks))
+    }
+
+    /// Worst-case payload bytes for `Completion::Imported { pages }` or `Replicated { pages }`.
+    pub const fn max_imported_payload(total_pages: usize) -> usize {
+        LIST_LEN_BYTES.saturating_add(PAGE_BYTES.saturating_mul(total_pages))
+    }
+
+    /// Worst-case payload bytes for `Completion::Upcall` (with `arena: Some(u32)`):
+    /// `arena(4) + question(8) + migrate(1) + demands(4 + MAX_DEMAND_BYTES * demands)
+    ///  + held_tag(1) + (if held_pages > 0 { 4 + 20 * held_pages } else { 0 })`.
+    pub const fn max_upcall_payload(demands: usize, held_pages: usize) -> usize {
+        let held = if held_pages == 0 {
+            1
+        } else {
+            1 + LIST_LEN_BYTES.saturating_add(PAGE_BYTES.saturating_mul(held_pages))
+        };
+        (4 + 8 + 1 + LIST_LEN_BYTES)
+            .saturating_add(MAX_DEMAND_BYTES.saturating_mul(demands))
+            .saturating_add(held)
+    }
+
+    /// Encoded payload bytes for one placed block entry `(class: u8, pos: u32, pages)` inside
+    /// `Completion::Place`.
+    pub const fn placed_block_bytes(pages_per_block: usize) -> usize {
+        1 + 4 + LIST_LEN_BYTES.saturating_add(PAGE_BYTES.saturating_mul(pages_per_block))
+    }
+
+    /// Fixed header payload bytes of `Completion::Place { owner, through, blocks }` before the
+    /// placed block entries.
+    pub const PLACE_HEADER_BYTES: usize = 8 + 4 + LIST_LEN_BYTES;
+
+    /// Worst-case payload bytes for `Completion::Shortage { owner: Some(u64), rollback_pages }`:
+    /// `opt_owner(1 + 8) + pages(4 + 20 * rollback_pages)`.
+    pub const fn max_shortage_payload(rollback_pages: usize) -> usize {
+        (1 + 8 + LIST_LEN_BYTES).saturating_add(PAGE_BYTES.saturating_mul(rollback_pages))
+    }
+}
+
 /// Maps a KV policy [`hlse::kv::Transport`] into its wire [`TransportCode`].
 pub const fn transport_code(transport: hlse::kv::Transport) -> TransportCode {
     match transport {
@@ -491,5 +623,147 @@ mod tests {
         // Another tensor is other tensors, whatever its layout.
         assert_ne!(other.0, whole.0);
         assert_ne!(other.1, whole.1);
+    }
+
+    /// Parity test: encodes worst-case instances of every [`Completion`] family handled by the
+    /// scheduler's response-queue byte budget and asserts every authoritative `wire::max_*_payload`
+    /// and `wire::framed_record_bytes` upper bound covers the exact wire length.
+    #[test]
+    fn wire_budget_constants_cover_worst_case_encoded_completions() {
+        let check = |comp: Completion, max_payload: usize, label: &str| {
+            let mut buf = Vec::new();
+            comp.encode(RequestId(u64::MAX), &mut buf);
+            let max_raw = wire::RECORD_HEADER_BYTES + max_payload;
+            assert!(
+                buf.len() <= max_raw,
+                "{label}: actual encoded length {} exceeded wire budget {max_raw} \
+                 (header={} + payload={max_payload})",
+                buf.len(),
+                wire::RECORD_HEADER_BYTES,
+            );
+            let padded =
+                buf.len().next_multiple_of(wire::RECORD_ALIGN_BYTES) + wire::FRAME_LENGTH_BYTES;
+            let framed = wire::framed_record_bytes(usize::MAX, max_payload);
+            assert!(
+                padded <= framed,
+                "{label}: framed ring bytes {padded} exceeded framed_record_bytes {framed}"
+            );
+        };
+
+        check(
+            Completion::Refused {
+                cause: Cause::Request,
+            },
+            wire::max_status_payload(),
+            "Refused",
+        );
+        check(
+            Completion::Stored { keys: Vec::new() },
+            wire::max_finish_payload(),
+            "Finish::Stored([])",
+        );
+        check(
+            Completion::Attached { slot: u32::MAX },
+            wire::max_attached_payload(),
+            "Attached",
+        );
+        check(
+            Completion::Resized { bytes: u64::MAX },
+            wire::max_resized_payload(),
+            "Resized",
+        );
+        check(
+            Completion::Evicted {
+                keys: vec![key(1), key(2), key(3)],
+            },
+            wire::max_evicted_payload(3),
+            "Evicted(3)",
+        );
+        check(
+            Completion::Copy {
+                group: GroupId(0),
+                keys: vec![key(1), key(2)],
+                from: vec![page(0, 1), page(0, 2), page(0, 3), page(0, 4)],
+                to: vec![page(1, 1), page(1, 2), page(1, 3), page(1, 4)],
+                encodings: Some(([0xaa; 32], [0xbb; 32])),
+                parts: vec![u64::MAX, u64::MAX],
+            },
+            wire::max_store_copy_payload(2, 2),
+            "Copy(2 keys, 2 pages/key, Some(encodings))",
+        );
+        check(
+            Completion::Pinned {
+                blocks: vec![vec![page(0, 1), page(0, 2)], vec![page(0, 3), page(0, 4)]],
+                host: 2,
+            },
+            wire::max_pinned_payload(2, 2),
+            "Pinned(2 keys, 2 pages/key)",
+        );
+        check(
+            Completion::Taken {
+                blocks: vec![vec![page(0, 1), page(0, 2)], vec![page(0, 3), page(0, 4)]],
+            },
+            wire::max_taken_payload(2, 2),
+            "Taken(2 blocks, 2 pages/block)",
+        );
+        check(
+            Completion::Imported {
+                pages: vec![page(0, 1), page(0, 2), page(0, 3)],
+            },
+            wire::max_imported_payload(3),
+            "Imported(3 pages)",
+        );
+        let worst_demand = Demand {
+            owner: OwnerId(u64::MAX),
+            context: u32::MAX,
+            position: u32::MAX,
+            arena: u32::MAX,
+            bytes: u64::MAX,
+            align: u64::MAX,
+            optional: true,
+            copy_of: Some(Location::Page(page(1, 9))),
+        };
+        check(
+            Completion::Upcall {
+                question: u64::MAX,
+                migrate: true,
+                demands: vec![worst_demand, worst_demand],
+                held: None,
+                arena: Some(3),
+            },
+            wire::max_upcall_payload(2, 0),
+            "Upcall(2 worst-case demands, arena=Some, held=None)",
+        );
+        check(
+            Completion::Upcall {
+                question: u64::MAX,
+                migrate: true,
+                demands: vec![],
+                held: Some(vec![page(0, 1), page(0, 2)]),
+                arena: Some(3),
+            },
+            wire::max_upcall_payload(0, 2),
+            "Upcall(0 demands, arena=Some, held=Some(2))",
+        );
+        check(
+            Completion::Place {
+                owner: OwnerId(u64::MAX),
+                through: u32::MAX,
+                blocks: vec![
+                    (0, 0, vec![page(0, 1), page(0, 2)]),
+                    (1, 1, vec![page(0, 3), page(0, 4)]),
+                ],
+            },
+            wire::PLACE_HEADER_BYTES + 2 * wire::placed_block_bytes(2),
+            "Place(2 blocks, 2 pages/block)",
+        );
+        check(
+            Completion::Shortage {
+                owner: Some(OwnerId(u64::MAX)),
+                rollback_pages: vec![page(0, 1), page(0, 2)],
+            },
+            wire::max_shortage_payload(2),
+            "Shortage(Some(owner), 2 rollback pages)",
+        );
     }
 }
