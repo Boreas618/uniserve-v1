@@ -973,7 +973,7 @@ mod tests {
         sched.prefill = Some(3);
         sched.tuned = Some(Instant::from_nanos(9_876_543));
         sched.phase_turn = PhaseTurn {
-            deficit: 2,
+            scaled_deficit: 360_360_000,
             start_prefill: false,
         };
         let snap = sched.save();
@@ -982,14 +982,14 @@ mod tests {
         restored.restore(snap);
         assert_eq!(restored.prefill, Some(3));
         assert_eq!(restored.tuned, Some(Instant::from_nanos(9_876_543)));
-        assert_eq!(restored.phase_turn.deficit, 2);
+        assert_eq!(restored.phase_turn.scaled_deficit, 360_360_000);
 
         // Switching to a different pinned split resets `tuned` so the new `PREFILL_GROUPS` value
         // is published on the very first step rather than waiting up to `PERIOD`.
         let mut repinned = LatencySplit::new(TARGETS, Some(2));
         repinned.restore(restored.save());
         assert_eq!(repinned.tuned, None);
-        assert_eq!(repinned.phase_turn.deficit, 2);
+        assert_eq!(repinned.phase_turn.scaled_deficit, 360_360_000);
 
         // Legacy v1 layout (`[magic][1u8][...]`) is rejected by the shape-derived fingerprint.
         let mut legacy = Vec::new();
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_group_derives_cadence_from_latency_targets_and_never_wastes_step_when_prompt_cannot_fit()
+    fn mixed_group_derives_cadence_from_latency_targets_and_never_starves_running_prompt_at_zero_free()
      {
         use hlse::schedule::Bucket;
         use std::borrow::Cow;
@@ -1070,15 +1070,16 @@ mod tests {
             );
         }
 
-        // On step 4 prefill is due, but the group has zero free positions so the prompt cannot
-        // fit: decode must NOT yield an idle step, and prefill runs immediately once room returns.
+        // On step 4 prefill is due: even when `free == [0]` (high watermark / full overwrite state
+        // ring), the already-running prompt MUST still place its full chunk so the engine triggers
+        // preemption instead of starving into `Fault::Stalled`, and step 5 resumes decodes.
         assert_eq!(
             base.pick(&mut schedule, &[0], profiled_budget.clone()),
-            [(0, 1, 2)]
+            [(0, 2, 512)]
         );
         assert_eq!(
             base.pick(&mut schedule, &[1 << 20], profiled_budget),
-            [(0, 2, 512)]
+            [(0, 1, 2)]
         );
     }
 

@@ -1909,21 +1909,20 @@ impl Graphs {
         })?;
         let key = (bucket.clone(), generation);
 
-        // Validate graph/executable presence and extract step/alignment metadata before releasing
-        // `self.state`, so neither lazy instantiation nor the collective launch barrier ever holds
-        // a `RefCell` borrow across blocking driver or peer waits.
-        let (needs_refresh, step, align) = self.replay_meta(&key)?;
-        if needs_refresh {
+        // Validate graph/executable presence and complete all fallible host preparation (lazy
+        // executable refresh, backend lookup, copy batch validation/slicing, and region/arena
+        // lease acquisition) BEFORE consuming `(step, align_step)` and entering the collective
+        // launch barrier, so any local error preserves `align_step` for `abort_pending_launch`
+        // and wakes sibling ranks instead of stranding them in NCCL while leaving zero stale H2D
+        // writes on `cuda.stream`.
+        if self.replay_needs_refresh(&key)? {
             self.refresh_for_replay(cuda.stream.device(), &key)?;
         }
-
-        // Complete all fallible host preparation (backend lookup, copy batch validation/slicing,
-        // and region/arena lease acquisition) BEFORE entering the collective launch barrier so a
-        // local error wakes sibling ranks instead of stranding them in NCCL, while leaving zero
-        // stale H2D writes on `cuda.stream`.
         let backend = backend(&cuda.stream)?;
         let copy_batch = self.prepare_graph_copies(slot, &key, copy_bytes)?;
         let held = self.launch_leases(cuda)?;
+
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()
@@ -1989,10 +1988,7 @@ impl Graphs {
         self.lend_values(&cuda.launching, slot)?;
         let held = self.launch_leases(cuda)?;
 
-        let (step, align) = {
-            let mut state = self.state.borrow_mut();
-            (state.step.take(), state.align_step.take())
-        };
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()
@@ -2051,7 +2047,7 @@ impl Graphs {
 
     /// Validates and builds the H2D copy batch for replaying `key` from `slot` without issuing
     /// stream work, so all copy/lease errors surface before the collective launch barrier.
-    fn prepare_graph_copies(
+    pub(super) fn prepare_graph_copies(
         &self,
         slot: usize,
         key: &(Bucket, u64),
@@ -2085,7 +2081,7 @@ impl Graphs {
 
     /// Checks whether `key`'s installed graph executable needs instantiation or renewal without
     /// consuming step/alignment state.
-    fn replay_needs_refresh(&self, key: &(Bucket, u64)) -> Result<bool> {
+    pub(super) fn replay_needs_refresh(&self, key: &(Bucket, u64)) -> Result<bool> {
         let state = self.state.borrow();
         let graph = state.graphs.get(key).ok_or_else(|| {
             Error::Invariant(format!(
@@ -2099,24 +2095,11 @@ impl Graphs {
         Ok(executable.needs_refresh())
     }
 
-    /// Extracts `(needs_refresh, step, align_step)` for `key` while verifying the graph and input
-    /// buffer are present, then immediately releases the `self.state` borrow.
-    fn replay_meta(&self, key: &(Bucket, u64)) -> Result<(bool, Option<u64>, Option<u64>)> {
+    /// Consumes `(step, align_step)` right before entering the collective launch barrier, after
+    /// every fallible pre-barrier preparation step has succeeded.
+    pub(super) fn take_launch_meta(&self) -> (Option<u64>, Option<u64>) {
         let mut state = self.state.borrow_mut();
-        let graph = state.graphs.get(key).ok_or_else(|| {
-            Error::Invariant(format!(
-                "bucket {} has no graph of generation {} to replay",
-                key.0, key.1
-            ))
-        })?;
-        let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some()) else {
-            return Err(Error::State("the graph holds no executable to replay"));
-        };
-        Ok((
-            executable.needs_refresh(),
-            state.step.take(),
-            state.align_step.take(),
-        ))
+        (state.step.take(), state.align_step.take())
     }
 
     /// Instantiates or renews `key`'s executable BEFORE entering the collective launch barrier;

@@ -1662,10 +1662,7 @@ impl Graphs {
         self.lend_values(&cuda.launching, slot)?;
         let held = self.launch_leases(cuda)?;
 
-        let (step, align) = {
-            let mut state = self.state.borrow_mut();
-            (state.step.take(), state.align_step.take())
-        };
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()

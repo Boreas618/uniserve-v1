@@ -1199,6 +1199,7 @@ impl EpochLoop {
             self.storage.growth.waiters.push(waiter);
         }
         self.storage.growth.in_flight = true;
+        self.storage.growth.pending = false;
         self.storage
             .growth
             .retrigger
