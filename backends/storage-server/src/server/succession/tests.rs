@@ -1198,3 +1198,117 @@ fn receiver_switchover_drains_remote_follows_cleanly() {
     l_control.stop();
     assert!(!l_thread.join().unwrap().0);
 }
+
+/// Regression test (`HANDOFF.md:1100-1104`): a measured GPU driver overrun in `ReclaimQueue` MUST
+/// survive a live Storage Server handover (`Server::hand_to` -> `Server::succeed`), continue
+/// reporting the overrun in GPU usage and blocking new allocations on that GPU on the successor,
+/// and absorb cleanly once memory is freed.
+#[test]
+fn measured_gpu_overrun_survives_handover_and_blocks_allocations_until_absorbed() {
+    use ::storage::protocol::Scope;
+
+    let gpu = [0x42u8; 16];
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&socket);
+    let server = server_on(listener);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server, Arc::clone(&control), lock);
+
+    let mut head = ::storage::Client::connect(
+        &socket,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    let mut worker_a = ::storage::Client::connect(
+        &socket,
+        Role::Worker {
+            scope: scope.clone(),
+            epoch: 1,
+            generation: 1,
+            claim,
+        },
+    )
+    .unwrap();
+    let mut worker_b = ::storage::Client::connect(
+        &socket,
+        Role::Worker {
+            scope,
+            epoch: 1,
+            generation: 1,
+            claim,
+        },
+    )
+    .unwrap();
+
+    // Worker A holds 900 B under a 1000 B quota on `gpu`, then triggers a 300 B `WindowBegin`/
+    // `WindowEnd` on `StorageTag::Process` (900 + 300 = 1200 > 1000 -> 200 B measured overrun).
+    worker_a
+        .reserve(gpu, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+    worker_a.window_begin(gpu).unwrap();
+    worker_a
+        .window_end(gpu, 2000, StorageTag::Process, 300)
+        .unwrap();
+
+    let usage_before = head.usage(vec![gpu]).unwrap().quotas[0].usage();
+    assert_eq!(
+        usage_before, 1200,
+        "pre-handover usage must include 200 B overrun"
+    );
+
+    // Live Storage Server upgrade while the 200 B overrun stands.
+    let (thread, control, _) = handed(thread, &control);
+
+    // Successor MUST preserve the exact 200 B overrun in usage AND hold back new allocations on
+    // `gpu` until the overrun is absorbed!
+    let usage_after = head.usage(vec![gpu]).unwrap().quotas[0].usage();
+    assert_eq!(
+        usage_after, 1200,
+        "post-handover successor must retain the 200 B measured GPU overrun"
+    );
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let res = worker_b.reserve(gpu, 2000, Some(1000), vec![(StorageTag::Private, 50)]);
+        let _ = done_tx.send(res.is_ok());
+        worker_b
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "successor must block new allocations behind the preserved 200 B GPU overrun"
+    );
+
+    // Once worker A frees its 900 B private reservation, the successor absorbs the 200 B overrun
+    // into `DeviceStorage` (`300` B) and immediately admits worker B's queued 50 B reservation
+    // (`usage == 350`).
+    worker_a
+        .reserve(gpu, 2000, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "queued reservation must complete once the successor absorbs the overrun"
+    );
+    let worker_b = waiter.join().unwrap();
+    assert_eq!(head.usage(vec![gpu]).unwrap().quotas[0].usage(), 350);
+
+    drop(worker_b);
+    drop(worker_a);
+    drop(head);
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}

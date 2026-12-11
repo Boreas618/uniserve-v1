@@ -16,8 +16,8 @@ use ::storage::protocol::{
     Usage,
 };
 use hlse_core::device_storage::{
-    DeploymentId, Done, ItemId, LocationId, OverrunEntry, ReclaimInput, ReclaimOutput,
-    ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class,
+    DeploymentId, Done, ItemId, LocationId, OverrunEntry, ReclaimImage, ReclaimInput,
+    ReclaimOutput, ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class,
 };
 use hlse_core::machine::Machine as _;
 
@@ -557,6 +557,60 @@ impl Coordinator {
             transfer_reclaim_in_flight: BTreeSet::new(),
             transfer_pinned_transient: None,
             in_flight_reclaim: BTreeMap::new(),
+            deferred_exhausted: BTreeMap::new(),
+        })
+    }
+
+    /// Snapshots the Verus-verified [`ReclaimQueue`] state (including live procs, measured GPU
+    /// overruns, reclaimable epochs, and standing reclaim demands) for lossless live handover.
+    pub(super) fn image(&self) -> ReclaimImage {
+        self.queue.image()
+    }
+
+    /// Snapshots active in-flight `Event::Reclaim` byte high-water marks per `(gpu, dep, epoch)`.
+    pub(super) fn in_flight_reclaim(&self) -> Vec<(LocationId, DeploymentId, u64, u64)> {
+        self.in_flight_reclaim
+            .iter()
+            .map(|(&(loc, dep, epoch), &bytes)| (loc, dep, epoch, bytes))
+            .collect()
+    }
+
+    /// Snapshots GPUs where a Transfer Server `TransferContext` reclaim is currently in flight.
+    pub(super) fn transfer_reclaim_in_flight(&self) -> BTreeSet<LocationId> {
+        self.transfer_reclaim_in_flight.clone()
+    }
+
+    /// Restores a [`Coordinator`] from a quiescent handover boundary's [`ReclaimImage`], failing
+    /// closed if the image violates [`ReclaimQueue::restore`]'s invariants or carries non-empty
+    /// windows/pending entries across the boundary.
+    pub(super) fn restore(
+        image: ReclaimImage,
+        in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
+        transfer_reclaim_in_flight: BTreeSet<LocationId>,
+    ) -> io::Result<Self> {
+        if !image.windows.is_empty() || !image.pending.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the boundary's reclaim state is not quiescent",
+            ));
+        }
+        let queue = ReclaimQueue::restore(image).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the boundary's reclaim queue does not hold its invariant",
+            )
+        })?;
+        Ok(Self {
+            queue,
+            next_req: 1,
+            pending: BTreeMap::new(),
+            freed_gpus: BTreeSet::new(),
+            transfer_reclaim_in_flight,
+            transfer_pinned_transient: None,
+            in_flight_reclaim: in_flight_reclaim
+                .into_iter()
+                .map(|(loc, dep, epoch, bytes)| ((loc, dep, epoch), bytes))
+                .collect(),
             deferred_exhausted: BTreeMap::new(),
         })
     }
@@ -1210,6 +1264,7 @@ impl Server {
         tag: StorageTag,
         bytes: u64,
     ) -> Result<Handling, (ErrorKind, String)> {
+        let location = self.store.names.location_id(Location::Device { gpu })?;
         let allowed = match owner {
             WindowOwner::Proc(_) => matches!(
                 tag,
@@ -1224,22 +1279,47 @@ impl Server {
             }
         };
         if !allowed {
+            if self.reclaim.queue.window_holder(location) == Some(owner) {
+                self.step_reclaim(ReclaimInput::ExitWindow {
+                    owner,
+                    gpu: location,
+                });
+            }
             return Err(invalid(&format!(
                 "window_end does not accept tag {}",
                 tag.name()
             )));
         }
         let Some(iid) = tag.slot_id() else {
+            if self.reclaim.queue.window_holder(location) == Some(owner) {
+                self.step_reclaim(ReclaimInput::ExitWindow {
+                    owner,
+                    gpu: location,
+                });
+            }
             return Err(invalid(&format!(
                 "tag {} is not process-reserved",
                 tag.name()
             )));
         };
-        let location = self.store.names.location_id(Location::Device { gpu })?;
         let prev_total = self.device_total_usage(location);
 
-        // Settle the physically measured bytes unconditionally.
-        let overrun = self.settle_measured_item(owner, location, iid, bytes)?;
+        // Settle the physically measured bytes; always exit the exclusive window even when
+        // settlement refuses (for example `Refusal::OutsideExceeded`) so a GPU's `MeasuredWindow`
+        // can never leak permanently on a refused `window_end`.
+        let overrun = match self.settle_measured_item(owner, location, iid, bytes) {
+            Ok(overrun) => overrun,
+            Err(err) => {
+                self.step_reclaim(ReclaimInput::ExitWindow {
+                    owner,
+                    gpu: location,
+                });
+                if self.device_total_usage(location) < prev_total {
+                    self.on_gpu_space_freed(location);
+                }
+                return Err(err);
+            }
+        };
         if total > 0 {
             self.store.record_total(gpu, total);
         }
@@ -1602,23 +1682,34 @@ impl Server {
     }
 
     /// Accumulates per-GPU physical allocation demand in deterministic `LocationId` order,
-    /// rounding each allocation up to its GPU's exact hardware VMM granularity.
+    /// rounding each allocation up to its GPU's exact startup-reported hardware VMM granularity.
+    /// Fails explicitly if a target GPU has no reported startup granularity (never falls back to
+    /// `1`).
     pub(super) fn align_gpu_demands(
         &self,
         demands: impl IntoIterator<Item = (LocationId, u64)>,
-    ) -> BTreeMap<LocationId, u64> {
+    ) -> Result<BTreeMap<LocationId, u64>, (ErrorKind, String)> {
         let mut per_gpu_bytes: BTreeMap<LocationId, u64> = BTreeMap::new();
         for (loc, bytes) in demands {
-            let gran = self
+            let gpu = self
                 .store
                 .names
                 .gpu(loc)
-                .map_or(1, |gpu| self.gpu_granularity(gpu));
-            let aligned = bytes.max(1).next_multiple_of(gran);
+                .ok_or_else(|| invalid(&format!("unknown GPU location {loc}")))?;
+            let gran = self.try_gpu_granularity(gpu)?;
+            let aligned = bytes.max(1).checked_next_multiple_of(gran).ok_or_else(|| {
+                (
+                    ErrorKind::Resource,
+                    format!(
+                        "aligning {bytes} bytes on GPU {} overflows u64",
+                        platform::DeviceUuid(gpu)
+                    ),
+                )
+            })?;
             let entry = per_gpu_bytes.entry(loc).or_insert(0);
             *entry = entry.saturating_add(aligned);
         }
-        per_gpu_bytes
+        Ok(per_gpu_bytes)
     }
 
     /// Checks whether a single- or multi-GPU operation (`Derive` or `Restore`) must suspend in
@@ -2092,14 +2183,12 @@ impl Server {
         proposed_limit: Option<u64>,
         what: &str,
     ) -> (ErrorKind, String) {
-        let rounding = self.pending_derive_rounding(location);
         let overrun = self.reclaim.overrun_on(location);
         let dev = self.store.ledger.device(location);
         let device_deficit_for = |extra: u64| {
             dev.room.map_or(0, |room| {
                 let need = u128::from(dev.usage().unwrap_or(u64::MAX))
                     + u128::from(device_add)
-                    + u128::from(rounding)
                     + u128::from(extra);
                 u64::try_from(need.saturating_sub(u128::from(room))).unwrap_or(u64::MAX)
             })
@@ -2126,10 +2215,7 @@ impl Server {
                             .quota(dep, location)
                             .usage()
                             .unwrap_or(u64::MAX);
-                        let need = u128::from(used)
-                            + u128::from(quota_add)
-                            + u128::from(rounding)
-                            + u128::from(extra);
+                        let need = u128::from(used) + u128::from(quota_add) + u128::from(extra);
                         u64::try_from(need.saturating_sub(u128::from(limit))).unwrap_or(u64::MAX)
                     })
                 };
@@ -2170,7 +2256,6 @@ impl Server {
                         };
                         let need = u128::from(q.usage().unwrap_or(u64::MAX))
                             + u128::from(quota_add)
-                            + u128::from(rounding)
                             + u128::from(extra);
                         let deficit = u64::try_from(need.saturating_sub(u128::from(limit)))
                             .unwrap_or(u64::MAX);
@@ -2201,7 +2286,7 @@ impl Server {
     }
 
     /// Exact shortfall for a guarded raise on `location` (exact deficit against calibrated device
-    /// room and deployment quota limit plus any unabsorbed overrun and pending derive rounding).
+    /// room and deployment quota limit plus any unabsorbed overrun).
     pub(super) fn compute_shortfall(
         &self,
         caller: Caller,
@@ -2211,7 +2296,6 @@ impl Server {
         proposed_limit: Option<u64>,
     ) -> u64 {
         let overrun = self.reclaim.overrun_on(location);
-        let add_bytes = add_bytes.saturating_add(self.pending_derive_rounding(location));
         let core_deficit = match caller.deployment() {
             Some(dep) => {
                 let mut deficit =
@@ -2291,7 +2375,6 @@ impl Server {
                 .device(location)
                 .usage()
                 .unwrap_or(u64::MAX)
-                .saturating_add(self.pending_derive_rounding(location))
                 .saturating_add(add_bytes)
                 .saturating_add(releasing);
             need.saturating_sub(room)
@@ -2387,31 +2470,6 @@ impl Server {
         item: ItemId,
         bytes: u64,
     ) -> Result<u64, (ErrorKind, String)> {
-        let current_booked = self.current_booked(owner, location, item);
-        let delta = bytes.saturating_sub(current_booked);
-        let rounding = self.pending_derive_rounding(location);
-        if delta > 0 && rounding > 0 {
-            let avail = self.available_headroom(owner, location, item);
-            if delta > avail {
-                let book = current_booked.saturating_add(avail);
-                if book != current_booked {
-                    let partial_input = match owner {
-                        WindowOwner::Proc(proc_id) => Input::Reserve {
-                            proc_id,
-                            gpu: location,
-                            limit: None,
-                            items: vec![(item, book)],
-                        },
-                        WindowOwner::TransferServer => Input::TransferServerReserve {
-                            gpu: location,
-                            items: vec![(item, book)],
-                        },
-                    };
-                    let _ = self.take(partial_input);
-                }
-                return Ok(bytes.saturating_sub(book));
-            }
-        }
         let input = match owner {
             WindowOwner::Proc(proc_id) => Input::Reserve {
                 proc_id,
@@ -2518,10 +2576,6 @@ impl Server {
     }
 
     fn available_headroom(&self, owner: WindowOwner, location: LocationId, item: ItemId) -> u64 {
-        // Protect exact unbooked hardware-granularity rounding bytes already committed to active
-        // in-flight derivations on `location` so neither `WindowEnd` nor `absorb_overruns` can
-        // consume the slack needed by `Derive::done(observed)`.
-        let rounding = self.pending_derive_rounding(location);
         let mut avail = self
             .store
             .ledger
@@ -2533,8 +2587,7 @@ impl Server {
                         .ledger
                         .device(location)
                         .usage()
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(rounding),
+                        .unwrap_or(u64::MAX),
                 )
             });
         if item_quota_class(item).in_quota() {
@@ -2546,9 +2599,7 @@ impl Server {
                             .ledger
                             .quota(proc_state.identity.deployment, location);
                         if let Some(limit) = q.limit {
-                            avail = avail.min(limit.saturating_sub(
-                                q.usage().unwrap_or(u64::MAX).saturating_add(rounding),
-                            ));
+                            avail = avail.min(limit.saturating_sub(q.usage().unwrap_or(u64::MAX)));
                         }
                     }
                 }
@@ -2557,9 +2608,8 @@ impl Server {
                         if *loc == location {
                             let q = self.store.ledger.quota(*dep, location);
                             if let Some(limit) = q.limit {
-                                avail = avail.min(limit.saturating_sub(
-                                    q.usage().unwrap_or(u64::MAX).saturating_add(rounding),
-                                ));
+                                avail =
+                                    avail.min(limit.saturating_sub(q.usage().unwrap_or(u64::MAX)));
                             }
                         }
                     }

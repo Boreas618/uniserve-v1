@@ -185,6 +185,7 @@ impl Thread {
                     notifier: thread_notifier,
                     trace: None,
                     quiet_watch: None,
+                    import_templates: super::arena::TemplateCache::new(),
                 };
                 serve(&jobs, waker, pools);
             })?;
@@ -335,6 +336,9 @@ pub(super) struct Pools {
     /// this quarantine set, [`Self::turn`] clears the watch and wakes the main loop's `poll(2)`
     /// via `notifier.wake()`.
     quiet_watch: Option<BTreeSet<(String, (QueueId, RequestId))>>,
+    /// Bounded cache of verified 1-block handoff copy templates owned by the buffer-pool thread so
+    /// copy-manifest planning runs completely off the server's main loop.
+    import_templates: super::arena::TemplateCache,
 }
 
 impl Pools {
@@ -375,6 +379,20 @@ impl Pools {
             }
         }
         busy
+    }
+
+    /// Computes a migration import's copy manifest on the buffer-pool thread (off the server's
+    /// main loop) using [`Self::import_templates`], and delivers [`Notice::ImportPlanned`] back
+    /// to the main loop.
+    pub(super) fn plan_import(&mut self, number: u64, input: super::imports::PlanInput) {
+        let started = std::time::Instant::now();
+        let result = super::imports::compute_import_tasks(&input, &mut self.import_templates);
+        let elapsed = started.elapsed();
+        self.notifier.send(Notice::ImportPlanned {
+            number,
+            elapsed,
+            result,
+        });
     }
 
     /// Bounds the tasks every pool starts from now on by `limits` (`BufferPool::set_deadlines`),

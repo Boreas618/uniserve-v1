@@ -289,19 +289,25 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         leases: Leases::default(),
         replies: Vec::new(),
     };
-    let granularities: Vec<([u8; 16], u64)> = server
-        .gpus
-        .iter()
-        .map(|gpu| {
-            let desc = platform::HandleType::Descriptor
-                .granularity(gpu.device)
-                .unwrap_or(1);
-            let fab = platform::HandleType::Fabric
-                .granularity(gpu.device)
-                .unwrap_or(desc);
-            (gpu.uuid, desc.max(fab) as u64)
-        })
-        .collect();
+    let mut granularities: Vec<([u8; 16], u64)> = Vec::new();
+    for gpu in server.gpus.iter() {
+        let gran = platform::PhysicalAllocation::granularity(gpu.device).map_err(|error| {
+            io::Error::other(format!(
+                "querying CUDA VMM allocation granularity for {} ({}): {error}",
+                gpu.device,
+                platform::DeviceUuid(gpu.uuid)
+            ))
+        })?;
+        if gran == 0 {
+            return Err(io::Error::other(format!(
+                "CUDA reported zero VMM allocation granularity for {} ({})",
+                gpu.device,
+                platform::DeviceUuid(gpu.uuid)
+            ))
+            .into());
+        }
+        granularities.push((gpu.uuid, gran as u64));
+    }
     let measured = Request::Measured {
         links: calibration.bandwidths(),
         ends: calibration.ends.clone(),
