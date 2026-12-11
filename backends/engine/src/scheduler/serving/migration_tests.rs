@@ -260,6 +260,7 @@ impl TwoGroupFixture {
         let tuning_arc = tuned();
         let mut tuning = (**tuning_arc.load()).clone();
         tuning.prefix_caching = true;
+        tuning.lease = lease;
         let tuning_arc = Arc::new(ArcSwap::from_pointee(tuning));
 
         let builtins = cached_builtins();

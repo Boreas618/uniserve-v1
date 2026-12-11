@@ -635,11 +635,18 @@ impl Pools {
             .is_none_or(|hosted| hosted.still_retired(region))
     }
 
-    /// The update of an epoch on trial is committed
-    /// ([`BufferPool::commit_update`]).
-    pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) {
-        if let Some(hosted) = self.deployments.get_mut(deployment) {
-            hosted.commit_update(deployment, epoch);
+    /// The updates of epochs on trial are committed synchronously
+    /// ([`BufferPool::commit_update`]), delivering any emitted outputs and notices.
+    pub(super) fn commit_updates(&mut self, deployment: &str, epochs: &[u64]) {
+        let Some(hosted) = self.deployments.get_mut(deployment) else {
+            return;
+        };
+        let mut notices = Vec::new();
+        for &epoch in epochs {
+            notices.extend(hosted.commit_update(deployment, epoch));
+        }
+        for notice in notices {
+            self.notify(notice);
         }
     }
 

@@ -2661,3 +2661,124 @@ fn shrinking_set_target_preserves_fifo_against_subsequent_grow_set_target_and_sn
     log::replay(&mut replayed, &mut held, &records).unwrap();
     assert_eq!(image(&replayed), image(&hosted.pool));
 }
+
+/// Publishing a trial epoch (`Deployment::commit_update`) promotes every trial-committed entry
+/// synchronously even under `maintenance_slice = Duration::ZERO` and `watching() == false`, so a
+/// `Lane::Hot` `Request::Pin` submitted immediately after publish hits on the very first turn
+/// without racing background maintenance slices.
+#[test]
+fn commit_update_publishes_trial_entries_before_next_hot_pin() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let serving_layout = log_layout();
+    let mut serving = open_with_layout(&mut hosted, &serving_layout);
+    let mut trial_layout = log_layout();
+    trial_layout.epoch = 2;
+    trial_layout.trial = true;
+    let mut trial = open_with_layout(&mut hosted, &trial_layout);
+
+    // Trial epoch commits a block on the shared region.
+    let key = keys(1, 0x5A)[0];
+    trial.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 10);
+    assert!(matches!(
+        trial.completion(),
+        (_, Completion::Attached { .. })
+    ));
+
+    trial.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    settle(&mut hosted, 20);
+    // `serving` opened the shared region first and is its allocator lessee, so the allocator
+    // upcall for `trial`'s `Grow` arrives on `serving` and `trial` receives `Completion::Place`.
+    let question = serving.question();
+    serving.submit(
+        1,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert!(matches!(trial.completion(), (_, Completion::Place { .. })));
+    assert!(matches!(
+        serving.completion(),
+        (RequestId(0), Completion::Fixed { fixed: true, .. })
+    ));
+
+    trial.submit(
+        4,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key,
+            tokens: 16,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 40);
+    assert_eq!(trial.completion(), (RequestId(4), Completion::Committed));
+
+    // Before publish, the serving epoch must not observe the trial entry (R8).
+    serving.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 50);
+    let attached = serving.completion();
+    assert!(
+        matches!(attached, (RequestId(2), Completion::Attached { .. })),
+        "unexpected completion for serving Attach: {attached:?}"
+    );
+
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: 0,
+        at: 0,
+        keys: vec![key],
+    };
+    serving.submit(3, pin.clone());
+    settle(&mut hosted, 60);
+    assert_eq!(
+        serving.completion(),
+        (
+            RequestId(3),
+            Completion::Pinned {
+                blocks: Vec::new(),
+                host: 0,
+            }
+        )
+    );
+
+    // Publish epoch 2, then immediately submit a `Lane::Hot` `Pin` BEFORE any maintenance turn.
+    let _notices = hosted.commit_update(DEPLOYMENT, 2);
+    assert!(
+        !hosted.pool.has_pending_maintenance(),
+        "commit_update must promote trial entries synchronously before Publish returns"
+    );
+    serving.submit_on(Lane::Hot, 4, pin);
+    let _ = hosted.turn(DEPLOYMENT, 70);
+    assert!(
+        matches!(
+            serving.completion_with_lane(),
+            (Lane::Hot, (RequestId(4), Completion::Pinned { blocks, .. })) if blocks.len() == 1
+        ),
+        "serving epoch must observe trial-committed entry on the very first turn after commit_update"
+    );
+}

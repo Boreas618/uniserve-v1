@@ -684,6 +684,32 @@ impl SanitizerConfig {
         }
         Ok(())
     }
+
+    /// Encodes this configuration into its protobuf wire message.
+    pub fn to_wire(&self) -> crate::request::wire::SanitizerConfig {
+        crate::request::wire::SanitizerConfig {
+            enabled: self.enabled,
+            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            memory_limit: self.memory_limit,
+            replay_tokens: u64::try_from(self.replay_tokens.get()).unwrap_or(u64::MAX),
+            tolerance: self.tolerance,
+        }
+    }
+
+    /// Decodes and validates a protobuf wire message (`None` when any bound fails validation).
+    pub fn from_wire(wire: &crate::request::wire::SanitizerConfig) -> Option<Self> {
+        let config = Self {
+            enabled: wire.enabled,
+            timeout: Duration::from_millis(wire.timeout_ms),
+            memory_limit: wire.memory_limit,
+            replay_tokens: usize::try_from(wire.replay_tokens)
+                .ok()
+                .and_then(NonZeroUsize::new)?,
+            tolerance: wire.tolerance,
+        };
+        config.validate().ok()?;
+        Some(config)
+    }
 }
 
 /// The tasks one thread of the media pool has room for when the deployment states none

@@ -597,12 +597,20 @@ impl Sessions {
         placement::run_bytes(&self.part_bytes, &self.places, deployment, memories, pages)
     }
 
-    /// The head published `epoch` of `deployment`: its update is committed,
-    /// and what it made in the buffer pool is every epoch's.
-    pub(super) fn commit_update(&self, deployment: &str, epoch: u64) {
+    /// The head published `epochs` of `deployment`: their updates are committed synchronously on
+    /// the buffer-pool thread before `Request::Publish` replies, so every block they committed on
+    /// trial is atomically visible to every epoch when the publish returns.
+    pub(super) fn commit_updates(&self, deployment: &str, epochs: Vec<u64>) {
+        if epochs.is_empty() {
+            return;
+        }
         let named = deployment.to_owned();
-        self.thread
-            .send(move |pools| pools.commit_update(&named, epoch));
+        if let Err(error) = self
+            .thread
+            .call(move |pools| pools.commit_updates(&named, &epochs))
+        {
+            tracing::error!(%error, "the buffer pools' thread committed no published epochs");
+        }
     }
 
     /// The head retired `epoch` of `deployment` on trial: its update is
