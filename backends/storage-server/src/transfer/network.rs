@@ -83,7 +83,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, TaskFailure, TaskStatus,
+    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, Span, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
@@ -96,7 +96,7 @@ use super::staging::{self, Place, Staging};
 use super::storage::Mapping;
 use super::transport::{
     ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
-    RemoteTarget, RowTransfer, Transport as RdmaTransport,
+    RemoteTarget, Transport as RdmaTransport,
 };
 
 /// An exposure lease paired with each remote registration and its resolved transport target.
@@ -804,17 +804,17 @@ impl Network {
 
     /// Posts a batch of 2D row-strided RDMA READs sharing compatible remote targets, returning the
     /// in-flight [`ActiveTransfer`] handle.
-    pub(super) fn post_batch(
+    pub(super) fn post_reads(
         &self,
         endpoint: &str,
-        items: &[(RegionHandle, &RemoteTarget, RowTransfer)],
+        items: &[Span<&RemoteTarget, RegionHandle>],
     ) -> Result<ActiveTransfer, String> {
-        let Some(&(_, first_remote, _)) = items.first() else {
+        let Some(first) = items.first() else {
             return Err(format!(
                 "posting an empty transfer batch with {endpoint} is invalid"
             ));
         };
-        first_remote.post_batch(self, endpoint, items)
+        first.source.post_reads(self, endpoint, items)
     }
 
     /// The process's NIXL agent, started at the first call; transient startup failures are

@@ -1236,7 +1236,7 @@ pub enum Event {
     Task {
         task: u64,
         priority: Priority,
-        moves: Vec<Move>,
+        moves: Vec<Span<Allocation>>,
         /// The rounds the moves copy in ([`Rounds`]), one move per span the task was submitted
         /// or derived with; none: one round.
         #[serde(default)]
