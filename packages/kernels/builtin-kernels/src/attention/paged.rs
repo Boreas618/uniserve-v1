@@ -146,14 +146,6 @@ fn extents(
         vector_strides(operator, name, tensor)?;
     }
     let (rows, max_pages) = rows_of(operator, keys, coords, tokens)?;
-    if keys.workspace.dtype() != DType::U8 || keys.workspace.shape().iter().product::<usize>() == 0
-    {
-        return Err(Error::new(format!(
-            "{operator}: the workspace is {:?} {:?}, a non-empty u8 region expected",
-            keys.workspace.shape(),
-            keys.workspace.dtype()
-        )));
-    }
 
     Ok(Extents {
         tokens,
@@ -225,7 +217,7 @@ fn attend(
     operator: &str,
     (tactic, pre_staged): (AttentionTactic, bool),
     (query, out): (&Tensor, &mut Tensor),
-    (keys, values): (&mut Pages, &Pages),
+    (keys, values): (&Pages, &Pages),
     coords: Coords<'_>,
     scale: f32,
 ) -> Result<()> {
@@ -272,7 +264,7 @@ fn attend(
 /// a verification's staged span).
 fn launch_trtllm(
     query: &Tensor,
-    (keys, values): (&mut Pages, &Pages),
+    (keys, values): (&Pages, &Pages),
     coords: Coords<'_>,
     extents: Extents,
     scale: f32,
@@ -334,49 +326,66 @@ fn launch_trtllm(
     let (query_strides, out_strides) = (query.strides(), out.strides());
     let plane_strides = keys.blocks.strides();
     let num_pages = keys.blocks.shape()[0];
-    let workspace: usize = keys.workspace.shape().iter().product();
     let codes = [dtype, keys.blocks.dtype(), out.dtype()].map(native_dtype_code);
 
-    compute::launch(
-        &module,
-        Grid::linear(1),
-        &mut [
-            Arg::Write(out),
-            Arg::Read(query),
-            Arg::Read(&keys.blocks),
-            Arg::Read(&values.blocks),
-            Arg::from(0),
-            Arg::from(0),
-            Arg::Write(&mut keys.workspace),
-            Arg::Read(&keys.tables),
-            Arg::Read(coords.lengths),
-            offsets,
-            Arg::from(extents.rows),
-            Arg::from(extents.tokens),
-            Arg::from(max_q_len),
-            Arg::from(extents.max_pages * extents.page),
-            Arg::from(num_pages),
-            Arg::from(extents.page),
-            Arg::from(extents.q_heads),
-            Arg::from(extents.kv_heads),
-            Arg::from(extents.head_dim),
-            Arg::from(query_strides[0]),
-            Arg::from(query_strides[1]),
-            Arg::from(plane_strides[0]),
-            Arg::from(plane_strides[1]),
-            Arg::from(plane_strides[2]),
-            Arg::from(out_strides[0]),
-            Arg::from(out_strides[1]),
-            Arg::from(scale),
-            Arg::from(window_left),
-            Arg::from(1),
-            Arg::from(workspace),
-            Arg::from(codes[0]),
-            Arg::from(codes[1]),
-            Arg::from(codes[2]),
-            Arg::from(phase as usize),
-        ],
-    )
+    // Query the module's plan entry (`hlse_plan`) for the exact transient workspace bytes this
+    // shape requires, then allocate it as a forward temporary (`Tensor::temporary`) so its bytes
+    // are accounted in the planning peak rather than reserved as a fixed static cache constant.
+    // On a meta pass (`!compute::loads_modules()`) no module loads and no workspace is allocated.
+    let mut args = vec![
+        Arg::Write(out),
+        Arg::Read(query),
+        Arg::Read(&keys.blocks),
+        Arg::Read(&values.blocks),
+        Arg::from(0),
+        Arg::from(0),
+    ];
+    let workspace_at = args.len();
+    args.extend([
+        Arg::from(0),
+        Arg::Read(&keys.tables),
+        Arg::Read(coords.lengths),
+        offsets,
+        Arg::from(extents.rows),
+        Arg::from(extents.tokens),
+        Arg::from(max_q_len),
+        Arg::from(extents.max_pages * extents.page),
+        Arg::from(num_pages),
+        Arg::from(extents.page),
+        Arg::from(extents.q_heads),
+        Arg::from(extents.kv_heads),
+        Arg::from(extents.head_dim),
+        Arg::from(query_strides[0]),
+        Arg::from(query_strides[1]),
+        Arg::from(plane_strides[0]),
+        Arg::from(plane_strides[1]),
+        Arg::from(plane_strides[2]),
+        Arg::from(out_strides[0]),
+        Arg::from(out_strides[1]),
+        Arg::from(scale),
+        Arg::from(window_left),
+        Arg::from(1),
+    ]);
+    let workspace_bytes_at = args.len();
+    args.extend([
+        Arg::from(0),
+        Arg::from(codes[0]),
+        Arg::from(codes[1]),
+        Arg::from(codes[2]),
+        Arg::from(phase as usize),
+    ]);
+
+    let workspace_bytes = match compute::loads_modules()? {
+        true => usize::try_from(compute::plan(&module, &mut args)?.workspace_bytes)
+            .map_err(|_| Error::new("paged_attention workspace exceeds the address space"))?,
+        false => 0,
+    };
+    let mut workspace =
+        (workspace_bytes > 0).then(|| Tensor::temporary(&[workspace_bytes], DType::U8));
+    args[workspace_at] = Arg::write_bound(workspace.as_mut());
+    args[workspace_bytes_at] = Arg::from(workspace_bytes);
+
+    compute::launch(&module, Grid::linear(1), &mut args)
 }
 
 /// The prefill program's tiles for `q_heads` query heads over `kv_heads` key-value heads of
@@ -676,7 +685,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             NAME,
             (self.tactic, false),
             (a.query, a.out),
-            (&mut keys, &values),
+            (&keys, &values),
             coords,
             a.scale,
         )
@@ -693,7 +702,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
     fn launch(&self, a: StagedAttentionArgs<'_>) -> Result<()> {
         const NAME: &str = "staged_attention";
 
-        let mut keys = context::pages(a.present, a.layer, KEYS)?;
+        let keys = context::pages(a.present, a.layer, KEYS)?;
         let values = context::pages(a.present, a.layer, VALUES)?;
         let slots = if a.slots.is_bound() {
             a.slots.narrow(0, 0, a.slots.len())?
@@ -744,7 +753,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                     NAME,
                     (self.tactic, true),
                     (a.query, a.out),
-                    (&mut keys, &values),
+                    (&keys, &values),
                     coords,
                     a.scale,
                 )?;
@@ -761,7 +770,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 NAME,
                 (self.tactic, true),
                 (a.query, &mut staged_out),
-                (&mut keys, &values),
+                (&keys, &values),
                 coords,
                 a.scale,
             )?;
@@ -777,9 +786,309 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             NAME,
             (self.tactic, true),
             (a.query, a.out),
-            (&mut keys, &values),
+            (&keys, &values),
             coords,
             a.scale,
         )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use hlse::abi::{self, Argument};
+    use hlse::base::test_objects::{self, Dispatcher};
+    use hlse::compute::Properties;
+    use hlse::interface::{Interface, output};
+    use hlse::objects::{Device, Module, Tensor as TensorApi};
+
+    use super::*;
+
+    fn contiguous_strides(shape: &[usize]) -> Vec<u64> {
+        let mut strides = vec![1u64; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1] as u64;
+        }
+        strides
+    }
+
+    struct TempAlloc {
+        handle: u32,
+        shape: Vec<usize>,
+        dtype: DType,
+    }
+
+    struct MockTrtllm {
+        next_handle: u32,
+        tensors: BTreeMap<u32, (Vec<u64>, Vec<u64>, DType)>,
+        pages_handles: Vec<u32>,
+        pages_numbers: Vec<u64>,
+        loads_modules: bool,
+        planned_workspace: u64,
+        plan_calls: Rc<RefCell<Vec<Vec<Argument>>>>,
+        launches: Rc<RefCell<Vec<Vec<Argument>>>>,
+        temporaries: Rc<RefCell<Vec<TempAlloc>>>,
+    }
+
+    impl MockTrtllm {
+        fn new(loads_modules: bool, planned_workspace: u64, span: usize) -> Self {
+            let mut mock = Self {
+                next_handle: 10,
+                tensors: BTreeMap::new(),
+                pages_handles: Vec::new(),
+                pages_numbers: vec![64, span as u64],
+                loads_modules,
+                planned_workspace,
+                plan_calls: Rc::new(RefCell::new(Vec::new())),
+                launches: Rc::new(RefCell::new(Vec::new())),
+                temporaries: Rc::new(RefCell::new(Vec::new())),
+            };
+            let blocks = mock.insert_raw(&[8, 64, 2, 128], DType::Bf16);
+            let written = mock.insert_raw(&[8], DType::U8);
+            let tables = mock.insert_raw(&[2, 4], DType::U32);
+            let lengths = mock.insert_raw(&[2], DType::U32);
+            let offsets = mock.insert_raw(&[3], DType::U32);
+            let queries = mock.insert_raw(&[2], DType::U32);
+            let slots = mock.insert_raw(&[2], DType::I64);
+            let writable = mock.insert_raw(&[2, 4], DType::U32);
+            mock.pages_handles = vec![
+                blocks, 0, written, tables, lengths, offsets, queries, slots, writable, 0,
+            ];
+            mock
+        }
+
+        fn insert_raw(&mut self, shape: &[usize], dtype: DType) -> u32 {
+            let id = self.next_handle;
+            self.next_handle += 1;
+            let strides = contiguous_strides(shape);
+            let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+            self.tensors.insert(id, (shape_u64, strides, dtype));
+            id
+        }
+
+        fn insert(&mut self, shape: &[usize], dtype: DType) -> Tensor {
+            Tensor::from_handle_raw(self.insert_raw(shape, dtype))
+        }
+    }
+
+    impl Dispatcher for MockTrtllm {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let idx = method as usize;
+            match interface {
+                "Tensor" => match <dyn TensorApi as Interface>::METHODS.get(idx).copied() {
+                    Some("shape") => output(&self.tensors[&handle].0),
+                    Some("strides") => output(&self.tensors[&handle].1),
+                    Some("dtype") => output(&abi::dtype_code(self.tensors[&handle].2)),
+                    Some("context_pages") => {
+                        output(&(self.pages_handles.clone(), self.pages_numbers.clone()))
+                    }
+                    Some("narrow") => {
+                        let (axis, _start, len): (u32, u64, u64) = abi::decode(input)?;
+                        let (mut shape, _, dtype) = self.tensors[&handle].clone();
+                        shape[axis as usize] = len;
+                        let usize_shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+                        let id = self.insert_raw(&usize_shape, dtype);
+                        output(&id)
+                    }
+                    Some("release") => output(&()),
+                    other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                },
+                "Device" => match <dyn Device as Interface>::METHODS.get(idx).copied() {
+                    Some("properties") => output(&Properties {
+                        capability: (10, 0),
+                        multiprocessors: 148,
+                    }),
+                    Some("loads_modules") => output(&self.loads_modules),
+                    Some("tensor_temporary") => {
+                        let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                        let dtype = abi::dtype_of(dtype_code)
+                            .ok_or_else(|| Error::new("invalid dtype code"))?;
+                        let usize_shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+                        let id = self.insert_raw(&usize_shape, dtype);
+                        self.temporaries.borrow_mut().push(TempAlloc {
+                            handle: id,
+                            shape: usize_shape,
+                            dtype,
+                        });
+                        output(&id)
+                    }
+                    Some("compile_module") => output(&100_u32),
+                    other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                },
+                "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
+                    Some("plan") => {
+                        let (args,): (Vec<Argument>,) = abi::decode(input)?;
+                        self.plan_calls.borrow_mut().push(args);
+                        output(&self.planned_workspace)
+                    }
+                    Some("launch") => {
+                        let (_grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                        self.launches.borrow_mut().push(args);
+                        output(&())
+                    }
+                    other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                },
+                other => Err(Error::new(format!("unexpected interface {other}"))),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            match interface {
+                "Device" => Ok(1),
+                other => Err(Error::new(format!("unexpected startup {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn trtllm_staged_attention_sizes_workspace_from_kernel_plan() {
+        const WORKSPACE_ARG: usize = 6;
+        const WORKSPACE_BYTES_ARG: usize = 29;
+
+        // Case 1: live/planning forward (`loads_modules = true`) queries `Module::plan` and
+        // allocates the exact reported byte count as a U8 `Tensor::temporary`.
+        {
+            const PLANNED: u64 = 2_462_720;
+            let mut mock = MockTrtllm::new(true, PLANNED, 1);
+            let plan_calls = Rc::clone(&mock.plan_calls);
+            let launches = Rc::clone(&mock.launches);
+            let temporaries = Rc::clone(&mock.temporaries);
+            let query = mock.insert(&[2, 8, 128], DType::Bf16);
+            let mut out = mock.insert(&[2, 8, 128], DType::Bf16);
+            let past = mock.insert(&[1], DType::U8);
+            let mut present = mock.insert(&[1], DType::U8);
+            let unbound = Tensor::unbound();
+            test_objects::scope(Box::new(mock), || {
+                BuiltinStagedAttention {
+                    tactic: AttentionTactic::Trtllm,
+                }
+                .launch(StagedAttentionArgs {
+                    query: &query,
+                    past: &past,
+                    present: &mut present,
+                    layer: 0,
+                    scale: 0.125,
+                    max_kv_len: 256,
+                    window: 0,
+                    unstage: false,
+                    lengths: &unbound,
+                    offsets: &unbound,
+                    queries: &unbound,
+                    slots: &unbound,
+                    span: DEFAULT_SPAN,
+                    out: &mut out,
+                })
+                .expect("trtllm launch succeeds with plan-sized workspace");
+            });
+            let plans = plan_calls.borrow();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0][WORKSPACE_ARG], Argument::Integer(0));
+            assert_eq!(plans[0][WORKSPACE_BYTES_ARG], Argument::Integer(0));
+
+            let temps = temporaries.borrow();
+            assert_eq!(temps.len(), 1);
+            assert_eq!(temps[0].shape, vec![PLANNED as usize]);
+            assert_eq!(temps[0].dtype, DType::U8);
+
+            let launches = launches.borrow();
+            assert_eq!(launches.len(), 1);
+            assert_eq!(launches[0][WORKSPACE_ARG], Argument::Write(temps[0].handle));
+            assert_eq!(
+                launches[0][WORKSPACE_BYTES_ARG],
+                Argument::Integer(i128::from(PLANNED))
+            );
+        }
+
+        // Case 2: plan reports 0 bytes (e.g. context prefill or short-window decode) ->
+        // no temporary workspace is allocated and launch receives null/0.
+        {
+            let mut mock = MockTrtllm::new(true, 0, 1);
+            let plan_calls = Rc::clone(&mock.plan_calls);
+            let launches = Rc::clone(&mock.launches);
+            let temporaries = Rc::clone(&mock.temporaries);
+            let query = mock.insert(&[2, 8, 128], DType::Bf16);
+            let mut out = mock.insert(&[2, 8, 128], DType::Bf16);
+            let past = mock.insert(&[1], DType::U8);
+            let mut present = mock.insert(&[1], DType::U8);
+            let unbound = Tensor::unbound();
+            test_objects::scope(Box::new(mock), || {
+                BuiltinStagedAttention {
+                    tactic: AttentionTactic::Trtllm,
+                }
+                .launch(StagedAttentionArgs {
+                    query: &query,
+                    past: &past,
+                    present: &mut present,
+                    layer: 0,
+                    scale: 0.125,
+                    max_kv_len: 256,
+                    window: 512,
+                    unstage: false,
+                    lengths: &unbound,
+                    offsets: &unbound,
+                    queries: &unbound,
+                    slots: &unbound,
+                    span: DEFAULT_SPAN,
+                    out: &mut out,
+                })
+                .expect("zero-workspace trtllm launch succeeds");
+            });
+            assert_eq!(plan_calls.borrow().len(), 1);
+            assert!(temporaries.borrow().is_empty());
+            let launches = launches.borrow();
+            assert_eq!(launches.len(), 1);
+            assert_eq!(launches[0][WORKSPACE_ARG], Argument::Integer(0));
+            assert_eq!(launches[0][WORKSPACE_BYTES_ARG], Argument::Integer(0));
+        }
+
+        // Case 3: meta pass (`loads_modules = false`) skips `Module::plan` and allocates nothing.
+        {
+            let mut mock = MockTrtllm::new(false, 999_999, 1);
+            let plan_calls = Rc::clone(&mock.plan_calls);
+            let launches = Rc::clone(&mock.launches);
+            let temporaries = Rc::clone(&mock.temporaries);
+            let query = mock.insert(&[2, 8, 128], DType::Bf16);
+            let mut out = mock.insert(&[2, 8, 128], DType::Bf16);
+            let past = mock.insert(&[1], DType::U8);
+            let mut present = mock.insert(&[1], DType::U8);
+            let unbound = Tensor::unbound();
+            test_objects::scope(Box::new(mock), || {
+                BuiltinStagedAttention {
+                    tactic: AttentionTactic::Trtllm,
+                }
+                .launch(StagedAttentionArgs {
+                    query: &query,
+                    past: &past,
+                    present: &mut present,
+                    layer: 0,
+                    scale: 0.125,
+                    max_kv_len: 256,
+                    window: 0,
+                    unstage: false,
+                    lengths: &unbound,
+                    offsets: &unbound,
+                    queries: &unbound,
+                    slots: &unbound,
+                    span: DEFAULT_SPAN,
+                    out: &mut out,
+                })
+                .expect("meta trtllm pass skips plan and allocates no workspace");
+            });
+            assert!(plan_calls.borrow().is_empty());
+            assert!(temporaries.borrow().is_empty());
+            let launches = launches.borrow();
+            assert_eq!(launches.len(), 1);
+            assert_eq!(launches[0][WORKSPACE_ARG], Argument::Integer(0));
+            assert_eq!(launches[0][WORKSPACE_BYTES_ARG], Argument::Integer(0));
+        }
     }
 }

@@ -728,7 +728,6 @@ impl Meta {
             meta(vec![2], DType::U32),
             meta(vec![1], DType::U32),
             meta(vec![1], DType::I64),
-            meta(vec![1], DType::U8),
             meta(vec![1, 1], DType::U32),
             None,
         ];

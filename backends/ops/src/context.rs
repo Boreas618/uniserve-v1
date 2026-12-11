@@ -560,6 +560,26 @@ impl Context {
         })
     }
 
+    /// A meta context that holds `stream` solely to answer native workspace queries
+    /// ([`crate::compute::workspace`]) without executing GPU kernels or allocating scratch memory.
+    ///
+    /// Allocations start at [`ALIGNMENT`] (non-null and aligned so native plan checks accept them
+    /// without dereferencing them) and [`Context::reached`] records the exact peak bytes a live
+    /// forward allocates, plan-sized temporary workspaces included.
+    pub fn sizing(stream: Stream) -> Self {
+        Self {
+            device: None,
+            allocator: Arc::new(Allocator::new(ALIGNMENT, u64::MAX / 4)),
+            state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
+            input: Arc::default(),
+            order: Arc::default(),
+            offload: Arc::default(),
+            planner: Some(Planner::sizing(stream)),
+            recording: Arc::default(),
+            branch: Arc::default(),
+        }
+    }
+
     /// A meta context: it launches nothing.
     ///
     /// With a region, the addresses `region` spans, its allocations receive the addresses a

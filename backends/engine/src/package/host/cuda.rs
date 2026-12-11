@@ -914,7 +914,6 @@ impl Runtime {
             Some(batch.query_offsets.clone()),
             Some(batch.queries.clone()),
             Some(slots.clone()),
-            Some(pages.workspace.clone()),
             Some(pages.writable.clone()),
             pages
                 .step_entries(layer, name)

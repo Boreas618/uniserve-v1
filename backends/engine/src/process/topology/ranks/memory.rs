@@ -36,7 +36,7 @@ use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFo
 use crate::storage::client::{StorageClient, quota_limit};
 use crate::storage::context::ContextLayout;
 use crate::storage::pool::segments::{self, PlaneSegment};
-use crate::storage::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
+use crate::storage::pool::{CacheLayout, KvCacheConfig, StepCounts};
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
 use proto::config::{WorkerGroupConfig, WriteProtection};
@@ -210,13 +210,6 @@ impl ModelRunner {
             .model
             .max_model_len
             .div_ceil(layout.positions.max(1));
-        // Only attention reads the workspace: an arena of no appended class is lent none.
-        let workspace_bytes = if layout.appended().next().is_some() {
-            ATTENTION_WORKSPACE_BYTES
-        } else {
-            0
-        };
-
         let kv = &self.engine_config().kv_cache;
         let write_protection = arena_write_protection(&layout, kv.write_protection);
         KvCacheConfig {
@@ -226,7 +219,6 @@ impl ModelRunner {
             slots: self.slots(),
             width,
             segments,
-            workspace_bytes,
             step,
             queue_depth: self.queue_depth().unwrap_or(2),
             write_protection,

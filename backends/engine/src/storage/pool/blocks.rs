@@ -9,8 +9,8 @@ use super::layout::Appended;
 use crate::error::{Error, Result};
 
 /// One appended context as the rank's arena lends it to a forward: the arena its pages lie in,
-/// every layer's page table of the rows that read it, their writable bits, the per-page state
-/// of its fields and the attention kernel's workspace.
+/// every layer's page table of the rows that read it, their writable bits, and the per-page state
+/// of its fields.
 ///
 /// A block holds `positions` positions of every layer, layer `l`'s in the page `tables[l, r, p]`
 /// names for block `p` of row `r`: the page's index in the arena at the class's alignment. A
@@ -40,10 +40,6 @@ pub struct Blocks {
     /// `[indices]` F32 of each field stored in E4M3, by page index, in the fields' order: each
     /// page's scale, which its entries were divided by; `None` for every other field.
     pub scales: Vec<Option<Tensor>>,
-    /// `[bytes]` U8: the paged-attention kernel's transient workspace, which the base reserves at
-    /// the size the loaded kernel needs. Its head holds the decode's arrival counters, which a
-    /// forward clears once before its first layer.
-    pub workspace: Tensor,
     /// `[layers, tokens]` U32: the cache slot each of a step's tokens writes in each layer,
     /// `u32::MAX` for none, as `prepare_inputs` stated it for the step in progress; `None`
     /// outside a step.
@@ -57,13 +53,12 @@ pub struct Blocks {
 }
 
 impl Blocks {
-    /// The context of `layout` over `arena`, with the given tables, per-page state and workspace.
+    /// The context of `layout` over `arena`, with the given tables and per-page state.
     pub(crate) fn new(
         (layout, positions): (Arc<Appended>, u32),
         arena: Vec<View>,
         (tables, writable): (Tensor, Tensor),
         (written, scales): (Tensor, Vec<Option<Tensor>>),
-        workspace: Tensor,
     ) -> Self {
         Self {
             layout,
@@ -73,7 +68,6 @@ impl Blocks {
             arena,
             written,
             scales,
-            workspace,
             slots: None,
             entries: Vec::new(),
         }
