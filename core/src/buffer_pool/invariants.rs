@@ -5,9 +5,9 @@ use vstd::prelude::*;
 use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
-    FifoQueue, lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_insert,
-    lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_reverse, lemma_seq_sum_swap_remove,
-    lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum,
+    FifoQueue, lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_eq, lemma_seq_sum_ext,
+    lemma_seq_sum_insert, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_reverse,
+    lemma_seq_sum_swap_remove, lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum,
 };
 #[cfg(verus_keep_ghost)]
 use crate::key::Key;
@@ -3048,6 +3048,929 @@ pub(crate) proof fn lemma_extents_unheld_sound_promote_imported(
             assert(pre_imported.contains(b));
             assert(post_imported.contains(b));
         }
+    };
+}
+
+/// Whether `borrows` grants cross-host share `(raw_peer, client, owner)` on `bid`, either under
+/// the live connection key `(raw_peer, client, owner)` or its revocation key
+/// `(raw_peer + REVOKING, client, owner)`.
+pub(crate) open spec fn borrows_has_share(
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    raw_peer: u64,
+    client: ClientId,
+    owner: OwnerId,
+    bid: BlockId,
+) -> bool {
+    raw_peer < super::REVOKING && (
+        (borrows.dom_spec().contains((raw_peer, client, owner))
+            && bid_seq_count(borrows.map_view()[(raw_peer, client, owner)]@, bid) > 0)
+        || (borrows.dom_spec().contains(((raw_peer + super::REVOKING) as u64, client, owner))
+            && bid_seq_count(
+                borrows.map_view()[((raw_peer + super::REVOKING) as u64, client, owner)]@,
+                bid,
+            ) > 0)
+    )
+}
+
+/// Every cross-host share `(raw_peer, client, owner)` covers the exact same blocks in `pre` and
+/// `post`, regardless of whether the entry is keyed by `raw_peer` or `raw_peer + REVOKING`.
+pub(crate) open spec fn borrows_modulo_peer_eq(
+    pre: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    post: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+) -> bool {
+    forall|raw_peer: u64, client: ClientId, owner: OwnerId, bid: BlockId|
+        #[trigger] borrows_has_share(post, raw_peer, client, owner, bid)
+            == borrows_has_share(pre, raw_peer, client, owner, bid)
+}
+
+/// `post` differs from `pre` solely by removing `key`; every other borrow key keeps its exact
+/// block list.
+pub(crate) open spec fn borrows_removed_key(
+    pre: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    post: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    key: (u64, ClientId, OwnerId),
+) -> bool {
+    &&& post.dom_spec() =~= pre.dom_spec().remove(key)
+    &&& forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] post.dom_spec().contains(k) ==> post.map_view()[k] == pre.map_view()[k]
+}
+
+/// `store.blocks` only frees slots or updates non-layout metadata: no new slots appear, no `None`
+/// slot becomes `Some`, and every slot live in `post` was live in `pre` with identical `runs@`.
+pub(crate) open spec fn blocks_runs_monotone_free(
+    pre: Seq<Option<Block>>,
+    post: Seq<Option<Block>>,
+) -> bool {
+    &&& post.len() == pre.len()
+    &&& forall|bid: int| 0 <= bid < pre.len() ==> (
+        (#[trigger] post[bid]).is_some() ==> {
+            &&& pre[bid].is_some()
+            &&& post[bid].unwrap().runs@ == pre[bid].unwrap().runs@
+        }
+    )
+}
+
+/// Two copy lists carry identical block references and copy roles (ignoring only `deadline`,
+/// which `pass_deadline` transitions to `Some(Deadline::Passed)`).
+pub(crate) open spec fn copy_list_refs_eq(a: Seq<Copy>, b: Seq<Copy>) -> bool {
+    &&& a.len() == b.len()
+    &&& forall|i: int| 0 <= i < a.len() ==> {
+        &&& (#[trigger] b[i]).fill == a[i].fill
+        &&& b[i].write == a[i].write
+        &&& b[i].reads == a[i].reads
+        &&& b[i].memory == a[i].memory
+        &&& b[i].to == a[i].to
+    }
+}
+
+/// Whether `task` currently has a pending placement entry in `placing`.
+pub(crate) open spec fn task_is_placing(
+    placing: DenseMap<u64, Placing>,
+    task: (QueueId, RequestId),
+) -> bool {
+    exists|i: int|
+        0 <= i < placing.vals_spec().len()
+            && (#[trigger] placing.vals_spec()[i]).queue == task.0
+            && placing.vals_spec()[i].request == task.1
+}
+
+/// Whether `task` has a queued `Deferred::Finish` awaiting stamps in `groups`.
+pub(crate) open spec fn task_has_deferred_finish(
+    groups: DenseMap<(ClientId, GroupId), Group>,
+    task: (QueueId, RequestId),
+) -> bool {
+    exists|gi: int, di: int|
+        0 <= gi < groups.vals_spec().len()
+            && 0 <= di < (#[trigger] groups.vals_spec()[gi]).deferred@.len()
+            && deferred_is_finish_for((#[trigger] groups.vals_spec()[gi].deferred@[di]).1, task)
+}
+
+/// Whether deferred item `d` is a `Deferred::Finish` targeting copy task `task`.
+pub(crate) open spec fn deferred_is_finish_for(d: Deferred, task: (QueueId, RequestId)) -> bool {
+    match d {
+        Deferred::Finish { queue, copy, .. } => (queue, copy) == task,
+        _ => false,
+    }
+}
+
+/// Every live copy task in `pre` not targeted by `work` (when `work` is `Deferred::Finish`)
+/// remains live in `post` with identical copy block references/roles and identical live `runs@`.
+pub(crate) open spec fn live_copies_preserved_except_finish(
+    pre: BufferPool,
+    post: BufferPool,
+    work: Deferred,
+) -> bool {
+    forall|t: (QueueId, RequestId)|
+        #[trigger] copy_task_live(pre, t) && !deferred_is_finish_for(work, t) ==> {
+            &&& copy_task_live(post, t)
+            &&& copy_list_refs_eq(
+                pre.workload.copies.map_view()[t]@,
+                post.workload.copies.map_view()[t]@,
+            )
+            &&& forall|bid: BlockId|
+                copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                    &&& (bid as int) < pre.store.blocks@.len()
+                    &&& (bid as int) < post.store.blocks@.len()
+                    &&& pre.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].unwrap().runs@
+                        == pre.store.blocks@[bid as int].unwrap().runs@
+                }
+        }
+}
+
+/// A started copy task whose copies are neither awaiting placement nor queued for deferred worker
+/// finish: it holds its blocks until `Ended` (R9).
+pub(crate) open spec fn copy_task_live(p: BufferPool, task: (QueueId, RequestId)) -> bool {
+    &&& p.workload.copies.dom_spec().contains(task)
+    &&& !task_is_placing(p.paging.placing, task)
+    &&& !task_has_deferred_finish(p.workload.groups, task)
+}
+
+/// No new placing task is introduced, and every copy task not awaiting placement keeps its exact
+/// copy list.
+pub(crate) open spec fn non_placing_copies_kept(
+    pre_placing: DenseMap<u64, Placing>,
+    pre_copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    post_placing: DenseMap<u64, Placing>,
+    post_copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+) -> bool {
+    &&& forall|t: (QueueId, RequestId)|
+        #[trigger] task_is_placing(post_placing, t) ==> task_is_placing(pre_placing, t)
+    &&& forall|t: (QueueId, RequestId)|
+        !task_is_placing(pre_placing, t) && (#[trigger] pre_copies.dom_spec().contains(t)) ==> {
+            &&& post_copies.dom_spec().contains(t)
+            &&& post_copies.map_view()[t] == pre_copies.map_view()[t]
+        }
+}
+
+/// Frame preserved across reclamation, eviction, sweep, ledger flush, and page return:
+/// `borrows` and `groups` are unchanged, `blocks` only frees or updates metadata without altering
+/// live `runs@`, and every non-placing copy task keeps its exact copy list.
+pub(crate) open spec fn reclaim_frame(pre: BufferPool, post: BufferPool) -> bool {
+    &&& post.handoffs.borrows == pre.handoffs.borrows
+    &&& post.workload.groups == pre.workload.groups
+    &&& blocks_runs_monotone_free(pre.store.blocks@, post.store.blocks@)
+    &&& non_placing_copies_kept(
+        pre.paging.placing,
+        pre.workload.copies,
+        post.paging.placing,
+        post.workload.copies,
+    )
+}
+
+/// Frame preserved across `BufferPool::borrower_gone`: every non-borrow holder table and
+/// `store.blocks@` stay identical, and every cross-host borrow share `(raw_peer, client, owner)`
+/// covers the exact same blocks (merely moving `peer` to `peer + REVOKING`).
+pub open(crate) spec fn borrower_gone_frame(pre: BufferPool, post: BufferPool) -> bool {
+    &&& post.store.blocks@ == pre.store.blocks@
+    &&& post.store.cache == pre.store.cache
+    &&& post.store.holds == pre.store.holds
+    &&& post.workload.owners == pre.workload.owners
+    &&& post.workload.groups == pre.workload.groups
+    &&& post.workload.copies == pre.workload.copies
+    &&& post.paging.placing == pre.paging.placing
+    &&& post.handoffs.imported_sources == pre.handoffs.imported_sources
+    &&& borrows_modulo_peer_eq(pre.handoffs.borrows, post.handoffs.borrows)
+}
+
+/// Frame preserved across `BufferPool::revoked` and `BufferPool::release_borrows` when releasing
+/// borrow key `key`: only `key` leaves `handoffs.borrows`, live blocks keep their `runs@`, and
+/// non-placing copy tasks and deferred groups stay intact.
+pub open(crate) spec fn borrow_released_frame(
+    pre: BufferPool,
+    post: BufferPool,
+    key: (u64, ClientId, OwnerId),
+) -> bool {
+    &&& borrows_removed_key(pre.handoffs.borrows, post.handoffs.borrows, key)
+    &&& blocks_runs_monotone_free(pre.store.blocks@, post.store.blocks@)
+    &&& non_placing_copies_kept(
+        pre.paging.placing,
+        pre.workload.copies,
+        post.paging.placing,
+        post.workload.copies,
+    )
+    &&& post.workload.groups == pre.workload.groups
+}
+
+/// Frame preserved when `BufferPool::revoked` or `BufferPool::release_borrows` is a no-op
+/// (`peer >= REVOKING`).
+pub open(crate) spec fn borrows_unchanged_frame(pre: BufferPool, post: BufferPool) -> bool {
+    &&& post.handoffs.borrows == pre.handoffs.borrows
+    &&& blocks_runs_monotone_free(pre.store.blocks@, post.store.blocks@)
+    &&& non_placing_copies_kept(
+        pre.paging.placing,
+        pre.workload.copies,
+        post.paging.placing,
+        post.workload.copies,
+    )
+    &&& post.workload.groups == pre.workload.groups
+}
+
+/// Every cross-host borrow key in `pre` remains in `post` with every previously borrowed block
+/// still listed, still live in `post.store.blocks`, and with identical `runs@`.
+pub open(crate) spec fn borrows_preserved(pre: BufferPool, post: BufferPool) -> bool {
+    forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] pre.handoffs.borrows.dom_spec().contains(k) ==> {
+            &&& post.handoffs.borrows.dom_spec().contains(k)
+            &&& forall|bid: BlockId|
+                bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                    &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                    &&& (bid as int) < pre.store.blocks@.len()
+                    &&& (bid as int) < post.store.blocks@.len()
+                    &&& pre.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].unwrap().runs@
+                        == pre.store.blocks@[bid as int].unwrap().runs@
+                }
+        }
+}
+
+/// Every started live copy task in `pre` remains live in `post` with identical copy block
+/// references/roles (`copy_list_refs_eq`), and every block it references remains live in
+/// `post.store.blocks` with identical `runs@`.
+pub open(crate) spec fn live_copies_preserved(pre: BufferPool, post: BufferPool) -> bool {
+    forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(pre, t) ==> {
+        &&& copy_task_live(post, t)
+        &&& copy_list_refs_eq(
+            pre.workload.copies.map_view()[t]@,
+            post.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }
+}
+
+/// Any block referenced by a borrow entry in an invariant pool is live in `store.blocks`.
+pub(crate) proof fn lemma_borrow_bid_live(
+    p: BufferPool,
+    k: (u64, ClientId, OwnerId),
+    bid: BlockId,
+)
+    requires
+        p.inv(),
+        p.handoffs.borrows.dom_spec().contains(k),
+        bid_seq_count(p.handoffs.borrows.map_view()[k]@, bid) > 0,
+    ensures
+        (bid as int) < p.store.blocks@.len(),
+        p.store.blocks@[bid as int].is_some(),
+{
+    p.handoffs.borrows.lemma_wf_lens();
+    let idx = choose|idx: int|
+        0 <= idx < p.handoffs.borrows.keys_spec().len()
+            && p.handoffs.borrows.keys_spec()[idx] == k;
+    p.handoffs.borrows.lemma_map_view_at(idx);
+    lemma_seq_sum_at(p.handoffs.borrows.vals_spec(), idx, f_vec_bid_refs(bid));
+    assert(block_refs_ok_fields(
+        p.store.blocks@,
+        p._ghost_held@,
+        p.store.cache.vals_spec(),
+        p.workload.owners.vals_spec(),
+        p.workload.groups.vals_spec(),
+        p.store.holds.vals_spec(),
+        p.handoffs.borrows.vals_spec(),
+        p.paging.placing.vals_spec(),
+        p.workload.copies.vals_spec(),
+        p.handoffs.imported_sources.vals_spec(),
+        bid,
+    ));
+}
+
+/// Any block referenced by a copy task in an invariant pool is live in `store.blocks`.
+pub(crate) proof fn lemma_copy_bid_live(
+    p: BufferPool,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+)
+    requires
+        p.inv(),
+        p.workload.copies.dom_spec().contains(task),
+        copy_list_refs(p.workload.copies.map_view()[task]@, bid) > 0,
+    ensures
+        (bid as int) < p.store.blocks@.len(),
+        p.store.blocks@[bid as int].is_some(),
+{
+    p.workload.copies.lemma_wf_lens();
+    let idx = choose|idx: int|
+        0 <= idx < p.workload.copies.keys_spec().len()
+            && p.workload.copies.keys_spec()[idx] == task;
+    p.workload.copies.lemma_map_view_at(idx);
+    lemma_seq_sum_at(p.workload.copies.vals_spec(), idx, f_copy_list_refs(bid));
+    assert(block_refs_ok_fields(
+        p.store.blocks@,
+        p._ghost_held@,
+        p.store.cache.vals_spec(),
+        p.workload.owners.vals_spec(),
+        p.workload.groups.vals_spec(),
+        p.store.holds.vals_spec(),
+        p.handoffs.borrows.vals_spec(),
+        p.paging.placing.vals_spec(),
+        p.workload.copies.vals_spec(),
+        p.handoffs.imported_sources.vals_spec(),
+        bid,
+    ));
+}
+
+/// Equal copy reference/role lists have identical `copy_list_refs` counts for every block.
+pub(crate) proof fn lemma_copy_list_refs_eq_counts(a: Seq<Copy>, b: Seq<Copy>, bid: BlockId)
+    requires
+        copy_list_refs_eq(a, b),
+    ensures
+        copy_list_refs(b, bid) == copy_list_refs(a, bid),
+{
+    assert forall|i: int| 0 <= i < a.len() implies
+        f_copy_refs(bid)(b[i]) == f_copy_refs(bid)(a[i]) by {
+        assert(b[i].write == a[i].write);
+        assert(b[i].reads == a[i].reads);
+    };
+    lemma_seq_sum_eq(b, a, f_copy_refs(bid));
+}
+
+/// `reclaim_frame` implies both `borrows_preserved` and `live_copies_preserved`.
+pub(crate) proof fn lemma_reclaim_frame_preserves(pre: BufferPool, post: BufferPool)
+    requires
+        pre.inv(),
+        post.inv(),
+        reclaim_frame(pre, post),
+    ensures
+        borrows_preserved(pre, post),
+        live_copies_preserved(pre, post),
+{
+    assert forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] pre.handoffs.borrows.dom_spec().contains(k)
+    implies ({
+        &&& post.handoffs.borrows.dom_spec().contains(k)
+        &&& forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0
+        implies ({
+            &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_borrow_bid_live(pre, k, bid);
+            lemma_borrow_bid_live(post, k, bid);
+            assert(post.store.blocks@[bid as int].is_some());
+        };
+    };
+    assert forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(pre, t)
+    implies ({
+        &&& copy_task_live(post, t)
+        &&& copy_list_refs_eq(
+            pre.workload.copies.map_view()[t]@,
+            post.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(pre.workload.copies.dom_spec().contains(t));
+        assert(!task_is_placing(post.paging.placing, t));
+        assert(!task_has_deferred_finish(post.workload.groups, t));
+        assert(post.workload.copies.map_view()[t] == pre.workload.copies.map_view()[t]);
+        assert forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0
+        implies ({
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_bid_live(pre, t, bid);
+            lemma_copy_bid_live(post, t, bid);
+            assert(post.store.blocks@[bid as int].is_some());
+        };
+    };
+}
+
+/// Transitivity of [`borrows_preserved`].
+pub(crate) proof fn lemma_borrows_preserved_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+)
+    requires
+        borrows_preserved(a, b),
+        borrows_preserved(b, c),
+    ensures
+        borrows_preserved(a, c),
+{
+    assert forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] a.handoffs.borrows.dom_spec().contains(k)
+    implies ({
+        &&& c.handoffs.borrows.dom_spec().contains(k)
+        &&& forall|bid: BlockId|
+            bid_seq_count(a.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                &&& bid_seq_count(c.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < a.store.blocks@.len()
+                &&& (bid as int) < c.store.blocks@.len()
+                &&& a.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].unwrap().runs@
+                    == a.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(b.handoffs.borrows.dom_spec().contains(k));
+    };
+}
+
+/// Transitivity of [`live_copies_preserved`].
+pub(crate) proof fn lemma_live_copies_preserved_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+)
+    requires
+        live_copies_preserved(a, b),
+        live_copies_preserved(b, c),
+    ensures
+        live_copies_preserved(a, c),
+{
+    assert forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(a, t)
+    implies ({
+        &&& copy_task_live(c, t)
+        &&& copy_list_refs_eq(
+            a.workload.copies.map_view()[t]@,
+            c.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(a.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < a.store.blocks@.len()
+                &&& (bid as int) < c.store.blocks@.len()
+                &&& a.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].unwrap().runs@
+                    == a.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(copy_task_live(b, t));
+        let la = a.workload.copies.map_view()[t]@;
+        let lb = b.workload.copies.map_view()[t]@;
+        let lc = c.workload.copies.map_view()[t]@;
+        assert(copy_list_refs_eq(la, lb));
+        assert(copy_list_refs_eq(lb, lc));
+        assert forall|i: int| 0 <= i < la.len() implies ({
+            &&& (#[trigger] lc[i]).fill == la[i].fill
+            &&& lc[i].write == la[i].write
+            &&& lc[i].reads == la[i].reads
+            &&& lc[i].memory == la[i].memory
+            &&& lc[i].to == la[i].to
+        }) by {
+            assert(lb[i].write == la[i].write);
+        };
+        assert forall|bid: BlockId|
+            copy_list_refs(la, bid) > 0
+        implies ({
+            &&& (bid as int) < a.store.blocks@.len()
+            &&& (bid as int) < c.store.blocks@.len()
+            &&& a.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].unwrap().runs@
+                == a.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_list_refs_eq_counts(la, lb, bid);
+            assert(copy_list_refs(lb, bid) > 0);
+        };
+    };
+}
+
+/// Reflexivity of [`borrows_preserved`] and [`live_copies_preserved`].
+pub(crate) proof fn lemma_preserved_refl(p: BufferPool)
+    requires
+        p.inv(),
+    ensures
+        borrows_preserved(p, p),
+        live_copies_preserved(p, p),
+{
+    lemma_reclaim_frame_preserves(p, p);
+}
+
+/// Adding new blocks (without mutating existing live blocks' `runs@`) and keeping `borrows`,
+/// `groups`, and every live copy task intact preserves both `borrows_preserved` and
+/// `live_copies_preserved`.
+pub(crate) proof fn lemma_monotone_alloc_preserves(pre: BufferPool, post: BufferPool)
+    requires
+        pre.inv(),
+        post.inv(),
+        post.handoffs.borrows == pre.handoffs.borrows,
+        post.workload.groups == pre.workload.groups,
+        post.store.blocks@.len() >= pre.store.blocks@.len(),
+        forall|b: int| 0 <= b < pre.store.blocks@.len() && (#[trigger] pre.store.blocks@[b]).is_some() ==> {
+            &&& post.store.blocks@[b].is_some()
+            &&& post.store.blocks@[b].unwrap().runs@ == pre.store.blocks@[b].unwrap().runs@
+        },
+        forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(pre, t) ==> {
+            &&& !task_is_placing(post.paging.placing, t)
+            &&& post.workload.copies.dom_spec().contains(t)
+            &&& post.workload.copies.map_view()[t] == pre.workload.copies.map_view()[t]
+        },
+    ensures
+        borrows_preserved(pre, post),
+        live_copies_preserved(pre, post),
+{
+    assert forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] pre.handoffs.borrows.dom_spec().contains(k)
+    implies ({
+        &&& post.handoffs.borrows.dom_spec().contains(k)
+        &&& forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0
+        implies ({
+            &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_borrow_bid_live(pre, k, bid);
+            assert(pre.store.blocks@[bid as int].is_some());
+        };
+    };
+    assert forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(pre, t)
+    implies ({
+        &&& copy_task_live(post, t)
+        &&& copy_list_refs_eq(
+            pre.workload.copies.map_view()[t]@,
+            post.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(!task_is_placing(post.paging.placing, t));
+        assert(!task_has_deferred_finish(post.workload.groups, t));
+        assert forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0
+        implies ({
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_bid_live(pre, t, bid);
+            assert(pre.store.blocks@[bid as int].is_some());
+        };
+    };
+}
+
+/// Extending an existing borrow entry `key` by appending `extra` without touching `blocks`,
+/// `copies`, `placing`, or `groups` preserves both `borrows_preserved` and `live_copies_preserved`.
+pub(crate) proof fn lemma_borrows_extend_preserves(
+    pre: BufferPool,
+    post: BufferPool,
+    key: (u64, ClientId, OwnerId),
+    extra: Seq<BlockId>,
+)
+    requires
+        pre.inv(),
+        post.inv(),
+        pre.handoffs.borrows.dom_spec().contains(key),
+        post.store.blocks@ == pre.store.blocks@,
+        post.workload.copies == pre.workload.copies,
+        post.paging.placing == pre.paging.placing,
+        post.workload.groups == pre.workload.groups,
+        post.handoffs.borrows.dom_spec() =~= pre.handoffs.borrows.dom_spec(),
+        forall|k2: (u64, ClientId, OwnerId)|
+            pre.handoffs.borrows.dom_spec().contains(k2) && k2 != key ==>
+                post.handoffs.borrows.map_view()[k2] == pre.handoffs.borrows.map_view()[k2],
+        post.handoffs.borrows.map_view()[key]@ =~= pre.handoffs.borrows.map_view()[key]@ + extra,
+    ensures
+        borrows_preserved(pre, post),
+        live_copies_preserved(pre, post),
+{
+    assert forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] pre.handoffs.borrows.dom_spec().contains(k)
+    implies ({
+        &&& post.handoffs.borrows.dom_spec().contains(k)
+        &&& forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0
+        implies ({
+            &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_borrow_bid_live(pre, k, bid);
+            if k == key {
+                lemma_seq_sum_concat(
+                    pre.handoffs.borrows.map_view()[key]@,
+                    extra,
+                    f_bid_count(bid),
+                );
+            }
+        };
+    };
+    assert forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(pre, t)
+    implies ({
+        &&& copy_task_live(post, t)
+        &&& copy_list_refs_eq(
+            pre.workload.copies.map_view()[t]@,
+            post.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0
+        implies ({
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_bid_live(pre, t, bid);
+        };
+    };
+}
+
+/// Chains `live_copies_preserved(a, b)` with a step `b -> c` satisfying
+/// `live_copies_preserved_except_finish(b, c, work)` when no task live in `a` is targeted by
+/// `work`.
+pub(crate) proof fn lemma_live_copies_preserved_step_except_finish(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+    work: Deferred,
+)
+    requires
+        live_copies_preserved(a, b),
+        live_copies_preserved_except_finish(b, c, work),
+        forall|t: (QueueId, RequestId)|
+            #[trigger] copy_task_live(a, t) ==> !deferred_is_finish_for(work, t),
+    ensures
+        live_copies_preserved(a, c),
+{
+    assert forall|t: (QueueId, RequestId)| #[trigger] copy_task_live(a, t)
+    implies ({
+        &&& copy_task_live(c, t)
+        &&& copy_list_refs_eq(
+            a.workload.copies.map_view()[t]@,
+            c.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(a.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < a.store.blocks@.len()
+                &&& (bid as int) < c.store.blocks@.len()
+                &&& a.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].unwrap().runs@
+                    == a.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(copy_task_live(b, t));
+        assert(!deferred_is_finish_for(work, t));
+        let la = a.workload.copies.map_view()[t]@;
+        let lb = b.workload.copies.map_view()[t]@;
+        let lc = c.workload.copies.map_view()[t]@;
+        assert(copy_list_refs_eq(la, lb));
+        assert(copy_list_refs_eq(lb, lc));
+        assert forall|i: int| 0 <= i < la.len() implies ({
+            &&& (#[trigger] lc[i]).fill == la[i].fill
+            &&& lc[i].write == la[i].write
+            &&& lc[i].reads == la[i].reads
+            &&& lc[i].memory == la[i].memory
+            &&& lc[i].to == la[i].to
+        }) by {
+            assert(lb[i].write == la[i].write);
+        };
+        assert forall|bid: BlockId|
+            copy_list_refs(la, bid) > 0
+        implies ({
+            &&& (bid as int) < a.store.blocks@.len()
+            &&& (bid as int) < c.store.blocks@.len()
+            &&& a.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].unwrap().runs@
+                == a.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_list_refs_eq_counts(la, lb, bid);
+            assert(copy_list_refs(lb, bid) > 0);
+        };
+    };
+}
+
+/// Chains `live_copies_preserved_except_finish(a, b, work)` with `live_copies_preserved(b, c)`.
+pub(crate) proof fn lemma_live_copies_except_finish_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+    work: Deferred,
+)
+    requires
+        live_copies_preserved_except_finish(a, b, work),
+        live_copies_preserved(b, c),
+    ensures
+        live_copies_preserved_except_finish(a, c, work),
+{
+    assert forall|t: (QueueId, RequestId)|
+        #[trigger] copy_task_live(a, t) && !deferred_is_finish_for(work, t)
+    implies ({
+        &&& copy_task_live(c, t)
+        &&& copy_list_refs_eq(
+            a.workload.copies.map_view()[t]@,
+            c.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(a.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < a.store.blocks@.len()
+                &&& (bid as int) < c.store.blocks@.len()
+                &&& a.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].is_some()
+                &&& c.store.blocks@[bid as int].unwrap().runs@
+                    == a.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(copy_task_live(b, t));
+        let la = a.workload.copies.map_view()[t]@;
+        let lb = b.workload.copies.map_view()[t]@;
+        let lc = c.workload.copies.map_view()[t]@;
+        assert(copy_list_refs_eq(la, lb));
+        assert(copy_list_refs_eq(lb, lc));
+        assert forall|i: int| 0 <= i < la.len() implies ({
+            &&& (#[trigger] lc[i]).fill == la[i].fill
+            &&& lc[i].write == la[i].write
+            &&& lc[i].reads == la[i].reads
+            &&& lc[i].memory == la[i].memory
+            &&& lc[i].to == la[i].to
+        }) by {
+            assert(lb[i].write == la[i].write);
+        };
+        assert forall|bid: BlockId|
+            copy_list_refs(la, bid) > 0
+        implies ({
+            &&& (bid as int) < a.store.blocks@.len()
+            &&& (bid as int) < c.store.blocks@.len()
+            &&& a.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].is_some()
+            &&& c.store.blocks@[bid as int].unwrap().runs@
+                == a.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_list_refs_eq_counts(la, lb, bid);
+            assert(copy_list_refs(lb, bid) > 0);
+        };
+    };
+}
+
+/// Finishing a single deferred copy task `work` (`Deferred::Finish`) preserves all cross-host
+/// borrows and every other live copy task.
+pub(crate) proof fn lemma_finished_frame_preserves(
+    pre: BufferPool,
+    post: BufferPool,
+    work: Deferred,
+)
+    requires
+        pre.inv(),
+        post.inv(),
+        post.handoffs.borrows == pre.handoffs.borrows,
+        post.workload.groups == pre.workload.groups,
+        post.paging.placing == pre.paging.placing,
+        blocks_runs_monotone_free(pre.store.blocks@, post.store.blocks@),
+        forall|t: (QueueId, RequestId)|
+            #[trigger] copy_task_live(pre, t) && !deferred_is_finish_for(work, t) ==> {
+                &&& post.workload.copies.dom_spec().contains(t)
+                &&& post.workload.copies.map_view()[t] == pre.workload.copies.map_view()[t]
+            },
+    ensures
+        borrows_preserved(pre, post),
+        live_copies_preserved_except_finish(pre, post, work),
+{
+    assert forall|k: (u64, ClientId, OwnerId)|
+        #[trigger] pre.handoffs.borrows.dom_spec().contains(k)
+    implies ({
+        &&& post.handoffs.borrows.dom_spec().contains(k)
+        &&& forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert forall|bid: BlockId|
+            bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0
+        implies ({
+            &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_borrow_bid_live(pre, k, bid);
+            lemma_borrow_bid_live(post, k, bid);
+            assert(post.store.blocks@[bid as int].is_some());
+        };
+    };
+    assert forall|t: (QueueId, RequestId)|
+        #[trigger] copy_task_live(pre, t) && !deferred_is_finish_for(work, t)
+    implies ({
+        &&& copy_task_live(post, t)
+        &&& copy_list_refs_eq(
+            pre.workload.copies.map_view()[t]@,
+            post.workload.copies.map_view()[t]@,
+        )
+        &&& forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }
+    }) by {
+        assert(!task_is_placing(post.paging.placing, t));
+        assert(!task_has_deferred_finish(post.workload.groups, t));
+        assert forall|bid: BlockId|
+            copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0
+        implies ({
+            &&& (bid as int) < pre.store.blocks@.len()
+            &&& (bid as int) < post.store.blocks@.len()
+            &&& pre.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].is_some()
+            &&& post.store.blocks@[bid as int].unwrap().runs@
+                == pre.store.blocks@[bid as int].unwrap().runs@
+        }) by {
+            lemma_copy_bid_live(pre, t, bid);
+            lemma_copy_bid_live(post, t, bid);
+            assert(post.store.blocks@[bid as int].is_some());
+        };
     };
 }
 

@@ -234,6 +234,8 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).outbox.completions.view() == old(self).outbox.completions.view().push((queue, request, completion)),
             final(self).outbox.asked.view() == old(self).outbox.asked.view(),

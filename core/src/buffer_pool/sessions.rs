@@ -188,6 +188,8 @@ impl BufferPool {
             final(self).topology.memories@ == old(self).topology.memories@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
     {
         while self.topology.quota.len() <= space as usize
             invariant
@@ -207,6 +209,8 @@ impl BufferPool {
                 self.topology.memories@ == old(self).topology.memories@,
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
             decreases (space as int) + 1 - self.topology.quota@.len(),
         {
             let empty: Vec<(u64, u64)> = Vec::new();
@@ -237,6 +241,8 @@ impl BufferPool {
             final(self).topology.memories@ == old(self).topology.memories@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).topology.quota@.len() == old(self).topology.quota@.len(),
     {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -1098,6 +1104,9 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut i: usize = 0;
         while i < before.len()
@@ -1115,6 +1124,9 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= before@.len(),
             decreases before@.len() - i,
         {

@@ -508,6 +508,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut total_left: u64 = 0;
@@ -538,6 +540,8 @@ impl BufferPool {
                 self.workload.owners == old(self).workload.owners,
                 self.store.cache == old(self).store.cache,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 borrowed_returned <= total_left,
                 rem_borrow == total_left - borrowed_returned,
@@ -604,6 +608,8 @@ impl BufferPool {
                 self.workload.owners == old(self).workload.owners,
                 self.store.cache == old(self).store.cache,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 (space as usize) < self.topology.quota@.len(),
                 0 <= i <= left@.len(),
@@ -636,6 +642,10 @@ impl BufferPool {
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==>
                 final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some(),
@@ -730,6 +740,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let r_idx = region as usize;

@@ -129,6 +129,19 @@ proof fn lemma_set_sum_eq<K>(
     }
 }
 
+proof fn lemma_set_sum_zero<K>(s: Set<K>, f: spec_fn(K) -> nat)
+    requires
+        forall|x: K| s.contains(x) ==> f(x) == 0,
+    ensures
+        set_sum(s, f) == 0,
+    decreases s.len(),
+{
+    if !s.is_empty() {
+        let x = s.choose();
+        lemma_set_sum_zero(s.remove(x), f);
+    }
+}
+
 proof fn lemma_seq_sum_pos_exists<V>(s: Seq<V>, f: spec_fn(V) -> nat)
     requires
         seq_sum(s, f) > 0,
@@ -274,34 +287,159 @@ pub open spec fn borrow_peer(peer: u64) -> u64 {
     }
 }
 
-/// Ledger [`Holder`] identity for a local owner `(client, owner)`.
+/// Bit shift for the 3-bit principal-kind tag inside [`Holder::Backend`].
+pub const HOLDER_TAG_SHIFT: u64 = 61;
+
+/// Bit mask selecting the 61-bit payload inside [`Holder::Backend`].
+pub const HOLDER_PAYLOAD_MASK: u64 = 0x1FFF_FFFF_FFFF_FFFFu64;
+
+/// Disjoint 3-bit kind tags in bits `61..63` of [`Holder::Backend`] so the five local principal
+/// classes are provably pairwise disjoint across classes.
+pub const TAG_OWNER: u64 = 1u64 << 61;
+pub const TAG_GROUP: u64 = 2u64 << 61;
+pub const TAG_HOST_HOLD: u64 = 3u64 << 61;
+pub const TAG_TASK: u64 = 4u64 << 61;
+pub const TAG_PLACING: u64 = 5u64 << 61;
+
+/// Ledger [`Holder`] identity for a local owner `(client, owner)` (tag `TAG_OWNER`).
 pub open spec fn owner_holder(client: ClientId, owner: OwnerId) -> Holder {
-    Holder::Backend(((client as u64) << 32u64) | (owner.0 & 0xFFFF_FFFFu64))
+    Holder::Backend(
+        TAG_OWNER
+            | (((client as u64) & 0x1FFF_FFFFu64) << 32u64)
+            | (owner.0 & 0xFFFF_FFFFu64),
+    )
 }
 
-/// Ledger [`Holder`] identity for a worker group `(client, group)` awaiting device completion.
+/// Ledger [`Holder`] identity for a worker group `(client, group)` awaiting device completion
+/// (tag `TAG_GROUP`, lossless 40-bit payload).
 pub open spec fn group_holder(client: ClientId, group: GroupId) -> Holder {
-    Holder::Backend(((client as u64) << 32u64) | (group.0 as u64))
+    Holder::Backend(TAG_GROUP | ((client as u64) << 8u64) | (group.0 as u64))
 }
 
-/// Ledger [`Holder`] identity for a KV-program host-copy hold `holder`.
+/// Ledger [`Holder`] identity for a KV-program host-copy hold `holder` (tag `TAG_HOST_HOLD`).
 pub open spec fn host_hold_holder(holder: u64) -> Holder {
-    Holder::Backend(holder)
+    Holder::Backend(TAG_HOST_HOLD | (holder & HOLDER_PAYLOAD_MASK))
 }
 
-/// Ledger [`Holder`] identity for an in-flight copy task `(queue, request)`.
+/// Ledger [`Holder`] identity for an in-flight copy task `(queue, request)` (tag `TAG_TASK`).
 pub open spec fn task_holder(queue: QueueId, request: RequestId) -> Holder {
-    Holder::Backend(((queue.0 as u64) << 32u64) | ((queue.1 as u64) << 16u64) | (request.0 & 0xFFFFu64))
+    Holder::Backend(
+        TAG_TASK
+            | (((queue.0 as u64) & 0x1FFF_FFFFu64) << 32u64)
+            | ((queue.1 as u64) << 16u64)
+            | (request.0 & 0xFFFFu64),
+    )
 }
 
-/// Ledger [`Holder`] identity for an in-flight arena placement `placing_id`.
+/// Ledger [`Holder`] identity for an in-flight arena placement `placing_id` (tag `TAG_PLACING`).
 pub open spec fn placing_holder(placing_id: u64) -> Holder {
-    Holder::Backend(placing_id)
+    Holder::Backend(TAG_PLACING | (placing_id & HOLDER_PAYLOAD_MASK))
 }
 
 /// Ledger [`Holder`] identity for a remote host borrowing lent blocks (`raw_peer < REVOKING`).
 pub open spec fn remote_holder(raw_peer: u64) -> Holder {
     Holder::Remote(raw_peer)
+}
+
+/// Cross-class disjointness of every [`Holder`] constructor: distinct principal classes always
+/// produce distinct [`Holder`] values (and `group_holder` is additionally lossless-injective).
+pub proof fn lemma_holder_kinds_disjoint(
+    c1: ClientId,
+    o1: OwnerId,
+    c2: ClientId,
+    g2: GroupId,
+    h3: u64,
+    q4: QueueId,
+    r4: RequestId,
+    p5: u64,
+    rem6: u64,
+)
+    ensures
+        owner_holder(c1, o1) != group_holder(c2, g2),
+        owner_holder(c1, o1) != host_hold_holder(h3),
+        owner_holder(c1, o1) != task_holder(q4, r4),
+        owner_holder(c1, o1) != placing_holder(p5),
+        owner_holder(c1, o1) != remote_holder(rem6),
+        owner_holder(c1, o1) != Holder::Core,
+        group_holder(c2, g2) != host_hold_holder(h3),
+        group_holder(c2, g2) != task_holder(q4, r4),
+        group_holder(c2, g2) != placing_holder(p5),
+        group_holder(c2, g2) != remote_holder(rem6),
+        group_holder(c2, g2) != Holder::Core,
+        host_hold_holder(h3) != task_holder(q4, r4),
+        host_hold_holder(h3) != placing_holder(p5),
+        host_hold_holder(h3) != remote_holder(rem6),
+        host_hold_holder(h3) != Holder::Core,
+        task_holder(q4, r4) != placing_holder(p5),
+        task_holder(q4, r4) != remote_holder(rem6),
+        task_holder(q4, r4) != Holder::Core,
+        placing_holder(p5) != remote_holder(rem6),
+        placing_holder(p5) != Holder::Core,
+{
+    let c1_u64: u64 = c1 as u64;
+    let o1_u64: u64 = o1.0;
+    let c2_u64: u64 = c2 as u64;
+    let g2_u64: u64 = g2.0 as u64;
+    let q4_0_u64: u64 = q4.0 as u64;
+    let q4_1_u64: u64 = q4.1 as u64;
+    let r4_u64: u64 = r4.0;
+    let v1: u64 = TAG_OWNER
+        | ((c1_u64 & 0x1FFF_FFFFu64) << 32u64)
+        | (o1_u64 & 0xFFFF_FFFFu64);
+    let v2: u64 = TAG_GROUP | (c2_u64 << 8u64) | g2_u64;
+    let v3: u64 = TAG_HOST_HOLD | (h3 & HOLDER_PAYLOAD_MASK);
+    let v4: u64 = TAG_TASK
+        | ((q4_0_u64 & 0x1FFF_FFFFu64) << 32u64)
+        | (q4_1_u64 << 16u64)
+        | (r4_u64 & 0xFFFFu64);
+    let v5: u64 = TAG_PLACING | (p5 & HOLDER_PAYLOAD_MASK);
+    assert(
+        (v1 >> 61u64) == 1u64
+        && (v2 >> 61u64) == 2u64
+        && (v3 >> 61u64) == 3u64
+        && (v4 >> 61u64) == 4u64
+        && (v5 >> 61u64) == 5u64
+    ) by (bit_vector)
+        requires
+            v1 == (1u64 << 61u64)
+                | ((c1_u64 & 0x1FFF_FFFFu64) << 32u64)
+                | (o1_u64 & 0xFFFF_FFFFu64),
+            v2 == (2u64 << 61u64) | (c2_u64 << 8u64) | g2_u64,
+            c2_u64 <= 0xFFFF_FFFFu64,
+            g2_u64 <= 0xFFu64,
+            v3 == (3u64 << 61u64) | (h3 & 0x1FFF_FFFF_FFFF_FFFFu64),
+            v4 == (4u64 << 61u64)
+                | ((q4_0_u64 & 0x1FFF_FFFFu64) << 32u64)
+                | (q4_1_u64 << 16u64)
+                | (r4_u64 & 0xFFFFu64),
+            q4_1_u64 <= 0xFFFFu64,
+            v5 == (5u64 << 61u64) | (p5 & 0x1FFF_FFFF_FFFF_FFFFu64);
+}
+
+/// Collision-free concrete principal identity for an exclusively lent block (`Access::Whole`,
+/// `Term::Completion`). Storing the full un-truncated principal key inside [`UnitState::Exclusive`]
+/// and [`UnitShapeKind::Exclusive`] ensures that transferring an exclusive block between any two
+/// distinct principals — even within the same class or with matching low bits — always ends the
+/// previous loan and allocates a strictly fresh generation.
+pub ghost enum ExclusiveKey {
+    /// Core initialization pass turning an `Undefined` idle unit `Written` before publishing.
+    CoreInit,
+    /// Local owner `(client, owner)` holding a private or slot block.
+    Owner(ClientId, OwnerId),
+    /// In-flight copy task `(queue, request)` writing a dedicated private/slot target block.
+    CopyTask(QueueId, RequestId),
+    /// Worker group `(client, group)` awaiting device completion of `Deferred::Commit`.
+    DeferredCommit(ClientId, GroupId),
+}
+
+/// Ledger [`Holder`] corresponding to exclusive key `k`.
+pub open spec fn exclusive_key_holder(k: ExclusiveKey) -> Holder {
+    match k {
+        ExclusiveKey::CoreInit => Holder::Core,
+        ExclusiveKey::Owner(c, o) => owner_holder(c, o),
+        ExclusiveKey::CopyTask(q, r) => task_holder(q, r),
+        ExclusiveKey::DeferredCommit(c, g) => group_holder(c, g),
+    }
 }
 
 /// Distinct share-holding principal keys on a published/shared block in [`BufferPool`].
@@ -347,8 +485,8 @@ pub open spec fn share_term(k: ShareKey) -> Term {
 pub ghost enum UnitState {
     /// Held whole by the core with nothing lent (`content = Excl(content)`, `lent = Unit`).
     Idle { content: Value },
-    /// Lent whole (`Access::Whole`, `Term::Completion`) to `holder` under loan generation `loan`.
-    Exclusive { holder: Holder, loan: Generation, content: Value },
+    /// Lent whole (`Access::Whole`, `Term::Completion`) to `owner` under loan generation `loan`.
+    Exclusive { owner: ExclusiveKey, loan: Generation, content: Value },
     /// Published read-only (`Frac(WHOLE, Named(u))`), with one `Access::Share` loan per key in
     /// `shares` (using `share_holder(k)` and `share_term(k)`).
     Shared { shares: Map<ShareKey, Generation> },
@@ -364,8 +502,8 @@ pub ghost struct UnitSlot {
 pub ghost enum UnitShapeKind {
     /// Held whole by the core with nothing lent.
     Idle,
-    /// Lent whole (`Access::Whole`, `Term::Completion`) to `holder`.
-    Exclusive(Holder),
+    /// Lent whole (`Access::Whole`, `Term::Completion`) to concrete principal `owner`.
+    Exclusive(ExclusiveKey),
     /// Published read-only with one `Access::Share` loan per key in `shares`.
     Shared(Set<ShareKey>),
 }
@@ -381,7 +519,7 @@ pub open spec fn matches_shape(slot: UnitSlot, shape: UnitShape) -> bool {
     &&& slot.region == shape.region
     &&& match (slot.state, shape.shape) {
         (UnitState::Idle { .. }, UnitShapeKind::Idle) => true,
-        (UnitState::Exclusive { holder: h1, .. }, UnitShapeKind::Exclusive(h2)) => h1 == h2,
+        (UnitState::Exclusive { owner: k1, .. }, UnitShapeKind::Exclusive(k2)) => k1 == k2,
         (UnitState::Shared { shares: s1 }, UnitShapeKind::Shared(s2)) => s1.dom() == s2,
         _ => false,
     }
@@ -419,7 +557,7 @@ pub open spec fn loan_share_key(shares: Map<ShareKey, Generation>, g: Generation
 /// Holder of live loan `g` on `slot`.
 pub open spec fn loan_holder(slot: UnitSlot, g: Generation) -> Holder {
     match slot.state {
-        UnitState::Exclusive { holder, .. } => holder,
+        UnitState::Exclusive { owner, .. } => exclusive_key_holder(owner),
         UnitState::Shared { shares } => share_holder(loan_share_key(shares, g)),
         UnitState::Idle { .. } => Holder::Core,
     }
@@ -1155,13 +1293,13 @@ proof fn lemma_slots_free(
     assert(after =~= post);
 }
 
-/// Atomic step 3: `Lend(holder, Term::Completion, 1, [(u, Whole)])` transitions
-/// `Idle { content }` -> `Exclusive { holder, loan: next, content }`.
+/// Atomic step 3: `Lend(exclusive_key_holder(owner), Term::Completion, 1, [(u, Whole)])`
+/// transitions `Idle { content }` -> `Exclusive { owner, loan: next, content }`.
 proof fn lemma_slots_lend_whole(
     slots: Map<ObjectId, UnitSlot>,
     next: Generation,
     u: ObjectId,
-    holder: Holder,
+    owner: ExclusiveKey,
 )
     requires
         slots_inv(slots, next),
@@ -1173,7 +1311,7 @@ proof fn lemma_slots_lend_whole(
             let content = slot_content(slots[u].state);
             let post_slots = slots.insert(u, UnitSlot {
                 region: slots[u].region,
-                state: UnitState::Exclusive { holder, loan: next, content },
+                state: UnitState::Exclusive { owner, loan: next, content },
             });
             let post_next = (next + 1) as Generation;
             &&& slots_inv(post_slots, post_next)
@@ -1181,9 +1319,10 @@ proof fn lemma_slots_lend_whole(
         }),
 {
     let content = slot_content(slots[u].state);
+    let holder = exclusive_key_holder(owner);
     let new_slot = UnitSlot {
         region: slots[u].region,
-        state: UnitState::Exclusive { holder, loan: next, content },
+        state: UnitState::Exclusive { owner, loan: next, content },
     };
     let post_slots = slots.insert(u, new_slot);
     let post_next = (next + 1) as Generation;
@@ -2059,10 +2198,10 @@ proof fn lemma_slots_publish_from_idle(
         (s2, next)
     } else {
         assert(content == Value::Undefined);
-        lemma_slots_lend_whole(slots, next, u, Holder::Core);
+        lemma_slots_lend_whole(slots, next, u, ExclusiveKey::CoreInit);
         let s1 = slots.insert(u, UnitSlot {
             region: reg,
-            state: UnitState::Exclusive { holder: Holder::Core, loan: next, content },
+            state: UnitState::Exclusive { owner: ExclusiveKey::CoreInit, loan: next, content },
         });
         let n1 = (next + 1) as Generation;
         lemma_slots_end_exclusive(s1, n1, u, false);
@@ -2378,8 +2517,8 @@ pub open spec fn slot_update_gens(pre_slot: UnitSlot, post_shape: UnitShape) -> 
         (UnitState::Idle { content }, UnitShapeKind::Shared(sh)) =>
             (if content == Value::Undefined { 1nat } else { 0nat }) + sh.len(),
         (UnitState::Exclusive { .. }, UnitShapeKind::Idle) => 0,
-        (UnitState::Exclusive { holder: h1, .. }, UnitShapeKind::Exclusive(h2)) =>
-            if h1 == h2 { 0 } else { 1 },
+        (UnitState::Exclusive { owner: k1, .. }, UnitShapeKind::Exclusive(k2)) =>
+            if k1 == k2 { 0 } else { 1 },
         (UnitState::Exclusive { .. }, UnitShapeKind::Shared(sh)) => sh.len(),
         (UnitState::Shared { .. }, UnitShapeKind::Idle) => 0,
         (UnitState::Shared { .. }, UnitShapeKind::Exclusive(_)) => 1,
@@ -2456,6 +2595,13 @@ proof fn lemma_slots_update_one(
             &&& res.0[u].state is Exclusive
             &&& next <= res.0[u].state->loan
         },
+        (slots[u].state is Exclusive && target_shape.shape is Exclusive) ==> {
+            &&& res.0[u].state is Exclusive
+            &&& (slots[u].state->owner == target_shape.shape->Exclusive_0 ==>
+                    res.0[u] == slots[u])
+            &&& (slots[u].state->owner != target_shape.shape->Exclusive_0 ==>
+                    next <= res.0[u].state->loan)
+        },
         forall|g: Generation| #[trigger] slot_has_loan(res.0[u], g) ==>
             slot_has_loan(slots[u], g) || next <= g,
         model::reachable(abstraction_of(slots, next), abstraction_of(res.0, res.1)),
@@ -2466,11 +2612,11 @@ proof fn lemma_slots_update_one(
             lemma_reachable_refl(abstraction_of(slots, next));
             (slots, next)
         }
-        (UnitState::Idle { content }, UnitShapeKind::Exclusive(h)) => {
-            lemma_slots_lend_whole(slots, next, u, h);
+        (UnitState::Idle { content }, UnitShapeKind::Exclusive(k)) => {
+            lemma_slots_lend_whole(slots, next, u, k);
             let post_slots = slots.insert(u, UnitSlot {
                 region: reg,
-                state: UnitState::Exclusive { holder: h, loan: next, content },
+                state: UnitState::Exclusive { owner: k, loan: next, content },
             });
             let post_next = (next + 1) as Generation;
             lemma_reachable_next(abstraction_of(slots, next), abstraction_of(post_slots, post_next));
@@ -2511,8 +2657,8 @@ proof fn lemma_slots_update_one(
             lemma_reachable_next(abstraction_of(slots, next), abstraction_of(post_slots, next));
             (post_slots, next)
         }
-        (UnitState::Exclusive { holder: h1, .. }, UnitShapeKind::Exclusive(h2)) => {
-            if h1 == h2 {
+        (UnitState::Exclusive { owner: k1, .. }, UnitShapeKind::Exclusive(k2)) => {
+            if k1 == k2 {
                 lemma_reachable_refl(abstraction_of(slots, next));
                 (slots, next)
             } else {
@@ -2522,10 +2668,10 @@ proof fn lemma_slots_update_one(
                     region: reg,
                     state: UnitState::Idle { content: mid_content },
                 });
-                lemma_slots_lend_whole(s1, next, u, h2);
+                lemma_slots_lend_whole(s1, next, u, k2);
                 let s2 = s1.insert(u, UnitSlot {
                     region: reg,
-                    state: UnitState::Exclusive { holder: h2, loan: next, content: mid_content },
+                    state: UnitState::Exclusive { owner: k2, loan: next, content: mid_content },
                 });
                 let n2 = (next + 1) as Generation;
                 lemma_reachable_next(abstraction_of(slots, next), abstraction_of(s1, next));
@@ -2597,7 +2743,7 @@ proof fn lemma_slots_update_one(
             );
             (st2, next)
         }
-        (UnitState::Shared { shares: s1 }, UnitShapeKind::Exclusive(h)) => {
+        (UnitState::Shared { shares: s1 }, UnitShapeKind::Exclusive(k)) => {
             lemma_slots_remove_shares(slots, next, u, s1.dom(), fenced_shares);
             let empty_sh: Map<ShareKey, Generation> = Map::empty();
             assert(s1.remove_keys(s1.dom()) =~= empty_sh);
@@ -2610,10 +2756,10 @@ proof fn lemma_slots_update_one(
                 region: reg,
                 state: UnitState::Idle { content: Value::Named(u) },
             });
-            lemma_slots_lend_whole(st2, next, u, h);
+            lemma_slots_lend_whole(st2, next, u, k);
             let st3 = st2.insert(u, UnitSlot {
                 region: reg,
-                state: UnitState::Exclusive { holder: h, loan: next, content: Value::Named(u) },
+                state: UnitState::Exclusive { owner: k, loan: next, content: Value::Named(u) },
             });
             let n3 = (next + 1) as Generation;
             lemma_reachable_next(abstraction_of(st1, next), abstraction_of(st2, next));
@@ -2728,6 +2874,16 @@ proof fn lemma_slots_update_set(
                 && target[u].shape is Exclusive ==>
                     post_slots[u].state is Exclusive
                     && next <= post_slots[u].state->loan
+            &&& forall|u: ObjectId|
+                #[trigger] todo.contains(u)
+                && slots[u].state is Exclusive
+                && target[u].shape is Exclusive ==> {
+                    &&& post_slots[u].state is Exclusive
+                    &&& (slots[u].state->owner == target[u].shape->Exclusive_0 ==>
+                            post_slots[u] == slots[u])
+                    &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==>
+                            next <= post_slots[u].state->loan)
+                }
             &&& forall|x: ObjectId, g: Generation|
                 #[trigger] post_slots.contains_key(x) && #[trigger] slot_has_loan(post_slots[x], g) ==>
                     (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g
@@ -2810,6 +2966,24 @@ proof fn lemma_slots_update_set(
                 assert(n1 <= s2[u].state->loan);
             }
         }
+        assert forall|u: ObjectId|
+            #[trigger] todo.contains(u)
+            && slots[u].state is Exclusive
+            && target[u].shape is Exclusive
+        implies {
+            &&& s2[u].state is Exclusive
+            &&& (slots[u].state->owner == target[u].shape->Exclusive_0 ==> s2[u] == slots[u])
+            &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==> next <= s2[u].state->loan)
+        } by {
+            if u == u0 {
+                assert(!rest.contains(u0) && s2[u0] == s1[u0]);
+            } else {
+                assert(rest.contains(u) && s1[u] == slots[u]);
+                if slots[u].state->owner != target[u].shape->Exclusive_0 {
+                    assert(n1 <= s2[u].state->loan);
+                }
+            }
+        }
         assert forall|x: ObjectId, g: Generation|
             #[trigger] s2.contains_key(x) && #[trigger] slot_has_loan(s2[x], g)
         implies (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g by {
@@ -2889,6 +3063,7 @@ proof fn lemma_slots_draw_and_init_set(
             |_u: ObjectId, _sk: ShareKey| false,
         );
         assert(s2.dom() =~= slots.dom().insert(u0));
+        assert(s2.contains_key(u0));
         assert(rest.disjoint(s2.dom()));
         let (s3, n3) = lemma_slots_draw_and_init_set(s2, n2, rest, target);
         assert(s3.dom() =~= slots.dom().union(added));
@@ -2899,7 +3074,8 @@ proof fn lemma_slots_draw_and_init_set(
         }
         assert forall|u: ObjectId| #[trigger] added.contains(u) implies matches_shape(s3[u], target[u]) by {
             if u == u0 {
-                assert(s2.contains_key(u0) && s3[u0] == s2[u0]);
+                assert(s2.contains_key(u0));
+                assert(s3[u0] == s2[u0]);
             }
         }
         assert forall|x: ObjectId, g: Generation|
@@ -2983,6 +3159,17 @@ proof fn lemma_slots_transition(
                 && target[u].shape is Exclusive ==>
                     post_slots[u].state is Exclusive
                     && next <= post_slots[u].state->loan
+            &&& forall|u: ObjectId|
+                #[trigger] slots.contains_key(u)
+                && target.contains_key(u)
+                && slots[u].state is Exclusive
+                && target[u].shape is Exclusive ==> {
+                    &&& post_slots[u].state is Exclusive
+                    &&& (slots[u].state->owner == target[u].shape->Exclusive_0 ==>
+                            post_slots[u] == slots[u])
+                    &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==>
+                            next <= post_slots[u].state->loan)
+                }
             &&& forall|x: ObjectId, g: Generation|
                 #[trigger] post_slots.contains_key(x) && #[trigger] slot_has_loan(post_slots[x], g) ==>
                     (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g
@@ -3064,6 +3251,21 @@ proof fn lemma_slots_transition(
         && slots[u].state is Shared
         && target[u].shape is Exclusive
     implies s3[u].state is Exclusive && next <= s3[u].state->loan by {
+        assert(kept.contains(u));
+        assert(s1[u] == slots[u]);
+        assert(s2.contains_key(u));
+        assert(s3[u] == s2[u]);
+    }
+    assert forall|u: ObjectId|
+        #[trigger] slots.contains_key(u)
+        && target.contains_key(u)
+        && slots[u].state is Exclusive
+        && target[u].shape is Exclusive
+    implies {
+        &&& s3[u].state is Exclusive
+        &&& (slots[u].state->owner == target[u].shape->Exclusive_0 ==> s3[u] == slots[u])
+        &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==> next <= s3[u].state->loan)
+    } by {
         assert(kept.contains(u));
         assert(s1[u] == slots[u]);
         assert(s2.contains_key(u));
@@ -3695,24 +3897,29 @@ pub open(crate) spec fn deferred_commit_group_of(p: BufferPool, bid: BlockId) ->
         && group_commit_refs(p.workload.groups.map_view()[g], bid) > 0
 }
 
-/// Ledger [`Holder`] of an exclusively held block `bid`.
-pub open spec fn exclusive_holder(p: BufferPool, bid: BlockId) -> Holder {
+/// Concrete collision-free exclusive principal key of an exclusively held block `bid`.
+pub open spec fn exclusive_key(p: BufferPool, bid: BlockId) -> ExclusiveKey {
     if block_has_copy_write(p, bid) {
         let t = copy_writer_of(p, bid);
-        task_holder(t.0, t.1)
+        ExclusiveKey::CopyTask(t.0, t.1)
     } else if block_has_owner_priv(p, bid) {
         let o = owner_priv_of(p, bid);
-        owner_holder(o.0, o.1)
+        ExclusiveKey::Owner(o.0, o.1)
     } else {
         let g = deferred_commit_group_of(p, bid);
-        group_holder(g.0, g.1)
+        ExclusiveKey::DeferredCommit(g.0, g.1)
     }
+}
+
+/// Ledger [`Holder`] of an exclusively held block `bid`.
+pub open spec fn exclusive_holder(p: BufferPool, bid: BlockId) -> Holder {
+    exclusive_key_holder(exclusive_key(p, bid))
 }
 
 /// Pure ledger permission shape of live block `bid` in `p`.
 pub open spec fn block_shape_kind(p: BufferPool, bid: BlockId) -> UnitShapeKind {
     if block_is_exclusive(p, bid) {
-        UnitShapeKind::Exclusive(exclusive_holder(p, bid))
+        UnitShapeKind::Exclusive(exclusive_key(p, bid))
     } else {
         UnitShapeKind::Shared(block_shares(p, bid))
     }
@@ -4590,34 +4797,17 @@ pub proof fn lemma_pool_transition_refines(
             && unit_shapes(post)[u].shape is Exclusive ==>
                 h_post.slots[u].state is Exclusive
                 && h_pre.next <= h_post.slots[u].state->loan,
-        forall|x: ObjectId, g: Generation|
-            #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
-                (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
-        forall|u: ObjectId, sk: ShareKey|
-            #[trigger] h_pre.slots.contains_key(u)
-            && unit_shapes(post).contains_key(u)
-            && h_pre.slots[u].state is Shared
-            && unit_shapes(post)[u].shape is Shared
-            && #[trigger] h_pre.slots[u].state->shares.contains_key(sk)
-            && unit_shapes(post)[u].shape->Shared_0.contains(sk) ==>
-                h_post.slots[u].state is Shared
-                && h_post.slots[u].state->shares.contains_key(sk)
-                && h_post.slots[u].state->shares[sk] == h_pre.slots[u].state->shares[sk],
-        forall|u: ObjectId, sk: ShareKey|
-            #[trigger] h_pre.slots.contains_key(u)
-            && unit_shapes(post).contains_key(u)
-            && h_pre.slots[u].state is Shared
-            && unit_shapes(post)[u].shape is Shared
-            && #[trigger] h_post.slots[u].state->shares.contains_key(sk)
-            && !h_pre.slots[u].state->shares.contains_key(sk) ==>
-                h_pre.next <= h_post.slots[u].state->shares[sk],
         forall|u: ObjectId|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
-            && h_pre.slots[u].state is Shared
-            && unit_shapes(post)[u].shape is Exclusive ==>
-                h_post.slots[u].state is Exclusive
-                && h_pre.next <= h_post.slots[u].state->loan,
+            && h_pre.slots[u].state is Exclusive
+            && unit_shapes(post)[u].shape is Exclusive ==> {
+                &&& h_post.slots[u].state is Exclusive
+                &&& (h_pre.slots[u].state->owner == unit_shapes(post)[u].shape->Exclusive_0 ==>
+                        h_post.slots[u] == h_pre.slots[u])
+                &&& (h_pre.slots[u].state->owner != unit_shapes(post)[u].shape->Exclusive_0 ==>
+                        h_pre.next <= h_post.slots[u].state->loan)
+            },
         forall|x: ObjectId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
@@ -4651,8 +4841,252 @@ pub proof fn lemma_pool_transition_refines(
     h_post
 }
 
+/// Every `u64` peer key maps under [`borrow_peer`] into `0 .. REVOKING`, with exact inverse
+/// pairing between `p` (`< REVOKING`) and `p + REVOKING` (`>= REVOKING`).
+proof fn lemma_borrow_peer_props(p: u64)
+    ensures
+        borrow_peer(p) < REVOKING,
+        p < REVOKING ==> borrow_peer(p) == p,
+        p >= REVOKING ==> (
+            borrow_peer(p) == (p - REVOKING) as u64
+            && ((borrow_peer(p) + REVOKING) as u64) == p
+        ),
+{
+    assert(REVOKING == 0x8000_0000_0000_0000u64);
+    assert(u64::MAX == 0xFFFF_FFFF_FFFF_FFFFu64);
+}
+
+/// Under [`borrower_gone_frame`], every physical unit, its owning block, and its full ledger
+/// permission shape are strictly identical between `pre` and `post`: moving a borrow key from
+/// `peer` to `peer + REVOKING` preserves every normalized `CrossHostBorrow` share and changes
+/// zero ledger objects or loans.
+proof fn lemma_borrower_gone_frame_preserves_shapes(pre: BufferPool, post: BufferPool)
+    requires
+        pre.safe_inv(),
+        post.safe_inv(),
+        borrower_gone_frame(pre, post),
+    ensures
+        pool_units(post) == pool_units(pre),
+        forall|obj: ObjectId| pool_units(pre).contains(obj) ==>
+            block_of_unit(post, obj) == block_of_unit(pre, obj),
+        unit_shapes(post) == unit_shapes(pre),
+{
+    lemma_pool_units_facts(pre);
+    lemma_pool_units_facts(post);
+    assert(pool_units(post) =~= pool_units(pre));
+    assert forall|obj: ObjectId| pool_units(pre).contains(obj) implies
+        block_of_unit(post, obj) == block_of_unit(pre, obj)
+    by {
+        assert(post.store.blocks@ == pre.store.blocks@);
+    };
+
+    pre.handoffs.borrows.lemma_wf_facts();
+    post.handoffs.borrows.lemma_wf_facts();
+
+    assert forall|bid: BlockId| block_borrow_shares(post, bid) =~= block_borrow_shares(pre, bid) by {
+        assert forall|sk: ShareKey|
+            block_borrow_shares(post, bid).contains(sk)
+                <==> block_borrow_shares(pre, bid).contains(sk)
+        by {
+            if block_borrow_shares(post, bid).contains(sk) {
+                let filt_post = post.handoffs.borrows.dom_spec()
+                    .filter(|k: (u64, ClientId, OwnerId)| bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0);
+                let bk = choose|k: (u64, ClientId, OwnerId)|
+                    filt_post.contains(k) && ShareKey::CrossHostBorrow(borrow_peer(k.0), k.1, k.2) == sk;
+                lemma_borrow_peer_props(bk.0);
+                let rp = borrow_peer(bk.0);
+                let c = bk.1;
+                let o = bk.2;
+                assert(rp < REVOKING);
+                if bk.0 < REVOKING {
+                    assert(bk == (rp, c, o));
+                } else {
+                    assert(bk == ((rp + REVOKING) as u64, c, o));
+                }
+                assert(borrows_has_share(post.handoffs.borrows, rp, c, o, bid));
+                assert(borrows_has_share(pre.handoffs.borrows, rp, c, o, bid));
+                let filt_pre = pre.handoffs.borrows.dom_spec()
+                    .filter(|k: (u64, ClientId, OwnerId)| bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0);
+                if pre.handoffs.borrows.dom_spec().contains((rp, c, o))
+                    && bid_seq_count(pre.handoffs.borrows.map_view()[(rp, c, o)]@, bid) > 0
+                {
+                    assert(filt_pre.contains((rp, c, o)));
+                    assert(borrow_peer(rp) == rp);
+                    assert(block_borrow_shares(pre, bid).contains(sk));
+                } else {
+                    let bk_rev = ((rp + REVOKING) as u64, c, o);
+                    assert(filt_pre.contains(bk_rev));
+                    lemma_borrow_peer_props(bk_rev.0);
+                    assert(borrow_peer(bk_rev.0) == rp);
+                    assert(block_borrow_shares(pre, bid).contains(sk));
+                }
+            }
+            if block_borrow_shares(pre, bid).contains(sk) {
+                let filt_pre = pre.handoffs.borrows.dom_spec()
+                    .filter(|k: (u64, ClientId, OwnerId)| bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0);
+                let bk = choose|k: (u64, ClientId, OwnerId)|
+                    filt_pre.contains(k) && ShareKey::CrossHostBorrow(borrow_peer(k.0), k.1, k.2) == sk;
+                lemma_borrow_peer_props(bk.0);
+                let rp = borrow_peer(bk.0);
+                let c = bk.1;
+                let o = bk.2;
+                assert(rp < REVOKING);
+                if bk.0 < REVOKING {
+                    assert(bk == (rp, c, o));
+                } else {
+                    assert(bk == ((rp + REVOKING) as u64, c, o));
+                }
+                assert(borrows_has_share(pre.handoffs.borrows, rp, c, o, bid));
+                assert(borrows_has_share(post.handoffs.borrows, rp, c, o, bid));
+                let filt_post = post.handoffs.borrows.dom_spec()
+                    .filter(|k: (u64, ClientId, OwnerId)| bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0);
+                if post.handoffs.borrows.dom_spec().contains((rp, c, o))
+                    && bid_seq_count(post.handoffs.borrows.map_view()[(rp, c, o)]@, bid) > 0
+                {
+                    assert(filt_post.contains((rp, c, o)));
+                    assert(borrow_peer(rp) == rp);
+                    assert(block_borrow_shares(post, bid).contains(sk));
+                } else {
+                    let bk_rev = ((rp + REVOKING) as u64, c, o);
+                    assert(filt_post.contains(bk_rev));
+                    lemma_borrow_peer_props(bk_rev.0);
+                    assert(borrow_peer(bk_rev.0) == rp);
+                    assert(block_borrow_shares(post, bid).contains(sk));
+                }
+            }
+        };
+    };
+
+    assert forall|bid: BlockId| block_has_borrow(post, bid) == block_has_borrow(pre, bid) by {
+        if block_has_borrow(post, bid) {
+            lemma_seq_sum_pos_exists(post.handoffs.borrows.vals_spec(), f_vec_bid_refs(bid));
+            let i = choose|i: int| 0 <= i < post.handoffs.borrows.vals_spec().len()
+                && f_vec_bid_refs(bid)(#[trigger] post.handoffs.borrows.vals_spec()[i]) > 0;
+            post.handoffs.borrows.lemma_map_view_at(i);
+            let bk = post.handoffs.borrows.keys_spec()[i];
+            lemma_borrow_peer_props(bk.0);
+            let rp = borrow_peer(bk.0);
+            let c = bk.1;
+            let o = bk.2;
+            if bk.0 < REVOKING {
+                assert(bk == (rp, c, o));
+            } else {
+                assert(bk == ((rp + REVOKING) as u64, c, o));
+            }
+            assert(borrows_has_share(post.handoffs.borrows, rp, c, o, bid));
+            assert(borrows_has_share(pre.handoffs.borrows, rp, c, o, bid));
+            let bk_pre = if pre.handoffs.borrows.dom_spec().contains((rp, c, o))
+                && bid_seq_count(pre.handoffs.borrows.map_view()[(rp, c, o)]@, bid) > 0
+            {
+                (rp, c, o)
+            } else {
+                ((rp + REVOKING) as u64, c, o)
+            };
+            let idx = choose|idx: int|
+                0 <= idx < pre.handoffs.borrows.keys_spec().len()
+                && pre.handoffs.borrows.keys_spec()[idx] == bk_pre;
+            pre.handoffs.borrows.lemma_map_view_at(idx);
+            lemma_seq_sum_at(pre.handoffs.borrows.vals_spec(), idx, f_vec_bid_refs(bid));
+            assert(block_has_borrow(pre, bid));
+        }
+        if block_has_borrow(pre, bid) {
+            lemma_seq_sum_pos_exists(pre.handoffs.borrows.vals_spec(), f_vec_bid_refs(bid));
+            let i = choose|i: int| 0 <= i < pre.handoffs.borrows.vals_spec().len()
+                && f_vec_bid_refs(bid)(#[trigger] pre.handoffs.borrows.vals_spec()[i]) > 0;
+            pre.handoffs.borrows.lemma_map_view_at(i);
+            let bk = pre.handoffs.borrows.keys_spec()[i];
+            lemma_borrow_peer_props(bk.0);
+            let rp = borrow_peer(bk.0);
+            let c = bk.1;
+            let o = bk.2;
+            if bk.0 < REVOKING {
+                assert(bk == (rp, c, o));
+            } else {
+                assert(bk == ((rp + REVOKING) as u64, c, o));
+            }
+            assert(borrows_has_share(pre.handoffs.borrows, rp, c, o, bid));
+            assert(borrows_has_share(post.handoffs.borrows, rp, c, o, bid));
+            let bk_post = if post.handoffs.borrows.dom_spec().contains((rp, c, o))
+                && bid_seq_count(post.handoffs.borrows.map_view()[(rp, c, o)]@, bid) > 0
+            {
+                (rp, c, o)
+            } else {
+                ((rp + REVOKING) as u64, c, o)
+            };
+            let idx = choose|idx: int|
+                0 <= idx < post.handoffs.borrows.keys_spec().len()
+                && post.handoffs.borrows.keys_spec()[idx] == bk_post;
+            post.handoffs.borrows.lemma_map_view_at(idx);
+            lemma_seq_sum_at(post.handoffs.borrows.vals_spec(), idx, f_vec_bid_refs(bid));
+            assert(block_has_borrow(post, bid));
+        }
+    };
+
+    assert forall|bid: BlockId| block_shape_kind(post, bid) == block_shape_kind(pre, bid) by {
+        assert(block_is_exclusive(post, bid) == block_is_exclusive(pre, bid));
+        if block_is_exclusive(pre, bid) {
+            assert(exclusive_key(post, bid) == exclusive_key(pre, bid));
+        } else {
+            assert(block_shares(post, bid) =~= block_shares(pre, bid));
+        }
+    };
+
+    assert(unit_shapes(post) =~= unit_shapes(pre)) by {
+        assert forall|obj: ObjectId| pool_units(pre).contains(obj) implies
+            unit_shape(post, obj) == unit_shape(pre, obj)
+        by {
+            let bid = block_of_unit(pre, obj);
+            assert(block_of_unit(post, obj) == bid);
+            assert(block_shape_kind(post, bid) == block_shape_kind(pre, bid));
+        };
+    };
+}
+
+/// When `unit_shapes(post) == unit_shapes(pre)`, a matching ghost ledger `h_pre` needs zero fresh
+/// generations (`step_loan_budget(h_pre, post) == 0`).
+proof fn lemma_step_loan_budget_zero_same_shapes(
+    h_pre: PoolLedger,
+    pre: BufferPool,
+    post: BufferPool,
+)
+    requires
+        pool_track_inv(pre, h_pre),
+        unit_shapes(post) == unit_shapes(pre),
+    ensures
+        step_loan_budget(h_pre, post) == 0,
+{
+    let target = unit_shapes(post);
+    let kept = h_pre.slots.dom().intersect(target.dom());
+    let added = target.dom().difference(h_pre.slots.dom());
+    assert(target.dom() =~= h_pre.slots.dom());
+    assert(added =~= Set::<ObjectId>::empty());
+    assert(kept =~= h_pre.slots.dom());
+    lemma_set_sum_empty(|u: ObjectId| slot_add_gens(target[u]));
+    assert forall|u: ObjectId| kept.contains(u) implies
+        slot_update_gens(h_pre.slots[u], target[u]) == 0
+    by {
+        assert(matches_shape(h_pre.slots[u], unit_shapes(pre)[u]));
+        match (h_pre.slots[u].state, target[u].shape) {
+            (UnitState::Shared { shares }, UnitShapeKind::Shared(sh)) => {
+                assert(shares.dom() =~= sh);
+                assert(sh.difference(shares.dom()) =~= Set::<ShareKey>::empty());
+            }
+            _ => {}
+        }
+    };
+    lemma_set_sum_zero(kept, |u: ObjectId| slot_update_gens(h_pre.slots[u], target[u]));
+}
+
 /// **Machine-Step Refinement**: every [`Machine::take`] step of [`BufferPool`] (all 26 [`Input`]
 /// variants) refines `ledger::model::reachable` directly on concrete [`BufferPool`] state.
+///
+/// - [`Input::BorrowerGone`] is proved to be an exact 0-step stutter (`h_post == h_pre`) directly
+///   from `BufferPool::borrower_gone`'s executable frame (`borrower_gone_frame`), ending zero
+///   loans.
+/// - [`Input::Revoked(answer)`] fences strictly the single revoked `ShareKey::CrossHostBorrow`
+///   bound to `answer.spec_key()` via `Step::End { status: None }`.
+/// - Every other input (including [`Input::Lost`] and [`Input::Tick`]) performs zero unfenced
+///   ends (`fenced_excl = false`, `fenced_shares = false`).
 pub proof fn lemma_machine_step_refines(
     pre: BufferPool,
     post: BufferPool,
@@ -4667,6 +5101,7 @@ pub proof fn lemma_machine_step_refines(
     ensures
         pool_track_inv(post, h_post),
         h_post.next == h_pre.next + step_loan_budget(h_pre, post),
+        input is BorrowerGone ==> h_post == h_pre,
         model::inv(pool_abstraction(h_post)),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
         forall|u: ObjectId, sk: ShareKey|
@@ -4694,28 +5129,40 @@ pub proof fn lemma_machine_step_refines(
             && unit_shapes(post)[u].shape is Exclusive ==>
                 h_post.slots[u].state is Exclusive
                 && h_pre.next <= h_post.slots[u].state->loan,
+        forall|u: ObjectId|
+            #[trigger] h_pre.slots.contains_key(u)
+            && unit_shapes(post).contains_key(u)
+            && h_pre.slots[u].state is Exclusive
+            && unit_shapes(post)[u].shape is Exclusive ==> {
+                &&& h_post.slots[u].state is Exclusive
+                &&& (h_pre.slots[u].state->owner == unit_shapes(post)[u].shape->Exclusive_0 ==>
+                        h_post.slots[u] == h_pre.slots[u])
+                &&& (h_pre.slots[u].state->owner != unit_shapes(post)[u].shape->Exclusive_0 ==>
+                        h_pre.next <= h_post.slots[u].state->loan)
+            },
         forall|x: ObjectId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
 {
     match input {
-        Input::Revoked(_) => {
-            // Revocation ends cross-host shares via `Step::End { status: None }` (fencing evidence).
+        Input::BorrowerGone { .. } => {
+            // `BufferPool::borrower_gone` preserves every unit shape verbatim: literal 0-step stutter.
+            reveal(super::machine::spec_step_frame);
+            lemma_borrower_gone_frame_preserves_shapes(pre, post);
+            lemma_step_loan_budget_zero_same_shapes(h_pre, pre, post);
+            lemma_slots_abstraction_inv(h_pre.slots, h_pre.next);
+            lemma_reachable_refl(pool_abstraction(h_pre));
+            h_pre
+        }
+        Input::Revoked(answer) => {
+            // Revocation ends ONLY the specific revoked cross-host share via `Step::End { status: None }`.
+            let rev_key = answer.spec_key();
             lemma_pool_transition_refines(
                 pre,
                 post,
                 h_pre,
                 |_u: ObjectId| false,
-                |_u: ObjectId, sk: ShareKey| sk is CrossHostBorrow,
-            )
-        }
-        Input::Lost { .. } => {
-            lemma_pool_transition_refines(
-                pre,
-                post,
-                h_pre,
-                |_u: ObjectId| true,
-                |_u: ObjectId, _sk: ShareKey| false,
+                |_u: ObjectId, sk: ShareKey| sk == ShareKey::CrossHostBorrow(rev_key.0, rev_key.1, rev_key.2),
             )
         }
         _ => lemma_pool_transition_refines(
@@ -4986,11 +5433,6 @@ pub proof fn lemma_handoff_refines(
 // 2g. Explicit Cross-Host Disconnect, Return, and Fencing Reclamation Proofs
 // ---------------------------------------------------------------------------
 
-/// **Cross-Host Disconnect Preservation (`Input::BorrowerGone`)**:
-/// When peer connection `peer < REVOKING` disconnects and `BufferPool::borrower_gone` moves
-/// `(peer, client, owner)` to `(peer + REVOKING, client, owner)` without freeing the borrowed
-/// block `bid`, the `Term::CrossHost` loan generation `g` on every unit of `bid` **remains live
-/// untouched** — closing the connection without fencing evidence ends ZERO cross-host loans.
 /// Layer-1 helper: if a shared loan `(obj, sk)` with generation `g` is absent from `h_post`
 /// (either `obj` was freed or `sk` was removed from `obj`'s shares) under the monotonicity
 /// postconditions of `lemma_slots_transition`, then `g` is absent from `m_post` and permanently
@@ -5163,6 +5605,13 @@ proof fn lemma_preserved_share_unchanged(
     lemma_loan_share_key(h_post.slots, h_post.next, obj, sk);
 }
 
+/// **Cross-Host Disconnect Preservation (`Input::BorrowerGone`, Rule 3)** — zero post-state
+/// hypotheses:
+/// Directly from `<BufferPool as Machine>::spec_step(pre, post, Input::BorrowerGone { peer })`
+/// (which carries `BufferPool::borrower_gone`'s proved executable frame `borrower_gone_frame`),
+/// disconnecting `peer` is a literal 0-step stutter (`h_post == h_pre`): every unit of every
+/// borrowed block `bid` keeps its exact live `Term::CrossHost` loan generation `g` untouched and
+/// remains `!can_free`.
 pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -5177,21 +5626,15 @@ pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
     requires
         <BufferPool as Machine>::spec_step(pre, post, Input::BorrowerGone { peer }),
         pool_track_inv(pre, h_pre),
-        shares_within_whole(post),
-        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
         peer < REVOKING,
         pre.handoffs.borrows.dom_spec().contains((peer, client, owner)),
         bid_seq_count(pre.handoffs.borrows.map_view()[(peer, client, owner)]@, bid) > 0,
-        post.handoffs.borrows.dom_spec().contains(((peer + REVOKING) as u64, client, owner)),
-        bid_seq_count(post.handoffs.borrows.map_view()[((peer + REVOKING) as u64, client, owner)]@, bid) > 0,
         (bid as int) < pre.store.blocks@.len(),
         pre.store.blocks@[bid as int].is_some(),
-        (bid as int) < post.store.blocks@.len(),
-        post.store.blocks@[bid as int].is_some(),
-        post.store.blocks@[bid as int].unwrap().runs@ == pre.store.blocks@[bid as int].unwrap().runs@,
         0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
         pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
     ensures
+        h_post == h_pre,
         pool_track_inv(post, h_post),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
         ({
@@ -5211,40 +5654,33 @@ pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
                 &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                &&& !can_free(m_post, obj)
             }
         }),
 {
+    reveal(super::machine::spec_step_frame);
     let bk_pre = (peer, client, owner);
-    let bk_post = ((peer + REVOKING) as u64, client, owner);
     assert(borrow_peer(peer) == peer);
-    assert(borrow_peer((peer + REVOKING) as u64) == peer);
     lemma_cross_host_borrow_uses_cross_host_term(pre, h_pre, bk_pre, bid, k, u);
-    let h_post = lemma_machine_step_refines(pre, post, Input::BorrowerGone { peer }, h_pre);
-    lemma_cross_host_borrow_uses_cross_host_term(post, h_post, bk_post, bid, k, u);
-
+    lemma_borrower_gone_frame_preserves_shapes(pre, post);
+    lemma_slots_abstraction_inv(h_pre.slots, h_pre.next);
+    lemma_reachable_refl(pool_abstraction(h_pre));
     let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
     let obj = unit_id(r, u);
     let sk = ShareKey::CrossHostBorrow(peer, client, owner);
-    lemma_pool_units_facts(post);
-    assert(pool_units(post).contains(obj));
-    assert(block_of_unit(post, obj) == bid);
-    assert(unit_shapes(post).contains_key(obj));
-    assert(matches_shape(h_post.slots[obj], unit_shapes(post)[obj]));
-    assert(unit_shapes(post)[obj].shape is Shared);
-    assert(unit_shapes(post)[obj].shape->Shared_0.contains(sk));
-    assert(h_post.slots[obj].state->shares[sk] == h_pre.slots[obj].state->shares[sk]);
-    lemma_preserved_share_unchanged(h_pre, h_post, obj, sk);
-    h_post
+    lemma_preserved_share_unchanged(h_pre, h_pre, obj, sk);
+    h_pre
 }
 
-/// **Cross-Host Fencing Reclamation Theorem (`Input::Revoked`)**:
-/// When the backend answers a revocation (`Input::Revoked(answer)`) and removes
-/// `(peer + REVOKING, client, owner)` from `handoffs.borrows` (with no active `(peer, client, owner)`
-/// borrow remaining for `bid`), the `Term::CrossHost` loan `g` on every unit of `bid` is ended by
-/// the accepted ledger fencing step `Step::End { generation: g, status: None }`. By
-/// `theorems::theorem_reclamation` and `model::lemma_reachable`, fragment `(g, obj)` is reclaimed
-/// immediately, `g` stays dead in every future reachable ledger state `m_future`, and every late
-/// action or completion under `g` is refused with zero effect.
+/// **Cross-Host Fencing Reclamation Theorem (`Input::Revoked`)** — zero post-state hypotheses:
+/// Directly from `<BufferPool as Machine>::spec_step(pre, post, Input::Revoked(answer))` with
+/// `answer.spec_key() == (peer, client, owner)` and pure pre-state absence of an active
+/// `(peer, client, owner)` borrow, `BufferPool::revoked`'s executable frame
+/// (`borrow_released_frame`) removes `(peer + REVOKING, client, owner)` globally without
+/// reintroducing `(peer, client, owner)`. Therefore the `Term::CrossHost` loan `g` on every unit
+/// of `bid` ends via accepted `Step::End { generation: g, status: None }`, fragment `(g, obj)` is
+/// reclaimed immediately, and `g` stays permanently dead in every future reachable ledger state.
+#[verifier::spinoff_prover]
 pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -5263,23 +5699,14 @@ pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
         shares_within_whole(post),
         h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
         peer < REVOKING,
+        answer.spec_key() == (peer, client, owner),
+        !pre.handoffs.borrows.dom_spec().contains((peer, client, owner)),
         pre.handoffs.borrows.dom_spec().contains(((peer + REVOKING) as u64, client, owner)),
         bid_seq_count(pre.handoffs.borrows.map_view()[((peer + REVOKING) as u64, client, owner)]@, bid) > 0,
-        // After `Revoked`, neither `(peer, client, owner)` nor `(peer + REVOKING, client, owner)` holds `bid`
-        // (or `bid` itself was reclaimed).
-        forall|p2: u64|
-            borrow_peer(p2) == peer && #[trigger] post.handoffs.borrows.dom_spec().contains((p2, client, owner)) ==>
-                bid_seq_count(post.handoffs.borrows.map_view()[(p2, client, owner)]@, bid) == 0,
         (bid as int) < pre.store.blocks@.len(),
         pre.store.blocks@[bid as int].is_some(),
         0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
         pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
-        // If `obj` survived in `post` under another reallocated block, `post` holds no `CrossHostBorrow(peer, client, owner)` on it.
-        ({
-            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
-            let obj = unit_id(r, u);
-            pool_units(post).contains(obj) ==> block_of_unit(post, obj) == bid
-        }),
     ensures
         pool_track_inv(post, h_post),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
@@ -5311,8 +5738,10 @@ pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
             }
         }),
 {
+    reveal(super::machine::spec_step_frame);
     let bk_pre = ((peer + REVOKING) as u64, client, owner);
-    assert(borrow_peer((peer + REVOKING) as u64) == peer);
+    lemma_borrow_peer_props(bk_pre.0);
+    assert(borrow_peer(bk_pre.0) == peer);
     lemma_cross_host_borrow_uses_cross_host_term(pre, h_pre, bk_pre, bid, k, u);
 
     let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
@@ -5323,10 +5752,80 @@ pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
     assert(model::accepted(pool_abstraction(h_pre), Step::End { generation: g, status: None }));
 
     let h_post = lemma_machine_step_refines(pre, post, Input::Revoked(answer), h_pre);
-    lemma_cross_host_share_absent(post, peer, client, owner, bid);
+    lemma_removed_cross_host_key_dead(pre, post, h_pre, h_post, peer, client, owner, obj);
+    h_post
+}
+
+/// Shared structural helper: once `post.handoffs.borrows` contains neither `(peer, client, owner)`
+/// nor `(peer + REVOKING, client, owner)`, `ShareKey::CrossHostBorrow(peer, client, owner)` is
+/// absent from every block in `post` and its pre-state loan generation is permanently dead.
+proof fn lemma_removed_cross_host_key_dead(
+    pre: BufferPool,
+    post: BufferPool,
+    h_pre: PoolLedger,
+    h_post: PoolLedger,
+    peer: u64,
+    client: ClientId,
+    owner: OwnerId,
+    obj: ObjectId,
+)
+    requires
+        pre.safe_inv(),
+        post.safe_inv(),
+        pool_track_inv(pre, h_pre),
+        pool_track_inv(post, h_post),
+        h_pre.next <= h_post.next,
+        peer < REVOKING,
+        !post.handoffs.borrows.dom_spec().contains((peer, client, owner)),
+        !post.handoffs.borrows.dom_spec().contains(((peer + REVOKING) as u64, client, owner)),
+        h_pre.slots.contains_key(obj),
+        h_pre.slots[obj].state is Shared,
+        h_pre.slots[obj].state->shares.contains_key(ShareKey::CrossHostBorrow(peer, client, owner)),
+        h_post.slots.contains_key(obj) ==> match h_post.slots[obj].state {
+            UnitState::Idle { .. } => true,
+            UnitState::Exclusive { loan, .. } => h_pre.next <= loan,
+            UnitState::Shared { shares } => forall|sk2: ShareKey| #[trigger] shares.contains_key(sk2) ==>
+                if h_pre.slots[obj].state->shares.contains_key(sk2) {
+                    shares[sk2] == h_pre.slots[obj].state->shares[sk2]
+                } else {
+                    h_pre.next <= shares[sk2]
+                },
+        },
+        forall|x: ObjectId, g: Generation|
+            #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
+                (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
+    ensures
+        ({
+            let sk = ShareKey::CrossHostBorrow(peer, client, owner);
+            let g = h_pre.slots[obj].state->shares[sk];
+            let m_post = pool_abstraction(h_post);
+            &&& !m_post.loans.contains_key(g)
+            &&& !m_post.fragments.contains_key((g, obj))
+            &&& forall|m_future: View| #[trigger] model::reachable(m_post, m_future) ==> {
+                &&& !m_future.loans.contains_key(g)
+                &&& !m_future.fragments.contains_key((g, obj))
+                &&& forall|s2: Step, m2: View|
+                    completes(s2, g) && #[trigger] model::step(m_future, m2, s2) ==>
+                        !model::accepted(m_future, s2) && m2 == m_future
+            }
+        }),
+{
+    let sk = ShareKey::CrossHostBorrow(peer, client, owner);
     if h_post.slots.contains_key(obj) {
         assert(matches_shape(h_post.slots[obj], unit_shapes(post)[obj]));
-        assert(block_of_unit(post, obj) == bid);
+        let bid2 = block_of_unit(post, obj);
+        assert forall|p2: u64|
+            borrow_peer(p2) == peer && #[trigger] post.handoffs.borrows.dom_spec().contains((p2, client, owner))
+        implies bid_seq_count(post.handoffs.borrows.map_view()[(p2, client, owner)]@, bid2) == 0 by {
+            lemma_borrow_peer_props(p2);
+            if p2 < REVOKING {
+                assert((p2, client, owner) == (peer, client, owner));
+            } else {
+                assert((p2, client, owner) == ((peer + REVOKING) as u64, client, owner));
+            }
+            assert(false);
+        };
+        lemma_cross_host_share_absent(post, peer, client, owner, bid2);
         match h_post.slots[obj].state {
             UnitState::Idle { .. } => {}
             UnitState::Exclusive { .. } => {
@@ -5339,14 +5838,16 @@ pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
         }
     }
     lemma_removed_share_dead_forever(h_pre, h_post, obj, sk);
-    h_post
 }
 
-/// **Cross-Host Normal Return Theorem (`Input::ReleaseBorrows`)**:
-/// When remote peer `peer < REVOKING` returns its borrow of `(client, owner)` via
-/// `Input::ReleaseBorrows`, the `Term::CrossHost` loan `g` on every unit of `bid` is ended via
-/// accepted `Step::Return { generation: g }` and stays permanently dead in every future reachable
+/// **Cross-Host Normal Return Theorem (`Input::ReleaseBorrows`)** — zero post-state hypotheses:
+/// Directly from `<BufferPool as Machine>::spec_step(pre, post, Input::ReleaseBorrows { peer, lend })`
+/// with pure pre-state absence of a revoking `(peer + REVOKING, client, owner)` entry,
+/// `BufferPool::release_borrows`'s executable frame (`borrow_released_frame`) removes
+/// `(peer, client, owner)` globally, ending the `Term::CrossHost` loan `g` via accepted
+/// `Step::Return { generation: g }` and rendering `g` permanently dead in every future reachable
 /// ledger state.
+#[verifier::spinoff_prover]
 pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -5366,18 +5867,11 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
         peer < REVOKING,
         pre.handoffs.borrows.dom_spec().contains((peer, client, owner)),
         bid_seq_count(pre.handoffs.borrows.map_view()[(peer, client, owner)]@, bid) > 0,
-        forall|p2: u64|
-            borrow_peer(p2) == peer && #[trigger] post.handoffs.borrows.dom_spec().contains((p2, client, owner)) ==>
-                bid_seq_count(post.handoffs.borrows.map_view()[(p2, client, owner)]@, bid) == 0,
+        !pre.handoffs.borrows.dom_spec().contains(((peer + REVOKING) as u64, client, owner)),
         (bid as int) < pre.store.blocks@.len(),
         pre.store.blocks@[bid as int].is_some(),
         0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
         pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
-        ({
-            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
-            let obj = unit_id(r, u);
-            pool_units(post).contains(obj) ==> block_of_unit(post, obj) == bid
-        }),
     ensures
         pool_track_inv(post, h_post),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
@@ -5409,7 +5903,9 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
             }
         }),
 {
+    reveal(super::machine::spec_step_frame);
     let bk_pre = (peer, client, owner);
+    let bk_rev = ((peer + REVOKING) as u64, client, owner);
     assert(borrow_peer(peer) == peer);
     lemma_cross_host_borrow_uses_cross_host_term(pre, h_pre, bk_pre, bid, k, u);
 
@@ -5426,22 +5922,800 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
         Input::ReleaseBorrows { peer, lend: (client, owner) },
         h_pre,
     );
-    lemma_cross_host_share_absent(post, peer, client, owner, bid);
-    if h_post.slots.contains_key(obj) {
-        assert(matches_shape(h_post.slots[obj], unit_shapes(post)[obj]));
-        assert(block_of_unit(post, obj) == bid);
-        match h_post.slots[obj].state {
-            UnitState::Idle { .. } => {}
-            UnitState::Exclusive { .. } => {
-                assert(unit_shapes(post)[obj].shape is Exclusive);
+    lemma_removed_cross_host_key_dead(pre, post, h_pre, h_post, peer, client, owner, obj);
+    h_post
+}
+
+/// Shared proof engine for steps whose executable frame satisfies `borrows_preserved(pre, post)`:
+/// any standing cross-host borrow (active or revoking) keeps its exact `Term::CrossHost` loan
+/// generation `g` and fragment untouched with zero post-state hypotheses.
+proof fn lemma_preserved_borrow_step(
+    pre: BufferPool,
+    post: BufferPool,
+    input: Input,
+    h_pre: PoolLedger,
+    bk: (u64, ClientId, OwnerId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, input),
+        borrows_preserved(pre, post),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        pre.handoffs.borrows.dom_spec().contains(bk),
+        bid_seq_count(pre.handoffs.borrows.map_view()[bk]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let raw_peer = borrow_peer(bk.0);
+            let sk = ShareKey::CrossHostBorrow(raw_peer, bk.1, bk.2);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Shared
+            &&& h_pre.slots[obj].state->shares.contains_key(sk)
+            &&& {
+                let g = h_pre.slots[obj].state->shares[sk];
+                &&& m_pre.loans.contains_key(g)
+                &&& m_pre.loans[g].holder == remote_holder(raw_peer)
+                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_post.loans.contains_key(g)
+                &&& m_post.loans[g] == m_pre.loans[g]
+                &&& m_post.fragments.contains_key((g, obj))
+                &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                &&& !can_free(m_post, obj)
             }
-            UnitState::Shared { shares } => {
-                assert(unit_shapes(post)[obj].shape is Shared);
-                assert(!shares.contains_key(sk));
+        }),
+{
+    lemma_cross_host_borrow_uses_cross_host_term(pre, h_pre, bk, bid, k, u);
+    let h_post = lemma_machine_step_refines(pre, post, input, h_pre);
+    assert(post.handoffs.borrows.dom_spec().contains(bk));
+    assert(bid_seq_count(post.handoffs.borrows.map_view()[bk]@, bid) > 0);
+    assert((bid as int) < post.store.blocks@.len() && post.store.blocks@[bid as int].is_some());
+    assert(post.store.blocks@[bid as int].unwrap().runs@ == pre.store.blocks@[bid as int].unwrap().runs@);
+    lemma_cross_host_borrow_uses_cross_host_term(post, h_post, bk, bid, k, u);
+
+    let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+    let obj = unit_id(r, u);
+    let sk = ShareKey::CrossHostBorrow(borrow_peer(bk.0), bk.1, bk.2);
+    lemma_pool_units_facts(post);
+    assert(pool_units(post).contains(obj));
+    assert(block_of_unit(post, obj) == bid);
+    assert(unit_shapes(post).contains_key(obj));
+    assert(unit_shapes(post)[obj].shape is Shared);
+    assert(unit_shapes(post)[obj].shape->Shared_0.contains(sk));
+    assert(h_post.slots[obj].state->shares[sk] == h_pre.slots[obj].state->shares[sk]);
+    lemma_preserved_share_unchanged(h_pre, h_post, obj, sk);
+    h_post
+}
+
+/// **Clock Tick & Lease Expiration Preservation (`Input::Tick`, Rule 3)** — zero post-state
+/// hypotheses:
+/// Advancing the monotonic clock (even past lend lease expiry via `expire_lends`/`give_back`)
+/// never ends any standing cross-host borrow: every `Term::CrossHost` loan `g` remains live with
+/// identical generation and fragment.
+pub(crate) proof fn lemma_tick_preserves_cross_host_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    now: u64,
+    h_pre: PoolLedger,
+    bk: (u64, ClientId, OwnerId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::Tick(now)),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        pre.handoffs.borrows.dom_spec().contains(bk),
+        bid_seq_count(pre.handoffs.borrows.map_view()[bk]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let raw_peer = borrow_peer(bk.0);
+            let sk = ShareKey::CrossHostBorrow(raw_peer, bk.1, bk.2);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Shared
+            &&& h_pre.slots[obj].state->shares.contains_key(sk)
+            &&& {
+                let g = h_pre.slots[obj].state->shares[sk];
+                &&& m_pre.loans.contains_key(g)
+                &&& m_pre.loans[g].holder == remote_holder(raw_peer)
+                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_post.loans.contains_key(g)
+                &&& m_post.loans[g] == m_pre.loans[g]
+                &&& m_post.fragments.contains_key((g, obj))
+                &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                &&& !can_free(m_post, obj)
             }
-        }
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_preserved_borrow_step(pre, post, Input::Tick(now), h_pre, bk, bid, k, u)
+}
+
+/// **Lend Return Preservation (`Input::GiveBack`, Rule 3 / R9)** — zero post-state hypotheses:
+/// Returning a lend (`Input::GiveBack`) never ends any standing cross-host borrow: every
+/// `Term::CrossHost` loan `g` keeps its exact generation and fragment untouched.
+pub(crate) proof fn lemma_give_back_preserves_cross_host_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    give_client: ClientId,
+    give_owner: OwnerId,
+    h_pre: PoolLedger,
+    bk: (u64, ClientId, OwnerId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::GiveBack { client: give_client, owner: give_owner }),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        pre.handoffs.borrows.dom_spec().contains(bk),
+        bid_seq_count(pre.handoffs.borrows.map_view()[bk]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let raw_peer = borrow_peer(bk.0);
+            let sk = ShareKey::CrossHostBorrow(raw_peer, bk.1, bk.2);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Shared
+            &&& h_pre.slots[obj].state->shares.contains_key(sk)
+            &&& {
+                let g = h_pre.slots[obj].state->shares[sk];
+                &&& m_pre.loans.contains_key(g)
+                &&& m_pre.loans[g].holder == remote_holder(raw_peer)
+                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_post.loans.contains_key(g)
+                &&& m_post.loans[g] == m_pre.loans[g]
+                &&& m_post.fragments.contains_key((g, obj))
+                &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                &&& !can_free(m_post, obj)
+            }
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_preserved_borrow_step(
+        pre,
+        post,
+        Input::GiveBack { client: give_client, owner: give_owner },
+        h_pre,
+        bk,
+        bid,
+        k,
+        u,
+    )
+}
+
+/// Private/slot write references in any copy list are bounded by total copy references.
+proof fn lemma_copy_list_write_refs_le_refs(copies: Seq<Copy>, bid: BlockId)
+    ensures
+        copy_list_priv_write_refs(copies, bid) + copy_list_slot_write_refs(copies, bid)
+            <= copy_list_refs(copies, bid),
+    decreases copies.len(),
+{
+    if copies.len() > 0 {
+        lemma_copy_list_write_refs_le_refs(copies.drop_last(), bid);
+        let cp = copies.last();
+        assert(copy_priv_write_refs(cp, bid) + copy_slot_write_refs(cp, bid) <= copy_refs(cp, bid));
     }
-    lemma_removed_share_dead_forever(h_pre, h_post, obj, sk);
+}
+
+/// Equal copy reference/role lists have identical private-write and slot-write ref counts.
+proof fn lemma_copy_list_refs_eq_write_counts(a: Seq<Copy>, b: Seq<Copy>, bid: BlockId)
+    requires
+        copy_list_refs_eq(a, b),
+    ensures
+        copy_list_priv_write_refs(b, bid) == copy_list_priv_write_refs(a, bid),
+        copy_list_slot_write_refs(b, bid) == copy_list_slot_write_refs(a, bid),
+{
+    assert forall|i: int| 0 <= i < a.len() implies
+        f_copy_priv_write_refs(bid)(b[i]) == f_copy_priv_write_refs(bid)(a[i])
+        && f_copy_slot_write_refs(bid)(b[i]) == f_copy_slot_write_refs(bid)(a[i])
+    by {
+        assert(b[i].fill == a[i].fill);
+        assert(b[i].write == a[i].write);
+        assert(b[i].to == a[i].to);
+    };
+    crate::collections::lemma_seq_sum_eq(b, a, f_copy_priv_write_refs(bid));
+    crate::collections::lemma_seq_sum_eq(b, a, f_copy_slot_write_refs(bid));
+}
+
+/// If a single copy task `task` holds a non-write reference to `bid`, then `block_has_non_write_copy`
+/// holds (so `bid` is `Shared` rather than `Exclusive`).
+proof fn lemma_copy_task_non_write_implies_shared(
+    p: BufferPool,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+)
+    requires
+        p.safe_inv(),
+        p.workload.copies.dom_spec().contains(task),
+        copy_list_refs(p.workload.copies.map_view()[task]@, bid)
+            > copy_list_priv_write_refs(p.workload.copies.map_view()[task]@, bid)
+                + copy_list_slot_write_refs(p.workload.copies.map_view()[task]@, bid),
+    ensures
+        block_has_non_write_copy(p, bid),
+        !block_is_exclusive(p, bid),
+{
+    p.workload.copies.lemma_wf_facts();
+    let vals = p.workload.copies.vals_spec();
+    let idx = choose|i: int|
+        0 <= i < p.workload.copies.keys_spec().len()
+        && p.workload.copies.keys_spec()[i] == task;
+    p.workload.copies.lemma_map_view_at(idx);
+    let f_w = |cl: Vec<Copy>| copy_list_priv_write_refs(cl@, bid) + copy_list_slot_write_refs(cl@, bid);
+    let f_r = f_copy_list_refs(bid);
+    assert(seq_sum(vals, f_w)
+        == seq_sum(vals, f_copy_list_priv_write_refs(bid))
+            + seq_sum(vals, f_copy_list_slot_write_refs(bid))) by {
+        crate::collections::lemma_seq_sum_add(
+            vals,
+            f_copy_list_priv_write_refs(bid),
+            f_copy_list_slot_write_refs(bid),
+            f_w,
+        );
+    };
+    assert forall|j: int| 0 <= j < vals.len() implies f_w(#[trigger] vals[j]) <= f_r(vals[j]) by {
+        lemma_copy_list_write_refs_le_refs(vals[j]@, bid);
+    };
+    let prefix = vals.subrange(0, idx);
+    let suffix = vals.subrange(idx + 1, vals.len() as int);
+    assert(vals =~= prefix.push(vals[idx]) + suffix);
+    crate::collections::lemma_seq_sum_concat(prefix.push(vals[idx]), suffix, f_w);
+    crate::collections::lemma_seq_sum_concat(prefix.push(vals[idx]), suffix, f_r);
+    crate::collections::lemma_seq_sum_push(prefix, vals[idx], f_w);
+    crate::collections::lemma_seq_sum_push(prefix, vals[idx], f_r);
+    assert forall|j: int| 0 <= j < prefix.len() implies f_w(#[trigger] prefix[j]) <= f_r(prefix[j]) by {
+        assert(prefix[j] == vals[j]);
+    };
+    assert forall|j: int| 0 <= j < suffix.len() implies f_w(#[trigger] suffix[j]) <= f_r(suffix[j]) by {
+        assert(suffix[j] == vals[idx + 1 + j]);
+    };
+    crate::collections::lemma_seq_sum_le(prefix, f_w, f_r);
+    crate::collections::lemma_seq_sum_le(suffix, f_w, f_r);
+    assert(f_w(vals[idx]) < f_r(vals[idx]));
+    assert(seq_sum(vals, f_w) < seq_sum(vals, f_r));
+}
+
+/// Structural helper: in any tracked state `p`, a copy task `task` holding `bid` owns a live
+/// `Term::Completion` loan (`Access::Whole` if exclusive, `Access::Share` if shared) on unit `obj`
+/// and prevents freeing `obj`.
+proof fn lemma_copy_task_holds_live_loan(
+    p: BufferPool,
+    h: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+)
+    requires
+        p.safe_inv(),
+        pool_track_inv(p, h),
+        p.workload.copies.dom_spec().contains(task),
+        copy_list_refs(p.workload.copies.map_view()[task]@, bid) > 0,
+        (bid as int) < p.store.blocks@.len(),
+        p.store.blocks@[bid as int].is_some(),
+        0 <= k < p.store.blocks@[bid as int].unwrap().runs@.len(),
+        p.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        ({
+            let r = p.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let m = pool_abstraction(h);
+            &&& m.resources.contains_key(obj)
+            &&& !can_free(m, obj)
+            &&& exists|g: Generation, a: Access|
+                m.loans.contains_key(g)
+                && m.loans[g].holder == holder
+                && m.loans[g].term == Term::Completion
+                && #[trigger] allowed(m, holder, g, obj, a)
+                && m.fragments.contains_key((g, obj))
+        }),
+{
+    lemma_pool_units_facts(p);
+    lemma_abstraction_of_facts(h.slots, h.next);
+    let r = p.store.blocks@[bid as int].unwrap().runs@[k].region;
+    let obj = unit_id(r, u);
+    let holder = task_holder(task.0, task.1);
+    let sk = ShareKey::CopyTask(task.0, task.1);
+    let lb = p.workload.copies.map_view()[task]@;
+    assert(pool_units(p).contains(obj));
+    assert(block_of_unit(p, obj) == bid);
+    assert(matches_shape(h.slots[obj], unit_shape(p, obj)));
+    let m = pool_abstraction(h);
+    if block_is_exclusive(p, bid) {
+        lemma_copy_list_write_refs_le_refs(lb, bid);
+        if copy_list_priv_write_refs(lb, bid) + copy_list_slot_write_refs(lb, bid) == 0 {
+            lemma_copy_task_non_write_implies_shared(p, task, bid);
+            assert(false);
+        }
+        lemma_copy_writer_unique(p, bid, task);
+        assert(exclusive_key(p, bid) == ExclusiveKey::CopyTask(task.0, task.1));
+        assert(exclusive_holder(p, bid) == holder);
+        let g = h.slots[obj].state->loan;
+        assert(slot_has_loan(h.slots[obj], g));
+        lemma_loan_owner(h.slots, h.next, obj, g);
+        assert(m.loans.contains_key(g));
+        assert(allowed(m, holder, g, obj, Access::Whole));
+        assert(m.fragments.contains_key((g, obj)));
+        assert(!can_free(m, obj));
+    } else {
+        assert(block_copy_shares(p, bid).contains(sk)) by {
+            let filt = p.workload.copies.dom_spec()
+                .filter(|x: (QueueId, RequestId)| copy_list_refs(p.workload.copies.map_view()[x]@, bid) > 0);
+            assert(filt.contains(task));
+        };
+        assert(block_shares(p, bid).contains(sk));
+        lemma_shared_block_holder_share(p, h, bid, sk, k, u);
+        let g = h.slots[obj].state->shares[sk];
+        lemma_loan_share_key(h.slots, h.next, obj, sk);
+        assert(h.slots[obj].state->shares.dom().len() > 0);
+        assert(m.loans.contains_key(g));
+        assert(allowed(m, holder, g, obj, Access::Share));
+        assert(m.fragments.contains_key((g, obj)));
+        assert(!can_free(m, obj));
+    }
+}
+
+/// Structural helper: when a live copy task holds a non-write reference to `bid` in both `pre`
+/// and `post` and `h_post` keeps shared-state generations, `ShareKey::CopyTask(task.0, task.1)`
+/// keeps the exact same ledger loan generation and fragment on `obj`.
+#[verifier::spinoff_prover]
+proof fn lemma_non_write_copy_preserved_share(
+    pre: BufferPool,
+    post: BufferPool,
+    h_pre: PoolLedger,
+    h_post: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+)
+    requires
+        pre.safe_inv(),
+        post.safe_inv(),
+        pool_track_inv(pre, h_pre),
+        pool_track_inv(post, h_post),
+        pre.workload.copies.dom_spec().contains(task),
+        post.workload.copies.dom_spec().contains(task),
+        copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
+            > copy_list_priv_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                + copy_list_slot_write_refs(pre.workload.copies.map_view()[task]@, bid),
+        copy_list_refs(post.workload.copies.map_view()[task]@, bid)
+            > copy_list_priv_write_refs(post.workload.copies.map_view()[task]@, bid)
+                + copy_list_slot_write_refs(post.workload.copies.map_view()[task]@, bid),
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        (bid as int) < post.store.blocks@.len(),
+        post.store.blocks@[bid as int].is_some(),
+        post.store.blocks@[bid as int].unwrap().runs@ == pre.store.blocks@[bid as int].unwrap().runs@,
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let sk = ShareKey::CopyTask(task.0, task.1);
+            h_pre.slots.contains_key(obj)
+                && unit_shapes(post).contains_key(obj)
+                && h_pre.slots[obj].state is Shared
+                && unit_shapes(post)[obj].shape is Shared
+                && h_pre.slots[obj].state->shares.contains_key(sk)
+                && unit_shapes(post)[obj].shape->Shared_0.contains(sk)
+                ==> h_post.slots[obj].state is Shared
+                    && h_post.slots[obj].state->shares.contains_key(sk)
+                    && h_post.slots[obj].state->shares[sk] == h_pre.slots[obj].state->shares[sk]
+        }),
+    ensures
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let sk = ShareKey::CopyTask(task.0, task.1);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Shared
+            &&& h_pre.slots[obj].state->shares.contains_key(sk)
+            &&& {
+                let g = h_pre.slots[obj].state->shares[sk];
+                &&& m_pre.loans.contains_key(g)
+                &&& m_pre.loans[g].holder == holder
+                &&& m_pre.loans[g].term == Term::Completion
+                &&& m_post.loans.contains_key(g)
+                &&& m_post.loans[g] == m_pre.loans[g]
+                &&& m_post.fragments.contains_key((g, obj))
+                &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+            }
+        }),
+{
+    let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+    let obj = unit_id(r, u);
+    let sk = ShareKey::CopyTask(task.0, task.1);
+    lemma_copy_task_non_write_implies_shared(pre, task, bid);
+    lemma_copy_task_non_write_implies_shared(post, task, bid);
+    assert(block_copy_shares(pre, bid).contains(sk)) by {
+        let filt = pre.workload.copies.dom_spec()
+            .filter(|x: (QueueId, RequestId)| copy_list_refs(pre.workload.copies.map_view()[x]@, bid) > 0);
+        assert(filt.contains(task));
+    };
+    assert(block_copy_shares(post, bid).contains(sk)) by {
+        let filt = post.workload.copies.dom_spec()
+            .filter(|x: (QueueId, RequestId)| copy_list_refs(post.workload.copies.map_view()[x]@, bid) > 0);
+        assert(filt.contains(task));
+    };
+    assert(block_shares(pre, bid).contains(sk));
+    assert(block_shares(post, bid).contains(sk));
+    lemma_shared_block_holder_share(pre, h_pre, bid, sk, k, u);
+    lemma_shared_block_holder_share(post, h_post, bid, sk, k, u);
+    assert(unit_shapes(post).contains_key(obj));
+    assert(unit_shapes(post)[obj].shape is Shared);
+    assert(unit_shapes(post)[obj].shape->Shared_0.contains(sk));
+    assert(h_post.slots[obj].state->shares[sk] == h_pre.slots[obj].state->shares[sk]);
+    lemma_preserved_share_unchanged(h_pre, h_post, obj, sk);
+}
+
+/// Shared proof engine for steps whose executable frame satisfies `live_copies_preserved(pre, post)`
+/// (`Input::Tick` and `Input::Lost`): every started live copy task `task` retains a live
+/// `Term::Completion` loan on every unit of every block it holds (and never frees the unit), with
+/// exact generation preservation for every read/fill/put copy reference.
+#[verifier::spinoff_prover]
+proof fn lemma_live_copy_preserved_step(
+    pre: BufferPool,
+    post: BufferPool,
+    input: Input,
+    h_pre: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, input),
+        live_copies_preserved(pre, post),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        copy_task_live(pre, task),
+        copy_list_refs(pre.workload.copies.map_view()[task]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& m_pre.resources.contains_key(obj)
+            &&& m_post.resources.contains_key(obj)
+            &&& !can_free(m_post, obj)
+            &&& exists|g: Generation, a: Access|
+                m_post.loans.contains_key(g)
+                && m_post.loans[g].holder == holder
+                && m_post.loans[g].term == Term::Completion
+                && #[trigger] allowed(m_post, holder, g, obj, a)
+                && m_post.fragments.contains_key((g, obj))
+            &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
+                    > copy_list_priv_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                        + copy_list_slot_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                ==> {
+                    let sk = ShareKey::CopyTask(task.0, task.1);
+                    &&& h_pre.slots.contains_key(obj)
+                    &&& h_pre.slots[obj].state is Shared
+                    &&& h_pre.slots[obj].state->shares.contains_key(sk)
+                    &&& {
+                        let g = h_pre.slots[obj].state->shares[sk];
+                        &&& m_pre.loans.contains_key(g)
+                        &&& m_pre.loans[g].holder == holder
+                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_post.loans.contains_key(g)
+                        &&& m_post.loans[g] == m_pre.loans[g]
+                        &&& m_post.fragments.contains_key((g, obj))
+                        &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                    }
+                })
+        }),
+{
+    lemma_copy_task_holds_live_loan(pre, h_pre, task, bid, k, u);
+    let h_post = lemma_machine_step_refines(pre, post, input, h_pre);
+
+    assert(copy_task_live(post, task));
+    let la = pre.workload.copies.map_view()[task]@;
+    let lb = post.workload.copies.map_view()[task]@;
+    assert(copy_list_refs_eq(la, lb));
+    lemma_copy_list_refs_eq_counts(la, lb, bid);
+    lemma_copy_list_refs_eq_write_counts(la, lb, bid);
+    assert(copy_list_refs(lb, bid) > 0);
+    assert((bid as int) < post.store.blocks@.len() && post.store.blocks@[bid as int].is_some());
+    assert(post.store.blocks@[bid as int].unwrap().runs@ == pre.store.blocks@[bid as int].unwrap().runs@);
+
+    lemma_copy_task_holds_live_loan(post, h_post, task, bid, k, u);
+
+    if copy_list_refs(la, bid) > copy_list_priv_write_refs(la, bid) + copy_list_slot_write_refs(la, bid) {
+        lemma_non_write_copy_preserved_share(pre, post, h_pre, h_post, task, bid, k, u);
+    }
+    h_post
+}
+
+/// **Deadline Tick Copy Preservation (`Input::Tick`, R9)** — zero post-state hypotheses:
+/// Passing a started copy task's deadline on `Input::Tick(now)` never releases its blocks or ends
+/// its `Term::Completion` loan (for reads, fills, puts, or write targets) until `Input::Ended`.
+pub(crate) proof fn lemma_tick_preserves_copy_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    now: u64,
+    h_pre: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::Tick(now)),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        copy_task_live(pre, task),
+        copy_list_refs(pre.workload.copies.map_view()[task]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& m_pre.resources.contains_key(obj)
+            &&& m_post.resources.contains_key(obj)
+            &&& !can_free(m_post, obj)
+            &&& exists|g: Generation, a: Access|
+                m_post.loans.contains_key(g)
+                && m_post.loans[g].holder == holder
+                && m_post.loans[g].term == Term::Completion
+                && #[trigger] allowed(m_post, holder, g, obj, a)
+                && m_post.fragments.contains_key((g, obj))
+            &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
+                    > copy_list_priv_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                        + copy_list_slot_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                ==> {
+                    let sk = ShareKey::CopyTask(task.0, task.1);
+                    &&& h_pre.slots.contains_key(obj)
+                    &&& h_pre.slots[obj].state is Shared
+                    &&& h_pre.slots[obj].state->shares.contains_key(sk)
+                    &&& {
+                        let g = h_pre.slots[obj].state->shares[sk];
+                        &&& m_pre.loans.contains_key(g)
+                        &&& m_pre.loans[g].holder == holder
+                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_post.loans.contains_key(g)
+                        &&& m_post.loans[g] == m_pre.loans[g]
+                        &&& m_post.fragments.contains_key((g, obj))
+                        &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                    }
+                })
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_live_copy_preserved_step(pre, post, Input::Tick(now), h_pre, task, bid, k, u)
+}
+
+/// **Executor Loss Copy Preservation (`Input::Lost`, R9)** — zero post-state hypotheses:
+/// Losing the executor of a started task (`Input::Lost { queue, request }`) never frees its blocks
+/// or ends its `Term::Completion` loan (including for the lost task itself) until `Input::Ended`.
+pub(crate) proof fn lemma_lost_preserves_copy_loan(
+    pre: BufferPool,
+    post: BufferPool,
+    queue: QueueId,
+    request: RequestId,
+    h_pre: PoolLedger,
+    task: (QueueId, RequestId),
+    bid: BlockId,
+    k: int,
+    u: u32,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, Input::Lost { queue, request }),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        copy_task_live(pre, task),
+        copy_list_refs(pre.workload.copies.map_view()[task]@, bid) > 0,
+        (bid as int) < pre.store.blocks@.len(),
+        pre.store.blocks@[bid as int].is_some(),
+        0 <= k < pre.store.blocks@[bid as int].unwrap().runs@.len(),
+        pre.store.blocks@[bid as int].unwrap().runs@[k].unit_set().contains(u as int),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let r = pre.store.blocks@[bid as int].unwrap().runs@[k].region;
+            let obj = unit_id(r, u);
+            let holder = task_holder(task.0, task.1);
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& m_pre.resources.contains_key(obj)
+            &&& m_post.resources.contains_key(obj)
+            &&& !can_free(m_post, obj)
+            &&& exists|g: Generation, a: Access|
+                m_post.loans.contains_key(g)
+                && m_post.loans[g].holder == holder
+                && m_post.loans[g].term == Term::Completion
+                && #[trigger] allowed(m_post, holder, g, obj, a)
+                && m_post.fragments.contains_key((g, obj))
+            &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
+                    > copy_list_priv_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                        + copy_list_slot_write_refs(pre.workload.copies.map_view()[task]@, bid)
+                ==> {
+                    let sk = ShareKey::CopyTask(task.0, task.1);
+                    &&& h_pre.slots.contains_key(obj)
+                    &&& h_pre.slots[obj].state is Shared
+                    &&& h_pre.slots[obj].state->shares.contains_key(sk)
+                    &&& {
+                        let g = h_pre.slots[obj].state->shares[sk];
+                        &&& m_pre.loans.contains_key(g)
+                        &&& m_pre.loans[g].holder == holder
+                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_post.loans.contains_key(g)
+                        &&& m_post.loans[g] == m_pre.loans[g]
+                        &&& m_post.fragments.contains_key((g, obj))
+                        &&& m_post.fragments[(g, obj)] == m_pre.fragments[(g, obj)]
+                    }
+                })
+        }),
+{
+    reveal(super::machine::spec_step_frame);
+    lemma_live_copy_preserved_step(pre, post, Input::Lost { queue, request }, h_pre, task, bid, k, u)
+}
+
+/// **Exclusive Ownership Transfer Generation Rotation (Collision-Free [`ExclusiveKey`])**:
+/// Whenever a physical unit `obj` transitions from exclusive ownership under `k_pre` to exclusive
+/// ownership under any distinct concrete principal `k_post != k_pre` — even if their 64-bit
+/// `Holder::Backend` encodings coincide (e.g., two `OwnerId`s sharing the same low 32 bits) —
+/// the refinement ends the prior `Access::Whole` loan `g_pre`, allocates a strictly fresher
+/// generation `g_post >= h_pre.next > g_pre`, and leaves `g_pre` permanently dead across all
+/// future reachable ledger states.
+pub(crate) proof fn lemma_exclusive_transfer_rotates_generation(
+    pre: BufferPool,
+    post: BufferPool,
+    input: Input,
+    h_pre: PoolLedger,
+    obj: ObjectId,
+) -> (h_post: PoolLedger)
+    requires
+        <BufferPool as Machine>::spec_step(pre, post, input),
+        pool_track_inv(pre, h_pre),
+        shares_within_whole(post),
+        h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
+        pool_units(pre).contains(obj),
+        pool_units(post).contains(obj),
+        block_is_exclusive(pre, block_of_unit(pre, obj)),
+        block_is_exclusive(post, block_of_unit(post, obj)),
+        exclusive_key(post, block_of_unit(post, obj)) != exclusive_key(pre, block_of_unit(pre, obj)),
+    ensures
+        pool_track_inv(post, h_post),
+        model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
+        ({
+            let m_pre = pool_abstraction(h_pre);
+            let m_post = pool_abstraction(h_post);
+            &&& h_pre.slots.contains_key(obj)
+            &&& h_pre.slots[obj].state is Exclusive
+            &&& h_post.slots.contains_key(obj)
+            &&& h_post.slots[obj].state is Exclusive
+            &&& {
+                let g_pre = h_pre.slots[obj].state->loan;
+                let g_post = h_post.slots[obj].state->loan;
+                &&& g_pre < h_pre.next
+                &&& h_pre.next <= g_post
+                &&& g_pre < g_post
+                &&& m_pre.loans.contains_key(g_pre)
+                &&& !m_post.loans.contains_key(g_pre)
+                &&& !m_post.fragments.contains_key((g_pre, obj))
+                &&& m_post.loans.contains_key(g_post)
+                &&& m_post.fragments.contains_key((g_post, obj))
+                &&& forall|m_future: View| #[trigger] model::reachable(m_post, m_future) ==> {
+                    &&& !m_future.loans.contains_key(g_pre)
+                    &&& !m_future.fragments.contains_key((g_pre, obj))
+                    &&& forall|s2: Step, m2: View|
+                        completes(s2, g_pre) && #[trigger] model::step(m_future, m2, s2) ==>
+                            !model::accepted(m_future, s2) && m2 == m_future
+                }
+            }
+        }),
+{
+    let h_post = lemma_machine_step_refines(pre, post, input, h_pre);
+    lemma_slots_abstraction_inv(h_pre.slots, h_pre.next);
+    lemma_slots_abstraction_inv(h_post.slots, h_post.next);
+    lemma_abstraction_of_facts(h_pre.slots, h_pre.next);
+    lemma_abstraction_of_facts(h_post.slots, h_post.next);
+
+    assert(matches_shape(h_pre.slots[obj], unit_shapes(pre)[obj]));
+    assert(matches_shape(h_post.slots[obj], unit_shapes(post)[obj]));
+    let g_pre = h_pre.slots[obj].state->loan;
+    let g_post = h_post.slots[obj].state->loan;
+    assert(slot_has_loan(h_pre.slots[obj], g_pre));
+    assert(slot_has_loan(h_post.slots[obj], g_post));
+    lemma_loan_owner(h_pre.slots, h_pre.next, obj, g_pre);
+    lemma_loan_owner(h_post.slots, h_post.next, obj, g_post);
+    assert(g_pre < h_pre.next);
+    assert(h_pre.next <= g_post);
+
+    let m_post = pool_abstraction(h_post);
+    assert(!m_post.loans.contains_key(g_pre)) by {
+        if m_post.loans.contains_key(g_pre) {
+            let x = choose|x: ObjectId| #[trigger] h_post.slots.contains_key(x) && slot_has_loan(h_post.slots[x], g_pre);
+            if x != obj {
+                assert(h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g_pre));
+                assert(!slot_has_loan(h_pre.slots[x], g_pre));
+            } else {
+                assert(g_pre == g_post);
+            }
+            assert(false);
+        }
+    };
+    assert(!m_post.fragments.contains_key((g_pre, obj)));
+
+    assert forall|m_future: View| #[trigger] model::reachable(m_post, m_future) implies {
+        &&& !m_future.loans.contains_key(g_pre)
+        &&& !m_future.fragments.contains_key((g_pre, obj))
+        &&& forall|s2: Step, m2: View|
+            completes(s2, g_pre) && #[trigger] model::step(m_future, m2, s2) ==>
+                !model::accepted(m_future, s2) && m2 == m_future
+    } by {
+        model::lemma_reachable(m_post, m_future);
+        assert(g_pre < m_post.next);
+        assert(!m_future.loans.contains_key(g_pre));
+        if m_future.fragments.contains_key((g_pre, obj)) {
+            assert(fragment_valid(m_future, (g_pre, obj)));
+        }
+        assert forall|s2: Step, m2: View|
+            completes(s2, g_pre) && #[trigger] model::step(m_future, m2, s2)
+        implies !model::accepted(m_future, s2) && m2 == m_future by {
+            theorems::theorem_reclamation(m_future, m2, s2);
+        }
+    };
     h_post
 }
 

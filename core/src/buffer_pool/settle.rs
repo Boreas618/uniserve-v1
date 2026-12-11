@@ -348,6 +348,8 @@ impl BufferPool {
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + after_in@.len() + 1,
             after_in@.len() > 0 ==> groups_deferred_weight(final(self).workload.groups.vals_spec())
                 < groups_deferred_weight(old(self).workload.groups.vals_spec()) + after_in@.len() + 1,
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved_except_finish(*old(self), *final(self), work),
     {
         let ghost orig_work = work;
         let mut after = after_in;
@@ -360,6 +362,9 @@ impl BufferPool {
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self.workload.owners == old(self).workload.owners,
                 self.store.blocks@ == old(self).store.blocks@,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.workload.copies == old(self).workload.copies,
                 deferred_item_wf(
                     old(self).workload.owners.vals_spec(),
                     old(self).workload.owners.map_view(),
@@ -393,6 +398,9 @@ impl BufferPool {
                                 self._ghost_commit@ == old(self)._ghost_commit@,
                                 self.workload.owners == old(self).workload.owners,
                                 self.store.blocks@ == old(self).store.blocks@,
+                                self.handoffs.borrows == old(self).handoffs.borrows,
+                                self.paging.placing == old(self).paging.placing,
+                                self.workload.copies == old(self).workload.copies,
                                 deferred_item_wf(
                                     old(self).workload.owners.vals_spec(),
                                     old(self).workload.owners.map_view(),
@@ -649,6 +657,102 @@ impl BufferPool {
                                     }
                                 };
                             };
+                            assert(super::borrows_preserved(*old(self), *self)) by {
+                                assert forall|k: (u64, ClientId, OwnerId)|
+                                    #[trigger] old(self).handoffs.borrows.dom_spec().contains(k)
+                                implies ({
+                                    &&& self.handoffs.borrows.dom_spec().contains(k)
+                                    &&& forall|bid: BlockId|
+                                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                                            &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                                            &&& (bid as int) < old(self).store.blocks@.len()
+                                            &&& (bid as int) < self.store.blocks@.len()
+                                            &&& old(self).store.blocks@[bid as int].is_some()
+                                            &&& self.store.blocks@[bid as int].is_some()
+                                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                                        }
+                                }) by {
+                                    assert forall|bid: BlockId|
+                                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0
+                                    implies ({
+                                        &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                                        &&& (bid as int) < old(self).store.blocks@.len()
+                                        &&& (bid as int) < self.store.blocks@.len()
+                                        &&& old(self).store.blocks@[bid as int].is_some()
+                                        &&& self.store.blocks@[bid as int].is_some()
+                                        &&& self.store.blocks@[bid as int].unwrap().runs@
+                                            == old(self).store.blocks@[bid as int].unwrap().runs@
+                                    }) by {
+                                        super::lemma_borrow_bid_live(*old(self), k, bid);
+                                    };
+                                };
+                            };
+                            assert(super::live_copies_preserved_except_finish(*old(self), *self, orig_work)) by {
+                                assert forall|t: (QueueId, RequestId)|
+                                    #[trigger] super::copy_task_live(*old(self), t)
+                                        && !super::deferred_is_finish_for(orig_work, t)
+                                implies ({
+                                    &&& super::copy_task_live(*self, t)
+                                    &&& super::copy_list_refs_eq(
+                                        old(self).workload.copies.map_view()[t]@,
+                                        self.workload.copies.map_view()[t]@,
+                                    )
+                                    &&& forall|bid: BlockId|
+                                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0 ==> {
+                                            &&& (bid as int) < old(self).store.blocks@.len()
+                                            &&& (bid as int) < self.store.blocks@.len()
+                                            &&& old(self).store.blocks@[bid as int].is_some()
+                                            &&& self.store.blocks@[bid as int].is_some()
+                                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                                        }
+                                }) by {
+                                    assert(!super::deferred_is_finish_for(ins_work, t));
+                                    assert(!super::task_has_deferred_finish(self.workload.groups, t)) by {
+                                        if super::task_has_deferred_finish(self.workload.groups, t) {
+                                            let gi2 = choose|gi2: int|
+                                                0 <= gi2 < self.workload.groups.vals_spec().len()
+                                                    && exists|di2: int|
+                                                        0 <= di2 < (#[trigger] self.workload.groups.vals_spec()[gi2]).deferred@.len()
+                                                            && super::deferred_is_finish_for(
+                                                                (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                                                t,
+                                                            );
+                                            let di2 = choose|di2: int|
+                                                0 <= di2 < self.workload.groups.vals_spec()[gi2].deferred@.len()
+                                                    && super::deferred_is_finish_for(
+                                                        (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                                        t,
+                                                    );
+                                            if gi2 == gidx as int {
+                                                if di2 < at as int {
+                                                    assert(pre_groups[gi2].deferred@[di2] == new_grp.deferred@[di2]);
+                                                } else if di2 == at as int {
+                                                    assert(new_grp.deferred@[di2].1 == ins_work);
+                                                } else {
+                                                    assert(pre_groups[gi2].deferred@[di2 - 1] == new_grp.deferred@[di2]);
+                                                }
+                                            } else {
+                                                assert(pre_groups[gi2] == self.workload.groups.vals_spec()[gi2]);
+                                            }
+                                            assert(super::task_has_deferred_finish(old(self).workload.groups, t));
+                                        }
+                                    };
+                                    assert forall|bid: BlockId|
+                                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0
+                                    implies ({
+                                        &&& (bid as int) < old(self).store.blocks@.len()
+                                        &&& (bid as int) < self.store.blocks@.len()
+                                        &&& old(self).store.blocks@[bid as int].is_some()
+                                        &&& self.store.blocks@[bid as int].is_some()
+                                        &&& self.store.blocks@[bid as int].unwrap().runs@
+                                            == old(self).store.blocks@[bid as int].unwrap().runs@
+                                    }) by {
+                                        super::lemma_copy_bid_live(*old(self), t, bid);
+                                    };
+                                };
+                            };
                         }
                         return;
                     }
@@ -702,7 +806,39 @@ impl BufferPool {
                     assert(keeps_pending_commits(pre_eff, mid_eff));
                     assert(keeps_pending_commits(mid_eff, *self));
                 };
+                super::lemma_borrows_preserved_trans(pre_eff, mid_eff, *self);
+                super::lemma_live_copies_except_finish_trans(pre_eff, mid_eff, *self, cleared);
             }
+        }
+        proof {
+            assert(super::borrows_preserved(*old(self), *self)) by {
+                assert(old(self).handoffs.borrows == pre_eff.handoffs.borrows);
+                assert(old(self).store.blocks@ == pre_eff.store.blocks@);
+            };
+            assert(super::live_copies_preserved_except_finish(*old(self), *self, orig_work)) by {
+                assert forall|t: (QueueId, RequestId)|
+                    #[trigger] super::copy_task_live(*old(self), t)
+                        && !super::deferred_is_finish_for(orig_work, t)
+                implies ({
+                    &&& super::copy_task_live(*self, t)
+                    &&& super::copy_list_refs_eq(
+                        old(self).workload.copies.map_view()[t]@,
+                        self.workload.copies.map_view()[t]@,
+                    )
+                    &&& forall|bid: BlockId|
+                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0 ==> {
+                            &&& (bid as int) < old(self).store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& old(self).store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                        }
+                }) by {
+                    assert(super::copy_task_live(pre_eff, t));
+                    assert(!super::deferred_is_finish_for(cleared, t));
+                };
+            };
         }
     }
 
@@ -737,11 +873,16 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             groups_deferred_weight(final(self).workload.groups.vals_spec())
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + 1,
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let to = match &work {
             Deferred::Replicate { to, .. } => *to,
             _ => {
                 self.drop_deferred(work);
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
                 return;
             }
         };
@@ -872,9 +1013,105 @@ impl BufferPool {
                         }
                     };
                 };
+                assert(super::borrows_preserved(*old(self), *self)) by {
+                    assert forall|k: (u64, ClientId, OwnerId)|
+                        #[trigger] old(self).handoffs.borrows.dom_spec().contains(k)
+                    implies ({
+                        &&& self.handoffs.borrows.dom_spec().contains(k)
+                        &&& forall|bid: BlockId|
+                            bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                                &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                                &&& (bid as int) < old(self).store.blocks@.len()
+                                &&& (bid as int) < self.store.blocks@.len()
+                                &&& old(self).store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].unwrap().runs@
+                                    == old(self).store.blocks@[bid as int].unwrap().runs@
+                            }
+                    }) by {
+                        assert forall|bid: BlockId|
+                            bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0
+                        implies ({
+                            &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                            &&& (bid as int) < old(self).store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& old(self).store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                        }) by {
+                            super::lemma_borrow_bid_live(*old(self), k, bid);
+                        };
+                    };
+                };
+                assert(super::live_copies_preserved(*old(self), *self)) by {
+                    assert forall|t: (QueueId, RequestId)|
+                        #[trigger] super::copy_task_live(*old(self), t)
+                    implies ({
+                        &&& super::copy_task_live(*self, t)
+                        &&& super::copy_list_refs_eq(
+                            old(self).workload.copies.map_view()[t]@,
+                            self.workload.copies.map_view()[t]@,
+                        )
+                        &&& forall|bid: BlockId|
+                            copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0 ==> {
+                                &&& (bid as int) < old(self).store.blocks@.len()
+                                &&& (bid as int) < self.store.blocks@.len()
+                                &&& old(self).store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].unwrap().runs@
+                                    == old(self).store.blocks@[bid as int].unwrap().runs@
+                            }
+                    }) by {
+                        assert(!super::deferred_is_finish_for(ins_work, t));
+                        assert(!super::task_has_deferred_finish(self.workload.groups, t)) by {
+                            if super::task_has_deferred_finish(self.workload.groups, t) {
+                                let gi2 = choose|gi2: int|
+                                    0 <= gi2 < self.workload.groups.vals_spec().len()
+                                        && exists|di2: int|
+                                            0 <= di2 < (#[trigger] self.workload.groups.vals_spec()[gi2]).deferred@.len()
+                                                && super::deferred_is_finish_for(
+                                                    (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                                    t,
+                                                );
+                                let di2 = choose|di2: int|
+                                    0 <= di2 < self.workload.groups.vals_spec()[gi2].deferred@.len()
+                                        && super::deferred_is_finish_for(
+                                            (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                            t,
+                                        );
+                                if gi2 == gidx as int {
+                                    if di2 == 0 {
+                                        assert(new_grp.deferred@[0].1 == ins_work);
+                                    } else {
+                                        assert(pre_groups[gi2].deferred@[di2 - 1] == new_grp.deferred@[di2]);
+                                    }
+                                } else {
+                                    assert(pre_groups[gi2] == self.workload.groups.vals_spec()[gi2]);
+                                }
+                                assert(super::task_has_deferred_finish(old(self).workload.groups, t));
+                            }
+                        };
+                        assert forall|bid: BlockId|
+                            copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0
+                        implies ({
+                            &&& (bid as int) < old(self).store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& old(self).store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == old(self).store.blocks@[bid as int].unwrap().runs@
+                        }) by {
+                            super::lemma_copy_bid_live(*old(self), t, bid);
+                        };
+                    };
+                };
             }
         } else {
             self.drop_deferred(work);
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
         }
     }
 
@@ -1017,10 +1254,23 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         self.settle_loop();
+        let ghost after_loop = *self;
         self.return_due();
+        let ghost after_ret = *self;
+        proof {
+            super::lemma_reclaim_frame_preserves(after_loop, after_ret);
+            super::lemma_borrows_preserved_trans(*old(self), after_loop, after_ret);
+            super::lemma_live_copies_preserved_trans(*old(self), after_loop, after_ret);
+        }
         self.advance_all_follows();
+        proof {
+            super::lemma_borrows_preserved_trans(*old(self), after_ret, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), after_ret, *self);
+        }
     }
 
     fn settle_loop(&mut self)
@@ -1034,10 +1284,15 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let ghost orig_gh = self._ghost_held@;
         let ghost orig_gp = self._ghost_priv@;
         let ghost orig_gc = self._ghost_commit@;
+        proof {
+            super::lemma_preserved_refl(*self);
+        }
         let mut keep_going = true;
         while keep_going
             invariant
@@ -1048,8 +1303,11 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
             decreases groups_deferred_weight(self.workload.groups.vals_spec()), if keep_going { 1int } else { 0int },
         {
+            let ghost iter_start = *self;
             let ghost start_weight = groups_deferred_weight(self.workload.groups.vals_spec());
             let ghost n_groups = self.workload.groups.keys_spec().len();
             proof {
@@ -1109,6 +1367,15 @@ impl BufferPool {
                         self.store.blocks@,
                         (#[trigger] due.view()[k]).1,
                     ),
+                    self.handoffs.borrows == iter_start.handoffs.borrows,
+                    self.store.blocks@ == iter_start.store.blocks@,
+                    self.workload.copies == iter_start.workload.copies,
+                    self.paging.placing == iter_start.paging.placing,
+                    forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
+                        !super::task_has_deferred_finish(self.workload.groups, t),
+                    forall|t: (QueueId, RequestId), k: int|
+                        #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len() ==>
+                            !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t),
                 decreases n_groups - gi,
             {
                 let client = self.workload.groups.key_at(gi).0;
@@ -1138,8 +1405,18 @@ impl BufferPool {
                             self.store.blocks@,
                             (#[trigger] due.view()[k]).1,
                         ),
+                        self.handoffs.borrows == iter_start.handoffs.borrows,
+                        self.store.blocks@ == iter_start.store.blocks@,
+                        self.workload.copies == iter_start.workload.copies,
+                        self.paging.placing == iter_start.paging.placing,
+                        forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
+                            !super::task_has_deferred_finish(self.workload.groups, t),
+                        forall|t: (QueueId, RequestId), k: int|
+                            #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len() ==>
+                                !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t),
                     decreases self.workload.groups.vals_spec()[gi as int].deferred@.len(),
                 {
+                    let ghost pre_pop_groups = self.workload.groups;
                     let ghost pre_groups = self.workload.groups.vals_spec();
                     let ghost pre_def = self.workload.groups.vals_spec()[gi as int].deferred@;
                     let ghost pre_due = due.view();
@@ -1281,9 +1558,113 @@ impl BufferPool {
                         by {
                             lemma_seq_sum_push(pre_due, (client, pop_w), f_due_pair_commit_refs(b));
                         };
+                        assert forall|t: (QueueId, RequestId)|
+                            #[trigger] super::copy_task_live(iter_start, t)
+                        implies !super::task_has_deferred_finish(self.workload.groups, t) by {
+                            if super::task_has_deferred_finish(self.workload.groups, t) {
+                                let gi2 = choose|gi2: int|
+                                    0 <= gi2 < self.workload.groups.vals_spec().len()
+                                        && exists|di2: int|
+                                            0 <= di2 < (#[trigger] self.workload.groups.vals_spec()[gi2]).deferred@.len()
+                                                && super::deferred_is_finish_for(
+                                                    (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                                    t,
+                                                );
+                                let di2 = choose|di2: int|
+                                    0 <= di2 < self.workload.groups.vals_spec()[gi2].deferred@.len()
+                                        && super::deferred_is_finish_for(
+                                            (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                            t,
+                                        );
+                                if gi2 == gi as int {
+                                    assert(pre_pop_groups.vals_spec()[gi2].deferred@[di2 + 1] == new_grp.deferred@[di2]);
+                                } else {
+                                    assert(pre_pop_groups.vals_spec()[gi2] == self.workload.groups.vals_spec()[gi2]);
+                                }
+                                assert(super::task_has_deferred_finish(pre_pop_groups, t));
+                            }
+                        };
+                        assert forall|t: (QueueId, RequestId), k: int|
+                            #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len()
+                        implies !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t) by {
+                            if k < pre_due.len() {
+                                assert(due.view()[k] == pre_due[k]);
+                            } else {
+                                assert(due.view()[k].1 == pop_w);
+                                assert(pre_pop_groups.vals_spec()[gi as int].deferred@[0].1 == pop_w);
+                                assert(!super::task_has_deferred_finish(pre_pop_groups, t));
+                            }
+                        };
                     }
                 }
                 gi = gi + 1;
+            }
+
+            proof {
+                assert(super::borrows_preserved(iter_start, *self)) by {
+                    assert forall|k: (u64, ClientId, OwnerId)|
+                        #[trigger] iter_start.handoffs.borrows.dom_spec().contains(k)
+                    implies ({
+                        &&& self.handoffs.borrows.dom_spec().contains(k)
+                        &&& forall|bid: BlockId|
+                            bid_seq_count(iter_start.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                                &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                                &&& (bid as int) < iter_start.store.blocks@.len()
+                                &&& (bid as int) < self.store.blocks@.len()
+                                &&& iter_start.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].unwrap().runs@
+                                    == iter_start.store.blocks@[bid as int].unwrap().runs@
+                            }
+                    }) by {
+                        assert forall|bid: BlockId|
+                            bid_seq_count(iter_start.handoffs.borrows.map_view()[k]@, bid) > 0
+                        implies ({
+                            &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
+                            &&& (bid as int) < iter_start.store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& iter_start.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == iter_start.store.blocks@[bid as int].unwrap().runs@
+                        }) by {
+                            super::lemma_borrow_bid_live(iter_start, k, bid);
+                        };
+                    };
+                };
+                assert(super::live_copies_preserved(iter_start, *self)) by {
+                    assert forall|t: (QueueId, RequestId)|
+                        #[trigger] super::copy_task_live(iter_start, t)
+                    implies ({
+                        &&& super::copy_task_live(*self, t)
+                        &&& super::copy_list_refs_eq(
+                            iter_start.workload.copies.map_view()[t]@,
+                            self.workload.copies.map_view()[t]@,
+                        )
+                        &&& forall|bid: BlockId|
+                            copy_list_refs(iter_start.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                                &&& (bid as int) < iter_start.store.blocks@.len()
+                                &&& (bid as int) < self.store.blocks@.len()
+                                &&& iter_start.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].is_some()
+                                &&& self.store.blocks@[bid as int].unwrap().runs@
+                                    == iter_start.store.blocks@[bid as int].unwrap().runs@
+                            }
+                    }) by {
+                        assert forall|bid: BlockId|
+                            copy_list_refs(iter_start.workload.copies.map_view()[t]@, bid) > 0
+                        implies ({
+                            &&& (bid as int) < iter_start.store.blocks@.len()
+                            &&& (bid as int) < self.store.blocks@.len()
+                            &&& iter_start.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].is_some()
+                            &&& self.store.blocks@[bid as int].unwrap().runs@
+                                == iter_start.store.blocks@[bid as int].unwrap().runs@
+                        }) by {
+                            super::lemma_copy_bid_live(iter_start, t, bid);
+                        };
+                    };
+                };
             }
 
             let mut progress = false;
@@ -1309,6 +1690,11 @@ impl BufferPool {
                         self.store.blocks@,
                         (#[trigger] due.view()[k]).1,
                     ),
+                    super::borrows_preserved(iter_start, *self),
+                    super::live_copies_preserved(iter_start, *self),
+                    forall|t: (QueueId, RequestId), k: int|
+                        #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len() ==>
+                            !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t),
                 decreases due.view().len(),
             {
                 let ghost pre_due = due.view();
@@ -1361,9 +1747,31 @@ impl BufferPool {
                         Deferred::Release { .. } => Vec::new(),
                     };
                     let ghost before_step = *self;
+                    let ghost step_work = work;
+                    proof {
+                        assert forall|t: (QueueId, RequestId)|
+                            #[trigger] super::copy_task_live(iter_start, t)
+                        implies !super::deferred_is_finish_for(step_work, t) by {
+                            assert(pre_due[0].1 == step_work);
+                        };
+                        assert forall|t: (QueueId, RequestId), k: int|
+                            #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len()
+                        implies !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t) by {
+                            assert(due.view()[k] == pre_due[k + 1]);
+                        };
+                    }
                     if rest.len() > 0 {
                         // The stamp of one group is reached: on to the next.
                         self.defer(client, rest, work);
+                        proof {
+                            super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
+                            super::lemma_live_copies_preserved_step_except_finish(
+                                iter_start,
+                                before_step,
+                                *self,
+                                step_work,
+                            );
+                        }
                         progress = true;
                     } else {
                         match self.effect(work) {
@@ -1375,9 +1783,32 @@ impl BufferPool {
                                         assert(keeps_pending_commits(before_step, mid_step));
                                         assert(keeps_pending_commits(mid_step, *self));
                                     };
+                                    super::lemma_borrows_preserved_trans(before_step, mid_step, *self);
+                                    super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
+                                    super::lemma_live_copies_except_finish_trans(
+                                        before_step,
+                                        mid_step,
+                                        *self,
+                                        step_work,
+                                    );
+                                    super::lemma_live_copies_preserved_step_except_finish(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                        step_work,
+                                    );
                                 }
                             }
                             None => {
+                                proof {
+                                    super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
+                                    super::lemma_live_copies_preserved_step_except_finish(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                        step_work,
+                                    );
+                                }
                                 progress = true;
                             }
                         }
@@ -1406,6 +1837,10 @@ impl BufferPool {
                         };
                     }
                 }
+            }
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), iter_start, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), iter_start, *self);
             }
             keep_going = progress;
         }
@@ -1452,7 +1887,10 @@ impl BufferPool {
                     ),
                 None => true,
             },
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved_except_finish(*old(self), *final(self), work),
     {
+        let ghost orig_work = work;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
         let ghost pre_gc = self._ghost_commit@;
@@ -1464,6 +1902,7 @@ impl BufferPool {
                         self.inv(),
                         keeps_pending_commits(*old(self), *self),
                         keeps_outputs(*old(self), *self),
+                        super::reclaim_frame(*old(self), *self),
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.workload.groups == old(self).workload.groups,
@@ -1505,6 +1944,7 @@ impl BufferPool {
                 }
                 proof {
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
                 }
                 None
             }
@@ -1521,6 +1961,9 @@ impl BufferPool {
             } => {
                 let completion = self.share((queue.0, owner), class, at, block, key, tokens);
                 self.complete(queue, request, completion);
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
                 None
             }
             Deferred::Finish {
@@ -1532,6 +1975,18 @@ impl BufferPool {
             } => {
                 let completion = self.finished(queue, copy, ok);
                 self.complete(queue, request, completion);
+                proof {
+                    assert forall|t: (QueueId, RequestId)|
+                        #[trigger] super::copy_task_live(*old(self), t)
+                            && !super::deferred_is_finish_for(orig_work, t)
+                    implies ({
+                        &&& self.workload.copies.dom_spec().contains(t)
+                        &&& self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+                    }) by {
+                        assert(t != (queue, copy));
+                    };
+                    super::lemma_finished_frame_preserves(*old(self), *self, orig_work);
+                }
                 None
             }
             Deferred::Lend {
@@ -1542,6 +1997,9 @@ impl BufferPool {
                 ..
             } => {
                 self.lent(queue, request, owner, lease);
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
                 None
             }
             Deferred::Replicate {
@@ -1610,6 +2068,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let region = self.store.region(block);
         let found_cache = self.store.cache_find(&key);
@@ -1789,6 +2248,9 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         // Atomically transition `block` from waiting-commit private to device-cached shared
