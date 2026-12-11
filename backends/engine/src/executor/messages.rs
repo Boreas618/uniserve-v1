@@ -40,6 +40,7 @@ use crate::storage::client::ReclaimGpuInfo;
 use crate::storage::pool::info::{CacheTable, SegmentReach};
 use crate::storage::weights::WeightsUpdated;
 use crate::worker::capture::Key;
+use crate::worker::completion::{ColdInstallAck, ColdInstallAction};
 
 /// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to
 /// the scheduler node over the peer link.
@@ -145,21 +146,30 @@ pub(crate) enum MainProcessRequest {
     StageColdInstall { group: GroupId },
     /// Responds with an empty [`MainProcessResponse::Result`] once every serving rank of `group`
     /// in this process has captured, instantiated, and stashed cold bucket `key` for `generation`,
-    /// or with `Error` if capture failed or was cancelled. Runs on a dedicated non-blocking
-    /// cold-readiness responder decoupled from both queued batches and generation [`Self::Ready`].
+    /// with [`MainProcessResponse::Cancelled`] if cancelled or retryable after transient memory
+    /// pressure, or with [`MainProcessResponse::Error`] if capture failed permanently. Driven by
+    /// event-based completion callbacks with zero blocking waiter threads.
     ColdReady {
         group: GroupId,
         generation: u64,
         key: Key,
     },
-    /// Atomically installs (when `install == true`) or discards (when `install == false`) stashed
-    /// cold bucket `key` for `generation` on every serving rank of `group` in this process,
-    /// ordered with batches under the group's lock.
+    /// Phase-1 cross-rank cold-graph staging: validates and stages the pre-instantiated cold graph
+    /// for `(generation, key)` on every serving rank of `group` in this process without activating
+    /// replay yet, replying explicitly with [`MainProcessResponse::ColdInstalled`] carrying either
+    /// [`ColdInstallAck::Installed`] or [`ColdInstallAck::Dropped`].
+    StageCold {
+        group: GroupId,
+        generation: u64,
+        key: Key,
+    },
+    /// Phase-2 cross-rank cold-graph activation or discard for `(generation, key)` on every
+    /// serving rank of `group` in this process, ordered with batches under the group's lock.
     InstallCold {
         group: GroupId,
         generation: u64,
         key: Key,
-        install: bool,
+        action: ColdInstallAction,
     },
     /// Runs one operation of the data plane on the process's ranks. Responds with
     /// [`MainProcessResponse::Operated`], or with [`MainProcessResponse::Error`] when the
@@ -672,6 +682,11 @@ pub(crate) enum ResponseKind {
     LiftReclaim,
     /// Unsolicited cold-capture admission notification relayed from a peer host.
     ColdAdmitted,
+    /// Explicit Phase-1 per-host acknowledgement for [`MainProcessRequest::StageCold`].
+    ColdInstalled,
+    /// Explicit cancellation reply (for example retryable transient memory pressure or superseded
+    /// cold capture) distinct from a permanent [`Self::Error`].
+    Cancelled,
     /// Unsolicited orderly-close notification sent by a peer before dropping its link.
     Closing,
     /// Phase-1 acknowledgement sent by a peer immediately on receiving
@@ -798,6 +813,14 @@ pub(crate) enum MainProcessResponse {
         generation: u64,
         key: Key,
     },
+    /// Explicit Phase-1 staging acknowledgement for [`MainProcessRequest::StageCold`]: reports
+    /// [`ColdInstallAck::Installed`] only when every serving rank of the group on this peer
+    /// staged (or already held) the graph, and [`ColdInstallAck::Dropped`] otherwise.
+    ColdInstalled { ack: ColdInstallAck },
+    /// Explicit non-error cancellation response (preserving [`crate::worker::completion::Status::Cancelled`]
+    /// across hosts so transient OOM retries and update cancellations are not misclassified as
+    /// permanent capture failures).
+    Cancelled { ended: u64 },
     /// Unsolicited orderly-close notification sent by [`crate::executor::upstream::Upstream::close`]
     /// immediately before closing its peer socket during orderly retirement (`StopEpoch` /
     /// `SIGTERM`), distinguishing planned peer teardown from an abrupt `SIGKILL` crash
@@ -832,6 +855,8 @@ impl MainProcessResponse {
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
+            Self::ColdInstalled { .. } => ResponseKind::ColdInstalled,
+            Self::Cancelled { .. } => ResponseKind::Cancelled,
             Self::Closing => ResponseKind::Closing,
             Self::CloseAck => ResponseKind::CloseAck,
             Self::Error { .. } => ResponseKind::Error,
@@ -1327,11 +1352,22 @@ mod link_tests {
                 generation: 2,
                 key: (0, crate::runner::buckets::Bucket::decode(8, true)),
             },
+            MainProcessRequest::StageCold {
+                group: GroupId(2),
+                generation: 2,
+                key: (0, crate::runner::buckets::Bucket::decode(8, true)),
+            },
             MainProcessRequest::InstallCold {
                 group: GroupId(2),
                 generation: 2,
                 key: (0, crate::runner::buckets::Bucket::decode(8, true)),
-                install: true,
+                action: super::ColdInstallAction::Activate,
+            },
+            MainProcessRequest::InstallCold {
+                group: GroupId(2),
+                generation: 2,
+                key: (0, crate::runner::buckets::Bucket::decode(8, true)),
+                action: super::ColdInstallAction::Discard { permanent: false },
             },
             MainProcessRequest::cancel_start("scheduler node rank load failed"),
             MainProcessRequest::cancel_prepare(2, "scheduler node prepare failed"),
@@ -1439,6 +1475,13 @@ mod link_tests {
                 generation: 2,
                 key: (0, crate::runner::buckets::Bucket::decode(8, true)),
             },
+            MainProcessResponse::ColdInstalled {
+                ack: super::ColdInstallAck::Installed,
+            },
+            MainProcessResponse::ColdInstalled {
+                ack: super::ColdInstallAck::Dropped,
+            },
+            MainProcessResponse::Cancelled { ended: 0 },
             MainProcessResponse::Closing,
             MainProcessResponse::CloseAck,
             MainProcessResponse::Error {
@@ -1488,6 +1531,8 @@ mod link_tests {
             ResponseKind::Reclaim,
             ResponseKind::LiftReclaim,
             ResponseKind::ColdAdmitted,
+            ResponseKind::ColdInstalled,
+            ResponseKind::Cancelled,
             ResponseKind::Closing,
             ResponseKind::CloseAck,
             ResponseKind::Error,

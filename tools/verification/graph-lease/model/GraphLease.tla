@@ -80,15 +80,16 @@ VARIABLES
     evictedUnexamined,
     \* 3. Capture coordinator state (`capVars`)
     activeWork,
+    activeCold,
     queuedWork,
     defaultInst,
     stash,
+    coldState,
     bgCancelled,
     retired,
     pendingDrains,
     drained,
     renewPending,
-    coldPausedBelow,
     coldCommittedGen,
     staleInstallViolation,
     renewBlockedViolation,
@@ -124,8 +125,9 @@ VARIABLES
 
 leaseVars == <<mapped, epoch, owned, gstate, names, leases, launched, observed, queue, replays, retargeted>>
 lcVars == <<serving, phase, nextGen, keptGen, role, active, evictedUnexamined>>
-capVars == <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-             renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
+capVars == <<activeWork, activeCold, queuedWork, defaultInst, stash, coldState, bgCancelled, retired,
+             pendingDrains, drained, renewPending, coldCommittedGen, staleInstallViolation,
+             renewBlockedViolation>>
 gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
               drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
               devWinHolder, graphDrvHolder,
@@ -135,6 +137,7 @@ gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
 vars == <<leaseVars, lcVars, capVars, gateVars>>
 
 BucketRoles == {"none", "pending", "held", "switched", "unexamined"}
+ColdStates == {"none", "in_flight", "stashed", "failed"}
 Items == [kind : {"replay", "point"}, g : Graphs]
 WorkerKeys == Runners \X WorkerBuckets
 MaxGateActive == Cardinality(Threads)
@@ -152,16 +155,18 @@ Leased(r) == \E g \in Graphs : r \in leases[g]
 \* Whether a capture-thread generation `g` still holds any lease.
 CapGenLeaseHeld(g) ==
     \/ activeWork = g
+    \/ activeCold = g
     \/ g \in queuedWork
     \/ \E x \in stash : x[1] = g
+    \/ \E x \in CaptureGens \X WorkerKeys : x[1] = g /\ coldState[x] = "stashed"
     \/ \E r \in Runners : defaultInst[r] = g
 
-\* Whether asynchronous cold capture for generation `g` is currently blocked (permanently
-\* superseded below `coldCommittedGen`, retired, or reversibly paused below `coldPausedBelow`).
+\* Whether asynchronous cold capture for generation `g` is permanently blocked (superseded below
+\* `coldCommittedGen` or retired). `Prepare` cancels in-flight cold captures without pausing live
+\* serving generations.
 CapIsColdBlocked(g) ==
     \/ g < coldCommittedGen
     \/ g \in retired
-    \/ (coldPausedBelow # 0 /\ g < coldPausedBelow)
 
 \* Dual-generation lifecycle `computes_at(b, stamp)`.
 LcComputesAt(b, stamp) ==
@@ -301,15 +306,16 @@ TypeOK ==
     /\ evictedUnexamined \in SUBSET (Buckets \X (1..MaxGen))
     \* 3. Capture coordinator
     /\ activeWork \in CaptureGens \cup {0}
+    /\ activeCold \in CaptureGens \cup {0}
     /\ queuedWork \in SUBSET CaptureGens
     /\ defaultInst \in [Runners -> CaptureGens]
     /\ stash \in SUBSET (CaptureGens \X WorkerKeys)
+    /\ coldState \in [(CaptureGens \X WorkerKeys) -> ColdStates]
     /\ bgCancelled \in SUBSET CaptureGens
     /\ retired \in SUBSET CaptureGens
     /\ pendingDrains \in SUBSET CaptureGens
     /\ drained \in SUBSET CaptureGens
     /\ renewPending \in SUBSET (Runners \X CaptureGens)
-    /\ coldPausedBelow \in CaptureGens \cup {0}
     /\ coldCommittedGen \in CaptureGens \cup {0}
     /\ staleInstallViolation \in BOOLEAN
     /\ renewBlockedViolation \in BOOLEAN
@@ -362,15 +368,16 @@ Init ==
     /\ evictedUnexamined = {}
     \* 3. Capture coordinator
     /\ activeWork = 0
+    /\ activeCold = 0
     /\ queuedWork = {}
     /\ defaultInst = [r \in Runners |-> IF CaptureGens = {} THEN 1 ELSE CHOOSE g \in CaptureGens : \A g2 \in CaptureGens : g <= g2]
     /\ stash = {}
+    /\ coldState = [x \in CaptureGens \X WorkerKeys |-> "none"]
     /\ bgCancelled = {}
     /\ retired = {}
     /\ pendingDrains = {}
     /\ drained = {}
     /\ renewPending = {}
-    /\ coldPausedBelow = 0
     /\ coldCommittedGen = 0
     /\ staleInstallViolation = FALSE
     /\ renewBlockedViolation = FALSE
@@ -614,8 +621,9 @@ CapSubmitWork(g) ==
     /\ g \notin bgCancelled /\ g \notin retired /\ g \notin drained
     /\ g \notin queuedWork /\ activeWork # g
     /\ queuedWork' = queuedWork \cup {g}
-    /\ UNCHANGED <<activeWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<activeWork, activeCold, defaultInst, stash, coldState, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapCancelBgOlder(next) ==
@@ -625,8 +633,8 @@ CapCancelBgOlder(next) ==
        IN /\ bgCancelled' = bgCancelled \cup older
           /\ queuedWork' = queuedWork \ older
           /\ stash' = {x \in stash : x[1] \notin older}
-    /\ UNCHANGED <<activeWork, defaultInst, retired, pendingDrains, drained,
-                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<activeWork, activeCold, defaultInst, coldState, retired, pendingDrains, drained,
+                   renewPending, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapCancelAndDrain(g) ==
@@ -637,9 +645,11 @@ CapCancelAndDrain(g) ==
     /\ retired' = retired \cup {g}
     /\ queuedWork' = queuedWork \ {g}
     /\ stash' = {x \in stash : x[1] # g}
+    /\ coldState' = [x \in CaptureGens \X WorkerKeys |->
+                        IF x[1] = g THEN "none" ELSE coldState[x]]
     /\ renewPending' = {p \in renewPending : p[2] # g}
     /\ pendingDrains' = pendingDrains \cup {g}
-    /\ UNCHANGED <<activeWork, defaultInst, drained, coldPausedBelow, coldCommittedGen,
+    /\ UNCHANGED <<activeWork, activeCold, defaultInst, drained, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
@@ -649,8 +659,8 @@ CapEnqueueRenew(r, g) ==
     /\ g \notin retired /\ g \notin drained
     /\ <<r, g>> \notin renewPending
     /\ renewPending' = renewPending \cup {<<r, g>>}
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
-                   pendingDrains, drained, coldPausedBelow, coldCommittedGen,
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, coldState, bgCancelled,
+                   retired, pendingDrains, drained, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
@@ -660,20 +670,21 @@ CapRunRenew(r, g) ==
     /\ <<r, g>> \in renewPending
     /\ renewPending' = renewPending \ {<<r, g>>}
     /\ defaultInst' = [defaultInst EXCEPT ![r] = g]
-    /\ UNCHANGED <<activeWork, queuedWork, stash, bgCancelled, retired, pendingDrains, drained,
-                   coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, stash, coldState, bgCancelled, retired,
+                   pendingDrains, drained, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* Complete a pending `DrainGeneration(g)` once all capture-thread leases of `g` are zero.
-\* Hazard `DrainBeforeWorkDropped`: completes drain even while `activeWork = g`.
+\* Hazard `DrainBeforeWorkDropped`: completes drain even while `activeWork = g` or `activeCold = g`.
 CapCompleteDrain(g) ==
     /\ EnableCapture
     /\ g \in pendingDrains /\ g \in retired
     /\ ~CapGenLeaseHeld(g) \/ "DrainBeforeWorkDropped" \in Hazards
     /\ pendingDrains' = pendingDrains \ {g}
     /\ drained' = drained \cup {g}
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
-                   renewPending, coldPausedBelow, coldCommittedGen,
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, coldState, bgCancelled,
+                   retired, renewPending, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
@@ -687,8 +698,8 @@ CapStartBgWork(g) ==
     /\ activeWork' = g
     /\ queuedWork' = queuedWork \ {g}
     /\ renewBlockedViolation' = (renewBlockedViolation \/ renewPending # {})
-    /\ UNCHANGED <<defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation>>
+    /\ UNCHANGED <<activeCold, defaultInst, stash, coldState, bgCancelled, retired, pendingDrains,
+                   drained, renewPending, coldCommittedGen, staleInstallViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* Advance one background bucket of `activeWork`, stashing it unless cancelled.
@@ -707,16 +718,16 @@ CapFinishBgBucket(k) ==
             ELSE /\ UNCHANGED <<stash, staleInstallViolation>>
        ELSE /\ stash' = stash \cup {<<activeWork, k>>}
             /\ UNCHANGED staleInstallViolation
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, bgCancelled, retired,
-                   pendingDrains, drained, renewPending, coldPausedBelow, coldCommittedGen>>
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, coldState, bgCancelled,
+                   retired, pendingDrains, drained, renewPending, coldCommittedGen>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapFinishActiveWork ==
     /\ EnableCapture
     /\ activeWork # 0
     /\ activeWork' = 0
-    /\ UNCHANGED <<queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, coldPausedBelow, coldCommittedGen,
+    /\ UNCHANGED <<activeCold, queuedWork, defaultInst, stash, coldState, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
@@ -725,38 +736,115 @@ CapTakeForInstall(g, k) ==
     /\ <<g, k>> \in stash
     /\ stash' = stash \ {<<g, k>>}
     /\ staleInstallViolation' = (staleInstallViolation \/ (g \in bgCancelled))
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, bgCancelled, retired,
-                   pendingDrains, drained, renewPending, coldPausedBelow, coldCommittedGen,
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, coldState, bgCancelled,
+                   retired, pendingDrains, drained, renewPending, coldCommittedGen,
                    renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
-\* Reversibly pause asynchronous cold captures below `below` (on `Prepare(below)`).
-CapPauseCold(below) ==
+\* Cancel only currently in-flight and stashed cold captures strictly older than `below` (on
+\* `Prepare(below)`) without pausing new cold captures on the live serving epoch. Deterministic
+\* `"failed"` tombstones on `< below` are preserved.
+CapCancelInFlightCold(below) ==
     /\ EnableCapture
     /\ below \in CaptureGens
-    /\ below > coldPausedBelow
-    /\ coldPausedBelow' = below
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
+    /\ \E x \in CaptureGens \X WorkerKeys : x[1] < below /\ coldState[x] \in {"in_flight", "stashed"}
+    /\ coldState' = [x \in CaptureGens \X WorkerKeys |->
+                        IF x[1] < below /\ coldState[x] \in {"in_flight", "stashed"}
+                        THEN "none"
+                        ELSE coldState[x]]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
                    pendingDrains, drained, renewPending, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
-\* Resume asynchronous cold captures on rollback (`commit = FALSE`) or commit (`commit = TRUE`).
-CapResumeCold(g, commit) ==
+\* Permanently advance `coldCommittedGen` on `Commit(g)`, purging all cold state `< g`.
+\* Hazard `StaleColdStash`: omits purging older stashed cold graphs on commit.
+CapCommitCold(g) ==
     /\ EnableCapture
     /\ g \in CaptureGens
-    /\ commit \in BOOLEAN
-    /\ IF commit
-       THEN /\ (g > coldCommittedGen \/ (coldPausedBelow # 0 /\ coldPausedBelow <= g))
-            /\ coldCommittedGen' = IF g > coldCommittedGen THEN g ELSE coldCommittedGen
-            /\ coldPausedBelow' = IF coldPausedBelow # 0 /\ coldPausedBelow <= g
-                                  THEN 0
-                                  ELSE coldPausedBelow
-       ELSE /\ coldPausedBelow = g
-            /\ coldPausedBelow' = 0
-            /\ UNCHANGED coldCommittedGen
-    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
+    /\ g > coldCommittedGen
+    /\ coldCommittedGen' = g
+    /\ coldState' = IF "StaleColdStash" \in Hazards
+                    THEN coldState
+                    ELSE [x \in CaptureGens \X WorkerKeys |->
+                             IF x[1] < g THEN "none" ELSE coldState[x]]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
                    pendingDrains, drained, renewPending,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Admit a new asynchronous cold capture for `(g, k)`.
+CapTryStartCold(g, k) ==
+    /\ EnableCapture
+    /\ g \in CaptureGens /\ k \in WorkerKeys
+    /\ ~CapIsColdBlocked(g)
+    /\ coldState[<<g, k>>] = "none"
+    /\ <<g, k>> \notin stash
+    /\ coldState' = [coldState EXCEPT ![<<g, k>>] = "in_flight"]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Mark `g` actively executing a cold capture on the capture thread (blocks drain until drop).
+CapBeginActiveCold(g) ==
+    /\ EnableCapture
+    /\ activeCold = 0
+    /\ g \in CaptureGens
+    /\ ~CapIsColdBlocked(g) /\ g \notin drained
+    /\ \E k \in WorkerKeys : coldState[<<g, k>>] = "in_flight"
+    /\ activeCold' = g
+    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, coldState, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Mark active cold capture finished and dropped on the capture thread.
+CapFinishActiveCold ==
+    /\ EnableCapture
+    /\ activeCold # 0
+    /\ activeCold' = 0
+    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, coldState, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Settle an in-flight cold capture (`stashed`, `retryable` OOM without tombstone, deterministic
+\* `failed` tombstone, or `cancelled`).
+CapFinishCold(g, k, outcome) ==
+    /\ EnableCapture
+    /\ g \in CaptureGens /\ k \in WorkerKeys
+    /\ coldState[<<g, k>>] = "in_flight"
+    /\ outcome \in {"stashed", "retryable", "failed", "cancelled"}
+    /\ coldState' = [coldState EXCEPT ![<<g, k>>] =
+                        IF outcome = "stashed" /\ ~CapIsColdBlocked(g) THEN "stashed"
+                        ELSE IF outcome = "failed" /\ ~CapIsColdBlocked(g) THEN "failed"
+                        ELSE "none"]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Worker pops a stashed cold graph for Phase-1 staging or direct installation.
+CapTakeColdForInstall(g, k) ==
+    /\ EnableCapture
+    /\ g \in CaptureGens /\ k \in WorkerKeys
+    /\ coldState[<<g, k>>] = "stashed"
+    /\ coldState' = [coldState EXCEPT ![<<g, k>>] = "none"]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Discard an in-flight or stashed cold capture (tombstoning `"failed"` only when `permanent = TRUE`).
+CapDiscardCold(g, k, permanent) ==
+    /\ EnableCapture
+    /\ g \in CaptureGens /\ k \in WorkerKeys
+    /\ permanent \in BOOLEAN
+    /\ coldState[<<g, k>>] \in {"in_flight", "stashed"}
+    /\ coldState' = [coldState EXCEPT ![<<g, k>>] = IF permanent THEN "failed" ELSE "none"]
+    /\ UNCHANGED <<activeWork, activeCold, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
                    staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
@@ -1427,12 +1515,18 @@ Next ==
     \/ LcSwitch \/ LcCommit \/ LcRollback
     \* Part 3: Capture coordinator
     \/ \E g \in CaptureGens : CapSubmitWork(g) \/ CapCancelBgOlder(g) \/ CapCancelAndDrain(g)
-                              \/ CapCompleteDrain(g) \/ CapStartBgWork(g) \/ CapPauseCold(g)
-    \/ \E g \in CaptureGens, commit \in BOOLEAN : CapResumeCold(g, commit)
+                              \/ CapCompleteDrain(g) \/ CapStartBgWork(g)
+                              \/ CapCancelInFlightCold(g) \/ CapCommitCold(g)
+                              \/ CapBeginActiveCold(g)
     \/ \E r \in Runners, g \in CaptureGens : CapEnqueueRenew(r, g) \/ CapRunRenew(r, g)
     \/ \E k \in WorkerKeys : CapFinishBgBucket(k)
-    \/ CapFinishActiveWork
-    \/ \E g \in CaptureGens, k \in WorkerKeys : CapTakeForInstall(g, k)
+    \/ CapFinishActiveWork \/ CapFinishActiveCold
+    \/ \E g \in CaptureGens, k \in WorkerKeys :
+         CapTakeForInstall(g, k) \/ CapTryStartCold(g, k) \/ CapTakeColdForInstall(g, k)
+    \/ \E g \in CaptureGens, k \in WorkerKeys, outcome \in {"stashed", "retryable", "failed", "cancelled"} :
+         CapFinishCold(g, k, outcome)
+    \/ \E g \in CaptureGens, k \in WorkerKeys, permanent \in BOOLEAN :
+         CapDiscardCold(g, k, permanent)
     \* Part 4: Production gates, GroupHold & five-rank wait protocol
     \/ \E t \in Threads :
          GateBeginWaitDevWin(t) \/ GateEnterDevWin(t) \/ GateExitDevWin(t)
@@ -1480,6 +1574,7 @@ FairSpec ==
     /\ \A g \in Graphs : WF_vars(Drop(g)) /\ WF_vars(Return(g))
     /\ \A r \in Ranges : WF_vars(Release(r))
     /\ WF_vars(CapFinishActiveWork)
+    /\ WF_vars(CapFinishActiveCold)
     /\ \A r \in Runners, g \in CaptureGens : WF_vars(CapRunRenew(r, g))
     /\ \A g \in CaptureGens : WF_vars(CapCompleteDrain(g))
     /\ \A t \in Threads :
@@ -1523,6 +1618,9 @@ NoStaleInstallAfterCancel ==
     /\ ~staleInstallViolation
     /\ \A x \in stash : x[1] \notin bgCancelled
 
+NoStaleColdStash ==
+    \A x \in CaptureGens \X WorkerKeys : coldState[x] = "stashed" => ~CapIsColdBlocked(x[1])
+
 NoUnmapWhileCaptureHoldsLease ==
     \A g \in drained : ~CapGenLeaseHeld(g)
 
@@ -1560,6 +1658,7 @@ Safety ==
     /\ UnexaminedEvictedOnCommit
     /\ PendingEmptyBeforeCommit
     /\ NoStaleInstallAfterCancel
+    /\ NoStaleColdStash
     /\ NoUnmapWhileCaptureHoldsLease
     /\ RenewPreemptsColdCapture
     /\ GateMutualExclusion
@@ -1598,6 +1697,7 @@ NoRetargetWitness == retargeted = {}
 NoUnexaminedCommitWitness == evictedUnexamined = {}
 NoUnexaminedTrialWitness == ~(phase = "trial" /\ \E b \in Buckets : role[b] = "unexamined")
 NoDrainedWitness == drained = {}
+NoColdStashWitness == ~\E x \in CaptureGens \X WorkerKeys : coldState[x] = "stashed"
 NoRenewWitness == ~\E r \in Runners : defaultInst[r] # (IF CaptureGens = {} THEN 1 ELSE CHOOSE g \in CaptureGens : \A g2 \in CaptureGens : g <= g2)
 NoValidNestingWitness == ~\E t \in Threads : tDevWin[t] /\ tPlanDepth[t] > 0 /\ tGraphDrv[t] /\ tDrvDepth[t] > 0
 NoGroupHoldWitness == ~(grpGraphHeld /\ grpGraphMembers # {})

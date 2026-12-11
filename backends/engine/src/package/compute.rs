@@ -28,7 +28,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
     ops::compute::module_message(message, |bytes| {
         hlse::abi::decode(bytes).map_err(|error| error.to_string())
     })
-    .map_err(|error| error.to_string())
+    .map_err(super::host::record_ops_error)
 }
 
 /// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
@@ -80,7 +80,7 @@ pub(crate) fn launch(
             Issue::Launch => ops::compute::launch(module, grid, launched).map(|()| 0),
             Issue::Start => ops::compute::start(module, grid, launched),
         }
-        .map_err(|error| error.to_string())
+        .map_err(super::host::record_ops_error)
     })
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn plan(
     // A plan meets no rank, so it takes a symmetric buffer as readily as the collective launch
     // it precedes does.
     with_arguments(arguments, None, tensor, |launched| {
-        ops::compute::workspace(module, launched).map_err(|error| error.to_string())
+        ops::compute::workspace(module, launched).map_err(super::host::record_ops_error)
     })
 }
 
@@ -120,7 +120,7 @@ fn with_arguments<T>(
     }
     let operands = operands
         .into_iter()
-        .map(|operand| operand.transpose().map_err(|error| error.to_string()))
+        .map(|operand| operand.transpose().map_err(super::host::record_ops_error))
         .collect::<Result<Vec<_>, String>>()?;
     if reach == Some(Reach::Rank)
         && let Some(position) = operands.iter().position(|operand| {

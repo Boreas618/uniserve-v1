@@ -357,7 +357,7 @@ impl Runtime {
         let x = self
             .resolve_tensor(handles, handle)?
             .contiguous()
-            .map_err(|error| format!("broadcast: {error}"))?;
+            .map_err(|error| super::record_tensor_error_ctx("broadcast", error))?;
         let mut received = None;
         self.along(axis, || {
             received = Some(::ops::collective::broadcast(&x, u64::from(root))?);
@@ -786,19 +786,19 @@ impl Runtime {
                 _ => src.to_device(&Device::Cpu),
             }
             .and_then(|copied| copied.to_dtype(element))
-            .map_err(|error| format!("copy to the host: {error}"))?;
+            .map_err(|error| super::record_tensor_error_ctx("copy to the host", error))?;
             return self.bind(handles, to, copied);
         }
 
         let src = match src.device() {
             Device::Cpu => src
                 .to_device(dst.device())
-                .map_err(|error| format!("copy to device: {error}"))?,
+                .map_err(|error| super::record_tensor_error_ctx("copy to device", error))?,
             _ => src,
         };
         let src = src
             .to_dtype(element)
-            .map_err(|error| format!("copy to dtype: {error}"))?;
+            .map_err(|error| super::record_tensor_error_ctx("copy to dtype", error))?;
         run_copy_strided(&src, &dst)
     }
 
@@ -972,8 +972,9 @@ impl Runtime {
             .as_ref()
             .and_then(|step| step.live_tokens(&self.mesh));
 
-        let operand =
-            |tensor: &Tensor| ::ops::operand(tensor).map_err(|error| format!("dispatch: {error}"));
+        let operand = |tensor: &Tensor| {
+            ::ops::operand(tensor).map_err(|error| super::record_ops_error_ctx("dispatch", error))
+        };
         let hidden_rows = hidden
             .dims()
             .first()
@@ -987,14 +988,14 @@ impl Runtime {
             live: live.as_ref().map(operand).transpose()?,
             ..exchange.launch(::ops::moe::exchange::Mode::Dispatch)
         })
-        .map_err(|error| format!("dispatch: {error}"))?;
+        .map_err(|error| super::record_ops_error_ctx("dispatch", error))?;
         self.launched += 1;
 
         let received = exchange.received();
         let view = |tensor: &Tensor| {
             tensor
                 .narrow(0, 0, received)
-                .map_err(|error| format!("dispatch: {error}"))
+                .map_err(|error| super::record_tensor_error_ctx("dispatch", error))
         };
         let lent = [
             (view(&exchange.states)?, Access::Read),
@@ -1016,8 +1017,9 @@ impl Runtime {
         (sums, out): (u32, u32),
     ) -> Result<(), String> {
         let exchange = self.transport_along(axis)?;
-        let operand =
-            |tensor: &Tensor| ::ops::operand(tensor).map_err(|error| format!("combine: {error}"));
+        let operand = |tensor: &Tensor| {
+            ::ops::operand(tensor).map_err(|error| super::record_ops_error_ctx("combine", error))
+        };
 
         let sums = self.resolve_tensor(handles, sums)?;
         if operand(&sums)?.address() != operand(&exchange.combined)?.address() {
@@ -1042,7 +1044,7 @@ impl Runtime {
             out: operand(&out)?,
             ..exchange.launch(::ops::moe::exchange::Mode::Combine)
         })
-        .map_err(|error| format!("combine: {error}"))?;
+        .map_err(|error| super::record_ops_error_ctx("combine", error))?;
         self.launched += 1;
         Ok(())
     }
@@ -1274,9 +1276,12 @@ impl Runtime {
                 ));
             }
             if let Some(device) = device {
-                return tensor
-                    .to_device(device)
-                    .map_err(|error| format!("moving host operand {handle} to device: {error}"));
+                return tensor.to_device(device).map_err(|error| {
+                    super::record_tensor_error_ctx(
+                        &format!("moving host operand {handle} to device"),
+                        error,
+                    )
+                });
             }
         }
         Ok(tensor)
@@ -1311,7 +1316,9 @@ impl Runtime {
         if let Some(error) = failed {
             return Err(error);
         }
-        issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))?;
+        issued.map_err(|error| {
+            super::record_ops_error_ctx(&format!("a collective launch along {axis:?}"), error)
+        })?;
         Ok(issued_value)
     }
 
@@ -1335,7 +1342,10 @@ impl Runtime {
             Ok(())
         })?;
         let found = found.map_err(|error| {
-            format!("reserving symmetric buffer `{name}` along {axis:?}: {error}")
+            super::record_ops_error_ctx(
+                &format!("reserving symmetric buffer `{name}` along {axis:?}"),
+                error,
+            )
         })?;
         let Some((window, (rank, ranks))) = found else {
             return Ok(None);
@@ -1353,7 +1363,9 @@ impl Runtime {
                     .and_then(|lease| ::ops::retained(&lease, bytes, DType::U8, device)),
                 None => ::ops::meta_at(address, bytes, DType::U8),
             };
-            lent.map_err(|error| format!("lending symmetric buffer `{name}`: {error}"))
+            lent.map_err(|error| {
+                super::record_ops_error_ctx(&format!("lending symmetric buffer `{name}`"), error)
+            })
         };
         let tensors = [
             lend(&window.peers_lease, window.unicast, window.bytes)?,
@@ -1382,11 +1394,11 @@ pub(super) fn active_device() -> Option<Device> {
 }
 
 pub(super) fn run_copy_strided(src: &Tensor, dst: &Tensor) -> Result<(), String> {
-    let dst_op = ::ops::operand(dst).map_err(|error| error.to_string())?;
-    let src_op = ::ops::operand(src).map_err(|error| error.to_string())?;
+    let dst_op = ::ops::operand(dst).map_err(super::record_ops_error)?;
+    let src_op = ::ops::operand(src).map_err(super::record_ops_error)?;
     ::ops::call::<::ops::copy_strided::CopyStrided>(::ops::copy_strided::Args {
         source: src_op,
         destination: dst_op,
     })
-    .map_err(|error| format!("copy_strided: {error}"))
+    .map_err(|error| super::record_ops_error_ctx("copy_strided", error))
 }
