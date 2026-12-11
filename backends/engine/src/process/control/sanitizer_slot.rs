@@ -30,12 +30,68 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use platform::driver_gate::{GroupHold, GroupMode};
+use platform::driver_gate::{GroupHold, GroupMember, GroupMode};
 use platform::{CudaEvent, DeviceId, EventFlags, Stream};
 use service::lock;
 
 use crate::error::{Error, Result};
-use crate::process::control::host::RemapGate;
+use crate::process::control::host::{LaunchPermit, RemapGate};
+
+/// The host-shared driver-gate hold of one multi-rank sanitizer step, taken under the borrower's
+/// remap gate first.
+///
+/// Every lock taker orders [`RemapGate`] before `driver_gate`: a remapping store holds its
+/// `RemapPermit` while `Storage::rebind` enters the driver gate, so a step must take its launch
+/// permit before it acquires its `GroupHold`, never the other way round. A multi-rank step takes
+/// one permit for the whole step, which every rank's launch shares through this hold, so no rank
+/// waits on the gate while a sibling rank already launched into a collective that needs it.
+/// A step is admitted only once every serving worker it fences has parked at the slot, so no
+/// worker that the step waits on is itself remapping while the permit is held.
+pub(crate) struct StepHold {
+    /// Declared before `_launch`: the driver gate is released before the launch permit.
+    hold: GroupHold,
+    _launch: Option<LaunchPermit>,
+}
+
+impl StepHold {
+    /// Takes a launch permit of `gate` (none without a borrower gate), then the step's
+    /// host-shared `GroupHold` in `mode`.
+    pub(crate) fn acquire(gate: Option<&Arc<RemapGate>>, mode: GroupMode) -> Self {
+        let launch = gate.map(RemapGate::launch);
+        Self {
+            hold: GroupHold::acquire(mode),
+            _launch: launch,
+        }
+    }
+
+    /// Records the calling rank thread's participation in the step's hold.
+    fn join(&self) -> GroupMember {
+        self.hold.join()
+    }
+}
+
+/// Runs `launch` under the step's shared `hold` when the step has several ranks, or else under a
+/// launch permit of `gate` taken before a single-thread `GroupHold` in `mode`
+/// ([`RemapGate`] → `driver_gate` lock order either way).
+fn launch_under(
+    hold: Option<&StepHold>,
+    gate: Option<&Arc<RemapGate>>,
+    mode: GroupMode,
+    launch: Box<dyn FnOnce() -> Result<()> + Send>,
+) -> Result<()> {
+    match hold {
+        Some(step) => {
+            let _member = step.join();
+            launch()
+        }
+        None => {
+            // Locals drop in reverse: the driver gate leaves before the launch permit.
+            let _launching = gate.map(RemapGate::launch);
+            let _member = GroupHold::enter(mode);
+            launch()
+        }
+    }
+}
 
 /// Pre-staged, ready-to-launch sanitizer GPU step registered for `(device, token)`.
 ///
@@ -68,10 +124,15 @@ impl SanitizerSlotAction {
         }
     }
 
-    /// This action, submitting its launch under a [`LaunchPermit`] of `gate`.
+    /// This action, submitting its launch under a launch permit of `gate`.
     pub(crate) fn guarded_by(mut self, gate: Arc<RemapGate>) -> Self {
         self.gate = Some(gate);
         self
+    }
+
+    /// The remap gate this action's launch submits under, if any.
+    pub(crate) fn remap_gate(&self) -> Option<&Arc<RemapGate>> {
+        self.gate.as_ref()
     }
 
     /// Driver-gate collective mode required by this launch (`GraphSubmit` or `Eager`).
@@ -82,15 +143,8 @@ impl SanitizerSlotAction {
     /// Executes the step directly on the calling sanitizer thread under optional host-shared
     /// `hold` (used for non-overlapping idle GPUs or post-commit mid-switch handoff when no
     /// serving worker remains on this GPU).
-    pub(crate) fn execute_direct_under(self, hold: Option<Arc<GroupHold>>) -> Result<()> {
-        // The launch permit precedes the driver-gate hold ([`RemapGate`] lock order).
-        let _launching = self.gate.as_ref().map(RemapGate::launch);
-        let _member = match &hold {
-            Some(shared) => shared.join(),
-            None => GroupHold::enter(self.mode),
-        };
-        let result = (self.launch)();
-        drop(_member);
+    pub(crate) fn execute_direct_under(self, hold: Option<Arc<StepHold>>) -> Result<()> {
+        let result = launch_under(hold.as_deref(), self.gate.as_ref(), self.mode, self.launch);
         drop(hold);
         result
     }
@@ -104,8 +158,8 @@ pub(crate) enum SlotWaitOutcome {
     Completed(Result<()>),
     /// Handed off to the sanitizer rank thread for direct execution (either a non-overlapping GPU
     /// or an overlapping serving route closed after commit), carrying any host-shared
-    /// [`GroupHold`] so all local ranks join one `driver_gate` hold.
-    RunDirect(SanitizerSlotAction, Option<Arc<GroupHold>>),
+    /// [`StepHold`] so all local ranks join one `driver_gate` hold.
+    RunDirect(SanitizerSlotAction, Option<Arc<StepHold>>),
     /// Aborted during Phase 1 before any rank launched; returns the unlaunched action so the
     /// sanitizer can re-query active serving topology and retry or run directly.
     Aborted(SanitizerSlotAction, String),
@@ -137,7 +191,7 @@ struct SlotEntry {
     action: Option<SanitizerSlotAction>,
     stream: Option<Stream>,
     mode: GroupMode,
-    hold: Option<Arc<GroupHold>>,
+    hold: Option<Arc<StepHold>>,
     /// Distinct live serving route IDs expected to fence `(device, token)` before launch.
     /// Idempotent removal guarantees route close + queue cancel never double-decrement a sibling
     /// co-resident route's expectation.
@@ -203,26 +257,22 @@ fn unique_streams(streams: &[Stream]) -> Vec<&Stream> {
     unique
 }
 
-/// Runs `action.launch` under `hold` (joining the host-shared `GroupHold` when provided or
-/// entering a standalone hold), then unconditionally records `E_post` on `l_stream` strictly
-/// BEFORE returning `(result, post_event)` so callers can enqueue `H_r.wait_event(&E_post)` only
-/// after `cuEventRecord(E_post, L_r)` has completed.
+/// Runs `action.launch` under `hold` (joining the step's host-shared [`StepHold`] when provided, or
+/// taking a launch permit and entering a standalone hold), then unconditionally records `E_post` on
+/// `l_stream` strictly BEFORE returning `(result, post_event)` so callers can enqueue
+/// `H_r.wait_event(&E_post)` only after `cuEventRecord(E_post, L_r)` has completed.
 fn run_launch_and_record_post(
     action: SanitizerSlotAction,
-    hold: Option<Arc<GroupHold>>,
+    hold: Option<Arc<StepHold>>,
 ) -> (Result<()>, Option<Arc<CudaEvent>>) {
     let l_stream = action.stream;
-    let mode = action.mode;
-    // The launch permit precedes the driver-gate hold ([`RemapGate`] lock order).
-    let launching = action.gate.as_ref().map(RemapGate::launch);
-    let _member = match &hold {
-        Some(shared) => shared.join(),
-        None => GroupHold::enter(mode),
-    };
-    let launch_result = (action.launch)();
-    drop(_member);
+    let launch_result = launch_under(
+        hold.as_deref(),
+        action.gate.as_ref(),
+        action.mode,
+        action.launch,
+    );
     drop(hold);
-    drop(launching);
     let Some(l_stream) = l_stream else {
         return (launch_result, None);
     };
@@ -330,14 +380,15 @@ impl SanitizerSlotRegistry {
     }
 
     /// Ensures that if `> 1` unlaunched local sanitizer ranks are registered for `token` on this
-    /// host, at most one host-shared [`GroupHold`] is acquired (strictly outside `self.state`) and
+    /// host, at most one host-shared [`StepHold`] (launch permit, then driver gate) is acquired
+    /// (strictly outside `self.state`) and
     /// attached to every registered entry for `token`.
     ///
     /// Safe to invoke concurrently from `StepSync`, `PreparedSanitizerSlot::proceed`, and peer
     /// `Route::release_sanitizer_slot`: every co-resident serving worker and `RunDirect` sanitizer
     /// rank on this host joins that single shared hold without `driver_gate` Side-B starvation.
     pub(crate) fn ensure_hold_attached(&self, token: u64) {
-        let mode = {
+        let (mode, gate) = {
             let mut state = lock(&self.state);
             loop {
                 match state.token_holds.get(&token) {
@@ -351,14 +402,19 @@ impl SanitizerSlotRegistry {
                     None => {
                         let mut count = 0_usize;
                         let mut mode = GroupMode::GraphSubmit;
+                        // Every local rank of one step submits under the same borrower gate.
+                        let mut gate = None;
                         for (&(_, tok), entry) in &state.entries {
                             if tok == token
                                 && matches!(entry.status, SlotStatus::Registered)
-                                && entry.action.is_some()
+                                && let Some(action) = &entry.action
                             {
                                 count += 1;
                                 if entry.mode == GroupMode::Eager {
                                     mode = GroupMode::Eager;
+                                }
+                                if gate.is_none() {
+                                    gate = action.remap_gate().cloned();
                                 }
                             }
                         }
@@ -366,7 +422,7 @@ impl SanitizerSlotRegistry {
                             return;
                         }
                         state.token_holds.insert(token, TokenHoldState::Acquiring);
-                        break mode;
+                        break (mode, gate);
                     }
                 }
             }
@@ -397,7 +453,7 @@ impl SanitizerSlotRegistry {
             token,
             done: false,
         };
-        let hold = Arc::new(GroupHold::acquire(mode));
+        let hold = Arc::new(StepHold::acquire(gate.as_ref(), mode));
 
         let mut state = lock(&self.state);
         let mut attached = false;

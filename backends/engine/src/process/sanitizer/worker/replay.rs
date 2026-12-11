@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
-use platform::driver_gate::{GroupHold, GroupMode};
+use platform::driver_gate::GroupMode;
 use platform::{DeviceId, PinnedBuffer, Stream};
 use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
@@ -16,7 +16,7 @@ use crate::process::control::host::{
     CancelSignal, current_sanitizer_slots, overlapping_serving_routes,
 };
 use crate::process::control::sanitizer_slot::{
-    SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome, StepHold,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
@@ -66,7 +66,7 @@ struct ClusterOverlapPlan {
 enum HostDispatchOutcome {
     Direct {
         actions: Vec<Option<SanitizerSlotAction>>,
-        hold: Option<Arc<GroupHold>>,
+        hold: Option<Arc<StepHold>>,
     },
     Slot {
         slots: Arc<SanitizerSlotRegistry>,
@@ -85,7 +85,7 @@ struct StepSyncState {
 }
 
 /// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
-/// atomically — directly under one host-shared [`GroupHold`] when cluster-wide serving overlap is
+/// atomically — directly under one host-shared [`StepHold`] when cluster-wide serving overlap is
 /// `<= 1` GPU, or hardware-fenced through overlapping serving workers via `Job::SanitizerSlot`
 /// when overlap is `>= 2` GPUs — and aborting in microseconds when [`CancelSignal`] triggers or
 /// any sibling rank fails.
@@ -174,7 +174,7 @@ impl StepSync {
     }
 
     /// Rendezvous all local sanitizer ranks and dispatches each rank's pre-staged GPU step
-    /// `launch` either directly under one host-shared `GroupHold` (when cluster-wide serving
+    /// `launch` either directly under one host-shared [`StepHold`] (when cluster-wide serving
     /// overlap is `<= 1` GPU) or hardware-fenced through overlapping serving workers via
     /// `Job::SanitizerSlot` (when cluster-wide serving overlap is `>= 2` GPUs).
     pub(super) fn dispatch_step(
@@ -432,8 +432,12 @@ fn dispatch_host_step(
             .map_err(|failure| anyhow!(failure.reason))?;
 
         if plan.token == 0 {
-            let hold =
-                (staged.len() > 1).then(|| Arc::new(GroupHold::acquire(combined_mode(&staged))));
+            // One launch permit for the whole step, then its shared driver-gate hold
+            // ([`StepHold`]): never a permit per rank under an already held gate.
+            let hold = (staged.len() > 1).then(|| {
+                let gate = staged.iter().find_map(|(_, action)| action.remap_gate());
+                Arc::new(StepHold::acquire(gate, combined_mode(&staged)))
+            });
             let actions = staged.into_iter().map(|(_, action)| Some(action)).collect();
             return Ok(HostDispatchOutcome::Direct { actions, hold });
         }
