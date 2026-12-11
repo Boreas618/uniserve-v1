@@ -613,7 +613,10 @@ impl Scheduler {
                 })
                 .collect();
             for id in continuations {
-                if self.chains.is_hashing(id) || self.waiting_on_active_follow(id) {
+                if self.chains.is_hashing(id)
+                    || self.waiting_on_active_follow(id)
+                    || self.awaits_step_pages(id)
+                {
                     continue;
                 }
                 if self.enter(id, None) == Entering::Waits {
@@ -648,6 +651,12 @@ impl Scheduler {
                 idx += 1;
                 continue;
             }
+            // A continuation that waits for its holder's step pages waits for no group slot:
+            // the requests behind it are admitted as the slots allow.
+            if self.awaits_step_pages(id) {
+                idx += 1;
+                continue;
+            }
             if follow_blocked {
                 let is_cont = self
                     .requests
@@ -671,6 +680,15 @@ impl Scheduler {
             .get(&id)
             .and_then(|entry| entry.input.lend.as_ref())
             .is_some_and(|lend| self.has_active_follow_for(lend))
+    }
+
+    /// Whether waiting request `id` is a continuation whose holder's slot row lies past its
+    /// group's step-page-backed slots ([`Scheduler::holder_past_mapped_slots`]).
+    fn awaits_step_pages(&self, id: RequestId) -> bool {
+        self.requests
+            .get(&id)
+            .and_then(|entry| entry.input.lend.as_ref())
+            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
     }
 
     /// Worker-group index of an already-attached follower holder that waiting continuation `id`
@@ -731,6 +749,10 @@ impl Scheduler {
                 continue;
             }
             if blocked.contains(&group) && self.ready_adoptable_holder_home(id) != Some(group) {
+                continue;
+            }
+            // It waits for its holder's step pages, not for the group's slots or room.
+            if self.awaits_step_pages(id) {
                 continue;
             }
             if self.enter(id, Some(group)) == Entering::Waits {
@@ -868,6 +890,17 @@ impl Scheduler {
         if lend
             .as_ref()
             .is_some_and(|lend| self.has_active_follow_for(lend))
+        {
+            return Entering::Waits;
+        }
+        // A holder attached before the group's step-page-backed slots were stated (an epoch
+        // update's pre-copy, which precedes the promotion) may hold a slot row past them. Its
+        // continuation waits here, with its holder, until the engine mapped the row's step
+        // pages and stated them (the `slots` region's next resize): the step that reads that
+        // answer admits it.
+        if lend
+            .as_ref()
+            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
         {
             return Entering::Waits;
         }
@@ -1113,14 +1146,15 @@ impl Scheduler {
         root.finish()
     }
 
-    /// The requests a group holds at once: its pre-mapped step-page slots, bounded by both its
-    /// configured slot capacity and the deployment's running-request limit.
+    /// The requests a group holds at once while it takes another: its step-page-backed slots
+    /// ([`WorkerGroup::open_slots`]), bounded by both its configured slot capacity and the
+    /// deployment's running-request limit.
     pub(in crate::scheduler) fn slots(&self, index: usize) -> u32 {
         let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
         self.groups[index]
             .capacity
             .slots
-            .min(self.groups[index].mapped_slots)
+            .min(self.groups[index].open_slots())
             .min(running)
     }
 

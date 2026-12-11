@@ -1536,6 +1536,9 @@ impl Scheduler {
                     );
                 }
             }
+            // The row is free at the pool: one past the step-page-backed slots leaves the
+            // region before another owner is attached.
+            self.trim_slot_rows();
             if self.handoff.has_waiting_move_slots() {
                 self.flush_waiting_move_slots();
             }
@@ -2266,6 +2269,8 @@ impl Scheduler {
             // back any newly unpinned tail segments, and check whether the drain can now enter
             // its final shrink to zero.
             Completion::Returned { owner } => {
+                // The lent owner's slot row is free at the pool.
+                self.trim_slot_rows();
                 let returned_request = self.lifecycle.draining.as_mut().and_then(|drain| {
                     let req = drain.lent.remove(&owner);
                     if req.is_some() {

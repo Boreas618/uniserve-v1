@@ -1162,15 +1162,16 @@ fn shrunk(host: &str) -> process::Report {
     }
 }
 
-/// A serving engine that gives its device memory back as it drains across layouts reports
-/// each release, and the target engines on its host are sent `Grow` for it; without `shrink`
-/// nothing is relayed.
+/// A draining serving engine reports each release of device memory on its host: the pages it
+/// gives back across layouts, and its request slots' step pages once it runs nothing. The
+/// target engines on that host are sent `Grow` for it, whether the targets have regions of
+/// their own or map the serving engine's.
 #[test]
 fn a_release_of_a_draining_engine_grows_the_targets_on_its_host() {
-    for shrink in [true, false] {
+    for across in [true, false] {
         let mut deployment = Deployment::new(Refusals::default());
         let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
-        if shrink {
+        if across {
             deployment.across_layouts(&mut switch);
         }
         let nodes = deployment.nodes(1);
@@ -1179,13 +1180,43 @@ fn a_release_of_a_draining_engine_grows_the_targets_on_its_host() {
 
         deployment.engines.report(PREVIOUS, shrunk(HOST));
         deployment.run();
-        let expected: &[&str] = if shrink {
-            &["promote", "grow"]
-        } else {
-            &["promote"]
-        };
-        assert_eq!(names(&deployment.engines.received(SPAWNED)), expected);
+        assert_eq!(
+            names(&deployment.engines.received(SPAWNED)),
+            ["promote", "grow"],
+            "across layouts: {across}"
+        );
     }
+}
+
+/// A rollback drains the target, which releases its request slots' step pages once it runs
+/// nothing and reports the release: the previous engines on that host, which serve again, are
+/// sent `Grow` for it at once, before the target is stopped and its storage retired.
+#[test]
+fn a_release_of_a_target_draining_for_a_rollback_grows_the_previous_engines_on_its_host() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    deployment.engines.engine(SPAWNED).withhold();
+    deployment
+        .updater
+        .rollback(decision("the target responds worse"))
+        .expect("an update is on trial");
+    deployment.run();
+    assert_eq!(
+        names(&deployment.engines.received(PREVIOUS)),
+        ["drain", "promote"]
+    );
+
+    deployment.engines.report(SPAWNED, shrunk(HOST));
+    deployment.run();
+    assert_eq!(
+        names(&deployment.engines.received(PREVIOUS)),
+        ["drain", "promote", "grow"]
+    );
+    assert!(
+        deployment.engines.stops().is_empty(),
+        "the target still drains: the release grew the previous engine, not the rollback's end"
+    );
 }
 
 /// A release names the host whose quotas it freed memory in, and the daemon sends `Grow` to the

@@ -633,12 +633,13 @@ fn a_target_lost_while_preparing_abandons_the_update() {
 
 /// A target of the serving engine's layout that states its start opened regions of its own (its
 /// model lays its pages out otherwise, a drafter's window owners added) takes the serving
-/// engine's memory over the switch as a target of another layout does: the serving engine
-/// drains with `shrink`, the target is promoted with `grow` and grows on each release. A target
-/// that states it maps the serving engine's regions shares them, as one of an earlier build,
-/// which states nothing, does.
+/// engine's regions' memory over the switch as a target of another layout does: the serving
+/// engine drains with `shrink` and the target is promoted with `grow`. A target that states it
+/// maps the serving engine's regions shares them, as one of an earlier build, which states
+/// nothing, does. Either target grows on each release the serving engine reports: a draining
+/// engine releases its request slots' step pages whether or not it gives its regions back.
 #[test]
-fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_own() {
+fn a_target_of_the_same_layout_takes_the_regions_memory_only_when_its_regions_are_its_own() {
     for (shares, moves) in [(Some(false), true), (Some(true), false), (None, false)] {
         let mut deployment = Deployment::new(Refusals::default());
         deployment
@@ -669,14 +670,9 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
 
         deployment.engines.report(PREVIOUS, shrunk(HOST));
         deployment.run();
-        let expected: &[&str] = if moves {
-            &["promote", "grow"]
-        } else {
-            &["promote"]
-        };
         assert_eq!(
             names(&deployment.engines.received(SPAWNED)),
-            expected,
+            ["promote", "grow"],
             "{shares:?}"
         );
     }

@@ -211,7 +211,7 @@ pub(in crate::scheduler) enum MoveStage {
     /// request keeps its old owner, home group, and live strays until the lend succeeds.
     Lending,
     /// The old owner is lent and tracked in `exec.detaching`, but the target group has no free
-    /// mapped slot yet (`held >= mapped_slots`), e.g. because its slot region shrank or an active
+    /// open slot yet (`held >= open_slots`), e.g. because its slot region shrank or an active
     /// follower had to be detached while `Request::Lend` was in flight. Keyed under `from` until a
     /// target slot frees (`flush_waiting_move_slots`), the lend lease expires, or the request ends.
     WaitingSlot { began: Instant },
