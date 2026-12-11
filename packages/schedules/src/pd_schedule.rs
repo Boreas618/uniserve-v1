@@ -52,7 +52,8 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 use hlse::stats::stats;
 use hlse::time::{Duration, Instant};
 
-use crate::class::Running;
+use crate::checkpoint::{self, checkpoint_state};
+use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -99,10 +100,8 @@ pub struct LatencySplit {
     prefill: Option<usize>,
     /// When the latencies were last read.
     tuned: Option<Instant>,
-    /// Alternation bit for groups that hold both running decodes and running prompts (such as a
-    /// single-group DP replica draining decodes after `Unified -> 2P2D` or a split flip): `false`
-    /// serves decodes first, `true` serves one `chunk`-bounded prompt turn next.
-    prompts_next: bool,
+    /// Smooth deficit turn tracker for groups holding both running decodes and running prompts.
+    phase_turn: PhaseTurn,
 }
 
 impl LatencySplit {
@@ -135,7 +134,7 @@ impl LatencySplit {
             pinned,
             prefill: None,
             tuned: None,
-            prompts_next: false,
+            phase_turn: PhaseTurn::decode_first(),
         }
     }
 
@@ -188,7 +187,7 @@ impl LatencySplit {
 
     /// The tokens a decoding request verifies this step: its certain token and the drafts worth
     /// verifying, at most `available` in all.
-    fn verified(&self, request: &Request, available: NonZeroU32) -> NonZeroU32 {
+    fn verified(keep: f32, request: &Request, available: NonZeroU32) -> NonZeroU32 {
         let survival = request.output("survival");
         if survival.is_empty() {
             return available;
@@ -196,11 +195,49 @@ impl LatencySplit {
 
         let worth = survival
             .iter()
-            .take_while(|&&probability| probability >= self.targets.keep)
+            .take_while(|&&probability| probability >= keep)
             .count();
         let drafts = u32::try_from(worth).unwrap_or(u32::MAX);
 
         NonZeroU32::MIN.saturating_add(drafts).min(available)
+    }
+}
+
+struct LatencyPhasePolicy<'a> {
+    targets: Targets,
+    budget: &'a Budget,
+    chunk: NonZeroU32,
+    fallback_share: f64,
+}
+
+impl PhasePolicy for LatencyPhasePolicy<'_> {
+    fn cadence(&self, active_decodes: u32) -> Cadence {
+        Cadence::from_latency_targets(
+            self.budget,
+            self.chunk.get(),
+            active_decodes,
+            self.targets.ttft,
+            self.targets.tpot,
+            self.fallback_share,
+        )
+    }
+
+    fn decode_tokens(&self, request: &Request, pending: u32, available: u32) -> u32 {
+        let cap = pending.min(self.chunk.get()).min(available);
+        NonZeroU32::new(cap).map_or(0, |avail| {
+            LatencySplit::verified(self.targets.keep, request, avail).get()
+        })
+    }
+
+    fn transfer_target(
+        &self,
+        step: &Packing<'_>,
+        decoders: Range<usize>,
+        prompt_busy: &[bool],
+    ) -> Option<usize> {
+        decoders
+            .filter(|&g| !prompt_busy[g])
+            .min_by_key(|&g| (step.load(g), g))
     }
 }
 
@@ -234,86 +271,43 @@ fn prefill_group(
     range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
 }
 
-/// Magic header and version tag for [`LatencySplit`] checkpoint snapshots.
+/// Magic tag for [`LatencySplit`] checkpoint snapshots; wire version is derived automatically
+/// from [`LatencySplitCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
 const CHECKPOINT_MAGIC: [u8; 4] = *b"PDSP";
-const CHECKPOINT_VERSION: u8 = 1;
+
+checkpoint_state! {
+    struct LatencySplitCheckpoint {
+        prefill: Option<u64>,
+        tuned_nanos: Option<u64>,
+        phase_turn: PhaseTurn,
+    }
+}
 
 impl hlse::Checkpointable for LatencySplit {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 1 + 8 + 1 + 8 + 1);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        match self.prefill {
-            Some(count) => {
-                out.push(1);
-                out.extend_from_slice(&(count as u64).to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        match self.tuned {
-            Some(at) => {
-                out.push(1);
-                out.extend_from_slice(&at.as_nanos().to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out.push(u8::from(self.prompts_next));
-        out
+        let payload = LatencySplitCheckpoint {
+            prefill: self.prefill.map(|count| count as u64),
+            tuned_nanos: self.tuned.map(Instant::as_nanos),
+            phase_turn: self.phase_turn,
+        };
+        checkpoint::encode(CHECKPOINT_MAGIC, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 8 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = buf.split_at_checked(n)?;
-            *buf = rest;
-            Some(head)
-        }
-        let mut cursor = &state[5..];
-        let Some(&[has_prefill]) = take(&mut cursor, 1) else {
+        let Some(saved) = checkpoint::decode::<LatencySplitCheckpoint>(CHECKPOINT_MAGIC, &state)
+        else {
             return;
         };
-        let prefill = match has_prefill {
-            1 => {
-                let Some(bytes) = take(&mut cursor, 8) else {
-                    return;
-                };
-                let Ok(raw) = bytes.try_into().map(u64::from_le_bytes) else {
-                    return;
-                };
+        let prefill = match saved.prefill {
+            Some(raw) => {
                 let Ok(count) = usize::try_from(raw) else {
                     return;
                 };
                 Some(count)
             }
-            0 => None,
-            _ => return,
+            None => None,
         };
-        let Some(&[has_tuned]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let tuned = match has_tuned {
-            1 => {
-                let Some(bytes) = take(&mut cursor, 8) else {
-                    return;
-                };
-                let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
-                    return;
-                };
-                Some(Instant::from_nanos(nanos))
-            }
-            0 => None,
-            _ => return,
-        };
-        let prompts_next = match take(&mut cursor, 1) {
-            Some(&[0]) => false,
-            Some(&[1]) => true,
-            _ => return,
-        };
-        if !cursor.is_empty() {
-            return;
-        }
+        let tuned = saved.tuned_nanos.map(Instant::from_nanos);
         self.prefill = prefill;
         // When a static split (`pinned`) replaces another split, reset `tuned` so the very next
         // step publishes the updated `PREFILL_GROUPS` gauge immediately instead of waiting up to
@@ -323,7 +317,7 @@ impl hlse::Checkpointable for LatencySplit {
         } else {
             tuned
         };
-        self.prompts_next = prompts_next;
+        self.phase_turn = saved.phase_turn;
     }
 }
 
@@ -349,116 +343,26 @@ impl Schedule for LatencySplit {
             split..count
         };
 
-        // Separate running decodes from running prompts. Pure decode groups run decodes every
-        // step and pure prefill groups run prompts every step; any group holding both phases
-        // (such as a single-group DP replica draining decodes after `Unified -> 2P2D` or a ratio
-        // flip) alternates homogeneous decode and single-chunk prompt turns. This prevents
-        // prompts—whose `emitted_at` stays frozen at `arrived_at` throughout chunked prefill—from
-        // starving running decodes across consecutive chunks, and avoids splitting prompt chunks
-        // across partial post-decode remainders that trigger cold prefill bucket captures.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let running = Running::collect(running, &step);
-
-        let mut group_has_prompts = vec![false; count];
-        let mut group_has_decodes = vec![false; count];
-        let mut decodes: Vec<Running<'s>> = Vec::new();
-        let mut prompts: Vec<Running<'s>> = Vec::new();
-        for item in running {
-            if item.decodes {
-                if decoders.contains(&item.held) {
-                    group_has_decodes[item.held] = true;
-                }
-                decodes.push(item);
-            } else {
-                group_has_prompts[item.held] = true;
-                prompts.push(item);
-            }
-        }
-
-        let any_mixed = (0..count).any(|g| group_has_prompts[g] && group_has_decodes[g]);
-        let run_prompts_on_mixed = if any_mixed && step.room().is_some() {
-            let take_prompts = self.prompts_next;
-            self.prompts_next = !self.prompts_next;
-            take_prompts
+        let fallback_share = if count >= 2 {
+            split as f64 / count as f64
         } else {
-            false
+            self.targets.initial_prefill_share
         };
-
-        // Decodes first, ordered by longest wait since last emitted token so that no running
-        // decode starves when concurrency exceeds the step budget. A decode stays on its decode
-        // group or transfers from a prefill group to the least-loaded decode group.
-        decodes.sort_by_key(Running::decode_order);
-        let mut placed_decode = vec![false; count];
-        for item in decodes {
-            let available = item.pending.min(chunk.get()).min(step.tokens());
-            let Some(available) = NonZeroU32::new(available).filter(|_| step.requests() > 0) else {
-                continue;
-            };
-
-            let index = if decoders.contains(&item.held) {
-                if group_has_prompts[item.held] && run_prompts_on_mixed {
-                    continue;
-                }
-                item.held
-            } else {
-                let Some(index) = decoders
-                    .clone()
-                    .filter(|&g| !(group_has_prompts[g] && run_prompts_on_mixed))
-                    .min_by_key(|&g| (step.load(g), g))
-                else {
-                    continue;
-                };
-                step.transfer(item.held, index);
-                index
-            };
-
-            if step
-                .place(
-                    index,
-                    item.pick,
-                    self.verified(&item.request, available).get(),
-                )
-                .is_some()
-                && item.held == index
-            {
-                placed_decode[index] = true;
-            }
-        }
-
-        // Running prompts continue where they began, in arrival order: pure prefill groups pack up
-        // to the step budget, while mixed groups on their prompt turn bound total prefill tokens
-        // to one configured `chunk` so active decodes experience bounded ITL.
-        prompts.sort_by_key(|item| (item.arrived_at, item.id));
-        let mut mixed_prompt_cap = vec![chunk.get(); count];
-        for item in prompts {
-            if placed_decode[item.held] {
-                continue;
-            }
-            let is_mixed = group_has_decodes[item.held];
-            if is_mixed && !run_prompts_on_mixed {
-                continue;
-            }
-            let group_limit = if is_mixed {
-                mixed_prompt_cap[item.held]
-            } else {
-                u32::MAX
-            };
-            let available = item
-                .pending
-                .min(chunk.get())
-                .min(group_limit)
-                .min(step.tokens());
-            let Some(available) = NonZeroU32::new(available).filter(|_| step.requests() > 0) else {
-                continue;
-            };
-
-            if let Some(placed) = step.place(item.held, item.pick, available.get())
-                && is_mixed
-            {
-                mixed_prompt_cap[item.held] =
-                    mixed_prompt_cap[item.held].saturating_sub(placed.get());
-            }
-        }
+        let policy = LatencyPhasePolicy {
+            targets: self.targets,
+            budget: &budget,
+            chunk,
+            fallback_share,
+        };
+        phase::schedule_running(
+            running,
+            &mut step,
+            decoders.clone(),
+            chunk,
+            &mut self.phase_turn,
+            &policy,
+        );
 
         // New prompts go to a prefill group and waiting continuations (already-generated
         // migrations) go directly to the least-loaded decode group, first come, first served.
@@ -1068,21 +972,115 @@ mod tests {
         let mut sched = LatencySplit::new(TARGETS, None);
         sched.prefill = Some(3);
         sched.tuned = Some(Instant::from_nanos(9_876_543));
-        sched.prompts_next = true;
+        sched.phase_turn = PhaseTurn {
+            scaled_deficit: 360_360_000,
+            start_prefill: false,
+        };
         let snap = sched.save();
 
         let mut restored = LatencySplit::new(TARGETS, None);
         restored.restore(snap);
         assert_eq!(restored.prefill, Some(3));
         assert_eq!(restored.tuned, Some(Instant::from_nanos(9_876_543)));
-        assert!(restored.prompts_next);
+        assert_eq!(restored.phase_turn.scaled_deficit, 360_360_000);
 
         // Switching to a different pinned split resets `tuned` so the new `PREFILL_GROUPS` value
         // is published on the very first step rather than waiting up to `PERIOD`.
         let mut repinned = LatencySplit::new(TARGETS, Some(2));
         repinned.restore(restored.save());
         assert_eq!(repinned.tuned, None);
-        assert!(repinned.prompts_next);
+        assert_eq!(repinned.phase_turn.scaled_deficit, 360_360_000);
+
+        // Legacy v1 layout (`[magic][1u8][...]`) is rejected by the shape-derived fingerprint.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy.push(1);
+        legacy.push(1);
+        legacy.extend_from_slice(&9_u64.to_le_bytes());
+        legacy.push(0);
+        legacy.push(1);
+        let mut fresh = LatencySplit::new(TARGETS, None);
+        fresh.restore(legacy);
+        assert_eq!(fresh.prefill, None);
+        assert_eq!(fresh.phase_turn, PhaseTurn::decode_first());
+    }
+
+    #[test]
+    fn mixed_group_derives_cadence_from_latency_targets_and_never_starves_running_prompt_at_zero_free()
+     {
+        use hlse::schedule::Bucket;
+        use std::borrow::Cow;
+
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 500,
+                pending: 2,
+                generated: 10,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 2,
+                pending: 2048,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+
+        let profiled_budget = Budget {
+            tokens: 512,
+            requests: 64,
+            buckets: vec![
+                Bucket {
+                    function: Cow::Borrowed("decode"),
+                    tokens: 8,
+                    requests: 8,
+                    micros: 10_000,
+                    capacity: 0,
+                    flags: Bucket::PROGRESS,
+                    microbatches: 1,
+                },
+                Bucket {
+                    function: Cow::Borrowed("prefill"),
+                    tokens: 512,
+                    requests: 1,
+                    micros: 120_000,
+                    capacity: 0,
+                    flags: 0,
+                    microbatches: 1,
+                },
+            ],
+        };
+
+        // t_d = 10ms, t_p = 120ms, TPOT = 50ms -> 3 decode turns per 1 prefill turn (not 1:1).
+        let mut schedule = LatencySplit::new(TARGETS, None);
+        for _ in 0..3 {
+            assert_eq!(
+                base.pick(&mut schedule, &[1 << 20], profiled_budget.clone()),
+                [(0, 1, 2)]
+            );
+        }
+
+        // On step 4 prefill is due: even when `free == [0]` (high watermark / full overwrite state
+        // ring), the already-running prompt MUST still place its full chunk so the engine triggers
+        // preemption instead of starving into `Fault::Stalled`, and step 5 resumes decodes.
+        assert_eq!(
+            base.pick(&mut schedule, &[0], profiled_budget.clone()),
+            [(0, 2, 512)]
+        );
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], profiled_budget),
+            [(0, 1, 2)]
+        );
     }
 
     #[test]

@@ -87,11 +87,11 @@ pub fn record<T, E>(
     let table = context.take_launches();
     let launches = table
         .iter()
-        .map(|(operator, key, ..)| (operator.clone(), kernel(key.clone())))
+        .map(|record| (record.operator.clone(), kernel(record.key.clone())))
         .collect();
     let compilations = table
         .iter()
-        .map(|(operator, key, ..)| (operator.clone(), compilation(key)))
+        .map(|record| (record.operator.clone(), compilation(&record.key)))
         .collect();
 
     let recording = Recording {

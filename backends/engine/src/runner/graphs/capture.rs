@@ -223,21 +223,21 @@ impl Executable {
 /// When the generation holds no kernel for a launch of the table.
 pub(crate) fn kernels_of(
     generation: &Generation,
-    table: &[(std::borrow::Cow<'static, str>, String, String)],
+    table: &[ops::LaunchRecord],
 ) -> Result<Vec<Arc<Image>>> {
     let mut held: Vec<Arc<Image>> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
 
-    for (operator, key, _) in table {
-        if !generation.contains(key) {
+    for record in table {
+        if !generation.contains(&record.key) {
             return Err(ops::Error::MissingKernel {
-                operator: operator.clone(),
-                key: key.clone(),
+                operator: record.operator.clone(),
+                key: record.key.clone(),
                 generation: generation.number(),
             }
             .into());
         }
-        for image in generation.images(key) {
+        for image in generation.images(&record.key) {
             if seen.insert(Arc::as_ptr(&image) as usize) {
                 held.push(image);
             }

@@ -1,6 +1,5 @@
 //! Graph state, generation transitions, axis configuration, and profile helpers for [`Graphs`].
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use hlse_core::graph_lease::{
 use ops::allocator::ALIGNMENT;
 use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
-use ops::{Context, Generation, Group};
+use ops::{Context, Generation, Group, LaunchRecord};
 use platform::private::{self, PrivateAllocation};
 use platform::{CudaEvent, DeviceId, Lease, Stream};
 use proto::report::KernelLaunch;
@@ -21,7 +20,7 @@ use tensor::{DType, Device, Tensor};
 use super::capture::Executable;
 use super::input_buffer::InputBuffer;
 use super::load::Counters;
-use super::{Axes, Bucket, Copies, Costs, FirstUses, Graphs, Recorded, Table};
+use super::{Axes, Bucket, Copies, Costs, FirstUses, Graphs};
 use crate::error::{Error, Result};
 
 /// Module images a retarget replaces, each with the image that replaces it.
@@ -291,13 +290,15 @@ impl ExecutionCounts {
     ) {
         for ((bucket, generation), forwards) in self.pending.drain() {
             let table = match generation {
-                Some(generation) => graphs.get(&(bucket, generation)).map(|graph| &graph.table),
+                Some(generation) => graphs
+                    .get(&(bucket, generation))
+                    .map(|graph| graph.table.as_slice()),
                 None => profiles.table(&bucket),
             };
-            for (operator, key, _) in table.into_iter().flatten() {
+            for record in table.into_iter().flatten() {
                 let launch = KernelLaunch {
-                    operator: operator.as_ref().to_owned(),
-                    kernel: key.clone(),
+                    operator: record.operator.as_ref().to_owned(),
+                    kernel: record.key.clone(),
                 };
                 *self.kernels.entry(launch).or_default() += forwards;
             }
@@ -485,7 +486,7 @@ impl Prepared {
 /// capture the same graph.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launches {
-    pub(crate) table: Table,
+    pub(crate) table: Vec<LaunchRecord>,
     pub(crate) prints: Vec<u64>,
     pub(crate) copies: Copies,
 }
@@ -493,7 +494,7 @@ pub struct Launches {
 /// One bucket's captured forward, as a capture made it.
 pub struct Graph {
     /// The launches of the forward.
-    pub(super) table: Table,
+    pub(super) table: Vec<LaunchRecord>,
     /// The fingerprint of each entry of `table`, as the capture recorded it over the runner's
     /// region ([`Graphs::capture`]): what a later generation's forward of the bucket, a meta
     /// forward over the same region, is compared with ([`needs_generation_capture`]).
@@ -564,7 +565,7 @@ impl PendingInstantiation {
 /// handles), then executed on the background capture thread pool so cloning and patching CUDA
 /// graph templates never stalls serving decode steps.
 pub(crate) struct RetargetPlan {
-    table: Table,
+    table: Vec<LaunchRecord>,
     prints: Vec<u64>,
     copies: Copies,
     outputs: Vec<Tensor>,
@@ -668,11 +669,12 @@ impl Graph {
         device: Option<platform::DeviceId>,
         pre_instantiate: bool,
     ) -> Result<RetargetPlan> {
-        let table: Table = self
+        let table: Vec<LaunchRecord> = self
             .table
             .iter()
-            .map(|(operator, entry, path)| {
-                let entry = entry
+            .map(|record| {
+                let key = record
+                    .key
                     .split(' ')
                     .map(|word| {
                         builder::Key::parse(word)
@@ -682,7 +684,7 @@ impl Graph {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                (operator.clone(), entry, path.clone())
+                LaunchRecord::new(record.operator.clone(), key, record.path.clone())
             })
             .collect();
         let templates = match &self.executable {
@@ -723,8 +725,8 @@ fn retargeted_pairs(
     replaced: &BTreeMap<builder::Key, builder::Key>,
 ) -> Result<Option<ImagePairs>> {
     let mut pairs: ImagePairs = Vec::new();
-    for (_, entry, _) in &graph.table {
-        for word in entry.split(' ').skip(2) {
+    for record in &graph.table {
+        for word in record.key.split(' ').skip(2) {
             let Some((key, next_key)) = builder::Key::parse(word)
                 .ok()
                 .and_then(|key| replaced.get(&key).map(|next_key| (key, next_key)))
@@ -895,6 +897,16 @@ impl Graphs {
     /// and the memories of the device's rank launch their own work from it.
     pub fn kernels(&self) -> Arc<Generation> {
         Arc::clone(&self.state.borrow().serving)
+    }
+
+    /// The kernel generation `number` currently held by these graphs (serving, preparing, or
+    /// kept during a trial), if any.
+    pub(crate) fn generation_kernels(&self, number: u64) -> Option<Arc<Generation>> {
+        let state = self.state.borrow();
+        if state.serving.number() == number {
+            return Some(Arc::clone(&state.serving));
+        }
+        state.generations.get(&number).cloned()
     }
 
     /// Installs `graph` as [`Graphs::install`] does, to be instantiated at its first replay: a
@@ -1377,7 +1389,7 @@ impl Graphs {
         // Keep `state.profiles` synchronized with every graph committed by this generation so
         // `Graphs::keys()` and subsequent kernel-source updates (including reverts) resolve
         // replaced module keys against the active serving graphs rather than startup profiles.
-        let committed_tables: Vec<(Bucket, Table)> = state
+        let committed_tables: Vec<(Bucket, Vec<LaunchRecord>)> = state
             .graphs
             .iter()
             .filter(|((_, generation), _)| *generation == number)
@@ -1407,9 +1419,10 @@ impl Graphs {
             if committed_buckets.contains(bucket) {
                 return true;
             }
-            table.iter().all(|(_, key, _)| {
-                let launched = has_device || kept_kernels.iter().any(|kept| kept.contains(key));
-                !launched || committed_gen.contains(key)
+            table.iter().all(|record| {
+                let launched =
+                    has_device || kept_kernels.iter().any(|kept| kept.contains(&record.key));
+                !launched || committed_gen.contains(&record.key)
             })
         });
 
@@ -1776,16 +1789,16 @@ impl Graphs {
         state.computes_at(bucket, state.stamp)
     }
 
-    /// The kernels the profiled buckets launch, as `(operator, key)`: what the engine resolves
-    /// for a generation these graphs serve.
-    pub fn keys(&self) -> BTreeSet<(Cow<'static, str>, String)> {
+    /// The kernels the profiled buckets launch, deduplicated by `(operator, key)`: what the
+    /// engine resolves for a generation these graphs serve.
+    pub fn keys(&self) -> BTreeSet<LaunchRecord> {
         let state = self.state.borrow();
 
         state
             .profiles
             .tables()
             .flatten()
-            .map(|(operator, key, _)| (operator.clone(), key.clone()))
+            .map(LaunchRecord::key_only)
             .collect()
     }
 
@@ -1830,15 +1843,12 @@ impl Graphs {
 
     /// The launch table of `bucket`: its serving graph's when it is captured, otherwise its
     /// profile run's; `None` for a bucket neither captured nor profiled.
-    pub fn launch_table(
-        &self,
-        bucket: &Bucket,
-    ) -> Option<Vec<(Cow<'static, str>, String, String)>> {
+    pub fn launch_table(&self, bucket: &Bucket) -> Option<Vec<LaunchRecord>> {
         let state = self.state.borrow();
 
         match state.served(bucket) {
             Some((_, graph)) => Some(graph.table.clone()),
-            None => state.profiles.table(bucket).cloned(),
+            None => state.profiles.table(bucket).map(<[LaunchRecord]>::to_vec),
         }
     }
 
@@ -1899,17 +1909,20 @@ impl Graphs {
         })?;
         let key = (bucket.clone(), generation);
 
-        // Validate graph/executable presence and extract step/alignment metadata before releasing
-        // `self.state`, so neither lazy instantiation nor the collective launch barrier ever holds
-        // a `RefCell` borrow across blocking driver or peer waits.
-        let (needs_refresh, step, align) = self.replay_meta(&key)?;
-        if needs_refresh {
+        // Validate graph/executable presence and complete all fallible host preparation (lazy
+        // executable refresh, backend lookup, copy batch validation/slicing, and region/arena
+        // lease acquisition) BEFORE consuming `(step, align_step)` and entering the collective
+        // launch barrier, so any local error preserves `align_step` for `abort_pending_launch`
+        // and wakes sibling ranks instead of stranding them in NCCL while leaving zero stale H2D
+        // writes on `cuda.stream`.
+        if self.replay_needs_refresh(&key)? {
             self.refresh_for_replay(cuda.stream.device(), &key)?;
         }
-
-        // Resolve the backend and enter the collective launch barrier BEFORE issuing H2D input
-        // copies onto `cuda.stream`, so a peer abort leaves zero stale writes on the stream.
         let backend = backend(&cuda.stream)?;
+        let copy_batch = self.prepare_graph_copies(slot, &key, copy_bytes)?;
+        let held = self.launch_leases(cuda)?;
+
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()
@@ -1924,7 +1937,8 @@ impl Graphs {
             cuda,
             &*backend,
             key,
-            (slot, copy_bytes, step),
+            (slot, step),
+            (held, copy_batch),
             launch_permit,
         )
     }
@@ -1960,16 +1974,21 @@ impl Graphs {
         {
             self.refresh_for_replay(cuda.stream.device(), key)?;
         }
-        let backend_dev = if replay_key.is_some() {
-            Some(backend(&cuda.stream)?)
+        // Complete all fallible preparation for BOTH graph replay and eager fallback BEFORE
+        // entering `enter_consensus`, because consensus can downgrade `GraphLaunch -> Eager` and
+        // any post-rendezvous error would strand peer ranks inside NCCL.
+        let (backend_dev, mut graph_copies) = if let Some(key) = &replay_key {
+            let dev = backend(&cuda.stream)?;
+            let copies = self.prepare_graph_copies(slot, key, copy_bytes)?;
+            (Some(dev), Some(copies))
         } else {
-            None
+            (None, None)
         };
+        let eager_copies = self.prepare_eager_copies(slot, copy_bytes)?;
+        self.lend_values(&cuda.launching, slot)?;
+        let held = self.launch_leases(cuda)?;
 
-        let (step, align) = {
-            let mut state = self.state.borrow_mut();
-            (state.step.take(), state.align_step.take())
-        };
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()
@@ -1990,6 +2009,7 @@ impl Graphs {
 
         match resolved {
             StepExecution::GraphLaunch => {
+                drop(eager_copies);
                 let key = replay_key.take().ok_or_else(|| {
                     Error::Invariant(format!(
                         "collective launch barrier resolved GraphLaunch for uncaptured bucket \
@@ -1999,27 +2019,69 @@ impl Graphs {
                 let backend_dev = backend_dev.ok_or_else(|| {
                     Error::Invariant("missing CUDA backend device for graph replay".into())
                 })?;
+                let copy_batch = graph_copies.take().ok_or_else(|| {
+                    Error::Invariant("missing prepared input copies for graph replay".into())
+                })?;
                 self.launch_prepared(
                     cuda,
                     &*backend_dev,
                     key,
-                    (slot, copy_bytes, step),
+                    (slot, step),
+                    (held, copy_batch),
                     launch_permit,
                 )
             }
-            StepExecution::Eager => self.launch_eager_prepared(
-                cuda,
-                runner,
-                bucket,
-                (slot, copy_bytes, step),
-                launch_permit,
-            ),
+            StepExecution::Eager => {
+                drop(graph_copies);
+                self.launch_eager_prepared(
+                    cuda,
+                    runner,
+                    bucket,
+                    (slot, step),
+                    (held, eager_copies),
+                    launch_permit,
+                )
+            }
         }
+    }
+
+    /// Validates and builds the H2D copy batch for replaying `key` from `slot` without issuing
+    /// stream work, so all copy/lease errors surface before the collective launch barrier.
+    pub(super) fn prepare_graph_copies(
+        &self,
+        slot: usize,
+        key: &(Bucket, u64),
+        copy_bytes: u64,
+    ) -> Result<platform::CopyBatch> {
+        let state = self.state.borrow();
+        let graph = state.graphs.get(key).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {} has no graph of generation {} to replay",
+                key.0, key.1
+            ))
+        })?;
+        let buffer = state
+            .buffer
+            .as_ref()
+            .ok_or(Error::State("the graph holds no executable to replay"))?;
+        buffer.prepare_copies(slot, self.inputs_at().as_ref(), copy_bytes, &graph.copies)
+    }
+
+    /// Validates and builds the column H2D copy batch for eager execution from `slot` without
+    /// issuing stream work, so all copy/lease errors surface before the collective launch barrier.
+    pub(super) fn prepare_eager_copies(
+        &self,
+        slot: usize,
+        copy_bytes: u64,
+    ) -> Result<platform::CopyBatch> {
+        self.with_buffer(|buffer| {
+            buffer.prepare_copies(slot, self.inputs_at().as_ref(), copy_bytes, &[])
+        })
     }
 
     /// Checks whether `key`'s installed graph executable needs instantiation or renewal without
     /// consuming step/alignment state.
-    fn replay_needs_refresh(&self, key: &(Bucket, u64)) -> Result<bool> {
+    pub(super) fn replay_needs_refresh(&self, key: &(Bucket, u64)) -> Result<bool> {
         let state = self.state.borrow();
         let graph = state.graphs.get(key).ok_or_else(|| {
             Error::Invariant(format!(
@@ -2033,24 +2095,11 @@ impl Graphs {
         Ok(executable.needs_refresh())
     }
 
-    /// Extracts `(needs_refresh, step, align_step)` for `key` while verifying the graph and input
-    /// buffer are present, then immediately releases the `self.state` borrow.
-    fn replay_meta(&self, key: &(Bucket, u64)) -> Result<(bool, Option<u64>, Option<u64>)> {
+    /// Consumes `(step, align_step)` right before entering the collective launch barrier, after
+    /// every fallible pre-barrier preparation step has succeeded.
+    pub(super) fn take_launch_meta(&self) -> (Option<u64>, Option<u64>) {
         let mut state = self.state.borrow_mut();
-        let graph = state.graphs.get(key).ok_or_else(|| {
-            Error::Invariant(format!(
-                "bucket {} has no graph of generation {} to replay",
-                key.0, key.1
-            ))
-        })?;
-        let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some()) else {
-            return Err(Error::State("the graph holds no executable to replay"));
-        };
-        Ok((
-            executable.needs_refresh(),
-            state.step.take(),
-            state.align_step.take(),
-        ))
+        (state.step.take(), state.align_step.take())
     }
 
     /// Instantiates or renews `key`'s executable BEFORE entering the collective launch barrier;
@@ -2078,7 +2127,8 @@ impl Graphs {
         cuda: &Cuda,
         backend: &dyn tensor::backend::BackendDevice,
         key: (Bucket, u64),
-        (slot, copy_bytes, step): (usize, u64, Option<u64>),
+        (slot, step): (usize, Option<u64>),
+        (mut held, copy_batch): (platform::Event<platform::Recording>, platform::CopyBatch),
         launch_permit: Option<super::barrier::LaunchPermit>,
     ) -> Result<Vec<Tensor>> {
         let mut state = self.state.borrow_mut();
@@ -2104,14 +2154,7 @@ impl Graphs {
         };
 
         // The copies and the launch return their leases behind one point, after the launch.
-        let mut held = self.launch_leases(cuda)?;
-        held.join(buffer.issue(
-            slot,
-            &cuda.stream,
-            self.inputs_at().as_ref(),
-            copy_bytes,
-            &graph.copies,
-        )?)?;
+        held.join(copy_batch.submit(&cuda.stream)?)?;
         buffer.release(slot, &cuda.stream)?;
 
         // The backend launches the recording on the stream of the context installed here.
@@ -2201,17 +2244,12 @@ impl Graphs {
 /// Whether two launch tables hold the same launches: the same operators with the same keys in
 /// the same order, breaks included. Module paths are not compared: they name where a launch
 /// was issued, not what it launches.
-pub(super) fn same_launches(
-    left: &[(std::borrow::Cow<'static, str>, String, String)],
-    right: &Table,
-) -> bool {
+pub(super) fn same_launches(left: &[LaunchRecord], right: &[LaunchRecord]) -> bool {
     left.len() == right.len()
         && left
             .iter()
             .zip(right)
-            .all(|((operator, key, _), (other, other_key, _))| {
-                operator == other && key == other_key
-            })
+            .all(|(left, right)| left.operator == right.operator && left.key == right.key)
 }
 
 /// Whether `next` launches the call under `key` with another kernel than `serving`.
@@ -2226,11 +2264,11 @@ fn kernel_changed(key: &str, serving: &Generation, next: &Generation) -> bool {
 
 /// The launches of `table` whose kernel is another in `next` than in `serving`, as indices
 /// into the table's launches in launch order.
-fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> Vec<usize> {
+fn changed_launches(table: &[LaunchRecord], serving: &Generation, next: &Generation) -> Vec<usize> {
     table
         .iter()
         .enumerate()
-        .filter(|(_, (_, key, _))| kernel_changed(key, serving, next))
+        .filter(|(_, record)| kernel_changed(&record.key, serving, next))
         .map(|(index, _)| index)
         .collect()
 }
@@ -2265,13 +2303,13 @@ pub(super) fn needs_generation_capture(
 /// [`super::FirstUses`]), each once, in launch order: what a planning walk of the bucket plans
 /// first, before it is captured. A cubin has no first use a capture cannot record.
 pub(super) fn first_uses(
-    profiled: &Table,
+    profiled: &[LaunchRecord],
     next: &Generation,
     used: &super::FirstUses,
 ) -> Vec<Arc<ops::Image>> {
     let mut first: Vec<Arc<ops::Image>> = Vec::new();
-    for (_, key, _) in profiled {
-        for kernel in next.images(key) {
+    for record in profiled {
+        for kernel in next.images(&record.key) {
             let address = Arc::as_ptr(&kernel) as usize;
             let ran = used
                 .get(&address)
@@ -2525,15 +2563,15 @@ pub(crate) fn input_bound(copies: &[ops::InputCopy]) -> u64 {
 /// The launch table of the forward `recorded` states, the fingerprint of each entry, and the
 /// most one of its launches carves from a shadow region when it is compared: its outputs and the
 /// operands it writes in place. A graph break carves nothing.
-pub(super) fn shadowed(recorded: Recorded) -> (Table, Vec<u64>, u64) {
+pub(super) fn shadowed(recorded: Vec<LaunchRecord>) -> (Vec<LaunchRecord>, Vec<u64>, u64) {
     let mut most = 0;
     let mut table = Vec::with_capacity(recorded.len());
     let mut prints = Vec::with_capacity(recorded.len());
 
-    for (operator, key, path, bytes, print) in recorded {
-        most = most.max(bytes);
-        table.push((operator, key, path));
-        prints.push(print);
+    for record in recorded {
+        most = most.max(record.shadow_bytes);
+        prints.push(record.fingerprint);
+        table.push(LaunchRecord::new(record.operator, record.key, record.path));
     }
     (table, prints, most)
 }

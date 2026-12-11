@@ -211,7 +211,7 @@ impl MediaRunner {
         partitionings: &BTreeMap<String, Partitioning>,
         records: &[(Arc<Media>, bool)],
     ) -> Result<(
-        crate::modules::kernels::Keys,
+        std::collections::BTreeSet<ops::LaunchRecord>,
         Measured,
         Vec<ops::collective::DeferredSymmetric>,
     )> {

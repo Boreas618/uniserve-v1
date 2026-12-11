@@ -443,14 +443,11 @@ fn kernels(device: DeviceId) -> Kernels {
 
 /// The modules a recorded launch table's calls reached, compiled and loaded on `device`: the
 /// generation a capture of the recorded forward launches from.
-fn installed(
-    device: DeviceId,
-    table: &[(std::borrow::Cow<'static, str>, String, String)],
-) -> ops::Generation {
+fn installed(device: DeviceId, table: &[ops::LaunchRecord]) -> ops::Generation {
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
-        .flat_map(|(_, entry, _)| crate::modules::kernels::launch_entry_keys(entry))
+        .flat_map(|record| crate::modules::kernels::launch_entry_keys(&record.key))
         .map(|word| builder::Key::parse(word).unwrap())
         .collect();
     let requests: Vec<builder::Request> = keys
@@ -524,11 +521,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
         )
         .unwrap();
     }
-    let table: Vec<(std::borrow::Cow<'static, str>, String, String)> = meta
-        .take_launches()
-        .into_iter()
-        .map(|(operator, key, path, ..)| (operator, key, path))
-        .collect();
+    let table = meta.take_launches();
     let generation = Arc::new(installed(device, &table));
 
     // A forward run once carries no stamp, and a generation that places none neither.

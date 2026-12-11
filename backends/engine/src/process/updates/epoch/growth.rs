@@ -30,6 +30,10 @@ pub(crate) const MAX_GROW_ROUND: u32 = 16;
 /// newly parked `free_slots` handles back into their owning subregion (so `Grow` never hoards
 /// thousands of unmapped zombie segments in `free_slots`), grants segmented regions, and resizes
 /// schedulers. Returns `(created, reached)`.
+///
+/// All region growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
+/// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
+/// state machine so rounds yield between `Lane::Serial` operations and never interleave.
 pub(crate) fn grow_round(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -51,54 +55,6 @@ pub(crate) fn grow_round(
     let step_mapped = binding.grow_step_pages()? as usize;
     let reached = grow_regions(schedulers, head, binding)?;
     Ok((created + step_mapped, reached))
-}
-
-/// Grows the engine's regions into the memory its GPUs' quotas hold now (`Promote { grow }`,
-/// `ResizeCache { Grow }`): the ranks of each region of the KV planes create as many of the
-/// segments they gave back as their quotas and devices have room for, the head grants them, and
-/// every scheduler resizes its regions to the units the session states of them ([`grow_regions`]),
-/// which each reaches as far as its space's free ranges go. Returns each region's number with the
-/// units it reached.
-///
-/// The regions grow in rounds, each creating at most twice the segments per region of the round
-/// before, from one, and resizing the schedulers' regions after it, until a round creates none.
-/// The driver creates a segment's parts one at a time (one allocation per column of each plane,
-/// some 6,000 for a 64-segment region of a data-parallel rank of a 48-layer model, which take
-/// seconds), and the ranks of one process create no faster at once than one after another, so a
-/// grow that created each region whole before resizing any left every region without units
-/// until the last was created: a promotion of an engine whose drain gave all its memory back, a
-/// rollback's, admitted nothing for as long. Rounds give every region units within the first,
-/// and double what each holds every round after, in as many rounds as the bits of its count.
-///
-/// # Errors
-///
-/// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
-/// stopped.
-///
-pub(crate) fn grow(
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
-) -> Result<Vec<(u8, u32)>> {
-    // The regions below their numbering grow while the rounds run: a request they cannot hold
-    // yet waits for them, and is decided once the grow ended ([`state_growth`]).
-    state_growth(schedulers, head, binding, true)?;
-    let grown = (|| -> Result<Vec<(u8, u32)>> {
-        let mut round = 1_u32;
-        let mut blocked_grants: BTreeSet<usize> = BTreeSet::new();
-        loop {
-            let (created, reached) =
-                grow_round(schedulers, head, binding, round, &mut blocked_grants)?;
-            if created == 0 {
-                return Ok(reached);
-            }
-            round = round.saturating_mul(2).min(MAX_GROW_ROUND);
-        }
-    })();
-    let stated = state_growth(schedulers, head, binding, false);
-    let reached = grown?;
-    stated?;
-    Ok(reached)
 }
 
 pub(crate) fn state_growth(

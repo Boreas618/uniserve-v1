@@ -5,11 +5,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
+use hlse_core::updater::FIRST_GENERATION;
 use platform::DeviceId;
 
-use crate::process::topology::ranks::{
-    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, load_ranks,
-};
+use crate::process::topology::ranks::{Backing, LoadedRank, Meeting, ModelRunner, load_ranks};
 
 use super::ipc::Failure;
 use super::memory::settle_sanitizer_devices;
@@ -22,7 +21,7 @@ use super::memory::settle_sanitizer_devices;
 /// run with `compiler: None` and load exact `rank.keys` modules once in [`load_golden_modules`]).
 pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeSet<builder::Key>> {
     let mut seen_blocks: HashSet<Vec<String>> = HashSet::new();
-    let mut open_keys = Keys::default();
+    let mut open_keys = BTreeSet::new();
     for runner in model_runners {
         let blocks: Vec<String> = runner.placed_blocks().keys().cloned().collect();
         if !seen_blocks.insert(blocks) {
@@ -43,7 +42,7 @@ pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeS
             opening
                 .take_launches()
                 .into_iter()
-                .map(|(operator, key, ..)| (operator, key)),
+                .map(|record| record.key_only()),
         );
     }
     crate::modules::kernels::module_keys(&open_keys).ok()

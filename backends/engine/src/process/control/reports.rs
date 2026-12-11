@@ -26,7 +26,7 @@ use super::lifecycle::{self, Lifecycle};
 pub(in crate::process) use super::program::{Instances, ProgramReady, program_applied};
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::process::topology::binding::{WeightBinding, WeightsUpdated};
-use crate::process::updates::{epoch, operations};
+use crate::process::updates::operations;
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 
@@ -828,15 +828,7 @@ impl EpochLoop {
                 }));
             }
             Ok(wire::CacheChange::Grow) => {
-                let relist = Arc::clone(&self.storage.relist_predecessor);
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
-                    super::super::updates::settle_retired_predecessor(
-                        &schedulers,
-                        &binding,
-                        &relist,
-                    );
-                    epoch::grow(&schedulers, &head, &binding).map(|_| None)
-                }));
+                self.request_grow(super::super::updates::GrowTrigger::Operated { front, id });
             }
             Ok(wire::CacheChange::Fraction) => {
                 let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {

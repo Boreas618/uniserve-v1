@@ -108,7 +108,6 @@ use self::update::{
 };
 pub use self::update::{Graph, Launches};
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -116,7 +115,7 @@ use std::time::{Duration, Instant};
 
 use ops::Generation;
 use ops::allocator::ALIGNMENT;
-use ops::{Context, ContextGuard};
+use ops::{Context, ContextGuard, LaunchRecord};
 use platform::{Completed, CudaEvent, Event, EventFlags, Lease, Pending, Recording, Stream};
 use tensor::{DType, Device, Shape, Tensor};
 
@@ -125,14 +124,6 @@ use self::input_buffer::InputBuffer;
 use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
 
-/// A launch table: `(operator, key, module path)` per launch, in launch order.
-pub(crate) type Table = Vec<(Cow<'static, str>, String, String)>;
-
-/// A launch table as a context records it (`ops::Context::record_launches`): each launch with
-/// the bytes the shadow outputs of a compared call of it take from a shadow region (`ops::call`)
-/// and its fingerprint (`ops::fingerprint`).
-type Recorded = Vec<(Cow<'static, str>, String, String, u64, u64)>;
-
 /// Input copies, in the order the forward makes them: each from its offset in a slot's values to
 /// its destination ([`ops::InputCopy`]).
 type Copies = Vec<ops::InputCopy>;
@@ -140,7 +131,7 @@ type Copies = Vec<ops::InputCopy>;
 /// Per-bucket profile measurements collected by meta profiling or planning walks.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BucketProfile {
-    pub(super) table: Option<Arc<Table>>,
+    pub(super) table: Option<Arc<Vec<LaunchRecord>>>,
     pub(super) shadow: Option<u64>,
     pub(super) inputs: Option<u64>,
     pub(super) peak: Option<u64>,
@@ -234,34 +225,38 @@ impl Profiles {
             .unwrap_or(0)
     }
 
-    pub(super) fn table(&self, bucket: &Bucket) -> Option<&Table> {
+    pub(super) fn table(&self, bucket: &Bucket) -> Option<&[LaunchRecord]> {
         self.buckets
             .get(bucket)
-            .and_then(|profile| profile.table.as_deref())
+            .and_then(|profile| profile.table.as_deref().map(Vec::as_slice))
     }
 
     pub(super) fn has_table(&self, bucket: &Bucket) -> bool {
         self.table(bucket).is_some()
     }
 
-    pub(super) fn tables(&self) -> impl Iterator<Item = &Table> {
+    pub(super) fn tables(&self) -> impl Iterator<Item = &[LaunchRecord]> {
         self.buckets
             .values()
-            .filter_map(|profile| profile.table.as_deref())
+            .filter_map(|profile| profile.table.as_deref().map(Vec::as_slice))
     }
 
-    pub(super) fn set_table(&mut self, bucket: Bucket, table: Table) {
+    pub(super) fn set_table(&mut self, bucket: Bucket, table: Vec<LaunchRecord>) {
         self.buckets.entry(bucket).or_default().table = Some(Arc::new(table));
     }
 
-    pub(super) fn ensure_table(&mut self, bucket: &Bucket, table: impl FnOnce() -> Table) {
+    pub(super) fn ensure_table(
+        &mut self,
+        bucket: &Bucket,
+        table: impl FnOnce() -> Vec<LaunchRecord>,
+    ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         if entry.table.is_none() {
             entry.table = Some(Arc::new(table()));
         }
     }
 
-    pub(super) fn retain_tables(&mut self, mut keep: impl FnMut(&Bucket, &Table) -> bool) {
+    pub(super) fn retain_tables(&mut self, mut keep: impl FnMut(&Bucket, &[LaunchRecord]) -> bool) {
         for (bucket, profile) in &mut self.buckets {
             if let Some(table) = &profile.table
                 && !keep(bucket, table)
@@ -274,7 +269,7 @@ impl Profiles {
     pub(super) fn record(
         &mut self,
         bucket: &Bucket,
-        table: Table,
+        table: Vec<LaunchRecord>,
         shadow: u64,
         inputs: u64,
         peak: u64,
@@ -1371,7 +1366,7 @@ impl Graphs {
     /// largest compared call ([`shadowed`]) these graphs keep, with the layouts of the tensors
     /// it writes ([`Graphs::written_layouts`]), whose differences a per-operator comparison
     /// computes.
-    fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
+    fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<LaunchRecord>> {
         self.profile_with(bucket, runner.packages(), || {
             runner.forward(bucket).map(|_| ())
         })
@@ -1391,7 +1386,7 @@ impl Graphs {
         bucket: &Bucket,
         packages: Arc<dyn ops::Packages>,
         run: impl FnOnce() -> Result<()>,
-    ) -> Result<Table> {
+    ) -> Result<Vec<LaunchRecord>> {
         // The meta context keys every launch against the generation these graphs serve, so a
         // profile after a generation update compiles the updated sources, not the startup ones.
         let kernels = Arc::clone(&self.state.borrow().serving);
@@ -1450,12 +1445,12 @@ impl Graphs {
     fn keep_profile(
         &self,
         bucket: &Bucket,
-        (table, copies): (&Table, &Copies),
+        (table, copies): (&[LaunchRecord], &Copies),
         (shadow, reached): (u64, u64),
     ) {
         self.state.borrow_mut().profiles.record(
             bucket,
-            table.clone(),
+            table.to_vec(),
             shadow,
             input_bound(copies),
             reached,
@@ -1665,10 +1660,14 @@ impl Graphs {
         let cuda = self.cuda()?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
 
-        let (step, align) = {
-            let mut state = self.state.borrow_mut();
-            (state.step.take(), state.align_step.take())
-        };
+        // Complete all fallible host preparation (input-copy validation, host values binding, and
+        // region/arena lease acquisition) BEFORE entering the collective launch barrier so a local
+        // error wakes peer ranks cleanly instead of stranding them inside a collective.
+        let copy_batch = self.prepare_eager_copies(slot, copy_bytes)?;
+        self.lend_values(&cuda.launching, slot)?;
+        let held = self.launch_leases(cuda)?;
+
+        let (step, align) = self.take_launch_meta();
         let barrier = self
             .launch_barrier
             .borrow()
@@ -1686,7 +1685,8 @@ impl Graphs {
             cuda,
             runner,
             bucket,
-            (slot, copy_bytes, step),
+            (slot, step),
+            (held, copy_batch),
             launch_permit,
         )
     }
@@ -1699,7 +1699,8 @@ impl Graphs {
         cuda: &Cuda,
         runner: &dyn Forward,
         bucket: &Bucket,
-        (slot, copy_bytes, step): (usize, u64, Option<u64>),
+        (slot, step): (usize, Option<u64>),
+        (mut held, copy_batch): (Event<Recording>, platform::CopyBatch),
         launch_permit: Option<barrier::LaunchPermit>,
     ) -> Result<Vec<Tensor>> {
         let _solo_eager = launch_permit.is_none().then(|| {
@@ -1715,21 +1716,10 @@ impl Graphs {
             (Arc::clone(&state.serving), swapped)
         };
 
-        let copied = self.with_buffer(|buffer| {
-            buffer.issue(
-                slot,
-                &cuda.stream,
-                self.inputs_at().as_ref(),
-                copy_bytes,
-                &[],
-            )
-        })?;
-        self.lend_values(&cuda.launching, slot)?;
-
+        let copied = copy_batch.submit(&cuda.stream)?;
         // The forward's launches hold the region and the arena until the device ran them, not
-        // until the host call returns. Acquire leases and join copies before swapping kernels so an
-        // early `?` never runs while `cuda.launching` holds a temporary generation.
-        let mut held = self.launch_leases(cuda)?;
+        // until the host call returns. Join copies before swapping kernels so an early `?` never
+        // runs while `cuda.launching` holds a temporary generation.
         held.join(copied)?;
 
         struct KernelRestore<'a> {
@@ -2026,7 +2016,7 @@ impl Graphs {
             .borrow()
             .profiles
             .table(bucket)
-            .cloned()
+            .map(<[LaunchRecord]>::to_vec)
             .ok_or_else(|| Error::Invariant(format!("bucket {bucket} was not profiled")))?;
         self.verify_generation_launches(bucket, &profiled, serving, next)?;
 
@@ -2038,18 +2028,20 @@ impl Graphs {
     fn verify_generation_launches(
         &self,
         bucket: &Bucket,
-        profiled: &Table,
+        profiled: &[LaunchRecord],
         serving: Option<&Generation>,
         next: &Generation,
     ) -> Result<()> {
-        for (operator, key, _) in profiled {
-            let launched =
-                self.device.is_some() || serving.is_some_and(|serving| serving.contains(key));
-            if launched && !next.contains(key) {
+        for record in profiled {
+            let launched = self.device.is_some()
+                || serving.is_some_and(|serving| serving.contains(&record.key));
+            if launched && !next.contains(&record.key) {
                 return Err(Error::Interface(format!(
-                    "generation {} holds no kernel of `{operator}` for `{key}`, which bucket \
+                    "generation {} holds no kernel of `{}` for `{}`, which bucket \
                      {bucket} launches",
-                    next.number()
+                    next.number(),
+                    record.operator,
+                    record.key,
                 )));
             }
         }
@@ -2402,7 +2394,7 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         record: bool,
-    ) -> Result<(Table, Vec<u64>, Copies, u64)> {
+    ) -> Result<(Vec<LaunchRecord>, Vec<u64>, Copies, u64)> {
         context.reset();
         if record {
             context.record_launches();
@@ -2495,7 +2487,7 @@ impl Graphs {
     }
 
     /// Refuses a capture whose launches are not the profile run's of the same bucket.
-    fn check_profile(&self, bucket: &Bucket, table: &Table) -> Result<()> {
+    fn check_profile(&self, bucket: &Bucket, table: &[LaunchRecord]) -> Result<()> {
         let state = self.state.borrow();
         let Some(profiled) = state.profiles.table(bucket) else {
             return Ok(());

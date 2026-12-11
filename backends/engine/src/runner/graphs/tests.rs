@@ -332,13 +332,13 @@ fn tables() -> PageTable {
 /// loaded as `kernel`: an entry is the path its call resolved to, its kernel's identity and the
 /// key of every module its launch reached (`ops::call`).
 pub(crate) fn modules(
-    keys: &std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)>,
+    keys: &std::collections::BTreeSet<ops::LaunchRecord>,
     operator: Option<&str>,
     kernel: &Arc<Image>,
 ) -> Vec<(builder::Key, Arc<Image>)> {
     keys.iter()
-        .filter(|(launched, _)| operator.is_none_or(|operator| launched.as_ref() == operator))
-        .flat_map(|(_, entry)| entry.split(' ').skip(2))
+        .filter(|record| operator.is_none_or(|operator| record.operator.as_ref() == operator))
+        .flat_map(|record| record.key.split(' ').skip(2))
         .map(|word| (builder::Key::parse(word).unwrap(), Arc::clone(kernel)))
         .collect()
 }
@@ -480,10 +480,10 @@ fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(base, bytes) }.to_vec()
 }
 
-fn operators<'a>(table: &'a [(std::borrow::Cow<'static, str>, String, String)]) -> Vec<&'a str> {
+fn operators(table: &[ops::LaunchRecord]) -> Vec<&str> {
     table
         .iter()
-        .map(|(operator, _, _)| operator.as_ref())
+        .map(|record| record.operator.as_ref())
         .collect()
 }
 
@@ -518,9 +518,9 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
     let keys = runner.graphs.keys();
     assert!(
         keys.iter()
-            .any(|(operator, _)| *operator == "elementwise_binary")
+            .any(|record| record.operator == "elementwise_binary")
     );
-    assert!(keys.iter().all(|(_, key)| !key.is_empty()));
+    assert!(keys.iter().all(|record| !record.key.is_empty()));
 
     // The region holds the input tensors and what the largest forward allocates: at least the
     // embedding's rows and the logits.
@@ -1532,10 +1532,10 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         .get_mut(&unused)
         .and_then(|profile| profile.table.as_mut().map(Arc::make_mut))
         .unwrap()
-        .push((
-            std::borrow::Cow::Borrowed("all_reduce_add_rms_norm"),
+        .push(ops::LaunchRecord::new(
+            "all_reduce_add_rms_norm",
             stale_key.clone(),
-            String::new(),
+            "",
         ));
 
     let next = Arc::new(serving.next(serving.number() + 1));
@@ -1563,7 +1563,7 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
             .graphs
             .keys()
             .iter()
-            .any(|(_, key)| key == &stale_key)
+            .any(|record| record.key == stale_key)
     );
 
     // On-demand capture of `unused` under `next` refreshes its profile and succeeds.
@@ -1964,4 +1964,63 @@ fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewa
         assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(newer));
         assert_eq!(graph.costs.bytes, Some(4096));
     }
+}
+
+#[test]
+fn replay_preparation_failure_preserves_align_step_and_wakes_union_peer() {
+    use std::sync::Barrier;
+
+    use super::LaunchBarrier;
+
+    let (runner, _) = captured();
+    let bucket = Bucket::decode(4, true);
+    let generation = runner.graphs.generation();
+    let key = (bucket.clone(), generation);
+
+    let barrier = Arc::new(LaunchBarrier::new(2));
+    runner.graphs.set_union_launch_barrier(Arc::clone(&barrier));
+    runner.graphs.mark_step(99);
+    runner.graphs.set_align_step(17);
+
+    // Every fallible replay preparation helper (`replay_needs_refresh`, `replay`) must leave
+    // `align_step` intact on error so `abort_pending_launch(None)` wakes a sibling rank already
+    // waiting on the union barrier.
+    assert!(
+        runner
+            .graphs
+            .replay_needs_refresh(&(Bucket::decode(8, true), generation))
+            .is_err()
+    );
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.replay_needs_refresh(&key).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.prepare_graph_copies(0, &key, 0).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.replay(&bucket).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+
+    // Synchronize the peer thread right before it enters `barrier.enter(17)`, then invoke
+    // `abort_pending_launch(None)` (the union-barrier / no-batch-step error path) and verify
+    // the peer wakes immediately with `Err` and round 18 still succeeds.
+    let peer_ready = Arc::new(Barrier::new(2));
+    let peer_barrier = Arc::clone(&barrier);
+    let ready_clone = Arc::clone(&peer_ready);
+    let peer = std::thread::spawn(move || {
+        ready_clone.wait();
+        peer_barrier.enter(17).is_err()
+    });
+
+    peer_ready.wait();
+    runner.graphs.abort_pending_launch(None);
+    assert_eq!(runner.graphs.state.borrow().align_step, None);
+    assert!(
+        peer.join().unwrap(),
+        "abort_pending_launch(None) must wake union peer when replay preparation fails"
+    );
+
+    let b0 = Arc::clone(&barrier);
+    let b1 = Arc::clone(&barrier);
+    let next_peer = std::thread::spawn(move || b1.enter(18).is_ok());
+    assert!(b0.enter(18).is_ok());
+    assert!(next_peer.join().unwrap());
 }

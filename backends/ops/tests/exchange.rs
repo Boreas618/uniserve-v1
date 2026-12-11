@@ -192,7 +192,7 @@ fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Ve
         ops::collective::expert_exchange(shape.args(Mode::Dispatch)).unwrap();
     }
     let launches = context.take_launches();
-    let key = Key::parse(launches[0].1.split(' ').nth(2).unwrap()).unwrap();
+    let key = Key::parse(launches[0].key.split(' ').nth(2).unwrap()).unwrap();
     let request = ops::compute::request(&key).unwrap();
     let directory = jobs.ensure(&[request]).unwrap().remove(0);
 

@@ -261,14 +261,9 @@ impl Store {
         self.core.scheduler_occupancy_summary()
     }
 
-    /// Registers an engine target partition up front before its first metric write.
-    pub(super) fn register_target(&self, target_id: u64) {
-        self.core.register_target(target_id);
-    }
-
     /// Atomically retires an engine target partition, removing its gauges, attached `AtomicPage`s,
-    /// and scheduler occupancy immediately while folding cumulative counters across live
-    /// successors until the final engine target exits.
+    /// and scheduler occupancy immediately while folding its cumulative counters into the
+    /// deployment-owned offsets regardless of whether any other engine target remains live.
     pub(super) fn retire_target(&self, target_id: u64) {
         self.core.retire_target(target_id);
     }

@@ -735,11 +735,19 @@ fn retired_target_tombstone_prevents_late_writes_from_resurrecting_metrics() {
 
     let prom_rows: Vec<serde_json::Value> =
         serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    // Target A's pre-retirement counter (3.0) stays folded as a deployment-owned offset (without
+    // the retired `epoch` label), while the late write of 9.0 and Target B's late gauge write
+    // are both dropped by the tombstones.
+    let counter_rows: Vec<&serde_json::Value> = prom_rows
+        .iter()
+        .filter(|row| row["name"] == "target_counter_total")
+        .collect();
+    assert_eq!(counter_rows.len(), 1, "unexpected rows: {prom_rows:?}");
+    assert_eq!(counter_rows[0]["value"].as_f64(), Some(3.0));
+    assert!(counter_rows[0]["labels"]["epoch"].is_null());
     assert!(
-        !prom_rows
-            .iter()
-            .any(|row| row["name"] == "target_counter_total" || row["name"] == "target_gauge"),
-        "retired target leaked back into /metrics: {prom_rows:?}"
+        !prom_rows.iter().any(|row| row["name"] == "target_gauge"),
+        "retired target gauge leaked back into /metrics: {prom_rows:?}"
     );
 }
 
@@ -1047,17 +1055,54 @@ fn epoch_switch_and_topology_shrink_keep_prometheus_counters_strictly_monotonic(
     assert_eq!(sum_metric("hlse_batches_total"), 7_050.0);
     assert_eq!(sum_metric("num_requests_running"), 10.0);
 
-    // Once the final engine target retires, every counter and gauge leaves `/metrics` cleanly.
+    // Once the final engine target retires, its gauges leave `/metrics` immediately while
+    // deployment-owned cumulative counter offsets stay intact across the zero-engine gap.
     e3.retire();
-    assert_eq!(count_series("hlse_batches_total"), 0);
-    assert_eq!(count_series("hlse_spec_verify_committed_tokens_total"), 0);
-    assert_eq!(count_series("generation_tokens_total"), 0);
     assert_eq!(count_series("num_requests_running"), 0);
+    assert_eq!(sum_metric("hlse_batches_total"), 7_050.0);
+    assert_eq!(
+        sum_metric("hlse_spec_verify_committed_tokens_total"),
+        863_746.0
+    );
+    assert_eq!(sum_metric("generation_tokens_total"), 863_295.0);
+    assert_eq!(sum_metric("prompt_tokens_total"), 1_444_675.0);
+
+    // When a fresh engine restarts after a crash or zero-engine gap, new increments add onto the
+    // deployment-owned cumulative offsets rather than resetting totals to zero.
+    let e4 = recorder.target();
+    let e4_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 4,
+    };
+    let e4_page = AtomicPage::create(live::SLOTS).unwrap();
+    e4_page.fetch_add(live::GENERATION_TOKENS, 105, Ordering::Release);
+    e4_page.fetch_add(live::PROMPT_TOKENS, 325, Ordering::Release);
+    e4_page.store(live::NUM_RUNNING_REQS, 3, Ordering::Release);
+    e4.attach_live_page(
+        e4_at,
+        Arc::new(AtomicPage::open(&e4_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+    );
+    e4.scheduler(
+        e4_at,
+        &SchedulerStats {
+            revision: 4,
+            num_running_reqs: 3,
+            batch_count: 10,
+            ..SchedulerStats::default()
+        },
+    );
+    assert_eq!(sum_metric("hlse_batches_total"), 7_060.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 863_400.0);
+    assert_eq!(sum_metric("prompt_tokens_total"), 1_445_000.0);
+    assert_eq!(sum_metric("num_requests_running"), 3.0);
 }
 
 #[test]
-fn dropped_unretired_target_clears_partition_and_allows_retired_counters_to_drain_on_shutdown() {
-    use proto::report::SchedulerStats;
+fn dropped_unretired_target_folds_deployment_offsets_and_survives_single_engine_crash_restart() {
+    use proto::report::{SchedulerStats, live};
+    use service::AtomicPage;
+    use std::sync::atomic::Ordering;
 
     let (store, clock) = store(Retention::default());
     at(&clock, 20.0);
@@ -1095,12 +1140,20 @@ fn dropped_unretired_target_clears_partition_and_allows_retired_counters_to_drai
             ..SchedulerStats::default()
         },
     );
+    let e2_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 2,
+    };
+    let e2_page = AtomicPage::create(live::SLOTS).unwrap();
+    e2_page.fetch_add(live::GENERATION_TOKENS, 400, Ordering::Release);
+    e2_page.store(live::NUM_RUNNING_REQS, 2, Ordering::Release);
+    e2.attach_live_page(
+        e2_at,
+        Arc::new(AtomicPage::open(&e2_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+    );
     e2.scheduler(
-        record::Scheduler {
-            replica: 0,
-            scheduler: 0,
-            epoch: 2,
-        },
+        e2_at,
         &SchedulerStats {
             revision: 2,
             num_running_reqs: 2,
@@ -1109,22 +1162,60 @@ fn dropped_unretired_target_clears_partition_and_allows_retired_counters_to_drai
         },
     );
 
-    // Dropping `abandoned` without `retire()` must remove its partition via RAII `TargetGuard`.
+    // Dropping `abandoned` without `retire()` leaves no live partition; dropping `e1` without
+    // `retire()` folds its counters and drops its gauges.
     drop(abandoned);
-    // Dropping `e1` without calling `retire()` must also fold its counters and drop its gauges.
     drop(e1);
     assert_eq!(sum_metric("hlse_batches_total"), 20.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 400.0);
     assert_eq!(sum_metric("num_requests_running"), 2.0);
 
-    // Explicit `retire()` on the final live target clears all `retired_counters` completely
-    // (no phantom `abandoned` partition left pinning `has_live_engine`).
+    // Explicit `retire()` on the final live target clears gauges immediately while preserving
+    // every deployment-owned cumulative counter offset (both `SchedulerStats` and `AtomicPage`).
     e2.retire();
-    assert_eq!(count_series("hlse_batches_total"), 0);
     assert_eq!(count_series("num_requests_running"), 0);
+    assert_eq!(sum_metric("hlse_batches_total"), 20.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 400.0);
 
-    // Dropping `e2` after explicit `retire()` is an idempotent no-op.
+    // Dropping `e2` after explicit `retire()` is an idempotent no-op (zero double counting).
     drop(e2);
-    assert_eq!(count_series("hlse_batches_total"), 0);
+    assert_eq!(sum_metric("hlse_batches_total"), 20.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 400.0);
+
+    // Restarting a fresh engine after the zero-engine crash gap continues monotonically from 20
+    // batches and 400 generation tokens.
+    let e3 = recorder.target();
+    let e3_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 3,
+    };
+    let e3_page = AtomicPage::create(live::SLOTS).unwrap();
+    e3_page.fetch_add(live::GENERATION_TOKENS, 75, Ordering::Release);
+    e3_page.store(live::NUM_RUNNING_REQS, 1, Ordering::Release);
+    e3.attach_live_page(
+        e3_at,
+        Arc::new(AtomicPage::open(&e3_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+    );
+    e3.scheduler(
+        e3_at,
+        &SchedulerStats {
+            revision: 3,
+            num_running_reqs: 1,
+            batch_count: 7,
+            ..SchedulerStats::default()
+        },
+    );
+    assert_eq!(sum_metric("hlse_batches_total"), 27.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 475.0);
+    assert_eq!(sum_metric("num_requests_running"), 1.0);
+
+    // Crashing the restarted sole engine via `Drop` (without explicit `retire()`) also folds its
+    // counters into the deployment-owned offsets.
+    drop(e3);
+    assert_eq!(count_series("num_requests_running"), 0);
+    assert_eq!(sum_metric("hlse_batches_total"), 27.0);
+    assert_eq!(sum_metric("generation_tokens_total"), 475.0);
 }
 
 #[test]

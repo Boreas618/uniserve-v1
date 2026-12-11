@@ -2033,7 +2033,7 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
     // region on scheduler, peer, and StorageServer, clearing `has_attached_hosts()`.
     has_other_epoch.store(false, Ordering::Release);
     let (lift_gen, _, _) = lock(&switch_host).clear_pending_with_regions(gpu);
-    lift_reclaim(
+    let should_grow = lift_reclaim(
         std::slice::from_ref(&sched_tx),
         &head,
         &binding,
@@ -2042,6 +2042,10 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
         lift_gen,
     )
     .expect("lift_reclaim detaches temporary host cleanly");
+    assert!(
+        should_grow,
+        "solo lift_reclaim must signal unified growth state machine after detaching host"
+    );
 
     assert!(
         !lock(&switch_host).has_attached_hosts(),

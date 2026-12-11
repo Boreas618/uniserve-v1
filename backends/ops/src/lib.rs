@@ -62,8 +62,8 @@ pub use base::{Allocator, Error, Profiler, Result};
 pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
 pub use comparison::{Compared, Comparison};
 pub use context::{
-    Context, ContextGuard, Generation, Group, InputCopy, Member, ScopeGuard, SourceScope,
-    clone_templates, current_scope, retarget,
+    Context, ContextGuard, Generation, Group, InputCopy, LaunchRecord, Member, ScopeGuard,
+    SourceScope, clone_templates, current_scope, retarget,
 };
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, recording};
 pub use kernel::{

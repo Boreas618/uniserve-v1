@@ -23,6 +23,7 @@
 
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use hlse::decision::Candidates;
 use hlse::register;
@@ -30,7 +31,8 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::time::Instant;
 
-use crate::class::Running;
+use crate::checkpoint::{self, checkpoint_state};
+use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 
 /// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
 pub struct DemandSplit {
@@ -45,9 +47,8 @@ pub struct DemandSplit {
     decode: f64,
     /// When the averages last took a queue in; `None` before the first.
     at: Option<Instant>,
-    /// Alternation bit for groups holding both running decodes and running prompts: `false` serves
-    /// decodes first, `true` serves one `chunk`-bounded prompt turn next.
-    prompts_next: bool,
+    /// Smooth deficit turn tracker for groups holding both running decodes and running prompts.
+    phase_turn: PhaseTurn,
 }
 
 impl DemandSplit {
@@ -74,7 +75,7 @@ impl DemandSplit {
             prefill: 0.0,
             decode: 0.0,
             at: None,
-            prompts_next: false,
+            phase_turn: PhaseTurn::decode_first(),
         }
     }
 
@@ -120,65 +121,74 @@ impl DemandSplit {
     }
 }
 
-/// Magic header and version tag for [`DemandSplit`] checkpoint snapshots.
+struct DemandPhasePolicy<'a> {
+    budget: &'a Budget,
+    chunk: NonZeroU32,
+    fallback_share: f64,
+}
+
+impl PhasePolicy for DemandPhasePolicy<'_> {
+    fn cadence(&self, active_decodes: u32) -> Cadence {
+        Cadence::from_time_share(
+            self.budget,
+            self.chunk.get(),
+            active_decodes,
+            self.fallback_share,
+        )
+    }
+
+    fn transfer_target(
+        &self,
+        step: &Packing<'_>,
+        decoders: Range<usize>,
+        prompt_busy: &[bool],
+    ) -> Option<usize> {
+        decoders
+            .filter(|&g| !prompt_busy[g])
+            .min_by_key(|&g| (step.load(g), Reverse(step.free(g)), g))
+    }
+}
+
+/// Magic tag for [`DemandSplit`] checkpoint snapshots; wire version is derived automatically from
+/// [`DemandSplitCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
 const CHECKPOINT_MAGIC: [u8; 4] = *b"DMND";
-const CHECKPOINT_VERSION: u8 = 1;
+
+checkpoint_state! {
+    struct DemandSplitCheckpoint {
+        prefill: f64,
+        decode: f64,
+        at_nanos: Option<u64>,
+        phase_turn: PhaseTurn,
+    }
+}
 
 impl hlse::Checkpointable for DemandSplit {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 8 + 8 + 1 + 8 + 1);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.extend_from_slice(&self.prefill.to_bits().to_le_bytes());
-        out.extend_from_slice(&self.decode.to_bits().to_le_bytes());
-        match self.at {
-            Some(at) => {
-                out.push(1);
-                out.extend_from_slice(&at.as_nanos().to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out.push(u8::from(self.prompts_next));
-        out
+        let payload = DemandSplitCheckpoint {
+            prefill: self.prefill,
+            decode: self.decode,
+            at_nanos: self.at.map(Instant::as_nanos),
+            phase_turn: self.phase_turn,
+        };
+        checkpoint::encode(CHECKPOINT_MAGIC, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 23 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+        let Some(saved) = checkpoint::decode::<DemandSplitCheckpoint>(CHECKPOINT_MAGIC, &state)
+        else {
+            return;
+        };
+        if !saved.prefill.is_finite()
+            || saved.prefill < 0.0
+            || !saved.decode.is_finite()
+            || saved.decode < 0.0
+        {
             return;
         }
-        let (Ok(prefill_bits), Ok(decode_bits)) = (
-            state[5..13].try_into().map(u64::from_le_bytes),
-            state[13..21].try_into().map(u64::from_le_bytes),
-        ) else {
-            return;
-        };
-        let (at, cursor) = match state[21] {
-            0 => (None, &state[22..]),
-            1 => {
-                let Some(bytes) = state.get(22..30) else {
-                    return;
-                };
-                let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
-                    return;
-                };
-                (Some(Instant::from_nanos(nanos)), &state[30..])
-            }
-            _ => return,
-        };
-        let prompts_next = match cursor {
-            [0] => false,
-            [1] => true,
-            _ => return,
-        };
-        let prefill = f64::from_bits(prefill_bits);
-        let decode = f64::from_bits(decode_bits);
-        if !prefill.is_finite() || prefill < 0.0 || !decode.is_finite() || decode < 0.0 {
-            return;
-        }
-        self.prefill = prefill;
-        self.decode = decode;
-        self.at = at;
-        self.prompts_next = prompts_next;
+        self.prefill = saved.prefill;
+        self.decode = saved.decode;
+        self.at = saved.at_nanos.map(Instant::from_nanos);
+        self.phase_turn = saved.phase_turn;
     }
 }
 
@@ -204,89 +214,24 @@ impl Schedule for DemandSplit {
         };
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let running = Running::collect(running, &step);
-
-        let mut group_has_prompts = vec![false; count];
-        let mut group_has_decodes = vec![false; count];
-        let mut decodes: Vec<Running<'s>> = Vec::new();
-        let mut prompts: Vec<Running<'s>> = Vec::new();
-        for item in running {
-            if item.decodes {
-                if decoders.contains(&item.held) {
-                    group_has_decodes[item.held] = true;
-                }
-                decodes.push(item);
-            } else {
-                group_has_prompts[item.held] = true;
-                prompts.push(item);
-            }
-        }
-
-        let any_mixed = (0..count).any(|g| group_has_prompts[g] && group_has_decodes[g]);
-        let run_prompts_on_mixed = if any_mixed && step.room().is_some() {
-            let take_prompts = self.prompts_next;
-            self.prompts_next = !self.prompts_next;
-            take_prompts
+        let fallback_share = if count >= 2 {
+            split as f64 / count as f64
         } else {
-            false
+            self.idle_prefill_share
         };
-
-        // Decodes first: on a decode group they stay; on a prefill group they migrate to the
-        // decode group computing the fewest requests. Groups holding both running decodes and
-        // running prompts alternate homogeneous decode and single-chunk prompt turns.
-        decodes.sort_by_key(Running::decode_order);
-        let mut placed_decode = vec![false; count];
-        for item in decodes {
-            if step.room().is_none() {
-                break;
-            }
-
-            let index = if decoders.contains(&item.held) {
-                if group_has_prompts[item.held] && run_prompts_on_mixed {
-                    continue;
-                }
-                item.held
-            } else {
-                let Some(index) = decoders
-                    .clone()
-                    .filter(|&g| !(group_has_prompts[g] && run_prompts_on_mixed))
-                    .min_by_key(|&g| (step.load(g), Reverse(step.free(g)), g))
-                else {
-                    continue;
-                };
-                step.transfer(item.held, index);
-                index
-            };
-
-            if step.place(index, item.pick, item.pending).is_some() && item.held == index {
-                placed_decode[index] = true;
-            }
-        }
-
-        // Prompts in progress continue where they began, in arrival order.
-        prompts.sort_by_key(|item| (item.arrived_at, item.id));
-        let mut mixed_prompt_cap = vec![chunk.get(); count];
-        for item in prompts {
-            if placed_decode[item.held] {
-                continue;
-            }
-            let is_mixed = group_has_decodes[item.held];
-            if is_mixed && !run_prompts_on_mixed {
-                continue;
-            }
-            let group_limit = if is_mixed {
-                mixed_prompt_cap[item.held]
-            } else {
-                u32::MAX
-            };
-            let wanted = item.pending.min(chunk.get()).min(group_limit);
-            if let Some(placed) = step.place(item.held, item.pick, wanted)
-                && is_mixed
-            {
-                mixed_prompt_cap[item.held] =
-                    mixed_prompt_cap[item.held].saturating_sub(placed.get());
-            }
-        }
+        let policy = DemandPhasePolicy {
+            budget: &budget,
+            chunk,
+            fallback_share,
+        };
+        phase::schedule_running(
+            running,
+            &mut step,
+            decoders.clone(),
+            chunk,
+            &mut self.phase_turn,
+            &policy,
+        );
 
         // New prompts go to the prefill group with the most room and waiting continuations
         // (already-generated migrations) go directly to the least-loaded decode group with room,
@@ -591,18 +536,81 @@ mod tests {
             prefill: 120.5,
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),
-            prompts_next: true,
+            phase_turn: PhaseTurn {
+                scaled_deficit: 180_180_000,
+                start_prefill: false,
+            },
         };
         let snap = sched.save();
         sched.prefill = 0.0;
         sched.decode = 0.0;
         sched.at = None;
-        sched.prompts_next = false;
+        sched.phase_turn = PhaseTurn::decode_first();
         sched.restore(snap);
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
-        assert!(sched.prompts_next);
+        assert_eq!(sched.phase_turn.scaled_deficit, 180_180_000);
+
+        // Legacy v1 layout (`[magic][1u8][...]`) is rejected by the shape-derived fingerprint.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy.push(1);
+        legacy.extend_from_slice(&99.0_f64.to_bits().to_le_bytes());
+        legacy.extend_from_slice(&88.0_f64.to_bits().to_le_bytes());
+        legacy.push(0);
+        legacy.push(1);
+        let mut fresh = DemandSplit::new(1.0, 0.5);
+        fresh.restore(legacy);
+        assert_eq!(fresh.prefill, 0.0);
+        assert_eq!(fresh.decode, 0.0);
+    }
+
+    #[test]
+    fn mixed_single_group_respects_declared_share_and_never_starves_running_prompt_at_zero_free() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 500,
+                pending: 4,
+                generated: 10,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 100,
+                emitted_at: 100,
+                pending: 4096,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        // 25% prefill share -> 3 decode turns per 1 prefill chunk.
+        let mut schedule = DemandSplit::new(1.0, 0.25);
+        for _ in 0..3 {
+            assert_eq!(
+                base.pick(&mut schedule, &[1 << 20], budget(512, 64)),
+                [(0, 1, 4)]
+            );
+        }
+        // Step 4 prefers prefill: even with 0 free KV positions (high watermark / full overwrite
+        // state ring), the already-running prompt places its full chunk so the engine can preempt
+        // rather than starving into `Fault::Stalled`, then step 5 resumes decode.
+        assert_eq!(
+            base.pick(&mut schedule, &[0], budget(512, 64)),
+            [(0, 2, 512)]
+        );
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], budget(512, 64)),
+            [(0, 1, 4)]
+        );
     }
 
     #[test]
@@ -634,13 +642,15 @@ mod tests {
             (-1.0, 1.0),
             (1.0, -0.5),
         ] {
-            let mut bad = Vec::new();
-            bad.extend_from_slice(&CHECKPOINT_MAGIC);
-            bad.push(CHECKPOINT_VERSION);
-            bad.extend_from_slice(&bad_p.to_bits().to_le_bytes());
-            bad.extend_from_slice(&bad_d.to_bits().to_le_bytes());
-            bad.push(0);
-            bad.push(0);
+            let bad = checkpoint::encode(
+                CHECKPOINT_MAGIC,
+                &DemandSplitCheckpoint {
+                    prefill: bad_p,
+                    decode: bad_d,
+                    at_nanos: None,
+                    phase_turn: PhaseTurn::decode_first(),
+                },
+            );
             sched.restore(bad);
             assert_eq!(sched.prefill, 10.0);
             assert_eq!(sched.decode, 20.0);
