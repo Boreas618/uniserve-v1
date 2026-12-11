@@ -72,6 +72,11 @@ fn succeeded(submission: crate::worker::Result<Submission>) {
 
 /// The ranks of `launch`'s process loaded onto the meta device to their division.
 pub(crate) fn loaded(launch: &EngineArgs) -> Vec<LoadedRank> {
+    // This fixture calls the rank loader directly. Its child threads inherit the launch's
+    // kernel sources through the same epoch context as a full engine start.
+    let sources = ops::SourceScope::new();
+    let _guard = sources.enter();
+    crate::modules::kernels::serve_in(&sources, launch).unwrap();
     let model_runner = ModelRunner::of(launch, None).unwrap();
 
     load_ranks(model_runner.ranks().unwrap(), META, launch, Meeting::Local).unwrap()
