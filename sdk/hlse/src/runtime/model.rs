@@ -12,6 +12,20 @@ pub use crate::request::Forward;
 use crate::request::Request;
 use crate::tensor::{DType, Tensor};
 
+crate::interface::define_interface_methods! {
+    /// Wire interface name and compile-time method ordinals for [`Model`] (`dyn Architecture`).
+    pub mod methods {
+        name = "Model";
+        OPEN => "open" (Access::Read),
+        CONTEXTS => "contexts" (Access::Read),
+        NEXT => "next" (Access::Read),
+        FORWARD => "forward" (Access::Read),
+        COMPUTE_LOGITS => "compute_logits" (Access::Read),
+        BLOCKS => "blocks" (Access::Read),
+        WORKSPACE => "workspace" (Access::Read),
+    }
+}
+
 /// The contexts one request keeps on the device between its steps, as a struct of them, which
 /// the base owns and lends each forward. `#[derive(Contexts)]` implements this for a struct whose
 /// fields are [`Context`]s.

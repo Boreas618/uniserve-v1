@@ -66,7 +66,7 @@ impl ControlLinks {
             .context("a write half of the process interface")?;
         let writer = egress::ProcessLink::new(writer)
             .context("starting the process interface writer thread")?;
-        let relay = Arc::new(egress::Relay::new(writer.clone(), agreed));
+        let relay = Arc::new(egress::Relay::new(writer.clone()));
         let readers = vec![
             daemon::read_requests(0, requests, inbox.clone())?,
             daemon::read_commands(0, process, inbox, Arc::clone(&relay))?,

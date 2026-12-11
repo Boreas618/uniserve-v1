@@ -36,7 +36,7 @@ use hlse::interface::Interface;
 use hlse::model::Forward;
 use hlse::objects::Runner as RunnerApi;
 use hlse::request::{Request, RequestId};
-use hlse::runner::RunnerOptions;
+use hlse::runner::{RunnerOptions, methods as runner_methods};
 use hlse::schedule::{Bucket as Shape, Budget as ScheduleBudget};
 use registry::{Access, Budget, Handle, Handles, HostObject, Module, ObjectEntry, Registry, reply};
 use service::lock;
@@ -44,12 +44,9 @@ use service::lock;
 use crate::error::{Error, Result};
 use crate::runner::buckets::{Bucket, Buckets};
 
-/// The interface and the key the runner is registered at, and its methods' indices.
-const RUNNER: &str = <dyn hlse::runner::Runner as Interface>::NAME;
+/// The interface and the key the runner is registered at.
+const RUNNER: &str = runner_methods::NAME;
 const KEY: &str = "runner";
-const BUCKETS: u32 = 0;
-const WARM_UP: u32 = 1;
-const RUN: u32 = 2;
 
 /// What the runner decided for one function of a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,7 +345,7 @@ impl Policy {
             buckets: Vec::new(),
         };
         let planned: Vec<Shape> = registry
-            .call(RUNNER, KEY, BUCKETS, &(names, limits))
+            .call(RUNNER, KEY, runner_methods::BUCKETS, &(names, limits))
             .map_err(refused)?;
         if planned.is_empty() {
             return Err(Error::Invalid(format!(
@@ -446,7 +443,7 @@ impl Policy {
         // The shapes the runner serves are shapes the base prepared, each with the step time
         // the base measures for it; what the runner states of a step time is not read.
         let served: Vec<Shape> = registry
-            .call(RUNNER, KEY, WARM_UP, &prepared)
+            .call(RUNNER, KEY, runner_methods::WARM_UP, &prepared)
             .map_err(refused)?;
         {
             let mut state = lock(&state);
@@ -520,7 +517,7 @@ impl Policy {
             .call(
                 RUNNER,
                 KEY,
-                RUN,
+                runner_methods::RUN,
                 &(
                     Forward::named(function.to_owned(), tokens),
                     batch,

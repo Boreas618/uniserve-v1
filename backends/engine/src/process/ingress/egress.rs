@@ -2,17 +2,15 @@
 //! (`registry::Egress`, lent to every host through the epoch's [`crate::stats::Store::objects`]),
 //! carried to the leader daemon on the process interface.
 //!
-//! Each call of a package is one ask (`Report::dial`, `send`, `receive`, `hangup`) numbered by
-//! this process, which the daemon carries out over its `Connections` machine and answers with the
-//! command of the same number (`Command::dialed`, `sent`, `received`, `hung_up`). The asking
-//! thread (a scheduler's, the probes', a handler's) writes its ask on the interface's write half
-//! itself and waits for its answer, which the interface's reader hands it directly: neither
-//! passes through the control thread, so a package the control thread runs may dial too. A wait
-//! is bounded by what the calling instance's deadline leaves, which the base charges the call
-//! with (`registry::Egress`).
-//!
-//! A link that agreed on a version before `proto::CONNECTIONS` carries no ask: every dial then
-//! fails, stating so.
+//! Each call of a package is one ask (`Report::dial`, `send`, `receive`, `hangup`, `listen`,
+//! `accept`, `unlisten`) numbered by this process, which the daemon carries out over its
+//! `Connections` machine and answers with the command of the same number (`Command::dialed`,
+//! `sent`, `received`, `hung_up`, `listened`, `accepted`, `unlistened`). The asking thread (a
+//! scheduler's, the probes', a handler's) writes its ask on the interface's write half itself and
+//! waits for its answer, which the interface's reader hands it directly: neither passes through
+//! the control thread, so a package the control thread runs may dial too. A wait is bounded by
+//! what the calling instance's deadline leaves, which the base charges the call with
+//! (`registry::Egress`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -26,37 +24,49 @@ use proto::process::{
 };
 use service::{Connection, lock};
 
-/// Bounded non-blocking writer handle for the daemon process interface.
+/// Writer handle for the daemon process interface separating reliable lifecycle reports from
+/// bounded droppable telemetry and outbound package asks.
 ///
-/// Control-thread reports and package outbound connection asks enqueue onto a dedicated writer
-/// thread so a slow socket write on an outbound ask never blocks `EpochLoop::report` heartbeats
-/// and frames never interleave on the wire.
+/// Lifecycle state transitions, update results, and fault reports travel on a dedicated reliable
+/// control channel drained ahead of telemetry and package asks so telemetry bursts or ask
+/// backpressure never drop or crowd out daemon-visible state transitions (`Prepared`, `Switched`,
+/// `Committed`, `RolledBack`, `Parked`, `Serving`, `Drained`, `Fault`, `Stalled`, `Shrunk`).
 #[derive(Clone)]
 pub(crate) struct ProcessLink {
     inner: Arc<ProcessLinkInner>,
 }
 
-enum LinkOp {
-    Send {
-        frame: Box<Upstream>,
-        reply: Option<Sender<Result<(), String>>>,
-    },
+enum ControlOp {
+    Report(Box<Upstream>),
     Replace(Connection),
     Close,
     Shutdown,
 }
 
+enum TrafficOp {
+    Telemetry(Box<Upstream>),
+    Ask {
+        frame: Box<Upstream>,
+        reply: Sender<Result<(), String>>,
+    },
+}
+
+struct LinkSenders {
+    control: Sender<ControlOp>,
+    traffic: Sender<TrafficOp>,
+}
+
 struct ProcessLinkInner {
-    tx: Option<Sender<LinkOp>>,
+    senders: Option<LinkSenders>,
     connected: std::sync::atomic::AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for ProcessLinkInner {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(LinkOp::Shutdown);
-            drop(tx);
+        if let Some(senders) = self.senders.take() {
+            let _ = senders.control.send(ControlOp::Shutdown);
+            drop(senders);
         }
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
@@ -64,8 +74,54 @@ impl Drop for ProcessLinkInner {
     }
 }
 
+/// Whether `report` is advisory telemetry that may be dropped when the bounded traffic queue is
+/// full, rather than a lifecycle/update/fault transition that must be delivered reliably.
+fn is_telemetry(report: &Report) -> bool {
+    match report.kind.as_ref() {
+        Some(report::Kind::Warming(_) | report::Kind::NonFiniteLogits(_)) => true,
+        Some(
+            report::Kind::Prepared(_)
+            | report::Kind::PrepareFailed(_)
+            | report::Kind::Switched(_)
+            | report::Kind::Committed(_)
+            | report::Kind::RolledBack(_)
+            | report::Kind::Parked(_)
+            | report::Kind::Serving(_)
+            | report::Kind::Drained(_)
+            | report::Kind::Stalled(_)
+            | report::Kind::Fault(_)
+            | report::Kind::ScheduleRolledBack(_)
+            | report::Kind::Shrunk(_)
+            | report::Kind::Dial(_)
+            | report::Kind::Send(_)
+            | report::Kind::Receive(_)
+            | report::Kind::Hangup(_)
+            | report::Kind::Listen(_)
+            | report::Kind::Accept(_)
+            | report::Kind::Unlisten(_),
+        )
+        | None => false,
+    }
+}
+
+fn deliver_frame(active: Option<&mut Connection>, frame: &Upstream) -> Result<(), String> {
+    match active {
+        Some(conn) => conn
+            .deliver(frame)
+            .map_err(|error| format!("writing process interface: {error}")),
+        None => Err("the daemon closed this engine's process interface".to_owned()),
+    }
+}
+
+fn deliver_report(active: Option<&mut Connection>, frame: &Upstream) {
+    if let Err(error) = deliver_frame(active, frame) {
+        tracing::warn!(%error, "reporting to the daemon failed");
+    }
+}
+
 impl ProcessLink {
-    /// Maximum frames buffered on the process link before callers experience backpressure.
+    /// Maximum droppable telemetry and outbound ask frames buffered before callers experience
+    /// drops (telemetry) or backpressure (asks).
     const QUEUE_CAPACITY: usize = 256;
 
     /// Creates a live process link backed by a dedicated writer thread owning `connection`.
@@ -74,40 +130,61 @@ impl ProcessLink {
     ///
     /// Fails if the writer OS thread cannot be spawned.
     pub(crate) fn new(connection: Connection) -> std::io::Result<Self> {
-        let (tx, rx) = crossbeam_channel::bounded::<LinkOp>(Self::QUEUE_CAPACITY);
+        let (control_tx, control_rx) = crossbeam_channel::unbounded::<ControlOp>();
+        let (traffic_tx, traffic_rx) =
+            crossbeam_channel::bounded::<TrafficOp>(Self::QUEUE_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("process-link-writer".to_owned())
             .spawn(move || {
                 let mut active: Option<Connection> = Some(connection);
-                while let Ok(op) = rx.recv() {
+                let mut traffic_open = true;
+                let handle_control = |op: Result<ControlOp, crossbeam_channel::RecvError>,
+                                      active: &mut Option<Connection>|
+                 -> bool {
                     match op {
-                        LinkOp::Send { frame, reply } => {
-                            let outcome = match active.as_mut() {
-                                Some(conn) => conn
-                                    .deliver(frame.as_ref())
-                                    .map_err(|error| format!("writing process interface: {error}")),
-                                None => {
-                                    Err("the daemon closed this engine's process interface"
-                                        .to_owned())
-                                }
-                            };
-                            if let Some(reply) = reply {
-                                let _ = reply.send(outcome);
-                            } else if let Err(error) = outcome {
-                                tracing::warn!(%error, "reporting to the daemon failed");
-                            }
+                        Ok(ControlOp::Report(frame)) => {
+                            deliver_report(active.as_mut(), frame.as_ref());
+                            true
                         }
-                        LinkOp::Replace(next) => {
+                        Ok(ControlOp::Replace(next)) => {
                             if let Some(previous) = active.replace(next) {
                                 previous.shutdown();
                             }
+                            true
                         }
-                        LinkOp::Close => {
-                            active = None;
+                        Ok(ControlOp::Close) => {
+                            *active = None;
+                            true
                         }
-                        LinkOp::Shutdown => {
-                            break;
+                        Ok(ControlOp::Shutdown) | Err(_) => false,
+                    }
+                };
+                loop {
+                    if traffic_open {
+                        // Drain reliable control/lifecycle frames strictly ahead of telemetry and
+                        // outbound package asks so a burst on the bounded traffic channel never
+                        // starves or drops daemon-visible state transitions.
+                        crossbeam_channel::select_biased! {
+                            recv(control_rx) -> op => {
+                                if !handle_control(op, &mut active) {
+                                    break;
+                                }
+                            }
+                            recv(traffic_rx) -> op => match op {
+                                Ok(TrafficOp::Telemetry(frame)) => {
+                                    deliver_report(active.as_mut(), frame.as_ref());
+                                }
+                                Ok(TrafficOp::Ask { frame, reply }) => {
+                                    let outcome = deliver_frame(active.as_mut(), frame.as_ref());
+                                    let _ = reply.send(outcome);
+                                }
+                                Err(_) => {
+                                    traffic_open = false;
+                                }
+                            },
                         }
+                    } else if !handle_control(control_rx.recv(), &mut active) {
+                        break;
                     }
                 }
                 if let Some(conn) = active.take() {
@@ -116,7 +193,10 @@ impl ProcessLink {
             })?;
         Ok(Self {
             inner: Arc::new(ProcessLinkInner {
-                tx: Some(tx),
+                senders: Some(LinkSenders {
+                    control: control_tx,
+                    traffic: traffic_tx,
+                }),
                 connected: std::sync::atomic::AtomicBool::new(true),
                 thread: Mutex::new(Some(handle)),
             }),
@@ -128,20 +208,32 @@ impl ProcessLink {
         self.inner.connected.load(Ordering::Acquire)
     }
 
-    /// Enqueues a control-plane report frame without blocking on socket I/O.
+    /// Enqueues a daemon report without blocking on socket I/O.
+    ///
+    /// Advisory telemetry (`Warming`, `NonFiniteLogits`) rides the bounded traffic queue and is
+    /// dropped if full; lifecycle state transitions, update results, and faults ride the
+    /// reliable control queue so telemetry bursts can never drop them.
     pub(crate) fn send_report(&self, report: Report) {
         if !self.is_connected() {
             tracing::debug!("the process interface closed; a report goes nowhere");
             return;
         }
-        let Some(tx) = self.inner.tx.as_ref() else {
+        let Some(senders) = self.inner.senders.as_ref() else {
             return;
         };
+        let telemetry = is_telemetry(&report);
         let frame = Box::new(Upstream {
             kind: Some(upstream::Kind::Report(report)),
         });
-        if let Err(error) = tx.try_send(LinkOp::Send { frame, reply: None }) {
-            tracing::warn!(%error, "dropping daemon report because the process-link queue is full or closed");
+        if telemetry {
+            if let Err(error) = senders.traffic.try_send(TrafficOp::Telemetry(frame)) {
+                tracing::warn!(
+                    %error,
+                    "dropping telemetry report because the process-link traffic queue is full or closed"
+                );
+            }
+        } else if let Err(error) = senders.control.send(ControlOp::Report(frame)) {
+            tracing::warn!(%error, "the process-link writer stopped before taking a lifecycle report");
         }
     }
 
@@ -150,20 +242,24 @@ impl ProcessLink {
         if !self.is_connected() {
             return Err("the daemon closed this engine's process interface".to_owned());
         }
-        let Some(tx) = self.inner.tx.as_ref() else {
+        let Some(senders) = self.inner.senders.as_ref() else {
             return Err("the process-link writer has shut down".to_owned());
         };
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        let op = LinkOp::Send {
+        let op = TrafficOp::Ask {
             frame: Box::new(frame),
-            reply: Some(done_tx),
+            reply: done_tx,
         };
         if timeout.is_zero() {
-            tx.try_send(op)
+            senders
+                .traffic
+                .try_send(op)
                 .map_err(|_| "the process-link writer queue is full or closed".to_owned())?;
             return Ok(());
         }
-        tx.send_timeout(op, timeout)
+        senders
+            .traffic
+            .send_timeout(op, timeout)
             .map_err(|_| "timed out queuing outbound ask on the process interface".to_owned())?;
         done_rx
             .recv_timeout(timeout)
@@ -173,24 +269,24 @@ impl ProcessLink {
     /// Replaces the underlying daemon connection on reconnect and shuts down the previous one.
     pub(crate) fn replace(&self, next: Connection) {
         self.inner.connected.store(true, Ordering::Release);
-        if let Some(tx) = self.inner.tx.as_ref() {
-            let _ = tx.send(LinkOp::Replace(next));
+        if let Some(senders) = self.inner.senders.as_ref() {
+            let _ = senders.control.send(ControlOp::Replace(next));
         }
     }
 
     /// Marks the link closed after the daemon's read half ended.
     pub(crate) fn close(&self) {
         self.inner.connected.store(false, Ordering::Release);
-        if let Some(tx) = self.inner.tx.as_ref() {
-            let _ = tx.try_send(LinkOp::Close);
+        if let Some(senders) = self.inner.senders.as_ref() {
+            let _ = senders.control.send(ControlOp::Close);
         }
     }
 
     /// Shuts down the active connection cleanly during engine exit and joins the writer thread.
     pub(crate) fn shutdown(&self) {
         self.inner.connected.store(false, Ordering::Release);
-        if let Some(tx) = self.inner.tx.as_ref() {
-            let _ = tx.send(LinkOp::Shutdown);
+        if let Some(senders) = self.inner.senders.as_ref() {
+            let _ = senders.control.send(ControlOp::Shutdown);
         }
         if let Some(handle) = lock(&self.inner.thread).take() {
             let _ = handle.join();
@@ -208,21 +304,14 @@ struct Waiting {
 /// The process interface's carrier of its packages' outbound connection asks.
 pub(crate) struct Relay {
     link: ProcessLink,
-    /// Whether the interface agreed on `proto::CONNECTIONS` or later.
-    speaks: bool,
-    /// Whether the interface agreed on `proto::LISTENERS` or later: whether it carries listener
-    /// asks.
-    listens: bool,
     waiting: Mutex<Waiting>,
 }
 
 impl Relay {
-    /// The relay of the interface whose write half is `link` and which agreed on `agreed`.
-    pub(crate) fn new(link: ProcessLink, agreed: proto::Version) -> Self {
+    /// The relay of the interface whose write half is `link`.
+    pub(crate) fn new(link: ProcessLink) -> Self {
         Self {
             link,
-            speaks: agreed.0 >= proto::CONNECTIONS,
-            listens: agreed.0 >= proto::LISTENERS,
             waiting: Mutex::new(Waiting::default()),
         }
     }
@@ -255,13 +344,6 @@ impl Relay {
         ask: impl FnOnce(u64) -> report::Kind,
         timeout: Duration,
     ) -> Result<command::Kind, String> {
-        if !self.speaks {
-            return Err(format!(
-                "the daemon's process interface agreed on a version before {}, which carries no \
-                 outbound connection",
-                proto::CONNECTIONS
-            ));
-        }
         let (answer, answered) = crossbeam_channel::bounded(1);
         let id = {
             let mut waiting = lock(&self.waiting);
@@ -376,7 +458,6 @@ impl registry::Egress for Relay {
     }
 
     fn listen(&self, address: &str, timeout: Duration) -> Result<u64, String> {
-        self.listening()?;
         let address = address.to_owned();
         match self.ask(|id| report::Kind::Listen(Listen { id, address }), timeout)? {
             command::Kind::Listened(listened) => {
@@ -387,7 +468,6 @@ impl registry::Egress for Relay {
     }
 
     fn accept(&self, listener: u64, timeout: Duration) -> Result<Option<u64>, String> {
-        self.listening()?;
         match self.ask(|id| report::Kind::Accept(Accept { id, listener }), timeout)? {
             // Connection identities start at 1: 0 states that none waits.
             command::Kind::Accepted(accepted) => outcome(accepted.error)
@@ -397,7 +477,6 @@ impl registry::Egress for Relay {
     }
 
     fn unlisten(&self, listener: u64, timeout: Duration) -> Result<(), String> {
-        self.listening()?;
         match self.ask(
             |id| report::Kind::Unlisten(Unlisten { id, listener }),
             timeout,
@@ -407,22 +486,6 @@ impl registry::Egress for Relay {
             // A release the instance's end asks waits for nothing: its ask is written.
             Err(_) if timeout.is_zero() => Ok(()),
             Err(error) => Err(error),
-        }
-    }
-}
-
-impl Relay {
-    /// Refuses a listener ask on an interface that agreed on a version before
-    /// `proto::LISTENERS`, whose daemon would not read it.
-    fn listening(&self) -> Result<(), String> {
-        if self.listens {
-            Ok(())
-        } else {
-            Err(format!(
-                "the daemon's process interface agreed on a version before {}, which carries no \
-                 listener",
-                proto::LISTENERS
-            ))
         }
     }
 }
@@ -437,13 +500,13 @@ mod tests {
     use super::*;
     use crate::process::control::{Input, daemon};
 
-    /// A relay over one end of a process interface that agreed on `version`, with its reader
-    /// handing the control thread's commands to the returned inbox, and the daemon's end.
-    fn relay(version: u32) -> (Arc<Relay>, crossbeam_channel::Receiver<Input>, Connection) {
+    /// A relay over one end of a process interface, with its reader handing the control thread's
+    /// commands to the returned inbox, and the daemon's end.
+    fn relay() -> (Arc<Relay>, crossbeam_channel::Receiver<Input>, Connection) {
         let (engine, daemon) = UnixStream::pair().unwrap();
         let engine = Connection::new(engine).unwrap();
         let link = ProcessLink::new(engine.writer().unwrap()).unwrap();
-        let relay = Arc::new(Relay::new(link, proto::Version(version)));
+        let relay = Arc::new(Relay::new(link));
         let (inbox, commands) = crossbeam_channel::unbounded();
         daemon::read_commands(0, engine, inbox, Arc::clone(&relay)).unwrap();
         (relay, commands, Connection::new(daemon).unwrap())
@@ -479,7 +542,7 @@ mod tests {
     /// a command that answers no ask reaches the control thread.
     #[test]
     fn each_call_returns_the_answer_of_its_ask() {
-        let (relay, commands, mut daemon) = relay(proto::CONNECTIONS);
+        let (relay, commands, mut daemon) = relay();
 
         let dialing = std::thread::spawn({
             let relay = Arc::clone(&relay);
@@ -556,10 +619,10 @@ mod tests {
     }
 
     /// A call whose answer does not come within its bound fails; the answer that comes later
-    /// answers nothing. A link of a version before `CONNECTIONS` asks nothing.
+    /// answers nothing.
     #[test]
-    fn an_unanswered_ask_fails_at_its_bound_and_an_old_link_asks_nothing() {
-        let (asker, _commands, mut daemon) = relay(proto::CONNECTIONS);
+    fn an_unanswered_ask_fails_at_its_bound() {
+        let (asker, _commands, mut daemon) = relay();
         let refused = asker.dial("127.0.0.1:5557", Duration::from_millis(50));
         assert!(refused.unwrap_err().contains("did not answer"));
         let report::Kind::Dial(dial) = asked(&mut daemon) else {
@@ -574,18 +637,74 @@ mod tests {
             }),
         );
         assert!(lock(&asker.waiting).answers.is_empty());
+    }
 
-        let (old, _commands, mut daemon) = relay(proto::SERIES);
-        assert!(
-            old.dial("127.0.0.1:5557", Duration::from_secs(1))
-                .unwrap_err()
-                .contains("version")
-        );
-        assert!(
-            daemon
-                .recv::<Upstream>(Duration::from_millis(100))
-                .unwrap()
-                .is_none()
+    /// Flooding the bounded telemetry queue (past `QUEUE_CAPACITY` while the peer is not yet
+    /// draining the socket) may drop excess advisory telemetry reports, but must never drop or
+    /// crowd out lifecycle state transitions (`Serving`, `Prepared`, `RolledBack`, `Drained`).
+    #[test]
+    fn lifecycle_reports_are_never_dropped_when_telemetry_floods_the_queue() {
+        let (engine, daemon) = UnixStream::pair().unwrap();
+        let link = ProcessLink::new(Connection::new(engine).unwrap()).unwrap();
+        let mut daemon = Connection::new(daemon).unwrap();
+
+        // Enqueue far more advisory telemetry reports than `QUEUE_CAPACITY` before the daemon
+        // reads any frame, saturating the bounded traffic queue.
+        let flood = ProcessLink::QUEUE_CAPACITY * 4;
+        for index in 0..flood {
+            link.send_report(Report {
+                kind: Some(report::Kind::NonFiniteLogits(
+                    proto::process::NonFiniteLogits {
+                        request: format!("req-{index}"),
+                    },
+                )),
+            });
+        }
+
+        // Now send four distinct lifecycle state transitions; all four must arrive reliably.
+        link.send_report(Report {
+            kind: Some(report::Kind::Serving(proto::process::Serving::default())),
+        });
+        link.send_report(Report {
+            kind: Some(report::Kind::Prepared(proto::process::Prepared {
+                generation: 2,
+                ..Default::default()
+            })),
+        });
+        link.send_report(Report {
+            kind: Some(report::Kind::RolledBack(proto::process::RolledBack {
+                reason: "trial failed".to_owned(),
+                update: 9,
+            })),
+        });
+        link.send_report(Report {
+            kind: Some(report::Kind::Drained(proto::process::Drained { epoch: 3 })),
+        });
+        link.shutdown();
+
+        let mut received_lifecycle = Vec::new();
+        while let Ok(Some(upstream)) = daemon.recv::<Upstream>(Duration::from_secs(5)) {
+            if let Some(upstream::Kind::Report(Report { kind: Some(kind) })) = upstream.kind {
+                match kind {
+                    report::Kind::Serving(_) => received_lifecycle.push("serving"),
+                    report::Kind::Prepared(p) if p.generation == 2 => {
+                        received_lifecycle.push("prepared");
+                    }
+                    report::Kind::RolledBack(r) if r.update == 9 => {
+                        received_lifecycle.push("rolled_back");
+                    }
+                    report::Kind::Drained(d) if d.epoch == 3 => {
+                        received_lifecycle.push("drained");
+                    }
+                    report::Kind::NonFiniteLogits(_) => {}
+                    other => panic!("unexpected report: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            received_lifecycle,
+            vec!["serving", "prepared", "rolled_back", "drained"],
+            "every lifecycle transition must be delivered in order despite telemetry flood"
         );
     }
 }
