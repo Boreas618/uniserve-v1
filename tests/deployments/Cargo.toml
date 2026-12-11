@@ -12,6 +12,7 @@ members = [
     "ergo",
     "handler-trap",
     "hierarchical",
+    "layout",
     "minimax-h3",
     "pd-schedule",
     "prefill-share",

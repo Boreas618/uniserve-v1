@@ -486,9 +486,14 @@ impl EpochLoop {
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
+        let launch_states = self.launch.policy_states.clone();
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
             let mut guard = service::lock(&slot);
+            let fresh = guard.is_none();
             let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
+            if fresh && !launch_states.is_empty() {
+                host.restore_policies(&launch_states);
+            }
             let target_lost = match host.target_lost() {
                 hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
                 hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
@@ -502,7 +507,10 @@ impl EpochLoop {
     }
 
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
-    /// optional `req.trial` and `req.events`, responding with `ControllerDecision`.
+    /// optional `req.trial`, `req.events`, and daemon-owned `req.policy_states`, responding with
+    /// `ControllerDecision` (including updated `Controller`, `Schedule`, and `Allocator` soft
+    /// state). When `req.snapshot_only` is set, captures policy soft state without invoking
+    /// `Controller::tune` or advancing periodic timers.
     pub(in crate::process) fn tune_controllers(
         &mut self,
         front: usize,
@@ -516,7 +524,42 @@ impl EpochLoop {
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
+        let schedulers = self
+            .engine
+            .as_ref()
+            .map(crate::process::topology::start::Engine::inboxes)
+            .unwrap_or_default();
+        let launch_states = self.launch.policy_states.clone();
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+            let snapshot_scheduler = || -> Vec<proto::config::PolicyState> {
+                let Some(scheduler) = schedulers.first() else {
+                    return Vec::new();
+                };
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                if scheduler
+                    .send(crate::scheduler::Message::SavePolicies(tx))
+                    .is_err()
+                {
+                    return Vec::new();
+                }
+                rx.recv().unwrap_or_default()
+            };
+
+            if req.snapshot_only {
+                let mut states = {
+                    let mut guard = service::lock(&slot);
+                    guard
+                        .as_mut()
+                        .map_or_else(Vec::new, controllers::ControllerHost::save_synced_policies)
+                };
+                states.extend(snapshot_scheduler());
+                let decision = wire::ControllerDecision {
+                    policy_states: states.into_iter().map(Into::into).collect(),
+                    ..Default::default()
+                };
+                return Ok(Some(wire::operated::Reports::ControllerDecision(decision)));
+            }
+
             let options: hlse::options::Options = hlse::abi::decode(&req.options)
                 .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
             let trial: Option<hlse::controller::Trial> = req
@@ -535,6 +578,11 @@ impl EpochLoop {
                     labels: event.labels.into_iter().collect(),
                 })
                 .collect();
+            let incoming_states: Vec<proto::config::PolicyState> = if req.policy_states.is_empty() {
+                launch_states
+            } else {
+                req.policy_states.into_iter().map(Into::into).collect()
+            };
             // A trial's readings reach the controllers as the deployment's series, which the
             // leader daemon publishes and hands every engine (`EngineCommand::series`).
             let ctx = controllers::ControllerContext {
@@ -549,7 +597,14 @@ impl EpochLoop {
             // call and reads the first options one returned.
             let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
             let asked = controllers::Asked::of(&ctx, answering);
-            let tuned = host.tune(&options, ctx, asked);
+            let tuned = host.tune_with_policies(&options, ctx, asked, &incoming_states);
+            drop(guard);
+
+            let mut policy_states = tuned.policy_states;
+            policy_states.extend(snapshot_scheduler());
+            let policy_states: Vec<wire::PolicyState> =
+                policy_states.into_iter().map(Into::into).collect();
+
             let mut answers = Vec::with_capacity(tuned.answers.len());
             for answer in tuned.answers {
                 let proposed = answer
@@ -566,6 +621,7 @@ impl EpochLoop {
                 wire::ControllerDecision {
                     answers,
                     next_ns: tuned.next_ns,
+                    policy_states,
                     ..Default::default()
                 }
             } else {
@@ -576,6 +632,7 @@ impl EpochLoop {
                         .map(|answer| answer.controller.clone())
                         .unwrap_or_default(),
                     proposed: first.and_then(|answer| answer.proposed),
+                    policy_states,
                     ..Default::default()
                 }
             };

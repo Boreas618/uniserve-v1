@@ -236,6 +236,36 @@ impl EpochLoop {
         self.services
             .handlers
             .set_probing(engine.observability.probing.clone());
+        // Restore daemon-persisted `Schedule` and `Allocator` soft state into every scheduler
+        // before the new epoch announces `Parked` or `Serving` and before any request steps.
+        if !self.launch.policy_states.is_empty() {
+            let scheduler_states: Vec<proto::config::PolicyState> = self
+                .launch
+                .policy_states
+                .iter()
+                .filter(|policy| {
+                    matches!(
+                        registry::PolicyKind::from_interface(&policy.interface),
+                        Some(registry::PolicyKind::Schedule | registry::PolicyKind::Allocator)
+                    ) && !policy.state.is_empty()
+                })
+                .cloned()
+                .collect();
+            if !scheduler_states.is_empty() {
+                for inbox in engine.inboxes() {
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    if inbox
+                        .send(crate::scheduler::Message::RestorePolicies(
+                            scheduler_states.clone(),
+                            tx,
+                        ))
+                        .is_ok()
+                    {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+        }
         self.engine = Some(engine);
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();

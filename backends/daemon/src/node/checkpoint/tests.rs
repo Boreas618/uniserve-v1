@@ -400,6 +400,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         spoken: Vec::new(),
         highest_epoch: 7,
         launches: Vec::new(),
+        policy_states: Vec::new(),
     };
     let encoded = encode_switchover(&payload).unwrap();
     let (decoded, _) = decode_and_validate_switchover(&encoded, "model", "10.0.0.2").unwrap();
@@ -442,6 +443,91 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
     .unwrap();
     let (decoded_old, _) = decode_and_validate_switchover(&pre_fix, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded_old.highest_epoch, 0);
+    assert!(decoded_old.policy_states.is_empty());
+}
+
+/// Both in-place daemon exec (`ServingState`) and cross-host leader switchover
+/// (`SwitchoverPayload`) preserve `Checkpointable` policy soft states across all four policy
+/// interfaces (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
+#[test]
+fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
+    let policy_states = vec![
+        proto::config::PolicyState {
+            interface: "Allocator".to_owned(),
+            key: "allocator".to_owned(),
+            state: b"alloc-state".to_vec(),
+        },
+        proto::config::PolicyState {
+            interface: "Controller".to_owned(),
+            key: "layout".to_owned(),
+            state: b"layout-state".to_vec(),
+        },
+        proto::config::PolicyState {
+            interface: "KvConnector".to_owned(),
+            key: "kv".to_owned(),
+            state: b"kv-state".to_vec(),
+        },
+        proto::config::PolicyState {
+            interface: "Schedule".to_owned(),
+            key: "schedule".to_owned(),
+            state: b"sched-state".to_vec(),
+        },
+    ];
+
+    // 1. Cross-host leader switchover (`SwitchoverPayload`).
+    let mut config = Config::default();
+    config.checkpoint.model = Some("org/model".to_owned());
+    config.placement.hosts = vec!["10.0.0.2".to_owned()];
+    let payload = SwitchoverPayload {
+        format: FORMATS.newest(),
+        deployment: "model".to_owned(),
+        revision: 3,
+        elapsed_s: 0.5,
+        config: crate::config::printed(&config).unwrap(),
+        stated: Vec::new(),
+        api_key: None,
+        revisions: crate::package::revision::ExportedRevisions {
+            current: None,
+            revisions: Vec::new(),
+        },
+        replicas: Vec::new(),
+        adapters: std::collections::BTreeMap::new(),
+        admissions_paused: false,
+        jobs: Vec::new(),
+        peer_secret: None,
+        spoken: Vec::new(),
+        highest_epoch: 2,
+        launches: Vec::new(),
+        policy_states: policy_states.clone(),
+    };
+    let encoded = encode_switchover(&payload).unwrap();
+    let (decoded, _) = decode_and_validate_switchover(&encoded, "model", "10.0.0.2").unwrap();
+    assert_eq!(decoded.policy_states, policy_states);
+
+    // 2. In-place daemon exec (`ServingState`).
+    let serving = ServingState {
+        requests: service::ListenerSnapshot {
+            fd: 0,
+            endpoint: service::Endpoint::unix("/tmp/requests.sock"),
+        },
+        replicas: Vec::new(),
+        adapters: std::collections::BTreeMap::new(),
+        admissions_paused: false,
+        highest_epoch: 2,
+        launches: Vec::new(),
+        policy_states: policy_states.clone(),
+    };
+    let encoded_serving = service::msgpack::encode(&serving).unwrap();
+    let decoded_serving: ServingState = service::msgpack::decode(&encoded_serving).unwrap();
+    assert_eq!(decoded_serving.policy_states, policy_states);
+
+    // 3. `EngineArgs` JSON round-trip (epoch launches).
+    let mut args =
+        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    args.policy_states = policy_states.clone();
+    let json = serde_json::to_string(&args).unwrap();
+    let decoded_args: proto::config::EngineArgs = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded_args.policy_states, policy_states);
 }
 
 /// The map field `name` of the map `value`.

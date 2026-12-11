@@ -77,6 +77,20 @@ struct Dialed {
     answered: bool,
 }
 
+/// One metric sample emitted by a package through [`hlse::counter!`], [`hlse::gauge!`], or
+/// [`hlse::histogram!`] during a [`Base::run`] call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedMetric {
+    /// Instrument kind (`0` = counter, `1` = gauge, `2` = histogram).
+    pub kind: u32,
+    /// Metric name.
+    pub name: String,
+    /// Label `(key, value)` pairs in emission order.
+    pub labels: Vec<(String, String)>,
+    /// Recorded value.
+    pub value: f64,
+}
+
 /// The base of a test: request records by identifier, the serving options, each group's hit of
 /// each request, the arenas of the host and the pages held in them, the value each time series
 /// reads, and the instant of the step.
@@ -102,6 +116,8 @@ pub struct Base {
     connections: BTreeMap<u32, Dialed>,
     /// The records the package logged, by level number and message, oldest first.
     logged: Vec<(u32, String)>,
+    /// The metric samples the package wrote, oldest first.
+    metrics: Vec<RecordedMetric>,
 }
 
 impl Default for Base {
@@ -136,7 +152,18 @@ impl Base {
             peers: BTreeMap::new(),
             connections: BTreeMap::new(),
             logged: Vec::new(),
+            metrics: Vec::new(),
         }
+    }
+
+    /// The metric samples the package wrote, oldest first.
+    pub fn metrics(&self) -> &[RecordedMetric] {
+        &self.metrics
+    }
+
+    /// Clears recorded metric samples so subsequent assertions inspect only new emissions.
+    pub fn clear_metrics(&mut self) {
+        self.metrics.clear();
     }
 
     /// The messages the package logged, oldest first.
@@ -631,7 +658,16 @@ impl Metrics for Base {
         u32::try_from(index + 1).unwrap_or(0)
     }
 
-    fn metric(&mut self, _kind: u32, _message: &[u8], _value: f64) {}
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        if let Ok((name, labels)) = hlse::abi::decode::<(String, Vec<(String, String)>)>(message) {
+            self.metrics.push(RecordedMetric {
+                kind,
+                name,
+                labels,
+                value,
+            });
+        }
+    }
 
     fn log(&mut self, level: u32, message: &str) {
         self.logged.push((level, message.to_owned()));

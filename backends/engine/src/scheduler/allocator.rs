@@ -805,6 +805,52 @@ impl Allocator {
             instance.set_checkpoint_interval(interval);
         }
     }
+
+    /// Saves the allocator's opaque [`hlse::Checkpointable`] soft state from the primary ledger
+    /// (native `Slabs` or custom Wasm `Allocator` via unified [`registry::PolicyKind::Allocator`]).
+    pub(super) fn save_state(&mut self) -> Vec<u8> {
+        for instance in &mut self.instances {
+            let saved = match &mut instance.backend {
+                Backend::Native(slabs) => hlse::Checkpointable::save(slabs),
+                Backend::Custom(wasm) => match wasm
+                    .registry
+                    .save_policy(registry::PolicyKind::Allocator, KEY)
+                {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(%error, "saving custom allocator soft state failed");
+                        Vec::new()
+                    }
+                },
+            };
+            if !saved.is_empty() {
+                return saved;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Restores opaque [`hlse::Checkpointable`] soft state into every ledger instance of this
+    /// allocator. Empty state bytes are a no-op.
+    pub(super) fn restore_state(&mut self, state: &[u8]) {
+        if state.is_empty() {
+            return;
+        }
+        for instance in &mut self.instances {
+            match &mut instance.backend {
+                Backend::Native(slabs) => hlse::Checkpointable::restore(slabs, state.to_vec()),
+                Backend::Custom(wasm) => {
+                    if let Err(error) = wasm.registry.restore_policy(
+                        registry::PolicyKind::Allocator,
+                        KEY,
+                        state.to_vec(),
+                    ) {
+                        tracing::warn!(%error, "restoring custom allocator soft state failed");
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl LedgerAllocator {
@@ -3109,5 +3155,89 @@ mod tests {
             .answer((3, false), None, &[demand(SLAB)], None, |_| None, |_| 0)
             .expect("allocate after bulk free");
         assert_eq!(offsets(fresh), vec![Some(0)]);
+    }
+
+    /// Custom Wasm `Allocator` soft state round-trips through `Allocator::{save_state, restore_state}`
+    /// across independent allocator instances using unified `PolicyKind::Allocator`.
+    #[test]
+    fn custom_wasm_allocator_save_and_restore_state_roundtrips() {
+        let default_reply = hlse::interface::output(&vec![0x11_u8, 0x22_u8]).unwrap();
+        let default_len = default_reply.len();
+        let default_hex: String = default_reply.iter().map(|b| format!("\\{b:02x}")).collect();
+        let ok_unit = hlse::interface::output(&()).unwrap();
+        let ok_unit_len = ok_unit.len();
+        let ok_unit_hex: String = ok_unit.iter().map(|b| format!("\\{b:02x}")).collect();
+        let wat = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "Allocator")
+                (data (i32.const 32) "allocator")
+                (data (i32.const 128) "{default_hex}")
+                (data (i32.const 160) "{ok_unit_hex}")
+                (global $len (mut i32) (i32.const 0))
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 512)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param i32) (param i32) (param $method i32)
+                    (param i32) (param $in_len i32) (result i64)
+                    (if (i32.eq (local.get $method) (i32.const {save}))
+                        (then
+                            (if (i32.eqz (global.get $len))
+                                (then
+                                    (return (i64.or
+                                        (i64.shl (i64.extend_i32_u (i32.const 128)) (i64.const 32))
+                                        (i64.extend_i32_u (i32.const {default_len})))))
+                                (else
+                                    (return (i64.or
+                                        (i64.shl (i64.extend_i32_u (i32.const 511)) (i64.const 32))
+                                        (i64.extend_i32_u (i32.add (global.get $len) (i32.const 1)))))))))
+                    (if (i32.eq (local.get $method) (i32.const {restore}))
+                        (then
+                            (global.set $len (local.get $in_len))
+                            (return (i64.or
+                                (i64.shl (i64.extend_i32_u (i32.const 160)) (i64.const 32))
+                                (i64.extend_i32_u (i32.const {ok_unit_len}))))))
+                    (unreachable))
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register
+                        (i32.const 0) (i32.const 9)
+                        (i32.const 32) (i32.const 9)
+                        (i32.const 1) (i32.const 0)))
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+            save = registry::PolicyKind::Allocator.save_method(),
+            restore = registry::PolicyKind::Allocator.restore_method(),
+        );
+        let module = Module::new(&wat::parse_str(&wat).expect("allocator wat parses"))
+            .expect("allocator wasm compiles");
+        let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
+        let mut alloc1 = Allocator::new(
+            Some(module.clone()),
+            Records::default(),
+            (fuel, 1, 0),
+            vec![],
+            vec![],
+        )
+        .expect("alloc1 opens");
+        assert_eq!(alloc1.save_state(), vec![0x11, 0x22]);
+
+        let updated = b"allocator-epoch-state".to_vec();
+        alloc1.restore_state(&updated);
+        let saved = alloc1.save_state();
+        assert_eq!(saved, updated);
+
+        let mut alloc2 = Allocator::new(
+            Some(module),
+            Records::default(),
+            (fuel, 1, 0),
+            vec![],
+            vec![],
+        )
+        .expect("alloc2 opens");
+        alloc2.restore_state(&saved);
+        assert_eq!(alloc2.save_state(), updated);
     }
 }

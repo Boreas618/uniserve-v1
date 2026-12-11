@@ -359,6 +359,7 @@ impl Node {
             Ok(jobs) => jobs,
             Err(error) => return rollback(format!("{error:#}")).await,
         };
+        let policy_states = leader.snapshot_live_policy_states(None).await;
         let payload = checkpoint::SwitchoverPayload {
             format: checkpoint::FORMATS.newest(),
             deployment: self.deployment.clone(),
@@ -376,6 +377,7 @@ impl Node {
             spoken,
             highest_epoch: leader.epochs().highest_epoch(),
             launches: leader.updater().launch_records(),
+            policy_states,
         };
         let payload_bytes = match checkpoint::encode_switchover(&payload) {
             Ok(bytes) => bytes,

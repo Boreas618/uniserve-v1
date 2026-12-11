@@ -155,6 +155,8 @@ fn main() {
 
 A controller proposes the deployment's next options: an implementation of `hlse::controller::Controller` (`period`, `tune`, and `target_lost`) that the deployment's `main` registers under its name with `hlse::register::controller`. It runs in the engine's WebAssembly runtime: `tune` is called every `period`, at each lifecycle event the deployment records (`hlse::controller::events()`) and, during an update's trial, at each report of the trial's schedulers, with the serving options (`hlse::options::Options`: `model`, `max_model_len`, `max_num_batched_tokens`, `max_running_requests`, `chunked_prefill_size`, `tensor_parallel_size`, `data_parallel_size`), and it reads the deployment's time series with `hlse::stats::stats(name)` (`.window(span).p99()`, `.p50()`, `.rate()`). What `tune` returns, unless `None` or the same options, is submitted as an update whose revision names the controller as its `submitter`, with the effects its options declare: the options it changed take its values and every other option keeps the serving revision's. During a trial `hlse::controller::trial()` states the kept side's options, and an answer equal to them rolls the update back. Options the deployment refused are not submitted again from the same controller while the same revision serves.
 
+Every policy package implementing `hlse::Checkpointable` (`Schedule`, `Allocator`, `KvConnector`, and `Controller`) has its soft state persisted by the leader daemon through one unified path: the daemon captures updated state bytes after controller evaluations and before epoch launches or daemon handovers, restores them before the first scheduling step or controller call on a new epoch, replaced engine, or reloaded package, and carries them across in-place daemon restarts and cross-host leader switchovers.
+
 ```rust
 // The deployment's main: halve the chunk while p99 TPOT misses 50 ms, double it while p99 TTFT
 // misses 1 s, within [512, 8192].
@@ -173,7 +175,7 @@ The built-in controllers in `packages/controllers`:
 | Controller | Returns |
 | --- | --- |
 | `chunk` | `chunked_prefill_size`: halved while p99 TPOT is over `tpot`, down to `low`; doubled while p99 TTFT is over `ttft` and TPOT is not, up to `high` |
-| `layout` | `tensor_parallel_size` and `data_parallel_size` of the listed layout whose measured throughput at the running load exceeds the serving one's by more than `margin` |
+| `layout` | `tensor_parallel_size` and `data_parallel_size`: tries each unmeasured listed `(tp, dp)` layout once per running-request range, publishes every measured throughput as `hlse_layout_tokens_per_second`, and thereafter switches only when another layout's measured throughput exceeds the serving one's by more than `margin`. Applies only to deployments describing their parallel layout with `tensor_parallel_size` and `data_parallel_size` (deployments using custom explicit `worker_groups` layouts or unlisted sizes are left untouched). |
 | `trial` (built in) | The kept side's options, which rolls the update back, when a threshold of its `Thresholds` is passed ([The trial controller](#the-trial-controller)) |
 
 #### The trial controller
