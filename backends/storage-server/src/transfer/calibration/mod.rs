@@ -1919,6 +1919,19 @@ mod tests {
             Calibration::flags(true, None, &req_with_fabric),
             vec!["--host-only", "--reads", "--mooncake-reads"]
         );
+
+        // Explicit `Transports::Rdma` omits `RemotePath::Fabric` even on fabric-capable GPUs so
+        // RDMA-only deployments and loopback tests never require or emit `--fabric`.
+        let rdma_only = ::storage::ServerSettings {
+            nixl_transports: ::storage::settings::Transports::Rdma,
+            ..settings
+        };
+        let req_rdma_only = Calibration::required(&rdma_only, with_fabric);
+        assert_eq!(req_rdma_only, vec![RemotePath::Read, RemotePath::Mooncake]);
+        assert_eq!(
+            Calibration::flags(false, None, &req_rdma_only),
+            vec!["--reads", "--mooncake-reads"]
+        );
     }
 
     /// Every `(host_only, stale, required)` combination across `--when-quiet`, bounded,

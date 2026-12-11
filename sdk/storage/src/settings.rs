@@ -223,11 +223,12 @@ impl ServerSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transports {
-    /// The transports UCX selects by itself.
+    /// The transports UCX selects by itself, plus NVLink fabric handles when the host's GPUs and
+    /// IMEX fabric support them.
     Selected,
-    /// RDMA between processes (UCX's `rc`) and CUDA copies within one (`cuda_copy`): the bytes of
-    /// a READ cross the network adapter even between two processes of one host, as between two
-    /// hosts.
+    /// RDMA between processes (UCX's `rc`) and CUDA copies within one (`cuda_copy`), without
+    /// NVLink fabric bypass: the bytes of a READ cross the network adapter even between two
+    /// processes of one host (including hosts with NVLink fabric), as between two hosts.
     Rdma,
 }
 
