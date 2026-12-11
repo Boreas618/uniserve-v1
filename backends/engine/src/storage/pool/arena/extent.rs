@@ -327,6 +327,7 @@ impl Extent {
         *ledger.live.entry(end).or_default() += 1;
         *ledger.ro_live.entry(ro_end).or_default() += 1;
         drop(ledger);
+        let segmented = storage.as_ref().is_some_and(|s| s.is_segmented());
         let launched = Launched {
             held: Arc::clone(&self.0),
             end,
@@ -335,8 +336,17 @@ impl Extent {
         };
         // SAFETY: the share keeps the storage, and with it the reservation, alive; the units of
         // `[0, end)` stay mapped while it lives, since a give-back past `end` waits for it
-        // (`wait_returned`) before it unmaps them.
-        Ok(unsafe { Lease::new(Arc::new(launched), range) })
+        // (`wait_returned`) before it unmaps them. For segmented arenas (dual-arena VMM), segment
+        // 0 may start unmapped (`ro_held == 0`) or sit before a guard hole, so the launch lease
+        // pins the reservation (`Lease::reservation`) while `Arena::range` narrows with
+        // `Lease::narrow` to mint a live `DeviceModel` trace lease on each directly copied slice.
+        Ok(unsafe {
+            if segmented {
+                Lease::reservation(Arc::new(launched), range)
+            } else {
+                Lease::new(Arc::new(launched), range)
+            }
+        })
     }
 
     /// Non-blocking check: whether zero live launch leases currently reach past byte `from`.

@@ -2250,9 +2250,15 @@ impl<P: Send + 'static> DualMapping<P> {
         self.table.take_release_parked_indices(indices)
     }
 
-    /// Kernel-facing [`Lease`] covering the entire reserved kernel VA range `[kernel_address,
-    /// kernel_address + kernel_len)` and keeping this [`DualMapping`] alive until every lease
-    /// drops.
+    /// Kernel-facing reservation [`Lease`] covering the entire reserved kernel VA range
+    /// `[kernel_address, kernel_address + kernel_len)` and keeping this [`DualMapping`] alive
+    /// until every lease drops.
+    ///
+    /// Mints a reservation lease ([`Lease::reservation`]) rather than a direct-mapping lease on
+    /// segment 0, because individual segments (including segment 0) may start unmapped or be
+    /// unmapped, parked, and moved while the reservation lives. Narrowing via [`Lease::slice`] or
+    /// [`Lease::narrow`] for a direct copy/fill still mints a live `DeviceModel` trace lease at
+    /// the narrowed mapped slice.
     pub fn kernel_lease(self: &Arc<Self>) -> Lease
     where
         P: Sync,
@@ -2261,8 +2267,10 @@ impl<P: Send + 'static> DualMapping<P> {
             DevicePtr::from_address(self.table.kernel_address),
             self.kernel_bytes,
         );
-        // SAFETY: `Arc<Self>` keeps `self` and its VA ranges alive until every lease drops.
-        unsafe { Lease::new(Arc::clone(self), range) }
+        // SAFETY: `Arc<Self>` keeps `self` and its VA reservations alive until every lease drops;
+        // individual segment lifetimes are enforced by `DualMapping` / `PermissionMap` and by the
+        // narrowed direct leases minted for copies and fills.
+        unsafe { Lease::reservation(Arc::clone(self), range) }
     }
 
     /// Kernel-facing [`Lease`] narrowed to segment `index` (`ReadOnly` for
