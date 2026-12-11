@@ -1479,3 +1479,292 @@ fn advance_during_publish_defers_migrate_ahead_of_pending_publishes() {
     assert_eq!(q_pub2.demands(), &[pub2]);
     assert_apart(&ro);
 }
+
+#[test]
+fn mass_late_retire_and_bulk_leaf_drain_preserves_refusals_and_snapshot() {
+    const COUNT: usize = 4_096;
+    const PAGE_BYTES: u64 = 4096;
+    let total_bytes = (COUNT as u64 + 16) * PAGE_BYTES;
+    let mut arenas = ledger(total_bytes, total_bytes);
+
+    let demands: Vec<Demand> = (1..=COUNT)
+        .map(|b| demand(b, DEVICE, PAGE_BYTES, PAGE_BYTES))
+        .collect();
+    let offsets: Vec<Option<u64>> = (0..COUNT as u64).map(|i| Some(i * PAGE_BYTES)).collect();
+    let placed = place(&mut arenas, 1, demands, offsets);
+    assert_eq!(
+        placed
+            .iter()
+            .filter(|o| matches!(o, Output::Place(_)))
+            .count(),
+        COUNT
+    );
+
+    // Open a `Migrate` question, then release 4,094 pages (spanning >64 extent leaves) and
+    // late-pin block 4,095 while the question is open.
+    let question = moves_asked(&mut arenas, OWNER.0, 1);
+    let mut retired_pages = Vec::with_capacity(COUNT - 2);
+    for idx in 0..(COUNT - 2) {
+        let block = idx + 1;
+        let page = Page {
+            arena: DEVICE,
+            offset: idx as u64 * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        };
+        retired_pages.push(page);
+        arenas.take(Input::Release {
+            block,
+            pages: vec![page],
+            after: vec![stamp(2)],
+        });
+        let _ = drain(&mut arenas);
+    }
+    let pinned_block = COUNT - 1;
+    let pinned_page = Page {
+        arena: DEVICE,
+        offset: (COUNT - 2) as u64 * PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+    arenas.take(Input::Pin {
+        queue: OTHER,
+        block: pinned_block,
+    });
+    let _ = drain(&mut arenas);
+
+    // Snapshot & restore while `late`, `late_retired` (4,094 pages), and `Question::Migrate` are live.
+    let snap = arenas.stated(0).expect("outputs drained before snapshot");
+    assert_eq!(snap.late, vec![pinned_block]);
+    assert_eq!(snap.late_retired.len(), COUNT - 2);
+    assert!(
+        snap.late_retired
+            .windows(2)
+            .all(|w| (w[0].arena, w[0].offset, w[0].bytes) < (w[1].arena, w[1].offset, w[1].bytes)),
+        "snapshot late_retired must remain canonically sorted"
+    );
+    let mut arenas = Arenas::restore(&snap).expect("restore with mass late_retired");
+
+    let movable_block = COUNT;
+    let movable_src = Page {
+        arena: DEVICE,
+        offset: (COUNT - 1) as u64 * PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+    let movable_dst = Page {
+        arena: HOST,
+        offset: 0,
+        bytes: PAGE_BYTES,
+    };
+    let bogus_src = Page {
+        arena: DEVICE,
+        offset: (COUNT as u64 + 4) * PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+
+    let mut proposed: Vec<(Page, Location)> = Vec::with_capacity(COUNT + 1);
+    for (i, &p) in retired_pages.iter().enumerate() {
+        proposed.push((
+            p,
+            Location::Page(Page {
+                arena: HOST,
+                offset: (i as u64 + 1) * PAGE_BYTES,
+                bytes: PAGE_BYTES,
+            }),
+        ));
+    }
+    proposed.push((
+        pinned_page,
+        Location::Page(Page {
+            arena: HOST,
+            offset: (COUNT as u64) * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        }),
+    ));
+    proposed.push((movable_src, Location::Page(movable_dst)));
+    proposed.push((
+        bogus_src,
+        Location::Page(Page {
+            arena: HOST,
+            offset: (COUNT as u64 + 1) * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        }),
+    ));
+
+    arenas.take(question.answer(proposed));
+    let outs = drain(&mut arenas);
+    let moves: Vec<&Move> = outs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        moves.len(),
+        1,
+        "only the single movable page should start moving"
+    );
+    assert_eq!(moves[0].block, movable_block);
+    assert_eq!(moves[0].page(), movable_src);
+    assert_eq!(moves[0].to(), Location::Page(movable_dst));
+    assert_eq!(
+        arenas.refusals(),
+        1,
+        "all late-retired and late-pinned moves must drop with 0 refusals; only bogus_src refuses"
+    );
+
+    // Advance stamp 2: all 4,094 retired pages across >64 leaves deallocate in one sweep.
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 2,
+    });
+    let freed: Vec<Page> = drain(&mut arenas)
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Deallocate(d) => Some(d.pages().to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(freed.len(), COUNT - 2);
+    assert_eq!(arenas.arenas()[0].held().len(), 2);
+    assert_eq!(
+        hold_at(&arenas, pinned_page),
+        Some(Hold::Live(pinned_block))
+    );
+    assert_eq!(
+        hold_at(&arenas, movable_src),
+        Some(Hold::Live(movable_block))
+    );
+    assert_apart(&arenas);
+}
+
+#[test]
+fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invariants() {
+    const TOTAL_PAGES: usize = 2_048;
+    const FLIGHT_COUNT: usize = 512;
+    const PAGE_BYTES: u64 = 4096;
+    let arena_bytes = (TOTAL_PAGES as u64 + 16) * PAGE_BYTES;
+    let mut arenas = ledger(arena_bytes, arena_bytes);
+
+    let demands: Vec<Demand> = (1..=TOTAL_PAGES)
+        .map(|b| demand(b, DEVICE, PAGE_BYTES, PAGE_BYTES))
+        .collect();
+    let offsets: Vec<Option<u64>> = (0..TOTAL_PAGES as u64)
+        .map(|i| Some(i * PAGE_BYTES))
+        .collect();
+    let _ = place(&mut arenas, 1, demands, offsets);
+
+    // Start 512 simultaneous flights spread sparsely across all 32 leaves of DEVICE into HOST.
+    let question = moves_asked(&mut arenas, OWNER.0, 1);
+    let mut proposed = Vec::with_capacity(FLIGHT_COUNT);
+    for f in 0..FLIGHT_COUNT {
+        let src_slot = (f * 4) as u64;
+        let src = Page {
+            arena: DEVICE,
+            offset: src_slot * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        };
+        let dst = Page {
+            arena: HOST,
+            offset: f as u64 * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        };
+        proposed.push((src, Location::Page(dst)));
+    }
+    arenas.take(question.answer(proposed));
+    let mut active: Vec<Move> = drain(&mut arenas)
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active.len(), FLIGHT_COUNT);
+    assert_eq!(arenas.flights().len(), FLIGHT_COUNT);
+    assert_eq!(arenas.refusals(), 0);
+
+    // Snapshot & restore with all 512 flights live.
+    let snap = arenas.stated(0).expect("outputs drained before snapshot");
+    assert_eq!(snap.flights.len(), FLIGHT_COUNT);
+    let mut arenas = Arenas::restore(&snap).expect("restore with 512 simultaneous flights");
+    for mv in &active {
+        assert!(arenas.has_flight_from(mv.page()));
+    }
+
+    // Complete flights in mixed order (middle, last, first) alternating ok=true/false, advancing
+    // after each ok=true move so each retirement compacts a single sparse page in place while
+    // HOST remains clean (skipped in O(1)).
+    let mut step = 2u64;
+    let mut expected_host_live = 0usize;
+    let mut expected_device_freed = 0usize;
+    let mut round = 0usize;
+    while !active.is_empty() {
+        let pick = match round % 3 {
+            0 => active.len() / 2,
+            1 => active.len() - 1,
+            _ => 0,
+        };
+        let mv = active.swap_remove(pick);
+        let block = mv.block;
+        let src = mv.page();
+        let to = mv.to();
+        let ok = round % 4 != 3;
+        arenas.take(mv.finished(ok, vec![stamp(step)]));
+        let outs = drain(&mut arenas);
+        assert!(!arenas.has_flight_from(src));
+        if ok {
+            expected_host_live += 1;
+            expected_device_freed += 1;
+            assert!(outs.iter().any(|o| matches!(o, Output::Repointed(_))));
+            let Location::Page(dst) = to else {
+                panic!("expected page destination");
+            };
+            assert_eq!(hold_at(&arenas, dst), Some(Hold::Live(block)));
+            assert!(matches!(hold_at(&arenas, src), Some(Hold::Retired { .. })));
+            // Advance reader stamp immediately to force single-page sparse leaf compaction.
+            arenas.take(Input::Advance {
+                client: OWNER.0,
+                group: GROUP,
+                completed: step,
+            });
+            let adv_outs = drain(&mut arenas);
+            assert!(
+                adv_outs
+                    .iter()
+                    .any(|o| matches!(o, Output::Deallocate(d) if d.pages() == [src])),
+                "retired source page must deallocate on Advance"
+            );
+            assert_eq!(hold_at(&arenas, src), None);
+            if let Some(Output::Migrate(q)) = adv_outs
+                .into_iter()
+                .find(|o| matches!(o, Output::Migrate(_)))
+            {
+                arenas.take(q.answer(Vec::new()));
+                let _ = drain(&mut arenas);
+            }
+            step += 1;
+        } else {
+            let Location::Page(dst) = to else {
+                panic!("expected page destination");
+            };
+            assert!(
+                outs.iter()
+                    .any(|o| matches!(o, Output::Deallocate(d) if d.pages() == [dst])),
+                "failed move destination must deallocate immediately"
+            );
+            assert_eq!(hold_at(&arenas, src), Some(Hold::Live(block)));
+            assert_eq!(hold_at(&arenas, dst), None);
+        }
+        round += 1;
+    }
+
+    assert!(arenas.flights().is_empty());
+    assert_eq!(arenas.refusals(), 0);
+    assert_eq!(
+        arenas.arenas()[0].held().len(),
+        TOTAL_PAGES - expected_device_freed
+    );
+    assert_eq!(arenas.arenas()[1].held().len(), expected_host_live);
+    assert_apart(&arenas);
+}

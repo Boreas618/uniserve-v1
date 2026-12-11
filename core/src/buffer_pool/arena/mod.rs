@@ -282,8 +282,8 @@ pub struct Arenas {
     /// block never pins sibling blocks sharing its `Grow` page set. Reconstructed on
     /// `BufferPool::from_snapshot` from `ro_ledger` external publishes (`FORMATS` stays 17).
     pub(super) page_pins: DenseMap<(u32, u64, u64), u8>,
-    /// Derived O(1) index of all active flight source pages (`all_flight_pages == { fl.from }`).
-    pub(super) all_flight_pages: DenseMap<(u32, u64, u64), u8>,
+    /// Derived O(1) index of all active flight source pages (`all_flight_pages[fl.from] == fl.id`).
+    pub(super) all_flight_pages: DenseMap<(u32, u64, u64), u64>,
     /// Derived O(1) index of active external-publish flight source pages.
     pub(super) external_flight_pages: DenseMap<(u32, u64, u64), u8>,
     /// Derived O(1) refcount of non-cancelled `copy_of = Page(src)` demands across
@@ -292,22 +292,24 @@ pub struct Arenas {
     /// Whether the lessee's session is open: a lease passed on while it is names every live
     /// block for it; once it closed, its tables are gone and a lease names nothing for it.
     pub(super) lessee_open: bool,
-    /// The blocks whose fixity was stated ([`Output::Fixed`]) while the open `migrate` question
-    /// was asked: the allocator answered without knowing it, so a move of such a block is dropped
-    /// without a refusal ([`Arenas::refusals`]). Empty while no `migrate` question is open. It
-    /// decides only what is counted, so the abstraction leaves it out.
-    pub(super) late: Vec<BlockId>,
-    /// The pages retired while the open `migrate` question was asked: the allocator answered
-    /// without knowing they left `Hold::Live`, so a move from one of them is dropped without a
-    /// refusal ([`Arenas::refusals`]). Empty while no `migrate` question is open.
-    pub(super) late_retired: Vec<Page>,
+    /// O(1) set of blocks whose fixity was stated ([`Output::Fixed`]) while the open `migrate`
+    /// question was asked: the allocator answered without knowing it, so a move of such a block is
+    /// dropped without a refusal ([`Arenas::refusals`]). Empty while no `migrate` question is
+    /// open. It decides only what is counted, so the abstraction leaves it out.
+    pub(super) late: DenseMap<BlockId, ()>,
+    /// O(1) set of pages retired or pinned while the open `migrate` question was asked: the
+    /// allocator answered without knowing they left `Hold::Live`, so a move from one of them is
+    /// dropped without a refusal ([`Arenas::refusals`]). Empty while no `migrate` question is open.
+    pub(super) late_retired: DenseMap<(u32, u64, u64), ()>,
     pub(super) arenas: Vec<ArenaState>,
     /// Per group, the last batch its workers ended; a group not listed has ended none.
     pub(super) completed: Vec<Stamp>,
     /// Per group, the last batch stated to write the owner's pages.
     pub(super) writers: Vec<Stamp>,
     pub(super) retirements: Vec<Retirement>,
-    pub(super) flights: Vec<Flight>,
+    /// Active moves in flight indexed by unique move identifier `fl.id` for O(1) lookup and
+    /// swap-remove on completion.
+    pub(super) flights: DenseMap<u64, Flight>,
     pub(super) question: Question,
     /// Demands that wait, in order, for the open question to close.
     pub(super) pending: FifoQueue<Vec<Demand>>,
@@ -339,7 +341,7 @@ impl Arenas {
             completed: self.completed@,
             writers: self.writers@,
             retirements: self.retirements@,
-            flights: self.flights@,
+            flights: self.flights.vals_spec(),
             question: self.question,
             pending: self.pending.view(),
             pending_publishes: self.pending_publishes.view(),
@@ -350,14 +352,18 @@ impl Arenas {
         }
     }
 
-    /// Well-formedness of derived O(1) pin, flight, and publish-demand indices.
+    /// Well-formedness of derived O(1) pin, late-tracking, flight, and publish-demand indices.
     pub open(in crate::buffer_pool::arena) spec fn indices_wf(&self) -> bool {
         &&& self.page_pins.wf()
+        &&& self.late.wf()
+        &&& self.late_retired.wf()
+        &&& self.flights.wf()
+        &&& spec_flights_map_wf(self.flights.keys_spec(), self.flights.vals_spec())
         &&& self.all_flight_pages.wf()
         &&& self.external_flight_pages.wf()
         &&& self.publish_demand_counts.wf()
         &&& spec_flight_index_wf(
-            self.flights@,
+            self.flights.vals_spec(),
             self.all_flight_pages.map_view(),
             self.external_flight_pages.map_view(),
         )
@@ -439,13 +445,13 @@ impl Arenas {
             external_flight_pages: DenseMap::new(),
             publish_demand_counts: DenseMap::new(),
             lessee_open: true,
-            late: Vec::new(),
-            late_retired: Vec::new(),
+            late: DenseMap::new(),
+            late_retired: DenseMap::new(),
             arenas: out,
             completed: Vec::new(),
             writers: Vec::new(),
             retirements: Vec::new(),
-            flights: Vec::new(),
+            flights: DenseMap::new(),
             question: Question::Idle,
             pending: FifoQueue::new(),
             pending_publishes: FifoQueue::new(),
@@ -468,6 +474,7 @@ impl Arenas {
             } by {
                 assert(v.arenas[a] == m.arenas@[a].view());
             };
+            reveal(spec_flights_map_wf);
             reveal(spec_flight_index_wf);
             reveal(spec_publish_index_wf);
         }
@@ -778,7 +785,7 @@ impl Arenas {
         ensures
             flights@ == self.view().flights,
     {
-        self.flights.as_slice()
+        self.flights.vals()
     }
 
     /// The question the owner's allocator is answering.
@@ -799,6 +806,9 @@ impl Arenas {
             final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -859,6 +869,9 @@ impl Arenas {
             final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts.wf(),
@@ -910,6 +923,9 @@ impl Arenas {
             final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts.wf(),
@@ -1003,6 +1019,9 @@ impl Arenas {
             final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts.wf(),
@@ -1146,11 +1165,13 @@ impl Arenas {
         let mut f: usize = 0;
         while f < self.flights.len()
             invariant
-                0 <= f <= self.flights@.len(),
-            decreases self.flights@.len() - f,
+                self.flights.wf(),
+                0 <= f <= self.flights.keys_spec().len(),
+            decreases self.flights.keys_spec().len() - f,
         {
-            if self.flights[f].external {
-                pages.push(self.flights[f].from);
+            let fl = self.flights.val_at(f);
+            if fl.external {
+                pages.push(fl.from);
             }
             f = f + 1;
         }
@@ -1439,10 +1460,18 @@ impl Arenas {
 
     /// The live pages of `live` split by fixity (names, moving source, or publish pin): the fixed,
     /// then the movable.
-    pub(super) fn fixity_of(&self, live: &Vec<(BlockId, Page)>) -> (split: (Vec<Page>, Vec<Page>))
+    fn fixity_of(&self, live: &Vec<(BlockId, Page)>) -> (split: (Vec<Page>, Vec<Page>))
         requires
             self.names.wf(),
             self.page_pins.wf(),
+            self.flights.wf(),
+            spec_flights_map_wf(self.flights.keys_spec(), self.flights.vals_spec()),
+            self.all_flight_pages.wf(),
+            spec_flight_index_wf(
+                self.flights.vals_spec(),
+                self.all_flight_pages.map_view(),
+                self.external_flight_pages.map_view(),
+            ),
             forall|n: int| 0 <= n < live@.len() ==> holds(self.view(), (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
         ensures
             forall|j: int| 0 <= j < split.0@.len() ==> stated_fixity(self.view(), #[trigger] split.0@[j], true),
@@ -1456,6 +1485,14 @@ impl Arenas {
                 0 <= i <= live@.len(),
                 self.names.wf(),
                 self.page_pins.wf(),
+                self.flights.wf(),
+                spec_flights_map_wf(self.flights.keys_spec(), self.flights.vals_spec()),
+                self.all_flight_pages.wf(),
+                spec_flight_index_wf(
+                    self.flights.vals_spec(),
+                    self.all_flight_pages.map_view(),
+                    self.external_flight_pages.map_view(),
+                ),
                 forall|n: int| 0 <= n < live@.len() ==> holds(self.view(), (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
                 forall|j: int| 0 <= j < fixed_pages@.len() ==> stated_fixity(self.view(), #[trigger] fixed_pages@[j], true),
                 forall|j: int| 0 <= j < movable@.len() ==> stated_fixity(self.view(), #[trigger] movable@[j], false),
@@ -1507,6 +1544,9 @@ impl Arenas {
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -1518,9 +1558,12 @@ impl Arenas {
         }
     }
 
-    /// Notes `blocks` late-fixed while a `migrate` question is open: its answer was given without
-    /// their fixity, so a move of one of them is dropped without a refusal ([`Arenas::migrated`]).
+    /// Notes `blocks` late-fixed while a `migrate` question is open in O(blocks.len()): its answer
+    /// was given without their fixity, so a move of one of them is dropped without a refusal
+    /// ([`Arenas::migrated`]).
     pub(super) fn note_late(&mut self, blocks: &Vec<BlockId>)
+        requires
+            old(self).late.wf(),
         ensures
             final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
@@ -1529,6 +1572,9 @@ impl Arenas {
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late.wf(),
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -1551,21 +1597,25 @@ impl Arenas {
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
                 self.page_pins == old(self).page_pins,
+                self.late.wf(),
+                self.late_retired == old(self).late_retired,
+                self.flights == old(self).flights,
                 self.all_flight_pages == old(self).all_flight_pages,
                 self.external_flight_pages == old(self).external_flight_pages,
                 self.publish_demand_counts == old(self).publish_demand_counts,
             decreases blocks@.len() - i,
         {
-            if !contains_block(&self.late, blocks[i]) {
-                self.late.push(blocks[i]);
-            }
+            let _ = self.late.insert(blocks[i], ());
             i = i + 1;
         }
     }
-    /// Notes `pages` late-retired or late-pinned while a `migrate` question is open: its answer
-    /// was given without knowing they became unmovable, so a move from one of them is dropped
-    /// without a refusal ([`Arenas::migrated`]).
+
+    /// Notes `pages` late-retired or late-pinned while a `migrate` question is open in
+    /// O(pages.len()): its answer was given without knowing they became unmovable, so a move from
+    /// one of them is dropped without a refusal ([`Arenas::migrated`]).
     pub(super) fn note_late_retired(&mut self, pages: &Vec<Page>)
+        requires
+            old(self).late_retired.wf(),
         ensures
             final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
@@ -1574,6 +1624,9 @@ impl Arenas {
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired.wf(),
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -1596,14 +1649,15 @@ impl Arenas {
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
                 self.page_pins == old(self).page_pins,
+                self.late == old(self).late,
+                self.late_retired.wf(),
+                self.flights == old(self).flights,
                 self.all_flight_pages == old(self).all_flight_pages,
                 self.external_flight_pages == old(self).external_flight_pages,
                 self.publish_demand_counts == old(self).publish_demand_counts,
             decreases pages@.len() - i,
         {
-            if !contains_page(&self.late_retired, pages[i]) {
-                self.late_retired.push(pages[i]);
-            }
+            let _ = self.late_retired.insert(page_key(pages[i]), ());
             i = i + 1;
         }
     }
@@ -1802,7 +1856,13 @@ impl Arenas {
         self.publish_demand_counts = DenseMap::new();
         self.pending_migrate = false;
         proof {
-            reveal(spec_publish_index_wf);
+            assert(spec_publish_index_wf(
+                self.question,
+                self.pending_publishes.view(),
+                self.publish_demand_counts.map_view(),
+            )) by {
+                reveal(spec_publish_index_wf);
+            };
         }
         let ghost s1 = self.view();
         // The previous lessee names every block live now, and every block with a move in flight,
@@ -1846,11 +1906,18 @@ impl Arenas {
                 }
                 i = i + 1;
             }
+            proof {
+                assert(self.flights.keys_spec().len() == pre.flights.len()) by {
+                    reveal(spec_flights_map_wf);
+                };
+            }
             let mut f: usize = 0;
             while f < self.flights.len()
                 invariant
-                    0 <= f <= self.flights@.len(),
-                    self.flights@ == pre.flights,
+                    self.flights.wf(),
+                    0 <= f <= self.flights.keys_spec().len(),
+                    self.flights.keys_spec().len() == pre.flights.len(),
+                    self.flights.vals_spec() == pre.flights,
                     previous == pre.lessee,
                     self.names.wf(),
                     self.outputs.wf(),
@@ -1862,10 +1929,10 @@ impl Arenas {
                     forall|j: int| 0 <= j < f ==> named(self.view(), (#[trigger] pre.flights[j]).block, previous),
                     forall|b: BlockId, q: QueueId| #[trigger] named(self.view(), b, q) ==> named(pre, b, q) || (q == previous
                         && (live_block(pre, b) || exists|j: int| 0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).block == b)),
-                decreases self.flights@.len() - f,
+                decreases self.flights.keys_spec().len() - f,
             {
                 let ghost m0 = self.view();
-                let b = self.flights[f].block;
+                let b = self.flights.val_at(f).block;
                 name_block(&mut self.names, b, previous);
                 proof {
                     let m1 = self.view();
@@ -1895,8 +1962,8 @@ impl Arenas {
         self.lessee_open = true;
         self.fresh = true;
         // A question asked from now on is the new lessee's: no move is late for it.
-        self.late = Vec::new();
-        self.late_retired = Vec::new();
+        self.late = DenseMap::new();
+        self.late_retired = DenseMap::new();
         let ghost s3 = self.view();
         proof {
             assert forall|n: int| 0 <= n < live@.len() implies holds(s3, (#[trigger] live@[n]).1, Hold::Live(live@[n].0)) by {
@@ -2301,7 +2368,7 @@ impl Arenas {
                 0 <= i <= live@.len(),
                 names.wf(),
                 self.names.wf(),
-                self.page_pins.wf(),
+                self.indices_wf(),
                 self.view() == s1,
                 forall|n: int| 0 <= n < live@.len() ==> holds(s1, (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
                 forall|j: int| 0 <= j < movable@.len() ==> stated_fixity(s1, #[trigger] movable@[j], false),
@@ -2341,20 +2408,30 @@ impl Arenas {
     /// `queue` carry out: their tables alone are repointed at its end, so `queue`'s tables may
     /// not name the page meanwhile.
     pub(crate) fn isolated(&self, block: BlockId, queue: QueueId) -> (yes: bool)
+        requires
+            self.wf(),
         ensures
             yes == exists|j: int|
                 0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).block == block
                     && self.view().flights[j].owner != queue,
     {
+        proof {
+            assert(self.flights.keys_spec().len() == self.flights.vals_spec().len()) by {
+                reveal(spec_flights_map_wf);
+            };
+        }
         let mut j: usize = 0;
         while j < self.flights.len()
             invariant
-                0 <= j <= self.flights@.len(),
-                forall|i: int| 0 <= i < j ==> !((#[trigger] self.flights@[i]).block == block && self.flights@[i].owner != queue),
-            decreases self.flights@.len() - j,
+                self.flights.wf(),
+                self.flights.keys_spec().len() == self.flights.vals_spec().len(),
+                0 <= j <= self.flights.keys_spec().len(),
+                forall|i: int| 0 <= i < j ==> !((#[trigger] self.flights.vals_spec()[i]).block == block && self.flights.vals_spec()[i].owner != queue),
+            decreases self.flights.keys_spec().len() - j,
         {
-            let owner = self.flights[j].owner;
-            if self.flights[j].block == block && (owner.0 != queue.0 || owner.1 != queue.1) {
+            let fl = self.flights.val_at(j);
+            let owner = fl.owner;
+            if fl.block == block && (owner.0 != queue.0 || owner.1 != queue.1) {
                 return true;
             }
             j = j + 1;
@@ -2399,14 +2476,14 @@ impl Arenas {
             reveal(spec_flight_index_wf);
             assert(yes == self.all_flight_pages.map_view().dom().contains(k));
             if yes {
-                let j = choose|j: int| 0 <= j < self.flights@.len()
-                    && spec_page_key((#[trigger] self.flights@[j]).from) == k;
-                lemma_page_key_injective(self.flights@[j].from, page);
-                assert(self.flights@[j].from == page);
+                let j = choose|j: int| 0 <= j < self.flights.vals_spec().len()
+                    && spec_page_key((#[trigger] self.flights.vals_spec()[j]).from) == k;
+                lemma_page_key_injective(self.flights.vals_spec()[j].from, page);
+                assert(self.flights.vals_spec()[j].from == page);
             } else {
                 if moving_from(self.view(), page) {
-                    let j = choose|j: int| 0 <= j < self.flights@.len() && (#[trigger] self.flights@[j]).from == page;
-                    assert(spec_page_key(self.flights@[j].from) == k);
+                    let j = choose|j: int| 0 <= j < self.flights.vals_spec().len() && (#[trigger] self.flights.vals_spec()[j]).from == page;
+                    assert(spec_page_key(self.flights.vals_spec()[j].from) == k);
                 }
             }
         }

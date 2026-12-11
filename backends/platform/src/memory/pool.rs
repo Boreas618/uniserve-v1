@@ -30,7 +30,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
+use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle, VirtualRange};
 use crate::driver::{in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess};
 use crate::sys::cuda as sys;
@@ -672,14 +672,11 @@ impl VirtualPool {
             }
             chunk.mapped = true;
 
-            {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
-                // SAFETY: the range was mapped above; the descriptors are live.
-                driver.check(
-                    unsafe { driver.mem_set_access(address, bytes, access.as_ptr(), access.len()) },
-                    "cuMemSetAccess",
-                )
-            }
+            // Slice `cuMemSetAccess` along `self.granularity` (`cuMemGetAllocationGranularity`)
+            // so multi-GiB pool chunks release `driver_gate` after every physical unit and let
+            // waiting foreground `collective_submit` steps preempt cleanly. On any slice error,
+            // dropping `chunk` unmaps the whole range, releases the handle, and restores quota.
+            VirtualRange::set_access_slices(driver, address, bytes, self.granularity, &access)
         })?;
         Ok(chunk)
     }
@@ -1046,6 +1043,8 @@ impl Drop for VirtualPool {
 #[cfg(test)]
 mod tests {
     use super::ChunkState;
+    use crate::Error;
+    use crate::memory::vmm::VirtualRange;
 
     #[test]
     fn retired_chunk_state_cannot_transition_back_to_free_or_reusable() {
@@ -1054,5 +1053,32 @@ mod tests {
         assert!(!ChunkState::Live.is_reusable());
         assert_eq!(ChunkState::Retired.free(), ChunkState::Retired);
         assert!(!ChunkState::Retired.is_reusable());
+    }
+
+    #[test]
+    fn chunk_access_slice_failure_short_circuits_and_releases_driver_gate() {
+        let granularity = 2 * 1024 * 1024;
+        let base = 0x8000_0000_u64;
+        let mut applied = Vec::new();
+        let err =
+            VirtualRange::for_each_access_slice(base, 4 * granularity, granularity, |addr, len| {
+                applied.push((addr, len));
+                if applied.len() == 2 {
+                    return Err(Error::invalid("injected pool access failure"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected pool access failure"));
+        assert_eq!(
+            applied,
+            vec![
+                (base, granularity),
+                (base + granularity as u64, granularity)
+            ]
+        );
+        // After failure, `driver_gate` must be fully released so rollback unmap and foreground
+        // `enter_graph_launch` can proceed immediately without deadlock.
+        let _launch = crate::driver_gate::enter_graph_launch();
     }
 }

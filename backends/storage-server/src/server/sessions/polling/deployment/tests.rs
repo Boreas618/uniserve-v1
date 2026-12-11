@@ -2089,3 +2089,475 @@ fn hot_lane_list_and_evict_execute_synchronously_ahead_of_cold_maintenance() {
         )
     );
 }
+
+/// One group's session over a KV arena of `units` 64-byte units and a slot-row region of two,
+/// parameterized by `units` so bounded shrink tests populate multiple unheld tail blocks.
+fn arena_layout(units: u32) -> Open {
+    let mut open = log_layout();
+    open.regions[0].units = units;
+    open.regions[0].limit = units;
+    open.regions[1].units = 4;
+    open.regions[1].limit = 5;
+    open
+}
+
+fn open_with_layout(hosted: &mut Deployment, layout: &Open) -> Engine {
+    let (_, opened, descriptors) = hosted.open(DEPLOYMENT, layout).unwrap();
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    }
+}
+
+/// Drains all currently readable completions from `engine` without blocking.
+fn drain_completions(engine: &mut Engine) -> Vec<(Lane, (RequestId, Completion))> {
+    let mut out = Vec::new();
+    let mut record = Vec::new();
+    while let Some(lane) = engine
+        .pair
+        .next_completion_prioritized(&mut record)
+        .unwrap()
+    {
+        out.push((lane, Completion::decode(&record).unwrap()));
+    }
+    out
+}
+
+/// Populates `count` unheld cached blocks in arena 0 at offsets `64, 128, ..., 64 * count`
+/// (leaving `[0, 64)` free below `target_bytes = 64` and declining any compaction `Migrate`
+/// upcall so arena 0 has zero open questions and all `count` tail blocks remain past `64`),
+/// returning the next unused engine wire id.
+fn populate_unheld_tail_blocks(hosted: &mut Deployment, engine: &mut Engine, count: usize) -> u64 {
+    let total = count;
+    let mut next_id = 1u64;
+    engine.submit(
+        next_id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    next_id += 1;
+    settle(hosted, 10);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+
+    let grow_id = next_id;
+    engine.submit(
+        grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, (total as u32) * 64)])],
+        },
+    );
+    next_id += 1;
+    settle(hosted, 20);
+    let question = engine.question();
+
+    let offsets: Vec<Option<u64>> = (1..=total).map(|i| Some((i as u64) * 64)).collect();
+    engine.submit(
+        next_id,
+        Request::Reply {
+            question,
+            offsets,
+            moves: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(hosted, 30);
+    let placed = drain_completions(engine);
+    assert_eq!(placed.len(), 1);
+    assert!(matches!(
+        &placed[0],
+        (Lane::Hot, (id, Completion::Place { .. })) if *id == RequestId(grow_id)
+    ));
+
+    let commit_keys = keys(total, 0x5A);
+    for (at, key) in commit_keys.into_iter().enumerate() {
+        engine.submit(
+            next_id,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: at as u32,
+                key,
+                tokens: 64,
+                after: vec![(GroupId(0), 1)],
+            },
+        );
+        next_id += 1;
+    }
+    engine.complete(1);
+    settle(hosted, 40);
+    let commit_events = drain_completions(engine);
+    let committed_count = commit_events
+        .iter()
+        .filter(|(_, (_, comp))| matches!(comp, Completion::Committed))
+        .count();
+    assert_eq!(committed_count, total);
+    for (_, (_, comp)) in commit_events {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                next_id,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            next_id += 1;
+            settle(hosted, 45);
+            let _ = drain_completions(engine);
+        }
+    }
+
+    // Detach owner 1 and advance the completed batch so every committed block is unheld.
+    let detach_id = next_id;
+    engine.submit(
+        detach_id,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![(GroupId(0), 2)],
+        },
+    );
+    next_id += 1;
+    engine.complete(2);
+    settle(hosted, 50);
+    let detached = drain_completions(engine);
+    assert!(
+        detached
+            .iter()
+            .any(|(_, (id, comp))| *id == RequestId(detach_id) && matches!(comp, Completion::Done))
+    );
+    for (_, (_, comp)) in detached {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                next_id,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            next_id += 1;
+            settle(hosted, 55);
+            let _ = drain_completions(engine);
+        }
+    }
+    assert!(
+        !hosted.outstanding.has_open_question_for((1, 0), 0),
+        "arena 0 must have no open question before starting SetTarget shrink"
+    );
+    next_id
+}
+
+/// A large shrinking `Request::SetTarget` must progress through bounded maintenance slices across
+/// turns instead of sweeping synchronously inside one `turn()`:
+/// 1. concurrent `Lane::Hot` online requests from another session interleave and complete in O(1)
+///    while the shrink is still converging,
+/// 2. subsequent `Lane::Hot` requests on the shrinking queue stay deferred in FIFO order so
+///    `Completion::Resized` is strictly delivered ahead of any subsequent `Completion::Upcall`
+///    (`ResizeBeforeUpcall`), and
+/// 3. completing the final shrink slice keeps the polling loop awake (`busy == true`,
+///    `arm_queues() == false`) so deferred hot requests drain immediately without sleeping.
+#[test]
+fn shrinking_set_target_progresses_in_bounded_slices_without_blocking_peer_hot_lane_or_violating_resize_before_upcall()
+ {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let layout = arena_layout(16);
+    let mut engine_a = open_with_layout(&mut hosted, &layout);
+    let mut engine_b = open_with_layout(&mut hosted, &layout);
+
+    let mut next_a = populate_unheld_tail_blocks(&mut hosted, &mut engine_a, 10);
+
+    // Attach a fresh owner on `engine_a` ahead of the shrink so we can queue an immediate `Grow`
+    // directly behind `SetTarget(64)`.
+    let attach_a = next_a;
+    next_a += 1;
+    engine_a.submit(
+        attach_a,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 60);
+    assert_eq!(
+        engine_a.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(attach_a), Completion::Attached { slot: 1 })
+        )
+    );
+
+    // Submit a 10-block shrinking `SetTarget(64)` followed immediately by a `Grow` on `engine_a`,
+    // alongside a concurrent online `Attach` on `engine_b`.
+    let shrink_id = next_a;
+    next_a += 1;
+    engine_a.submit(
+        shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let grow_id = next_a;
+    next_a += 1;
+    engine_a.submit(
+        grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 64)])],
+        },
+    );
+    engine_b.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+
+    // Turn 1: `SetTarget` must NOT sweep all 10 blocks synchronously; maintenance stays pending,
+    // `engine_b`'s online `Attach` completes immediately, and `engine_a` emits no `Upcall` ahead
+    // of `Resized`.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 70);
+    assert!(busy, "bounded shrink must keep polling thread awake");
+    assert!(
+        hosted.pool.has_pending_maintenance(),
+        "large SetTarget shrink must progress through bounded maintenance rather than sweeping synchronously in one turn"
+    );
+    assert!(!hosted.arm_queues());
+    assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+    assert_eq!(
+        engine_b.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 2 }))
+    );
+
+    let mut engine_a_events = drain_completions(&mut engine_a);
+    assert!(
+        !engine_a_events.iter().any(|(_, (_, comp))| matches!(
+            comp,
+            Completion::Resized { .. } | Completion::Upcall { .. }
+        )),
+        "neither Resized nor post-shrink Upcall may finish synchronously on Turn 1: {engine_a_events:?}"
+    );
+
+    // Turn 2: another peer online `Lane::Hot` request (`Detach` on `engine_b`) still completes
+    // immediately while `engine_a`'s shrink is mid-flight.
+    engine_b.submit(
+        2,
+        Request::Detach {
+            owner: OwnerId(10),
+            after: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 80);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert_eq!(
+        engine_b.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Done))
+    );
+    engine_a_events.extend(drain_completions(&mut engine_a));
+    assert!(
+        !engine_a_events
+            .iter()
+            .any(|(_, (_, comp))| matches!(comp, Completion::Upcall { .. })),
+        "Grow on engine_a must remain deferred until SetTarget emits Resized"
+    );
+
+    // Step turn-by-turn until `Completion::Resized { bytes: 64 }` arrives, verifying bounded
+    // multi-turn progression and verifying that the turn completing `Resized` keeps `busy == true`
+    // and `arm_queues() == false` because `engine_a`'s deferred `Grow` is now ready.
+    let mut shrink_turns = 2usize;
+    let mut now = 90u64;
+    loop {
+        let (turn_busy, _) = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        shrink_turns += 1;
+        let batch = drain_completions(&mut engine_a);
+        let saw_resized = batch.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(shrink_id)
+                && *comp == Completion::Resized { bytes: 64 }
+        });
+        engine_a_events.extend(batch);
+        if saw_resized {
+            assert!(
+                turn_busy,
+                "turn that unblocks deferred_hot must return busy=true so polling does not sleep"
+            );
+            assert!(
+                !hosted.arm_queues(),
+                "arm_queues must refuse sleep while ready deferred_hot requests wait"
+            );
+            break;
+        }
+        assert!(turn_busy, "incomplete shrink must remain busy");
+        assert!(shrink_turns < 32, "shrink did not converge within 32 turns");
+    }
+    assert!(
+        shrink_turns >= 4,
+        "10-block shrink under Duration::ZERO should span multiple bounded turns (took {shrink_turns})"
+    );
+
+    // Next turn immediately drains the deferred `Grow` and emits `Completion::Upcall` strictly
+    // AFTER `Completion::Resized { bytes: 64 }`.
+    let (busy, _) = hosted.turn(DEPLOYMENT, now);
+    assert!(busy);
+    engine_a_events.extend(drain_completions(&mut engine_a));
+
+    let resized_pos = engine_a_events
+        .iter()
+        .position(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(shrink_id)
+                && *comp == Completion::Resized { bytes: 64 }
+        })
+        .expect("engine_a must receive Resized(64) on Lane::Hot");
+    let upcall_pos = engine_a_events
+        .iter()
+        .position(|(lane, (id, comp))| {
+            *lane == Lane::Hot && *id == RequestId(grow_id)
+                || (*lane == Lane::Hot
+                    && *id == RequestId(0)
+                    && matches!(comp, Completion::Upcall { migrate: false, .. }))
+        })
+        .expect("engine_a must receive Allocate Upcall for deferred Grow");
+    assert!(
+        resized_pos < upcall_pos,
+        "ResizeBeforeUpcall violated: Resized at {resized_pos}, Upcall at {upcall_pos}"
+    );
+
+    let question = match &engine_a_events[upcall_pos] {
+        (Lane::Hot, (RequestId(0), Completion::Upcall { question, .. })) => *question,
+        other => panic!("expected Allocate Upcall, got {other:?}"),
+    };
+    engine_a.submit(
+        next_a,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, now + 10);
+    let placed = drain_completions(&mut engine_a);
+    assert!(
+        placed.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(grow_id)
+                && matches!(comp, Completion::Place { .. })
+        }),
+        "expected Place completion for deferred Grow on Lane::Hot, got {placed:?}"
+    );
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// A growing `Request::SetTarget` submitted directly behind an in-flight bounded shrinking
+/// `Request::SetTarget` on the same queue must stay in strict wire FIFO order so the later grow
+/// never overtakes the shrink and gets clobbered when the shrink finishes; meanwhile a switchover
+/// snapshot drains pending shrink maintenance cleanly and preserves exact log replay.
+#[test]
+fn shrinking_set_target_preserves_fifo_against_subsequent_grow_set_target_and_snapshot_replay() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let layout = arena_layout(16);
+    let mut engine = open_with_layout(&mut hosted, &layout);
+
+    let mut next_id = populate_unheld_tail_blocks(&mut hosted, &mut engine, 8);
+
+    let shrink_id = next_id;
+    next_id += 1;
+    engine.submit(
+        shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let regrow_id = next_id;
+    next_id += 1;
+    engine.submit(
+        regrow_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 512,
+        },
+    );
+
+    // Turn 1: shrink starts in bounded maintenance; regrow must NOT overtake it!
+    let (busy, _) = hosted.turn(DEPLOYMENT, 70);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    let early = drain_completions(&mut engine);
+    assert!(
+        !early
+            .iter()
+            .any(|(_, (_, comp))| matches!(comp, Completion::Resized { .. })),
+        "subsequent grow SetTarget must not overtake an in-flight bounded shrink: {early:?}"
+    );
+
+    // Settle all bounded turns and verify strict FIFO: Resized(64) strictly BEFORE Resized(512).
+    settle(&mut hosted, 80);
+    let settled = drain_completions(&mut engine);
+    let resized: Vec<(RequestId, u64)> = settled
+        .iter()
+        .filter_map(|(lane, (id, comp))| match comp {
+            Completion::Resized { bytes } => {
+                assert_eq!(*lane, Lane::Hot);
+                Some((*id, *bytes))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resized,
+        vec![(RequestId(shrink_id), 64), (RequestId(regrow_id), 512)]
+    );
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+
+    // Verify watch/log replay still executes SetTarget synchronously and replays identically.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let sync_shrink_id = next_id;
+    engine.submit(
+        sync_shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    settle(&mut hosted, 90);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (
+                RequestId(sync_shrink_id),
+                Completion::Resized { bytes: 128 }
+            )
+        )
+    );
+    let records = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut replayed, &mut held, &records).unwrap();
+    assert_eq!(image(&replayed), image(&hosted.pool));
+}

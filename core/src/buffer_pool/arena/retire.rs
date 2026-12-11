@@ -1271,6 +1271,8 @@ impl Arenas {
                 self.outputs.wf(),
                 self.pending.wf(),
                 self.pending_publishes.wf(),
+                self.names.wf(),
+                self.indices_wf(),
                 released(pre, self.view(), block, pages@, after@, rid),
                 unheld_monotone(*old(self), *self),
                 forall|j: int| 0 <= j < retired_pages@.len() ==> holds(self.view(), #[trigger] retired_pages@[j], Hold::Retired { retirement: rid }),
@@ -1297,7 +1299,18 @@ impl Arenas {
                         }
                         match self.flight_from(p) {
                             Some(j) => {
-                                if self.flights[j].released.is_none() {
+                                let fl_cur = self.flights.val_at(j);
+                                if fl_cur.released.is_none() {
+                                    let updated = Flight {
+                                        id: fl_cur.id,
+                                        block: fl_cur.block,
+                                        from: fl_cur.from,
+                                        to: fl_cur.to,
+                                        align: fl_cur.align,
+                                        released: Some(copy_stamps(&after)),
+                                        owner: fl_cur.owner,
+                                        external: fl_cur.external,
+                                    };
                                     proof {
                                         let fl = pre.flights[j as int];
                                         assert(cur.flights[j as int] == fl);
@@ -1313,9 +1326,23 @@ impl Arenas {
                                         lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k);
                                         assert(pages@[i as int] == p);
                                     }
-                                    self.flights[j].released = Some(copy_stamps(&after));
+                                    self.flights.set_val(j, updated);
                                     ok = true;
                                     proof {
+                                        reveal(spec_flights_map_wf);
+                                        assert forall|f: int| 0 <= f < self.flights.keys_spec().len() implies
+                                            #[trigger] self.flights.keys_spec()[f] == self.flights.vals_spec()[f].id
+                                        by {
+                                            if f == j as int {
+                                                assert(self.flights.vals_spec()[f].id == cur.flights[f].id);
+                                            }
+                                        };
+                                        lemma_flight_index_same_sources(
+                                            cur.flights,
+                                            self.flights.vals_spec(),
+                                            self.all_flight_pages.map_view(),
+                                            self.external_flight_pages.map_view(),
+                                        );
                                         lemma_released_mark(pre, cur, self.view(), block, pages@, after@, rid, j as int);
                                         assert forall|m: int| 0 <= m < retired_pages@.len() implies holds(self.view(), #[trigger] retired_pages@[m], Hold::Retired { retirement: rid }) by {
                                             assert(self.view().arenas == cur.arenas);
@@ -1378,14 +1405,39 @@ impl Arenas {
                     }
                 }
             } else if let Some(j) = self.flight_from(p) {
-                if self.flights[j].external && self.flights[j].block == block && self.flights[j].released.is_none() {
+                let fl_cur = self.flights.val_at(j);
+                if fl_cur.external && fl_cur.block == block && fl_cur.released.is_none() {
+                    let updated = Flight {
+                        id: fl_cur.id,
+                        block: fl_cur.block,
+                        from: fl_cur.from,
+                        to: fl_cur.to,
+                        align: fl_cur.align,
+                        released: Some(copy_stamps(&after)),
+                        owner: fl_cur.owner,
+                        external: fl_cur.external,
+                    };
                     proof {
                         assert(cur.flights[j as int] == pre.flights[j as int]);
                         assert(pages@[i as int] == p);
                     }
-                    self.flights[j].released = Some(copy_stamps(&after));
+                    self.flights.set_val(j, updated);
                     ok = true;
                     proof {
+                        reveal(spec_flights_map_wf);
+                        assert forall|f: int| 0 <= f < self.flights.keys_spec().len() implies
+                            #[trigger] self.flights.keys_spec()[f] == self.flights.vals_spec()[f].id
+                        by {
+                            if f == j as int {
+                                assert(self.flights.vals_spec()[f].id == cur.flights[f].id);
+                            }
+                        };
+                        lemma_flight_index_same_sources(
+                            cur.flights,
+                            self.flights.vals_spec(),
+                            self.all_flight_pages.map_view(),
+                            self.external_flight_pages.map_view(),
+                        );
                         lemma_released_mark(pre, cur, self.view(), block, pages@, after@, rid, j as int);
                         assert forall|m: int| 0 <= m < retired_pages@.len() implies holds(self.view(), #[trigger] retired_pages@[m], Hold::Retired { retirement: rid }) by {
                             assert(self.view().arenas == cur.arenas);
@@ -1433,12 +1485,6 @@ impl Arenas {
                 }
             };
             lemma_release_done(pre, done, post, block, pages, after, rid);
-            lemma_flight_index_same_sources(
-                pre.flights,
-                self.flights@,
-                self.all_flight_pages.map_view(),
-                self.external_flight_pages.map_view(),
-            );
         }
     }
 
@@ -1497,6 +1543,9 @@ impl Arenas {
         ensures
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -1608,6 +1657,9 @@ impl Arenas {
             final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,

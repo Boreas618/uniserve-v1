@@ -725,16 +725,37 @@ pub open spec fn stated_fixity(v: ArenasView, p: Page, fixed: bool) -> bool {
     }
 }
 
-/// Opaque O(1) index invariant tying `all_flight_pages` and `external_flight_pages` to `flights`.
+/// Sequence produced by swap-removing element `j` (matching `DenseMap::remove_at`).
+#[verifier::opaque]
+pub(super) open spec fn swap_removed<T>(s: Seq<T>, j: int) -> Seq<T> {
+    if j == s.len() - 1 {
+        s.drop_last()
+    } else {
+        s.update(j, s.last()).drop_last()
+    }
+}
+
+/// Opaque key-value correspondence for the `flights: DenseMap<u64, Flight>` map:
+/// every dense slot's key is its flight's unique identifier `id`.
+#[verifier::opaque]
+pub(super) open spec fn spec_flights_map_wf(keys: Seq<u64>, vals: Seq<Flight>) -> bool {
+    &&& keys.len() == vals.len()
+    &&& forall|j: int| 0 <= j < keys.len() ==> #[trigger] keys[j] == vals[j].id
+}
+
+/// Opaque O(1) index invariant tying `all_flight_pages` (source page -> flight id) and
+/// `external_flight_pages` to `flights`.
 #[verifier::opaque]
 pub(super) open spec fn spec_flight_index_wf(
     flights: Seq<Flight>,
-    all_flight_pages: Map<(u32, u64, u64), u8>,
+    all_flight_pages: Map<(u32, u64, u64), u64>,
     external_flight_pages: Map<(u32, u64, u64), u8>,
 ) -> bool {
     &&& forall|k: (u32, u64, u64)| #[trigger] all_flight_pages.dom().contains(k) <==> (
         exists|j: int| 0 <= j < flights.len() && spec_page_key((#[trigger] flights[j]).from) == k
     )
+    &&& forall|j: int| 0 <= j < flights.len() ==>
+        all_flight_pages[spec_page_key((#[trigger] flights[j]).from)] == flights[j].id
     &&& forall|k: (u32, u64, u64)| #[trigger] external_flight_pages.dom().contains(k) <==> (
         exists|j: int| 0 <= j < flights.len() && (#[trigger] flights[j]).external
             && spec_page_key(flights[j].from) == k
@@ -819,20 +840,22 @@ pub(super) proof fn lemma_batches_page_count_push(
     }
 }
 
-/// Preserves [`spec_flight_index_wf`] across pushing a new flight `fl` and updating the maps.
+/// Preserves [`spec_flight_index_wf`] across pushing a new flight `fl` (whose `from` page is not
+/// already in flight) and updating the maps.
 pub(super) proof fn lemma_flight_index_push(
     pre_flights: Seq<Flight>,
     post_flights: Seq<Flight>,
-    pre_all: Map<(u32, u64, u64), u8>,
-    post_all: Map<(u32, u64, u64), u8>,
+    pre_all: Map<(u32, u64, u64), u64>,
+    post_all: Map<(u32, u64, u64), u64>,
     pre_ext: Map<(u32, u64, u64), u8>,
     post_ext: Map<(u32, u64, u64), u8>,
     fl: Flight,
 )
     requires
         spec_flight_index_wf(pre_flights, pre_all, pre_ext),
+        forall|f: int| 0 <= f < pre_flights.len() ==> (#[trigger] pre_flights[f]).from != fl.from,
         post_flights == pre_flights.push(fl),
-        post_all == pre_all.insert(spec_page_key(fl.from), 1u8),
+        post_all == pre_all.insert(spec_page_key(fl.from), fl.id),
         fl.external ==> post_ext == pre_ext.insert(spec_page_key(fl.from), 1u8),
         !fl.external ==> post_ext == pre_ext,
     ensures
@@ -858,6 +881,19 @@ pub(super) proof fn lemma_flight_index_push(
             }
         }
     };
+    assert forall|f: int| 0 <= f < post_flights.len() implies
+        post_all[spec_page_key((#[trigger] post_flights[f]).from)] == post_flights[f].id
+    by {
+        if f < pre_flights.len() {
+            assert(post_flights[f] == pre_flights[f]);
+            if spec_page_key(pre_flights[f].from) == fl_key {
+                lemma_page_key_injective(pre_flights[f].from, fl.from);
+            }
+            assert(post_all[spec_page_key(pre_flights[f].from)] == pre_all[spec_page_key(pre_flights[f].from)]);
+        } else {
+            assert(post_flights[f] == fl);
+        }
+    };
     assert forall|k: (u32, u64, u64)| #[trigger] post_ext.dom().contains(k) <==> (
         exists|f: int| 0 <= f < post_flights.len() && (#[trigger] post_flights[f]).external && spec_page_key(post_flights[f].from) == k
     ) by {
@@ -878,12 +914,12 @@ pub(super) proof fn lemma_flight_index_push(
     };
 }
 
-/// Preserves [`spec_flight_index_wf`] across removing flight `j` (with unique `from` pages).
+/// Preserves [`spec_flight_index_wf`] across swap-removing flight `j` (with unique `from` pages).
 pub(super) proof fn lemma_flight_index_remove(
     pre_flights: Seq<Flight>,
     post_flights: Seq<Flight>,
-    pre_all: Map<(u32, u64, u64), u8>,
-    post_all: Map<(u32, u64, u64), u8>,
+    pre_all: Map<(u32, u64, u64), u64>,
+    post_all: Map<(u32, u64, u64), u64>,
     pre_ext: Map<(u32, u64, u64), u8>,
     post_ext: Map<(u32, u64, u64), u8>,
     j: int,
@@ -891,7 +927,7 @@ pub(super) proof fn lemma_flight_index_remove(
     requires
         spec_flight_index_wf(pre_flights, pre_all, pre_ext),
         0 <= j < pre_flights.len(),
-        post_flights == pre_flights.remove(j),
+        post_flights == swap_removed(pre_flights, j),
         forall|a: int, b: int|
             0 <= a < pre_flights.len() && 0 <= b < pre_flights.len() && a != b
             ==> (#[trigger] pre_flights[a]).from != (#[trigger] pre_flights[b]).from,
@@ -902,15 +938,17 @@ pub(super) proof fn lemma_flight_index_remove(
         spec_flight_index_wf(post_flights, post_all, post_ext),
 {
     reveal(spec_flight_index_wf);
+    reveal(swap_removed);
     let fl = pre_flights[j];
     let fl_key = spec_page_key(fl.from);
+    let last = pre_flights.len() - 1;
     assert forall|k: (u32, u64, u64)| #[trigger] post_all.dom().contains(k) <==> (
         exists|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k
     ) by {
         if k == fl_key {
             assert(!post_all.dom().contains(k));
             assert forall|i: int| 0 <= i < post_flights.len() implies spec_page_key((#[trigger] post_flights[i]).from) != k by {
-                let orig = if i < j { i } else { i + 1 };
+                let orig = if i == j { last } else { i };
                 assert(post_flights[i] == pre_flights[orig]);
                 if spec_page_key(post_flights[i].from) == k {
                     lemma_page_key_injective(pre_flights[orig].from, fl.from);
@@ -921,22 +959,33 @@ pub(super) proof fn lemma_flight_index_remove(
             if pre_all.dom().contains(k) {
                 let orig = choose|orig: int| 0 <= orig < pre_flights.len() && spec_page_key((#[trigger] pre_flights[orig]).from) == k;
                 assert(orig != j);
-                let idx = if orig < j { orig } else { orig - 1 };
+                let idx = if orig == last { j } else { orig };
                 assert(post_flights[idx] == pre_flights[orig]);
             }
             if exists|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k {
                 let i = choose|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k;
-                let orig = if i < j { i } else { i + 1 };
+                let orig = if i == j { last } else { i };
                 assert(pre_flights[orig] == post_flights[i]);
             }
         }
+    };
+    assert forall|i: int| 0 <= i < post_flights.len() implies
+        post_all[spec_page_key((#[trigger] post_flights[i]).from)] == post_flights[i].id
+    by {
+        let orig = if i == j { last } else { i };
+        assert(post_flights[i] == pre_flights[orig]);
+        assert(orig != j);
+        if spec_page_key(pre_flights[orig].from) == fl_key {
+            lemma_page_key_injective(pre_flights[orig].from, fl.from);
+        }
+        assert(post_all[spec_page_key(pre_flights[orig].from)] == pre_all[spec_page_key(pre_flights[orig].from)]);
     };
     assert forall|k: (u32, u64, u64)| #[trigger] post_ext.dom().contains(k) <==> (
         exists|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k
     ) by {
         if k == fl_key {
             assert forall|i: int| 0 <= i < post_flights.len() implies !(#[trigger] post_flights[i]).external || spec_page_key(post_flights[i].from) != k by {
-                let orig = if i < j { i } else { i + 1 };
+                let orig = if i == j { last } else { i };
                 assert(post_flights[i] == pre_flights[orig]);
                 if spec_page_key(post_flights[i].from) == k {
                     lemma_page_key_injective(pre_flights[orig].from, fl.from);
@@ -952,31 +1001,102 @@ pub(super) proof fn lemma_flight_index_remove(
             if pre_ext.dom().contains(k) {
                 let orig = choose|orig: int| 0 <= orig < pre_flights.len() && (#[trigger] pre_flights[orig]).external && spec_page_key(pre_flights[orig].from) == k;
                 assert(orig != j);
-                let idx = if orig < j { orig } else { orig - 1 };
+                let idx = if orig == last { j } else { orig };
                 assert(post_flights[idx] == pre_flights[orig]);
             }
             if exists|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k {
                 let i = choose|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k;
-                let orig = if i < j { i } else { i + 1 };
+                let orig = if i == j { last } else { i };
                 assert(pre_flights[orig] == post_flights[i]);
             }
         }
     };
 }
 
+/// Preserves `swap_removed`, [`spec_flights_map_wf`], and [`spec_flight_index_wf`] across
+/// `DenseMap::remove_at(j)` and removing `fl.from` from the O(1) source-page indices.
+pub(super) proof fn lemma_flights_remove_wf(
+    pre_map: crate::collections::DenseMap<u64, Flight>,
+    post_map: crate::collections::DenseMap<u64, Flight>,
+    pre_all: Map<(u32, u64, u64), u64>,
+    post_all: Map<(u32, u64, u64), u64>,
+    pre_ext: Map<(u32, u64, u64), u8>,
+    post_ext: Map<(u32, u64, u64), u8>,
+    j: int,
+    fl: Flight,
+)
+    requires
+        pre_map.wf(),
+        post_map.wf(),
+        spec_flights_map_wf(pre_map.keys_spec(), pre_map.vals_spec()),
+        spec_flight_index_wf(pre_map.vals_spec(), pre_all, pre_ext),
+        0 <= j < pre_map.vals_spec().len(),
+        pre_map.vals_spec().len() == pre_map.keys_spec().len(),
+        fl == pre_map.vals_spec()[j],
+        forall|a: int, b: int|
+            0 <= a < pre_map.vals_spec().len() && 0 <= b < pre_map.vals_spec().len() && a != b
+            ==> (#[trigger] pre_map.vals_spec()[a]).from != (#[trigger] pre_map.vals_spec()[b]).from,
+        post_map.map_view() =~= pre_map.map_view().remove(pre_map.keys_spec()[j]),
+        post_map.keys_spec().len() + 1 == pre_map.keys_spec().len(),
+        post_map.vals_spec() =~= if j == pre_map.vals_spec().len() - 1 {
+            pre_map.vals_spec().drop_last()
+        } else {
+            pre_map.vals_spec().update(j, pre_map.vals_spec().last()).drop_last()
+        },
+        post_all == pre_all.remove(spec_page_key(fl.from)),
+        fl.external ==> post_ext == pre_ext.remove(spec_page_key(fl.from)),
+        !fl.external ==> post_ext == pre_ext,
+    ensures
+        post_map.vals_spec() == swap_removed(pre_map.vals_spec(), j),
+        spec_flights_map_wf(post_map.keys_spec(), post_map.vals_spec()),
+        spec_flight_index_wf(post_map.vals_spec(), post_all, post_ext),
+{
+    reveal(spec_flights_map_wf);
+    reveal(swap_removed);
+    let pre_keys = pre_map.keys_spec();
+    let pre_vals = pre_map.vals_spec();
+    assert(post_map.vals_spec() =~= swap_removed(pre_vals, j));
+    assert(post_map.keys_spec().len() == post_map.vals_spec().len());
+    assert forall|k: int| 0 <= k < post_map.keys_spec().len() implies
+        #[trigger] post_map.keys_spec()[k] == post_map.vals_spec()[k].id
+    by {
+        post_map.lemma_map_view_at(k);
+        let key_k = post_map.keys_spec()[k];
+        assert(post_map.map_view()[key_k] == post_map.vals_spec()[k]);
+        assert(key_k != fl.id);
+        assert(pre_map.map_view().dom().contains(key_k));
+        assert(pre_map.map_view()[key_k] == post_map.vals_spec()[k]);
+        let w = choose|w: int| 0 <= w < pre_keys.len() && pre_keys[w] == key_k;
+        pre_map.lemma_map_view_at(w);
+        assert(pre_vals[w] == pre_map.map_view()[key_k]);
+        assert(pre_vals[w].id == key_k);
+        assert(post_map.vals_spec()[k].id == pre_vals[w].id);
+    };
+    lemma_flight_index_remove(
+        pre_vals,
+        post_map.vals_spec(),
+        pre_all,
+        post_all,
+        pre_ext,
+        post_ext,
+        j,
+    );
+}
+
 /// Preserves [`spec_flight_index_wf`] when flight metadata (such as `released`) changes while
-/// every flight keeps its `from` page and `external` bit.
+/// every flight keeps its `id`, `from` page, and `external` bit.
 pub(super) proof fn lemma_flight_index_same_sources(
     pre_flights: Seq<Flight>,
     post_flights: Seq<Flight>,
-    all: Map<(u32, u64, u64), u8>,
+    all: Map<(u32, u64, u64), u64>,
     ext: Map<(u32, u64, u64), u8>,
 )
     requires
         spec_flight_index_wf(pre_flights, all, ext),
         post_flights.len() == pre_flights.len(),
         forall|i: int| 0 <= i < pre_flights.len() ==> (
-            (#[trigger] post_flights[i]).from == pre_flights[i].from
+            (#[trigger] post_flights[i]).id == pre_flights[i].id
+            && post_flights[i].from == pre_flights[i].from
             && post_flights[i].external == pre_flights[i].external
         ),
     ensures
@@ -994,6 +1114,11 @@ pub(super) proof fn lemma_flight_index_same_sources(
             let j = choose|j: int| 0 <= j < post_flights.len() && spec_page_key((#[trigger] post_flights[j]).from) == k;
             assert(pre_flights[j].from == post_flights[j].from);
         }
+    };
+    assert forall|j: int| 0 <= j < post_flights.len() implies
+        all[spec_page_key((#[trigger] post_flights[j]).from)] == post_flights[j].id
+    by {
+        assert(post_flights[j].from == pre_flights[j].from && post_flights[j].id == pre_flights[j].id);
     };
     assert forall|k: (u32, u64, u64)| #[trigger] ext.dom().contains(k) <==> (
         exists|j: int| 0 <= j < post_flights.len() && (#[trigger] post_flights[j]).external && spec_page_key(post_flights[j].from) == k
@@ -2065,73 +2190,6 @@ pub(super) fn contains_block(blocks: &Vec<BlockId>, b: BlockId) -> (yes: bool)
         i = i + 1;
     }
     false
-}
-
-pub(super) fn copy_blocks(s: &Vec<BlockId>) -> (t: Vec<BlockId>)
-    ensures
-        t@ == s@,
-{
-    let mut t: Vec<BlockId> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            0 <= i <= s@.len(),
-            t@ == s@.subrange(0, i as int),
-        decreases s@.len() - i,
-    {
-        t.push(s[i]);
-        proof {
-            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(s@.subrange(0, i as int) =~= s@);
-    }
-    t
-}
-
-pub(super) fn contains_page(s: &Vec<Page>, p: Page) -> (found: bool)
-    ensures
-        found <==> s@.contains(p),
-{
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            0 <= i <= s@.len(),
-            forall|k: int| 0 <= k < i ==> s@[k] != p,
-        decreases s@.len() - i,
-    {
-        if page_eq(s[i], p) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
-}
-
-pub(super) fn copy_pages(s: &Vec<Page>) -> (t: Vec<Page>)
-    ensures
-        t@ == s@,
-{
-    let mut t: Vec<Page> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            0 <= i <= s@.len(),
-            t@ == s@.subrange(0, i as int),
-        decreases s@.len() - i,
-    {
-        t.push(s[i]);
-        proof {
-            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(s@.subrange(0, i as int) =~= s@);
-    }
-    t
 }
 
 pub(super) fn copy_demands(s: &Vec<Demand>) -> (t: Vec<Demand>)
