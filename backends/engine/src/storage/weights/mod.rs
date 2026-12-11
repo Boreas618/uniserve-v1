@@ -84,7 +84,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
 use serde::{Deserialize, Serialize};
@@ -267,6 +267,14 @@ struct State {
     /// The key of the weights manifest the store retains for its device's weights
     /// ([`WeightStore::finish`]).
     manifest: Option<Key>,
+    /// Weak cancellation and stream-scope handles of colocated read-only stores (e.g. in-process
+    /// sanitizers) currently borrowing immutable [`Mapping`]s from this store. Before
+    /// [`WeightStore::rebind`] remaps any VMM VA in place during expert redistribution, every live
+    /// borrower is cancelled and its stream scope quiesced on `self.device`.
+    rebind_watchers: Vec<(
+        Weak<crate::process::control::host::CancelSignal>,
+        Option<platform::StreamScope>,
+    )>,
 }
 
 /// A rank's retained weights on one device: the mappings of the weights it serves from, and
@@ -343,8 +351,13 @@ impl WeightStore {
     /// A store over `client` that maps on `device` the weights the Storage Server retains on
     /// `weight_source` read-only (zero-copy over local HBM when `device == weight_source`, or
     /// zero-copy read-only over P2P VMM when `device` is an offloaded idle GPU with peer access),
-    /// and never changes what the server retains or what its quota holds. Any weight the server
-    /// does not retain is allocated ephemerally on `device`.
+    /// and never changes what the server retains or what its quota holds.
+    ///
+    /// When `weight_source == device` and a colocated serving epoch inside this process already
+    /// holds mapped read-only [`WeightStore`] entries on `device` (`ActiveEpochs`), those live
+    /// `Arc<Storage>` mappings are seeded directly into `state.mapped` (0 Storage Server `Get`
+    /// IPCs, 0 `cuMemImportFromShareableHandle`, 0 `cuMemMap`, 0 `cuMemSetAccess`). Any weight
+    /// absent from the seeded set falls back to Storage Server `Get` or ephemeral allocation.
     ///
     /// # Errors
     ///
@@ -357,12 +370,94 @@ impl WeightStore {
         let mut store = Self::new(client, device)?;
         if weight_source != device {
             store.key_gpu = store.client.gpu(weight_source)?;
+        } else {
+            let serving = crate::process::control::host::serving_weight_stores(device);
+            if !serving.is_empty() {
+                let reused = store.seed_from_serving(
+                    &serving,
+                    crate::process::control::host::current_cancel().as_ref(),
+                    platform::current_stream_scope(),
+                );
+                if reused > 0 {
+                    tracing::info!(
+                        device = %device,
+                        shared_mappings = reused,
+                        "colocated read-only weight store reused live serving mappings with zero driver remap"
+                    );
+                }
+            }
         }
         let listing = store
             .client
             .list("listing the weights the sanitizer maps")?;
         store.readonly = Some(listing.tensors.iter().map(|tensor| tensor.key).collect());
         Ok(store)
+    }
+
+    /// Seeds this read-only store's `state.mapped` directly from already-mapped live serving
+    /// stores on the exact same device (`self.device == source.device && self.key_gpu == source.key_gpu`),
+    /// cloning each [`Mapping`]'s `Arc<Storage>`, `offset`, and `length` with `registration: None`
+    /// so dropping the borrower never unregisters the serving store's `DeviceBufferRegistry` entry.
+    ///
+    /// Registers `(cancel, stream_scope)` as a rebind watcher on every source store that supplied
+    /// at least one mapping so [`Self::rebind`] cancels and quiesces borrowers before remapping a
+    /// shared VA in place. Returns the total number of distinct weight mappings seeded.
+    pub(crate) fn seed_from_serving(
+        &self,
+        sources: &[Arc<Self>],
+        cancel: Option<&Arc<crate::process::control::host::CancelSignal>>,
+        stream_scope: Option<platform::StreamScope>,
+    ) -> usize {
+        let mut seeded = 0_usize;
+        for source in sources {
+            if std::ptr::eq(self, source.as_ref())
+                || source.device != self.device
+                || source.key_gpu != self.key_gpu
+            {
+                continue;
+            }
+            let cloned: Vec<(Key, Mapping)> = {
+                let mut src_state = lock(&source.state);
+                src_state
+                    .rebind_watchers
+                    .retain(|(weak, _)| weak.strong_count() > 0);
+                let items: Vec<(Key, Mapping)> = src_state
+                    .mapped
+                    .iter()
+                    .map(|(&key, mapping)| {
+                        (
+                            key,
+                            Mapping::new(
+                                Arc::clone(&mapping.storage),
+                                mapping.offset,
+                                mapping.length,
+                            ),
+                        )
+                    })
+                    .collect();
+                if !items.is_empty()
+                    && let Some(signal) = cancel
+                {
+                    src_state
+                        .rebind_watchers
+                        .push((Arc::downgrade(signal), stream_scope.clone()));
+                }
+                items
+            };
+            if cloned.is_empty() {
+                continue;
+            }
+            let mut dst_state = lock(&self.state);
+            for (key, mapping) in cloned {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    dst_state.mapped.entry(key)
+                {
+                    slot.insert(mapping);
+                    seeded += 1;
+                }
+            }
+        }
+        seeded
     }
 
     /// Holds the matrices of the layer stack the weights of a load of `loads` (as a meta load
@@ -819,7 +914,7 @@ impl WeightStore {
         // Validate every pair and extract the mappings under one brief lock so a refusal changes
         // nothing, then execute CUDA VMM rebinds, buffer registration, and Storage Server IPC
         // outside `self.state`.
-        let planned: Vec<(Key, Key, Mapping, Mapping)> = {
+        let (planned, watchers) = {
             let mut state = lock(&self.state);
             let mut named = BTreeSet::new();
             for (serving, replacement) in pairs {
@@ -871,8 +966,14 @@ impl WeightStore {
                 };
                 planned.push((serving_key, replacement_key, target, source));
             }
-            planned
+            let watchers = std::mem::take(&mut state.rebind_watchers);
+            (planned, watchers)
         };
+
+        // Cancel and quiesce any live colocated read-only borrower (such as an in-process
+        // sanitizer sharing these mappings) strictly BEFORE `Storage::rebind` unmaps and remaps
+        // any target VA in place.
+        notify_rebind_watchers(watchers, self.device);
 
         let mut rebound = Vec::with_capacity(planned.len());
         let mut released = BTreeSet::new();
@@ -1147,3 +1248,22 @@ impl RetainedWeights for WeightStore {
 
 #[cfg(test)]
 mod tests;
+
+/// Cancels and quiesces every live colocated read-only borrower registered on a serving
+/// [`WeightStore`] before an in-place `Storage::rebind` unmaps and remaps target virtual addresses.
+fn notify_rebind_watchers(
+    watchers: Vec<(
+        Weak<crate::process::control::host::CancelSignal>,
+        Option<platform::StreamScope>,
+    )>,
+    device: DeviceId,
+) {
+    for (weak_cancel, scope) in watchers {
+        if let Some(cancel) = weak_cancel.upgrade() {
+            cancel.trigger();
+            if let Some(scope) = scope {
+                let _ = scope.quiesce(device);
+            }
+        }
+    }
+}

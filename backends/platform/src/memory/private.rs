@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 
 pub use hlse_core::device_storage::{QuotaClass, StorageTag};
@@ -313,6 +313,12 @@ pub(crate) struct DeviceEntry {
     /// `MeasuredWindow` settlement so worker, capture, and retarget threads share one
     /// authoritative figure).
     process_bytes: AtomicU64,
+    /// Cumulative signed raw-driver delta measured across non-isolated (serving) windows and
+    /// collectives on this device. Unlike `process_bytes`, this counter only records deltas from
+    /// serving operations that themselves moved `raw_driver` (never unsettled catch-up sweeps), so
+    /// an isolated scope's conservation delta across an out-of-window collective subtracts
+    /// concurrent serving allocations without double-subtracting pre-existing unsettled bytes.
+    serving_driver_delta: AtomicI64,
     /// Default process-wide serving scope for this device (`isolated == false`).
     default_scope: Arc<ScopeEntry>,
     /// Process-local exclusive device window lock held across local `cuMemCreate` and
@@ -347,6 +353,7 @@ impl DeviceEntry {
             nvml_counted_bytes: AtomicU64::new(0),
             isolated_driver_bytes: AtomicU64::new(0),
             process_bytes: AtomicU64::new(0),
+            serving_driver_delta: AtomicI64::new(0),
             default_scope: Arc::new(ScopeEntry::new(device, false, None)),
             window: (Mutex::new(false), std::sync::Condvar::new()),
         }
@@ -357,6 +364,7 @@ impl DeviceEntry {
         self.nvml_counted_bytes.store(0, Ordering::Release);
         self.isolated_driver_bytes.store(0, Ordering::Release);
         self.process_bytes.store(0, Ordering::Release);
+        self.serving_driver_delta.store(0, Ordering::Release);
         self.default_scope.reset();
     }
 
@@ -1294,6 +1302,39 @@ fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
     Ok(Some(raw.saturating_sub(isolated)))
 }
 
+/// Process-wide driver-memory conservation snapshot captured before an out-of-window collective
+/// or reclaim operation so [`MeasuredWindow::settle_observed_since`] attributes only the net NVML
+/// driver delta caused by that operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverSnapshot {
+    raw_driver: u64,
+    serving_driver_delta: i64,
+    total_isolated: u64,
+}
+
+/// Captures a [`DriverSnapshot`] on `device` before an out-of-window collective or reclaim
+/// operation (`ncclCommInitRankConfig`, `ncclCommDestroy`, `ncclCommAbort`, or shadow graph
+/// teardown). Returns `None` when NVML is unavailable (e.g. pure-CPU tests).
+pub fn snapshot_driver(device: DeviceId) -> Option<DriverSnapshot> {
+    let raw_driver = sample_raw_driver_bytes(device).ok().flatten()?;
+    let entry = entry_for(device);
+    Some(DriverSnapshot {
+        raw_driver,
+        serving_driver_delta: entry.serving_driver_delta.load(Ordering::Acquire),
+        total_isolated: entry.isolated_driver_bytes.load(Ordering::Acquire),
+    })
+}
+
+#[cfg(test)]
+fn snapshot_driver_for_test(device: DeviceId, raw_driver: u64) -> DriverSnapshot {
+    let entry = entry_for(device);
+    DriverSnapshot {
+        raw_driver,
+        serving_driver_delta: entry.serving_driver_delta.load(Ordering::Acquire),
+        total_isolated: entry.isolated_driver_bytes.load(Ordering::Acquire),
+    }
+}
+
 /// Exclusive per-GPU measurement window serializing driver-internal allocations inside this process
 /// and across processes via [`StorageAccounting`].
 ///
@@ -1425,6 +1466,15 @@ impl MeasuredWindow {
         }
     }
 
+    fn record_serving_delta(&self, delta: i64) {
+        if !self.scope.isolated && delta != 0 {
+            self._local
+                .entry
+                .serving_driver_delta
+                .fetch_add(delta, Ordering::AcqRel);
+        }
+    }
+
     /// Flushes deferred releases, re-measures NVML, settles `prior_bytes + measured_delta` via
     /// [`StorageAccounting::end_window`], exits the window, and returns `(new_bytes, signed_delta)`.
     pub fn settle(mut self) -> Result<(u64, i64)> {
@@ -1437,6 +1487,7 @@ impl MeasuredWindow {
             }
             _ => 0,
         };
+        self.record_serving_delta(delta);
         let new_bytes = self.prior_bytes.saturating_add_signed(delta);
         self.record_settled(new_bytes);
         self.settled = true;
@@ -1465,31 +1516,21 @@ impl MeasuredWindow {
         result
     }
 
-    /// Computes the live driver bytes attributable to this isolated scope from a process-wide
-    /// raw NVML driver sample by subtracting live serving's settled `process_bytes` and all other
-    /// active isolated scopes' tracked `driver_bytes`.
-    fn isolated_observed_from_raw(&self, raw_driver: u64) -> u64 {
-        let entry = &self._local.entry;
-        let serving = entry.process_bytes.load(Ordering::Acquire);
-        let total_isolated = entry.isolated_driver_bytes.load(Ordering::Acquire);
-        let own = self.scope.driver_bytes.load(Ordering::Acquire);
-        let other_isolated = total_isolated.saturating_sub(own);
-        raw_driver.saturating_sub(serving.saturating_add(other_isolated))
-    }
-
     fn settle_observed_with(self, sampled: Option<u64>) -> Result<(u64, i64)> {
         if self.scope.isolated {
-            return match sampled {
-                Some(raw) => {
-                    let current = self.isolated_observed_from_raw(raw);
-                    let delta = (current as i128 - self.prior_bytes as i128)
-                        .clamp(i64::MIN as i128, i64::MAX as i128)
-                        as i64;
-                    self.settle_total(current)?;
-                    Ok((current, delta))
-                }
-                None => self.settle(),
+            // Inside an isolated `PrivateScope`, `entry.process_bytes` may lag behind unsettled
+            // serving or new-epoch driver allocations (`raw_driver - entry.process_bytes`).
+            // Always attribute strictly the in-window raw NVML delta measured under `DeviceWindow`,
+            // never pre-existing unsettled process memory.
+            let delta = match (self.before_driver, sampled) {
+                (Some(before), Some(after)) => (after as i128 - before as i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64,
+                _ => 0,
             };
+            let new_bytes = self.prior_bytes.saturating_add_signed(delta);
+            self.settle_total(new_bytes)?;
+            return Ok((new_bytes, delta));
         }
         match sampled {
             Some(current) => {
@@ -1499,6 +1540,53 @@ impl MeasuredWindow {
                         as i64,
                     None => 0,
                 };
+                self.record_serving_delta(delta);
+                self.settle_total(current)?;
+                Ok((current, delta))
+            }
+            None => self.settle(),
+        }
+    }
+
+    fn settle_observed_since_with(
+        self,
+        before: Option<DriverSnapshot>,
+        after_raw: Option<u64>,
+    ) -> Result<(u64, i64)> {
+        if self.scope.isolated {
+            if let (Some(snap), Some(after)) = (before, after_raw) {
+                let entry = &self._local.entry;
+                let serving_now = entry.serving_driver_delta.load(Ordering::Acquire);
+                let isolated_now = entry.isolated_driver_bytes.load(Ordering::Acquire);
+                let net_delta = ((after as i128 - snap.raw_driver as i128)
+                    - (serving_now as i128 - snap.serving_driver_delta as i128)
+                    - (isolated_now as i128 - snap.total_isolated as i128))
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64;
+                let new_bytes = self.prior_bytes.saturating_add_signed(net_delta);
+                self.settle_total(new_bytes)?;
+                return Ok((new_bytes, net_delta));
+            }
+            return self.settle_observed_with(after_raw);
+        }
+        match after_raw {
+            Some(after) => {
+                let entry = &self._local.entry;
+                let isolated_now = entry.isolated_driver_bytes.load(Ordering::Acquire);
+                let current = after.saturating_sub(isolated_now);
+                let delta = match before {
+                    Some(snap) => ((after as i128 - snap.raw_driver as i128)
+                        - (isolated_now as i128 - snap.total_isolated as i128))
+                        .clamp(i64::MIN as i128, i64::MAX as i128)
+                        as i64,
+                    None => match self.before_driver {
+                        Some(window_before) => (current as i128 - window_before as i128)
+                            .clamp(i64::MIN as i128, i64::MAX as i128)
+                            as i64,
+                        None => 0,
+                    },
+                };
+                self.record_serving_delta(delta);
                 self.settle_total(current)?;
                 Ok((current, delta))
             }
@@ -1508,29 +1596,34 @@ impl MeasuredWindow {
 
     fn settle_current_with(self, sampled: Option<u64>) -> Result<u64> {
         if self.scope.isolated {
-            return match sampled {
-                Some(raw) => {
-                    let current = self.isolated_observed_from_raw(raw);
-                    self.settle_total(current)?;
-                    Ok(current)
-                }
-                None => self.settle().map(|(settled, _)| settled),
+            let delta = match (self.before_driver, sampled) {
+                (Some(before), Some(after)) => (after as i128 - before as i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64,
+                _ => 0,
             };
+            let new_bytes = self.prior_bytes.saturating_add_signed(delta);
+            self.settle_total(new_bytes)?;
+            return Ok(new_bytes);
         }
         let current = sampled.unwrap_or(0);
+        if let (Some(before), Some(after)) = (self.before_driver, sampled) {
+            let delta =
+                (after as i128 - before as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            self.record_serving_delta(delta);
+        }
         self.settle_total(current)?;
         Ok(current)
     }
 
     /// Flushes deferred releases, samples current live driver-attributed bytes on `self.device`,
-    /// settles that exact live total into `self.tag`, and exits the window cleanly, returning
-    /// `(settled_bytes, signed_delta)`. When NVML is unavailable (e.g. pure-CPU tests), falls back
-    /// to [`Self::settle`].
+    /// settles into `self.tag`, and exits the window cleanly, returning `(settled_bytes, delta)`.
     ///
-    /// Inside an isolated [`PrivateScope`], attributes `raw_driver - (serving_process_bytes +
-    /// other_isolated_driver_bytes)` to this scope so out-of-window collective/driver growth
-    /// (such as NCCL communicator init, module loads, or lazy cuBLASLt handles) is booked directly
-    /// under `StorageTag::Sanitizer` without leaking into live serving's `sample_driver_bytes`.
+    /// For live serving (`!scope.isolated`), settles exact live serving driver bytes
+    /// (`raw_driver - isolated_driver_bytes`) and records the in-window delta into
+    /// `serving_driver_delta`. Inside an isolated [`PrivateScope`], settles strictly
+    /// `prior_bytes + (after_raw - before_raw)` so pre-existing unsettled serving/new-epoch driver
+    /// memory is never attributed to the isolated scope.
     pub fn settle_observed(self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
         flush_releases();
@@ -1538,8 +1631,23 @@ impl MeasuredWindow {
         self.settle_observed_with(sampled)
     }
 
+    /// Flushes deferred releases, samples current raw driver bytes on `self.device`, and settles
+    /// the exact conservation delta since `before` (captured via [`snapshot_driver`] before an
+    /// out-of-window collective or reclaim operation).
+    ///
+    /// Inside an isolated [`PrivateScope`], computes:
+    /// `net_delta = (after_raw - before.raw_driver) - (serving_delta_now - before.serving_driver_delta) - (total_isolated_now - before.total_isolated)`
+    /// so pre-existing unsettled serving memory, concurrent serving allocations/settles, sibling
+    /// isolated scopes, and nested windows all cancel out cleanly with zero double-counting.
+    pub fn settle_observed_since(self, before: Option<DriverSnapshot>) -> Result<(u64, i64)> {
+        let _ = crate::reclaim::flush();
+        flush_releases();
+        let after_raw = sample_raw_driver_bytes(self.device)?;
+        self.settle_observed_since_with(before, after_raw)
+    }
+
     /// Flushes deferred releases, samples current driver-attributed bytes on `self.device`,
-    /// settles that exact total into `self.tag`, and exits the window cleanly.
+    /// settles into `self.tag`, and exits the window cleanly.
     ///
     /// Propagates any NVML/driver query error directly instead of reporting `0` to the Storage
     /// Server; when NVML is absent on pure-CPU tests (`Ok(None)`), retains `self.prior_bytes`.
@@ -1572,6 +1680,7 @@ impl Drop for MeasuredWindow {
             (Some(before), Ok(Some(after))) => {
                 let delta = (after as i128 - before as i128)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                self.record_serving_delta(delta);
                 self.prior_bytes.saturating_add_signed(delta)
             }
             _ => self.prior_bytes,
@@ -1582,6 +1691,14 @@ impl Drop for MeasuredWindow {
         }
         self.finish_local();
     }
+}
+
+/// Enters a brief [`StorageTag::Sanitizer`] [`MeasuredWindow`] on `device` and settles the exact
+/// conservation delta since `before` via [`MeasuredWindow::settle_observed_since`].
+pub fn settle_isolated_since(device: DeviceId, before: Option<DriverSnapshot>) -> Result<u64> {
+    let window = MeasuredWindow::enter(device, StorageTag::Sanitizer, 0)?;
+    let (settled, _) = window.settle_observed_since(before)?;
+    Ok(settled)
 }
 
 /// Samples current driver-attributed bytes on `device` inside an exclusive [`MeasuredWindow`] and
@@ -2150,8 +2267,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_scope_settle_observed_and_current_attribute_out_of_window_driver_growth_without_polluting_serving()
-     {
+    fn isolated_scope_conservation_delta_ignores_unsettled_serving_driver_memory() {
         const MIB: u64 = 1024 * 1024;
         let test_scope = TestDeviceScope::new();
         let _test_entered = test_scope.enter();
@@ -2165,15 +2281,18 @@ mod tests {
             Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
         )
         .unwrap();
-        // Serving already settled 2000 MiB of live driver allocations (CUDA ctx, NCCL, graphs).
-        set_process_bytes(dev, 2_000 * MIB);
+        // Live serving settled 948 MiB (`entry.process_bytes`), while a co-resident new epoch
+        // accumulated 3,024 MiB of unsettled driver memory (`raw_driver = 3,972 MiB`, reproducing
+        // the `pd` overlapped EarlySanitizer failure).
+        set_process_bytes(dev, 948 * MIB);
+        let mut raw_driver = 3_972 * MIB;
 
         let scope_a = PrivateScope::new();
         let scope_b = PrivateScope::new();
 
-        // 1. Out-of-window NCCL init (+1450 MiB) in isolated `scope_a`: empty MeasuredWindow
-        //    calling `settle_observed_with` must attribute 1450 MiB to `scope_a` (NOT 0!) and
-        //    leave serving `process_bytes` untouched at 2000 MiB.
+        // 1. In-window module load (+8 MiB) in isolated `scope_a` via `settle_observed_with`
+        //    and empty `settle_current_with`: MUST attribute ONLY +8 MiB (0 bytes of serving's
+        //    3,024 MiB unsettled memory!).
         {
             let _entered = scope_a.enter();
             let _reg_a = register(
@@ -2182,34 +2301,76 @@ mod tests {
             )
             .unwrap();
 
-            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
-            let (settled, delta) = window.settle_observed_with(Some(3_450 * MIB)).unwrap();
-            assert_eq!(settled, 1_450 * MIB);
-            assert_eq!(delta, (1_450 * MIB) as i64);
-            assert_eq!(scope_a.driver_bytes(dev), 1_450 * MIB);
-            assert_eq!(
-                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                1_450 * MIB
-            );
-            assert_eq!(process_bytes(dev), 2_000 * MIB);
-
-            // 2. Out-of-window lazy cuBLASLt workspace growth (+200 MiB) settled via empty
-            //    `MeasuredWindow::settle_current_with`: updates `scope_a` to 1650 MiB.
             let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
-            let current = window.settle_current_with(Some(3_650 * MIB)).unwrap();
-            assert_eq!(current, 1_650 * MIB);
-            assert_eq!(scope_a.driver_bytes(dev), 1_650 * MIB);
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
+                    .unwrap();
+            raw_driver += 8 * MIB;
+            let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
+            assert_eq!(settled, 8 * MIB);
+            assert_eq!(delta, (8 * MIB) as i64);
+            assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
             assert_eq!(
                 entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                1_650 * MIB
+                8 * MIB
             );
-            assert_eq!(process_bytes(dev), 2_000 * MIB);
+            assert_eq!(process_bytes(dev), 948 * MIB);
+
+            // Empty `settle_current_with` syncs `scope_a` without pulling in unsettled bytes.
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
+                    .unwrap();
+            let current = window.settle_current_with(Some(raw_driver)).unwrap();
+            assert_eq!(current, 8 * MIB);
+            assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
         }
 
-        // 3. Second concurrent isolated scope `scope_b` adds +300 MiB (raw = 3950 MiB):
-        //    `scope_b` sees only its own 300 MiB (`raw - (serving + other_isolated)`), while
-        //    `isolated_driver_bytes` totals 1950 MiB and serving remains 2000 MiB.
+        // 2. Out-of-window collective (`ncclCommInitRankConfig`, +1,450 MiB) in `scope_a`,
+        //    overlapping concurrently with:
+        //    (a) live serving sweeping its 3,024 MiB unsettled memory via `settle_warm` (no raw
+        //        growth, MUST NOT double-subtract from `scope_a`);
+        //    (b) live serving instantiating graphs (+200 MiB inside a serving `MeasuredWindow`,
+        //        MUST subtract cleanly via `serving_driver_delta`);
+        //    (c) sibling isolated `scope_b` allocating +300 MiB (MUST subtract via `total_isolated`);
+        //    (d) an inner nested `MeasuredWindow` inside `scope_a` allocating +80 MiB (MUST NOT
+        //        double-count!).
+        let snap_a = snapshot_driver_for_test(dev, raw_driver);
+
+        // (a) Serving sweeps unsettled memory (`before == after == 3,972 MiB`): `process_bytes`
+        //     jumps to 3,972 MiB while `serving_driver_delta` stays 0.
+        {
+            let before_serving =
+                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let window = MeasuredWindow::enter_for_test(
+                dev,
+                StorageTag::Process,
+                process_bytes(dev),
+                Some(before_serving),
+            )
+            .unwrap();
+            let (settled, delta) = window.settle_observed_with(Some(before_serving)).unwrap();
+            assert_eq!(settled, before_serving);
+            assert_eq!(delta, 0);
+        }
+
+        // (b) Serving instantiates graphs (+200 MiB inside a serving window).
+        {
+            let before_serving =
+                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let window = MeasuredWindow::enter_for_test(
+                dev,
+                StorageTag::Process,
+                process_bytes(dev),
+                Some(before_serving),
+            )
+            .unwrap();
+            raw_driver += 200 * MIB;
+            let after_serving =
+                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let (_, delta) = window.settle_observed_with(Some(after_serving)).unwrap();
+            assert_eq!(delta, (200 * MIB) as i64);
+        }
+
+        // (c) Sibling `scope_b` allocates +300 MiB in-window.
         {
             let _entered = scope_b.enter();
             let _reg_b = register(
@@ -2218,45 +2379,70 @@ mod tests {
             )
             .unwrap();
             let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
-            let (settled, delta) = window.settle_observed_with(Some(3_950 * MIB)).unwrap();
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
+                    .unwrap();
+            raw_driver += 300 * MIB;
+            let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
             assert_eq!(settled, 300 * MIB);
             assert_eq!(delta, (300 * MIB) as i64);
-            assert_eq!(scope_b.driver_bytes(dev), 300 * MIB);
-            assert_eq!(
-                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                1_950 * MIB
-            );
-            assert_eq!(process_bytes(dev), 2_000 * MIB);
         }
 
-        // Serving backend saw ZERO windows from either isolated scope; sanitizer backends saw
-        // exact `StorageTag::Sanitizer` totals.
-        assert!(serving_backend.events.lock().unwrap().is_empty());
-        assert_eq!(
-            *sanitizer_a_backend.events.lock().unwrap(),
-            vec![
-                "begin".to_owned(),
-                format!("end:Sanitizer:{}", 1_450 * MIB),
-                "begin".to_owned(),
-                format!("end:Sanitizer:{}", 1_650 * MIB),
-            ]
-        );
-        assert_eq!(
-            *sanitizer_b_backend.events.lock().unwrap(),
-            vec!["begin".to_owned(), format!("end:Sanitizer:{}", 300 * MIB)]
-        );
+        // (d) Inner nested window inside `scope_a` adds +80 MiB, plus out-of-window NCCL +1,450 MiB.
+        {
+            let _entered = scope_a.enter();
+            let _reg_a = register(
+                dev,
+                Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
 
-        drop(scope_b);
-        assert_eq!(
-            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-            1_650 * MIB
-        );
+            let nested =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
+                    .unwrap();
+            raw_driver += 80 * MIB;
+            let (nested_settled, _) = nested.settle_observed_with(Some(raw_driver)).unwrap();
+            assert_eq!(nested_settled, 88 * MIB);
+
+            raw_driver += 1_450 * MIB;
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
+                    .unwrap();
+            let (settled, net_delta) = window
+                .settle_observed_since_with(Some(snap_a), Some(raw_driver))
+                .unwrap();
+            assert_eq!(net_delta, (1_450 * MIB) as i64);
+            assert_eq!(settled, (8 + 80 + 1_450) * MIB);
+            assert_eq!(scope_a.driver_bytes(dev), 1_538 * MIB);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                (1_538 + 300) * MIB
+            );
+
+            // 3. Out-of-window `ncclCommDestroy` (-1,450 MiB) while sibling `scope_b` drops
+            //    (-300 MiB) concurrently: `scope_a` returns cleanly to 88 MiB!
+            let snap_destroy = snapshot_driver_for_test(dev, raw_driver);
+            raw_driver -= 300 * MIB;
+            drop(scope_b);
+            raw_driver -= 1_450 * MIB;
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
+                    .unwrap();
+            let (settled, destroy_delta) = window
+                .settle_observed_since_with(Some(snap_destroy), Some(raw_driver))
+                .unwrap();
+            assert_eq!(destroy_delta, -((1_450 * MIB) as i64));
+            assert_eq!(settled, 88 * MIB);
+            assert_eq!(scope_a.driver_bytes(dev), 88 * MIB);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                88 * MIB
+            );
+        }
+
         drop(scope_a);
         assert_eq!(
             entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
             0
         );
-        assert_eq!(process_bytes(dev), 2_000 * MIB);
     }
 }

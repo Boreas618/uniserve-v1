@@ -421,6 +421,16 @@ impl PreparedModules {
     pub(crate) fn needs_load(&self) -> bool {
         !self.staged.is_empty()
     }
+
+    /// Number of newly staged modules requiring a CUDA driver load on this device.
+    pub(crate) fn staged_len(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// Number of modules already present in the shared process `KernelCatalog` on this device.
+    pub(crate) fn cached_len(&self) -> usize {
+        self.cached.len()
+    }
 }
 
 /// The executable's sysroot (`builder::sysroot`), when it holds a compile environment: what

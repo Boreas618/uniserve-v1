@@ -84,13 +84,13 @@ pub(super) fn load_golden_modules(
         .context("staging the sanitizer ranks' golden kernels on host")?;
 
     let mut gpu_loads = 0_usize;
+    let mut cached_hits = 0_usize;
     for ((rank, &device), keys) in loaded.iter_mut().zip(&devices).zip(&per_rank_keys) {
         let prepared = compiler
             .prepare_load(device, keys, None)
             .with_context(|| format!("preparing sanitizer golden modules on {device}"))?;
-        if prepared.needs_load() {
-            gpu_loads += keys.len();
-        }
+        gpu_loads += prepared.staged_len();
+        cached_hits += prepared.cached_len();
         let modules = finish_load_measured(compiler, device, prepared)
             .with_context(|| format!("loading sanitizer golden modules on {device}"))?;
         rank.kernels =
@@ -105,6 +105,7 @@ pub(super) fn load_golden_modules(
         ranks = loaded.len(),
         unique_keys = all_keys.len(),
         gpu_loads,
+        cached_hits,
         elapsed_ms = began.elapsed().as_millis() as u64,
         "sanitizer loaded golden modules"
     );
@@ -215,7 +216,7 @@ fn finish_load_measured(
     .with_context(|| format!("entering sanitizer measurement window on {device}"))?;
     let loaded = compiler.finish_load(prepared)?;
     window
-        .settle_observed()
+        .settle()
         .with_context(|| format!("settling sanitizer module load bytes on {device}"))?;
     Ok(loaded)
 }
@@ -245,7 +246,7 @@ pub(super) fn compile_and_load(
     let loaded = compiler
         .finish_load(prepared)
         .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))?;
-    window.settle_observed().map_err(|error| {
+    window.settle().map_err(|error| {
         Failure::clean(format!("settling sanitizer module load bytes: {error:#}"))
     })?;
     Ok(loaded)

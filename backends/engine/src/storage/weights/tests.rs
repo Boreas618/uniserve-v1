@@ -136,3 +136,32 @@ fn pack_entries_forget_retained_records_without_freeing_and_free_empty_ephemeral
     assert!(!ephemeral.retain_unforgotten(&BTreeSet::from([k1])));
     assert!(ephemeral.retain_unforgotten(&BTreeSet::from([k2])));
 }
+
+#[test]
+fn rebind_watchers_trigger_live_borrowers_and_skip_dropped_watchers() {
+    use crate::process::control::host::CancelSignal;
+
+    let live_a = Arc::new(CancelSignal::default());
+    let live_b = Arc::new(CancelSignal::default());
+    let dropped = Arc::new(CancelSignal::default());
+    let weak_dropped = Arc::downgrade(&dropped);
+    drop(dropped);
+
+    let watchers = vec![
+        (Arc::downgrade(&live_a), None),
+        (weak_dropped, None),
+        (Arc::downgrade(&live_b), None),
+    ];
+
+    assert!(!live_a.is_cancelled());
+    assert!(!live_b.is_cancelled());
+    notify_rebind_watchers(watchers, DeviceId(0));
+    assert!(
+        live_a.is_cancelled(),
+        "live colocated borrower A must be cancelled before Storage::rebind"
+    );
+    assert!(
+        live_b.is_cancelled(),
+        "live colocated borrower B must be cancelled before Storage::rebind"
+    );
+}

@@ -140,6 +140,7 @@ enum Activity {
     Switch(u64),
     Commit(u64),
     Rollback(u64),
+    SanitizerSlot(u64),
     Control(String),
     Note(String),
 }
@@ -168,6 +169,7 @@ impl Activity {
             Job::Switch(number) => Self::Switch(*number),
             Job::Commit(number) => Self::Commit(*number),
             Job::Rollback(number) => Self::Rollback(*number),
+            Job::SanitizerSlot(ticket) => Self::SanitizerSlot(ticket.token),
             Job::Control { label, .. } => Self::Control(label.clone()),
         }
     }
@@ -220,6 +222,7 @@ impl Activity {
             Self::Switch(number) => format!("switching to generation {number}"),
             Self::Commit(number) => format!("committing generation {number}"),
             Self::Rollback(number) => format!("rolling back generation {number}"),
+            Self::SanitizerSlot(token) => format!("executing sanitizer slot {token}"),
             Self::Control(label) | Self::Note(label) => label.clone(),
         };
         if waiting {

@@ -211,7 +211,7 @@ impl CommLifecycle {
     }
 
     fn abort(&self) -> Result<()> {
-        let (released_context, device_for_settle, res) = {
+        let (released_context, device_for_settle, before_driver, res) = {
             let mut state = lock(&self.teardown);
             if !matches!(*state, TeardownState::Live(_)) {
                 return Ok(());
@@ -240,6 +240,7 @@ impl CommLifecycle {
                 drop(context);
                 return Ok(());
             }
+            let before_driver = crate::private::snapshot_driver(device);
             let res = match context.enter() {
                 Ok(_guard) => {
                     // SAFETY: `teardown` guarantees `raw` is torn down once and never concurrently
@@ -249,7 +250,7 @@ impl CommLifecycle {
                 }
                 Err(error) => Err(error),
             };
-            (context, device, res)
+            (context, device, before_driver, res)
         };
         // Drop the retained primary context outside the `teardown` lock before settling memory.
         drop(released_context);
@@ -261,7 +262,7 @@ impl CommLifecycle {
             crate::private::StorageTag::Process,
             prior,
         ) {
-            let _ = window.settle_observed();
+            let _ = window.settle_observed_since(before_driver);
         }
         res
     }
@@ -375,6 +376,7 @@ impl Communicator {
         let _guard = context.enter()?;
 
         let nccl_began = std::time::Instant::now();
+        let before_driver = crate::private::snapshot_driver(device);
         let mut raw = std::ptr::null_mut();
         let mut config = sys::ncclConfig_t::initializer();
         config.graphUsageMode = GRAPH_USAGE_ONE_GRAPH;
@@ -384,7 +386,7 @@ impl Communicator {
         let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
         let pending = PendingCommunicator::new(api, raw);
         api.check_comm(status, "ncclCommInitRankConfig", pending.raw)?;
-        // Settle the exact post-init driver-attributed total inside a brief single-GPU window
+        // Settle the exact post-init driver-attributed delta inside a brief single-GPU window
         // after the multi-rank NCCL collective barrier completes. Holding `MeasuredWindow`
         // across `ncclCommInitRankConfig` can deadlock co-resident slots executing an on-demand
         // cold-bucket graph instantiation (`MeasuredWindow`) on one rank while sibling ranks wait
@@ -395,7 +397,7 @@ impl Communicator {
             crate::private::StorageTag::Process,
             prior_process,
         )?;
-        let _ = window.settle_observed()?;
+        let _ = window.settle_observed_since(before_driver)?;
         let lifecycle = CommLifecycle::new(pending.into_raw(), context.clone());
         Ok(Self {
             lifecycle,
@@ -821,7 +823,7 @@ impl Communicator {
     /// [`crate::private::MeasuredWindow`] (mirroring [`Self::init_nccl`]).
     pub fn try_destroy(&mut self) -> Result<()> {
         let device = self.device();
-        let (released_context, res) = {
+        let (released_context, before_driver, res) = {
             let mut state = lock(&self.lifecycle.teardown);
             if !matches!(*state, TeardownState::Live(_)) {
                 // Already aborted or destroyed; drop any remaining symmetric heap outside the lock.
@@ -837,6 +839,8 @@ impl Communicator {
             let _guard = self.context.enter()?;
 
             drop(self.symmetric.take());
+            let _ = crate::reclaim::flush();
+            let before_driver = crate::private::snapshot_driver(device);
             let prev = std::mem::replace(&mut *state, TeardownState::Destroyed);
             let raw = self.lifecycle.raw.swap(0, Ordering::AcqRel) as Handle;
             if raw.is_null() {
@@ -847,7 +851,7 @@ impl Communicator {
             // SAFETY: all preconditions hold; `teardown` guarantees the communicator is owned and
             // destroyed once and never concurrently with `ncclCommAbort`.
             let res = api.check(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy");
-            (prev, res)
+            (prev, before_driver, res)
         };
         drop(released_context);
 
@@ -859,7 +863,7 @@ impl Communicator {
             crate::private::StorageTag::Process,
             prior_process,
         ) {
-            let _ = window.settle_observed();
+            let _ = window.settle_observed_since(before_driver);
         }
         res
     }
