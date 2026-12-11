@@ -1449,25 +1449,148 @@ spec fn tier_hits_elems_ok(s: Contexts, r: int, hits: Seq<(usize, usize, Key)>) 
     }
 }
 
-impl Contexts {
-    /// Whether depth `depth` reaches past the latest missing block `missing` of an appended
-    /// context of window `window`, in blocks of `b` positions: the window no longer reads it.
-    fn passes(missing: Option<usize>, depth: usize, window: usize, b: usize) -> bool {
-        match missing {
-            None => true,
-            Some(m) => {
-                if window == 0 || m == usize::MAX {
-                    return false;
-                }
-                let end = match (m + 1).checked_mul(b) {
-                    Some(end) => end,
-                    None => return false,
-                };
-                end <= depth && window <= depth - end
-            },
-        }
+/// Whether depth `depth` reaches past the latest missing block `missing` of an appended
+/// context of window `window`, in blocks of `b` positions: the window no longer reads it.
+pub fn passes(missing: Option<usize>, depth: usize, window: usize, b: usize) -> bool {
+    match missing {
+        None => true,
+        Some(m) => {
+            if window == 0 || m == usize::MAX {
+                return false;
+            }
+            let end = match (m + 1).checked_mul(b) {
+                Some(end) => end,
+                None => return false,
+            };
+            end <= depth && window <= depth - end
+        },
+    }
+}
+
+/// Deepest reachable block index `target` in `0 .. cap` where `reachable[target]` holds
+/// (`reachable[0]` is always `true`).
+pub(super) fn deepest_reachable(reachable: &[bool], cap: usize) -> (target: usize)
+    requires
+        1 <= cap <= reachable@.len(),
+    ensures
+        target < cap,
+{
+    let mut target: usize = cap - 1;
+    while target > 0 && !reachable[target]
+        invariant
+            target < cap,
+            cap <= reachable@.len(),
+        decreases target,
+    {
+        target = target - 1;
+    }
+    target
+}
+
+/// Deepest block-aligned prefix hit depth (in tokens) reached by EVERY context in `decls` for a
+/// prompt of `len` tokens in blocks of `block_size` positions, given per-context presence flags:
+/// - for `Kind::Append`: `present[c][k]` states whether block `k` (`0 <= k < (len - 1) / block_size`)
+///   is resident (on device or host tier) or expected; sliding-window contexts (`window > 0`) ignore
+///   missing blocks outside the trailing `window` tokens via [`passes`];
+/// - for `Kind::Overwrite`: `present[c][j]` states whether the snapshot at depth `j * block_size`
+///   (`1 <= j <= (len - 1) / block_size`) is resident or expected.
+///
+/// Shares the exact reachability rule ([`passes`] + [`deepest_reachable`]) with
+/// [`Contexts::tier_hits`], so routing hit depth and admission/tier-load depth never diverge.
+pub fn prefix_hit_depth(
+    decls: &[ContextDecl],
+    block_size: usize,
+    len: usize,
+    present: &[Vec<bool>],
+) -> (depth: usize) {
+    if len == 0 || block_size == 0 || decls.len() == 0 || present.len() < decls.len() {
+        return 0;
+    }
+    let depths = (len - 1) / block_size + 1;
+    if depths <= 1 {
+        return 0;
+    }
+    let mut reachable: Vec<bool> = Vec::with_capacity(depths);
+    while reachable.len() < depths
+        invariant
+            reachable@.len() <= depths,
+        decreases depths - reachable@.len(),
+    {
+        reachable.push(true);
     }
 
+    let mut cap: usize = depths;
+    let mut c: usize = 0;
+    while c < decls.len()
+        invariant
+            1 <= cap <= depths,
+            reachable@.len() == depths,
+            0 <= c <= decls@.len(),
+            present@.len() >= decls@.len(),
+        decreases decls@.len() - c,
+    {
+        let window = decls[c].window;
+        if matches!(decls[c].kind, Kind::Append) {
+            let mut missing: Option<usize> = None;
+            let mut k: usize = 0;
+            while k + 1 < cap
+                invariant
+                    1 <= cap <= depths,
+                    k < cap,
+                    reachable@.len() == depths,
+                    (c as int) < decls@.len(),
+                    present@.len() >= decls@.len(),
+                decreases cap - k,
+            {
+                let found = k < present[c].len() && present[c][k];
+                if !found {
+                    if window == 0 {
+                        cap = k + 1;
+                        break;
+                    }
+                    missing = Some(k);
+                }
+                if let Some(depth) = (k + 1).checked_mul(block_size) {
+                    if !passes(missing, depth, window, block_size) {
+                        reachable.set(k + 1, false);
+                    }
+                } else {
+                    reachable.set(k + 1, false);
+                }
+                k = k + 1;
+            }
+        } else {
+            let mut j: usize = 1;
+            while j < cap
+                invariant
+                    1 <= cap <= depths,
+                    1 <= j <= cap,
+                    reachable@.len() == depths,
+                    (c as int) < decls@.len(),
+                    present@.len() >= decls@.len(),
+                decreases cap - j,
+            {
+                let found = j < present[c].len() && present[c][j];
+                if !found {
+                    reachable.set(j, false);
+                }
+                j = j + 1;
+            }
+        }
+        if cap <= 1 {
+            return 0;
+        }
+        c = c + 1;
+    }
+
+    let target = deepest_reachable(reachable.as_slice(), cap);
+    match target.checked_mul(block_size) {
+        Some(depth) => depth,
+        None => 0,
+    }
+}
+
+impl Contexts {
     /// The blocks and snapshots of waiting request `request`'s own keys that its group lacks and
     /// the host tier holds, through the deepest block-aligned depth every context reaches in the
     /// group's shared blocks and the tier together, as `(context, index, digest)`: the cell of
@@ -1668,10 +1791,10 @@ impl Contexts {
                         row.push(Some(x));
                     }
                     if let Some(depth) = (k + 1).checked_mul(b) {
-                        if !Self::passes(missing_with, depth, window, b) {
+                        if !passes(missing_with, depth, window, b) {
                             with.set(k + 1, false);
                         }
-                        if !Self::passes(missing_alone, depth, window, b) {
+                        if !passes(missing_alone, depth, window, b) {
                             alone.set(k + 1, false);
                         }
                     }
@@ -1732,26 +1855,8 @@ impl Contexts {
         }
 
         // The deepest depth each way within `0 .. cap` (every context reaches depth 0).
-        let mut target: usize = cap - 1;
-        while target > 0 && !with[target]
-            invariant
-                target < cap,
-                cap <= depths,
-                with@.len() == depths,
-            decreases target,
-        {
-            target = target - 1;
-        }
-        let mut start: usize = cap - 1;
-        while start > 0 && !alone[start]
-            invariant
-                start < cap,
-                cap <= depths,
-                alone@.len() == depths,
-            decreases start,
-        {
-            start = start - 1;
-        }
+        let target = deepest_reachable(with.as_slice(), cap);
+        let start = deepest_reachable(alone.as_slice(), cap);
         if target <= start {
             return Vec::new();
         }
@@ -1815,7 +1920,7 @@ impl Contexts {
                         tier_hits_elems_ok(*self, request as int, hits@),
                     decreases target - k,
                 {
-                    if Self::passes(Some(k), depth, window, b) {
+                    if passes(Some(k), depth, window, b) {
                         k = k + 1;
                         continue;
                     }

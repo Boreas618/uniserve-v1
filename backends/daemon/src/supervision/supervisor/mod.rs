@@ -2599,7 +2599,7 @@ impl Child {
         command: Command,
         records: Records,
     ) -> std::io::Result<Self> {
-        let (pid, pidfd) = shell.spawn(image, command)?;
+        let (pid, pidfd) = shell.spawn(image, command)?.into_parts()?;
         Ok(Self {
             pid,
             pidfd,

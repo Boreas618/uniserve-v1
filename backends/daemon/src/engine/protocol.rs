@@ -155,6 +155,14 @@ pub enum EngineOp {
     /// resident. An engine of a version before `proto::LIVE_TRANSFER` is not asked and answers
     /// at once.
     SetTransfer { handoff: Vec<u64>, keep: Vec<u64> },
+    /// Sequentially re-evaluates a batch of live held generation requests over `slots` in one
+    /// `Schedule::pick` checkout, accumulating slot loads across items without double-counting
+    /// the held slot. An engine of a version before `proto::LIVE_TRANSFER` is not asked and
+    /// answers `vec![None; items.len()]`.
+    RouteBatch {
+        slots: Vec<wire::ReplicaSlot>,
+        items: Vec<wire::HeldRouteItem>,
+    },
 }
 
 /// A generation's packages as a program replaces them
@@ -250,6 +258,8 @@ pub enum EngineReply {
         prefill: Option<u32>,
         decode: Option<u32>,
     },
+    /// Sequential decode slot indices corresponding 1:1 to [`EngineOp::RouteBatch::items`].
+    RoutedBatch(Vec<Option<u32>>),
 }
 
 /// What a ready engine reported it serves.

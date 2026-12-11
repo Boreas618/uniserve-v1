@@ -56,13 +56,19 @@ impl StepPolicy {
     /// `starvation_timeout`, `schedule_fuel`), returning the updated `kv_events` endpoint config.
     pub(super) fn apply_tuning(&mut self, tuning: &Tuning) -> Option<KvEventsConfig> {
         let next_budget = Budget::of(tuning, &self.ceilings, &self.config);
-        if next_budget.tokens != self.budget.tokens || next_budget.chunk != self.budget.chunk {
+        if next_budget.tokens != self.budget.tokens
+            || next_budget.chunk != self.budget.chunk
+            || tuning.balance_abs_threshold != self.config.balance_abs_threshold
+            || tuning.balance_rel_threshold.to_bits() != self.config.balance_rel_threshold.to_bits()
+        {
             self.options_dirty = true;
         }
         self.budget = next_budget;
         self.config.report_period = tuning.report_period;
         self.config.starvation_timeout = tuning.starvation_timeout;
         self.config.schedule_fuel = tuning.schedule_fuel;
+        self.config.balance_abs_threshold = tuning.balance_abs_threshold;
+        self.config.balance_rel_threshold = tuning.balance_rel_threshold;
         Some(tuning.kv_events.clone()).filter(|config| config.endpoint.is_some())
     }
 
@@ -91,6 +97,8 @@ impl StepPolicy {
         }
         let mut stated = limits.config.clone();
         stated.report_period = self.config.report_period;
+        stated.balance_abs_threshold = self.config.balance_abs_threshold;
+        stated.balance_rel_threshold = self.config.balance_rel_threshold;
         stated.storage = self.config.storage.clone();
         match resolved(stated.clone(), groups) {
             Ok(config) => {

@@ -18,7 +18,6 @@
 //!
 //! It rejects no request: a waiting request waits until a step admits it.
 
-use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
 use hlse::decision::Candidates;
@@ -27,6 +26,7 @@ use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 use crate::class::{Placement, SchedClass, pick_class, preempt_class};
+use crate::placement;
 
 /// Each waiting request to the group with the largest hit.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,26 +41,21 @@ impl SchedClass for CacheAware {
     fn rank_waiting(&self, _request: &Request) {}
 
     fn place_group(&self, request: &Request, pending: NonZeroU32, step: &Packing<'_>) -> Placement {
-        // Each group's hit of the request, and the positions it would still add there.
-        let candidates = step
+        // Candidate groups whose free positions hold the request's uncached prompt positions.
+        let candidates: Vec<usize> = step
             .groups()
             .iter()
             .enumerate()
             .filter_map(|(index, group)| {
-                let hit = group.hit(request);
-                let needed = pending.get().saturating_sub(hit);
-
-                (needed <= step.free(index)).then_some((index, hit, needed))
-            });
-        match candidates.max_by_key(|&(index, hit, _)| {
-            (
-                hit,
-                step.free(index),
-                Reverse(step.load(index)),
-                Reverse(index),
-            )
-        }) {
-            Some((group, _, reserved)) => Placement::Admit { group, reserved },
+                let needed = pending.get().saturating_sub(group.hit(request));
+                (needed <= step.free(index)).then_some(index)
+            })
+            .collect();
+        match placement::pick_group(step, request, &candidates, |index| index) {
+            Some((group, hit)) => Placement::Admit {
+                group,
+                reserved: pending.get().saturating_sub(hit),
+            },
             None => Placement::NoRoom,
         }
     }
@@ -132,17 +127,33 @@ mod tests {
     }
 
     #[test]
-    fn equal_hits_go_to_the_group_with_the_most_free_positions_then_the_fewest_requests() {
+    fn equal_hits_go_to_the_least_loaded_groups_and_imbalance_overrides_hits() {
         let mut base = Base::default();
         base.record(1, running(1, 0));
         base.record(2, waiting(2, 100));
         base.record(3, waiting(3, 100));
         let work = base.pick(&mut CacheAware, &[5000, 5000, 4000], budget(8192, 256));
 
-        // Group 0 and 1 have equal room before the step; the running decode takes one position
-        // of group 0, so request 2 goes to group 1. Request 3 then finds group 0 with 4999 and
-        // group 1 with 4900 free.
-        assert_eq!(work, [(0, 1, 1), (0, 3, 100), (1, 2, 100)]);
+        // Group 0 already runs request 1; groups 1 and 2 have load 0, so requests 2 and 3 spread
+        // onto groups 1 and 2 in index order rather than piling onto group 0.
+        assert_eq!(work, [(0, 1, 1), (1, 2, 100), (2, 3, 100)]);
+
+        // When load spread exceeds `balance_abs_threshold` and `balance_rel_threshold`, the
+        // least-loaded group wins despite a cache hit on the busy group.
+        let mut imbalanced = Base::default();
+        imbalanced.options_mut().balance_abs_threshold = 2;
+        imbalanced.options_mut().balance_rel_threshold = 1.5;
+        for id in 1..=4 {
+            imbalanced.record(id, running(id, 0));
+        }
+        imbalanced.record(5, running(5, 1));
+        imbalanced.record(6, waiting(6, 512));
+        imbalanced.hit(0, 6, 512);
+        let work = imbalanced.pick(&mut CacheAware, &[8192, 8192], budget(8192, 256));
+        assert!(
+            work.contains(&(1, 6, 512)),
+            "imbalanced load must override prefix hit: {work:?}"
+        );
     }
 
     #[test]

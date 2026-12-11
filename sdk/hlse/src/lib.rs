@@ -204,6 +204,22 @@ mod boundary {
         }
     }
 
+    /// Default absolute request-count spread above which cache-aware placement falls back to
+    /// least-loaded routing (matching SGLang's cache-aware router default).
+    pub const DEFAULT_BALANCE_ABS_THRESHOLD: u32 = 32;
+
+    /// Default relative load ratio (`most > factor * least`) above which cache-aware placement
+    /// falls back to least-loaded routing (matching SGLang's cache-aware router default).
+    pub const DEFAULT_BALANCE_REL_THRESHOLD: f64 = 1.0001;
+
+    fn default_balance_abs_threshold() -> u32 {
+        DEFAULT_BALANCE_ABS_THRESHOLD
+    }
+
+    fn default_balance_rel_threshold() -> f64 {
+        DEFAULT_BALANCE_REL_THRESHOLD
+    }
+
     /// The options packages read. Their names and meanings are the base's, the names of vLLM's and
     /// SGLang's options; the root package states their values under `[package.metadata.hlse]`.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -215,6 +231,14 @@ mod boundary {
         pub chunked_prefill_size: u32,
         pub tensor_parallel_size: u32,
         pub data_parallel_size: u32,
+        /// Absolute request-count spread (`most - least > abs`) required alongside
+        /// `balance_rel_threshold` to override prefix affinity with least-loaded placement.
+        #[serde(default = "default_balance_abs_threshold")]
+        pub balance_abs_threshold: u32,
+        /// Relative load ratio (`most > rel * least`) required alongside `balance_abs_threshold`
+        /// to override prefix affinity with least-loaded placement.
+        #[serde(default = "default_balance_rel_threshold")]
+        pub balance_rel_threshold: f64,
         /// Additional named deployment options exposed to controllers (such as an update's step
         /// options and the side of a trial a call judges).
         #[serde(default)]

@@ -744,6 +744,7 @@ impl Server {
                         .precopy(switching.outbox.clone())
                         .map_err(|error| failed("snapshotting the buffer pools", error))?;
                     switching.phase = Phase::Converging(None);
+                    return self.try_converge(switching, lock);
                 }
                 Ok(None)
             }
@@ -1434,7 +1435,7 @@ impl Server {
             state.reclaim_in_flight,
             state.reclaim_transfer_in_flight,
         )?;
-        let directory = crate::directory::Directory::new(node.clone(), &state.settings)?;
+
         // The pools are served from here on: nothing above may refuse the boundary after the
         // successor's first ring operation.
         let mut sessions = Sessions::take_over_thread(
@@ -1478,9 +1479,6 @@ impl Server {
             trace: Trace::default(),
             sessions,
             readiness: None,
-            // The directory is not passed on: every node, this one among them, states its
-            // pages again with its next report, on the connections the server goes on with.
-            directory,
             settings: state.settings.clone(),
             node,
             host_fd_closer: None,

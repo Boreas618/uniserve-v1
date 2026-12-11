@@ -269,6 +269,7 @@ impl<'r> Context<'r> {
             ingress: HashMap::new(),
             duplex: HashMap::new(),
             pools: request
+                .bandwidths
                 .pools
                 .iter()
                 .filter(|measured| measured.bytes_per_second > 0)
@@ -283,12 +284,13 @@ impl<'r> Context<'r> {
                 })
                 .collect(),
             rows: request
+                .bandwidths
                 .rows
                 .iter()
                 .map(|rows| (rows.class, rows.clone()))
                 .collect(),
         };
-        for measured in &request.links {
+        for measured in &request.bandwidths.links {
             let pair = (
                 physical(&measured.link.source),
                 measured.link.destination.clone(),
@@ -296,7 +298,7 @@ impl<'r> Context<'r> {
             let entry = rates.links.entry(pair).or_default();
             *entry = entry.max(measured.bytes_per_second as f64);
         }
-        for measured in &request.ends {
+        for measured in &request.bandwidths.ends {
             let end = physical(&measured.end);
             if measured.egress > 0 {
                 rates.egress.insert(end.clone(), measured.egress as f64);

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::storage::protocol::{Allocation, ErrorKind, Exposed, FabricExport, Registration, Response};
+use ::storage::protocol::{Allocation, ErrorKind, FabricExport, Registration, Response};
 
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
@@ -34,43 +34,14 @@ pub(super) fn reached(
 }
 
 /// A peer's exposure, checked and resolved ([`crate::server::Server::expose`]), which the Transfer
-/// Server registers ([`crate::server::Server::begin_exposure`]).
-pub(in crate::server) struct Exposing {
-    deployment: String,
-    /// The ranges, as the Transfer Server registers them, and as their bytes.
-    ranges: Vec<Exposed>,
-    bytes: Vec<Bytes>,
-    fabric: Vec<Option<FabricExport>>,
-    transport: hlse::kv::Transport,
-}
-
-impl Exposing {
-    pub(super) fn new(
-        deployment: String,
-        ranges: Vec<Exposed>,
-        bytes: Vec<Bytes>,
-        fabric: Vec<Option<FabricExport>>,
-        transport: hlse::kv::Transport,
-    ) -> Self {
-        Self {
-            deployment,
-            ranges,
-            bytes,
-            fabric,
-            transport,
-        }
-    }
-}
-
-/// A peer's exposure the server responds to once its Transfer Server reported
-/// the registrations: the peer's client and request, its deployment, the bytes of each range,
-/// and each range's fabric export, when its allocation's creator recorded a fabric handle.
-struct Exposure {
-    client: ClientId,
-    request: u64,
-    deployment: String,
-    ranges: Vec<Bytes>,
-    fabric: Vec<Option<FabricExport>>,
+/// Server registers ([`crate::server::Server::begin_exposure`]) and the server responds to once
+/// registrations arrive.
+pub(in crate::server) struct Exposure {
+    pub(super) client: ClientId,
+    pub(super) request: u64,
+    pub(super) deployment: String,
+    pub(super) ranges: Vec<Bytes>,
+    pub(super) fabric: Vec<Option<FabricExport>>,
 }
 
 /// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
@@ -216,35 +187,14 @@ impl Exposures {
             .any(|revocation| revocation.deployment == deployment && revocation.reaches(ranges))
     }
 
-    /// Allocates a registration number, marks `client` staged, records the pending exposure, and
-    /// returns the parameters needed to emit `Event::Register`.
-    pub(super) fn begin(
-        &mut self,
-        client: ClientId,
-        request: u64,
-        exposing: Exposing,
-    ) -> (u64, Vec<Exposed>, hlse::kv::Transport) {
+    /// Allocates a registration number, marks `exposure.client` staged, and records the pending
+    /// exposure.
+    pub(super) fn begin(&mut self, exposure: Exposure) -> u64 {
         let number = self.next_registration;
         self.next_registration += 1;
-        self.staged.insert(client);
-        let Exposing {
-            deployment,
-            ranges,
-            bytes,
-            fabric,
-            transport,
-        } = exposing;
-        self.pending.insert(
-            number,
-            Exposure {
-                client,
-                request,
-                deployment,
-                ranges: bytes,
-                fabric,
-            },
-        );
-        (number, ranges, transport)
+        self.staged.insert(exposure.client);
+        self.pending.insert(number, exposure);
+        number
     }
 
     /// Handles the Transfer Server's registration report for exposure `number`.

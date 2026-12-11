@@ -35,12 +35,6 @@ impl From<&storage::Settings> for StorageSettings {
             child_restart_s: server.child_restart_s,
             child_restart_max_s: server.child_restart_max_s,
             shoot_down_s: server.shoot_down_s,
-            directory: server
-                .directory
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            directory_period_ms: server.directory_period_ms,
             peer_hosts: server.peer_hosts,
             peer_staging_bytes: server.peer_staging_bytes,
             handoff_transports: server
@@ -66,11 +60,6 @@ impl From<&storage::Settings> for StorageSettings {
                     .into(),
                     device: connector.device.clone(),
                     segment_gib: connector.segment_gib,
-                    events: connector
-                        .events
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
                 }),
         }
     }
@@ -113,7 +102,6 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 },
                 device: connector.device.clone(),
                 segment_gib: connector.segment_gib,
-                events: endpoint(&connector.events)?,
             }),
         };
         let handoff_transports = message
@@ -150,10 +138,8 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 child_restart_s: message.child_restart_s,
                 child_restart_max_s: message.child_restart_max_s,
                 shoot_down_s: message.shoot_down_s,
-                directory: endpoint(&message.directory)?,
                 peer_hosts: message.peer_hosts,
                 peer_staging_bytes: message.peer_staging_bytes,
-                directory_period_ms: message.directory_period_ms,
                 handoff_transports,
             },
             connector,
@@ -184,10 +170,8 @@ mod tests {
                 server_trace: Some("/var/trace/server".into()),
                 child_restart_s: 7,
                 child_restart_max_s: 600,
-                directory: Some("10.0.0.1:7100".parse().unwrap()),
                 peer_hosts: 1,
                 peer_staging_bytes: Some(128 << 20),
-                directory_period_ms: 250,
                 handoff_transports: vec![hlse::kv::Transport::Mooncake, hlse::kv::Transport::Nixl],
                 shoot_down_s: 30,
             },
@@ -197,7 +181,6 @@ mod tests {
                 transport: storage::connector::Transport::Rdma,
                 device: "mlx5_0".into(),
                 segment_gib: 4,
-                events: Some("10.0.0.1:50053".parse().unwrap()),
             }),
         };
         let message = StorageSettings::from(&settings);

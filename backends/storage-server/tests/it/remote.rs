@@ -447,6 +447,7 @@ mod device {
             .unwrap()
             .transfer
             .unwrap()
+            .bandwidths
             .links
             .iter()
             .filter(|measured| matches!(measured.link.source, LinkEnd::Remote { .. }))
@@ -597,16 +598,21 @@ mod device {
         ] {
             assert!(
                 transfer
+                    .bandwidths
                     .links
                     .iter()
                     .any(|listed| listed.link.source == source
                         && listed.link.destination == destination
                         && listed.bytes_per_second > 0),
                 "{:?}",
-                transfer.links
+                transfer.bandwidths.links
             );
         }
-        assert!(transfer.reads.is_empty(), "{:?}", transfer.reads);
+        assert!(
+            transfer.bandwidths.reads.is_empty(),
+            "{:?}",
+            transfer.bandwidths.reads
+        );
 
         // A server of a deployment over two hosts times the READs into the GPU and host
         // storage.
@@ -616,7 +622,7 @@ mod device {
             storage_server::Children::of(helper(), crate::server::NODE, &spanning, None, None)
                 .unwrap(),
         ));
-        let reads = listed(&reading.socket).reads;
+        let reads = listed(&reading.socket).bandwidths.reads;
         for end in [within.clone(), ::storage::protocol::LinkEnd::Host] {
             assert!(
                 reads
@@ -812,6 +818,7 @@ mod device {
                 destination: LinkEnd::Device { gpu: gpu(last) },
             };
             let measured = transfer
+                .bandwidths
                 .links
                 .iter()
                 .find(|measured| measured.link == link)
@@ -1521,9 +1528,13 @@ mod device {
             },
         };
         assert!(
-            transfer.links.iter().any(|measured| measured.link == link),
+            transfer
+                .bandwidths
+                .links
+                .iter()
+                .any(|measured| measured.link == link),
             "{:?}",
-            transfer.links
+            transfer.bandwidths.links
         );
     }
 }

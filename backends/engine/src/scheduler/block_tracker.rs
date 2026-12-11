@@ -340,6 +340,20 @@ pub(super) struct BlockTracker {
     pub(super) block_events: bool,
     /// The deployment's KV events endpoint configuration while enabled.
     pub(super) kv_events: Option<proto::config::KvEventsConfig>,
+    /// Per-step coalesced cache-delta reporter feeding the leader daemon's `CacheView` when the
+    /// deployment runs more than one scheduler.
+    pub(super) cache_reporter: CacheReporter,
+}
+
+/// Tracks blocks whose device/host presence changed during the current scheduler step so
+/// [`Scheduler::flush_cache_deltas`] emits at most one coalesced `Output::CacheDelta` per step
+/// (and does zero work while `enabled == false`).
+#[derive(Default)]
+pub(super) struct CacheReporter {
+    pub(super) enabled: bool,
+    pub(super) reset_pending: bool,
+    pub(super) touched: HashSet<hlse_core::key::Key>,
+    pub(super) last_scope: Option<storage::key::CacheKeyScope>,
 }
 
 impl BlockTracker {
@@ -360,6 +374,7 @@ impl BlockTracker {
             // sockets before its first event.
             block_events: kv_events.is_some(),
             kv_events,
+            cache_reporter: CacheReporter::default(),
         }
     }
 }

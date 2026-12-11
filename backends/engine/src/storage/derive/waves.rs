@@ -1201,8 +1201,8 @@ fn derive_conversion_wave(
 
         let (ordered_spans, rounds) = storage::manifest::schedule_spans(
             wave_spans,
-            &shared.request.links,
-            &shared.request.ends,
+            &shared.request.bandwidths.links,
+            &shared.request.bandwidths.ends,
         );
         let attempt = store.try_derive_within_room(
             "deriving host conversion wave staging",

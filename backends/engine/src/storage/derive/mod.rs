@@ -931,13 +931,13 @@ fn plan_host(
     let local = local?;
     ended?;
 
-    let (local_links, local_reads) = listing
+    let local_bandwidths = listing
         .transfer
         .as_ref()
-        .map(|transfer| (transfer.links.clone(), transfer.reads.clone()))
+        .map(|transfer| transfer.bandwidths.clone())
         .unwrap_or_default();
     let Some(sources) = storage::manifest::weights::merge_peers(
-        (local, local_links, &local_reads),
+        (local, local_bandwidths),
         &gpus,
         weight_peers,
         (client.deployment(), None),
@@ -970,11 +970,8 @@ fn plan_host(
                 .collect(),
         },
         gpus,
-        links: sources.links,
-        ends: sources.ends,
+        bandwidths: sources.bandwidths,
         task_ns: sources.task_ns,
-        pools: sources.pools,
-        rows: sources.rows,
     };
     let manifest = Manifest::compute(&request).map_err(|error| {
         Error::Invalid(format!(

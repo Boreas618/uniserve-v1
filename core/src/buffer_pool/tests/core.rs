@@ -1591,21 +1591,18 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
         Some(Completion::Stored { keys: Vec::new() })
     );
 
-    let holdings = fixture.pool.holdings();
-    assert_eq!(holdings.len(), 2);
-    assert_eq!(holdings[0].0, Medium::Device);
-    assert_eq!(holdings[0].1.len(), TOTAL_BLOCKS as usize);
-    assert_eq!(holdings[1].0, Medium::Host);
-    assert_eq!(holdings[1].1.len(), HOST_BLOCKS as usize);
+    let (dev_keys, host_keys) = cached_keys(&fixture.pool);
+    assert_eq!(dev_keys.len(), TOTAL_BLOCKS as usize);
+    assert_eq!(host_keys.len(), HOST_BLOCKS as usize);
 
     // Evicting the whole HOST region removes all 32 host copies via `non_paged_keys` while
     // preserving all 6,000 device copies intact.
     fixture.pool.evict_region_budgeted(HOST, 0, 1024);
     assert!(!fixture.pool.has_pending_maintenance());
     fixture.checked();
-    let holdings_after_host = fixture.pool.holdings();
-    assert_eq!(holdings_after_host[0].1.len(), TOTAL_BLOCKS as usize);
-    assert_eq!(holdings_after_host[1].1.len(), 0);
+    let (dev_after_host, host_after_host) = cached_keys(&fixture.pool);
+    assert_eq!(dev_after_host.len(), TOTAL_BLOCKS as usize);
+    assert_eq!(host_after_host.len(), 0);
 
     // Bounded shrinking `Resize` with `budget = 1024` completes in ONE inline pass (only 500 tail
     // candidates collected from `Extents::held_past`, instead of scanning 6,000 cache entries).
@@ -1630,7 +1627,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
         Some(Completion::Resized { bytes: bound_bytes })
     );
     assert_eq!(
-        fixture.pool.holdings()[0].1.len(),
+        cached_keys(&fixture.pool).0.len(),
         SHRINK_BOUND_BLOCKS as usize
     );
 
@@ -1862,7 +1859,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
         "snapshot must remain refused while closed-region drain is pending"
     );
     assert_eq!(
-        fixture.pool.holdings()[0].1.len(),
+        cached_keys(&fixture.pool).0.len(),
         TOTAL_BLOCKS as usize - BUDGET,
         "end_budgeted(256) must evict strictly one bounded wave inline"
     );
@@ -1998,7 +1995,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
 
     // Only sibling session 2's committed block remains cached, and snapshot/resume succeeds under
     // format 18 (`Region.target_units` for unnamed region withdrawal).
-    assert_eq!(fixture.pool.holdings()[0].1, vec![sibling_key]);
+    assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
         crate::storage::Versions::new(19, 19)
@@ -2009,7 +2006,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
         .expect("snapshot must succeed after bounded drain completes");
     let (restored, _) = BufferPool::resume(snap).expect("resume after bounded drain must succeed");
     assert!(restored.check().is_ok());
-    assert_eq!(restored.holdings()[0].1, vec![sibling_key]);
+    assert_eq!(cached_keys(&restored).0, vec![sibling_key]);
 }
 
 #[test]
@@ -2046,7 +2043,7 @@ fn set_target_short_shrink_never_silently_shrinks_active_lessee_and_allows_tail_
     assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.pool.running_reach(UNITS), 0);
     assert_eq!(fixture.pool.region_units(UNITS), 5);
-    assert_eq!(fixture.pool.holdings()[0].1, vec![key(30)]);
+    assert_eq!(cached_keys(&fixture.pool).0, vec![key(30)]);
 
     // Allocate a new block at tail offset `4 * PAGE` (strictly past the earlier rejected
     // `2 * PAGE` shrink target, within `5 * PAGE`): must succeed with zero `Output::Refused`.
@@ -2111,7 +2108,7 @@ fn set_target_short_shrink_never_silently_shrinks_active_lessee_and_allows_tail_
         Some(Completion::Resized { bytes: 2 * PAGE })
     );
     assert_eq!(fixture.pool.region_units(UNITS), 2);
-    assert!(fixture.pool.holdings()[0].1.is_empty());
+    assert!(cached_keys(&fixture.pool).0.is_empty());
     fixture.checked();
 }
 
@@ -2228,7 +2225,7 @@ fn set_target_short_shrink_with_in_flight_upcall_never_refuses_tail_answer_on_de
     );
     assert_eq!(fixture.pool.running_reach(UNITS), 0);
     assert_eq!(fixture.pool.region_units(UNITS), 2);
-    assert_eq!(fixture.pool.holdings()[0].1, vec![key(10)]);
+    assert_eq!(cached_keys(&fixture.pool).0, vec![key(10)]);
     fixture.checked();
 }
 
@@ -2293,7 +2290,7 @@ fn set_target_segment_tree_skips_pinned_tail_leaves_and_evicts_unheld_below() {
     );
     assert_eq!(fixture.pool.running_reach(UNITS), pinned_end);
     // Keys at pages 5..=8 (indices 4..8) were evicted; keys at pages 1..=4 (indices 0..4) stay.
-    let mut kept = fixture.pool.holdings()[0].1.clone();
+    let mut kept = cached_keys(&fixture.pool).0;
     kept.sort();
     let mut expected_kept = unheld_keys[0..4].to_vec();
     expected_kept.sort();
@@ -2447,7 +2444,7 @@ fn set_target_high_tail_detach_above_low_cursor_converges_without_stall() {
         );
         assert_eq!(fixture.pool.running_reach(UNITS), 0);
         assert_eq!(fixture.pool.region_units(UNITS), 100);
-        let mut actual_kept = fixture.pool.holdings()[0].1.clone();
+        let mut actual_kept = cached_keys(&fixture.pool).0;
         actual_kept.sort();
         kept_keys.sort();
         assert_eq!(actual_kept, kept_keys);

@@ -1808,11 +1808,7 @@ fn host_copies(names: &[u8]) -> Fixture {
 
 /// The keys the pool holds host copies of.
 fn host_keys(pool: &BufferPool) -> usize {
-    pool.holdings()
-        .iter()
-        .filter(|(medium, ..)| *medium == Medium::Host)
-        .map(|(_, keys, _)| keys.len())
-        .sum()
+    cached_keys(pool).1.len()
 }
 
 /// A host region retires only once no session names it: its copies leave the cache, its units
@@ -7084,7 +7080,7 @@ fn bounded_end_dual_arena_preserves_published_ro_hides_unpublished_rw_and_drains
     assert!(!pool.has_pending_maintenance());
     assert!(pool.check().is_ok());
     assert_eq!(
-        pool.holdings()[0].1.len(),
+        cached_keys(&pool).0.len(),
         (PUBLISHED_RO - 1) as usize,
         "only the 19 surviving kv_ro blocks should remain after kv_rw finishes draining"
     );

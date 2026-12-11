@@ -274,6 +274,9 @@ pub enum Message {
         session: u32,
         owner: OwnerId,
     },
+    /// Enable or disable per-step `Output::CacheDelta` reporting to the leader daemon's
+    /// `CacheView` (enabled only when the deployment serves more than one scheduler).
+    SetCacheReporting(bool),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -1132,6 +1135,7 @@ impl Scheduler {
                 session,
                 owner,
             } => self.cancel_cross_replica_follow(endpoint, session, owner),
+            Message::SetCacheReporting(enabled) => self.set_cache_reporting(enabled),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
@@ -1356,6 +1360,7 @@ impl Scheduler {
             return false;
         }
         self.reply_at_boundary();
+        self.flush_cache_deltas();
         self.obs.report_idle(self.requests.is_idle());
         self.sync_live_counters();
         let now = self.clock.now();
@@ -1458,6 +1463,27 @@ impl Scheduler {
             | Input::Prefetch { .. }
             | Input::SetPublishing { .. } => {}
         }
+        if self.blocks.cache_reporter.enabled {
+            match &input {
+                Input::Reclaim { block } | Input::Demote { block } => {
+                    self.note_cache_block(*block);
+                }
+                Input::ForgetTier { digests } => {
+                    self.blocks
+                        .cache_reporter
+                        .touched
+                        .extend(digests.iter().copied());
+                }
+                Input::Listed(_)
+                | Input::Catalogued(_)
+                | Input::Replace { .. }
+                | Input::Lost(_)
+                | Input::Invalidate => {
+                    self.note_cache_reset();
+                }
+                _ => {}
+            }
+        }
         let operation = match &input {
             Input::Arrived(_) => cost::Operation::Arrive,
             Input::Cancelled { .. } => cost::Operation::Cancel,
@@ -1489,6 +1515,166 @@ impl Scheduler {
         let started = Instant::now();
         self.serving.take(input);
         self.ledger.add(operation, 1, started);
+    }
+
+    /// Toggles per-step `Output::CacheDelta` reporting; enabling schedules a full snapshot on
+    /// the next step flush, disabling drops all tracking state immediately.
+    pub(super) fn set_cache_reporting(&mut self, enabled: bool) {
+        if enabled {
+            if !self.blocks.cache_reporter.enabled {
+                self.blocks.cache_reporter.enabled = true;
+                self.blocks.cache_reporter.reset_pending = true;
+                self.blocks.cache_reporter.touched.clear();
+            }
+        } else {
+            self.blocks.cache_reporter.enabled = false;
+            self.blocks.cache_reporter.reset_pending = false;
+            self.blocks.cache_reporter.touched.clear();
+            self.blocks.cache_reporter.last_scope = None;
+        }
+    }
+
+    /// Marks one block key as touched in the current step when cache reporting is enabled.
+    pub(super) fn note_cache_key(&mut self, key: hlse_core::key::Key) {
+        if self.blocks.cache_reporter.enabled && !self.blocks.cache_reporter.reset_pending {
+            self.blocks.cache_reporter.touched.insert(key);
+        }
+    }
+
+    /// Marks one catalogue block identity as touched in the current step when cache reporting is
+    /// enabled.
+    pub(super) fn note_cache_block(&mut self, block: usize) {
+        if self.blocks.cache_reporter.enabled
+            && !self.blocks.cache_reporter.reset_pending
+            && let Some(key) = self.blocks.catalogue.key_of(block)
+        {
+            self.blocks
+                .cache_reporter
+                .touched
+                .insert(hlse_core::key::Key(key.0));
+        }
+    }
+
+    /// Marks a batch of catalogue block identities as touched in the current step when cache
+    /// reporting is enabled.
+    pub(super) fn note_cache_blocks(&mut self, blocks: &[usize]) {
+        if !self.blocks.cache_reporter.enabled || self.blocks.cache_reporter.reset_pending {
+            return;
+        }
+        for &block in blocks {
+            if let Some(key) = self.blocks.catalogue.key_of(block) {
+                self.blocks
+                    .cache_reporter
+                    .touched
+                    .insert(hlse_core::key::Key(key.0));
+            }
+        }
+    }
+
+    /// Marks that a full snapshot reset must be emitted on the next cache-delta flush.
+    pub(super) fn note_cache_reset(&mut self) {
+        if self.blocks.cache_reporter.enabled {
+            self.blocks.cache_reporter.reset_pending = true;
+            self.blocks.cache_reporter.touched.clear();
+        }
+    }
+
+    /// Computes this scheduler's canonical block-key hashing domain for the daemon and router.
+    pub(super) fn cache_key_scope(&self) -> Option<storage::key::CacheKeyScope> {
+        let contexts = self.serving.contexts();
+        let block_size = u32::try_from(contexts.block_size()).ok()?;
+        if block_size == 0 || self.groups.is_empty() {
+            return None;
+        }
+        let computation = contexts.computation().0;
+        let decls = contexts
+            .decls()
+            .iter()
+            .map(storage::key::CacheContextDecl::from)
+            .collect();
+        Some(storage::key::CacheKeyScope {
+            computation,
+            block_size,
+            contexts: decls,
+        })
+    }
+
+    /// Emits at most one coalesced [`Output::CacheDelta`] for the current step, reading live
+    /// device and host-tier presence directly from `self.serving.contexts()`.
+    pub(super) fn flush_cache_deltas(&mut self) {
+        if !self.blocks.cache_reporter.enabled {
+            return;
+        }
+        let Some(scope) = self.cache_key_scope() else {
+            return;
+        };
+        let scope_changed = self.blocks.cache_reporter.last_scope.as_ref() != Some(&scope);
+        if self.blocks.cache_reporter.reset_pending || scope_changed {
+            self.blocks.cache_reporter.reset_pending = false;
+            self.blocks.cache_reporter.touched.clear();
+            self.blocks.cache_reporter.last_scope = Some(scope.clone());
+
+            let contexts = self.serving.contexts();
+            let mut by_prefix: std::collections::BTreeMap<u64, u8> =
+                std::collections::BTreeMap::new();
+            for group in 0..contexts.groups() {
+                for (key, _) in contexts.shared_blocks(group) {
+                    *by_prefix
+                        .entry(storage::key::key_prefix(&key.0))
+                        .or_insert(0) |= storage::key::CACHE_TIER_DEVICE;
+                }
+            }
+            for (key, _) in contexts.tier_blocks() {
+                *by_prefix
+                    .entry(storage::key::key_prefix(&key.0))
+                    .or_insert(0) |= storage::key::CACHE_TIER_HOST;
+            }
+            let entries = by_prefix
+                .into_iter()
+                .map(|(key_prefix, tiers)| proto::request::wire::CacheEntry {
+                    key_prefix,
+                    tiers: u32::from(tiers),
+                })
+                .collect();
+            self.emit(Output::CacheDelta(proto::request::wire::CacheDelta {
+                scheduler: self.policy.index,
+                reset: true,
+                scope: Some(proto::request::cache_scope_to_wire(&scope)),
+                entries,
+            }));
+            return;
+        }
+        if self.blocks.cache_reporter.touched.is_empty() {
+            return;
+        }
+        let touched = std::mem::take(&mut self.blocks.cache_reporter.touched);
+        let contexts = self.serving.contexts();
+        let mut by_prefix: std::collections::BTreeMap<u64, u8> = std::collections::BTreeMap::new();
+        for key in touched {
+            let mut tiers = 0u8;
+            if (0..contexts.groups()).any(|group| contexts.shared_entry(group, &key).is_some()) {
+                tiers |= storage::key::CACHE_TIER_DEVICE;
+            }
+            if contexts.has_tier_block(&key) {
+                tiers |= storage::key::CACHE_TIER_HOST;
+            }
+            *by_prefix
+                .entry(storage::key::key_prefix(&key.0))
+                .or_insert(0) |= tiers;
+        }
+        let entries = by_prefix
+            .into_iter()
+            .map(|(key_prefix, tiers)| proto::request::wire::CacheEntry {
+                key_prefix,
+                tiers: u32::from(tiers),
+            })
+            .collect();
+        self.emit(Output::CacheDelta(proto::request::wire::CacheDelta {
+            scheduler: self.policy.index,
+            reset: false,
+            scope: None,
+            entries,
+        }));
     }
 
     /// The number of `function` in the function table, interned the first time it is named.

@@ -550,6 +550,9 @@ pub(crate) struct EpochLoop {
     pub(in crate::process) start_cancel_tx: Option<Sender<()>>,
     /// Paired receiver cloned into [`StartProgress`].
     start_cancel_rx: Receiver<()>,
+    /// Whether local schedulers should emit per-step `Output::CacheDelta` updates to the leader
+    /// daemon (controlled by `ToEngine::CacheSync::reporting` and preserved until engine start).
+    pub(in crate::process) cache_reporting: bool,
     /// Join handle for the active rank-start thread while [`Lifecycle::Starting`], joined on
     /// orderly shutdown so a cancelled startup releases communicators and accounting guards before
     /// this epoch reports `EpochExited`.
@@ -644,6 +647,7 @@ impl EpochLoop {
             start_stage: "starting",
             start_cancel_tx: Some(start_cancel_tx),
             start_cancel_rx,
+            cache_reporting: false,
             start_handle: None,
             start_result: Arc::new(Mutex::new(None)),
             start_done: None,
@@ -844,6 +848,9 @@ impl EpochLoop {
                 Some(wire::to_engine::Kind::CancelFollow(cancel)) => {
                     self.cancel_follow_request(cancel);
                 }
+                Some(wire::to_engine::Kind::CacheSync(sync)) => {
+                    self.apply_cache_sync(sync);
+                }
                 // A condition's parts are the front's reader's, which hands the medium on with
                 // the `Submit` that follows them.
                 Some(wire::to_engine::Kind::ConditionPart(_)) | None => {}
@@ -985,6 +992,9 @@ impl EpochLoop {
                 donor,
                 units,
             } => self.expand_arena(scheduler, target, donor, units),
+            Output::CacheDelta(delta) => {
+                self.broadcast(&from_engine::Kind::CacheDelta(delta));
+            }
             Output::Idle(_) => {}
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
@@ -1323,6 +1333,13 @@ impl EpochLoop {
                 held = ?req.held,
                 "an engine command (Route)"
             ),
+            Kind::RouteBatch(req) => tracing::debug!(
+                front,
+                id = req.id,
+                slots = req.slots.len(),
+                items = req.items.len(),
+                "an engine command (RouteBatch)"
+            ),
             Kind::SetTransfer(req) => tracing::debug!(
                 front,
                 id = req.id,
@@ -1432,6 +1449,7 @@ impl EpochLoop {
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),
+            Kind::RouteBatch(batch) => self.route_batch(front, batch),
             Kind::Notify(notify) => self.notify(front, notify),
             Kind::FormatJob(format) => self.format_job(front, format),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
@@ -1577,6 +1595,8 @@ impl EpochLoop {
         config.scheduler.schedule_fuel = tuning.schedule_fuel;
         config.scheduler.starvation_timeout = tuning.starvation_timeout;
         config.scheduler.prefetch_min_tokens = tuning.prefetch_min_tokens;
+        config.scheduler.balance_abs_threshold = tuning.balance_abs_threshold;
+        config.scheduler.balance_rel_threshold = tuning.balance_rel_threshold;
         config.scheduler.prefetch_timeout_base = tuning.prefetch_timeout_base;
         config.scheduler.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
         config.scheduler.report_period = tuning.report_period;

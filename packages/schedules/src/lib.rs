@@ -29,6 +29,7 @@ pub mod disaggregation;
 pub mod hierarchical;
 pub mod pd_schedule;
 mod phase;
+pub mod placement;
 pub mod prefill_share;
 pub mod priority;
 pub mod reclaim;

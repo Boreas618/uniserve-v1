@@ -38,7 +38,7 @@ fn a_successor_refuses_an_unreadable_proposal_over_its_channel() {
         .env("CUDA_VISIBLE_DEVICES", "")
         .session()
         .inherit_owned(OwnedFd::from(theirs));
-    let (pid, pidfd) = shell.spawn_successor(image.as_fd(), command).unwrap();
+    let child = shell.spawn_successor(image.as_fd(), command).unwrap();
 
     let mut channel = service::Connection::new(ours).unwrap();
     let invalid = serde_json::json!({
@@ -62,12 +62,7 @@ fn a_successor_refuses_an_unreadable_proposal_over_its_channel() {
         "expected refusal for unreadable proposal, got: {decoded}"
     );
 
-    let mut ready = [rustix::event::PollFd::new(
-        &pidfd,
-        rustix::event::PollFlags::IN,
-    )];
-    while let Err(rustix::io::Errno::INTR) = rustix::event::poll(&mut ready, None) {}
-    let status = shell.reap(pid).unwrap().expect("successor exited");
+    let status = child.wait().unwrap();
     assert!(!status.success(), "expected non-zero exit, got {status}");
 }
 

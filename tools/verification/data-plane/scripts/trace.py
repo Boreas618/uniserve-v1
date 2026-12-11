@@ -480,14 +480,6 @@ class Composer:
             if after_keys.get(frame) != hexkey and self.observed["fkey"].get(frame) == key(hexkey):
                 self.step(f"{label} (evict)", ("EvictFrame", frame), {frame})
 
-        if line["input"] == "report":
-            # The node's report states its pool as it stands: its cached pages, device and host.
-            entries = {Rec(tier="device", k=k, at=f) for f, k in self.observed["fkey"].items()
-                       if f.startswith(host + "/")}
-            entries |= {Rec(tier="host", k=k, at=h) for h, k in self.observed["hkey"].items()
-                        if h.startswith(host + "/")}
-            self.dir[host] = frozenset(entries)
-            self.step(f"{label} (report)", ("Report", host), set())
         if fields.get("k") == "attach" and side in self.by_prefill:
             self.route(self.by_prefill[side], label)
         for name, value in line.get("lends", {}).items():
@@ -725,10 +717,11 @@ class Composer:
         )
 
     def stale_directory_states(self, count):
-        """Counts states among the first `count` where any node's directory lags its pages."""
+        """Counts states among the first `count` where any scheduler's directory lags its pages."""
         stale = 0
         for _, _, state in self.steps[:count]:
-            for node in {f.split("/")[0] for f in state["fkey"]} | set(state["dir"]):
+            for replica in sorted(set(state["role"]) | set(state["dir"])):
+                node = replica.split("/")[0]
                 entries = {
                     Rec(tier="device", k=k, at=f)
                     for f, k in state["fkey"].items()
@@ -739,7 +732,7 @@ class Composer:
                     for h, k in state["hkey"].items()
                     if h.startswith(node + "/")
                 }
-                if state["dir"].get(node, frozenset()) != entries:
+                if state["dir"].get(replica, frozenset()) != entries:
                     stale += 1
                     break
         return stale
@@ -793,7 +786,7 @@ def full_state(state, composer, constants):
         "hkey": {h: state["hkey"].get(h, NOKEY) for h in slots},
         "hcontent": {h: page_of(state["hcontent"].get(h, ZERO)) for h in slots},
         "store": {k: {"l1": {1: Rec(c=content(u="absent"), h=frozenset())}} for k in keys},
-        "dir": {n: state["dir"].get(n, frozenset()) for n in constants["Nodes"]},
+        "dir": {r: state["dir"].get(r, frozenset()) for r in constants["Replicas"]},
         "seen": frozenset(),
         "role": state["role"],
         "seed": constants["InitialSeed"],

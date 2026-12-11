@@ -278,6 +278,9 @@ pub enum Output {
     /// its shared physical pool (`map_free` while unmapped pool segments remain, or shrinking
     /// `donor` via `Message::Bound` and migrating segments `donor -> target` once full).
     ExpandArena { target: u8, donor: u8, units: u32 },
+    /// Step-coalesced device/host cache presence delta emitted while multi-scheduler cache
+    /// reporting is enabled (`Message::SetCacheReporting(true)`).
+    CacheDelta(proto::request::wire::CacheDelta),
     /// The scheduler holds no request (`true`): none waits, runs or is kept until its end is
     /// forgotten; or it holds one again (`false`). Sent at the end of the step that changed it,
     /// so the engine reads each change once, in order with the events before it.

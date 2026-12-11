@@ -569,6 +569,23 @@ fn lender(session: u32, owner: u64) -> Lender {
     }
 }
 
+/// Test-only helper returning committed (non-trial) cached device and host keys from `pool`.
+fn cached_keys(pool: &BufferPool) -> (Vec<Key>, Vec<Key>) {
+    let mut device = Vec::new();
+    let mut host = Vec::new();
+    for i in 0..pool.store.cache.len() {
+        let key = *pool.store.cache.key_at(i);
+        let entry = pool.store.cache.val_at(i);
+        if entry.device.iter().any(|(_, maker)| maker.is_none()) {
+            device.push(key);
+        }
+        if matches!(entry.host, Some((_, None, _))) {
+            host.push(key);
+        }
+    }
+    (device, host)
+}
+
 /// An import into owner `owner`'s positions `at .. at + count` from the lend of `lent`.
 fn import(owner: u64, at: u32, count: u32, lent: u64) -> Request {
     Request::Import {

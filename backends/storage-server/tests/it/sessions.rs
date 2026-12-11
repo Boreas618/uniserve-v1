@@ -1247,61 +1247,6 @@ fn a_region_s_storage_is_mapped_in_standby_by_another_epoch_without_taking_its_w
     assert!(serving.list().is_ok(), "the serving rank is connected");
 }
 
-/// An engine of epoch 0 with its schedulers, whose two prefill ranks took
-/// their parts of the host region, and whose prefill scheduler cached key
-/// 7 on the device and on the host, in unit 0 of the host region; with the
-/// parts' memfds, by rank.
-pub(crate) fn host_copy(server: &Running) -> (Client, Vec<Scheduler>, Opened, Vec<OwnedFd>) {
-    let claim = crate::server::peer_head(&server.socket)
-        .claim(
-            Claimant::Head,
-            0,
-            vec![scope("prefill", 0), scope("prefill", 1)],
-            Vec::new(),
-        )
-        .unwrap();
-    let mut engine = engine_head(&server.socket, 0, claim);
-    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
-    let parts = host_parts(&server.socket, claim);
-
-    let mut schedulers = Scheduler::all(&opened, descriptors);
-    store_on_host(&mut schedulers[0]);
-    (engine, schedulers, opened, parts)
-}
-
-/// The prefill scheduler caches key 7 on the device and stores it on the
-/// host, in unit 0 of the host region, the test running the store's copy.
-pub(crate) fn store_on_host(prefill: &mut Scheduler) {
-    let attach = Request::Attach {
-        owner: OwnerId(1),
-        group: PREFILL,
-    };
-    prefill.ask(attach);
-    assert!(prefill.grow(1, PREFILL, 1, 64).is_some());
-    let commit = Request::Commit {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        key: key(7),
-        tokens: 64,
-        after: Vec::new(),
-    };
-    assert_eq!(prefill.ask(commit), Completion::Committed);
-    let store = prefill.submit(Request::Store {
-        group: PREFILL,
-        keys: vec![key(7)],
-        tier: Medium::Host,
-    });
-    assert!(matches!(prefill.next(), (id, Completion::Copy { .. }) if id == store));
-    let finish = Request::Finish {
-        copy: store,
-        ok: true,
-        after: Vec::new(),
-    };
-    let stored = Completion::Stored { keys: Vec::new() };
-    assert_eq!(prefill.ask(finish), stored);
-}
-
 /// The memfds of the host region's parts, of 16 bytes a unit, that the two
 /// prefill ranks of the deployment take.
 pub(crate) fn host_parts(socket: &Path, claim: Claim) -> Vec<OwnedFd> {

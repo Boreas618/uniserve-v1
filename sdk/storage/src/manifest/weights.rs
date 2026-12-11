@@ -23,8 +23,8 @@ use super::{Binding, Epoch, Gpu, Rank, Storage};
 use crate::Key;
 use crate::records::{Location, Sharing};
 use crate::transfer::{
-    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, PoolBandwidth, ReadBandwidth,
-    RetainedWeights, RowBandwidth, TensorListing,
+    Bandwidths, Link, LinkBandwidth, LinkEnd, Listing, ReadBandwidth, RetainedWeights,
+    TensorListing,
 };
 
 /// The name a rank's manifest is retained under, by which the manifests an
@@ -59,22 +59,16 @@ struct Read {
 }
 
 /// The weights one epoch retains on a host, as the source epoch of a copy
-/// manifest, and the links, ends, pools and row rates its Transfer Server measured:
-/// none until its Transfer Server reported them, while a manifest maps what each
+/// manifest, and the bandwidths its Transfer Server measured:
+/// empty until its Transfer Server reported them, while a manifest maps what each
 /// GPU retains and copies nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sources {
     pub epoch: Epoch,
-    pub links: Vec<LinkBandwidth>,
-    pub ends: Vec<EndBandwidth>,
+    #[serde(default)]
+    pub bandwidths: Bandwidths,
     /// The fixed cost of one transfer task the host's Storage Server timed; zero until it did.
     pub task_ns: u64,
-    /// The host's pools of links that share one rate ([`super::Request::pools`]).
-    #[serde(default)]
-    pub pools: Vec<PoolBandwidth>,
-    /// The host's rates of pitched copies by class and row width ([`super::Request::rows`]).
-    #[serde(default)]
-    pub rows: Vec<RowBandwidth>,
 }
 
 /// A daemon's executable weight redistribution. Main processes consume this
@@ -132,11 +126,8 @@ pub struct Retained {
     held: Held,
     /// The manifests of a version this reader reads, in the order of their keys.
     manifests: Vec<Read>,
-    links: Vec<LinkBandwidth>,
-    ends: Vec<EndBandwidth>,
+    bandwidths: Bandwidths,
     task_ns: u64,
-    pools: Vec<PoolBandwidth>,
-    rows: Vec<RowBandwidth>,
 }
 
 impl Retained {
@@ -153,28 +144,17 @@ impl Retained {
         epochs: Option<&[u64]>,
         read: impl FnMut(Key) -> Result<Option<String>, E>,
     ) -> Result<Self, E> {
-        let (links, ends, task_ns, pools, rows) = listing
+        let (bandwidths, task_ns) = listing
             .transfer
             .as_ref()
-            .map(|transfer| {
-                (
-                    transfer.links.clone(),
-                    transfer.ends.clone(),
-                    transfer.task_ns.unwrap_or(0),
-                    transfer.pools.clone(),
-                    transfer.rows.clone(),
-                )
-            })
+            .map(|transfer| (transfer.bandwidths.clone(), transfer.task_ns.unwrap_or(0)))
             .unwrap_or_default();
         let (held, manifests) = parse(&listing.tensors, deployment, epochs, read)?;
         Ok(Self {
             held,
             manifests,
-            links,
-            ends,
+            bandwidths,
             task_ns,
-            pools,
-            rows,
         })
     }
 
@@ -184,11 +164,8 @@ impl Retained {
         let ranks = select(&self.held, &self.manifests, fingerprints, None);
         (!ranks.is_empty()).then(|| Sources {
             epoch: Epoch { ranks },
-            links: self.links.clone(),
-            ends: self.ends.clone(),
+            bandwidths: self.bandwidths.clone(),
             task_ns: self.task_ns,
-            pools: self.pools.clone(),
-            rows: self.rows.clone(),
         })
     }
 }
@@ -224,7 +201,7 @@ pub fn peer_sources(
 
 /// Adds a link from each of `remote_gpus`, another host's GPUs, to each of `target_gpus` into
 /// `links` at the rate of READs from another host into the target GPU that this host's
-/// calibration timed (`reads`, [`crate::transfer::TransferListing::reads`]), for every pair
+/// calibration timed (`reads`, [`crate::transfer::Bandwidths::reads`]), for every pair
 /// `links` does not state yet.
 ///
 /// A host's Transfer Server reports a link from another host's GPU only after its first copy
@@ -282,7 +259,7 @@ pub fn add_remote_links(
 ///
 /// Propagates the first error returned by `fetch_peer`.
 pub fn merge_peers<E>(
-    (local, local_links, local_reads): (Option<Sources>, Vec<LinkBandwidth>, &[ReadBandwidth]),
+    (local, local_bandwidths): (Option<Sources>, Bandwidths),
     target_gpus: &[Gpu],
     weight_peers: &[String],
     (deployment, epochs): (&str, Option<&[u64]>),
@@ -290,24 +267,22 @@ pub fn merge_peers<E>(
     mut fetch_peer: impl FnMut(&str) -> Result<RetainedWeights, E>,
 ) -> Result<Option<Sources>, E> {
     let mut ranks: Vec<Rank> = Vec::new();
-    let mut links = local_links;
     // Never shadow a local source GPU or any of this host's target GPUs with a peer rank.
     let mut seen_gpus: BTreeSet<Gpu> = target_gpus.iter().copied().collect();
     // The ends, pools, row rates and the task cost are this host's: another host's ends are
     // bounded by their links alone, and the manifest's copies run as one task on this host.
-    let (mut ends, mut task_ns, mut pools, mut rows) = (Vec::new(), 0, Vec::new(), Vec::new());
-    if let Some(local) = local {
-        ends = local.ends;
-        task_ns = local.task_ns;
-        pools = local.pools;
-        rows = local.rows;
-        for rank in local.epoch.ranks {
-            if let Some(gpu) = rank.gpu {
-                seen_gpus.insert(gpu);
+    let (mut bandwidths, task_ns) = match local {
+        Some(local) => {
+            for rank in local.epoch.ranks {
+                if let Some(gpu) = rank.gpu {
+                    seen_gpus.insert(gpu);
+                }
+                ranks.push(rank);
             }
-            ranks.push(rank);
+            (local.bandwidths, local.task_ns)
         }
-    }
+        None => (local_bandwidths, 0),
+    };
 
     let mut queried = BTreeSet::new();
     let mut remote_gpus: Vec<Gpu> = Vec::new();
@@ -332,14 +307,12 @@ pub fn merge_peers<E>(
     if ranks.is_empty() {
         return Ok(None);
     }
-    add_remote_links(&mut links, &remote_gpus, target_gpus, local_reads);
+    let reads = bandwidths.reads.clone();
+    add_remote_links(&mut bandwidths.links, &remote_gpus, target_gpus, &reads);
     Ok(Some(Sources {
         epoch: Epoch { ranks },
-        links,
-        ends,
+        bandwidths,
         task_ns,
-        pools,
-        rows,
     }))
 }
 

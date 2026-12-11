@@ -726,11 +726,8 @@ mod tests {
             source: storage::manifest::Epoch { ranks: Vec::new() },
             target: storage::manifest::Epoch { ranks: Vec::new() },
             gpus: Vec::new(),
-            links: Vec::new(),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths::default(),
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         Plan {
             request,

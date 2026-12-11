@@ -36,7 +36,6 @@ use crate::ClientId;
 use crate::child::{self, Children, Program};
 pub use crate::control::Control;
 use crate::control::{bind_tcp, drain, invalid, readiness, resource, stale_claim};
-use crate::directory;
 use connections::{Attachment, Client, Connections};
 use kv_storage::{KvStorage, Task};
 use ledger::{Input, Store};
@@ -57,7 +56,11 @@ enum Handling {
     Held,
     /// A peer's exposure, checked and resolved, responded once the Transfer Server placed its
     /// ranges.
-    Exposing(transfers::Exposing),
+    Exposing {
+        exposure: exposures::Exposure,
+        ranges: Vec<::storage::protocol::Exposed>,
+        transport: hlse::kv::Transport,
+    },
     /// A response whose descriptors travel with it and are not the server's to keep: the queue
     /// pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),
@@ -96,14 +99,11 @@ pub struct Server {
     /// The readiness record the server published, which [`::storage::protocol::Request::Status`]
     /// responds; `None` until the server serves.
     readiness: Option<::storage::Readiness>,
-    /// The cluster directory: this node's reports, and on the leader's node every node's
-    /// ([`directory`]).
-    directory: directory::Directory,
     /// The server's trace, while `storage_config.server_trace` names its directory ([`trace`]).
     trace: trace::Trace,
     /// The node the server serves, by its name in the deployment (an entry of its `hosts`, or
-    /// this host's name for a deployment of one node): the cluster directory knows the node's
-    /// reports by it, and the node's buffer-pool traces are recorded under it.
+    /// this host's name for a deployment of one node): the node's buffer-pool traces are recorded
+    /// under it.
     node: String,
     /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
     /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
@@ -181,7 +181,6 @@ impl Server {
             switching: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
-            directory: directory::Directory::new(node.clone(), &settings)?,
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
             node,
@@ -247,7 +246,6 @@ impl Server {
             derives,
             switching,
             sessions,
-            directory,
             trace,
             host_fd_closer,
             ..
@@ -260,7 +258,6 @@ impl Server {
             moves,
             derives,
             switching,
-            directory,
             trace,
         ));
         let heavy = (store, sessions, transfers, host_fd_closer);
@@ -285,7 +282,6 @@ impl Server {
         self.shootdowns.configure(settings);
         self.kv_storage.configure(settings);
         self.transfers.process.configure(settings);
-        self.directory.configure(settings);
         if let Some(transfer_server) = self.transfers.client {
             self.connections.push_event(
                 transfer_server,
@@ -431,10 +427,6 @@ impl Server {
         if let Some(timer) = self.shootdowns.timer() {
             fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
         }
-        // The directory's period and the master's events.
-        for descriptor in self.directory.descriptors() {
-            fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
-        }
         // Replies from a switchover's successor wake the main loop directly via `link_fd()`.
         if let Some(switching) = &self.switching {
             fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
@@ -513,7 +505,6 @@ impl Server {
             self.traced(|_| serde_json::json!({ "kind": "tasks_settled" }));
         }
         self.start_children();
-        self.step_directory();
         self.take_notices();
         self.drain_pending_pool_transfers();
         self.settle_lost();
@@ -589,7 +580,6 @@ impl Server {
         let Some(client) = self.connections.clients.remove(&id) else {
             return;
         };
-        self.directory.gone(id);
         match &client.role {
             Some(Role::Connector) if self.kv_storage.client() == Some(id) => self.connector_gone(),
             Some(Role::Transfer) if self.transfers.client == Some(id) => {
@@ -746,30 +736,6 @@ impl Server {
                 };
                 self.connections.push_event(client, event, Vec::new());
             }
-        }
-    }
-
-    /// Reports this node's pages to the cluster directory once its period came.
-    fn step_directory(&mut self) {
-        self.directory.take_events();
-        if !self.directory.due() {
-            return;
-        }
-        // On a non-leader node, report holdings upstream to the leader every period. On the
-        // leader / single-node server, only `Request::Hits` consumes the local view, so defer
-        // reading `BufferPool::holdings` until `Request::Hits` arrives to avoid blocking the
-        // buffer-pool thread during decode when no routing hits are queried.
-        if !self.directory.has_leader() {
-            self.directory.mark_local_stale();
-            return;
-        }
-        match self.sessions.holdings() {
-            Ok(holdings) => {
-                let secrets = self.sessions.secrets();
-                self.directory
-                    .report(holdings, |deployment| secrets.get(deployment));
-            }
-            Err(error) => tracing::warn!(%error, "the buffer pools' holdings are not read"),
         }
     }
 

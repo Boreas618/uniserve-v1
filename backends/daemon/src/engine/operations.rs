@@ -95,6 +95,7 @@ impl EngineClient {
                 waiter,
                 held,
             } => self.route(request, slots, waiter, held).await,
+            EngineOp::RouteBatch { slots, items } => self.route_batch(slots, items).await,
             EngineOp::SetTransfer { handoff, keep } => self.set_transfer(handoff, keep).await,
             EngineOp::Notify {
                 session,
@@ -161,6 +162,31 @@ impl EngineClient {
                 decode: routed.decode_slot,
             }),
             other => Err(unexpected("route", other)),
+        }
+    }
+
+    async fn route_batch(
+        &self,
+        slots: Vec<wire::ReplicaSlot>,
+        items: Vec<wire::HeldRouteItem>,
+    ) -> Result<EngineReply, String> {
+        if !self.supports_live_transfer() {
+            return Ok(EngineReply::RoutedBatch(vec![None; items.len()]));
+        }
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::RouteBatch(wire::RouteBatch { id, slots, items })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::RoutedBatch(batch)) => Ok(EngineReply::RoutedBatch(
+                batch
+                    .results
+                    .into_iter()
+                    .map(|slot| slot.decode_slot)
+                    .collect(),
+            )),
+            other => Err(unexpected("route_batch", other)),
         }
     }
 

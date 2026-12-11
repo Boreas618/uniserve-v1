@@ -6818,3 +6818,158 @@ fn same_batch_evicted_progress_after_stalled_resize_still_triggers_hold_shrink()
          retry SetTarget(1, 2*PAGE): {emitted:?}"
     );
 }
+
+/// Behavioral test for scheduler `CacheDelta` emission (`HANDOFF.md:451-456`):
+/// 1. When cache reporting is disabled (`SetCacheReporting(false)`, the default for 1-scheduler
+///    deployments), cache mutations emit zero `Output::CacheDelta` messages.
+/// 2. Enabling reporting (`SetCacheReporting(true)`) emits a single reset snapshot with the
+///    scheduler's exact `CacheKeyScope` and live device/host tier bitmasks.
+/// 3. Subsequent device reclaim, host-tier demotion/presence, and `ForgetTier` emit truthful
+///    step-coalesced incremental deltas (`reset == false`) with exact tier bitmasks.
+/// 4. Disabling reporting (`SetCacheReporting(false)`) stops all delta emission immediately.
+#[test]
+fn cache_reporting_emits_truthful_snapshot_deltas_and_respects_disable() {
+    use hlse_core::contexts::KeyForm;
+    use hlse_core::serving::{Catalogue, Input};
+    use storage::key::{CACHE_TIER_DEVICE, CACHE_TIER_HOST, key_prefix};
+
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(16, 16);
+    let key_both = Key([0x11; 32]);
+    let key_host = Key([0x22; 32]);
+    let p_both = key_prefix(&key_both.0);
+    let p_host = key_prefix(&key_host.0);
+
+    let drain_deltas = |rx: &Receiver<Output>| -> Vec<proto::request::wire::CacheDelta> {
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if let Output::CacheDelta(delta) = item {
+                out.push(delta);
+            }
+        }
+        out
+    };
+
+    // 1. Default disabled state: listing device blocks emits ZERO CacheDelta messages.
+    finish_initial_listing(&mut sched, &mut pool, vec![(key_both, 0, 16, 0, 1, 0)]);
+    assert!(
+        drain_deltas(&out_rx).is_empty(),
+        "disabled cache reporting must emit zero Output::CacheDelta messages"
+    );
+
+    // 2. Enabling reporting emits one full reset snapshot carrying real scope + device tier.
+    sched.apply(Message::SetCacheReporting(true));
+    sched.step();
+    let initial = drain_deltas(&out_rx);
+    assert_eq!(initial.len(), 1, "expected one initial reset CacheDelta");
+    assert!(initial[0].reset);
+    assert_eq!(initial[0].scheduler, 0);
+    let wire_scope = initial[0].scope.as_ref().expect("reset carries scope");
+    let scope = proto::request::cache_scope_from_wire(wire_scope).expect("valid scope");
+    assert_eq!(scope.computation, sched.serving.contexts().computation().0);
+    assert_eq!(scope.block_size, 16);
+    assert!(
+        initial[0]
+            .entries
+            .iter()
+            .any(|e| e.key_prefix == p_both && e.tiers == u32::from(CACHE_TIER_DEVICE)),
+        "initial snapshot must report key_both on device tier: {:?}",
+        initial[0].entries
+    );
+
+    // Idle step with no mutations emits zero deltas.
+    sched.step();
+    assert!(drain_deltas(&out_rx).is_empty());
+
+    // 3. Populate both device + host tier (`key_both`) and host-only (`key_host`), then flush.
+    let id_both = sched
+        .blocks
+        .catalogue
+        .id_of(&key_both)
+        .expect("key_both catalogued");
+    sched.take(Catalogue::learned(
+        0,
+        vec![(id_both, hlse_core::key::Key(key_both.0), 0, KeyForm::Prefix)],
+        vec![
+            (hlse_core::key::Key(key_both.0), 0, KeyForm::Prefix),
+            (hlse_core::key::Key(key_host.0), 0, KeyForm::Prefix),
+        ],
+    ));
+    sched.step();
+    let tiered_snapshot = drain_deltas(&out_rx);
+    assert_eq!(tiered_snapshot.len(), 1);
+    assert!(tiered_snapshot[0].reset);
+    assert!(
+        tiered_snapshot[0]
+            .entries
+            .iter()
+            .any(|e| e.key_prefix == p_both
+                && e.tiers == u32::from(CACHE_TIER_DEVICE | CACHE_TIER_HOST)),
+        "key_both must report DEVICE|HOST: {:?}",
+        tiered_snapshot[0].entries
+    );
+    assert!(
+        tiered_snapshot[0]
+            .entries
+            .iter()
+            .any(|e| e.key_prefix == p_host && e.tiers == u32::from(CACHE_TIER_HOST)),
+        "key_host must report HOST only: {:?}",
+        tiered_snapshot[0].entries
+    );
+
+    // 4. Reclaiming `key_both` from device leaves its host copy intact (`CACHE_TIER_HOST` only).
+    sched.take(Input::Reclaim { block: id_both });
+    sched.step();
+    let reclaimed = drain_deltas(&out_rx);
+    assert_eq!(reclaimed.len(), 1);
+    assert!(!reclaimed[0].reset);
+    assert!(reclaimed[0].scope.is_none());
+    assert_eq!(
+        reclaimed[0].entries.len(),
+        1,
+        "only the touched key should be emitted: {:?}",
+        reclaimed[0].entries
+    );
+    assert_eq!(reclaimed[0].entries[0].key_prefix, p_both);
+    assert_eq!(reclaimed[0].entries[0].tiers, u32::from(CACHE_TIER_HOST));
+
+    // 5. Forgetting both keys from host tier emits `tiers == 0` for both in one coalesced delta.
+    sched.take(Input::ForgetTier {
+        digests: vec![
+            hlse_core::key::Key(key_both.0),
+            hlse_core::key::Key(key_host.0),
+        ],
+    });
+    sched.step();
+    let forgotten = drain_deltas(&out_rx);
+    assert_eq!(forgotten.len(), 1);
+    assert!(!forgotten[0].reset);
+    assert!(
+        forgotten[0]
+            .entries
+            .iter()
+            .any(|e| e.key_prefix == p_both && e.tiers == 0),
+        "forgetting key_both must report tiers=0: {:?}",
+        forgotten[0].entries
+    );
+    assert!(
+        forgotten[0]
+            .entries
+            .iter()
+            .any(|e| e.key_prefix == p_host && e.tiers == 0),
+        "forgetting key_host must report tiers=0: {:?}",
+        forgotten[0].entries
+    );
+
+    // 6. Disabling cache reporting silences all further mutations immediately.
+    sched.apply(Message::SetCacheReporting(false));
+    sched.take(Catalogue::learned(
+        0,
+        Vec::new(),
+        vec![(hlse_core::key::Key(key_host.0), 0, KeyForm::Prefix)],
+    ));
+    sched.step();
+    assert!(
+        drain_deltas(&out_rx).is_empty(),
+        "disabling cache reporting must immediately stop delta emission"
+    );
+}

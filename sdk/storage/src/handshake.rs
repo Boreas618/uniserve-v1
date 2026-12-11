@@ -101,7 +101,7 @@ pub enum Role {
     /// that host's Transfer Server, which READs and WRITEs storage of this host through NIXL
     /// or Mooncake Transfer Engine for the tasks of its own host and asks the server to expose
     /// regions ([`Request::Expose`]), or that host's Storage Server, which borrows a handoff's
-    /// lend ([`Request::Borrow`]) and reports to the cluster directory. Like a head of another
+    /// lend ([`Request::Borrow`]). Like a head of another
     /// host, a peer proves at its hello that it holds the deployment's peer secret
     /// ([`Hello::proof`]), and reaches only that deployment's storage.
     ///

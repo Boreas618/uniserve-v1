@@ -1438,6 +1438,54 @@ impl EpochLoop {
         }));
     }
 
+    /// `RouteBatch`: sequentially re-evaluates a batch of live held generation requests over
+    /// `req.slots` in one `Schedule::pick` checkout, accumulating working slot loads across items.
+    pub(in crate::process) fn route_batch(&mut self, front: usize, req: wire::RouteBatch) {
+        let router_core = service::lock(&self.services.router).core();
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
+        let engine_config = Arc::new(self.launch.engine_config.clone());
+
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+            let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
+            let routed = router_core.route_held_batch(
+                &engine_config,
+                (&builtins, package.as_ref()),
+                &slots,
+                &req.items,
+            );
+            let results = routed
+                .into_iter()
+                .map(|decode| wire::RoutedSlot {
+                    decode_slot: decode.and_then(|slot| u32::try_from(slot).ok()),
+                })
+                .collect();
+            Ok(Some(wire::operated::Reports::RoutedBatch(
+                wire::RoutedBatch { results },
+            )))
+        }));
+    }
+
+    /// `CacheSync`: applies leader-daemon cache mirror updates to this engine's router and, when
+    /// `sync.reporting` is present, toggles per-step `CacheDelta` emission on every local
+    /// scheduler.
+    pub(in crate::process) fn apply_cache_sync(&mut self, sync: wire::CacheSync) {
+        let router_core = service::lock(&self.services.router).core();
+        router_core.apply_cache_sync(&sync);
+        if let Some(enabled) = sync.reporting {
+            self.cache_reporting = enabled;
+            if let Some(engine) = self.engine.as_ref() {
+                for scheduler in &engine.schedulers.threads {
+                    let _ = scheduler
+                        .inbox
+                        .send(crate::scheduler::Message::SetCacheReporting(enabled));
+                }
+            }
+        }
+    }
+
     /// `FormatJob`: responds to an operation on the leader daemon's job records through the
     /// engine-hosted wasm `Handler` that accepted it, called once with the records and the media
     /// the daemon read, or with the daemon's refusal. The response finishes the request; the

@@ -795,6 +795,8 @@ pub(crate) fn engine_options(config: &proto::config::EngineConfig) -> Options {
             .map_or(u32::MAX, |size| count(size.get())),
         tensor_parallel_size: count(config.parallel.tensor_parallel_size.get()),
         data_parallel_size: count(config.parallel.data_parallel_size.get()),
+        balance_abs_threshold: count(config.scheduler.balance_abs_threshold),
+        balance_rel_threshold: config.scheduler.balance_rel_threshold,
         extra: BTreeMap::new(),
     }
 }
@@ -818,6 +820,8 @@ mod tests {
             chunked_prefill_size: 4096,
             tensor_parallel_size: 4,
             data_parallel_size: 1,
+            balance_abs_threshold: hlse::options::DEFAULT_BALANCE_ABS_THRESHOLD,
+            balance_rel_threshold: hlse::options::DEFAULT_BALANCE_REL_THRESHOLD,
             extra: extra
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
