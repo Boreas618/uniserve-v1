@@ -532,13 +532,15 @@ fn context_bytes(gpus: &Gpus) -> Result<Vec<ContextBytes>, platform::Error> {
         .collect()
 }
 
-/// The measurement's storage on one GPU: two device allocations, a host buffer on the GPU's
-/// NUMA node, and the stream the GPU's copies run on.
+/// The measurement's storage on one GPU: two device allocations, disjoint registered host source
+/// and destination buffers on the GPU's NUMA node (so duplex H2D + D2H timings never create a
+/// cross-stream WAR/WAW data race on one host buffer), and the stream the GPU's copies run on.
 struct Scratch {
     stream: Stream,
     source: Arc<DeviceAllocation>,
     destination: Arc<DeviceAllocation>,
-    host: Arc<Registered>,
+    host_source: Arc<Registered>,
+    host_destination: Arc<Registered>,
 }
 
 /// A host buffer registered with a GPU's context. Fields drop in order: the registration is
@@ -564,15 +566,16 @@ impl Scratch {
     fn of(gpus: &Gpus, timing: &Timing) -> Result<Vec<Self>, Error> {
         gpus.iter()
             .map(|gpu| {
-                let (bytes, host) = Self::sizes(gpu, timing);
-                Self::new(gpu, bytes, host)
+                let (bytes, host_source, host_destination) = Self::sizes(gpu, timing);
+                Self::new(gpu, bytes, host_source, host_destination)
             })
             .collect()
     }
 
-    /// The bytes of each of `gpu`'s two device allocations and of its host buffer for every copy
-    /// `timing` makes of the GPU's storage and of host storage on its NUMA node.
-    fn sizes(gpu: &Gpu, timing: &Timing) -> (usize, usize) {
+    /// The bytes of each of `gpu`'s two device allocations and of its disjoint host source (H2D)
+    /// and host destination (D2H) buffers for every copy `timing` makes of the GPU's storage and
+    /// of host storage on its NUMA node.
+    fn sizes(gpu: &Gpu, timing: &Timing) -> (usize, usize, usize) {
         let device = LinkEnd::Device { gpu: gpu.uuid };
         let largest = |touches: &dyn Fn(&Link) -> bool| {
             timing
@@ -585,11 +588,11 @@ impl Scratch {
                 .max(timing.sample)
         };
         let bytes = largest(&|link| link.source == device || link.destination == device);
-        let host = largest(&|link| {
-            (link.source == LinkEnd::Host && link.destination == device)
-                || (link.source == device && link.destination == LinkEnd::Host)
-        });
-        (bytes, host)
+        let host_source =
+            largest(&|link| link.source == LinkEnd::Host && link.destination == device);
+        let host_destination =
+            largest(&|link| link.source == device && link.destination == LinkEnd::Host);
+        (bytes, host_source, host_destination)
     }
 
     /// The device storage a timing of `timing` creates on each of `gpus` at most at once, each
@@ -606,7 +609,7 @@ impl Scratch {
             .map(|gpu| {
                 let granularity = DeviceAllocation::granularity(gpu.device)?.max(1);
                 let rounded = |bytes: usize| bytes.next_multiple_of(granularity) as u64;
-                let (bytes, _) = Self::sizes(gpu, timing);
+                let (bytes, _, _) = Self::sizes(gpu, timing);
                 let mut needed = 2 * rounded(bytes);
                 if ends {
                     let device = LinkEnd::Device { gpu: gpu.uuid };
@@ -625,8 +628,14 @@ impl Scratch {
             .collect()
     }
 
-    /// `gpu`'s scratch: two device allocations of `bytes` and a host buffer of `host_bytes`.
-    fn new(gpu: &Gpu, bytes: usize, host_bytes: usize) -> Result<Self, Error> {
+    /// `gpu`'s scratch: two device allocations of `bytes` and disjoint registered host buffers
+    /// of `host_source_bytes` (read by H2D) and `host_destination_bytes` (written by D2H).
+    fn new(
+        gpu: &Gpu,
+        bytes: usize,
+        host_source_bytes: usize,
+        host_destination_bytes: usize,
+    ) -> Result<Self, Error> {
         let stream = Stream::with_least_priority(gpu.device)?;
         let source = Arc::new(DeviceAllocation::exportable(
             gpu.device,
@@ -638,18 +647,24 @@ impl Scratch {
             bytes,
             &gpu.readers,
         )?);
-        let map = HostMap::new(&host_buffer(gpu.numa_node, host_bytes)?, host_bytes, true)?;
-        // SAFETY: `map` maps the range until after the registration drops.
-        let registration =
-            unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, host_bytes) }?;
+        let register_host = |host_bytes: usize| -> Result<Arc<Registered>, Error> {
+            let map = HostMap::new(&host_buffer(gpu.numa_node, host_bytes)?, host_bytes, true)?;
+            // SAFETY: `map` maps the range until after the registration drops.
+            let registration =
+                unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, host_bytes) }?;
+            Ok(Arc::new(Registered {
+                registration,
+                _map: map,
+            }))
+        };
+        let host_source = register_host(host_source_bytes)?;
+        let host_destination = register_host(host_destination_bytes)?;
         Ok(Self {
             stream,
             source,
             destination,
-            host: Arc::new(Registered {
-                registration,
-                _map: map,
-            }),
+            host_source,
+            host_destination,
         })
     }
 }
@@ -799,7 +814,7 @@ impl Timing {
             };
             let into = own.destination.lease();
             timed(device(gpu), device(gpu), &into, &own.source.lease())?;
-            timed(LinkEnd::Host, device(gpu), &into, &own.host.lease())?;
+            timed(LinkEnd::Host, device(gpu), &into, &own.host_source.lease())?;
             // Peer links into this GPU, on its stream: the destination's copy engine reads the
             // source's storage over the GPUs' link.
             for (peer, theirs) in gpus.iter().zip(scratch) {
@@ -810,7 +825,7 @@ impl Timing {
             timed(
                 device(gpu),
                 LinkEnd::Host,
-                &own.host.lease(),
+                &own.host_destination.lease(),
                 &own.source.lease(),
             )?;
         }
@@ -894,12 +909,12 @@ impl Timing {
             .map(|(gpu, own)| Concurrent {
                 stream: &own.stream,
                 destination: own.destination.lease(),
-                source: own.host.lease(),
+                source: own.host_source.lease(),
                 bytes: self.bytes(&LinkEnd::Host, &device(gpu)),
             })
             .collect();
         // The copies out of each GPU run on a second stream of it, so that both directions
-        // run at once in the duplex timing.
+        // run at once in the duplex timing without aliasing the H2D host source buffer.
         let backs = gpus
             .iter()
             .map(|gpu| Stream::with_least_priority(gpu.device))
@@ -910,7 +925,7 @@ impl Timing {
             .zip(&backs)
             .map(|((gpu, own), back)| Concurrent {
                 stream: back,
-                destination: own.host.lease(),
+                destination: own.host_destination.lease(),
                 source: own.source.lease(),
                 bytes: self.bytes(&device(gpu), &LinkEnd::Host),
             })
@@ -1063,11 +1078,13 @@ impl Timing {
                     (into.device, to.destination.lease(), from.source.lease())
                 }
                 (None, Some((into, to))) if link.source == LinkEnd::Host => {
-                    (into.device, to.destination.lease(), to.host.lease())
+                    (into.device, to.destination.lease(), to.host_source.lease())
                 }
-                (Some((from, own)), None) if link.destination == LinkEnd::Host => {
-                    (from.device, own.host.lease(), own.source.lease())
-                }
+                (Some((from, own)), None) if link.destination == LinkEnd::Host => (
+                    from.device,
+                    own.host_destination.lease(),
+                    own.source.lease(),
+                ),
                 _ => {
                     return Err(Error::Calibration(format!(
                         "the pool {:?} shares {link:?}, which no calibrated GPU copies",
@@ -1132,13 +1149,13 @@ impl Timing {
                 device(first),
                 &own.stream,
                 own.destination.lease(),
-                own.host.lease(),
+                own.host_source.lease(),
             ),
             (
                 device(first),
                 LinkEnd::Host,
                 &own.stream,
-                own.host.lease(),
+                own.host_destination.lease(),
                 own.source.lease(),
             ),
         ];
@@ -1590,5 +1607,52 @@ mod tests {
             }
             other => panic!("copies past the bound were not stopped: {other:?}"),
         }
+    }
+
+    #[test]
+    fn scratch_sizes_tracks_disjoint_host_source_and_destination_buffers() {
+        let uuid = [7u8; 16];
+        let device = LinkEnd::Device { gpu: uuid };
+        let gpu = Gpu {
+            device: platform::DeviceId(0),
+            uuid,
+            product: "test-gpu".to_owned(),
+            numa_node: Some(0),
+            readers: Vec::new(),
+            read_only_registration: false,
+        };
+        let mut timing = Timing::of(Method {
+            chunk_us: 1000,
+            sample_bytes: 1 << 20,
+            samples: 4,
+        })
+        .unwrap();
+        timing.sizes.insert(
+            Link {
+                source: device.clone(),
+                destination: device.clone(),
+            },
+            16 << 20,
+        );
+        timing.sizes.insert(
+            Link {
+                source: LinkEnd::Host,
+                destination: device.clone(),
+            },
+            4 << 20,
+        );
+        timing.sizes.insert(
+            Link {
+                source: device,
+                destination: LinkEnd::Host,
+            },
+            8 << 20,
+        );
+
+        let (device_bytes, host_source_bytes, host_destination_bytes) =
+            Scratch::sizes(&gpu, &timing);
+        assert_eq!(device_bytes, 16 << 20);
+        assert_eq!(host_source_bytes, 4 << 20);
+        assert_eq!(host_destination_bytes, 8 << 20);
     }
 }

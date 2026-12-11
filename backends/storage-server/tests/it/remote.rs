@@ -827,8 +827,12 @@ mod device {
             );
         }
 
-        // Once the tasks ended and their exposures with them, the destination's Transfer Server
-        // releases its GPU contexts promptly: NVML lists it on no GPU it used.
+        // Once the tasks, destination storage, and epoch claim retire, no non-TransferContext
+        // usage remains on the destination host's GPUs, so its Transfer Server releases its GPU
+        // contexts promptly: NVML lists it on no GPU it used.
+        drop(created);
+        drop(destination_worker);
+        destination_head.unclaim(0, vec![scope("text", 0)]).unwrap();
         let nvml = platform::Nvml::init().unwrap();
         let ended = Instant::now();
         let deadline = ended + std::time::Duration::from_secs(30);
@@ -839,14 +843,14 @@ mod device {
                 assert!(
                     Instant::now() < deadline,
                     "Transfer Server {pid} still holds a context on {device} {:?} after the \
-                     tasks ended",
+                     destination storage retired",
                     ended.elapsed()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
         eprintln!(
-            "Transfer Server {pid} left the GPU {:?} after the tasks ended",
+            "Transfer Server {pid} left the GPU {:?} after the destination storage retired",
             ended.elapsed()
         );
     }
@@ -1001,9 +1005,9 @@ mod device {
     /// its Transfer Server exported, with the storage's length and the exposed range's offset in
     /// it, and that handle imports on a GPU of the fabric and maps the source's bytes. The
     /// destination copies the source over the NVLink fabric, so no link from the source host is
-    /// reported, and it arrives whole. The source's Transfer Server holds the storage's creating
-    /// handle and no GPU context: NVML lists it on no GPU once its session's idle grace passed,
-    /// and the handle imports still.
+    /// reported, and it arrives whole. Under memory pressure (`request_reclaim`), the source's
+    /// Transfer Server releases its GPU context while keeping the storage's creating handle: NVML
+    /// lists it on no GPU, and the handle imports still.
     #[test]
     #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_source_is_copied_over_the_fabric_by_the_handle_its_transfer_server_exported() {
@@ -1081,9 +1085,11 @@ mod device {
         );
 
         // The source's Transfer Server keeps the destination's staging, and the GPU it lies on,
-        // while the destination's connection to it stays open: the destination host ends. The
-        // source's Transfer Server then leaves the GPU once its session's idle grace passed,
-        // keeping the storage's creating handle.
+        // while the destination's connection to it stays open: the destination host ends. While
+        // `_source` remains live on the GPU without pressure, the Transfer Server keeps its
+        // context warm; once the destination's peer session closes, explicit memory pressure
+        // (`request_reclaim`) releases the GPU context while keeping the storage's creating
+        // fabric handle alive.
         drop(created);
         drop(destination_worker);
         drop(destination_head);
@@ -1094,9 +1100,14 @@ mod device {
         let pid = transfer_pid(&source_host.socket, None) as u32;
         let uuid = first.uuid().unwrap();
         while nvml.lists_process(uuid, pid).unwrap() {
+            let _ = source_worker.request_reclaim(uuid.0, 1).unwrap();
+            if !nvml.lists_process(uuid, pid).unwrap() {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
-                "Transfer Server {pid} still holds a context on {first} {:?} after the task ended",
+                "Transfer Server {pid} still holds a context on {first} {:?} after pressure \
+                 reclaim",
                 ended.elapsed()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1104,7 +1115,7 @@ mod device {
         let imported = fabric_bytes(last, handle, bytes).unwrap();
         assert_eq!(first_difference(&imported, &source_bytes), None);
         eprintln!(
-            "Transfer Server {pid} left the GPU {:?} after the task ended; its fabric handle \
+            "Transfer Server {pid} left the GPU {:?} after pressure reclaim; its fabric handle \
              imports still",
             ended.elapsed()
         );

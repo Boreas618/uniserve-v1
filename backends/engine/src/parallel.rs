@@ -229,8 +229,9 @@ impl HostGroup {
             groups.push(peers);
         }
 
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let (dialled, accepted) = std::thread::scope(|scope| {
-            let dialling = scope.spawn(|| dial(&table, &identity, held, deadline));
+            let dialling = slot_ctx.spawn_scoped(scope, || dial(&table, &identity, held, deadline));
             let accepted = accept_pairs(&listener, &identity, held, size, deadline);
             let dialled = dialling
                 .join()
@@ -923,9 +924,13 @@ fn dial(
     held: &[usize],
     deadline: Instant,
 ) -> Result<Vec<(usize, usize, Connection)>> {
+    let cancel = current_cancel();
     let mut dialled = Vec::new();
     for &from in held {
         for to in (0..from).filter(|to| !held.contains(to)) {
+            if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(Error::transport("epoch shutting down"));
+            }
             if Instant::now() >= deadline {
                 return Err(Error::transport(format!(
                     "connecting to host group member {to} did not end in time"

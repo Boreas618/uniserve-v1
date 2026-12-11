@@ -13,9 +13,10 @@ they serve. They share:
 - :func:`wait_for_end`, :func:`running` and :func:`terminate`, which
   follow a process through a pidfd (an engine the daemon supervises);
 - :func:`listing`, what a Storage Server holds;
-- :func:`epochs_label`, :func:`reservations`, :func:`reserved_bytes` and
-  :func:`running_engine_pids`, which read a deployment's quota reservations
-  and running main processes from the admin API;
+- :func:`epochs_label`, :func:`reservations`, :func:`reserved_bytes`,
+  :func:`running_engine_pids` and :func:`running_engine_launches`, which read
+  a deployment's quota reservations and running main processes or engine
+  launches from the admin API;
 - :func:`ballast`, a process that holds a GPU's free storage
   (:mod:`hlse_testing.updates.ballast`).
 """
@@ -151,6 +152,24 @@ def running_engine_pids(server: Server) -> set[int]:
         process["pid"]
         for process in admin.processes(server, group="engine")
         if process["pid"] is not None and process["state"] not in admin.ENDED
+    }
+
+
+def running_engine_launches(
+    server: Server,
+) -> set[tuple[str | None, str | None, int]]:
+    """The running engine launches ``(host, rank, generation)`` of the
+    deployment, as their latest ``process`` events state them.
+
+    Each epoch launch carries a distinct generation even when successive
+    epochs share one resident OS engine process, so checking launches rather
+    than OS PIDs tracks per-epoch retirement across single-PID updates.
+    """  # noqa: D205
+    return {
+        (process.get("host"), process.get("rank"), int(process["generation"]))
+        for process in admin.processes(server, group="engine")
+        if process.get("generation") is not None
+        and process["state"] not in admin.ENDED
     }
 
 
