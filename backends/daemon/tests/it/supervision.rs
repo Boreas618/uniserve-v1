@@ -58,6 +58,7 @@ fn exits_arrive_unasked_and_name_their_launch_and_error() {
             generation: 3,
             status: "exit status: 1".into(),
             reason: model::FAILURE.into(),
+            retire_reason: proto::process::RetireReason::ProcessExited as i32,
         }
     );
 }

@@ -217,49 +217,51 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 }
 
 #[test]
-fn inferred_previous_build_finds_adopted_replica_build_when_checkpoint_predates_previous_build() {
-    let options = crate::test_support::default_config();
-    let current = "2.0.0+newbuild00000000";
-    let old = "2.0.0+oldbuild00000000";
+fn format_v7_rejects_v6_switchover_and_missing_previous_build() {
+    assert_eq!(FORMATS, service::Versions::new(7, 7));
+    assert!(!FORMATS.speaks(6), "format 6 must be rejected by format 7");
 
-    let mut old_engine = crate::config::engine_config(&options).expect("config resolves");
-    old_engine.executable = old.to_owned();
-    let old_replica = ReplicaSnapshot {
-        control: None,
-        peer_controls: Vec::new(),
-        engine: 1,
-        next_engine: 2,
-        processes: Vec::new(),
-        served: proto::config::EngineArgs::new(old_engine),
+    let payload = SwitchoverPayload {
+        format: 6,
+        deployment: "demo".to_owned(),
+        revision: 1,
+        elapsed_s: 0.0,
         config: String::new(),
-        paused: false,
-        asleep: false,
-        sleep_paused: false,
-        unavailable: Vec::new(),
-        relaunch: false,
+        stated: Vec::new(),
+        api_key: None,
+        revisions: crate::package::revision::ExportedRevisions {
+            current: Some(1),
+            revisions: Vec::new(),
+        },
+        replicas: Vec::new(),
+        adapters: std::collections::BTreeMap::new(),
+        admissions_paused: false,
+        jobs: Vec::new(),
+        peer_secret: None,
+        spoken: Vec::new(),
+        highest_epoch: 0,
+        launches: Vec::new(),
+        policy_states: Vec::new(),
     };
-    assert_eq!(
-        inferred_previous_build(&[old_replica], current).as_deref(),
-        Some(old)
+    let encoded = encode_switchover(&payload).expect("payload encodes");
+    let err = decode_and_validate_switchover(&encoded, "demo", "h0")
+        .expect_err("format 6 switchover must be rejected");
+    assert!(
+        err.to_string().contains("format 6"),
+        "expected format mismatch error, got: {err:#}"
     );
 
-    let mut current_engine = crate::config::engine_config(&options).expect("config resolves");
-    current_engine.executable = current.to_owned();
-    let current_replica = ReplicaSnapshot {
-        control: None,
-        peer_controls: Vec::new(),
-        engine: 2,
-        next_engine: 3,
-        processes: Vec::new(),
-        served: proto::config::EngineArgs::new(current_engine),
-        config: String::new(),
-        paused: false,
-        asleep: false,
-        sleep_paused: false,
-        unavailable: Vec::new(),
-        relaunch: false,
+    let snapshot = PreviousSnapshot {
+        image: 0,
+        sysroot: Named::Unset,
+        build: "2.0.0+0123456789abcdef".to_owned(),
     };
-    assert_eq!(inferred_previous_build(&[current_replica], current), None);
+    let mut value = serde_json::to_value(&snapshot).unwrap();
+    value.as_object_mut().unwrap().remove("build");
+    assert!(
+        serde_json::from_value::<PreviousSnapshot>(value).is_err(),
+        "PreviousSnapshot without required build tag must be rejected"
+    );
 }
 
 #[tokio::test]
@@ -478,6 +480,7 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
     let mut config = Config::default();
     config.checkpoint.model = Some("org/model".to_owned());
     config.placement.hosts = vec!["10.0.0.2".to_owned()];
+    config.engine.mem_fraction_static = Some(0.7);
     let payload = SwitchoverPayload {
         format: FORMATS.newest(),
         deployment: "model".to_owned(),
@@ -522,8 +525,7 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
     assert_eq!(decoded_serving.policy_states, policy_states);
 
     // 3. `EngineArgs` JSON round-trip (epoch launches).
-    let mut args =
-        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let mut args = proto::config::EngineArgs::new(crate::config::engine_config(&config).unwrap());
     args.policy_states = policy_states.clone();
     let json = serde_json::to_string(&args).unwrap();
     let decoded_args: proto::config::EngineArgs = serde_json::from_str(&json).unwrap();

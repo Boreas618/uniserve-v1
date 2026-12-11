@@ -526,12 +526,22 @@ impl Starting {
             // Storage Server too: their Transfer Servers read its storage.
             let local = local(&options, leader_address, joins.is_some())?;
             let host = options.host.clone();
+            let node_lease = options.node_lease;
             let LeaderEnds { service, running } = LeaderEnds::new(&wake);
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
                 .spawn(move || {
                     let served = service::serve_leader(
-                        &host, local, listener, joins, members, service, &mut stop,
+                        service::LeaderStart {
+                            host,
+                            local,
+                            listener,
+                            joins,
+                            node_lease,
+                            members,
+                            updater: service,
+                        },
+                        &mut stop,
                     );
                     (served, stop)
                 })
@@ -683,7 +693,6 @@ impl Daemon {
         mut adopted: AdoptedService,
         node_lease: Duration,
         network: Option<Network>,
-        adopted_launches: Vec<proto::config::EngineArgs>,
     ) -> anyhow::Result<Self> {
         if let ServiceSnapshot::Leader {
             node_lease: granted,
@@ -709,8 +718,7 @@ impl Daemon {
         let thread = std::thread::Builder::new()
             .name("daemon".into())
             .spawn(move || {
-                let served =
-                    service::restore(host, adopted, ends, network, adopted_launches, &mut stop);
+                let served = service::restore(host, adopted, ends, network, &mut stop);
                 (served, stop)
             })
             .context("starting the daemon's service")?;
@@ -808,7 +816,6 @@ impl Daemon {
                     },
                     updater,
                     None,
-                    Vec::new(),
                     &mut stop,
                 );
                 (served, stop)
@@ -1165,12 +1172,15 @@ impl Daemon {
             .name("daemon".into())
             .spawn(move || {
                 let served = service::serve_leader(
-                    &host,
-                    local,
-                    process_listener,
-                    joins,
-                    Vec::new(),
-                    service,
+                    service::LeaderStart {
+                        host,
+                        local,
+                        listener: process_listener,
+                        joins,
+                        node_lease,
+                        members: Vec::new(),
+                        updater: service,
+                    },
                     &mut stop,
                 );
                 (served, stop)
@@ -1439,7 +1449,7 @@ pub(super) struct JoinPeer<'a> {
 fn join_leader(
     options: &DaemonOptions,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(Connection, u32, Option<lease::Lease>)>> {
+) -> anyhow::Result<Option<(Connection, u32, lease::Lease)>> {
     let address = options
         .dist_init_addr
         .as_ref()
@@ -1467,7 +1477,7 @@ pub(super) fn join_endpoint(
     join_timeout: Duration,
     window: ::service::Versions,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(Connection, u32, Option<lease::Lease>)>> {
+) -> anyhow::Result<Option<(Connection, u32, lease::Lease)>> {
     let JoinPeer {
         deployment,
         node_rank,
@@ -1533,8 +1543,11 @@ pub(super) fn join_endpoint(
         return Err(anyhow::Error::new(refusal).context("the leader refused this node"));
     }
     let version = proto::agreed(window, welcome.version).map_err(anyhow::Error::msg)?;
-    let lease = (welcome.lease_ms > 0)
-        .then(|| lease::Lease::new(Duration::from_millis(welcome.lease_ms), asked));
+    anyhow::ensure!(
+        welcome.lease_ms > 0,
+        "the leader at {address} granted no node lease (`lease_ms == 0`)"
+    );
+    let lease = lease::Lease::new(Duration::from_millis(welcome.lease_ms), asked);
     tracing::info!(leader = %address, node_rank, version, lease_ms = welcome.lease_ms, "joined the leader");
     Ok(Some((connection, version, lease)))
 }
