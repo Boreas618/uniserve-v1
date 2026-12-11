@@ -961,6 +961,22 @@ fn spans(rows: &Rows) -> Result<Vec<(usize, usize)>> {
         .collect()
 }
 
+/// The columns of an expert-union join step: zero calls and zero live tokens over one padding row,
+/// so `prepare_inputs` writes `seq_lens = [0]` and `refused = [0]` (attention issues no KV loads
+/// against the unbacked padding row) while routed layers dispatch no local tokens and still
+/// participate in the union's exchange.
+pub(crate) fn join(page_size: u32, max_kv_len: u32) -> Columns {
+    Columns {
+        rows: Rows {
+            query_offsets: vec![0],
+            ..Rows::default()
+        },
+        page_size,
+        max_kv_len,
+        ..Columns::default()
+    }
+}
+
 /// The columns of an idle step of `bucket`: a batch of the bucket's size whose rows address no
 /// slot, page, token or request, at the page size `page_size` and under the key bound
 /// `max_kv_len` every step of the runner states.
@@ -1301,6 +1317,35 @@ mod tests {
         assert_eq!(
             progress[PROGRESS_FIELDS], 16,
             "the refused row lies on the padding row"
+        );
+    }
+
+    /// An expert-union join batch stages zero calls and zero live tokens on the padding row so
+    /// `prepare_inputs` produces `seq_lens = [0]` (skipping KV attention loads on the unbacked
+    /// padding row) and `refused = [0]`.
+    #[test]
+    fn join_columns_stage_zero_token_padding_row() {
+        let bucket = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
+        let layout = Layout::of([&bucket]).unwrap();
+        let mut block = vec![0xff; layout.bytes() as usize];
+        fill(
+            (&layout, 16, 128, BOUND),
+            &join(64, 4096),
+            &bucket,
+            &mut block,
+        )
+        .unwrap();
+
+        assert_eq!(read(&layout, &mut block, Column::LiveTokens, 1), [0]);
+        assert_eq!(read(&layout, &mut block, Column::Queries, 1), [0]);
+        assert_eq!(read(&layout, &mut block, Column::QueryOffsets, 2), [0, 0]);
+        assert_eq!(read(&layout, &mut block, Column::SlotRows, 1), [16]);
+        assert_eq!(read(&layout, &mut block, Column::TableRows, 1), [16]);
+        assert_eq!(read(&layout, &mut block, Column::Slots, 1), [NO_SLOT]);
+        // Progress row: `[slot=16 (padding), first=0, count=0, extent=1, staged_draw=0, staged_start=u32::MAX]`.
+        assert_eq!(
+            read(&layout, &mut block, Column::Progress, PROGRESS_FIELDS),
+            [16, 0, 0, 1, 0, u32::MAX]
         );
     }
 }

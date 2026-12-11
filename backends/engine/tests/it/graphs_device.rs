@@ -161,8 +161,15 @@ impl Tiny {
     }
 }
 
-/// Dense projection `x · weightᵀ` through `ops::gemm::Gemm` for device graph integration tests.
+/// Dense projection `x · weightᵀ` through `ops::gemm::Gemm` on device (or `matmul` on CPU for
+/// host reference checks in device graph integration tests).
 fn linear(x: &Tensor, weight: &Tensor, order: WeightOrder) -> ops::Result<Tensor> {
+    if matches!(x.device(), Device::Cpu) {
+        return Ok(match order {
+            WeightOrder::NxK => x.matmul(&weight.t()?)?,
+            WeightOrder::KxN => x.matmul(weight)?,
+        });
+    }
     let out = ops::empty((x.dims()[0], weight.dims()[0]), x.dtype())?;
     ops::call::<ops::gemm::Gemm>(ops::gemm::Args {
         input: ops::operand(x)?,

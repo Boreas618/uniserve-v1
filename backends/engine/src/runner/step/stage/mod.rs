@@ -6,7 +6,7 @@ pub(crate) mod content;
 pub(crate) mod slots;
 
 pub(crate) use columns::{
-    BOUNDS, Column, Layout, PROGRESS_FIELDS, Refusal, SAMPLED_FIELDS, fill, idle, refusals,
+    BOUNDS, Column, Layout, PROGRESS_FIELDS, Refusal, SAMPLED_FIELDS, fill, idle, join, refusals,
     slot_row, without_writes,
 };
 pub(crate) use content::ContentState;

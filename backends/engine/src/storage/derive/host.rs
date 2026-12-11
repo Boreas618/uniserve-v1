@@ -104,27 +104,51 @@ pub(crate) struct WaveRankSlice {
     pub(crate) stagings: Vec<(Key, Vec<(usize, u64)>)>,
 }
 
-/// Lender retention state for a derived conversion wave (never constructed for reusable waves).
+/// Lender retention state for host-coordinated shared derivations (conversion staging waves and
+/// host-planned derived weight handoffs).
 struct WaveLender {
     driver_client: Arc<StorageClient>,
     lent: Mutex<BTreeMap<usize, BTreeSet<Key>>>,
+    release_context: &'static str,
+    warn_message: &'static str,
+    drop_context: &'static str,
 }
 
 impl WaveLender {
+    fn new(
+        driver_client: Arc<StorageClient>,
+        lent: BTreeMap<usize, BTreeSet<Key>>,
+        release_context: &'static str,
+        warn_message: &'static str,
+        drop_context: &'static str,
+    ) -> Self {
+        Self {
+            driver_client,
+            lent: Mutex::new(lent),
+            release_context,
+            warn_message,
+            drop_context,
+        }
+    }
+
+    fn extend(&self, rank: usize, keys: impl IntoIterator<Item = Key>) {
+        lock(&self.lent).entry(rank).or_default().extend(keys);
+    }
+
     fn end_for(&self, rank: usize) {
         let keys = lock(&self.lent).remove(&rank);
         if let Some(keys) = keys
             && !keys.is_empty()
-            && let Err(error) = self.driver_client.end_retention(
-                &keys,
-                "ending the wave driver's retention of a rank's conversion staging",
-            )
+            && let Err(error) = self
+                .driver_client
+                .end_retention(&keys, self.release_context)
         {
             tracing::warn!(
                 rank,
                 records = keys.len(),
                 error = %crate::error::report(&error),
-                "conversion staging keys remain retained by the wave driver"
+                "{}",
+                self.warn_message
             );
         }
     }
@@ -138,9 +162,9 @@ impl Drop for WaveLender {
             .collect();
         if !remaining.is_empty() {
             let client = Arc::clone(&self.driver_client);
+            let drop_context = self.drop_context;
             crate::reaper::run(move || {
-                let _ = client
-                    .end_retention(&remaining, "releasing uncollected conversion staging keys");
+                let _ = client.end_retention(&remaining, drop_context);
             });
         }
     }
@@ -171,10 +195,13 @@ impl WaveDecision {
         }
         Self {
             slices,
-            lender: Some(WaveLender {
+            lender: Some(WaveLender::new(
                 driver_client,
-                lent: Mutex::new(lent),
-            }),
+                lent,
+                "ending the wave driver's retention of a rank's conversion staging",
+                "conversion staging keys remain retained by the wave driver",
+                "releasing uncollected conversion staging keys",
+            )),
         }
     }
 
@@ -455,14 +482,7 @@ struct Meeting {
     outcome: Option<Outcome>,
     /// The records the lender's scope retains for the other ranks, each until its rank's part of
     /// the handoff ends.
-    lent: Option<Lent>,
-}
-
-/// Records the lender's scope retains for other ranks, by the member each was derived for, and
-/// the lender's client that ends that retention.
-struct Lent {
-    lender: Arc<StorageClient>,
-    keys: BTreeMap<usize, BTreeSet<Key>>,
+    lent: Option<Arc<WaveLender>>,
 }
 
 impl HostPlan {
@@ -496,27 +516,12 @@ impl HostPlan {
     /// the caller's thread, before the member goes on. The member retains the records it took
     /// under its own scope by then; a record it did not take is released.
     fn leave(&self, member: Option<usize>) {
-        let (lender, keys) = {
-            let mut meeting = lock(&self.state);
-            let Some(lent) = meeting.lent.as_mut() else {
-                return;
-            };
-            let Some(keys) = member.and_then(|member| lent.keys.remove(&member)) else {
-                return;
-            };
-            (Arc::clone(&lent.lender), keys)
+        let Some(member) = member else {
+            return;
         };
-        // No caller takes an error: it is logged, and the records stay retained by the lender's
-        // epoch until that epoch ends.
-        if let Err(error) = lender.end_retention(
-            &keys,
-            "ending the lender's retention of the weights it derived for a rank of the host",
-        ) {
-            tracing::warn!(
-                records = keys.len(),
-                error = %crate::error::report(&error),
-                "the records derived for a rank of the host stay retained by the lender's scope"
-            );
+        let lender = lock(&self.state).lent.clone();
+        if let Some(lender) = lender {
+            lender.end_for(member);
         }
     }
 
@@ -554,14 +559,16 @@ impl Lend<'_> {
         let mut meeting = lock(&self.0.state);
         meeting
             .lent
-            .get_or_insert_with(|| Lent {
-                lender: Arc::clone(lender),
-                keys: BTreeMap::new(),
+            .get_or_insert_with(|| {
+                Arc::new(WaveLender::new(
+                    Arc::clone(lender),
+                    BTreeMap::new(),
+                    "ending the lender's retention of the weights it derived for a rank of the host",
+                    "the records derived for a rank of the host stay retained by the lender's scope",
+                    "releasing uncollected derived host weight keys",
+                ))
             })
-            .keys
-            .entry(member)
-            .or_default()
-            .extend(keys);
+            .extend(member, keys);
     }
 }
 

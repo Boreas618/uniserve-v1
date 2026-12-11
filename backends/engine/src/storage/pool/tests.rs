@@ -870,7 +870,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         .unwrap();
 
     assert!(cache.is_table_dual_protected());
-    assert_eq!(cache.dual_held_segments(), Some((6, 2)));
+    assert_eq!(cache.dual_held_segments(), Some((4, 4)));
     assert_eq!(cache.guard_bytes(), granularity);
     let mut_base = cache.mutable_base_offset();
     assert_eq!(mut_base, u64::from(units) * granularity + granularity);
@@ -990,32 +990,32 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         gdn_pat
     );
 
-    // Dynamic 2 MiB physical segment migration RoToRw (6,2 -> 5,3) then RwToRo (5,3 -> 6,2)
+    // Dynamic 2 MiB physical segment migration RoToRw (4,4 -> 3,5) then RwToRo (3,5 -> 4,4)
     // via the production two-phase retire path.
     cache
-        .begin_migrate_segments(super::MigrationDirection::RoToRw, 1)
+        .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
         .unwrap();
     cache
         .wait_dual_retire_drained(std::time::Duration::from_secs(60))
         .unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
-    assert_eq!((ro, rw), (5, 3));
-    let mig_rw_off = mut_base + 2 * granularity;
+    assert_eq!((ro, rw), (3, 5));
+    let mig_rw_off = mut_base + 4 * granularity;
     let mig_pat = vec![0x77u8; 4096];
     write_arena_bytes(&cache, mig_rw_off, &mig_pat, &stream);
     assert_eq!(read_arena_bytes(&cache, mig_rw_off, 4096, &stream), mig_pat);
 
     cache
-        .begin_migrate_segments(super::MigrationDirection::RwToRo, 1)
+        .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
         .unwrap();
     cache
         .wait_dual_retire_drained(std::time::Duration::from_secs(60))
         .unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
-    assert_eq!((ro, rw), (6, 2));
+    assert_eq!((ro, rw), (4, 4));
     let mig_ro_dst = Page {
         arena: 1,
-        offset: 5 * granularity,
+        offset: 3 * granularity,
         bytes: gdn_bytes,
     };
     cache
@@ -1030,17 +1030,17 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     );
 
     // Sub-region detach_release + prepare_wake/commit_wake on MutableArena (arena 0).
-    let rel = cache.detach_release(0, 1, 1).unwrap().unwrap();
-    assert_eq!(cache.dual_held_segments(), Some((6, 1)));
+    let rel = cache.detach_release(0, 3, 1).unwrap().unwrap();
+    assert_eq!(cache.dual_held_segments(), Some((4, 3)));
     rel.run(&storage).unwrap();
-    let wake = cache.prepare_wake(0, Some(2)).unwrap().unwrap();
+    let wake = cache.prepare_wake(0, Some(4)).unwrap().unwrap();
     let parked = wake.parked();
     let part_indices = wake.part_indices().to_vec();
     wake.run(&storage, &stream).unwrap();
     cache.commit_wake(0, wake.count(), parked, Some(&part_indices));
-    assert_eq!(cache.dual_held_segments(), Some((6, 2)));
+    assert_eq!(cache.dual_held_segments(), Some((4, 4)));
     assert!(
-        read_arena_bytes(&cache, mut_base + granularity, 4096, &stream)
+        read_arena_bytes(&cache, mut_base + 3 * granularity, 4096, &stream)
             .iter()
             .all(|&b| b == 0)
     );
