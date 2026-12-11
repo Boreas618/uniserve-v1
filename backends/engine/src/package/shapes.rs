@@ -62,7 +62,7 @@ pub(super) fn cached_probe(
     let shape_key = ShapeCacheKey {
         builtins: builtins.bytes_digest(),
         module: module.map(Module::bytes_digest),
-        checkpoint: checkpoint.fingerprint(),
+        checkpoint: checkpoint.fingerprint()?,
         architecture: architecture.to_owned(),
         placement,
         unread: unread.to_vec(),
@@ -884,7 +884,7 @@ mod tests {
         let make_key = |builtins_tag: u8, rank: u8| ShapeCacheKey {
             builtins: [builtins_tag; 32],
             module: None,
-            checkpoint: checkpoint.fingerprint(),
+            checkpoint: checkpoint.fingerprint().unwrap(),
             architecture: "M".to_owned(),
             placement: vec![rank],
             unread: Vec::new(),

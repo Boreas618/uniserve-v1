@@ -17,6 +17,7 @@ use hlse::checkpoint::{Layout, Rows, Tiles};
 /// - `text`: `&str` (`Arg::Text` / `Arg::text`).
 ///
 /// An optional `, key = (|args| <expr>)` clause supplies a custom `Op::key` implementation.
+#[macro_export]
 macro_rules! operator {
     (
         $(#[$meta:meta])*
@@ -29,7 +30,7 @@ macro_rules! operator {
 
         #[doc = concat!("The arguments of [`", stringify!($op), "`].")]
         pub struct $args<'a> {
-            $($(#[$field_meta])* pub $field: operator!(@type 'a, $kind),)*
+            $($(#[$field_meta])* pub $field: $crate::operator!(@type 'a, $kind),)*
         }
 
         impl hlse::kernel::Op for $op {
@@ -43,7 +44,7 @@ macro_rules! operator {
             )?
 
             fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<hlse::kernel::Arg<'a>> {
-                vec![$(operator!(@arg $kind, arguments.$field)),*]
+                vec![$($crate::operator!(@arg $kind, arguments.$field)),*]
             }
 
             fn from_arguments<'a>(
@@ -51,7 +52,7 @@ macro_rules! operator {
             ) -> hlse::Result<$args<'a>> {
                 let [$($field),*] = hlse::kernel::listed(Self::NAME, arguments)?;
                 Ok($args {
-                    $($field: operator!(@from $kind, Self::NAME, $field),)*
+                    $($field: $crate::operator!(@from $kind, Self::NAME, $field),)*
                 })
             }
         }

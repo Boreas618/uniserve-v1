@@ -221,6 +221,35 @@ impl Model for MinimaxH3 {
         Ok(blocks)
     }
 
+    /// The FastVideo v2 LoRA container (`adapter_model.safetensors`) fused into MiniMax-H3 base
+    /// weights when serving a student adapter (`W = W_base + lora_B @ lora_A + diff`, or assigned
+    /// via `.set_weight`).
+    fn adapter_format() -> Option<hlse::model::AdapterFormat> {
+        use hlse::model::{AdapterFormat, AdapterRole, AdapterRule};
+
+        let rule = |suffix: &str, leaf: &str, role: AdapterRole| AdapterRule {
+            suffix: suffix.to_owned(),
+            leaf: leaf.to_owned(),
+            role,
+        };
+        Some(AdapterFormat {
+            format: "fastvideo-lora-v2".to_owned(),
+            file: "adapter_model.safetensors".to_owned(),
+            // `.diff_b` precedes `.diff` so bias deltas match before weight deltas.
+            rules: vec![
+                rule(".lora_A.weight", "weight", AdapterRole::Down),
+                rule(".lora_B.weight", "weight", AdapterRole::Up),
+                rule(".diff_b", "bias", AdapterRole::Diff),
+                rule(".diff", "weight", AdapterRole::Diff),
+                rule(".set_weight", "weight", AdapterRole::Assign),
+            ],
+            low_rank_key: "low_rank_tensors".to_owned(),
+            diff_key: "diff_tensors".to_owned(),
+            assigned_key: "set_weight_tensors".to_owned(),
+            rank_key: Some("rank".to_owned()),
+        })
+    }
+
     /// The parts of the pipeline of the blocks that hold this rank ([`Checkpoint::mesh`]): the
     /// network split as the denoiser's block places the rank (its sequence, gather, tensor and
     /// layer splits) with the condition encoders beside it, the text encoder as its block places
@@ -414,5 +443,35 @@ impl Model for MinimaxH3 {
                 "MiniMax-H3 computes no function `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hlse::model::{AdapterRole, Model};
+
+    use super::MinimaxH3;
+
+    #[test]
+    fn declares_fastvideo_lora_v2_adapter_format() {
+        let format = MinimaxH3::adapter_format().expect("MiniMax-H3 declares an adapter format");
+        assert_eq!(format.format, "fastvideo-lora-v2");
+        assert_eq!(format.file, "adapter_model.safetensors");
+        assert_eq!(format.low_rank_key, "low_rank_tensors");
+        assert_eq!(format.diff_key, "diff_tensors");
+        assert_eq!(format.assigned_key, "set_weight_tensors");
+        assert_eq!(format.rank_key.as_deref(), Some("rank"));
+
+        let diff_b = format
+            .rules
+            .iter()
+            .position(|rule| rule.suffix == ".diff_b" && rule.role == AdapterRole::Diff)
+            .expect(".diff_b rule");
+        let diff = format
+            .rules
+            .iter()
+            .position(|rule| rule.suffix == ".diff" && rule.role == AdapterRole::Diff)
+            .expect(".diff rule");
+        assert!(diff_b < diff, ".diff_b must match before .diff");
     }
 }

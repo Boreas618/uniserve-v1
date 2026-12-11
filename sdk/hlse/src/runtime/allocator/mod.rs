@@ -45,6 +45,9 @@
 //! for no later call is given that fuel again. A `migrate`'s count of the arenas it does not name
 //! is fuel for its ranking alone, which leaves each to be counted in the next call that names it.
 
+pub mod arena;
+pub mod slab;
+
 use serde::{Deserialize, Serialize};
 
 use crate::base;

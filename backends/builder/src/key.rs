@@ -6,6 +6,7 @@
 //! for the same call, so one host's module is another's cache hit, and a change of any input is
 //! another key: a cache never serves a module built from other inputs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use hlse::compute::{Source, Value};
@@ -71,6 +72,8 @@ pub struct Build {
     pub target: String,
     /// The device's model as its driver names it, such as `NVIDIA GB200`.
     pub device: String,
+    /// Allowlisted compile-relevant host environment variables captured in the cache key.
+    pub env: BTreeMap<String, String>,
 }
 
 impl Build {
@@ -84,7 +87,15 @@ impl Build {
             toolchains: Toolchains::uniform(toolchain),
             target: target.into(),
             device: device.into(),
+            env: crate::child::compile_env_inputs(),
         }
+    }
+
+    /// Overrides the captured allowlisted compile environment variables hashed into [`Key`].
+    #[must_use]
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
     }
 }
 
@@ -101,6 +112,8 @@ struct Inputs<'a, S: AsRef<str>> {
     toolchain: &'a str,
     target: &'a str,
     device: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: &'a BTreeMap<String, String>,
 }
 
 impl Key {
@@ -199,6 +212,7 @@ impl Key {
             toolchain: build.toolchains.for_kind(kind),
             target: &build.target,
             device: &build.device,
+            env: &build.env,
         };
         // Serializing plain strings, finite numbers and arrays cannot fail.
         #[expect(
@@ -291,7 +305,7 @@ mod tests {
     };
 
     fn build() -> Build {
-        Build::new("t", "sm_100a", "NVIDIA GB200")
+        Build::new("t", "sm_100a", "NVIDIA GB200").with_env(BTreeMap::new())
     }
 
     #[test]
@@ -433,6 +447,7 @@ mod tests {
             },
             target: "sm_100a".to_owned(),
             device: "NVIDIA GB200".to_owned(),
+            env: BTreeMap::new(),
         };
         let second = Build {
             toolchains: Toolchains {
@@ -443,6 +458,7 @@ mod tests {
             },
             target: "sm_100a".to_owned(),
             device: "NVIDIA GB200".to_owned(),
+            env: BTreeMap::new(),
         };
 
         assert_eq!(
@@ -522,5 +538,24 @@ mod tests {
             cuda_key.as_str(),
             "d1b2cdfe3a84bb7495b8fd28bf9ffea515a2863a8aec59995fbbcc1eff2e3f9d"
         );
+    }
+
+    #[test]
+    fn allowlisted_compile_env_values_enter_cache_key() {
+        let base = Key::new(&SOURCE, &[], &build()).unwrap();
+        let with_tz_utc = Key::new(
+            &SOURCE,
+            &[],
+            &build().with_env(BTreeMap::from([("TZ".to_owned(), "UTC".to_owned())])),
+        )
+        .unwrap();
+        let with_tz_pst = Key::new(
+            &SOURCE,
+            &[],
+            &build().with_env(BTreeMap::from([("TZ".to_owned(), "PST8PDT".to_owned())])),
+        )
+        .unwrap();
+        assert_ne!(base, with_tz_utc);
+        assert_ne!(with_tz_utc, with_tz_pst);
     }
 }

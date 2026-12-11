@@ -70,8 +70,7 @@ importlib.import_module(request["module"]).compile(request)
 fn tree(root: &Path) -> PathBuf {
     let tree = root.join("tree");
     let project = tree.join("backends/builder/python");
-    let bin = project.join(".venv/bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
 
     let lock = b"stand-in lock\n";
     std::fs::write(project.join("uv.lock"), lock).unwrap();
@@ -79,7 +78,10 @@ fn tree(root: &Path) -> PathBuf {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    std::fs::write(project.join(".venv/hlse-complete-lock"), digest).unwrap();
+    let venv = builder::venv_dir(&project, &digest);
+    let bin = venv.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(venv.join("hlse-complete-lock"), digest).unwrap();
 
     let executable = |path: PathBuf, text: &str| {
         use std::os::unix::fs::PermissionsExt as _;

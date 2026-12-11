@@ -29,6 +29,7 @@ num-integer.workspace = true
 # to 8 bits (`read::decode_rgb`).
 png.workspace = true
 proto.workspace = true
+rayon.workspace = true
 serde.workspace = true
 service.workspace = true
 thiserror.workspace = true

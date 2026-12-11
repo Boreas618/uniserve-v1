@@ -10,6 +10,7 @@ mod norm;
 mod rotary;
 
 pub(crate) use collective::{Buffer, multicast_capable, reserve_ar_grn_bt_buffer};
+pub use collective::{CollectiveTactic, register_collective};
 pub(crate) use element::{
     BuiltinActAndMul, ROW_GATHER_CUDA_SOURCE, batched_row_gather_kernel, elem_gather_kernel,
 };

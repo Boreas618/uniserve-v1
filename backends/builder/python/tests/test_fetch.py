@@ -308,3 +308,55 @@ def test_filtered_header_rejects_missing_markers():
         trtllm.filtered_header(
             "static constexpr size_t tllmGenBatchedGemmListLen = 0;\n", []
         )
+
+
+def test_place_uses_digest_named_part_file_and_resumes_across_restarts(
+    tmp_path,
+):
+    """Interrupted downloads keep ``.<digest>.part`` for restart resume."""
+    body = b"abcdefghij" * 20_000
+    digest = hashlib.sha256(body).hexdigest()
+    target = tmp_path / "lib" / "blob.bin"
+    part = target.parent / f".{digest}.part"
+
+    # First attempt writes the first half and aborts (simulating process kill).
+    half = len(body) // 2
+
+    def interrupted_write(staged):
+        assert staged == part
+        staged.write_bytes(body[:half])
+        raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        fetch._place(target, interrupted_write, digest, "test-url")
+
+    assert part.is_file()
+    assert part.read_bytes() == body[:half]
+    assert not target.exists()
+
+    # Second attempt resumes from the digest-named partial file and cleans up.
+    seen_offset = []
+
+    def resumed_write(staged):
+        assert staged == part
+        seen_offset.append(staged.stat().st_size)
+        with staged.open("ab") as stream:
+            stream.write(body[half:])
+
+    fetch._place(target, resumed_write, digest, "test-url")
+    assert seen_offset == [half]
+    assert target.read_bytes() == body
+    assert not part.exists()
+
+    # Digest mismatch removes the corrupt partial file.
+    bad_target = tmp_path / "lib" / "bad.bin"
+    bad_part = bad_target.parent / f".{digest}.part"
+    with pytest.raises(fetch.FetchError, match="has sha256"):
+        fetch._place(
+            bad_target,
+            lambda staged: staged.write_bytes(b"corrupt"),
+            digest,
+            "bad-url",
+        )
+    assert not bad_part.exists()
+    assert not bad_target.exists()

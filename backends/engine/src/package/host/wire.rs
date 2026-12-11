@@ -279,7 +279,14 @@ impl ObjectWire {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 match &self.target {
                     Target::Runtime(r) => reply(lock(r).files.read(name)),
-                    Target::Meta(m) => reply(lock(m).files.read(name)),
+                    Target::Meta(m) => {
+                        let meta = lock(m);
+                        let res = meta.files.read_path(name).map(|(path, bytes)| {
+                            meta.checkpoint.record_file_read(path);
+                            bytes
+                        });
+                        reply(res)
+                    }
                 }
             }
             <dyn Checkpoint>::HOLDS => {

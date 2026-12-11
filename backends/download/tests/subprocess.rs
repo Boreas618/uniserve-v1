@@ -40,28 +40,23 @@ fn one_helper_serves_every_lookup_of_its_client_and_closes_cleanly() {
 
     let local = tempfile::tempdir().unwrap();
     let resolved_local = client
-        .resolve(
-            &local.path().display().to_string(),
-            None,
-            Lookup::Fetched,
-            None,
-        )
+        .resolve(&local.path().display().to_string(), Lookup::Fetched, None)
         .expect("resolve local")
         .expect("local directory found");
     assert_eq!(resolved_local.directory, local.path());
 
     let cached = client
-        .resolve("Org/Model/weights", None, Lookup::Cached, None)
+        .resolve("Org/Model/weights", Lookup::Cached, None)
         .expect("cache-only hub resolve")
         .expect("cached snapshot exists");
     assert_eq!(cached.directory, snapshot_dir);
 
     let missing = client
-        .resolve("Org/Missing", None, Lookup::Cached, None)
+        .resolve("Org/Missing", Lookup::Cached, None)
         .expect("cache-only miss");
     assert!(missing.is_none());
 
-    let unpinned = client.resolve("Org/Model", None, Lookup::Pinned, None);
+    let unpinned = client.resolve("Org/Model", Lookup::Pinned, None);
     assert!(unpinned.is_err(), "{unpinned:?}");
 
     // The same helper served every call, and closes cleanly.

@@ -2,15 +2,15 @@
 //! ([`PackDenseTiles`]), hyper-connection stream-gate tiles ([`PackStreamGates`]), and NVFP4
 //! routed-expert tiles and scales ([`PackExperts`]).
 
-use hlse::kernel::Kernel;
-use hlse::tensor::{DType, Tensor};
-use hlse::{Error, Result};
-use layers::ops::{
+use crate::fused::ops::{
     PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
 };
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
-use crate::expect_contiguous;
+use super::super::expect_contiguous;
 
 use super::{EXPERTS, Field, Launch, Stage, expert_segments, module_of, shape_of};
 
@@ -197,11 +197,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
+    use crate::fused::ops::SparseShape;
     use hlse::abi::{self, Argument};
     use hlse::base::test_objects::{self, Dispatcher};
     use hlse::interface::{Interface, output};
     use hlse::objects::{Device, Module, Tensor as TensorApi};
-    use layers::ops::SparseShape;
 
     use super::*;
 

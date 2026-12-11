@@ -19,6 +19,8 @@
 //! operator. [`GatedDeltaMoePack`] writes, once at a model's open, the rank's packed weights from
 //! its checkpoint shards; their layout is the kernel package's, and the step reads them whole.
 
+use layers::operator;
+
 /// A rank's share of the layer, the shape the operators' modules are compiled for: the ranks of
 /// the tensor axis its products are split over and its two all-reduces meet, and the key heads,
 /// value heads (of 128 each) and intermediate columns of every routed expert, and of the shared

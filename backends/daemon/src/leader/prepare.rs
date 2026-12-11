@@ -80,7 +80,7 @@ fn resolve_through_helper(
     cancel: Option<&Cancellation>,
 ) -> anyhow::Result<Option<Resolved>> {
     let resolved = client
-        .resolve(locator, None, lookup, cancel.map(|cancel| cancel.as_fd()))
+        .resolve(locator, lookup, cancel.map(|cancel| cancel.as_fd()))
         .with_context(|| format!("resolving checkpoint `{locator}`"))?;
     Ok(resolved.map(|checkpoint| Resolved {
         directory: checkpoint.directory,
@@ -831,6 +831,7 @@ mod tests {
             offline: true,
             timeout: Duration::from_secs(10),
             listing_timeout: Duration::from_secs(10),
+            retry: ::download::RetryConfig::default(),
         };
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()

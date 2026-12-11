@@ -51,7 +51,6 @@ members = [
     "packages/builtins",
     "packages/kernels/builtin-kernels",
     "packages/kernels/accept",
-    "packages/kernels/fused-layers",
     "packages/models/deepseek-v41",
     "packages/models/minimax-h3",
     "packages/models/ergo",
@@ -129,7 +128,6 @@ allocators = { path = "packages/allocators" }
 chat = { path = "packages/chat" }
 accept = { path = "packages/kernels/accept" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
-fused-layers = { path = "packages/kernels/fused-layers" }
 qwen3 = { path = "packages/models/qwen3" }
 qwen36 = { path = "packages/models/qwen36" }
 qwen4-exp = { path = "packages/models/qwen4-exp" }
@@ -351,7 +349,6 @@ plugin = [
     "controllers",
     "accept",
     "builtin-kernels",
-    "fused-layers",
     "deepseek-v41",
     "ergo",
     "minimax-h3",

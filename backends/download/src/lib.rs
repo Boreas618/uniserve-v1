@@ -11,7 +11,7 @@ pub mod media;
 pub mod protocol;
 
 pub use error::{Error, Result};
-pub use hub::{Hub, HubAsset, HubSettings, Snapshot};
+pub use hub::{Hub, HubAsset, HubSettings, RetryConfig, Snapshot};
 pub use protocol::Service;
 
 /// Monotonic byte/stage progress counter shared between an in-flight download or media fetch and
