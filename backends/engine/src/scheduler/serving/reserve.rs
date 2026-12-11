@@ -720,7 +720,7 @@ impl Scheduler {
             if self.arena(reg) != rw {
                 continue;
             }
-            let count = self.effective_unheld_named_count(index, ctx) as u64;
+            let count = self.evictable_unheld_named_count(index, ctx) as u64;
             if count == 0 {
                 continue;
             }
@@ -744,7 +744,7 @@ impl Scheduler {
         let ro_part = self.part(ro).max(1);
         let has_free_seg = ro_size.saturating_sub(ro_held) >= ro_part;
         let has_unheld =
-            (0..self.arenas.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
+            (0..self.arenas.contexts.len()).any(|ctx| self.has_evictable_unheld_named(index, ctx));
         has_free_seg || has_unheld
     }
 
@@ -861,7 +861,7 @@ impl Scheduler {
     fn immutable_has_reclaimable(&self, index: usize, ro: u32, returning: &Places) -> bool {
         let ro_returning = returning.bytes().get(&ro).copied().unwrap_or(0) > 0;
         let ro_unheld =
-            (0..self.arenas.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
+            (0..self.arenas.contexts.len()).any(|ctx| self.has_evictable_unheld_named(index, ctx));
         ro_returning || ro_unheld
     }
 
@@ -1011,14 +1011,15 @@ impl Scheduler {
     }
 
     /// O(1)-fast-path count of named unheld shared blocks belonging to layout class `class` on
-    /// group `index`, excluding blocks still held in-place by migrated continuations.
+    /// group `index`, excluding blocks held in-place by migrated continuations or protected as
+    /// resident prefixes of active host-tier loads.
     pub(super) fn unheld_named_for_class(&self, index: usize, class: u8) -> usize {
         self.arenas
             .contexts
             .iter()
             .enumerate()
             .filter(|&(_, &c)| c == class)
-            .map(|(ctx, _)| self.effective_unheld_named_count(index, ctx))
+            .map(|(ctx, _)| self.evictable_unheld_named_count(index, ctx))
             .sum()
     }
 
@@ -1155,9 +1156,14 @@ impl Scheduler {
         let adopted_holders = &self.handoff.adopted_holders;
         let eviction_demotes = &self.tier.eviction_demotes;
         let storing = &self.tier.storing;
+        let loading = &self.tier.loading;
         let holders = |key: &Key| adopted_holders.effective_holder_count(contexts, index, key);
-        let skip_demoting = |key: &Key| {
-            eviction_demotes.contains(key) || storing.get(key).is_some_and(|store| store.demotes())
+        let skip_protected = |key: &Key| {
+            eviction_demotes.contains(key)
+                || storing.get(key).is_some_and(|store| store.demotes())
+                || loading
+                    .iter()
+                    .any(|l| !l.yielding && l.group == index && l.protected_keys.contains(key))
         };
 
         let mut candidates: Vec<Candidate> = Vec::new();
@@ -1189,7 +1195,7 @@ impl Scheduler {
                 class.class,
                 limit,
                 holders,
-                skip_demoting,
+                skip_protected,
             ) {
                 let shared_prefix = self
                     .blocks

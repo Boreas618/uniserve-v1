@@ -8053,3 +8053,54 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
         "waiting fresh request 4 must be admitted once all handoff imports land"
     );
 }
+
+/// `Scheduler::next_deadline` must include the earliest `passed_over` starvation deadline whenever
+/// `starvation_timeout` is configured (so starvation takeover wakes promptly even when
+/// `report_period` is much longer than `starvation_timeout`), and must emit `None` from
+/// `starvation_due()` when `starvation_timeout` is unset or no request is passed over.
+#[test]
+fn next_deadline_tracks_starvation_timeout_of_passed_over_requests() {
+    let (mut sched, _pool, _out_rx) = make_dual_scheduler(16, 16);
+    sched.policy.config.report_period = Some(std::time::Duration::from_secs(60));
+    sched.policy.config.starvation_timeout = None;
+    assert_eq!(sched.starvation_due(), None);
+
+    let now = sched.clock.now();
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(1), now);
+    assert_eq!(
+        sched.starvation_due(),
+        None,
+        "unset starvation_timeout must not schedule a starvation wakeup"
+    );
+
+    let bound = std::time::Duration::from_millis(250);
+    sched.policy.config.starvation_timeout = Some(bound);
+    let later = now + std::time::Duration::from_millis(50);
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(2), later);
+    let expected = now + bound + std::time::Duration::from_nanos(1);
+    assert_eq!(sched.starvation_due(), Some(expected));
+
+    let before = std::time::Instant::now();
+    let deadline = sched
+        .next_deadline()
+        .expect("next_deadline must include starvation_due");
+    let remaining = deadline.saturating_duration_since(before);
+    assert!(
+        remaining <= std::time::Duration::from_secs(2),
+        "next_deadline must wake near 250ms starvation_timeout instead of 60s report_period \
+         (remaining={remaining:?})"
+    );
+
+    sched.requests.passed_over.clear();
+    assert_eq!(
+        sched.starvation_due(),
+        None,
+        "clearing passed_over must immediately clear starvation_due"
+    );
+}

@@ -132,7 +132,7 @@ impl Scheduler {
             if at != arena {
                 continue;
             }
-            let unheld = self.effective_unheld_named_count(index, context) as u64;
+            let unheld = self.evictable_unheld_named_count(index, context) as u64;
             room = room.saturating_add(unheld.saturating_mul(bytes));
             fixed = fixed.saturating_add(pages.saturating_mul(bytes));
             if let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) {
@@ -243,7 +243,7 @@ impl Scheduler {
                 if per_block == 0 {
                     continue;
                 }
-                let unheld = self.effective_unheld_named_count(index, context) as u64;
+                let unheld = self.evictable_unheld_named_count(index, context) as u64;
                 avail = avail.saturating_add(unheld.saturating_mul(per_block));
                 fixed_slots = fixed_slots.saturating_add(fixed_blocks.saturating_mul(per_block));
             }
@@ -558,7 +558,7 @@ impl Scheduler {
             .iter()
             .enumerate()
             .filter_map(|(ctx, &class)| {
-                let count = self.effective_unheld_named_count(index, ctx) as u64;
+                let count = self.evictable_unheld_named_count(index, ctx) as u64;
                 let bytes = self.class_block_bytes(class);
                 (bytes > 0).then_some(count.saturating_mul(bytes))
             })
@@ -813,6 +813,7 @@ impl Scheduler {
             let adopted_holders = &self.handoff.adopted_holders;
             let eviction_demotes = &self.tier.eviction_demotes;
             let storing = &self.tier.storing;
+            let loading = &self.tier.loading;
             let oldest = self.blocks.catalogue.oldest_unheld_skipping(
                 class,
                 window,
@@ -820,6 +821,9 @@ impl Scheduler {
                 |key| {
                     eviction_demotes.contains(key)
                         || storing.get(key).is_some_and(|store| store.demotes())
+                        || loading.iter().any(|l| {
+                            !l.yielding && l.group == index && l.protected_keys.contains(key)
+                        })
                 },
             );
             for (id, released) in oldest {
