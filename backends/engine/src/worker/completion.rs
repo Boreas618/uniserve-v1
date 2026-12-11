@@ -239,16 +239,18 @@ impl Submission {
                     _ => None,
                 };
                 if let Some(status) = short_circuit {
-                    if let Some((_, callback)) = lock(&slot).take() {
+                    let taken = lock(&slot).take();
+                    if let Some((_, callback)) = taken {
                         callback(status);
                     }
                     return;
                 }
-                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                    && let Some((submission, callback)) = lock(&slot).take()
-                {
-                    let status = submission.status().unwrap_or(Status::Cancelled);
-                    callback(status);
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let taken = lock(&slot).take();
+                    if let Some((submission, callback)) = taken {
+                        let status = submission.status().unwrap_or(Status::Cancelled);
+                        callback(status);
+                    }
                 }
             });
             if let Some(immediate) = state.completion.subscribe(waker) {
@@ -433,15 +435,17 @@ impl ColdAck {
                     Some(Status::Success(ColdInstallAck::Installed))
                 );
                 if !installed {
-                    if let Some((_, callback)) = lock(&slot).take() {
+                    let taken = lock(&slot).take();
+                    if let Some((_, callback)) = taken {
                         callback(ColdInstallAck::Dropped);
                     }
                     return;
                 }
-                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                    && let Some((ack, callback)) = lock(&slot).take()
-                {
-                    callback(ack.consensus());
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let taken = lock(&slot).take();
+                    if let Some((ack, callback)) = taken {
+                        callback(ack.consensus());
+                    }
                 }
             });
             if let Some(immediate) = state.completion.subscribe(waker) {

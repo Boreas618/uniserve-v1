@@ -41,7 +41,8 @@ use vstd::prelude::*;
 
 use crate::device::{DeviceModel, Mapping};
 use crate::graph_lease::capture::{
-    CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, GenId, RunnerId, WorkerKey,
+    CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdState, GenId, RunnerId,
+    WorkerKey,
 };
 use crate::graph_lease::lifecycle::{
     GraphId, GraphLifecycle, GraphState, LifecycleInput, LifecycleOutput, RangeId, RangeRecord,
@@ -2364,8 +2365,8 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 }
 
 /// **End-to-end capture-lease isolation theorem:** whenever the capture thread still holds any
-/// lease of tracked generation `g` (in `active_work`, `queued_work`, `stash`, or
-/// `default_instances`):
+/// lease of tracked generation `g` (in `active_work`, `active_cold`, `queued_work`, `stash`,
+/// `cold_state[Stashed]`, or `default_instances`):
 ///
 /// 1. `CaptureCoordinator` has not drained `g` (`!cc.spec_is_drained(g)`);
 /// 2. the coupled [`PermissionMap`] holds `ids[g]` in `Mapped` or `Retiring` (`!= Drained`) and
@@ -2389,8 +2390,12 @@ pub proof fn theorem_capture_lease_blocks_region_unmap(
         coupled_capture_pm(cc, gens, pm, ids),
         gens.contains(g),
         cc.active_work == Some(g)
+            || cc.active_cold == Some(g)
             || cc.queued_work@.contains(g)
             || (exists|k: WorkerKey| cc.stash.dom_spec().contains((g, k)))
+            || (exists|k: WorkerKey|
+                cc.cold_state.dom_spec().contains((g, k))
+                    && cc.cold_state.map_view()[(g, k)] == ColdState::Stashed)
             || (exists|r: RunnerId|
                 cc.default_instances.dom_spec().contains(r)
                     && cc.default_instances.map_view()[r] == g),

@@ -1,7 +1,8 @@
 //! A peer engine process's server side of the peer channel: dispatches incoming jobs from the
 //! scheduler node onto this process's [`Route`] and executes data-plane operations in order.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,7 +17,9 @@ use super::messages::{
 };
 use super::peers::Liveness;
 use super::route::Route;
-use crate::worker::completion::{ColdInstallAck, Status, Submission};
+use crate::batch::BatchOutput;
+use crate::worker::capture::Key;
+use crate::worker::completion::{ColdInstallAck, ColdInstallAction, Fault, Status, Submission};
 use crate::worker::{Error, Result};
 
 /// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or a structured
@@ -355,6 +358,55 @@ fn respond(
         .map_err(|error| Error::transport_source(name, error))
 }
 
+type InstallOutcome = Status<(BatchOutput, Vec<Request>), Fault>;
+
+/// Converts a settled non-watermarked submission status into its peer wire response.
+fn status_to_response(status: InstallOutcome) -> MainProcessResponse {
+    match status {
+        Status::Success((output, requests)) => MainProcessResponse::result(output, &requests, 0),
+        Status::Failed(error) => {
+            let finished = error
+                .downcast_ref::<Error>()
+                .map_or(&[][..], Error::finished);
+            MainProcessResponse::failed(error.to_string(), finished, 0)
+        }
+        Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
+    }
+}
+
+/// Merges a single worker's `InstallCold` completion status into a host-wide outcome with
+/// `Failed > Cancelled > Success` precedence (matching [`Submission::joined`]).
+fn merge_install_status(slot: &Mutex<Option<InstallOutcome>>, status: InstallOutcome) {
+    let mut guard = lock(slot);
+    match (&*guard, &status) {
+        (Some(Status::Failed(_)), _) => {}
+        (_, Status::Failed(_)) => *guard = Some(status),
+        (Some(Status::Cancelled), _) => {}
+        (_, Status::Cancelled) => *guard = Some(status),
+        (None, Status::Success(_)) => *guard = Some(status),
+        (Some(Status::Success(_)), Status::Success(_)) => {}
+    }
+}
+
+/// Per-`(group, generation, key)` host-local causal barrier during non-permanent
+/// `InstallCold(Discard { permanent: false })` on a multi-rank peer process.
+///
+/// Tracks which local worker indices on this peer have completed `Discard`. Any round-(N+1)
+/// `ColdAdmitted` emitted by a fast worker AFTER its own `Discard` completes, while a slower
+/// sibling worker on this host is still running `Discard`, sets `deferred_admit = true` and is
+/// emitted strictly AFTER this host's merged `InstallCold(Discard)` reply leaves the FIFO
+/// `responses` channel so the scheduler never misclassifies it as a stale round-N frame.
+#[derive(Default)]
+struct PeerDiscardGate {
+    discard_done: BTreeSet<usize>,
+    deferred_admit: bool,
+}
+
+#[derive(Default)]
+struct PeerColdOrder {
+    discarding: BTreeMap<(GroupId, u64, Key), PeerDiscardGate>,
+}
+
 /// Attaches a non-blocking, event-driven responder callback to `submission` (which carries no
 /// group watermark) so it replies directly over `responses` + `wake` when every rank settles
 /// without holding `Arc<Route>` or blocking any responder thread.
@@ -365,18 +417,7 @@ fn respond_event_driven(
     wake: service::Wake,
 ) {
     submission.on_complete(move |status| {
-        let response = match status {
-            Status::Success((output, requests)) => {
-                MainProcessResponse::result(output, &requests, 0)
-            }
-            Status::Failed(error) => {
-                let finished = error
-                    .downcast_ref::<Error>()
-                    .map_or(&[][..], Error::finished);
-                MainProcessResponse::failed(error.to_string(), finished, 0)
-            }
-            Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
-        };
+        let response = status_to_response(status);
         if responses.send(FromPeer { id, response }).is_ok() {
             wake.wake();
         }
@@ -411,6 +452,7 @@ fn upstream_link(
         responses,
         wake,
     } = lanes;
+    let peer_cold = Arc::new(Mutex::new(PeerColdOrder::default()));
     let failure = loop {
         if closing.load(Ordering::Acquire) {
             hooks.disconnect("the peer closed its link to the scheduler node".to_owned());
@@ -546,27 +588,45 @@ fn upstream_link(
                 MainProcessRequest::Commit { generation } => (None, route.commit(generation)),
                 MainProcessRequest::Rollback { generation } => (None, route.rollback(generation)),
                 MainProcessRequest::StageColdInstall { group } => {
-                    let responses = responses.clone();
-                    let wake = wake.clone();
-                    let relay: crate::worker::capture::ColdNotify =
-                        Arc::new(move |generation: u64, key: crate::worker::capture::Key| {
-                            let response = MainProcessResponse::ColdAdmitted {
-                                group,
-                                generation,
-                                key,
-                            };
-                            if responses.send(FromPeer { id: 0, response }).is_ok() {
-                                wake.wake();
-                            }
-                        });
-                    let response = match route.set_staged_cold_install(group, true, Some(relay)) {
-                        Ok(()) => MainProcessResponse::result(
-                            crate::batch::BatchOutput::default(),
-                            &[],
-                            0,
-                        ),
-                        Err(error) => MainProcessResponse::failed(error.to_string(), &[], 0),
-                    };
+                    let response =
+                        match route.set_staged_cold_install_indexed(group, true, |worker_index| {
+                            let responses = responses.clone();
+                            let wake = wake.clone();
+                            let peer_cold = Arc::clone(&peer_cold);
+                            Some(Arc::new(
+                                move |generation: u64, key: crate::worker::capture::Key| {
+                                    let mut order = lock(&peer_cold);
+                                    if let Some(gate) =
+                                        order.discarding.get_mut(&(group, generation, key.clone()))
+                                        && gate.discard_done.contains(&worker_index)
+                                    {
+                                        // Worker already finished `Discard` and admitted round
+                                        // (N+1) before sibling workers on this host settled: defer
+                                        // until right after the merged `InstallCold` reply so FIFO
+                                        // ordering on the peer link is strictly preserved.
+                                        gate.deferred_admit = true;
+                                        return;
+                                    }
+                                    let response = MainProcessResponse::ColdAdmitted {
+                                        group,
+                                        generation,
+                                        key,
+                                    };
+                                    let sent = responses.send(FromPeer { id: 0, response }).is_ok();
+                                    drop(order);
+                                    if sent {
+                                        wake.wake();
+                                    }
+                                },
+                            ))
+                        }) {
+                            Ok(()) => MainProcessResponse::result(
+                                crate::batch::BatchOutput::default(),
+                                &[],
+                                0,
+                            ),
+                            Err(error) => MainProcessResponse::failed(error.to_string(), &[], 0),
+                        };
                     if let Err(error) = channel.send(&FromPeer { id, response }) {
                         failed = Some(format!("responding to the scheduler node: {error}"));
                         break;
@@ -626,13 +686,116 @@ fn upstream_link(
                     generation,
                     key,
                     action,
-                } => match route.install_cold(group, generation, key, action) {
-                    Ok(submission) => {
-                        respond_event_driven(id, submission, responses.clone(), wake.clone());
-                        continue;
+                } => {
+                    if matches!(action, ColdInstallAction::Discard { permanent: false }) {
+                        let item = (group, generation, key.clone());
+                        lock(&peer_cold)
+                            .discarding
+                            .insert(item.clone(), PeerDiscardGate::default());
+                        let remaining = Arc::new(AtomicUsize::new(1));
+                        let send_reply = Arc::new(AtomicBool::new(true));
+                        let outcome: Arc<Mutex<Option<InstallOutcome>>> =
+                            Arc::new(Mutex::new(None));
+                        let finish_peer_discard = {
+                            let peer_cold = Arc::clone(&peer_cold);
+                            let send_reply = Arc::clone(&send_reply);
+                            let outcome = Arc::clone(&outcome);
+                            let responses = responses.clone();
+                            let wake = wake.clone();
+                            let item = item.clone();
+                            Arc::new(move || {
+                                let final_status = lock(&outcome).take().unwrap_or_else(|| {
+                                    Status::Success((BatchOutput::default(), Vec::new()))
+                                });
+                                let reply = status_to_response(final_status);
+                                let mut order = lock(&peer_cold);
+                                let deferred = order
+                                    .discarding
+                                    .remove(&item)
+                                    .is_some_and(|gate| gate.deferred_admit);
+                                let mut woke = false;
+                                if send_reply.load(Ordering::Acquire) {
+                                    woke |= responses
+                                        .send(FromPeer {
+                                            id,
+                                            response: reply,
+                                        })
+                                        .is_ok();
+                                }
+                                if deferred {
+                                    let (group, generation, key) = item.clone();
+                                    woke |= responses
+                                        .send(FromPeer {
+                                            id: 0,
+                                            response: MainProcessResponse::ColdAdmitted {
+                                                group,
+                                                generation,
+                                                key,
+                                            },
+                                        })
+                                        .is_ok();
+                                }
+                                drop(order);
+                                if woke {
+                                    wake.wake();
+                                }
+                            })
+                        };
+                        match route.install_cold_with(
+                            group,
+                            generation,
+                            key,
+                            action,
+                            |worker_index, part| {
+                                remaining.fetch_add(1, Ordering::AcqRel);
+                                let peer_cold = Arc::clone(&peer_cold);
+                                let outcome = Arc::clone(&outcome);
+                                let remaining = Arc::clone(&remaining);
+                                let finish = Arc::clone(&finish_peer_discard);
+                                let item = item.clone();
+                                part.on_complete(move |status| {
+                                    {
+                                        let mut order = lock(&peer_cold);
+                                        if let Some(gate) = order.discarding.get_mut(&item) {
+                                            gate.discard_done.insert(worker_index);
+                                        }
+                                    }
+                                    merge_install_status(&outcome, status);
+                                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        finish();
+                                    }
+                                });
+                            },
+                        ) {
+                            Ok(()) => {
+                                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    finish_peer_discard();
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                send_reply.store(false, Ordering::Release);
+                                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    finish_peer_discard();
+                                }
+                                (Some(group), Err(error))
+                            }
+                        }
+                    } else {
+                        match route.install_cold(group, generation, key, action) {
+                            Ok(submission) => {
+                                respond_event_driven(
+                                    id,
+                                    submission,
+                                    responses.clone(),
+                                    wake.clone(),
+                                );
+                                continue;
+                            }
+                            Err(error) => (None, Err(error)),
+                        }
                     }
-                    Err(error) => (None, Err(error)),
-                },
+                }
                 MainProcessRequest::Data { operation } => {
                     if operations.send((id, operation)).is_err() {
                         failed = Some("the peer's operations thread ended".into());

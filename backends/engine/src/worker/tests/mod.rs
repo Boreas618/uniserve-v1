@@ -4076,4 +4076,345 @@ fn multi_node_transient_oom_discards_without_tombstone_and_recovers_on_next_batc
     peer_thread.join().unwrap();
 }
 
+/// Regression for local multi-rank `ColdRoundPhase::Discarding` Race A (`route.rs`):
+/// submitting a new cold-bucket batch immediately behind `InstallCold(Discard { permanent: false })`
+/// across two local workers must never lose round-2 `ColdAdmitted` notifications or leave an
+/// orphaned `CUgraphExec` in `cold_handles`.
+#[test]
+fn local_two_rank_discard_and_immediate_batch_requeue_activates_both_ranks() {
+    use crate::executor::route::Route;
+
+    for round in 0..8_u64 {
+        let log = Log::default();
+        let kernels = serving();
+        let (runner_a, (a_entered, a_release)) = cold_runner("rank-a", &kernels, &log);
+        let (runner_b, (b_entered, b_release)) = cold_runner("rank-b", &kernels, &log);
+
+        let wm = Watermark::new(GROUP, 2, Vec::new());
+        let worker_a = Arc::new(spawn(
+            vec![Box::new(runner_a)],
+            &kernels,
+            &wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let worker_b = Arc::new(spawn(
+            vec![Box::new(runner_b)],
+            &kernels,
+            &wm,
+            1,
+            &[DEVICE, HOST],
+        ));
+        let route = Route::new(
+            vec![wm],
+            vec![Arc::clone(&worker_a), Arc::clone(&worker_b)],
+            Vec::new(),
+        )
+        .unwrap();
+        let cold = Bucket::decode(8, true);
+
+        // Batch 1 triggers round-1 capture on both local ranks (avoid `REFUSED == 13`).
+        let base_id = 100 + round * 100;
+        output_of(&route.submit(batch(base_id, "decode", 6)).unwrap());
+        assert_eq!(a_entered.recv_timeout(LONG).unwrap(), cold);
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), cold);
+
+        // `rank-a` succeeds (`Stashed`), `rank-b` hits transient OOM twice (`TransientRetry`),
+        // triggering `dispatch_install(Discard { permanent: false })`. Immediately flood Batch 2
+        // without calling `wait_cold_settled()` to hit the `group.next` unlock boundary directly.
+        a_release.send(Ok(())).unwrap();
+        b_release
+            .send(Err(Error::Resource("CUDA_ERROR_OUT_OF_MEMORY attempt 1")))
+            .unwrap();
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), cold);
+        b_release
+            .send(Err(Error::Resource("CUDA_ERROR_OUT_OF_MEMORY attempt 2")))
+            .unwrap();
+
+        // Keep submitting cold-bucket batches until `rank-a` (which was `Stashed` and can only
+        // re-admit strictly after executing `Discard`) enters round-2 capture. Release any `rank-b`
+        // capture entering `cold_gate` along the way so a pre-`Discard` batch that raced ahead of
+        // `dispatch_install(Discard)` never stalls `rank-b`'s capture thread on the gate.
+        let mut next_id = base_id + 1;
+        loop {
+            output_of(&route.submit(batch(next_id, "decode", 6)).unwrap());
+            next_id += 1;
+            while b_entered.try_recv().is_ok() {
+                b_release.send(Ok(())).unwrap();
+            }
+            if let Ok(bucket) = a_entered.try_recv() {
+                assert_eq!(bucket, cold);
+                break;
+            }
+            if let Ok(bucket) = a_entered.recv_timeout(Duration::from_millis(5)) {
+                assert_eq!(bucket, cold);
+                break;
+            }
+            assert!(
+                next_id < base_id + 64,
+                "round {round}: rank-a never re-admitted round-2 capture after Discard"
+            );
+        }
+
+        a_release.send(Ok(())).unwrap();
+        let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let settled_bg = Arc::clone(&settled);
+        let b_drainer = std::thread::spawn(move || {
+            while !settled_bg.load(Ordering::Acquire) {
+                if b_entered.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    let _ = b_release.send(Ok(()));
+                }
+            }
+        });
+        route.wait_cold_settled();
+        settled.store(true, Ordering::Release);
+        b_drainer.join().unwrap();
+
+        // Verification batch must replay the activated graph on BOTH ranks (no orphaned stash).
+        let verify_id = next_id;
+        output_of(&route.submit(batch(verify_id, "decode", 6)).unwrap());
+        let recorded = entries(&log);
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == &format!("rank-a: execute {verify_id} at generation 1 (graph)"))
+                && recorded
+                    .iter()
+                    .any(|e| e == &format!("rank-b: execute {verify_id} at generation 1 (graph)")),
+            "round {round}: both local ranks must activate graph after concurrent Discard + \
+             re-admit (no orphaned cold_handles): {recorded:?}"
+        );
+
+        drop(route);
+        worker_a.close_queue();
+        worker_b.close_queue();
+        drop(worker_a);
+        drop(worker_b);
+    }
+}
+
+/// Regression for remote multi-rank peer `ColdRoundPhase::Discarding` Race B (`upstream.rs` +
+/// `route.rs`): on a remote peer host owning multiple local workers with asymmetric warmup, when a
+/// fast cold worker completes `InstallCold(Discard { permanent: false })`, runs the next batch, and
+/// emits a round-2 `ColdAdmitted` while a slower warm sibling worker on the same host has not yet
+/// completed `Discard`, the peer MUST defer that round-2 `ColdAdmitted` strictly AFTER its merged
+/// `InstallCold(Discard)` reply on the wire so the scheduler never drops it or orphans the stash.
+#[test]
+fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard_reply() {
+    use crate::executor::messages::{FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
+    use crate::executor::peers::{Liveness, accept, register};
+    use crate::executor::route::Route;
+    use crate::executor::upstream::Upstream;
+
+    let log = Log::default();
+    let kernels = serving();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    let (fast_runner, (fast_entered, fast_release)) = cold_runner("peer-fast", &kernels, &log);
+    let (warm_held_tx, warm_held_rx) = crossbeam_channel::unbounded::<u64>();
+    let (warm_release_tx, warm_release_rx) = crossbeam_channel::bounded::<()>(0);
+    let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
+
+    let peer_addr = address.clone();
+    let peer_kernels = Arc::clone(&kernels);
+    let peer_log = Arc::clone(&log);
+    let peer_thread = std::thread::spawn(move || {
+        let channel = register(&peer_addr, 1, 44, LONG).unwrap();
+        let mut warm_runner =
+            LoggingRunner::new("peer-warm", "decode", Arc::clone(&peer_kernels), &peer_log);
+        warm_runner.report_cold = true;
+        warm_runner.held = Some((vec![2], warm_held_tx, warm_release_rx));
+
+        let peer_wm = Watermark::new(GROUP, 2, Vec::new());
+        let fast_worker = Arc::new(spawn(
+            vec![Box::new(fast_runner)],
+            &peer_kernels,
+            &peer_wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let warm_worker = Arc::new(spawn(
+            vec![Box::new(warm_runner)],
+            &peer_kernels,
+            &peer_wm,
+            1,
+            &[DEVICE, HOST],
+        ));
+        // Asymmetric warmup: `peer-warm` already has `decode/8` active while `peer-fast` is cold.
+        output_of(
+            &warm_worker
+                .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                .unwrap(),
+        );
+        let peer_route = Route::new(
+            vec![peer_wm],
+            vec![Arc::clone(&fast_worker), Arc::clone(&warm_worker)],
+            Vec::new(),
+        )
+        .unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+        let _ = peer_closed.recv();
+        upstream.close();
+        fast_worker.close_queue();
+        warm_worker.close_queue();
+        drop(fast_worker);
+        drop(warm_worker);
+    });
+
+    let (_, mut channel) = accept(&listener, 1, 44, LONG).unwrap().pop().unwrap();
+    let cold = Bucket::decode(8, true);
+
+    // 1. Enable staged cold install on the multi-rank peer host.
+    channel
+        .deliver(&ToPeer {
+            id: 1,
+            request: MainProcessRequest::StageColdInstall { group: GROUP },
+        })
+        .unwrap();
+    let stage_reply = channel.recv::<FromPeer>(LONG).unwrap().unwrap();
+    assert_eq!(stage_reply.id, 1);
+
+    // 2. Batch 1 hits cold `decode/8`: `peer-fast` admits round 1 and stashes its graph.
+    channel
+        .deliver(&ToPeer {
+            id: 2,
+            request: MainProcessRequest::Submit {
+                sequence: 1,
+                pass: false,
+                coordinated: false,
+                batch: Box::new(batch(1, "decode", 6)),
+            },
+        })
+        .unwrap();
+    assert_eq!(fast_entered.recv_timeout(LONG).unwrap(), cold);
+    let mut saw_round1_admit = false;
+    let mut saw_batch1_reply = false;
+    while !(saw_round1_admit && saw_batch1_reply) {
+        let frame = channel.recv::<FromPeer>(LONG).unwrap().unwrap();
+        match frame {
+            FromPeer {
+                id: 0,
+                response:
+                    MainProcessResponse::ColdAdmitted {
+                        group,
+                        generation,
+                        key,
+                    },
+            } => {
+                assert_eq!(group, GROUP);
+                assert_eq!(generation, 1);
+                assert_eq!(key, (0, cold.clone()));
+                saw_round1_admit = true;
+            }
+            FromPeer { id: 2, .. } => saw_batch1_reply = true,
+            other => panic!("unexpected frame during batch 1: {other:?}"),
+        }
+    }
+    // Finish round-1 capture on `peer-fast` so `peer-fast` transitions to `ColdState::Stashed`.
+    fast_release.send(Ok(())).unwrap();
+    channel
+        .deliver(&ToPeer {
+            id: 3,
+            request: MainProcessRequest::ColdReady {
+                group: GROUP,
+                generation: 1,
+                key: (0, cold.clone()),
+            },
+        })
+        .unwrap();
+    assert_eq!(channel.recv::<FromPeer>(LONG).unwrap().unwrap().id, 3);
+
+    // 3. Submit Batch 2 (`decode/2`) which pauses ONLY `peer-warm` via `held`, while `peer-fast`
+    //    finishes Batch 2 immediately.
+    channel
+        .deliver(&ToPeer {
+            id: 4,
+            request: MainProcessRequest::Submit {
+                sequence: 2,
+                pass: false,
+                coordinated: false,
+                batch: Box::new(batch(2, "decode", 2)),
+            },
+        })
+        .unwrap();
+    assert_eq!(warm_held_rx.recv_timeout(LONG).unwrap(), 2);
+
+    // 4. Send `InstallCold(Discard { permanent: false })` (id = 99) immediately followed by
+    //    Batch 3 (`decode/6`). `peer-fast` executes `Discard` (clearing its `Stashed` state),
+    //    runs Batch 3, and enters round-2 capture (`fast_entered.recv_timeout(LONG)` proves
+    //    `peer-fast` already fired its round-2 `ColdAdmitted` while `peer-warm` is STILL blocked
+    //    in Batch 2 BEFORE its own `Discard`).
+    channel
+        .deliver(&ToPeer {
+            id: 99,
+            request: MainProcessRequest::InstallCold {
+                group: GROUP,
+                generation: 1,
+                key: (0, cold.clone()),
+                action: crate::worker::completion::ColdInstallAction::Discard { permanent: false },
+            },
+        })
+        .unwrap();
+    channel
+        .deliver(&ToPeer {
+            id: 5,
+            request: MainProcessRequest::Submit {
+                sequence: 3,
+                pass: false,
+                coordinated: false,
+                batch: Box::new(batch(3, "decode", 6)),
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        fast_entered.recv_timeout(LONG).unwrap(),
+        cold,
+        "peer-fast must clear its stash on Discard and immediately admit round-2 capture on Batch 3"
+    );
+
+    // 5. Release `peer-warm` from Batch 2 so `peer-warm` runs `Discard` and Batch 3, and verify
+    //    the exact wire ordering: the merged `InstallCold(Discard)` reply (id = 99) MUST arrive
+    //    STRICTLY BEFORE the deferred round-2 `ColdAdmitted` (id = 0)!
+    drop(warm_release_tx);
+    let mut discard_reply_pos = None;
+    let mut round2_admit_pos = None;
+    let mut seq = 0usize;
+    while discard_reply_pos.is_none() || round2_admit_pos.is_none() {
+        let frame = channel.recv::<FromPeer>(LONG).unwrap().unwrap();
+        match frame {
+            FromPeer { id: 99, .. } => discard_reply_pos = Some(seq),
+            FromPeer {
+                id: 0,
+                response:
+                    MainProcessResponse::ColdAdmitted {
+                        group,
+                        generation,
+                        key,
+                    },
+            } => {
+                assert_eq!(group, GROUP);
+                assert_eq!(generation, 1);
+                assert_eq!(key, (0, cold.clone()));
+                round2_admit_pos = Some(seq);
+            }
+            FromPeer { id: 4 | 5, .. } => {}
+            other => panic!("unexpected frame after releasing peer-warm: {other:?}"),
+        }
+        seq += 1;
+    }
+    assert!(
+        discard_reply_pos.unwrap() < round2_admit_pos.unwrap(),
+        "peer MUST defer round-2 ColdAdmitted strictly AFTER merged InstallCold(Discard) reply \
+         (discard_reply_pos={discard_reply_pos:?}, round2_admit_pos={round2_admit_pos:?})"
+    );
+
+    // Cleanly release round-2 capture and shut down peer.
+    fast_release.send(Ok(())).unwrap();
+    let _ = close_peer.send(());
+    drop(channel);
+    peer_thread.join().unwrap();
+}
+
 mod group;
