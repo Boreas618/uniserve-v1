@@ -775,7 +775,7 @@ fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
                 platform: None,
                 pools: Vec::new(),
                 rows: Vec::new(),
-                granularities: Vec::new(),
+                granularities: vec![([0x5A; 16], 2 << 20)],
             },
             &[],
         )
@@ -916,4 +916,116 @@ fn listing_reports_authoritative_claimed_scopes_and_drops_retired_and_unclaimed_
     drop(next_head);
     control.stop();
     let _ = handle.join().unwrap();
+}
+
+/// Regression test (`#2232` P1): `Request::Restore` (`begin_move`) fails explicitly with
+/// `ErrorKind::Unavailable` when the offloaded weight's target GPU has no reported startup
+/// granularity, without entering `ReclaimQueue`.
+#[test]
+fn restore_refuses_gpu_without_startup_granularity() {
+    use ::storage::protocol::ErrorKind;
+    use hlse_core::device_storage::{ProcIdentity, Put, TensorAccess};
+
+    use super::ledger::{Answer, Input};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
+    let mut server = server_on(listener);
+
+    let gpu = [0x6B; 16];
+    let dep = server.store.names.deployment_id("model");
+    let scope_id = server.store.names.scope_id(&Scope {
+        deployment: "model".to_owned(),
+        group: "text".to_owned(),
+        rank: 0,
+    });
+    let gpu_loc = server
+        .store
+        .names
+        .location_id(Location::Device { gpu })
+        .unwrap();
+    let host_loc = server
+        .store
+        .names
+        .location_id(Location::Host { numa_node: None })
+        .unwrap();
+
+    let head_id = 1;
+    let worker_id = 2;
+    let transfer_id = 3;
+    let _ = server.take(Input::HeadConnect {
+        head: head_id,
+        deployment: dep,
+    });
+    let claim_secret = 42_u128;
+    let _ = server.take(Input::Claim {
+        head: head_id,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: claim_secret,
+    });
+    let _ = server.take(Input::LaunchProc {
+        proc_id: worker_id,
+        identity: ProcIdentity {
+            deployment: dep,
+            scope: scope_id,
+            generation: 1,
+        },
+        epoch: 1,
+        token: Some(claim_secret),
+    });
+    let _ = server.take(Input::ConnectProc { proc_id: worker_id });
+
+    // Create and publish a 64-byte GPU weight, then offload it to host so its origin is `gpu_loc`.
+    let Answer::Allocate(alloc) = server.take(Input::Allocate {
+        proc_id: worker_id,
+        location: gpu_loc,
+        bytes: 64,
+        tag: 1,
+    }) else {
+        panic!("expected Allocate token");
+    };
+    let storage = alloc.storage();
+    let _ = server.take(alloc.done(64));
+    let _ = server.take(Input::Put {
+        proc_id: worker_id,
+        tensors: vec![Put {
+            key: Key([0x11; 32]),
+            access: TensorAccess::Shared,
+            storage,
+            offset: 0,
+            len: 64,
+            meta: Vec::new(),
+        }],
+        storages: vec![storage],
+    });
+    let Answer::Moves(mut copies) = server.take(Input::Offload {
+        head: head_id,
+        epoch: 1,
+        host: host_loc,
+        tag: 1,
+    }) else {
+        panic!("expected Offload move");
+    };
+    assert_eq!(copies.len(), 1);
+    let _ = server.take(copies.pop().unwrap().done(64));
+
+    // Transfer Server is connected, but `gpu` has no reported startup granularity.
+    server.transfers.client = Some(transfer_id);
+    let err = server
+        .begin_move((head_id, 99), "model", 1, false)
+        .err()
+        .expect("Restore targeting a GPU without startup granularity must fail explicitly");
+    assert_eq!(err.0, ErrorKind::Unavailable);
+    assert!(
+        err.1.contains("allocation granularity"),
+        "unexpected error message: {}",
+        err.1
+    );
+    assert!(
+        server.reclaim.is_quiescent(),
+        "Restore refused on missing granularity must not enqueue ReclaimQueue waiters"
+    );
 }
