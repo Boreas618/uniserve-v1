@@ -9,7 +9,6 @@
 //! fits in the step budget.
 
 use std::num::NonZeroU32;
-use std::ops::Range;
 
 use hlse::decision::Candidates;
 use hlse::request::Request;
@@ -18,6 +17,7 @@ use hlse::time::Duration;
 
 use crate::checkpoint::checkpoint_state;
 use crate::class::Running;
+use crate::roles::{Role, RoleSplit};
 
 /// Execution phase for a group holding both running decodes and running prompts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,15 +286,15 @@ pub(crate) trait PhasePolicy {
         pending.min(available)
     }
 
-    /// Selects the decode group in `decoders` receiving a decode transferring off a prefill group,
-    /// avoiding groups marked `true` in `prompt_busy` (defaults to `None` when all groups decode).
+    /// Selects the decode group in `roles` receiving a decode transferring off a prefill group,
+    /// avoiding groups marked `true` in `prompt_busy` (defaults to [`RoleSplit::transfer_target`]).
     fn transfer_target(
         &self,
-        _step: &Packing<'_>,
-        _decoders: Range<usize>,
-        _prompt_busy: &[bool],
+        step: &Packing<'_>,
+        roles: RoleSplit,
+        prompt_busy: &[bool],
     ) -> Option<usize> {
-        None
+        roles.transfer_target(step, prompt_busy)
     }
 }
 
@@ -312,7 +312,7 @@ pub(crate) trait PhasePolicy {
 pub(crate) fn schedule_running<'s, P: PhasePolicy>(
     running: Candidates<'s, Request>,
     step: &mut Packing<'s>,
-    decoders: Range<usize>,
+    roles: RoleSplit,
     chunk: NonZeroU32,
     turn: &mut PhaseTurn,
     policy: &P,
@@ -328,14 +328,17 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
     let mut decodes: Vec<Running<'s>> = Vec::new();
     let mut prompts: Vec<Running<'s>> = Vec::new();
     for item in running {
-        if item.decodes {
-            if decoders.contains(&item.held) {
-                group_has_decodes[item.held] = true;
+        match item.role {
+            Role::Decode => {
+                if roles.is_decoder(item.held) {
+                    group_has_decodes[item.held] = true;
+                }
+                decodes.push(item);
             }
-            decodes.push(item);
-        } else {
-            group_has_prompts[item.held] = true;
-            prompts.push(item);
+            Role::Prefill => {
+                group_has_prompts[item.held] = true;
+                prompts.push(item);
+            }
         }
     }
 
@@ -369,7 +372,7 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
         let mut reserved_requests = 0_u32;
         let step_tokens = step.tokens();
         for item in &decodes {
-            let on_mixed = decoders.contains(&item.held) && group_has_prompts[item.held];
+            let on_mixed = roles.is_decoder(item.held) && group_has_prompts[item.held];
             if on_mixed {
                 continue;
             }
@@ -423,18 +426,17 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
         if wanted == 0 {
             continue;
         }
-        let index = if decoders.contains(&item.held) {
-            if mixed_placed_prompt[item.held] {
-                continue;
-            }
-            item.held
-        } else {
-            let Some(index) = policy.transfer_target(step, decoders.clone(), &mixed_placed_prompt)
-            else {
+        let index = if roles.migrates(item.held, Role::Decode) {
+            let Some(index) = policy.transfer_target(step, roles, &mixed_placed_prompt) else {
                 continue;
             };
             step.transfer(item.held, index);
             index
+        } else {
+            if mixed_placed_prompt[item.held] {
+                continue;
+            }
+            item.held
         };
 
         if step.place(index, item.pick, wanted).is_some()
@@ -744,7 +746,7 @@ mod tests {
                 schedule_running(
                     running,
                     &mut step,
-                    0..count,
+                    RoleSplit::shared(count),
                     NonZeroU32::new(512).unwrap(),
                     &mut turn,
                     self,
@@ -826,7 +828,7 @@ mod tests {
             fn transfer_target(
                 &self,
                 _step: &Packing<'_>,
-                _decoders: Range<usize>,
+                _roles: RoleSplit,
                 _prompt_busy: &[bool],
             ) -> Option<usize> {
                 // Simulates all decode groups unable to accept a transfer in this step.
@@ -842,12 +844,13 @@ mod tests {
                 budget: Budget,
             ) -> Vec<Batch<'s>> {
                 let mut step = Packing::new(groups, &budget);
+                let count = step.groups().len();
                 let (running, _waiting) = requests.partition(|request| request.group().is_some());
                 let mut turn = self.turn;
                 schedule_running(
                     running,
                     &mut step,
-                    1..2,
+                    RoleSplit::from_count(count, 1),
                     NonZeroU32::new(512).unwrap(),
                     &mut turn,
                     self,

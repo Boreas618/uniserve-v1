@@ -18,6 +18,8 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::time::Instant;
 
+use crate::roles::Role;
+
 /// Wire tag identifying soft state serialized by [`Compose`].
 const COMPOSE_STATE: u32 = 0x436d_7031;
 
@@ -27,7 +29,7 @@ pub(crate) struct Running<'s> {
     pub(crate) request: Request,
     pub(crate) held: usize,
     pub(crate) pending: u32,
-    pub(crate) decodes: bool,
+    pub(crate) role: Role,
     pub(crate) emitted_at: Instant,
     pub(crate) arrived_at: Instant,
     pub(crate) id: u64,
@@ -50,7 +52,7 @@ impl<'s> Running<'s> {
                     pick,
                     held,
                     pending,
-                    decodes: request.generated() > 0,
+                    role: Role::of(&request),
                     emitted_at: request.emitted_at(),
                     arrived_at: request.arrived_at(),
                     id: request.id().0,
@@ -270,33 +272,30 @@ pub fn pick_class<'s, C: SchedClass>(
     let mut step = Packing::new(groups, &budget);
     let (running, waiting) = requests.partition(|request| request.group().is_some());
 
+    let mut running = Running::collect(running, &step);
     if class.decodes_first() {
-        let (decodes, prefills) = running.partition(|request| request.generated() > 0);
-        let mut decodes = decodes.split();
-        decodes.sort_by_key(|(_, request)| {
-            (request.emitted_at(), request.arrived_at(), request.id().0)
-        });
-        for (pick, request) in decodes {
-            let wanted = class.cap_running(&request, &budget, u32::MAX);
-            if let Some(taken) = step.run(pick, &request, wanted) {
-                class.on_scheduled(&request, taken);
+        let (mut decodes, prefills): (Vec<_>, Vec<_>) = running
+            .into_iter()
+            .partition(|item| item.role == Role::Decode);
+        decodes.sort_by_key(Running::decode_order);
+        for item in decodes {
+            let wanted = class.cap_running(&item.request, &budget, u32::MAX);
+            if let Some(taken) = step.place(item.held, item.pick, item.pending.min(wanted)) {
+                class.on_scheduled(&item.request, taken);
             }
         }
-        for (pick, request) in prefills.split() {
-            let wanted = class.cap_running(&request, &budget, chunk.get());
-            if let Some(taken) = step.run(pick, &request, wanted) {
-                class.on_scheduled(&request, taken);
+        for item in prefills {
+            let wanted = class.cap_running(&item.request, &budget, chunk.get());
+            if let Some(taken) = step.place(item.held, item.pick, item.pending.min(wanted)) {
+                class.on_scheduled(&item.request, taken);
             }
         }
     } else {
-        let mut running = running.split();
-        running.sort_by_key(|(_, request)| {
-            (request.emitted_at(), request.arrived_at(), request.id().0)
-        });
-        for (pick, request) in running {
-            let wanted = class.cap_running(&request, &budget, chunk.get());
-            if let Some(taken) = step.run(pick, &request, wanted) {
-                class.on_scheduled(&request, taken);
+        running.sort_by_key(Running::decode_order);
+        for item in running {
+            let wanted = class.cap_running(&item.request, &budget, chunk.get());
+            if let Some(taken) = step.place(item.held, item.pick, item.pending.min(wanted)) {
+                class.on_scheduled(&item.request, taken);
             }
         }
     }
@@ -513,6 +512,64 @@ mod tests {
         assert_eq!(
             base.pick(&mut restored.0, &[4096], budget(8192, 16)),
             [(0, 2, 1)]
+        );
+    }
+
+    #[test]
+    fn pick_class_orders_decodes_by_longest_wait_before_running_prefills() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 256;
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 30,
+                pending: 1,
+                generated: 4,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 10,
+                pending: 1,
+                generated: 4,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 3,
+                emitted_at: 20,
+                pending: 1,
+                generated: 4,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            4,
+            Record {
+                arrived_at: 4,
+                emitted_at: 1,
+                pending: 1024,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+
+        // Budget allows only 2 requests: longest-waiting decodes 2 (emitted 10) and 3 (emitted 20)
+        // run before decode 1 (emitted 30) and before running prompt 4.
+        let mut sched = ChunkedPrefill.compose(CacheAware);
+        assert_eq!(
+            base.pick(&mut sched, &[4096], budget(8192, 2)),
+            [(0, 2, 1), (0, 3, 1)]
         );
     }
 }

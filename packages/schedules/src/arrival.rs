@@ -42,6 +42,7 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 use crate::placement;
+use crate::roles::RoleSplit;
 
 /// First come first served.
 #[derive(Debug)]
@@ -91,7 +92,7 @@ impl Schedule for Arrival {
         phase::schedule_running(
             running,
             &mut step,
-            0..count,
+            RoleSplit::shared(count),
             chunk,
             &mut self.phase_turn,
             &policy,

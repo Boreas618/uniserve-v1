@@ -33,6 +33,7 @@ pub mod placement;
 pub mod prefill_share;
 pub mod priority;
 pub mod reclaim;
+mod roles;
 pub mod shortest_first;
 pub mod speculation;
 

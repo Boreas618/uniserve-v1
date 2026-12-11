@@ -55,6 +55,7 @@ use hlse::time::{Duration, Instant};
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 use crate::placement;
+use crate::roles::{self, ContinuationFit, RoleSplit};
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -114,11 +115,9 @@ impl LatencySplit {
             "LatencySplit targets.keep must be finite and within [0.0, 1.0], got {}",
             targets.keep
         );
-        assert!(
-            targets.initial_prefill_share.is_finite()
-                && (0.0..=1.0).contains(&targets.initial_prefill_share),
-            "LatencySplit targets.initial_prefill_share must be finite and within [0.0, 1.0], got {}",
-            targets.initial_prefill_share
+        roles::assert_share(
+            "LatencySplit targets.initial_prefill_share",
+            targets.initial_prefill_share,
         );
         Self {
             targets,
@@ -129,15 +128,18 @@ impl LatencySplit {
         }
     }
 
+    /// Current prefill/decode role partition over `groups`.
+    fn roles(&self, groups: usize) -> RoleSplit {
+        match self.pinned.or(self.prefill) {
+            Some(count) => RoleSplit::from_count(groups, count),
+            None => RoleSplit::from_share(groups, self.targets.initial_prefill_share),
+        }
+    }
+
     /// How many of `groups` groups prefill now: zero for zero groups, every group when there is
     /// one, otherwise between one and the groups less one.
     pub fn prefill_groups(&self, groups: usize) -> usize {
-        if groups < 2 {
-            return groups;
-        }
-        let initial = (groups as f64 * self.targets.initial_prefill_share).round() as usize;
-        let count = self.pinned.or(self.prefill).unwrap_or(initial);
-        count.clamp(1, groups - 1)
+        self.roles(groups).prefill_count()
     }
 
     /// Reads the latencies once per `targets.period`, at the step's instant, and moves one of the
@@ -219,17 +221,6 @@ impl PhasePolicy for LatencyPhasePolicy<'_> {
             LatencySplit::verified(self.targets.keep, request, avail).get()
         })
     }
-
-    fn transfer_target(
-        &self,
-        step: &Packing<'_>,
-        decoders: Range<usize>,
-        prompt_busy: &[bool],
-    ) -> Option<usize> {
-        decoders
-            .filter(|&g| !prompt_busy[g])
-            .min_by_key(|&g| (step.load(g), g))
-    }
 }
 
 /// The group of `range`, by index among the groups of `step`, a new prompt goes to via the shared
@@ -300,68 +291,35 @@ impl Schedule for LatencySplit {
 
         let chunk = schedule::chunk();
         let mut step = Packing::new(groups, &budget);
-        let count = step.groups().len();
-        // The first `split` groups, in the order they are lent, prefill.
-        let split = self.prefill_groups(count);
-        // With one group, it computes both phases.
-        let prefills = 0..split;
-        let decoders = if split == count {
-            0..count
-        } else {
-            split..count
-        };
+        let roles = self.roles(step.groups().len());
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let fallback_share = if count >= 2 {
-            split as f64 / count as f64
-        } else {
-            self.targets.initial_prefill_share
-        };
         let policy = LatencyPhasePolicy {
             targets: self.targets,
             budget: &budget,
             chunk,
-            fallback_share,
+            fallback_share: roles.fallback_share(self.targets.initial_prefill_share),
         };
         phase::schedule_running(
             running,
             &mut step,
-            decoders.clone(),
+            roles,
             chunk,
             &mut self.phase_turn,
             &policy,
         );
 
-        // New prompts go to a prefill group and waiting continuations (already-generated
-        // migrations) go directly to the least-loaded decode group, first come, first served.
-        // The base admits them in this order until the first whose memory it cannot place.
-        for (pick, request) in waiting.split() {
-            let Some(pending) = NonZeroU32::new(request.pending()) else {
-                continue;
-            };
-            // Once the step's tokens or requests are spent, every later request waits too.
-            if step.room().is_none() {
-                break;
-            }
-            let Some(index) = (if request.generated() > 0 {
-                decoders
-                    .clone()
-                    .min_by_key(|&index| (step.load(index), index))
-            } else {
-                prefill_group(&step, prefills.clone(), &request)
-            }) else {
-                break;
-            };
-
-            // A continuation (a migration's) arrives with tokens it generated: its admission
-            // brings its prompt's contexts and computes nothing in the step that admits it, so it
-            // takes one token of the budget, not its prompt's.
-            let wanted = match request.generated() {
-                0 => pending.min(chunk).get(),
-                _ => 1,
-            };
-            step.admit(index, pick, wanted, pending.get());
-        }
+        // New prompts go to a prefill group via cache-aware placement and waiting continuations
+        // (already-generated migrations) go directly to the least-loaded decode group, first come,
+        // first served. The base admits them in this order until the first whose memory it cannot
+        // place.
+        roles.admit_waiting(
+            waiting,
+            &mut step,
+            chunk,
+            ContinuationFit::AllowEviction,
+            |step, prefills, request, _| prefill_group(step, prefills, request),
+        );
 
         step.finish()
     }
@@ -605,6 +563,29 @@ mod tests {
             work,
             [(1, 5, 2048), (2, 1, 1), (2, 3, 1), (3, 2, 1), (3, 4, 1)]
         );
+    }
+
+    #[test]
+    fn equal_load_decode_migrations_and_continuations_prefer_roomier_decode_group() {
+        let mut base = Base::default();
+        // Running decode 1 transfers off prefill group 0; waiting continuation 2 admits directly.
+        // Decode groups 2 and 3 both start at load 0, with group 3 holding more free KV room.
+        base.record(1, decoding(1, 0));
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                pending: 512,
+                generated: 3,
+                ..Record::default()
+            },
+        );
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+        let work = base.pick(&mut schedule, &[4096, 4096, 1024, 8192], budget(8192, 256));
+
+        // Transfer 1 takes roomier equal-load decode group 3 (load becomes 1); continuation 2 then
+        // takes less-loaded decode group 2 (load 0 < 1).
+        assert_eq!(work, [(2, 2, 1), (3, 1, 1)]);
     }
 
     #[test]
