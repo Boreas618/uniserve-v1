@@ -124,6 +124,8 @@ impl EpochLoop {
 
     /// The start ended: the engine is installed, and parks or opens admission.
     pub(in crate::process) fn started(&mut self, started: Result<Engine>) {
+        self.start_cancel_tx = None;
+        self.telemetry.next_start_progress = None;
         let mut engine = match started {
             Ok(engine) => engine,
             Err(error) => {

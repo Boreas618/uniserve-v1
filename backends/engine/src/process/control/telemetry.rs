@@ -25,6 +25,12 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) lifetime: Vec<[u64; 3]>,
     /// Next wall-clock deadline to emit periodic process metrics (`None` when disabled).
     pub(in crate::process) next_metrics: Option<Instant>,
+    /// Interval between periodic `EngineState::Starting` progress reports while starting, derived
+    /// strictly from `worker_config.report_period` or `worker_config.join_timeout / 4`.
+    pub(in crate::process) start_progress_period: Duration,
+    /// Next wall-clock deadline to emit a periodic `EngineState::Starting` progress report while
+    /// `Lifecycle::Starting` (`None` once the engine finishes starting or fails).
+    pub(in crate::process) next_start_progress: Option<Instant>,
     /// Last `Tuning` snapshot applied to the control thread (`EpochLoop::retune`).
     pub(in crate::process) tuned: Option<Arc<Tuning>>,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-scan rings.
@@ -36,13 +42,24 @@ impl Telemetry {
         store: Arc<crate::stats::Store>,
         watchdog_timeout: Option<Duration>,
         report_period: Option<Duration>,
+        join_timeout: Duration,
     ) -> Result<Self> {
+        let quarter_join = join_timeout
+            .checked_div(4)
+            .filter(|period| !period.is_zero())
+            .unwrap_or(join_timeout);
+        let start_progress_period = report_period
+            .filter(|period| !period.is_zero())
+            .map_or(quarter_join, |period| period.min(quarter_join));
+        let now = Instant::now();
         Ok(Self {
             store,
             watchdog: Watchdog::new(watchdog_timeout)?,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
-            next_metrics: report_period.map(|period| Instant::now() + period),
+            next_metrics: report_period.map(|period| now + period),
+            start_progress_period,
+            next_start_progress: Some(now + start_progress_period),
             tuned: None,
             span_pager: Arc::new(Mutex::new(service::span::Pager::new())),
         })
@@ -79,17 +96,20 @@ impl Telemetry {
         }
     }
 
-    /// Next wakeup deadline for the control loop (earliest of stall watchdog and metrics report).
+    /// Next wakeup deadline for the control loop (earliest of stall watchdog, metrics report, and
+    /// startup progress heartbeat while starting).
     pub(in crate::process) fn deadline(
         &self,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
     ) -> Option<Instant> {
-        match (self.watchdog.deadline(in_flight), self.next_metrics) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        [
+            self.watchdog.deadline(in_flight),
+            self.next_metrics,
+            self.next_start_progress,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Whether `tuning` is already the last snapshot applied on this control thread.

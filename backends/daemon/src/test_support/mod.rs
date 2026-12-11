@@ -361,6 +361,7 @@ fn scripted_units(
                             state: wire::EngineState::Draining as i32,
                             info: None,
                             error: String::new(),
+                            stage: String::new(),
                             fault: None,
                         };
                         write(engine, wire::from_engine::Kind::State(draining))?;
@@ -475,6 +476,7 @@ fn scripted_units(
                             state: wire::EngineState::Stopped as i32,
                             info: None,
                             error: String::new(),
+                            stage: String::new(),
                             fault: None,
                         };
                         let _ = write(&mut engine, wire::from_engine::Kind::State(stopped));
