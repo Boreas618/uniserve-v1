@@ -1070,6 +1070,7 @@ impl MeasuredWindow {
     /// [`StorageAccounting::end_window`], exits the window, and returns `(new_bytes, signed_delta)`.
     pub fn settle(mut self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
+        flush_releases();
         let after_driver = sample_driver_bytes(self.device)?;
         let delta = match (self.before_driver, after_driver) {
             (Some(before), Some(after)) => {
@@ -1095,6 +1096,7 @@ impl MeasuredWindow {
     /// exits the window cleanly.
     pub fn settle_total(mut self, total_bytes: u64) -> Result<()> {
         let _ = crate::reclaim::flush();
+        flush_releases();
         if self.tag == StorageTag::Process {
             set_process_bytes(self.device, total_bytes);
         }
@@ -1114,6 +1116,7 @@ impl MeasuredWindow {
     /// to [`Self::settle`].
     pub fn settle_observed(self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
+        flush_releases();
         match sample_driver_bytes(self.device)? {
             Some(current) => {
                 let delta = match self.before_driver {
@@ -1158,6 +1161,7 @@ impl Drop for MeasuredWindow {
         }
         self.settled = true;
         let _ = crate::reclaim::flush();
+        flush_releases();
         let adjusted = match (self.before_driver, sample_driver_bytes(self.device)) {
             (Some(before), Ok(Some(after))) => {
                 let delta = (after as i128 - before as i128)

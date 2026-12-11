@@ -30,13 +30,18 @@ pub(crate) struct ReclaimGpuInfo {
     pub has_other_epoch: bool,
 }
 
-/// Idempotent sequenced-delta ledger maintaining the exact net private VMM bytes booked on one
-/// device while compacting applied sequence numbers into a sliding watermark.
+/// Idempotent sequenced-delta ledger maintaining the exact signed net private VMM bytes booked on
+/// one device while compacting applied sequence numbers into a sliding watermark.
+///
+/// Using signed `i128` net balance guarantees out-of-order negative deltas arriving ahead of an
+/// earlier positive delta never lose bytes to unsigned `saturating_sub`, while holding the
+/// ledger mutex across `send_total` linearizes cumulative `reserve_total` RPCs so concurrent
+/// positive raises cannot bypass quota and older lowerings can never overwrite newer raises.
 #[derive(Debug, Default)]
 pub(super) struct DeltaLedger {
     acked_through: u64,
     applied_above: BTreeSet<u64>,
-    committed_bytes: u64,
+    net_bytes: i128,
 }
 
 impl DeltaLedger {
@@ -54,49 +59,34 @@ impl DeltaLedger {
         }
     }
 
-    /// Computes the target cumulative total for a positive sequenced delta without mutating
-    /// `committed_bytes` yet. Returns `Ok(None)` when `seq` was already applied (idempotent).
-    fn prepare_positive(&self, seq: u64, add: u64) -> platform::Result<Option<u64>> {
-        if self.is_applied(seq) {
-            return Ok(None);
+    fn clamped_total(net: i128) -> platform::Result<u64> {
+        if net <= 0 {
+            return Ok(0);
         }
-        self.committed_bytes
-            .checked_add(add)
-            .map(Some)
-            .ok_or_else(|| platform::Error::InvalidArgument("private delta budget overflow".into()))
-    }
-
-    /// Records a succeeded positive sequenced delta. Returns `Some(net_total)` if a concurrent
-    /// negative delta lowered `committed_bytes` while the positive RPC was in flight so the
-    /// caller can immediately sync the lower net total to Storage Server.
-    fn commit_positive(&mut self, seq: u64, add: u64, charged_target: u64) -> Option<u64> {
-        if self.is_applied(seq) {
-            return None;
-        }
-        self.mark_applied(seq);
-        self.committed_bytes = self.committed_bytes.saturating_add(add);
-        (self.committed_bytes < charged_target).then_some(self.committed_bytes)
-    }
-
-    /// Records a negative sequenced delta idempotently and returns `Some(new_total)` when `seq`
-    /// had not yet been applied.
-    fn apply_negative(&mut self, seq: u64, release: u64) -> Option<u64> {
-        if self.is_applied(seq) {
-            return None;
-        }
-        self.mark_applied(seq);
-        self.committed_bytes = self.committed_bytes.saturating_sub(release);
-        Some(self.committed_bytes)
+        u64::try_from(net)
+            .map_err(|_| platform::Error::InvalidArgument("private delta budget overflow".into()))
     }
 
     fn committed_bytes(&self) -> u64 {
-        self.committed_bytes
+        if self.net_bytes <= 0 {
+            0
+        } else {
+            u64::try_from(self.net_bytes).unwrap_or(u64::MAX)
+        }
     }
 }
 
-/// Applies one sequenced signed delta through `ledger` and `send_total` with idempotent sequence
-/// deduplication so positive raises pre-book before `cuMemCreate` and concurrent lowers never
-/// inflate the Storage Server's booked total.
+/// Applies one sequenced signed delta through `ledger` and `send_total` with strict serialization
+/// and idempotent sequence deduplication.
+///
+/// - Positive raises pre-book `net_bytes + delta` at the Storage Server before committing `seq`
+///   into `ledger`, so concurrent positive raises cannot penetrate quota and rejected raises leave
+///   `net_bytes` untouched.
+/// - Negative releases commit `seq` into signed `net_bytes` before issuing `send_total` so an
+///   out-of-order release arriving ahead of a positive delta never loses bytes, and holding the
+///   ledger lock across `send_total` ensures an older `0` can never overwrite a newer raise.
+/// - `PrivateReservation::drop` never calls this function synchronously (drops enqueue onto the
+///   dedicated `private-accounting` worker thread), so serializing RPCs here never blocks `Drop`.
 fn apply_sequenced_delta(
     ledger: &Mutex<DeltaLedger>,
     seq: u64,
@@ -106,26 +96,24 @@ fn apply_sequenced_delta(
     if delta_bytes == 0 {
         return Ok(());
     }
+    let mut guard = lock(ledger);
+    if guard.is_applied(seq) {
+        return Ok(());
+    }
+    let next_net = guard
+        .net_bytes
+        .checked_add(i128::from(delta_bytes))
+        .ok_or_else(|| platform::Error::InvalidArgument("private delta budget overflow".into()))?;
+    let target = DeltaLedger::clamped_total(next_net)?;
     if delta_bytes < 0 {
-        let release = delta_bytes.unsigned_abs();
-        let target = {
-            let mut guard = lock(ledger);
-            guard.apply_negative(seq, release)
-        };
-        if let Some(total) = target {
-            send_total(total)?;
-        }
+        guard.mark_applied(seq);
+        guard.net_bytes = next_net;
+        send_total(target)?;
         return Ok(());
     }
-    let add = delta_bytes as u64;
-    let Some(target) = lock(ledger).prepare_positive(seq, add)? else {
-        return Ok(());
-    };
     send_total(target)?;
-    let reconcile = lock(ledger).commit_positive(seq, add, target);
-    if let Some(lower_total) = reconcile {
-        let _ = send_total(lower_total);
-    }
+    guard.mark_applied(seq);
+    guard.net_bytes = next_net;
     Ok(())
 }
 
@@ -178,18 +166,24 @@ impl ServingAccounting {
     /// Uses `MeasuredWindow::settle_observed` so live NVML driver bytes are sampled whenever NVML
     /// is available (falling back to `process_bytes(device)` in pure-CPU tests), and clears this
     /// slot if a newer co-resident slot assumed ownership concurrently.
-    pub(super) fn sync_owner(&self, device: DeviceId) {
+    pub(super) fn sync_owner(&self, device: DeviceId, ledger: &Mutex<DeltaLedger>) {
         if !self.is_active() {
             return;
         }
-        let private = platform::private::reserved_bytes(device);
-        let _ = self.this.inner.transport.reserve(
-            self.gpu,
-            self.total,
-            None,
-            None,
-            vec![(self.tag, private)],
-        );
+        {
+            let guard = lock(ledger);
+            if !self.is_active() {
+                return;
+            }
+            let private = guard.committed_bytes();
+            let _ = self.this.inner.transport.reserve(
+                self.gpu,
+                self.total,
+                None,
+                None,
+                vec![(self.tag, private)],
+            );
+        }
         if !self.is_active() {
             self.clear_reservations();
             return;
@@ -352,7 +346,7 @@ impl DeviceAccounting {
             for prev in superseded {
                 prev.clear_reservations();
             }
-            backend.sync_owner(self.device);
+            backend.sync_owner(self.device, &self.ledger);
         }
         Ok(Some(AccountingGuard::serving(Arc::clone(self), token)))
     }
@@ -479,10 +473,29 @@ impl Drop for AccountingGuard {
             // Re-book live `Private` on the surviving slot's main connection and settle live
             // `Process` strictly through its dedicated window connection so later `settle_process`
             // calls can lower `Item::Process` without hitting a stale peak on the main connection.
-            survivor.sync_owner(hub.device);
+            survivor.sync_owner(hub.device, &hub.ledger);
         } else {
-            // Last slot on this device exited: release the underlying `platform::private` hook.
-            drop(lock(&hub.platform_guard).take());
+            // Last slot on this device exited: serialize against concurrent `register_slot` under
+            // `hub.platform_guard` and re-check `hub.slots` inside the lock so a concurrently
+            // registering epoch slot cannot be unregistered out from under itself.
+            let late_survivor = {
+                let mut platform_guard = lock(&hub.platform_guard);
+                let late = lock(&hub.slots).last().map(|(_, _, b)| Arc::clone(b));
+                if late.is_none() {
+                    // Release the underlying `platform::private` hook, drain any queued background
+                    // releases targeting the old registration, and reset `hub.ledger` before
+                    // releasing `platform_guard` so a subsequent epoch re-registration starts from
+                    // a clean ledger matching `install_backend`'s fresh sync delta (never
+                    // double-counting cross-epoch resident private allocations such as `SlabPool`).
+                    drop(platform_guard.take());
+                    platform::private::flush_releases();
+                    *lock(&hub.ledger) = DeltaLedger::default();
+                }
+                late
+            };
+            if let Some(survivor) = late_survivor {
+                survivor.sync_owner(hub.device, &hub.ledger);
+            }
         }
     }
 }
@@ -598,5 +611,125 @@ mod tests {
         assert_eq!(guard.acked_through, 3);
         assert!(guard.applied_above.is_empty());
         assert_eq!(sent, vec![2048, 1536, 5632, 2560]);
+    }
+
+    #[test]
+    fn delta_ledger_preserves_signed_out_of_order_negative_deltas_without_dropping_bytes() {
+        let ledger = Mutex::new(DeltaLedger::default());
+        let mut sent = Vec::new();
+
+        // Start at 2048 bytes (`seq=1`).
+        apply_sequenced_delta(&ledger, 1, 2048, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+
+        // `seq=3 (-2560)` arrives ahead of `seq=2 (+1024)`: net balance drops to `-512`, booked
+        // wire total clamps to `0`, and `-512` is preserved without unsigned saturation loss.
+        apply_sequenced_delta(&ledger, 3, -2560, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lock(&ledger).committed_bytes(), 0);
+
+        // `seq=2 (+1024)` arrives next: net balance resolves to exactly `512` (not `1024`).
+        apply_sequenced_delta(&ledger, 2, 1024, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+
+        let guard = lock(&ledger);
+        assert_eq!(guard.committed_bytes(), 512);
+        assert_eq!(guard.acked_through, 3);
+        assert!(guard.applied_above.is_empty());
+        assert_eq!(sent, vec![2048, 0, 512]);
+    }
+
+    #[test]
+    fn delta_ledger_serializes_concurrent_positive_raises_against_quota_and_concurrent_releases() {
+        use std::sync::Barrier;
+
+        const GIB: i64 = 1 << 30;
+        const QUOTA: u64 = (3 * (1u64 << 30)) / 2; // 1.5 GiB
+
+        let ledger = Arc::new(Mutex::new(DeltaLedger::default()));
+        let server_booked = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        // Two concurrent threads each try to reserve 1 GiB against a 1.5 GiB quota.
+        let mut handles = Vec::new();
+        for seq in [1u64, 2u64] {
+            let ledger = Arc::clone(&ledger);
+            let server_booked = Arc::clone(&server_booked);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                apply_sequenced_delta(&ledger, seq, GIB, |total| {
+                    if total > QUOTA {
+                        return Err(platform::Error::Quota("quota exceeded".to_owned()));
+                    }
+                    // Yield briefly while holding the RPC in flight to stress ordering.
+                    std::thread::yield_now();
+                    server_booked.store(total, Ordering::Release);
+                    Ok(())
+                })
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "exactly one 1 GiB reservation may succeed within a 1.5 GiB quota: {results:?}"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(e) if e.is_quota()))
+                .count(),
+            1
+        );
+        assert_eq!(lock(&ledger).committed_bytes(), GIB as u64);
+        assert_eq!(server_booked.load(Ordering::Acquire), GIB as u64);
+
+        // Interleave a negative release (`seq=3, -1 GiB`) with a fresh positive reserve
+        // (`seq=4, +1 GiB`): final Storage Server booked total must equal the final ledger total
+        // (`1 GiB`) and never be overwritten to `0` by a delayed release RPC.
+        let barrier2 = Arc::new(Barrier::new(2));
+        let l1 = Arc::clone(&ledger);
+        let b1 = Arc::clone(&server_booked);
+        let bar1 = Arc::clone(&barrier2);
+        let release_thread = std::thread::spawn(move || {
+            bar1.wait();
+            apply_sequenced_delta(&l1, 3, -GIB, |total| {
+                std::thread::yield_now();
+                b1.store(total, Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
+        });
+        let l2 = Arc::clone(&ledger);
+        let b2 = Arc::clone(&server_booked);
+        let bar2 = Arc::clone(&barrier2);
+        let reserve_thread = std::thread::spawn(move || {
+            bar2.wait();
+            apply_sequenced_delta(&l2, 4, GIB, |total| {
+                std::thread::yield_now();
+                b2.store(total, Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
+        });
+        release_thread.join().unwrap();
+        reserve_thread.join().unwrap();
+
+        assert_eq!(lock(&ledger).committed_bytes(), GIB as u64);
+        assert_eq!(
+            server_booked.load(Ordering::Acquire),
+            GIB as u64,
+            "stale release RPC must never overwrite live 1 GiB booking with 0"
+        );
     }
 }
