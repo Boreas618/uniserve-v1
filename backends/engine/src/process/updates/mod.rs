@@ -210,10 +210,6 @@ impl EpochLoop {
             }
             return;
         }
-        // A generation changes what the devices compute: a program kept for a swap back may no
-        // longer compute alike with what serves.
-        self.generations.changes += 1;
-        self.generations.kept_program = None;
         let generation = match lifecycle::prepare(
             self.lifecycle,
             &mut self.generations.update,
@@ -223,6 +219,10 @@ impl EpochLoop {
             Ok(generation) => generation,
             Err(report) => return self.report(lifecycle::tagged(report, prepare.update)),
         };
+        // A generation changes what the devices compute: a program kept for a swap back may no
+        // longer compute alike with what serves.
+        self.generations.changes += 1;
+        self.generations.kept_program = None;
         self.generations.numbered = self.generations.numbered.max(generation);
         // The generation update in flight is the prepare's update's from here on.
         self.generations.updating = prepare.update;
@@ -384,27 +384,30 @@ impl EpochLoop {
         }));
     }
 
+    /// Releases [`Update::Program`] back to [`Update::Steady`] and resumes any KV-cache growth
+    /// deferred while the host-program update occupied the state machine.
+    pub(in crate::process) fn end_program_update(&mut self) {
+        if lifecycle::end_program(&mut self.generations.update) {
+            self.grow_kept();
+        }
+    }
+
     /// Runs the step-boundary schedule swap for an [`proto::reload::Effect::Program`] update on
     /// the operations thread so it serializes cleanly with `Drain`, `Switch`, and `Flush`.
+    /// The caller holds the program reservation from the time it accepted the request.
     pub(in crate::process) fn install_program(
         &mut self,
         front: usize,
         id: u64,
         program: Box<reports::ProgramReady>,
     ) {
+        debug_assert_eq!(self.generations.update, Update::Program);
         if let Some(refusal) = self.lifecycle.boundary_refusal() {
+            self.end_program_update();
             return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
         }
-        if self.generations.update != Update::Steady {
-            return self.operated(
-                front,
-                id,
-                Err(anyhow::anyhow!(
-                    "a generation update is already in progress"
-                )),
-            );
-        }
         let Some(engine) = self.engine.as_ref() else {
+            self.end_program_update();
             return self.operated(front, id, Err(starting()));
         };
         let schedulers = engine.inboxes();
@@ -442,6 +445,7 @@ impl EpochLoop {
         // When the control thread took the swap's end from the operations thread.
         service::logging::phase("installed", std::time::Instant::now());
         if let Err(error) = result {
+            self.end_program_update();
             return self.operated(front, id, Err(error));
         }
         let replaced = (
@@ -462,6 +466,7 @@ impl EpochLoop {
         }
         let _ = self.services.controller.invalidate();
         self.announce(true);
+        self.end_program_update();
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
         // When the reply left: the daemon's `program` phase ends once its updater takes it.
         service::logging::phase("replied", std::time::Instant::now());
@@ -1156,5 +1161,293 @@ impl EpochLoop {
         self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
         // A commit whose trial's last buckets did not switch ended in this rollback.
         self.end_commit();
+    }
+}
+
+#[cfg(test)]
+mod program_occupancy_tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use proto::process::{Command, Upstream, command, report, upstream};
+    use proto::request::wire::{self, from_engine};
+    use service::Connection;
+    use testkit::LONG;
+
+    use super::*;
+    use crate::process::control::lifecycle::Lifecycle;
+    use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
+    use crate::process::topology::shapes::Bounds;
+    use crate::process::topology::start::{
+        Engine, EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane,
+    };
+
+    pub(super) fn test_engine_config() -> proto::config::EngineConfig {
+        proto::config::EngineConfig {
+            executable: proto::BUILD.to_owned(),
+            model: proto::config::ModelConfig {
+                model: "test-model".to_owned(),
+                root: None,
+                locks: proto::checkpoint::Locks::default(),
+                base: None,
+                lora_path: None,
+                max_model_len: 64,
+                dtype: proto::request::ModelDtype::BFloat16,
+                generation_limits: Default::default(),
+                bos: 1,
+                eos: vec![2],
+            },
+            parallel: proto::config::ParallelConfig {
+                tensor_parallel_size: std::num::NonZeroUsize::MIN,
+                data_parallel_size: std::num::NonZeroUsize::MIN,
+                engine_host: "test-host".to_owned(),
+                worker_groups: Vec::new(),
+            },
+            max_running_requests: std::num::NonZeroUsize::MIN,
+            max_num_batched_tokens: None,
+            max_logprobs: 1,
+            device: proto::config::DeviceConfig {
+                device: proto::config::DeviceKind::Cpu,
+                ..Default::default()
+            },
+            scheduler: Default::default(),
+            media: Default::default(),
+            mem_fraction_static: 0.9,
+            load: Default::default(),
+            kv_cache: Default::default(),
+            moe: Default::default(),
+            cuda_graph: Default::default(),
+            builder: Default::default(),
+            worker: Default::default(),
+            sanitizer: Default::default(),
+            speculative: Default::default(),
+            video: Default::default(),
+            processor_options: Default::default(),
+            chat: Default::default(),
+            profiling: Default::default(),
+            kv_events: Default::default(),
+            package: None,
+            builtins: proto::config::Package {
+                directory: String::new(),
+                digest: String::new(),
+                kernels: Default::default(),
+            },
+        }
+    }
+
+    fn test_epoch_loop() -> (EpochLoop, Connection, Connection) {
+        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = proto::config::EngineArgs::new(test_engine_config());
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    Vec::new(),
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.lifecycle = Lifecycle::Serving;
+        main.requests.warmed = true;
+        (
+            main,
+            Connection::new(daemon_requests).unwrap(),
+            Connection::new(daemon_process).unwrap(),
+        )
+    }
+
+    // Installing a program also announces serving state to the front. Those notifications
+    // are independent of the operation reply and can arrive before it.
+    fn operation(connection: &mut Connection) -> wire::Operated {
+        loop {
+            let frame: wire::FromEngine = connection.recv(LONG).unwrap().expect("reply frame");
+            match frame.kind {
+                Some(from_engine::Kind::State(_)) => continue,
+                Some(from_engine::Kind::Operated(reply)) => return reply,
+                other => panic!("unexpected reply kind: {other:?}"),
+            }
+        }
+    }
+
+    fn minimal_program_ready(
+        main: &EpochLoop,
+        target: (proto::config::Package, Option<proto::config::Package>),
+    ) -> Box<reports::ProgramReady> {
+        let text = format!(
+            r#"(module
+            (@custom "hlse_abi" "{}")
+            (memory (export "memory") 1)
+            (func (export "hlse_alloc") (param i32) (result i32) i32.const 0)
+            (func (export "hlse_free") (param i32 i32))
+            (func (export "hlse_invoke") (param i32 i32 i32 i32 i32) (result i64) i64.const 0)
+            (func (export "main") (param i32 i32) (result i32) i32.const 0))"#,
+            hlse::abi::IDENTITY,
+        );
+        let module = registry::Module::new(&wat::parse_str(&text).unwrap()).unwrap();
+        let built = (
+            crate::modules::Built::of(&module),
+            None::<crate::modules::Built>,
+        );
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
+        let instances = reports::Instances::prepare(
+            (&[], &main.services.router, 1),
+            (&target.0, target.1.as_ref()),
+            (&module, None),
+            (&main.telemetry.store, &egress, None),
+        )
+        .expect("prepare empty wasm instances");
+        Box::new(reports::ProgramReady {
+            target,
+            schedule: (module, None),
+            built,
+            instances,
+        })
+    }
+
+    #[test]
+    fn a_queued_program_refuses_competing_updates_and_releases_after_success_or_failure() {
+        let (mut main, mut daemon_requests, mut daemon_process) = test_epoch_loop();
+        let done = main.jobs.completions();
+
+        // Hold `Lane::Serial` behind a deterministic gate so `install_program` remains queued.
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        main.dispatch(SilentJob::serial(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        entered_rx
+            .recv_timeout(LONG)
+            .expect("serial gate job started");
+
+        let target = (
+            proto::config::Package {
+                directory: "/nonexistent/program-builtins".to_owned(),
+                digest: "digest-program".to_owned(),
+                kernels: BTreeMap::new(),
+            },
+            None,
+        );
+        main.generations.kept_program = Some(minimal_program_ready(&main, target.clone()));
+        main.apply_program(
+            0,
+            wire::ApplyProgram {
+                id: 41,
+                builtins: target.0.directory.clone(),
+                builtins_digest: target.0.digest.clone(),
+                ..Default::default()
+            },
+        );
+
+        // Both competing commands must receive a refusal before the first swap runs.
+        main.command(Command {
+            kind: Some(command::Kind::Prepare(proto::process::Prepare {
+                generation: 2,
+                update: 10,
+                ..Default::default()
+            })),
+        });
+        let frame: Upstream = daemon_process
+            .recv(LONG)
+            .expect("read PrepareFailed")
+            .expect("report frame");
+        assert!(
+            matches!(
+                frame.kind,
+                Some(upstream::Kind::Report(proto::process::Report {
+                    kind: Some(report::Kind::PrepareFailed(_)),
+                    ..
+                }))
+            ),
+            "expected PrepareFailed while Update::Program queued, got {:?}",
+            frame.kind
+        );
+
+        main.apply_program(
+            0,
+            wire::ApplyProgram {
+                id: 42,
+                builtins: target.0.directory.clone(),
+                builtins_digest: target.0.digest.clone(),
+                ..Default::default()
+            },
+        );
+        let second = operation(&mut daemon_requests);
+        assert_eq!(second.id, 42);
+        assert!(!second.error.is_empty());
+
+        release_tx.send(()).unwrap();
+        while main.generations.update != Update::Steady {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("program_installed completion");
+            finish.apply(&mut main);
+        }
+
+        let first = operation(&mut daemon_requests);
+        assert_eq!(first.id, 41);
+        assert!(first.error.is_empty(), "{}", first.error);
+
+        main.apply_program(
+            0,
+            wire::ApplyProgram {
+                id: 43,
+                builtins: "/nonexistent/missing-builtins".to_owned(),
+                builtins_digest: "digest-missing".to_owned(),
+                ..Default::default()
+            },
+        );
+        while main.generations.update != Update::Steady {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("failed apply_program completion");
+            finish.apply(&mut main);
+        }
+        let missing = operation(&mut daemon_requests);
+        assert_eq!(missing.id, 43);
+        assert!(!missing.error.is_empty());
+        assert_ne!(missing.error, second.error);
     }
 }

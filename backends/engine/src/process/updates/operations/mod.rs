@@ -563,6 +563,8 @@ pub(crate) fn operator(
             let message = format!("{error:#}");
             if crate::error::has_partial_unmap(&error) {
                 MainProcessResponseError::fatal(message)
+            } else if crate::error::has_quota(&error) {
+                MainProcessResponseError::quota(message)
             } else {
                 MainProcessResponseError::non_fatal(message)
             }
