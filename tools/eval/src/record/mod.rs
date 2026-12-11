@@ -682,6 +682,12 @@ impl Record {
         out.extend(self.timing.itl.iter().copied());
     }
 
+    /// Elapsed seconds between the first and second timed text tokens (`itl[0]`), isolating
+    /// prefill-to-decode handoff latency from steady-state decode ITL.
+    pub fn second_token_latency(&self) -> Option<f64> {
+        self.timing.itl.first().copied()
+    }
+
     pub fn extend_image_latencies(&self, out: &mut Vec<f64>) {
         if let Some(image) = &self.image {
             out.extend(image.latencies.iter().copied());
@@ -1010,6 +1016,12 @@ impl Record {
             .then(|| self.timing.tpot(self.text.output_len))
             .flatten()
             .map(|seconds| seconds * 1000.0);
+        let second_token = self
+            .timing
+            .token_timing_available
+            .then(|| self.second_token_latency())
+            .flatten()
+            .map(|seconds| seconds * 1000.0);
         let empty_stream = StreamTrace::default();
         let stream = self.stream.as_ref().unwrap_or(&empty_stream);
         let empty_image = ImageData::default();
@@ -1035,6 +1047,7 @@ impl Record {
             "e2e_ms": self.timing.latency * 1000.0,
             "token_timing_available": self.timing.token_timing_available,
             "ttft_ms": ttft,
+            "second_token_latency_ms": second_token,
             "tpot_ms": tpot,
             "itl_count": self.timing.itl.len(),
             "text_times": self.timing.text_times,

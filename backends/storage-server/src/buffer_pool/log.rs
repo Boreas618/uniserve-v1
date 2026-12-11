@@ -155,6 +155,15 @@ fn act(
         Input::Borrow(peer, client, owner) => {
             pool.borrow(*peer, *client, *owner);
         }
+        Input::BorrowFollow(peer, client, owner) => {
+            pool.borrow_follow(*peer, *client, *owner);
+        }
+        Input::FollowRemoteBatch(task, positions) => {
+            pool.follow_remote_batch(*task, positions.clone());
+        }
+        Input::FollowRemoteEnded(task) => {
+            pool.follow_remote_ended(*task);
+        }
         Input::GiveBack(client, owner) => {
             pool.give_back(*client, *owner);
         }

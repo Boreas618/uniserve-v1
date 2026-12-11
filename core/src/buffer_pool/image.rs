@@ -27,7 +27,7 @@ use super::arena::{Arenas, LedgerSnapshot};
 use super::arena::{LedgerState, ledger_state};
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
-use super::lends::Import;
+use super::lends::{Follow, Import, PeerFollow};
 use super::machine::Output;
 #[cfg(verus_keep_ghost)]
 use super::machine::SpanEvent;
@@ -45,9 +45,10 @@ use super::{
 
 /// The snapshot formats this build reads, of which it writes the newest.
 ///
-/// Format 18 adds `Region::target_units` (16-field `Region`), superseding format 17 so older
-/// binaries are refused during version negotiation rather than failing mid-deserialization.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(18, 18);
+/// Format 19 replaces `Import::push` with `Import::follow` and adds `follows` and `peer_follows`
+/// for streaming KV follow, superseding format 18 so older binaries are refused during version
+/// negotiation rather than failing mid-deserialization.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(19, 19);
 
 verus! {
 
@@ -84,6 +85,8 @@ pub struct Snapshot {
     pub(crate) imported_sources: Vec<(ImportSourceKey, BlockId)>,
     pub(crate) next_block_uid: u64,
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
+    pub(crate) follows: Vec<((QueueId, RequestId), Follow)>,
+    pub(crate) peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)>,
     /// The ledger of every queue pair that owns arenas.
     pub(crate) ledgers: Vec<LedgerSnapshot>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
@@ -168,6 +171,8 @@ pub(crate) ghost struct PoolState {
     pub(crate) imported_sources: Map<ImportSourceKey, BlockId>,
     pub(crate) next_block_uid: u64,
     pub(crate) borrows: Map<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    pub(crate) follows: Map<(QueueId, RequestId), Follow>,
+    pub(crate) peer_follows: Map<(u64, ClientId, OwnerId), PeerFollow>,
     pub(crate) traces: Map<(QueueId, RequestId), u64>,
     pub(crate) spans: Seq<SpanEvent>,
     pub(crate) responses_out: Seq<Output>,
@@ -308,6 +313,8 @@ impl Snapshot {
             imported_sources: pairs_map(self.imported_sources@),
             next_block_uid: self.next_block_uid,
             borrows: pairs_map(self.borrows@),
+            follows: pairs_map(self.follows@),
+            peer_follows: pairs_map(self.peer_follows@),
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
@@ -352,6 +359,8 @@ impl BufferPool {
             imported_sources: self.handoffs.imported_sources.map_view(),
             next_block_uid: self.store.next_block_uid,
             borrows: self.handoffs.borrows.map_view(),
+            follows: self.handoffs.follows.map_view(),
+            peer_follows: self.handoffs.peer_follows.map_view(),
             traces: self.handoffs.traces.map_view(),
             spans: self.outbox.spans.view(),
             responses_out: self.outbox.responses_out.view(),
@@ -400,6 +409,8 @@ impl BufferPool {
         &&& self.handoffs.imported_sources == other.handoffs.imported_sources
         &&& self.store.next_block_uid == other.store.next_block_uid
         &&& self.handoffs.borrows == other.handoffs.borrows
+        &&& self.handoffs.follows == other.handoffs.follows
+        &&& self.handoffs.peer_follows == other.handoffs.peer_follows
         &&& self.handoffs.traces == other.handoffs.traces
         &&& self.outbox.spans == other.outbox.spans
         &&& self.outbox.responses_out == other.outbox.responses_out
@@ -1906,6 +1917,8 @@ impl BufferPool {
             imported_sources: raw_imported_sources,
             next_block_uid: raw_next_block_uid,
             borrows: raw_borrows,
+            follows: raw_follows,
+            peer_follows: raw_peer_follows,
             ledgers: raw_ledgers,
             placing: raw_placing,
             places: raw_places,
@@ -2106,6 +2119,8 @@ impl BufferPool {
             ic_i = ic_i + 1;
         }
         let borrows = pairs_into_map(raw_borrows);
+        let follows = pairs_into_map(raw_follows);
+        let peer_follows = pairs_into_map(raw_peer_follows);
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
@@ -2267,6 +2282,8 @@ impl BufferPool {
                 imported_by_block,
                 imported_by_client_region,
                 borrows,
+                follows,
+                peer_follows,
                 traces: DenseMap::new(),
             },
             paging: super::pages::Paging {
@@ -2661,6 +2678,22 @@ impl BufferPool {
             .collect();
         imports.sort_unstable_by_key(|&(k, _)| k);
 
+        let mut follows: Vec<((QueueId, RequestId), Follow)> = self
+            .handoffs
+            .follows
+            .iter()
+            .map(|(&key, fl)| (key, fl.clone()))
+            .collect();
+        follows.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)> = self
+            .handoffs
+            .peer_follows
+            .iter()
+            .map(|(&key, pf)| (key, pf.clone()))
+            .collect();
+        peer_follows.sort_unstable_by_key(|&(k, _)| k);
+
         let mut mapped: Vec<((ClientId, u8), u32)> =
             self.topology.mapped.iter().map(|(&k, &v)| (k, v)).collect();
         mapped.sort_unstable_by_key(|&(k, _)| k);
@@ -2743,6 +2776,8 @@ impl BufferPool {
             imported_sources,
             next_block_uid: self.store.next_block_uid,
             borrows,
+            follows,
+            peer_follows,
             ledgers,
             placing,
             places,

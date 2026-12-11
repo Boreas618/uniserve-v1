@@ -1179,7 +1179,7 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             session: 99,
             owner: OwnerId(owner),
         },
-        push: false,
+        follow: false,
         transport: ::storage::runtime::TransportCode(0),
         trace: 0,
     };
@@ -1299,7 +1299,7 @@ fn dual_arena_import_naming_immutable_or_carried_ro_page_enters_read_only() {
             session: 99,
             owner: OwnerId(owner),
         },
-        push: false,
+        follow: false,
         transport: ::storage::runtime::TransportCode(0),
         trace: 0,
     };

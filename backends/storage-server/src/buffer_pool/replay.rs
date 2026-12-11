@@ -501,6 +501,13 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Grant(.., response) => format!("grant ok={}", u8::from(response.is_ok())),
         Input::Withdraw(_, _, response) => format!("withdraw ok={}", u8::from(response.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
+        Input::BorrowFollow(_, client, owner) => {
+            format!("borrow-follow o={}.{}", session(*client), owner.0)
+        }
+        Input::FollowRemoteBatch(_, positions) => {
+            format!("follow-remote-batch n={}", positions.len())
+        }
+        Input::FollowRemoteEnded(_) => "follow-remote-ended".into(),
         Input::GiveBack(client, owner) => format!("give-back o={}.{}", session(*client), owner.0),
         // A return of a borrow, and the answer to a revocation, end one borrow; a closed
         // connection ends none.

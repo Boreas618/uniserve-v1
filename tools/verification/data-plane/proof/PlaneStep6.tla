@@ -419,13 +419,13 @@ THEOREM StepEvictFrame ==
   <1>2. \A g \in Frames : g # f => fkey'[g] = fkey[g]
     BY <1>1
   <1>3. /\ \A x \in Requests : pstate[x] = "computed" => \A i \in Full[x] : pf[x][i] # f
-        /\ \A x \in Requests : HasPages(x) /\ Active(x) =>
-              \A i \in ItemsOf(x) : via[x][i] = "hit" => df[x][i] # f
+        /\ \A x \in Requests : Active(x) =>
+              \A i \in ItemsOf(x) : df[x][i] # NONE /\ via[x][i] = "hit" => df[x][i] # f
         /\ \A m \in moves : m.from = "device" => m.src # f
     <2>1. \A x \in Requests : pstate[x] = "computed" => \A i \in Full[x] : pf[x][i] # f
       BY <1>1 DEF IndInv, PrefillInv, PrefillOf, ItemsOf
-    <2>2. \A x \in Requests : HasPages(x) /\ Active(x) =>
-              \A i \in ItemsOf(x) : via[x][i] = "hit" => df[x][i] # f
+    <2>2. \A x \in Requests : Active(x) =>
+              \A i \in ItemsOf(x) : df[x][i] # NONE /\ via[x][i] = "hit" => df[x][i] # f
       BY <1>1 DEF IndInv, DecodeInv, DecodeOf
     <2>3. \A m \in moves : m.from = "device" => m.src # f
       BY <1>1 DEF Held, IndInv, MoveInv
@@ -448,8 +448,8 @@ THEOREM StepEvictFrame ==
       BY DEF DecodeInv
     <2>1. DecodeOf(x)
       BY DEF IndInv, DecodeInv
-    <2>2. HasPages(x) /\ Active(x) => \A i \in ItemsOf(x) : fkey'[df[x][i]] = fkey[df[x][i]]
-      <3> SUFFICES ASSUME HasPages(x), Active(x), NEW i \in ItemsOf(x)
+    <2>2. Active(x) => \A i \in ItemsOf(x) : df[x][i] # NONE => fkey'[df[x][i]] = fkey[df[x][i]]
+      <3> SUFFICES ASSUME Active(x), NEW i \in ItemsOf(x), df[x][i] # NONE
                    PROVE  fkey'[df[x][i]] = fkey[df[x][i]]
         OBVIOUS
       <3>1. df[x][i] \in Frames
@@ -476,7 +476,7 @@ THEOREM StepEvictFrame ==
       BY <2>1, <2>2, <2>3, <1>1 DEF IndInv, KeyInv, Holds
   <1>9. RouteInv' /\ CopyInv' /\ OwnInv' /\ LeaseInv' /\ Faithful' /\ Filled' /\ Resharded'
     BY <1>1 DEF IndInv, RouteInv, RouteOf, CopyInv, CopyOk, OwnInv, LeaseInv, Faithful, Filled, Resharded,
-                Holds, Active, HasPages, ItemKey, Delivered, Lay
+                Holds, Active, ReservedPages, ItemKey, Delivered, Lay
   <1> QED
     BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv
 
@@ -522,7 +522,7 @@ THEOREM StepEvictSlot ==
     BY <1>1, <1>2 DEF IndInv, KeyInv, Holds
   <1>7. RouteInv' /\ PrefillInv' /\ DecodeInv' /\ OwnInv' /\ LeaseInv' /\ Faithful' /\ Filled' /\ Resharded'
     BY <1>1 DEF IndInv, RouteInv, RouteOf, PrefillInv, PrefillOf, DecodeInv, DecodeOf, OwnInv, LeaseInv,
-                Faithful, Filled, Resharded, Holds, Active, HasPages, ItemKey, Delivered, Lay
+                Faithful, Filled, Resharded, Holds, Active, ReservedPages, ItemKey, Delivered, Lay
   <1> QED
     BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
 
@@ -543,7 +543,7 @@ THEOREM StepEvictStore ==
   <1> QED
     BY <1>1, <1>2, <1>3 DEF IndInv, TypeInv, RouteInv, RouteOf, PrefillInv, PrefillOf, DecodeInv, DecodeOf,
                          CopyInv, CopyOk, OwnInv, LeaseInv, MoveInv, KeyInv, Faithful, Filled, Resharded,
-                         Holds, Active, HasPages, ItemKey, Delivered, Lay, Hosted
+                         Holds, Active, ReservedPages, ItemKey, Delivered, Lay, Hosted
 
 -----------------------------------------------------------------------------
 (* The directory, Mooncake's events and the environment change nothing     *)
@@ -555,7 +555,7 @@ LEMMA Untouched ==
          seed' \in [Replicas -> Seeds]
   PROVE  IndInv'
   BY DEF IndInv, TypeInv, RouteInv, RouteOf, PrefillInv, PrefillOf, DecodeInv, DecodeOf, CopyInv, CopyOk,
-         OwnInv, LeaseInv, MoveInv, KeyInv, Faithful, Filled, Resharded, Holds, Active, HasPages, ItemKey,
+         OwnInv, LeaseInv, MoveInv, KeyInv, Faithful, Filled, Resharded, Holds, Active, ReservedPages, ItemKey,
          Delivered, Lay, Hosted
 
 THEOREM StepKnown ==

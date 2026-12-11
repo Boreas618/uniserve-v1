@@ -1382,7 +1382,7 @@ impl Scheduler {
                 owner: OwnerId(lend.owner),
             },
             // The importer's host reads the lent pages (a device copy on one host).
-            push: false,
+            follow: false,
             transport,
             trace,
         };
@@ -1957,6 +1957,9 @@ impl Scheduler {
             Some((is_move, req_id, index, needs))
         });
         if let Some((is_move, req_id, index, needs)) = info {
+            // Abandon speculative streaming followers on this group FIRST so follow holders never
+            // starve real handoffs or group moves.
+            self.abandon_followers_on_group(index);
             let in_flight = self.in_flight_import_needs();
             self.expand_for_import_shortage(&needs, &in_flight);
             if !is_move {
@@ -2212,32 +2215,86 @@ impl Scheduler {
         // The old owner, now lent, holds its slot row on `from_home` until the import lands (or
         // an explicit `Detach` cleans it up on failure or cancellation).
         self.exec.detaching.insert(from, from_home);
-        self.groups[to].held += 1;
-        self.pair.submit(runtime::Request::Attach {
-            owner: new,
-            group: to_group,
-        });
+
+        // If an intra-group streaming follower on target group `to` already followed `from` and
+        // finished (its follow was closed by `Lend`), adopt its already-attached owner and omit
+        // every block it already holds from the final move `Import`.
+        let adopted_follower = self
+            .handoff
+            .follower_owner_for(None, self.handoff.session, from.0)
+            .and_then(|follower_owner| {
+                let entry = self.handoff.imports.get(&follower_owner)?;
+                let usable = entry.home == to && !entry.is_follow_active();
+                if usable {
+                    self.handoff.imports.remove(&follower_owner)
+                } else {
+                    self.release_holder(follower_owner);
+                    None
+                }
+            });
+
+        let (owner, mut move_tables) = if let Some(follower) = adopted_follower {
+            let mut trimmed = Vec::new();
+            for &(class, at, count) in &tables {
+                if self.arenas.overwritten.contains(&class) {
+                    trimmed.push((class, at, count));
+                } else {
+                    trimmed.extend(super::precopy::lacking(
+                        Some(&follower.held),
+                        class,
+                        at,
+                        at.saturating_add(count),
+                    ));
+                }
+            }
+            // Re-key the `ImportPhase::Moving` entry from placeholder `new` to the adopted
+            // `follower.owner` (which is already attached and counted in `self.groups[to].held`).
+            if let Some(mut moving_entry) = self.handoff.imports.remove(&new) {
+                moving_entry.owner = follower.owner;
+                moving_entry.held = follower.held;
+                self.handoff.imports.insert(follower.owner, moving_entry);
+            }
+            (follower.owner, trimmed)
+        } else {
+            self.groups[to].held += 1;
+            self.pair.submit(runtime::Request::Attach {
+                owner: new,
+                group: to_group,
+            });
+            (new, tables)
+        };
+
         let id = RequestId(request);
-        self.set_entry_owner(id, new, to_group);
+        self.set_entry_owner(id, owner, to_group);
         self.requests.homes.insert(id, to);
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.apply_group_move_owner();
         }
+        if move_tables.is_empty() {
+            // Every block was already streamed by the intra-group follower: detach the lent
+            // source owner and finish the move immediately with zero final copy.
+            self.pair.submit(runtime::Request::Detach {
+                owner: from,
+                after: Vec::new(),
+            });
+            self.move_imported(owner);
+            return;
+        }
         let trace = self.requests.get(&id).map_or(0, |entry| entry.input.trace);
-        let needs = self.import_needs(to, &tables);
+        let needs = self.import_needs(to, &move_tables);
         let import_req = runtime::Request::Import {
-            owner: new,
-            tables,
+            owner,
+            tables: std::mem::take(&mut move_tables),
             lender: runtime::Lender {
                 endpoint: None,
                 session: self.handoff.session,
                 owner: from,
             },
-            push: false,
+            follow: false,
             transport,
             trace,
         };
-        if let Some(entry) = self.handoff.imports.get_mut(&new)
+        if let Some(entry) = self.handoff.imports.get_mut(&owner)
             && let ImportPhase::Moving { stage, .. } = &mut entry.phase
         {
             *stage = MoveStage::Importing(ImportTransfer {

@@ -424,3 +424,47 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
         **handoffs.schedule(repository),
     ) as server:
         handoffs.assert_transferred_without_prompt(server, reference)
+
+
+def test_streaming_kv_follow_transfers_multi_chunk_prompt_bit_exact(
+    repository: Path,
+    deployments: Deployments,
+):
+    """Multi-chunk prefill (`prompt_tokens > chunked_prefill_size`) streams each
+    committed KV block to the decode replica as it commits; the final handoff
+    imports only the uncommitted tail, and decode matches an undivided reference
+    bit-for-bit with zero failed imports.
+    """  # noqa: D205
+    multi_chunk_prompt = chat.long_prompt(160)
+    chunked_options = merged(OPTIONS, {"chunked_prefill_size": 256})
+
+    def _run_long(base_url: str) -> list[tuple[str, set[str]]]:
+        return chat.ranked_tokens(
+            chat.complete(
+                base_url,
+                chat.body(
+                    SERVED_MODEL,
+                    multi_chunk_prompt,
+                    MAX_TOKENS,
+                    **chat.GREEDY,
+                    **chat.NO_THINKING,
+                    logprobs=True,
+                    return_tokens_as_token_ids=True,
+                ),
+            )
+        )
+
+    with deployments.serve(chunked_options, name="undivided-chunked") as server:
+        ref = _run_long(server.base_url)
+
+    with deployments.serve(
+        merged(chunked_options, _split(None)),
+        name="split-streaming-follow",
+        calibration=deployments.calibration(),
+        **handoffs.schedule(repository),
+    ) as server:
+        got = _run_long(server.base_url)
+        failed = handoffs.failed_imports(server, 1)
+
+    assert failed == 0, "an import failed during streaming KV follow"
+    assert got == ref

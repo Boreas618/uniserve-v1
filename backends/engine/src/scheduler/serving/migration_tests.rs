@@ -1340,3 +1340,107 @@ fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly
         "only Request 1's Group 0 hold must remain after Request 2 detaches"
     );
 }
+
+/// Intra-engine multi-group streaming follow on a hybrid model (class 0 = `Appended` KV, class 1
+/// = `Overwritten` recurrent state): a follower on Group 1 streams only `Appended` blocks `[0..2)`
+/// from Group 0's running owner (skipping `Overwritten` class 1), and when `Output::Migrate` lends
+/// Group 0's owner to move to Group 1, `move_lent` adopts the already-attached follower owner
+/// (zero duplicate `Attach`) and imports ONLY the unfollowed KV tail block `(0, 2, 1)` plus the
+/// final overwritten state `(1, 0, 1)`.
+#[test]
+fn intra_group_streaming_follow_adopts_followed_blocks_and_moves_only_tail() {
+    let mut fix = TwoGroupFixture::new(Some(Duration::from_secs(30)));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (1..49).collect());
+
+    // 1. Start an intra-group streaming follow on Group 1 for all 3 KV blocks (48 tokens / 16).
+    fix.sched.start_intra_group_follow(from_owner, 1, 48, 0);
+    fix.sched.step();
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut follower_owner = None;
+    let mut follow_id = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach { owner, group } => {
+                assert_eq!(group, GroupId(1));
+                follower_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import {
+                owner,
+                tables,
+                follow,
+                ..
+            } => {
+                assert!(follow, "intra-group follow must submit follow: true");
+                assert_eq!(
+                    tables,
+                    vec![(0, 0, 3)],
+                    "streaming follow must include only Appended KV class 0 and exclude Overwritten class 1"
+                );
+                follower_owner = Some(owner);
+                follow_id = Some(pid);
+            }
+            other => panic!("unexpected intra-group follow request: {other:?}"),
+        }
+    }
+    let follower_owner = follower_owner.expect("follower attached on Group 1");
+    let follow_id = follow_id.expect("intra-group follow Import submitted");
+
+    // 2. Deliver KV blocks 0 and 1 incrementally (`done: false`).
+    fix.push_completion(
+        follow_id,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: Vec::new(),
+            done: false,
+        },
+    );
+    fix.sched.step();
+    assert_eq!(fix.sched.handoff.imports[&follower_owner].held.len(), 2);
+
+    // 3. Trigger group migration from Group 0 -> Group 1: `Lend` closes the follow (`done: true`)
+    //    and then answers `Done`. `move_lent` must adopt `follower_owner` without attaching a new
+    //    owner and import ONLY the unfollowed KV tail `(0, 2, 1)` + final overwritten state
+    //    `(1, 0, 1)`.
+    fix.start_move_to_group(1, 1);
+    let move_reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = move_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("group migration submits Request::Lend");
+    fix.push_completion(
+        follow_id,
+        Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        },
+    );
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let after_lend = fix.flush_stamped_for(GroupId(1));
+    assert!(
+        !after_lend
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Attach { .. })),
+        "adopting intra-group follower must NOT submit a second Request::Attach"
+    );
+    let final_import = after_lend.iter().find_map(|(_, req)| match req {
+        PoolRequest::Import {
+            owner,
+            tables,
+            follow,
+            ..
+        } => Some((*owner, tables.clone(), *follow)),
+        _ => None,
+    });
+    assert_eq!(
+        final_import,
+        Some((follower_owner, vec![(0, 2, 1), (1, 0, 1)], false)),
+        "final move Import must adopt follower_owner and copy ONLY unfollowed KV tail (0, 2, 1) plus final overwritten state (1, 0, 1)"
+    );
+}

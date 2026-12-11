@@ -427,6 +427,9 @@ fn scripted_units(
                                 request: id.0,
                                 scheduler: 0,
                                 engine_request: id.0,
+                                session: None,
+                                owner: None,
+                                endpoint: None,
                             };
                             // The submission is recorded before the engine answers it, so a test
                             // that read the answer to its end finds what the engine was given.
@@ -868,7 +871,10 @@ fn scripted_units(
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     Some(
-                        wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
+                        wire::to_engine::Kind::Engine(_)
+                        | wire::to_engine::Kind::ConditionPart(_)
+                        | wire::to_engine::Kind::Follow(_)
+                        | wire::to_engine::Kind::CancelFollow(_),
                     )
                     | None => Ok(()),
                 };

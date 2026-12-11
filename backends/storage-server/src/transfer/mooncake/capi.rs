@@ -26,9 +26,8 @@ pub(crate) type BatchId = u64;
 /// `INVALID_BATCH`: what `allocateBatchID` returns when it allocates none.
 pub(crate) const INVALID_BATCH: BatchId = u64::MAX;
 
-/// `OPCODE_READ`, `OPCODE_WRITE`.
+/// `OPCODE_READ`.
 pub(crate) const OPCODE_READ: c_int = 0;
-pub(crate) const OPCODE_WRITE: c_int = 1;
 
 /// `transfer_status::status`: a transfer still under way, or completed.
 pub(crate) const STATUS_WAITING: c_int = 0;

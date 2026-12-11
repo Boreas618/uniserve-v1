@@ -439,6 +439,8 @@ impl Engine {
                 max_running_requests,
                 served,
                 numerics,
+                session: opened.session,
+                storage_endpoint: config.scheduler.storage.clone(),
             },
             execution: ExecutionPlane {
                 workers: Vec::new(),

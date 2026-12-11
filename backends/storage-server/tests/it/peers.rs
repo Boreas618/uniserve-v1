@@ -105,7 +105,6 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
                 bytes: 64,
             }],
             transport: hlse::kv::Transport::Nixl,
-            write: true,
         },
         protocol::Request::Close,
     ];
@@ -168,12 +167,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
         offset: 0,
         bytes: 4,
     };
-    let reached = peer.expose(
-        "other".into(),
-        vec![other],
-        hlse::kv::Transport::Nixl,
-        false,
-    );
+    let reached = peer.expose("other".into(), vec![other], hlse::kv::Transport::Nixl);
     assert_eq!(server_error(reached), ErrorKind::Invalid);
     let mut head = Client::connect_remote(&server.tcp, remote_head(), &PEER_SECRET).unwrap();
     head.copy(
@@ -195,10 +189,9 @@ fn extent(byte: u8, offset: u64, bytes: u64) -> Extent {
 
 /// An exposure reaches exactly the ranges it names, each within its region: a range of a tensor
 /// that reaches past the tensor's own bytes, into the tensor packed after it in its storage or
-/// into the rest of its storage, is refused, and so is a span of a task that does; a range of a read-only tensor is refused for
-/// writes, and is exposed for reads; a range of an exclusive tensor is exposed for writes.
+/// into the rest of its storage, is refused, and so is a span of a task that does.
 #[test]
-fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
+fn an_exposure_reaches_its_ranges_alone() {
     let server = serving(Gpus::Hidden);
     let claim = peer_head(&server.socket)
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
@@ -221,30 +214,21 @@ fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
     .unwrap();
 
     let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
-    let mut expose = |ranges: Vec<Extent>, write: bool| {
-        peer.expose("model".into(), ranges, hlse::kv::Transport::Nixl, write)
-    };
+    let mut expose =
+        |ranges: Vec<Extent>| peer.expose("model".into(), ranges, hlse::kv::Transport::Nixl);
     // Past the weights' 32 bytes, into the norms packed after them, and past the cache's.
     assert_eq!(
-        server_error(expose(vec![extent(1, 16, 32)], false)),
+        server_error(expose(vec![extent(1, 16, 32)])),
         ErrorKind::Invalid
     );
     assert_eq!(
-        server_error(expose(vec![extent(2, 0, 33)], false)),
-        ErrorKind::Invalid
-    );
-    // The read-only weights are not exposed for writes.
-    assert_eq!(
-        server_error(expose(vec![extent(1, 0, 32)], true)),
+        server_error(expose(vec![extent(2, 0, 33)])),
         ErrorKind::Invalid
     );
     // Within their tensors, the ranges pass the server's checks: registering them is the
     // Transfer Server's, which on a host without NIXL fails as the agent does.
-    for (ranges, write) in [
-        (vec![extent(1, 0, 32)], false),
-        (vec![extent(2, 8, 24)], true),
-    ] {
-        match expose(ranges, write) {
+    for ranges in [vec![extent(1, 0, 32)], vec![extent(2, 8, 24)]] {
+        match expose(ranges) {
             Ok(_) => {}
             Err(Error::Server {
                 kind: ErrorKind::Resource,
@@ -356,7 +340,6 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
         deployment: "model".into(),
         ranges,
         transport: hlse::kv::Transport::Nixl,
-        write: false,
     };
     borrower.submit(&read, &[]).unwrap();
     borrower.close().unwrap();
@@ -388,4 +371,144 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
         completed += 1;
         prefill.complete_batches(0, completed);
     }
+}
+
+/// Cross-host streaming KV follow over a single peer connection:
+/// 1. `Client::follow` borrows a running owner's committed blocks once, returning its memory and
+///    all ranks even when only block 0 has committed.
+/// 2. Subsequent `Request::Commit`s push `Event::FollowBatch` over the same connection with zero
+///    extra `Borrow`s.
+/// 3. `Request::Lend` pushes `Event::FollowEnded`.
+/// 4. Returning the follow borrow (`give_back`) releases follow holds WITHOUT destroying the
+///    lender's final `Lend`, so the final `Borrow` still sees all blocks (including uncommitted
+///    tail block 2).
+#[test]
+fn a_peer_follow_streams_committed_batches_and_return_preserves_final_lend() {
+    use ::storage::protocol::Event;
+
+    let lender = serving(Gpus::Hidden);
+    let claim = peer_head(&lender.socket)
+        .claim(
+            Claimant::Head,
+            0,
+            vec![scope("prefill", 0), scope("decode", 1), scope("decode", 2)],
+            Vec::new(),
+        )
+        .unwrap();
+    let _ranks = handoff_ranks(&lender.socket, claim);
+    let mut engine = engine_head(&lender.socket, 0, claim);
+    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+    let prefill = &mut schedulers[0];
+
+    // Prefill owner 1 grows 3 blocks (`0..3`) and commits block 0.
+    attach(prefill, 1, PREFILL);
+    assert!(allocates(prefill, 1, 3));
+    prefill.complete_batches(0, 1);
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 0,
+            key: crate::server::key(11),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+
+    // Peer connects once and subscribes with `follow`.
+    let mut follower = Client::connect_peer(&lender.tcp, "model", &PEER_SECRET).unwrap();
+    let initial = follower.follow("model".into(), opened.session, 1).unwrap();
+    assert!(!initial.ranks.is_empty(), "Follow must return memory ranks");
+    let initial_pos: Vec<(u8, u32)> = initial
+        .pages
+        .iter()
+        .map(|(class, position, _)| (*class, *position))
+        .collect();
+    assert_eq!(initial_pos, vec![(crate::sessions::KV, 0)]);
+
+    // Prefill commits block 1 -> follower receives `Event::FollowBatch` with `(KV, 1)`.
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 1,
+            key: crate::server::key(12),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    let next_ev = |client: &mut Client| -> Event {
+        match client
+            .wait_next_event(None, Some(Instant::now() + PATIENCE))
+            .unwrap()
+        {
+            ::storage::client::Wait::Done((event, _)) => event,
+            other => panic!("expected peer follow event, got {other:?}"),
+        }
+    };
+    match next_ev(&mut follower) {
+        Event::FollowBatch {
+            session,
+            owner,
+            pages,
+            ..
+        } => {
+            assert_eq!((session, owner), (opened.session, 1));
+            let pos: Vec<(u8, u32)> = pages
+                .iter()
+                .map(|(class, position, _)| (*class, *position))
+                .collect();
+            assert_eq!(pos, vec![(crate::sessions::KV, 1)]);
+        }
+        other => panic!("expected Event::FollowBatch, got {other:?}"),
+    }
+
+    // Prefill lends owner 1 (position 2 is uncommitted tail) -> follower receives `FollowEnded`.
+    assert_eq!(
+        prefill.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: Duration::from_secs(30).as_nanos() as u64,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+    match next_ev(&mut follower) {
+        Event::FollowEnded { session, owner, .. } => {
+            assert_eq!((session, owner), (opened.session, 1));
+        }
+        other => panic!("expected Event::FollowEnded, got {other:?}"),
+    }
+
+    // Returning the follow borrow MUST NOT destroy the lender's final `Lend`.
+    follower
+        .give_back("model".into(), opened.session, 1)
+        .unwrap();
+    follower.close().unwrap();
+
+    // Final `Borrow` from a new peer connection still sees all 3 blocks (0, 1, and tail 2)!
+    let mut final_borrower = Client::connect_peer(&lender.tcp, "model", &PEER_SECRET).unwrap();
+    let final_lent = final_borrower
+        .borrow("model".into(), opened.session, 1)
+        .unwrap();
+    let mut final_pos: Vec<(u8, u32)> = final_lent
+        .pages
+        .iter()
+        .map(|(class, position, _)| (*class, *position))
+        .collect();
+    final_pos.sort();
+    assert_eq!(
+        final_pos,
+        vec![
+            (crate::sessions::KV, 0),
+            (crate::sessions::KV, 1),
+            (crate::sessions::KV, 2),
+        ]
+    );
+    final_borrower
+        .give_back("model".into(), opened.session, 1)
+        .unwrap();
+    final_borrower.close().unwrap();
 }

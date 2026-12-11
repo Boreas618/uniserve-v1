@@ -1100,7 +1100,7 @@ impl Driver {
                         owner: OwnerId(1),
                     },
                 },
-                push: false,
+                follow: false,
                 transport: storage::runtime::TransportCode(0),
                 trace: 0,
             },

@@ -22,7 +22,7 @@ use vstd::prelude::*;
 use crate::key::Key;
 use crate::machine::Machine;
 use crate::storage::{
-    Completion, GroupId, HostAttachment, Open, OwnerId, Page, Request, RequestId, Segment,
+    Completion, GroupId, HostAttachment, Lender, Open, OwnerId, Page, Request, RequestId, Segment,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -33,7 +33,7 @@ use super::pages::{Allocate, Migrate, Move, Reply};
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]
 use super::spec::{spec_p1_isolation, spec_p5_trial_visibility};
-use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
+use super::{BufferPool, ClientId, LentBlocks, NamedPage, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
 
@@ -104,6 +104,26 @@ pub enum Input {
         peer: u64,
         client: ClientId,
         owner: OwnerId,
+    },
+    /// Start a single-borrow cross-host streaming follow of running owner `(client, owner)`
+    /// for peer connection `peer` ([`BufferPool::borrow_follow`]).
+    BorrowFollow {
+        peer: u64,
+        client: ClientId,
+        owner: OwnerId,
+    },
+    /// Notify a receiver-side remote follow `(queue, request)` that its remote lender committed
+    /// `positions` (`(class, pos)`).
+    FollowBatch {
+        queue: QueueId,
+        request: RequestId,
+        positions: Vec<(u8, u32)>,
+    },
+    /// Notify a receiver-side remote follow `(queue, request)` that its remote lender ended
+    /// streaming (lent, detached, closed, or disconnected).
+    FollowEnded {
+        queue: QueueId,
+        request: RequestId,
     },
     /// Return a lend of `(client, owner)`.
     GiveBack { client: ClientId, owner: OwnerId },
@@ -188,6 +208,35 @@ pub enum Output {
         client: ClientId,
         region: u8,
         cap_units: Option<u32>,
+    },
+    /// Receiver-side prompt asking the backend to open a single-borrow cross-host follow stream
+    /// to `lender` for follow request `(queue, request)`.
+    FollowRemote {
+        queue: QueueId,
+        request: RequestId,
+        lender: Lender,
+    },
+    /// Receiver-side prompt asking the backend to end and return the single cross-host follow
+    /// borrow for `(queue, request)`.
+    StopFollowRemote {
+        queue: QueueId,
+        request: RequestId,
+    },
+    /// Lender-side streaming update pushing newly committed blocks to peer connection `peer`
+    /// under its existing borrow of `(client, owner)`.
+    FollowBatch {
+        peer: u64,
+        client: ClientId,
+        owner: OwnerId,
+        blocks: Vec<(u8, u32, Vec<NamedPage>)>,
+    },
+    /// Lender-side streaming end notification telling peer connection `peer` that `(client, owner)`
+    /// will commit no more blocks under this follow stream (the borrow remains held until return
+    /// or revocation).
+    FollowEnded {
+        peer: u64,
+        client: ClientId,
+        owner: OwnerId,
     },
 }
 
@@ -303,7 +352,9 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
             post,
             |o: Output| o is Segment,
         ),
-        Input::Borrow { .. } => spec_responds(pre, post, |o: Output| o is Borrowed),
+        Input::Borrow { .. } | Input::BorrowFollow { .. } => {
+            spec_responds(pre, post, |o: Output| o is Borrowed)
+        }
         Input::Close(_)
         | Input::Request { .. }
         | Input::Advance { .. }
@@ -312,6 +363,8 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::Lost { .. }
         | Input::CommitUpdate(_)
         | Input::RollBack(_)
+        | Input::FollowBatch { .. }
+        | Input::FollowEnded { .. }
         | Input::Reply(_) => post.responses == pre.responses,
     }
     &&& match input {
@@ -494,6 +547,20 @@ impl Machine for BufferPool {
                 let lent = self.borrow(peer, client, owner);
                 self.respond(Output::Borrowed(lent));
             }
+            Input::BorrowFollow {
+                peer,
+                client,
+                owner,
+            } => {
+                let lent = self.borrow_follow(peer, client, owner);
+                self.respond(Output::Borrowed(lent));
+            }
+            Input::FollowBatch {
+                queue,
+                request,
+                positions,
+            } => self.follow_remote_batch((queue, request), positions),
+            Input::FollowEnded { queue, request } => self.follow_remote_ended((queue, request)),
             Input::GiveBack { client, owner } => {
                 let changed = self.give_back(client, owner);
                 self.respond(Output::Changed(changed));

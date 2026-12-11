@@ -78,6 +78,7 @@ use crate::batch::{BatchId, BatchOutput, Capacity, Generations, Numerics, Schedu
 use arenas::{ArenaState, ContextDecls};
 use block_tracker::BlockTracker;
 use execution::ExecutionState;
+pub(crate) use execution::request_initial_owner;
 pub(crate) use group::WorkerGroup;
 use group::{declarations, resolved};
 use handoff::{HandoffState, PendingImport};
@@ -100,6 +101,21 @@ pub use types::{
     Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor, GraphLimits, ModelCheckpoint, Output,
     TailState, ceilings,
 };
+
+/// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowRequest {
+    /// Remote Storage Server TCP endpoint (`None` for same-host pool).
+    pub endpoint: Option<String>,
+    /// Lender Storage Server session ID.
+    pub session: u32,
+    /// Lender owner ID on `session`.
+    pub owner: OwnerId,
+    /// Total prompt token count (determines full committed blocks to follow).
+    pub prompt_tokens: u32,
+    /// Request trace ID (`0` if untraced).
+    pub trace: u64,
+}
 
 /// What reaches the scheduler's thread, on its one channel (vLLM's engine-core input queue).
 ///
@@ -241,6 +257,14 @@ pub enum Message {
         handoff: Vec<RequestId>,
         keep: Vec<RequestId>,
         reply: Sender<()>,
+    },
+    /// Begin streaming KV follow for a prefill request running on another replica (`ToEngine::Follow`).
+    Follow(FollowRequest),
+    /// Cancel an in-flight streaming KV follow (`ToEngine::CancelFollow`).
+    CancelFollow {
+        endpoint: Option<String>,
+        session: u32,
+        owner: OwnerId,
     },
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
@@ -1035,6 +1059,12 @@ impl Scheduler {
                 keep,
                 reply,
             } => self.set_transfer(handoff, keep, reply),
+            Message::Follow(follow) => self.start_cross_replica_follow(follow),
+            Message::CancelFollow {
+                endpoint,
+                session,
+                owner,
+            } => self.cancel_cross_replica_follow(endpoint, session, owner),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());

@@ -81,7 +81,7 @@ use platform::{
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
-use super::network::{Direction, Inbound, Lease, Network, Source};
+use super::network::{Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
 use super::transport::{ActiveTransfer, RegionHandle, RowTransfer, remote_path};
@@ -1653,11 +1653,7 @@ impl Copier for HostCopier {
     }
 }
 
-type NetworkSubBatch = (
-    String,
-    Direction,
-    Vec<(RegionHandle, Arc<Source>, RowTransfer)>,
-);
+type NetworkSubBatch = (String, Vec<(RegionHandle, Arc<Source>, RowTransfer)>);
 
 /// In-flight RDMA transfer(s) submitted for one [`NetworkCopier`] batch.
 struct NetworkFlight {
@@ -1811,11 +1807,11 @@ impl Copier for NetworkCopier<'_> {
 
 fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTransfer, String> {
     let refs: Vec<(RegionHandle, &super::transport::RemoteTarget, RowTransfer)> = sub
-        .2
+        .1
         .iter()
         .map(|(local, remote, transfer)| (*local, &remote.reach, *transfer))
         .collect();
-    network.post_batch(&sub.0, sub.1, &refs)
+    network.post_batch(&sub.0, &refs)
 }
 
 /// Resolves local registrations (cached per `(transport, mapping_id)` across the batch) and
@@ -1828,65 +1824,28 @@ fn prepare_network_sub_batches(
     let mut reg_cache: HashMap<(Transport, u64), RegionHandle> = HashMap::new();
     let mut resolved = Vec::with_capacity(pieces.len());
     for piece in pieces {
-        let (remote, mapped, hold, transfer, dst_key, dst_interval) =
-            match (&piece.source, &piece.destination) {
-                (End::Remote(source), End::Given { mapped, hold }) => {
-                    let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
-                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-                    let dst_end = piece
-                        .destination_offset
-                        .checked_add(span)
-                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-                    (
-                        source,
-                        mapped,
-                        hold,
-                        RowTransfer {
-                            direction: Direction::Read,
-                            local_offset: piece.destination_offset,
-                            local_pitch: piece.destination_pitch,
-                            remote_offset: piece.source_offset,
-                            remote_pitch: piece.source_pitch,
-                            row_bytes: piece.bytes,
-                            rows: piece.rows,
-                        },
-                        mapped.id(),
-                        (piece.destination_offset, dst_end),
-                    )
-                }
-                (End::Given { mapped, hold }, End::Remote(destination)) => {
-                    let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
-                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-                    let dst_end = piece
-                        .destination_offset
-                        .checked_add(span)
-                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-                    (
-                        destination,
-                        mapped,
-                        hold,
-                        RowTransfer {
-                            direction: Direction::Write,
-                            local_offset: piece.source_offset,
-                            local_pitch: piece.source_pitch,
-                            remote_offset: piece.destination_offset,
-                            remote_pitch: piece.destination_pitch,
-                            row_bytes: piece.bytes,
-                            rows: piece.rows,
-                        },
-                        Arc::as_ptr(destination) as usize as u64,
-                        (piece.destination_offset, dst_end),
-                    )
-                }
-                _ => {
-                    return Err(
-                        "a READ or a WRITE moves bytes between another host's storage and this \
-                         host's"
-                            .into(),
-                    );
-                }
-            };
-        let transport = remote.reach.transport();
+        let (End::Remote(source), End::Given { mapped, hold }) =
+            (&piece.source, &piece.destination)
+        else {
+            return Err("a READ moves bytes from another host's storage into this host's".into());
+        };
+        let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
+            .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+        let dst_end = piece
+            .destination_offset
+            .checked_add(span)
+            .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+        let transfer = RowTransfer {
+            local_offset: piece.destination_offset,
+            local_pitch: piece.destination_pitch,
+            remote_offset: piece.source_offset,
+            remote_pitch: piece.source_pitch,
+            row_bytes: piece.bytes,
+            rows: piece.rows,
+        };
+        let dst_key = mapped.id();
+        let dst_interval = (piece.destination_offset, dst_end);
+        let transport = source.reach.transport();
         let cache_key = (transport, mapped.id());
         let local = match reg_cache.get(&cache_key) {
             Some(&cached) => cached,
@@ -1896,7 +1855,7 @@ fn prepare_network_sub_batches(
                 handle
             }
         };
-        resolved.push((local, Arc::clone(remote), transfer, dst_key, dst_interval));
+        resolved.push((local, Arc::clone(source), transfer, dst_key, dst_interval));
     }
 
     Ok(partition_network_sub_batches(resolved))
@@ -1927,11 +1886,7 @@ fn partition_network_sub_batches(
             // piece is posted; move into sequential `serialized` sub-batches and reset trackers.
             in_serialized = true;
             dst_ranges.clear();
-            serialized.push_back((
-                remote.endpoint.clone(),
-                transfer.direction,
-                vec![(local, remote, transfer)],
-            ));
+            serialized.push_back((remote.endpoint.clone(), vec![(local, remote, transfer)]));
             dst_ranges.entry(dst_key).or_default().push(dst_interval);
             current_descs = item_descs;
             continue;
@@ -1944,22 +1899,17 @@ fn partition_network_sub_batches(
         };
         let can_append = target_list.as_ref().is_some_and(|batch| {
             batch.0 == remote.endpoint
-                && batch.1 == transfer.direction
-                && batch.2.first().is_some_and(|(_, first_remote, _)| {
+                && batch.1.first().is_some_and(|(_, first_remote, _)| {
                     first_remote.reach.same_target(&remote.reach)
                 })
                 && current_descs.saturating_add(item_descs) <= MAX_NETWORK_BATCH_DESCRIPTORS
         });
 
         if can_append && let Some(batch) = target_list {
-            batch.2.push((local, remote, transfer));
+            batch.1.push((local, remote, transfer));
             current_descs = current_descs.saturating_add(item_descs);
         } else {
-            let new_batch = (
-                remote.endpoint.clone(),
-                transfer.direction,
-                vec![(local, remote, transfer)],
-            );
+            let new_batch = (remote.endpoint.clone(), vec![(local, remote, transfer)]);
             if in_serialized {
                 serialized.push_back(new_batch);
             } else {
@@ -2028,37 +1978,19 @@ fn coalesce_inbound(moves: Vec<Inbound>) -> Vec<Inbound> {
 
 /// Returns whether every move in `moves` writes a strictly disjoint destination byte interval.
 fn inbound_destinations_disjoint(moves: &[Inbound]) -> bool {
-    type RemoteDstKey<'a> = (&'a str, &'a str, &'a ::storage::protocol::Region);
     let mut local_dsts: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
-    let mut remote_dsts: HashMap<RemoteDstKey<'_>, Vec<(u64, u64)>> = HashMap::new();
 
     for m in moves {
-        match m.direction {
-            Direction::Read => {
-                let Some(extent) = piece_extent(m.rows, m.bytes, m.local_pitch) else {
-                    return false;
-                };
-                let Some(end) = m.local_offset.checked_add(extent) else {
-                    return false;
-                };
-                local_dsts
-                    .entry(m.local.id())
-                    .or_default()
-                    .push((m.local_offset, end));
-            }
-            Direction::Write => {
-                let Some(extent) = piece_extent(m.rows, m.bytes, m.remote_pitch) else {
-                    return false;
-                };
-                let Some(end) = m.remote_offset.checked_add(extent) else {
-                    return false;
-                };
-                remote_dsts
-                    .entry((&m.endpoint, &m.deployment, &m.region))
-                    .or_default()
-                    .push((m.remote_offset, end));
-            }
-        }
+        let Some(extent) = piece_extent(m.rows, m.bytes, m.local_pitch) else {
+            return false;
+        };
+        let Some(end) = m.local_offset.checked_add(extent) else {
+            return false;
+        };
+        local_dsts
+            .entry(m.local.id())
+            .or_default()
+            .push((m.local_offset, end));
     }
 
     let all_disjoint = |intervals: &mut [(u64, u64)]| {
@@ -2068,9 +2000,6 @@ fn inbound_destinations_disjoint(moves: &[Inbound]) -> bool {
     local_dsts
         .values_mut()
         .all(|intervals| all_disjoint(intervals))
-        && remote_dsts
-            .values_mut()
-            .all(|intervals| all_disjoint(intervals))
 }
 
 fn can_merge_inbound(prev: &Inbound, next: &Inbound) -> bool {
@@ -2079,7 +2008,6 @@ fn can_merge_inbound(prev: &Inbound, next: &Inbound) -> bool {
         && prev.bytes > 0
         && next.bytes > 0
         && prev.round == next.round
-        && prev.direction == next.direction
         && prev.transport == next.transport
         && prev.local.id() == next.local.id()
         && prev.endpoint == next.endpoint
@@ -2091,21 +2019,13 @@ fn can_merge_inbound(prev: &Inbound, next: &Inbound) -> bool {
 }
 
 fn coalesce_disjoint_inbound(moves: Vec<Inbound>, out: &mut Vec<Inbound>) {
-    type BucketKey = (
-        String,
-        String,
-        Direction,
-        Transport,
-        ::storage::protocol::Region,
-        u64,
-    );
+    type BucketKey = (String, String, Transport, ::storage::protocol::Region, u64);
     let mut order: Vec<BucketKey> = Vec::new();
     let mut buckets: HashMap<BucketKey, Vec<Inbound>> = HashMap::new();
     for m in moves {
         let key = (
             m.endpoint.clone(),
             m.deployment.clone(),
-            m.direction,
             m.transport,
             m.region.clone(),
             m.local.id(),
@@ -2180,7 +2100,7 @@ pub(super) fn pieces(
             Ok(Sources { pieces, leases })
         }
         Err(failed) => {
-            let _ = network.unexpose(leases, false);
+            network.unexpose(leases);
             Err(failed)
         }
     }
@@ -2223,40 +2143,6 @@ fn build_pieces(
             mapped: Arc::clone(&copy.local),
             hold: copy.hold.clone(),
         };
-        if copy.direction == Direction::Write {
-            // A WRITE posts from this host's allocation into the other host's region.
-            let reg_key = (transport, copy.local.id());
-            if !registered_local.contains(&reg_key) {
-                network
-                    .register_local(transport, &copy.local, copy.hold.as_ref())
-                    .map_err(copy_err)?;
-                registered_local.insert(reg_key);
-            }
-            let link = Link {
-                source: copy.local.link_end(),
-                destination: source.end.clone(),
-            };
-            pieces.push((
-                ThreadKey {
-                    link,
-                    runner: Runner::Network,
-                    path: Some(remote_path(transport)),
-                },
-                Piece {
-                    task,
-                    source: local,
-                    source_offset: copy.local_offset,
-                    destination: End::Remote(Arc::clone(source)),
-                    destination_offset: remote_offset,
-                    bytes: copy.bytes,
-                    rows: copy.rows,
-                    source_pitch: copy.local_pitch,
-                    destination_pitch: copy.remote_pitch,
-                    round: copy.round,
-                },
-            ));
-            continue;
-        }
         let read = Piece {
             task,
             source: End::Remote(Arc::clone(source)),
@@ -2722,7 +2608,6 @@ mod tests {
     fn test_inbound(
         region_id: u64,
         local: &Arc<Mapping>,
-        direction: Direction,
         (remote_offset, local_offset): (u64, u64),
         (bytes, rows, pitch): (u64, u64, u64),
         round: u32,
@@ -2730,7 +2615,6 @@ mod tests {
         Inbound {
             endpoint: "peer-0:41007".to_owned(),
             deployment: "dep".to_owned(),
-            direction,
             transport: Transport::Nixl,
             region: ::storage::protocol::Region::Part {
                 region: format!("region-{region_id}"),
@@ -2766,7 +2650,6 @@ mod tests {
                 moves.push(test_inbound(
                     bucket,
                     local,
-                    Direction::Read,
                     (i * span, local_base + i * span),
                     (span, 1, 0),
                     0,
@@ -2777,7 +2660,6 @@ mod tests {
         moves.push(test_inbound(
             0,
             &local_a,
-            Direction::Read,
             (640 * span, 640 * span),
             (4096, 4, 4096),
             0,
@@ -2786,7 +2668,6 @@ mod tests {
         moves.push(test_inbound(
             0,
             &local_a,
-            Direction::Read,
             (640 * span + 16_384, 640 * span + 16_384),
             (4096, 1, 0),
             1,
@@ -2811,8 +2692,8 @@ mod tests {
         // Overlapping destination (WAW): move 0 writes [0..8192), move 1 writes [4096..12288).
         // Must NOT reorder and must preserve exact sequence.
         let waw_read = vec![
-            test_inbound(1, &local, Direction::Read, (8192, 0), (8192, 1, 0), 0),
-            test_inbound(1, &local, Direction::Read, (0, 4096), (8192, 1, 0), 0),
+            test_inbound(1, &local, (8192, 0), (8192, 1, 0), 0),
+            test_inbound(1, &local, (0, 4096), (8192, 1, 0), 0),
         ];
         let out = coalesce_inbound(waw_read);
         assert_eq!(out.len(), 2);
@@ -2821,20 +2702,10 @@ mod tests {
         assert_eq!(out[1].remote_offset, 0);
         assert_eq!(out[1].local_offset, 4096);
 
-        // Same for Direction::Write with overlapping remote destination.
-        let waw_write = vec![
-            test_inbound(1, &local, Direction::Write, (0, 8192), (8192, 1, 0), 0),
-            test_inbound(1, &local, Direction::Write, (4096, 0), (8192, 1, 0), 0),
-        ];
-        let out_write = coalesce_inbound(waw_write);
-        assert_eq!(out_write.len(), 2);
-        assert_eq!(out_write[0].remote_offset, 0);
-        assert_eq!(out_write[1].remote_offset, 4096);
-
         // A zero-byte span adjacent to a valid span must never be silently absorbed.
         let with_zero = vec![
-            test_inbound(1, &local, Direction::Read, (0, 0), (4096, 1, 0), 0),
-            test_inbound(1, &local, Direction::Read, (4096, 4096), (0, 1, 0), 0),
+            test_inbound(1, &local, (0, 0), (4096, 1, 0), 0),
+            test_inbound(1, &local, (4096, 4096), (0, 1, 0), 0),
         ];
         let out_zero = coalesce_inbound(with_zero);
         assert_eq!(out_zero.len(), 2);
@@ -2929,7 +2800,6 @@ mod tests {
                     local_handle,
                     Arc::clone(&source),
                     RowTransfer {
-                        direction: Direction::Read,
                         local_offset: off,
                         local_pitch: 0,
                         remote_offset: off,
@@ -2945,7 +2815,7 @@ mod tests {
 
         let (disjoint_only, serialized_empty) = partition_network_sub_batches(items.clone());
         assert_eq!(disjoint_only.len(), 1);
-        assert_eq!(disjoint_only[0].2.len(), 200);
+        assert_eq!(disjoint_only[0].1.len(), 200);
         assert!(serialized_empty.is_empty());
 
         // Add a non-contiguous 2D piece with 400 rows (200 + 400 = 600 > 512) -> splits disjoint.
@@ -2954,7 +2824,6 @@ mod tests {
             local_handle,
             Arc::clone(&source),
             RowTransfer {
-                direction: Direction::Read,
                 local_offset: wide_off,
                 local_pitch: 8192,
                 remote_offset: wide_off,
@@ -2970,7 +2839,6 @@ mod tests {
             local_handle,
             source,
             RowTransfer {
-                direction: Direction::Read,
                 local_offset: 0,
                 local_pitch: 0,
                 remote_offset: 4096,
@@ -2983,9 +2851,9 @@ mod tests {
         ));
         let (disjoint, serialized) = partition_network_sub_batches(items);
         assert_eq!(disjoint.len(), 2);
-        assert_eq!(disjoint[0].2.len(), 200);
-        assert_eq!(disjoint[1].2.len(), 1);
+        assert_eq!(disjoint[0].1.len(), 200);
+        assert_eq!(disjoint[1].1.len(), 1);
         assert_eq!(serialized.len(), 1);
-        assert_eq!(serialized[0].2.len(), 1);
+        assert_eq!(serialized[0].1.len(), 1);
     }
 }

@@ -59,9 +59,6 @@ enum Handling {
     /// A peer's exposure, checked and resolved, responded once the Transfer Server placed its
     /// ranges.
     Exposing(transfers::Exposing),
-    /// The end of a peer's written exposure by this number, responded once the Transfer Server
-    /// copied its places into its ranges.
-    Landing(u64),
     /// A response whose descriptors travel with it and are not the server's to keep: the queue
     /// pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),

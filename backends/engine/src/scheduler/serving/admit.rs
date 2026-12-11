@@ -761,6 +761,15 @@ impl Scheduler {
             .requests
             .get(&id)
             .and_then(|entry| entry.input.lend.clone());
+        // Wait for an active streaming follow to emit its terminal `Followed { done: true }`
+        // (guaranteed by `BufferPool::lend` closing all follows of the lent owner) so the final
+        // batch lands and is adopted cleanly without racing the final `Request::Import`.
+        if lend
+            .as_ref()
+            .is_some_and(|lend| self.has_active_follow_for(lend))
+        {
+            return Entering::Waits;
+        }
         let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));
         if let Some(taken) = holder.take_if(|taken| !homes.contains(&taken.home)) {
             self.exec.detaching.insert(taken.owner, taken.home);
@@ -795,8 +804,23 @@ impl Scheduler {
         // (`Map` before `Admit`): its owner is attached to its home group first, so the
         // map's `Pin` names it and lands ahead of its first `Grow`.
         let group = self.groups[home].id();
+        let is_fresh_transfer = holder.is_none()
+            && self.requests.get(&id).is_some_and(|entry| {
+                entry.input.transfer && entry.input.lend.is_none() && entry.owner.is_none()
+            });
         let owner = match holder.as_ref() {
             Some(taken) => taken.owner,
+            None if is_fresh_transfer => {
+                let candidate =
+                    super::super::request_initial_owner(u64::from(self.policy.index), id);
+                if self.exec.detaching.contains_key(&candidate)
+                    || self.handoff.lending.contains_key(&candidate)
+                {
+                    self.alloc_owner()
+                } else {
+                    candidate
+                }
+            }
             None => self.alloc_owner(),
         };
         self.set_entry_owner(id, owner, group);
@@ -849,6 +873,8 @@ impl Scheduler {
             .as_ref()
             .map(|lend| (lend.tokens as usize).min(prompt.len()));
         let salt = salt(&self.key_root(home), input);
+        let will_transfer = input.transfer;
+        let trace = input.trace;
         let chain = self.chains.try_take(id);
         if let Some(ref chained) = chain {
             self.anchor_shared_prefix_snapshots(home, chained);
@@ -861,6 +887,7 @@ impl Scheduler {
             || adopted
             || lent_here
             || self.bound_skips_prefix_read(home);
+        let prompt_len = prompt.len();
         let arrival = Arrival {
             request: id.0,
             prompt,
@@ -894,7 +921,59 @@ impl Scheduler {
         self.requests.homes.insert(id, home);
         self.take(Input::Arrived(arrival));
         self.perform();
+        // Intra-engine multi-group streaming follow: when a multi-chunk prompt is admitted on one
+        // group of a multi-group scheduler, ask the serving schedule which group will decode it;
+        // if that differs from `home`, start a local follower on the predicted decode group.
+        let chunk = self
+            .policy
+            .config
+            .chunked_prefill_size
+            .map(std::num::NonZeroUsize::get);
+        if self.groups.len() > 1
+            && !adopted
+            && lend.is_none()
+            && !will_transfer
+            && chunk.is_some_and(|c| prompt_len > c)
+            && let Some(dest_home) = self.predict_decode_group(id, home, prompt_len)
+            && dest_home != home
+        {
+            self.start_intra_group_follow(owner, dest_home, prompt_len, trace);
+        }
         Entering::Entered
+    }
+
+    /// Asks the serving schedule (`schedule.pick`) which worker group would decode request `id`
+    /// once its prompt of `prompt_len` tokens finishes computing, using a hypothetical decode-ready
+    /// view without mutating serving state.
+    fn predict_decode_group(
+        &mut self,
+        id: RequestId,
+        home: usize,
+        prompt_len: usize,
+    ) -> Option<usize> {
+        let mut inputs = self.inputs();
+        inputs.set_decode_probe(id.0, u32::try_from(prompt_len).unwrap_or(u32::MAX));
+        let budget = self.step_budget();
+        let groups: Vec<Group> = (0..self.groups.len())
+            .map(|pos| {
+                let free = self.room_positions(pos);
+                let running = if pos == home {
+                    vec![View::new(ViewId(id.0), Some(pos))]
+                } else {
+                    Vec::new()
+                };
+                Group::new(pos, free, running)
+            })
+            .collect();
+        let views = vec![View::new(ViewId(id.0), Some(home))];
+        self.schedule.serve(inputs);
+        let answered = self.schedule.pick(views, groups, budget).ok()?;
+        for (group_idx, work) in answered {
+            if work.iter().any(|&(req_idx, _)| req_idx == 0) {
+                return Some(group_idx);
+            }
+        }
+        None
     }
 
     /// The root of the keys of a request homed on group `index`: the page seed of each of the

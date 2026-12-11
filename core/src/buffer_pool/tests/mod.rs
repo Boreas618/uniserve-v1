@@ -152,6 +152,8 @@ struct Fixture {
     free_pages: BTreeMap<u32, BTreeSet<u64>>,
     /// The group each owner was attached to.
     groups: BTreeMap<u64, GroupId>,
+    /// Follow control outputs emitted via `outbox.asked`.
+    follow_outputs: Vec<Output>,
 }
 
 impl Fixture {
@@ -261,6 +263,7 @@ impl Fixture {
             pending: Vec::new(),
             free_pages: BTreeMap::new(),
             groups: BTreeMap::new(),
+            follow_outputs: Vec::new(),
         };
         // The serving scheduler's allocator answers for the KV arena, which both groups' KV
         // class names.
@@ -350,6 +353,13 @@ impl Fixture {
                 // The fixture's allocator moves nothing on its own, so fixity changes none of
                 // its answers.
                 Output::Fixed { .. } => continue,
+                out @ (Output::FollowRemote { .. }
+                | Output::StopFollowRemote { .. }
+                | Output::FollowBatch { .. }
+                | Output::FollowEnded { .. }) => {
+                    self.follow_outputs.push(out);
+                    continue;
+                }
                 other => panic!("the fixture's allocator carries out no {other:?}"),
             };
             crate::machine::Machine::take(&mut self.pool, input);
@@ -565,7 +575,7 @@ fn import(owner: u64, at: u32, count: u32, lent: u64) -> Request {
         owner: OwnerId(owner),
         tables: vec![(KV, at, count)],
         lender: lender(SERVING, lent),
-        push: false,
+        follow: false,
         transport: crate::storage::TransportCode(0),
         trace: 0,
     }

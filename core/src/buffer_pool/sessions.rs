@@ -5180,6 +5180,7 @@ impl BufferPool {
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);
+        self.close_follows_for_client(client);
         self.maintenance_remove_client(client);
         let ghost before = *self;
         self.outbox.remove_client_completions(client);

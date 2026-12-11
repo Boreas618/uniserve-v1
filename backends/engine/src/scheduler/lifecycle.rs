@@ -186,6 +186,7 @@ impl Scheduler {
         self.end_waiting(cause);
         self.end_bounds(None);
         self.abort_precopy();
+        self.release_all_followers();
         self.abort_prefix_seeding();
         let deadline_ns = deadline.map(registry::clock::at);
         let fallback_ns = fallback_instant.map(registry::clock::at);
@@ -545,6 +546,7 @@ impl Scheduler {
         self.lifecycle.stopped = true;
         self.tier.pending_detaches.clear();
         self.abort_precopy();
+        self.release_all_followers();
         self.abort_prefix_seeding();
         self.obs.flush_outbox();
         self.obs.emit(Output::Failed(error));
@@ -571,6 +573,7 @@ impl Scheduler {
     pub(super) fn shutdown(&mut self) {
         self.tier.pending_detaches.clear();
         self.abort_precopy();
+        self.release_all_followers();
         self.abort_prefix_seeding();
         self.abort_all();
         self.lifecycle.stopped = true;

@@ -783,21 +783,19 @@ impl Client {
         }
     }
 
-    /// See [`Request::Expose`]: `ranges` of `deployment`'s regions, read, and written too when
-    /// `write`. Returns the exposure, which [`Client::unexpose`] ends, the metadata of the agent
-    /// of `transport` in the server's Transfer Server, and each range's registration, in order.
+    /// See [`Request::Expose`]: `ranges` of `deployment`'s regions exposed for READs. Returns the
+    /// exposure, which [`Client::unexpose`] ends, the metadata of the agent of `transport` in the
+    /// server's Transfer Server, and each range's registration, in order.
     pub fn expose(
         &mut self,
         deployment: String,
         ranges: Vec<Extent>,
         transport: hlse::kv::Transport,
-        write: bool,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {
             deployment,
             ranges,
             transport,
-            write,
         };
         match self.request(&request, &[])?.0 {
             Response::Exposed {
@@ -818,10 +816,9 @@ impl Client {
         }
     }
 
-    /// See [`Request::Unexpose`]: a written exposure's places are copied into its ranges first
-    /// when `land`.
-    pub fn unexpose(&mut self, exposure: u64, land: bool) -> Result<()> {
-        match self.request(&Request::Unexpose { exposure, land }, &[])?.0 {
+    /// See [`Request::Unexpose`]: end a READ exposure and release its staging places.
+    pub fn unexpose(&mut self, exposure: u64) -> Result<()> {
+        match self.request(&Request::Unexpose { exposure }, &[])?.0 {
             Response::Unexposed => Ok(()),
             other => Err(unexpected("unexpose", &other)),
         }
@@ -1073,7 +1070,21 @@ impl Client {
         }
     }
 
-    /// See [`Request::Return`]: the import of the lend of `session`'s owner `owner` ended.
+    /// See [`Request::Follow`]: subscribe to streaming follow of a running prefill owner's
+    /// committed blocks under a single borrow until [`Self::give_back`] or disconnect.
+    pub fn follow(&mut self, deployment: String, session: u32, owner: u64) -> Result<Lent> {
+        let request = Request::Follow {
+            deployment,
+            session,
+            owner,
+        };
+        match self.request(&request, &[])?.0 {
+            Response::Following { lent } => Ok(lent),
+            other => Err(unexpected("follow", &other)),
+        }
+    }
+
+    /// See [`Request::Return`]: the import or follow of `(session, owner)` ended.
     pub fn give_back(&mut self, deployment: String, session: u32, owner: u64) -> Result<()> {
         let request = Request::Return {
             deployment,

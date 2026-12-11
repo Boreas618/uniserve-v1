@@ -1,6 +1,6 @@
 //! The staging of each peer: bounce buffers through which another host's Transfer Server reads
-//! and writes the ranges this host exposes to it, so that its operations reach its own staging
-//! alone, never live storage, and so that no exposure registers anything with an agent.
+//! the ranges this host exposes to it, so that its operations reach its own staging alone, never
+//! live storage, and so that no exposure registers anything with an agent.
 //!
 //! A bounce buffer stands between a device's operations and the memory they may not reach
 //! directly, as Linux's swiotlb does for devices that cannot address all of memory, and as
@@ -15,10 +15,6 @@
 //! - **Placing.** An exposure's ranges each take a place of their bytes in the staging of the
 //!   peer on the range's end (a GPU, or host storage): a READ's ranges are copied into their
 //!   places before the exposure is reported, so the peer reads a copy of them as they were then.
-//! - **Landing.** A written exposure whose peer ended it after its task completed has its places
-//!   copied into its ranges before its end is reported, so the bytes reach live storage only
-//!   through this process's own copy, within the ranges the server checked, and never after the
-//!   exposure ended.
 //! - **Release.** A place returns to its staging when its exposure ends. A peer's staging grows
 //!   by whole chunks as its live exposures need, bounded by `peer_staging_bytes` when configured
 //!   unless one exposure needs more, and ends when its connection ends and no exposure holds it: its registrations are undone, then
@@ -380,15 +376,6 @@ fn give(free: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) {
     }
 }
 
-/// Which way a copy between ranges and their places goes.
-#[derive(Clone, Copy)]
-pub(super) enum Way {
-    /// From each range into its place: a READ's exposure, before it is reported.
-    Place,
-    /// From each place into its range: a written exposure's landing.
-    Land,
-}
-
 /// One range of an allocation an exposure names: the allocation, the hold on its GPU for
 /// device storage, and the range's first byte in it.
 pub(super) struct Range<'a> {
@@ -401,8 +388,6 @@ struct DeviceStagingStream {
     device: DeviceId,
     stream: Stream,
     batch: CopyBatch,
-    /// Destination ranges staged in `batch` during [`Way::Land`] to detect overlapping writes.
-    land_dsts: Vec<(u64, u64)>,
 }
 
 impl DeviceStagingStream {
@@ -411,7 +396,6 @@ impl DeviceStagingStream {
             return Ok(());
         }
         let batch = std::mem::replace(&mut self.batch, CopyBatch::new());
-        self.land_dsts.clear();
         let submitted = batch
             .submit(&self.stream)
             .map_err(|error| format!("submitting a staging copy batch: {error}"))?;
@@ -420,14 +404,13 @@ impl DeviceStagingStream {
     }
 }
 
-/// Copies each range of `ranges` into its place of `places` or out of it, as `way` says, and
-/// returns once every copy completed: device ranges batched onto one stream per GPU via
-/// [`CopyBatch`], host ranges by the CPU. Each range and its place lie at the same end, and the
-/// place holds the range's bytes.
-pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(), String> {
+/// Copies each range of `ranges` into its place of `places`, and returns once every copy
+/// completed: device ranges batched onto one stream per GPU via [`CopyBatch`], host ranges by
+/// the CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
+pub(super) fn place(ranges: &[Range<'_>], places: &[Place]) -> Result<(), String> {
     let mut streams: Vec<DeviceStagingStream> = Vec::new();
     let mut issued: Vec<Event<Recording>> = Vec::new();
-    let copied = issue(ranges, places, way, &mut streams, &mut issued);
+    let copied = issue(ranges, places, &mut streams, &mut issued);
 
     // Every copy issued completes before this returns, whether or not an earlier copy or stream
     // synchronization failed: `ranges` are borrowed for this call alone, so no stream may remain
@@ -450,12 +433,11 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
     copied
 }
 
-/// Issues the copies [`copy`] makes, caching per-allocation [`DeviceRange`] lookups and batching
+/// Issues the copies [`place`] makes, caching per-allocation [`DeviceRange`] lookups and batching
 /// device copies per GPU into [`CopyBatch`] submissions whose events live in `issued`.
 fn issue(
     ranges: &[Range<'_>],
     places: &[Place],
-    way: Way,
     streams: &mut Vec<DeviceStagingStream>,
     issued: &mut Vec<Event<Recording>>,
 ) -> Result<(), String> {
@@ -483,13 +465,9 @@ fn issue(
                     .map_err(|error| format!("a staged range: {error}"))?;
                 // SAFETY: the range is a slice of the allocation's mapping in the GPU's session,
                 // which `hold` keeps open; the caller keeps the allocation for the call, and
-                // `copy` waits for every copy it issued before it returns.
-                let ranged = unsafe { Lease::new(Arc::clone(&range_owner), span) };
-                let placed = place.lease(bytes)?;
-                let (destination, source) = match way {
-                    Way::Place => (placed, ranged),
-                    Way::Land => (ranged, placed),
-                };
+                // `place` waits for every copy it issued before it returns.
+                let source = unsafe { Lease::new(Arc::clone(&range_owner), span) };
+                let destination = place.lease(bytes)?;
                 let entry = match streams.iter().position(|entry| entry.device == device) {
                     Some(index) => &mut streams[index],
                     None => {
@@ -500,45 +478,19 @@ fn issue(
                             device,
                             stream,
                             batch: CopyBatch::new(),
-                            land_dsts: Vec::new(),
                         });
                         let last = streams.len() - 1;
                         &mut streams[last]
                     }
                 };
-                // Flush on `Way::Land` if a peer exposed overlapping destination ranges;
-                // `CopyBatch::submit` chunks hardware submissions internally.
-                let dst_interval = (
-                    destination.address(),
-                    destination.address().saturating_add(destination.bytes()),
-                );
-                if matches!(way, Way::Land)
-                    && entry
-                        .land_dsts
-                        .iter()
-                        .any(|&(start, end)| dst_interval.0 < end && start < dst_interval.1)
-                {
-                    entry.flush(issued)?;
-                }
                 entry
                     .batch
                     .push(destination, source)
                     .map_err(|error| format!("staging a copy into batch: {error}"))?;
-                if matches!(way, Way::Land) {
-                    entry.land_dsts.push(dst_interval);
-                }
             }
             None => {
-                let (destination, source) = match way {
-                    Way::Place => (
-                        place.host_ptr(place.bytes, true)?,
-                        range.mapped.host_ptr(range.offset, place.bytes, false)? as *const u8,
-                    ),
-                    Way::Land => (
-                        range.mapped.host_ptr(range.offset, place.bytes, true)?,
-                        place.host_ptr(place.bytes, false)? as *const u8,
-                    ),
-                };
+                let destination = place.host_ptr(place.bytes, true)?;
+                let source = range.mapped.host_ptr(range.offset, place.bytes, false)? as *const u8;
                 // SAFETY: `host_ptr` validated writable permissions and exact `[offset, offset + bytes)`
                 // bounds inside both host mappings, which outlive the copy; the mappings are
                 // distinct allocations (live storage vs peer staging) and cannot overlap; no other
