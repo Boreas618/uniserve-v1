@@ -174,10 +174,15 @@ impl Environment {
                 .env("UV_CONCURRENT_INSTALLS", concurrency.to_string())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            // SAFETY: `lower_child_priority` executes only async-signal-safe Linux syscalls
-            // (`setpriority`, `sched_setscheduler`, `ioprio_set`) in the freshly forked child.
+            // SAFETY: `setpgid` and `lower_child_priority` (`setpriority`, `sched_setscheduler`,
+            // `ioprio_set`) are async-signal-safe Linux syscalls in the freshly forked child.
+            // Isolating `uv` into its own process group (`pgid == child_pid`) ensures a timeout
+            // terminates `uv` and every descendant process before `.venv-<digest>.lock` is freed.
             unsafe {
                 command.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     crate::child::lower_child_priority();
                     Ok(())
                 });
@@ -189,24 +194,32 @@ impl Environment {
                     uv.display()
                 ))
             })?;
-            let child_pid = child.id();
+            let child_pid = child.id() as libc::pid_t;
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let reaper = std::thread::spawn(move || {
                 let _ = tx.send(child.wait_with_output());
             });
             let synced = match rx.recv_timeout(sync_timeout) {
-                Ok(output) => output.map_err(|error| {
-                    missing(format!(
-                        "the compile environment cannot be created: waiting for {} failed \
-                         ({error})",
-                        uv.display()
-                    ))
-                })?,
+                Ok(output) => {
+                    let _ = reaper.join();
+                    output.map_err(|error| {
+                        missing(format!(
+                            "the compile environment cannot be created: waiting for {} failed \
+                             ({error})",
+                            uv.display()
+                        ))
+                    })?
+                }
                 Err(_) => {
-                    // SAFETY: kills the spawned `uv` child process whose PID we still hold.
+                    // Kill the entire `uv` process group and wait synchronously for the reaper
+                    // thread to collect the child before returning and releasing the venv lock.
+                    // SAFETY: `child_pid` is the process group leader created by `setpgid(0, 0)`
+                    // and has not yet been reaped by `reaper`, so its PID cannot be reused.
                     unsafe {
-                        libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                        let _ = libc::kill(child_pid, libc::SIGKILL);
                     }
+                    let _ = reaper.join();
                     return Err(missing(format!(
                         "{} sync --locked --project {} timed out after {}s",
                         uv.display(),
@@ -988,5 +1001,72 @@ mod tests {
             let record = venv.join(COMPLETE_LOCK);
             assert!(!record.exists());
         }
+    }
+
+    #[test]
+    fn uv_sync_timeout_kills_process_group_and_reaps_before_releasing_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let sysroot = root.path().join("sysroot");
+        let project = sysroot.join(PROJECT);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("uv.lock"), b"timeout-lock\n").unwrap();
+
+        let child_pid_file = root.path().join("grandchild.pid");
+        let uv_hang = root.path().join("uv-hang");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > {}\nwait\n",
+            child_pid_file.display()
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&uv_hang, script).unwrap();
+            std::fs::set_permissions(&uv_hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = proto::config::BuilderConfig {
+            timeout: Duration::from_millis(250),
+            ..Default::default()
+        };
+        let err = Environment::sync_with(&sysroot, &uv_hang, &cfg).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        // Because the grandchild inherited stdout/stderr pipes from `uv`, `reaper.join()` inside
+        // `sync_with` cannot return until both `uv` and its grandchild have closed their pipes and
+        // terminated via `kill(-child_pid, SIGKILL)`. The grandchild must therefore already be
+        // gone (ESRCH) or a zombie awaiting init reap — never still running.
+        let grandchild_pid: libc::pid_t = std::fs::read_to_string(&child_pid_file)
+            .expect("grandchild pid recorded before timeout")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let stat_path = format!("/proc/{grandchild_pid}/stat");
+        let still_running = match std::fs::read_to_string(&stat_path) {
+            Err(_) => false,
+            Ok(stat) => {
+                let state = stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next());
+                !matches!(state, Some('Z' | 'X' | 'x'))
+            }
+        };
+        assert!(
+            !still_running,
+            "grandchild pid {grandchild_pid} survived uv sync timeout"
+        );
+
+        // Lock handover: a subsequent healthy sync acquires `.venv-<digest>.lock` cleanly.
+        let uv_ok = root.path().join("uv-ok");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(
+                &uv_ok,
+                "#!/bin/sh\nmkdir -p \"$UV_PROJECT_ENVIRONMENT\"\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&uv_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ok_cfg = proto::config::BuilderConfig::default();
+        Environment::sync_with(&sysroot, &uv_ok, &ok_cfg)
+            .expect("subsequent sync succeeds after timeout lock handover");
     }
 }
