@@ -15,7 +15,7 @@
 (***************************************************************************)
 EXTENDS FoldLemmas
 
-UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "incorrect", "commitAsked",
+UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "incorrect", "untrusted", "commitAsked",
             "trialBegan", "switchBegan", "nodes", "acked", "tmods", "source", "te", "launches",
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
             "texited", "prevExited", "relaunchDue", "sanHeld", "claimed", "recompute", "complete",
@@ -225,6 +225,11 @@ LEMMA CmdW ==
   PROVE  WorldOK(Cmd(w, node, kind))
   BY SendW DEF Cmd
 
+LEMMA RollbackCmdW ==
+  ASSUME NEW w, WorldOK(w), NEW node, NEW untrusted
+  PROVE  WorldOK(RollbackCmd(w, node, untrusted))
+  BY SendW DEF RollbackCmd
+
 LEMMA PrepareCmdW ==
   ASSUME NEW w, WorldOK(w), NEW node
   PROVE  WorldOK(PrepareCmd(w, node))
@@ -241,8 +246,8 @@ LEMMA PromoteCmdW ==
   BY SendW DEF PromoteCmd
 
 LEMMA DrainCmdW ==
-  ASSUME NEW w, WorldOK(w), NEW node, NEW epoch, NEW shrink
-  PROVE  WorldOK(DrainCmd(w, node, epoch, shrink))
+  ASSUME NEW w, WorldOK(w), NEW node, NEW epoch, NEW shrink, NEW lend
+  PROVE  WorldOK(DrainCmd(w, node, epoch, shrink, lend))
   BY SendW DEF DrainCmd
 
 LEMMA StopW ==
@@ -492,14 +497,14 @@ LEMMA AbandonW ==
   PROVE  WorldOK(Abandon(w))
   <1> DEFINE u == U(w)
              w0 == SetU(w, "failed", TRUE)
-             Op(x, n) == Cmd(x, n, "rollback")
+             Op(x, n) == RollbackCmd(x, n, FALSE)
   <1>1. WorldOK(w0)
     BY SetUW DEF UFields, SeqUFields
   <1>2. IsSeq(u.nodes) /\ IsSeq(u.targets)
     BY WorldFacts
   <1>3. WorldOK(Fold(u.nodes, w0, Op))
     <2>1. \A acc : \A i \in 1..Len(u.nodes) : WorldOK(acc) => WorldOK(Op(acc, u.nodes[i]))
-      BY CmdW
+      BY RollbackCmdW
     <2> HIDE DEF Op, w0, u
     <2> QED
       BY ONLY <1>1, <1>2, <2>1, FoldInv, IsaM("blast")
@@ -696,7 +701,8 @@ LEMMA DrainNodesW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(DrainNodes(w))
   <1> DEFINE Op(x, i) == IF i \in U(x).drained THEN x
-                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i]))
+                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch,
+                                       DrainsAcross(U(x), U(x).nodes[i]), ~U(x).recompute)
   <1>1. Len(U(w).nodes) \in Nat
     BY WorldFacts, IsSeqLen
   <1>2. \A acc : \A i \in 1..Len(U(w).nodes) : WorldOK(acc) => WorldOK(Op(acc, i))
@@ -712,7 +718,8 @@ LEMMA DrainTargetsW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(DrainTargets(w))
   <1> DEFINE Op(x, j) == IF j \in U(x).tleft \/ U(x).targets[j].launch \in U(x).tstaying THEN x
-                         ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j]))
+                         ELSE DrainCmd(x, U(x).targets[j], U(x).te,
+                                       GrowsAcross(U(x), U(x).targets[j]), ~U(x).recompute /\ ~U(x).untrusted)
   <1>1. Len(U(w).targets) \in Nat
     BY WorldFacts, IsSeqLen
   <1>2. \A acc : \A i \in 1..Len(U(w).targets) : WorldOK(acc) => WorldOK(Op(acc, i))
@@ -958,13 +965,23 @@ LEMMA ProgramUnbuiltW ==
   PROVE  WorldOK(ProgramUnbuilt(w, rest))
   BY SetContW, NoContOK, ProgramsContOK, AbandonW DEF ProgramUnbuilt
 
+LEMMA FailsOnW ==
+  ASSUME NEW w, WorldOK(w), NEW r
+  PROVE  WorldOK(FailsOn(w, r)) /\ WorldOK(AbandonsOn(w, r))
+  BY SetUW DEF FailsOn, AbandonsOn, UFields, SeqUFields
+
+LEMMA FailsUntrustedW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(FailsUntrusted(w)) /\ WorldOK(AbandonsUntrusted(w))
+  BY SetUW DEF FailsUntrusted, AbandonsUntrusted, UFields, SeqUFields
+
 LEMMA ProgramInstalledW ==
   ASSUME NEW w, WorldOK(w), NEW i, NEW rest, IsSeq(rest), NEW ok
   PROVE  WorldOK(ProgramInstalled(w, i, rest, ok))
   <1>1. WorldOK(MarkSwapped(w, i, TRUE))
     BY MarkSwappedW
   <1> QED
-    BY <1>1, ProgramRollBackW, CommitProgramW, SetContW, NoContOK, ProgramsContOK DEF ProgramInstalled
+    BY <1>1, FailsUntrustedW, ProgramRollBackW, CommitProgramW, SetContW, NoContOK, ProgramsContOK DEF ProgramInstalled
 
 LEMMA ProgramRestoreDoneW ==
   ASSUME NEW w, WorldOK(w), NEW i, NEW restore, NEW rest, IsSeq(rest), NEW ok
@@ -1013,10 +1030,10 @@ LEMMA RollBackW ==
   <1>3. IsSeq(u.nodes) /\ IsSeq(u.targets) /\ Len(u.nodes) \in Nat
     BY <1>2, WorldFacts, IsSeqLen
   <1> DEFINE GOp(x, i) == IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
-                          ELSE Cmd(x, u.nodes[i], "rollback")
+                          ELSE RollbackCmd(x, u.nodes[i], u.untrusted)
   <1>4. WorldOK(ProgressRollback(FoldRange(Len(u.nodes), w1, GOp)))
     <2>1. \A acc : \A i \in 1..Len(u.nodes) : WorldOK(acc) => WorldOK(GOp(acc, i))
-      BY SetUW, CmdW DEF UFields, SeqUFields
+      BY SetUW, RollbackCmdW DEF UFields, SeqUFields
     <2>2. WorldOK(FoldRange(Len(u.nodes), w1, GOp))
       <3> HIDE DEF GOp, w1, u
       <3> QED
@@ -1156,11 +1173,6 @@ LEMMA ProgressW ==
 -----------------------------------------------------------------------------
 (* Reports, hellos and exits.                                               *)
 
-LEMMA FailsOnW ==
-  ASSUME NEW w, WorldOK(w), NEW r
-  PROVE  WorldOK(FailsOn(w, r)) /\ WorldOK(AbandonsOn(w, r))
-  BY SetUW DEF FailsOn, AbandonsOn, UFields, SeqUFields
-
 LEMMA GenerationReportW ==
   ASSUME NEW w, WorldOK(w), NEW i, NEW r
   PROVE  WorldOK(GenerationReport(w, i, r))
@@ -1172,7 +1184,7 @@ LEMMA GenerationReportW ==
   <1>3. WorldOK(SetU(w, "acked", u.acked \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>2, <1>3, AbandonW, RollBackW, FailsOnW DEF GenerationReport
+    BY <1>2, <1>3, AbandonW, RollBackW, FailsOnW, FailsUntrustedW DEF GenerationReport
 
 LEMMA TargetReportW ==
   ASSUME NEW w, WorldOK(w), NEW j, NEW r
@@ -1199,7 +1211,7 @@ LEMMA TargetReportW ==
     BY SetUW, StopW DEF UFields, SeqUFields
   <1> HIDE DEF t
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, AbandonW, RollBackW, FailsOnW DEF TargetReport, t
+    BY <1>3, <1>5, <1>6, <1>7, AbandonW, RollBackW, FailsOnW, FailsUntrustedW DEF TargetReport, t
 
 LEMMA PreviousReportW ==
   ASSUME NEW w, WorldOK(w), NEW i, NEW r
@@ -1210,7 +1222,7 @@ LEMMA PreviousReportW ==
   <1>3. WorldOK(SetU(w, "drained", u.drained \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>1, <1>3, PromotePreviousW, PreviousServesW, GrowOnW, AbandonW, RollBackW, FailsOnW DEF PreviousReport
+    BY <1>1, <1>3, PromotePreviousW, PreviousServesW, GrowOnW, AbandonW, RollBackW, FailsOnW, FailsUntrustedW DEF PreviousReport
 
 LEMMA ReportArrivedW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW r
@@ -1243,8 +1255,8 @@ LEMMA ExitW ==
   PROVE  WorldOK(Exit(w, host, launch))
   <1> DEFINE u == U(w)
              i == NodeOf(u, host, launch).i
-  <1>1. WorldOK(ProgramRollBack(w, IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>))
-    BY ProgramRollBackW, WorldFacts, IsSeqEmpty
+  <1>1. WorldOK(ProgramRollBack(FailsUntrusted(w), IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>))
+    BY FailsUntrustedW, ProgramRollBackW, WorldFacts, IsSeqEmpty
   <1>2. WorldOK(SetU(w, "acked", u.acked \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1>3. WorldOK(SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch}))
@@ -1258,7 +1270,7 @@ LEMMA ExitW ==
     BY <1>4, SetUW, AskW DEF UFields, SeqUFields
   <1> HIDE DEF w1, w3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, RelaunchTargetW DEF Exit, w1, w3
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, RelaunchTargetW, FailsUntrustedW DEF Exit, w1, w3
 
 LEMMA StopEndedW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW proven
@@ -1268,7 +1280,7 @@ LEMMA StopEndedW ==
 LEMMA UndeliveredW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW n
   PROVE  WorldOK(Undelivered(w, host, launch, n))
-  BY AbandonW, RollBackW, StopW, SetUW DEF Undelivered, UFields, SeqUFields
+  BY AbandonW, RollBackW, StopW, SetUW, FailsUntrustedW DEF Undelivered, UFields, SeqUFields
 
 LEMMA EventsW ==
   ASSUME NEW w, WorldOK(w), NEW es, EventsOK(es)
@@ -1695,7 +1707,7 @@ LEMMA TargetRelaunchedW ==
     BY <1>1, <1>2, SetUSeqW, SetUW DEF UFields, SeqUFields
   <1> HIDE DEF w1, targets, w2
   <1> QED
-    BY <1>1, <1>3, ProgressW, SettleW, RollBackW DEF TargetRelaunched, w1, targets, w2, launch
+    BY <1>1, <1>3, ProgressW, SettleW, RollBackW, FailsUntrustedW DEF TargetRelaunched, w1, targets, w2, launch
 
 LEMMA RelaunchedW ==
   ASSUME NEW w, WorldOK(w), NEW previous, NEW outcome

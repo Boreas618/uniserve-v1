@@ -18,8 +18,9 @@ use crate::test_support::{Engines, Seen};
 use crate::updates::change::{Serving, Sides};
 use crate::updates::observe::Observer;
 use crate::updates::observe::{Trial, TrialBaseline};
-use crate::updates::update::{self, ActivePayload, Node};
+use crate::updates::update::{self, ActivePayload};
 use crate::updates::{Transition, Updater};
+use hlse_core::updater::Node;
 
 /// Mutable test fixture for assembling an epoch update plan before passing it to
 /// [`update::epoch_plan`] and [`update::epoch`].
@@ -118,7 +119,7 @@ impl Deployment {
 
     /// The serving engines a generation update moves: one, or two.
     fn nodes(&mut self, engines: usize) -> Vec<Node> {
-        let mut nodes = vec![Node::new(
+        let mut nodes = vec![update::node(
             HOST.to_owned(),
             0,
             PREVIOUS,
@@ -129,7 +130,7 @@ impl Deployment {
         )];
         if engines == 2 {
             self.engines.serve(SECOND);
-            nodes.push(Node::new(
+            nodes.push(update::node(
                 HOST.to_owned(),
                 1,
                 SECOND,
@@ -201,7 +202,7 @@ impl Deployment {
     ) -> (UpdateSpec, ActivePayload) {
         let mut switch = self.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
         switch.relaunch = relaunch;
-        let nodes = vec![Node::new(
+        let nodes = vec![update::node(
             HOST.to_owned(),
             0,
             PREVIOUS,
@@ -287,7 +288,7 @@ impl Deployment {
                 launch.replica = index;
                 Serving {
                     launch: Some(launch),
-                    nodes: vec![Node::new(
+                    nodes: vec![update::node(
                         HOST.to_owned(),
                         index,
                         generation,
@@ -962,7 +963,7 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
     let mut deployment = Deployment::new(Refusals::default());
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
     switch.complete = true;
-    let nodes = vec![Node::new(
+    let nodes = vec![update::node(
         HOST.to_owned(),
         0,
         PREVIOUS,
@@ -1333,7 +1334,7 @@ fn a_commit_grows_each_target_world_once_through_its_scheduler_node() {
     let mut deployment = Deployment::new(Refusals::default());
     deployment.engines.serve(SECOND);
     let nodes = vec![
-        Node::new(
+        update::node(
             HOST.to_owned(),
             0,
             PREVIOUS,
@@ -1342,7 +1343,7 @@ fn a_commit_grows_each_target_world_once_through_its_scheduler_node() {
             deployment.layout(),
             SERVING,
         ),
-        Node::new(
+        update::node(
             OTHER.to_owned(),
             2,
             SECOND,
@@ -1775,7 +1776,7 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         serving_epoch: SERVING,
         target_epoch: SERVING,
         stage: hlse_core::updater::Stage::RolledBack,
-        is_epoch: false,
+        form: hlse_core::updater::ChangeForm::Generation,
         back: true,
         failure: None,
         commit_asked: false,
@@ -1794,8 +1795,6 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         on_target: Vec::new(),
         storage_kept: vec!["epoch 1: no reply".to_owned()],
         publish_failed: Vec::new(),
-        program: false,
-        recovery: false,
     };
     let report = crate::updates::update::snapshot_to_report(&snapshot, 2, None);
     assert!(report.epoch_form.is_none());
@@ -1894,7 +1893,7 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
     assert_eq!(exposed("custom_steps_total"), Some(7.0));
 
     // Switch off the custom schedule via a `Program` update (`target.package = None`).
-    let nodes = vec![Node::new(
+    let nodes = vec![update::node(
         HOST.to_owned(),
         0,
         PREVIOUS,
@@ -2000,7 +1999,7 @@ fn unified_request_queue_and_snapshot_accessors_reflect_core_state() {
         .snapshot_of(7)
         .expect("active recovery snapshot");
     assert_eq!(active.number, 7);
-    assert!(active.recovery);
+    assert_eq!(active.form, hlse_core::updater::ChangeForm::Recovery);
     assert!(!deployment.updater.trial_began(7));
 
     deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
@@ -2023,4 +2022,63 @@ fn unified_request_queue_and_snapshot_accessors_reflect_core_state() {
     assert_eq!(ended.stage, Stage::Committed);
     assert_eq!(ended.unserved.len(), 1);
     assert!(!deployment.updater.trial_began(7));
+}
+
+/// Generation rollback propagates `untrusted = true` to protobuf `process::Rollback` on engine
+/// faults so the scheduler preempts trial requests, while decision rollbacks keep
+/// `untrusted = false` so the engine rolls back in place.
+#[test]
+fn generation_rollback_wires_untrusted_flag_by_failure_kind() {
+    // Untrusted fault (`FaultKind::Device` -> `FailureKind::Incorrect`) sets `untrusted = true`.
+    let mut faulty = Deployment::new(Refusals::default());
+    let update = faulty.generation(1, 1, LONG);
+    let _ = faulty.apply(update);
+    assert_eq!(faulty.status()["phase"], "trial");
+    faulty.engines.report(
+        PREVIOUS,
+        process::Report {
+            kind: Some(process::report::Kind::Fault(process::Fault {
+                kind: process::FaultKind::Device.into(),
+                reason: "device fault".to_owned(),
+                device: None,
+            })),
+        },
+    );
+    faulty.run();
+    let faulty_rollbacks: Vec<bool> = faulty
+        .engines
+        .received(PREVIOUS)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            command::Kind::Rollback(r) => Some(r.untrusted),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        faulty_rollbacks,
+        vec![true],
+        "device fault must emit process::Rollback with untrusted = true"
+    );
+
+    // Trusted controller `Decision` keeps `Rollback.untrusted = false`.
+    let mut decided = Deployment::new(Refusals::default());
+    let update = decided.generation(1, 1, LONG);
+    let _ = decided.apply(update);
+    assert_eq!(decided.status()["phase"], "trial");
+    decided.updater.rollback(decision("operator decision"));
+    decided.run();
+    let decided_rollbacks: Vec<bool> = decided
+        .engines
+        .received(PREVIOUS)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            command::Kind::Rollback(r) => Some(r.untrusted),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        decided_rollbacks,
+        vec![false],
+        "Decision rollback must emit process::Rollback with untrusted = false"
+    );
 }

@@ -17,23 +17,18 @@ use std::path::{Path, PathBuf};
 use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::updater::{
-    ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
-    EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, HoldSanitizer, Input,
-    KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke,
-    RetentionModel, Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater,
-    WHOLE,
+    Claim, Command, CopySource, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord,
+    EpochStatus, Failure, FailureKind, HoldSanitizer, Input, KeepWeights, Node, Output, Program,
+    Publish, Relaunch, Restart, Revoke, Scope, Spawn, Stop, Ticket, UpdateForm, UpdateSpec,
+    Updater, WHOLE, model,
 };
 
 // -------------------------------------------------------------------------------------------
-// JSON written in the model's terms (the daemon's projection, `backends/daemon/src/updates/`)
+// JSON written in the model's terms (shared via `hlse_core::updater::model`)
 // -------------------------------------------------------------------------------------------
 
 fn s(v: &str) -> JsonValue {
     JsonValue::str(v)
-}
-
-fn ints(items: impl IntoIterator<Item = u64>) -> JsonValue {
-    JsonValue::Arr(items.into_iter().map(JsonValue::uint).collect())
 }
 
 /// `items` sorted and deduplicated: a set of the model.
@@ -43,312 +38,6 @@ fn int_set(items: &[u64]) -> JsonValue {
 
 fn str_set(items: &[String]) -> JsonValue {
     JsonValue::str_set(items)
-}
-
-fn strs(items: &[String]) -> JsonValue {
-    JsonValue::Arr(items.iter().map(|h| s(h)).collect())
-}
-
-fn scopes(scopes: &[Scope]) -> JsonValue {
-    let names: Vec<String> = scopes.iter().map(|x| format!("{}/{}", x.group, x.rank)).collect();
-    str_set(&names)
-}
-
-/// The model's (1-based) indices of a set of machine (0-based) indices.
-fn indices(set: impl IntoIterator<Item = usize>) -> JsonValue {
-    let mut items: Vec<u64> = set.into_iter().map(|i| i as u64 + 1).collect();
-    items.sort_unstable();
-    ints(items)
-}
-
-fn node(n: &Node) -> JsonValue {
-    JsonValue::obj(vec![
-        ("launch", JsonValue::uint(n.launch)),
-        ("host", s(&n.host)),
-        ("head", JsonValue::uint(n.head)),
-        ("layout", s(&n.layout)),
-        ("epoch", JsonValue::uint(n.epoch)),
-        ("scopes", scopes(&n.scopes)),
-        ("gen", JsonValue::uint(n.generation.unwrap_or(0))),
-        (
-            "shares",
-            s(match n.shares {
-                None => "none",
-                Some(true) => "yes",
-                Some(false) => "no",
-            }),
-        ),
-    ])
-}
-
-fn nodes(ns: &[Node]) -> JsonValue {
-    JsonValue::Arr(ns.iter().map(node).collect())
-}
-
-fn launch(l: &TargetLaunch) -> JsonValue {
-    JsonValue::obj(vec![
-        ("launch", JsonValue::uint(l.launch)),
-        ("host", s(&l.host)),
-        ("head", JsonValue::uint(l.head)),
-        ("layout", s(&l.layout)),
-        ("epoch", JsonValue::uint(l.epoch)),
-        ("scopes", scopes(&l.scopes)),
-    ])
-}
-
-fn engines(es: &[(String, u64)]) -> JsonValue {
-    JsonValue::Arr(
-        es.iter()
-            .map(|(h, l)| JsonValue::obj(vec![("host", s(h)), ("launch", JsonValue::uint(*l))]))
-            .collect(),
-    )
-}
-
-fn program(p: Option<&ProgramModel>) -> JsonValue {
-    match p {
-        Some(swap) => JsonValue::obj(vec![
-            ("on", JsonValue::Bool(true)),
-            ("replicas", engines(&swap.replicas)),
-            ("swapped", ints(swap.swapped.iter().map(|i| *i as u64))),
-            ("switched", JsonValue::Bool(swap.switched)),
-            ("standbys", engines(&swap.standbys)),
-        ]),
-        None => JsonValue::obj(vec![
-            ("on", JsonValue::Bool(false)),
-            ("replicas", JsonValue::Arr(Vec::new())),
-            ("swapped", JsonValue::Arr(Vec::new())),
-            ("switched", JsonValue::Bool(false)),
-            ("standbys", JsonValue::Arr(Vec::new())),
-        ]),
-    }
-}
-
-fn recovery_replicas(rs: &[(u64, String)]) -> JsonValue {
-    JsonValue::Arr(
-        rs.iter()
-            .map(|(r, h)| JsonValue::obj(vec![("replica", JsonValue::uint(*r)), ("host", s(h))]))
-            .collect(),
-    )
-}
-
-fn active(m: &ActiveModel) -> JsonValue {
-    let form = if m.is_epoch {
-        "epoch"
-    } else if m.recovery.is_some() {
-        "recovery"
-    } else {
-        "generation"
-    };
-    let mut fields: Vec<(&'static str, JsonValue)> = vec![
-        ("n", JsonValue::uint(m.number)),
-        ("form", s(form)),
-        ("digest", s(&m.digest)),
-        ("se", JsonValue::uint(m.serving_epoch)),
-        ("phase", s(m.stage.name())),
-        ("back", JsonValue::Bool(m.back)),
-        ("failed", JsonValue::Bool(m.failed)),
-        ("incorrect", JsonValue::Bool(m.incorrect)),
-        ("commitAsked", JsonValue::Bool(m.commit_asked)),
-        ("trialBegan", JsonValue::Bool(m.trial_began)),
-        ("switchBegan", JsonValue::Bool(m.switch_began)),
-        ("nodes", nodes(&m.nodes)),
-        ("acked", indices(m.acknowledged.iter().copied())),
-        ("tmods", s(&m.target_modules)),
-        ("source", JsonValue::Bool(m.has_package_source)),
-        ("program", program(m.program.as_ref())),
-    ];
-    let (te, replicas, rhosts, started, rfailed) = match &m.recovery {
-        Some(r) => {
-            let mut st = r.started.clone();
-            st.sort_unstable();
-            (
-                r.epoch,
-                recovery_replicas(&r.replicas),
-                strs(&r.hosts),
-                JsonValue::Arr(
-                    st.iter()
-                        .map(|(rep, l)| JsonValue::obj(vec![("replica", JsonValue::uint(*rep)), ("launch", JsonValue::uint(*l))]))
-                        .collect(),
-                ),
-                !r.failed.is_empty(),
-            )
-        }
-        None => (0, JsonValue::Arr(Vec::new()), JsonValue::Arr(Vec::new()), JsonValue::Arr(Vec::new()), false),
-    };
-    fields.extend([("replicas", replicas), ("rhosts", rhosts), ("started", started), ("rfailed", JsonValue::Bool(rfailed))]);
-    match &m.epoch {
-        Some(ep) => fields.extend([
-            ("te", JsonValue::uint(ep.target_epoch)),
-            ("launches", JsonValue::Arr(ep.launches.iter().map(launch).collect())),
-            ("targets", nodes(&ep.targets)),
-            ("build", s(ep.build.as_deref().unwrap_or(""))),
-            ("parked", indices(ep.parked.iter().copied())),
-            ("tserving", indices(ep.serving.iter().copied())),
-            ("draining", JsonValue::Bool(ep.draining)),
-            ("drained", indices(ep.drained.iter().copied())),
-            ("tdraining", JsonValue::Bool(ep.targets_draining)),
-            ("tleft", indices(ep.target_left.iter().copied())),
-            ("texited", int_set(&ep.targets_exited)),
-            ("prevExited", indices(ep.previous_exited.iter().copied())),
-            ("relaunchDue", indices(ep.relaunch_due.iter().copied())),
-            ("sanHeld", indices(ep.held_sanitizers.iter().copied())),
-            ("claimed", JsonValue::Bool(ep.claimed)),
-            ("recompute", JsonValue::Bool(ep.recompute)),
-            ("complete", JsonValue::Bool(ep.complete)),
-            ("share", JsonValue::uint(u64::from(ep.share))),
-            ("relaunch", JsonValue::Bool(ep.relaunch)),
-            ("tlost", indices(ep.lost.iter().copied())),
-            ("trelaunchDue", indices(ep.relaunching.iter().copied())),
-            ("tstaying", int_set(&ep.staying)),
-            ("tlayouts", str_set(&ep.target_layouts)),
-            ("retire", int_set(&ep.retire)),
-            ("bystanders", nodes(&ep.bystanders)),
-        ]),
-        None => fields.extend([
-            ("te", JsonValue::uint(te)),
-            ("launches", JsonValue::Arr(Vec::new())),
-            ("targets", JsonValue::Arr(Vec::new())),
-            ("build", s("")),
-            ("parked", JsonValue::Arr(Vec::new())),
-            ("tserving", JsonValue::Arr(Vec::new())),
-            ("draining", JsonValue::Bool(false)),
-            ("drained", JsonValue::Arr(Vec::new())),
-            ("tdraining", JsonValue::Bool(false)),
-            ("tleft", JsonValue::Arr(Vec::new())),
-            ("texited", JsonValue::Arr(Vec::new())),
-            ("prevExited", JsonValue::Arr(Vec::new())),
-            ("relaunchDue", JsonValue::Arr(Vec::new())),
-            ("sanHeld", JsonValue::Arr(Vec::new())),
-            ("claimed", JsonValue::Bool(false)),
-            ("recompute", JsonValue::Bool(false)),
-            ("complete", JsonValue::Bool(false)),
-            ("share", JsonValue::uint(u64::from(WHOLE))),
-            ("relaunch", JsonValue::Bool(false)),
-            ("tlost", JsonValue::Arr(Vec::new())),
-            ("trelaunchDue", JsonValue::Arr(Vec::new())),
-            ("tstaying", JsonValue::Arr(Vec::new())),
-            ("tlayouts", JsonValue::Arr(Vec::new())),
-            ("retire", JsonValue::Arr(Vec::new())),
-            ("bystanders", JsonValue::Arr(Vec::new())),
-        ]),
-    }
-    JsonValue::obj(fields)
-}
-
-fn continuation(c: Option<&ContinuationModel>) -> JsonValue {
-    let Some(c) = c else {
-        return JsonValue::obj(vec![
-            ("k", s("none")),
-            ("ticket", JsonValue::uint(0)),
-            ("next", JsonValue::uint(0)),
-            ("hosts", JsonValue::Arr(Vec::new())),
-            ("steps", JsonValue::Arr(Vec::new())),
-            ("cursor", JsonValue::uint(0)),
-            ("err", JsonValue::Bool(false)),
-            (
-                "finish",
-                JsonValue::obj(vec![
-                    ("k", s("none")),
-                    ("retire", JsonValue::Arr(Vec::new())),
-                    ("engines", JsonValue::Arr(Vec::new())),
-                    ("growHosts", JsonValue::Arr(Vec::new())),
-                    ("epoch", JsonValue::uint(0)),
-                    ("claimed", JsonValue::Bool(false)),
-                ]),
-            ),
-            ("stopped", JsonValue::Arr(Vec::new())),
-            ("awaiting", JsonValue::Arr(Vec::new())),
-            ("pending", JsonValue::Arr(Vec::new())),
-        ]);
-    };
-    JsonValue::obj(vec![
-        ("k", s(c.kind)),
-        ("ticket", JsonValue::uint(c.ticket)),
-        ("next", JsonValue::uint(c.next as u64)),
-        ("hosts", strs(&c.hosts)),
-        (
-            "steps",
-            JsonValue::Arr(
-                c.steps
-                    .iter()
-                    .map(|step| {
-                        JsonValue::obj(vec![
-                            ("host", s(&step.host)),
-                            ("epoch", JsonValue::uint(step.epoch)),
-                            ("scopes", scopes(&step.scopes)),
-                            ("retire", int_set(&step.retire)),
-                            ("release", scopes(&step.release)),
-                            ("batch", JsonValue::uint(step.batch as u64)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        ("cursor", JsonValue::uint(c.cursor as u64)),
-        ("err", JsonValue::Bool(c.err)),
-        (
-            "finish",
-            JsonValue::obj(vec![
-                ("k", s(c.finish.kind)),
-                ("retire", int_set(&c.finish.retire)),
-                ("engines", nodes(&c.finish.engines)),
-                ("growHosts", str_set(&c.finish.hosts)),
-                ("epoch", JsonValue::uint(c.finish.epoch)),
-                ("claimed", JsonValue::Bool(c.finish.claimed)),
-            ]),
-        ),
-        ("stopped", int_set(&c.stopped)),
-        ("awaiting", int_set(&c.awaiting)),
-        (
-            "pending",
-            JsonValue::Arr(
-                c.pending
-                    .iter()
-                    .map(|p| {
-                        JsonValue::obj(vec![
-                            ("ticket", JsonValue::uint(p.ticket)),
-                            ("index", JsonValue::uint(p.index as u64)),
-                            ("restore", JsonValue::Bool(p.restore)),
-                            ("replica", JsonValue::uint(p.replica)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-    ])
-}
-
-fn retention(r: Option<&RetentionModel>) -> JsonValue {
-    match r {
-        Some(r) => JsonValue::obj(vec![
-            ("on", JsonValue::Bool(true)),
-            ("epochs", ints(r.epochs.iter().copied())),
-            ("hosts", strs(&r.hosts)),
-            (
-                "stopping",
-                JsonValue::Arr(
-                    r.stopping
-                        .iter()
-                        .map(|(t, l)| JsonValue::obj(vec![("ticket", JsonValue::uint(*t)), ("launch", JsonValue::uint(*l))]))
-                        .collect(),
-                ),
-            ),
-            ("unproven", JsonValue::Bool(r.unproven)),
-            ("began", JsonValue::Bool(r.began)),
-            ("keeping", ints(r.keeping.iter().copied())),
-            ("failed", JsonValue::Bool(r.failed)),
-        ]),
-        None => JsonValue::obj(vec![
-            ("on", JsonValue::Bool(false)),
-            ("epochs", JsonValue::Arr(Vec::new())),
-            ("hosts", JsonValue::Arr(Vec::new())),
-            ("stopping", JsonValue::Arr(Vec::new())),
-            ("unproven", JsonValue::Bool(false)),
-            ("began", JsonValue::Bool(false)),
-            ("keeping", JsonValue::Arr(Vec::new())),
-            ("failed", JsonValue::Bool(false)),
-        ]),
-    }
 }
 
 /// The updater's state `d` of `Updater.tla` (no revision moves in these behaviours).
@@ -371,11 +60,11 @@ fn daemon(u: &Updater) -> JsonValue {
     let unavailable: Vec<String> = u.unavailable_marks().keys().cloned().collect();
     JsonValue::obj(vec![
         ("active", JsonValue::Bool(u.is_active())),
-        ("u", u.active_model().as_ref().map_or(JsonValue::Null, active)),
+        ("u", u.active().map_or(JsonValue::Null, model::active_json)),
         ("asked", int_set(&u.asked())),
         ("ticket", JsonValue::uint(u.next_ticket())),
-        ("cont", continuation(u.continuation_model().as_ref())),
-        ("retention", retention(u.retention_model().as_ref())),
+        ("cont", model::continuation_json(u.continuation())),
+        ("retention", model::retention_json(u.retention())),
         ("refusals", JsonValue::uint(u.refusals())),
         (
             "ended",
@@ -393,52 +82,6 @@ fn daemon(u: &Updater) -> JsonValue {
         ("cur", JsonValue::uint(0)),
         ("revs", JsonValue::Obj(Vec::new())),
     ])
-}
-
-fn command(launch: u64, c: &EngineCommand) -> JsonValue {
-    match c {
-        EngineCommand::Prepare { update, generation } => JsonValue::obj(vec![
-            ("k", s("prepare")),
-            ("to", JsonValue::uint(launch)),
-            ("n", JsonValue::uint(*update)),
-            ("g", JsonValue::uint(*generation)),
-        ]),
-        EngineCommand::Switch { generation, update } => JsonValue::obj(vec![
-            ("k", s("switch")),
-            ("to", JsonValue::uint(launch)),
-            ("g", JsonValue::uint(*generation)),
-            ("n", JsonValue::uint(*update)),
-        ]),
-        EngineCommand::Commit { update } => {
-            JsonValue::obj(vec![("k", s("commit")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
-        }
-        EngineCommand::Rollback { update, .. } => {
-            JsonValue::obj(vec![("k", s("rollback")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
-        }
-        EngineCommand::Promote { recompute, grow } => JsonValue::obj(vec![
-            ("k", s("promote")),
-            ("to", JsonValue::uint(launch)),
-            ("recompute", JsonValue::Bool(*recompute)),
-            ("grow", JsonValue::Bool(*grow)),
-        ]),
-        EngineCommand::Drain {
-            epoch,
-            shrink,
-            lend,
-            complete,
-            ..
-        } => JsonValue::obj(vec![
-            ("k", s("drain")),
-            ("to", JsonValue::uint(launch)),
-            ("epoch", JsonValue::uint(*epoch)),
-            ("shrink", JsonValue::Bool(*shrink)),
-            ("lend", JsonValue::Bool(*lend)),
-            ("complete", JsonValue::Bool(*complete)),
-        ]),
-        EngineCommand::Grow { update } => {
-            JsonValue::obj(vec![("k", s("grow")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
-        }
-    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -474,107 +117,46 @@ impl Backend {
     fn collect(&mut self, u: &mut Updater) -> Vec<JsonValue> {
         let mut out = Vec::new();
         while let Some(o) = u.next() {
+            if let Some(entry) = model::output_json(&o, true) {
+                out.push(entry);
+            }
             match o {
-                Output::Adopt {
-                    launch,
-                    epoch: Some(epoch),
-                    ..
-                } => out.push(JsonValue::obj(vec![("k", s("adopt")), ("launch", JsonValue::uint(launch)), ("epoch", JsonValue::uint(epoch))])),
                 Output::CopySource(c) => {
-                    out.push(JsonValue::obj(vec![("k", s("copy")), ("ticket", JsonValue::uint(c.ticket())), ("host", s(c.host()))]));
                     self.held.insert(c.ticket(), Held::Copy(c));
                 }
                 Output::Spawn(sp) => {
-                    out.push(JsonValue::obj(vec![("k", s("spawn")), ("ticket", JsonValue::uint(sp.ticket())), ("launch", JsonValue::uint(sp.launch()))]));
                     self.held.insert(sp.ticket(), Held::Spawn(sp));
                 }
                 Output::Command(c) => {
-                    out.push(command(c.launch(), c.command()));
                     self.commands.entry(c.launch()).or_default().push_back(c);
                 }
                 Output::Stop(st) => {
-                    out.push(JsonValue::obj(vec![("k", s("stop")), ("ticket", JsonValue::uint(st.ticket())), ("launch", JsonValue::uint(st.launch()))]));
                     self.held.insert(st.ticket(), Held::Stop(st));
                 }
-                Output::Route { epoch, share } => out.push(JsonValue::obj(vec![
-                    ("k", s("route")),
-                    ("epoch", JsonValue::uint(epoch)),
-                    ("share", JsonValue::uint(u64::from(share))),
-                ])),
                 Output::Claim(c) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("claim")),
-                        ("ticket", JsonValue::uint(c.ticket())),
-                        ("host", s(c.host())),
-                        ("epoch", JsonValue::uint(c.epoch())),
-                        ("scopes", scopes(c.scopes())),
-                        ("retire", int_set(c.retire())),
-                        ("release", scopes(c.release())),
-                    ]));
                     self.held.insert(c.ticket(), Held::Claim(c));
                 }
                 Output::Publish(p) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("publish")),
-                        ("ticket", JsonValue::uint(p.ticket())),
-                        ("host", s(p.host())),
-                        ("epoch", JsonValue::uint(p.epoch())),
-                    ]));
                     self.held.insert(p.ticket(), Held::Publish(p));
                 }
                 Output::KeepWeights(k) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("keep")),
-                        ("ticket", JsonValue::uint(k.ticket())),
-                        ("host", s(k.host())),
-                        ("epoch", JsonValue::uint(k.epoch())),
-                        // `Updater.tla` models `keep` with constant `toHost |-> FALSE`.
-                        ("toHost", JsonValue::Bool(false)),
-                    ]));
                     self.held.insert(k.ticket(), Held::Keep(k));
                 }
                 Output::Relaunch(r) => {
-                    out.push(JsonValue::obj(vec![("k", s("relaunch")), ("ticket", JsonValue::uint(r.ticket())), ("launch", JsonValue::uint(r.launch()))]));
                     self.held.insert(r.ticket(), Held::Relaunch(r));
                 }
                 Output::Revoke(r) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("revoke")),
-                        ("ticket", JsonValue::uint(r.ticket())),
-                        ("launch", JsonValue::uint(r.launch())),
-                        ("epoch", JsonValue::uint(r.epoch())),
-                    ]));
                     self.held.insert(r.ticket(), Held::Revoke(r));
                 }
                 Output::Program(p) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("program")),
-                        ("ticket", JsonValue::uint(p.ticket())),
-                        ("launch", JsonValue::uint(p.launch())),
-                        ("build", JsonValue::Bool(p.builds())),
-                        ("restore", JsonValue::Bool(p.restores())),
-                    ]));
                     self.held.insert(p.ticket(), Held::Program(p));
                 }
                 Output::Restart(r) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("restart")),
-                        ("ticket", JsonValue::uint(r.ticket())),
-                        ("replica", JsonValue::uint(r.replica())),
-                        ("epoch", JsonValue::uint(r.epoch())),
-                    ]));
                     self.held.insert(r.ticket(), Held::Restart(r));
                 }
                 Output::HoldSanitizer(h) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("hold_sanitizer")),
-                        ("ticket", JsonValue::uint(h.ticket())),
-                        ("launch", JsonValue::uint(h.launch())),
-                        ("held", JsonValue::Bool(h.held())),
-                    ]));
                     self.held.insert(h.ticket(), Held::HoldSanitizer(h));
                 }
-                Output::Retained { kept, .. } => out.push(JsonValue::obj(vec![("k", s("retained")), ("kept", JsonValue::Bool(kept))])),
                 _ => {}
             }
         }
@@ -670,19 +252,6 @@ fn parse_node(v: &JsonValue) -> Node {
     )
 }
 
-fn parse_launch(v: &JsonValue) -> TargetLaunch {
-    let scopes: Vec<Scope> = v.get("scopes").as_arr().iter().map(parse_scope).collect();
-    TargetLaunch {
-        host: v.get("host").as_str().to_owned(),
-        rank: scopes.first().map_or(0, |x| x.rank),
-        launch: v.get("launch").as_u64(),
-        head: v.get("head").as_u64(),
-        scopes,
-        layout: v.get("layout").as_str().to_owned(),
-        epoch: v.get("epoch").as_u64(),
-    }
-}
-
 fn apply_spec(v: &JsonValue) -> UpdateSpec {
     let tmods = v.get("tmods").as_str().to_owned();
     let form = match v.get("form").as_str() {
@@ -708,7 +277,7 @@ fn apply_spec(v: &JsonValue) -> UpdateSpec {
         "epoch" => UpdateForm::Epoch(Box::new(EpochPlan {
             epoch: v.get("te").as_u64(),
             modules: tmods.clone(),
-            launches: v.get("launches").as_arr().iter().map(parse_launch).collect(),
+            launches: v.get("launches").as_arr().iter().map(parse_node).collect(),
             recompute: v.get("recompute").as_bool(),
             complete: v.get("complete").as_bool(),
             // A plan that states no share gives the targets every new request.

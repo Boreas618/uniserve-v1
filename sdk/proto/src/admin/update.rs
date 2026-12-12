@@ -1,25 +1,10 @@
 //! An update as its `log` events of source `update` report it: its stage, its form, what its
 //! trial read and why it did not stand, and the update options it reports with it.
 
-pub use hlse_core::updater::Stage;
+pub use hlse_core::updater::{ChangeForm, Stage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::process::FaultKind;
-
-/// The form of an update, as its report names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChangeForm {
-    /// New modules inside the serving engines.
-    Generation,
-    /// New host code of the modules alone, taken by the serving engines at their next step
-    /// boundary without a new generation.
-    Program,
-    /// A new epoch beside the serving one.
-    Epoch,
-    /// Replicas whose engines are gone started again directly at a new epoch.
-    Recovery,
-}
 
 /// The engines an epoch update moves service between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

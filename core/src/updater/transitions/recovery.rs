@@ -36,20 +36,17 @@ impl Updater {
         };
         self.trial_observing = false;
         let modules = clone_string(&spec.target_modules);
-        records_insert(
-            &mut self.records,
-            epoch,
-            EpochRecord {
-                status: EpochStatus::Preparing,
-                modules,
-                previous: None,
-                generation: None,
-            },
-        );
+        let rec = EpochRecord {
+            status: EpochStatus::Preparing,
+            modules,
+            previous: None,
+            generation: None,
+        };
+        let emitted = clone_epoch_record(&rec);
+        records_insert(&mut self.records, epoch, rec);
         self.emit(Output::EpochRecorded {
             epoch,
-            status: EpochStatus::Preparing,
-            generation: None,
+            record: emitted,
             build: None,
         });
         let starts = clone_unserved(replicas.as_slice());
@@ -290,20 +287,17 @@ impl Updater {
             self.active = Some(u);
         }
         let status = if started_any { EpochStatus::Serving } else { EpochStatus::Released };
-        records_insert(
-            &mut self.records,
-            epoch,
-            EpochRecord {
-                status,
-                modules,
-                previous: None,
-                generation: None,
-            },
-        );
+        let rec = EpochRecord {
+            status,
+            modules,
+            previous: None,
+            generation: None,
+        };
+        let emitted = clone_epoch_record(&rec);
+        records_insert(&mut self.records, epoch, rec);
         self.emit(Output::EpochRecorded {
             epoch,
-            status,
-            generation: None,
+            record: emitted,
             build: None,
         });
         proof {

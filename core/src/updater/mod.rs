@@ -188,6 +188,7 @@
 
 mod effects;
 mod helpers;
+pub mod model;
 #[cfg(verus_keep_ghost)]
 mod spec;
 #[cfg(test)]
@@ -200,6 +201,7 @@ mod types;
 pub use effects::replayed;
 #[cfg(verus_keep_ghost)]
 pub use helpers::*;
+pub use model::Json;
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
 #[cfg(verus_keep_ghost)]

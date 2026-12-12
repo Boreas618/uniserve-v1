@@ -512,15 +512,9 @@ impl Pair {
         });
     }
 
-    /// The groups with non-deferred moves waiting for a step to start them.
-    pub(super) fn moving_groups<'a>(
-        &'a self,
-        mut defer: impl FnMut(&Completion) -> bool + 'a,
-    ) -> impl Iterator<Item = GroupId> + 'a {
-        self.moves
-            .iter()
-            .filter(move |(_, _, completion)| !defer(completion))
-            .map(|(group, ..)| *group)
+    /// The groups with moves waiting for a step to start them.
+    pub(super) fn moving_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
+        self.moves.iter().map(|(group, ..)| *group)
     }
 
     /// Maximum keys per `Request::Store` so both the request and its `Completion::Copy` response
@@ -1707,28 +1701,16 @@ impl Pair {
         !self.moves.is_empty()
     }
 
-    /// Whether any non-deferred pool-initiated move is queued waiting to be mapped onto a worker
-    /// group.
-    pub(super) fn has_active_moves(&self, mut defer: impl FnMut(&Completion) -> bool) -> bool {
-        self.moves
-            .iter()
-            .any(|(_, _, completion)| !defer(completion))
-    }
-
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
     /// per group in this step (`worker_config.copy_budget`) for groups where `may_start` allows
     /// starting a new slice: a move larger than the budget starts alone, and a group whose budget
-    /// the next move exceeds starts no later one this step. Moves for which `defer` returns `true`
-    /// (for example, pre-trial `kv_rw -> kv_ro` publications held while an in-place generation
-    /// trial is active) remain queued without blocking non-deferred moves on the same group.
-    /// Returns the groups it passed moves to, whose workers carry them out with the next batch
-    /// each runs.
+    /// the next move exceeds starts no later one this step. Returns the groups it passed moves to,
+    /// whose workers carry them out with the next batch each runs.
     pub(super) fn start_moves(
         &mut self,
         executor: &dyn Executor,
         budget: u64,
         mut may_start: impl FnMut(GroupId) -> bool,
-        mut defer: impl FnMut(&Completion) -> bool,
     ) -> Vec<GroupId> {
         if self.moves.is_empty() {
             return Vec::new();
@@ -1738,10 +1720,6 @@ impl Pair {
         let mut closed: Vec<GroupId> = Vec::new();
         let mut waiting = VecDeque::new();
         while let Some((group, bytes, completion)) = self.moves.pop_front() {
-            if defer(&completion) {
-                waiting.push_back((group, bytes, completion));
-                continue;
-            }
             if !closed.contains(&group) && !started.contains_key(&group) && !may_start(group) {
                 closed.push(group);
             }

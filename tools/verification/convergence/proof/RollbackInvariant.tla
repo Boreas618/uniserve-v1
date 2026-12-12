@@ -705,6 +705,14 @@ LEMMA CmdR ==
   <1> QED
     BY <1>1, TaggedOutR DEF Cmd
 
+LEMMA RollbackCmdR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, NEW node, NEW untrusted
+  PROVE  WorldR(RollbackCmd(w, node, untrusted), b) /\ RollbackCmd(w, node, untrusted).d = w.d
+  <1>1. [k |-> "rollback", to |-> node.launch, n |-> U(w).n, untrusted |-> untrusted].k \in GenCmd \ {"switch", "commit"}
+    BY DEF GenCmd
+  <1> QED
+    BY <1>1, TaggedOutR DEF RollbackCmd
+
 LEMMA CmdCommitR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW node, Decided(w.d)
   PROVE  WorldR(Cmd(w, node, "commit"), b) /\ Cmd(w, node, "commit").d = w.d
@@ -736,8 +744,8 @@ LEMMA PromoteCmdR ==
   BY SendR DEF PromoteCmd, GenCmd
 
 LEMMA DrainCmdR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW node, NEW epoch, NEW shrink
-  PROVE  WorldR(DrainCmd(w, node, epoch, shrink), b) /\ DrainCmd(w, node, epoch, shrink).d = w.d
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW node, NEW epoch, NEW shrink, NEW lend
+  PROVE  WorldR(DrainCmd(w, node, epoch, shrink, lend), b) /\ DrainCmd(w, node, epoch, shrink, lend).d = w.d
   BY SendR DEF DrainCmd, GenCmd
 
 LEMMA StopR ==
@@ -2228,7 +2236,7 @@ LEMMA AbandonR ==
   PROVE  WorldR(Abandon(w), b)
   <1> DEFINE u == U(w)
              w0 == SetU(w, "failed", TRUE)
-             Op(x, n) == Cmd(x, n, "rollback")
+             Op(x, n) == RollbackCmd(x, n, FALSE)
              FoldP(x) == WorldR(x, b) /\ x.d = w0.d
   <1>0. w.d.active /\ u.trelaunchDue = {}
     BY DueEmptyR DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, U
@@ -2248,7 +2256,7 @@ LEMMA AbandonR ==
     BY WorldFactsR
   <1>3. FoldP(Fold(u.nodes, w0, Op))
     <2>1. \A acc : \A i \in 1..Len(u.nodes) : FoldP(acc) => FoldP(Op(acc, u.nodes[i]))
-      BY <1>1, CmdR DEF FoldP
+      BY <1>1, RollbackCmdR DEF FoldP
     <2>2. FoldP(w0)
       BY <1>1 DEF FoldP
     <2> HIDE DEF Op, FoldP, w0, u
@@ -2672,7 +2680,8 @@ LEMMA DrainNodesR ==
   ASSUME NEW b, NEW w, WorldR(w, b)
   PROVE  WorldR(DrainNodes(w), b) /\ DrainNodes(w).d = w.d
   <1> DEFINE Op(x, i) == IF i \in U(x).drained THEN x
-                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i]))
+                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch,
+                                       DrainsAcross(U(x), U(x).nodes[i]), ~U(x).recompute)
              FoldP(x) == WorldR(x, b) /\ x.d = w.d
   <1>1. Len(U(w).nodes) \in Nat
     BY WorldFactsR, IsSeqLen
@@ -2691,7 +2700,8 @@ LEMMA DrainTargetsR ==
   ASSUME NEW b, NEW w, WorldR(w, b)
   PROVE  WorldR(DrainTargets(w), b) /\ DrainTargets(w).d = w.d
   <1> DEFINE Op(x, j) == IF j \in U(x).tleft \/ U(x).targets[j].launch \in U(x).tstaying THEN x
-                         ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j]))
+                         ELSE DrainCmd(x, U(x).targets[j], U(x).te,
+                                       GrowsAcross(U(x), U(x).targets[j]), ~U(x).recompute /\ ~U(x).untrusted)
              FoldP(x) == WorldR(x, b) /\ x.d = w.d
   <1>1. Len(U(w).targets) \in Nat
     BY WorldFactsR, IsSeqLen
@@ -3203,6 +3213,38 @@ LEMMA ProgramUnbuiltR ==
   <1> QED
     BY <1>2, AbandonR DEF ProgramUnbuilt, c
 
+LEMMA FailsOnR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW r
+  PROVE  /\ WorldR(FailsOn(w, r), b) /\ WorldR(AbandonsOn(w, r), b)
+         /\ FailsOn(w, r).d.active = w.d.active /\ AbandonsOn(w, r).d.active = w.d.active
+         /\ FailsOn(w, r).d.cont = w.d.cont /\ AbandonsOn(w, r).d.cont = w.d.cont
+         /\ FailsOn(w, r).out = w.out /\ AbandonsOn(w, r).out = w.out
+         /\ \A g \in UFields \ {"incorrect", "untrusted"} : U(FailsOn(w, r))[g] = U(w)[g]
+         /\ \A g \in UFields \ {"incorrect", "untrusted"} : U(AbandonsOn(w, r))[g] = U(w)[g]
+  <1>1. {"incorrect", "untrusted"} \subseteq UFields \ (SeqUFields \cup TrackedU)
+    BY DEF UFields, SeqUFields, TrackedU
+  <1>2. /\ WorldR(SetU(w, "incorrect", r.k = "incorrect"), b)
+        /\ SetU(w, "incorrect", r.k = "incorrect").d.active = w.d.active
+        /\ SetU(w, "incorrect", r.k = "incorrect").d.cont = w.d.cont
+        /\ SetU(w, "incorrect", r.k = "incorrect").out = w.out
+        /\ \A g \in UFields \ {"incorrect"} : U(SetU(w, "incorrect", r.k = "incorrect"))[g] = U(w)[g]
+    BY <1>1, SetUR
+  <1> QED
+    BY <1>1, <1>2, SetUR DEF FailsOn, AbandonsOn
+
+LEMMA FailsUntrustedR ==
+  ASSUME NEW b, NEW w, WorldR(w, b)
+  PROVE  /\ WorldR(FailsUntrusted(w), b) /\ WorldR(AbandonsUntrusted(w), b)
+         /\ FailsUntrusted(w).d.active = w.d.active /\ AbandonsUntrusted(w).d.active = w.d.active
+         /\ FailsUntrusted(w).d.cont = w.d.cont /\ AbandonsUntrusted(w).d.cont = w.d.cont
+         /\ FailsUntrusted(w).out = w.out /\ AbandonsUntrusted(w).out = w.out
+         /\ \A g \in UFields \ {"untrusted"} : U(FailsUntrusted(w))[g] = U(w)[g]
+         /\ \A g \in UFields \ {"untrusted"} : U(AbandonsUntrusted(w))[g] = U(w)[g]
+  <1>1. "untrusted" \in UFields \ (SeqUFields \cup TrackedU)
+    BY DEF UFields, SeqUFields, TrackedU
+  <1> QED
+    BY <1>1, SetUR DEF FailsUntrusted, AbandonsUntrusted
+
 LEMMA ProgramInstalledR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW rest, IsSeq(rest), NEW ok, U(w).program.on,
          U(w).phase = "switching", ~U(w).back
@@ -3224,8 +3266,11 @@ LEMMA ProgramInstalledR ==
     BY <1>1, <1>2, <1>2a, CommitProgramR
   <1>4. rest # << >> => WorldR(SetCont(MarkSwapped(w, i, TRUE), ProgramsCont(rest)), b)
     BY <1>1, ContKinds, ProgramsContOK, SetContR
-  <1>5. WorldR(ProgramRollBack(w, rest), b) /\ WorldR(ProgramRollBack(MarkSwapped(w, i, TRUE), rest), b)
-    BY <1>1, ProgramRollBackR
+  <1>5. WorldR(ProgramRollBack(FailsUntrusted(w), rest), b) /\ WorldR(ProgramRollBack(MarkSwapped(w, i, TRUE), rest), b)
+    <2>1. {"phase", "form", "program", "back"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <1>0, <1>1, <2>1, FailsUntrustedR, ProgramRollBackR DEF U
   <1> QED
     BY <1>3, <1>4, <1>5 DEF ProgramInstalled
 
@@ -3244,7 +3289,28 @@ LEMMA ProgramRestoreDoneR ==
     BY DEF WorldR, RollD, BaseOK, U
   <1>1. WorldR(st.w, b) /\ IsSeq(st.p) /\ U(st.w).program.on /\ U(st.w).phase = u.phase
         /\ st.w.d.active = w.d.active
-    BY MarkSwappedR, ProgramAskR, IsSeqAppend DEF TrackedU, U
+    <2>0. "phase" \in TrackedU \cup {"nodes", "targets"}
+      BY DEF TrackedU
+    <2>1. CASE ~restore /\ ok
+      <3> DEFINE w1 == MarkSwapped(w, i, TRUE)
+      <3>1. WorldR(w1, b) /\ w1.d.active = w.d.active /\ U(w1).program.on /\ U(w1).phase = u.phase
+        BY <2>0, MarkSwappedR DEF U
+      <3>2. WorldR(ProgramAsk(w1, u.program.replicas[i].launch, FALSE, TRUE), b)
+            /\ U(ProgramAsk(w1, u.program.replicas[i].launch, FALSE, TRUE)) = U(w1)
+            /\ ProgramAsk(w1, u.program.replicas[i].launch, FALSE, TRUE).d.active = w1.d.active
+        BY <3>1, ProgramAskR
+      <3> QED
+        BY <2>1, <3>1, <3>2, IsSeqAppend DEF st
+    <2>2. CASE restore
+      <3>1. WorldR(MarkSwapped(w, i, FALSE), b) /\ MarkSwapped(w, i, FALSE).d.active = w.d.active
+            /\ U(MarkSwapped(w, i, FALSE)).program.on /\ U(MarkSwapped(w, i, FALSE)).phase = u.phase
+        BY <2>0, MarkSwappedR DEF U
+      <3> QED
+        BY <2>2, <3>1 DEF st
+    <2>3. CASE ~(~restore /\ ok) /\ ~restore
+      BY <2>3 DEF st, U
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. WorldR(SetCont(st.w, NoCont), b) /\ SetCont(st.w, NoCont).d.cont.k = "none"
         /\ U(SetCont(st.w, NoCont)).program.on /\ U(SetCont(st.w, NoCont)).phase = u.phase
     BY <1>1, SetContR, ContKinds, NoContOK DEF SetCont, U
@@ -3312,7 +3378,7 @@ LEMMA RollBackR ==
     <2>2. IsSeq(u.nodes) /\ IsSeq(u.targets) /\ Len(u.nodes) \in Nat
       BY <2>1, WorldFactsR, IsSeqLen
     <2> DEFINE GOp(x, i) == IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
-                            ELSE Cmd(x, u.nodes[i], "rollback")
+                            ELSE RollbackCmd(x, u.nodes[i], u.untrusted)
                GP(x) == /\ WorldR(x, b) /\ x.d.active /\ U(x).nodes = u.nodes /\ U(x).phase = "switching"
                         /\ U(x).back /\ U(x).form = u.form /\ U(x).program = u.program
                         /\ x.d.cont = w.d.cont
@@ -3345,13 +3411,13 @@ LEMMA RollBackR ==
           <5> QED
             BY <4>1, <5>2 DEF GP
         <4>2. CASE i # failed
-          <5>1. WorldR(Cmd(acc, u.nodes[i], "rollback"), b) /\ Cmd(acc, u.nodes[i], "rollback").d = acc.d
-            BY CmdR DEF GP
-          <5>2. \A l : SafeOut(l, acc.out) => SafeOut(l, Cmd(acc, u.nodes[i], "rollback").out)
+          <5>1. WorldR(RollbackCmd(acc, u.nodes[i], u.untrusted), b) /\ RollbackCmd(acc, u.nodes[i], u.untrusted).d = acc.d
+            BY RollbackCmdR DEF GP
+          <5>2. \A l : SafeOut(l, acc.out) => SafeOut(l, RollbackCmd(acc, u.nodes[i], u.untrusted).out)
             <6>1. WorldR(acc, b)
               BY DEF GP
             <6> QED
-              BY <6>1, SafeOutSend DEF Cmd
+              BY <6>1, SafeOutSend DEF RollbackCmd
           <5> QED
             BY <4>2, <5>1, <5>2 DEF GP, U
         <4> QED
@@ -3597,19 +3663,9 @@ LEMMA ProgressR ==
   <1> QED
     BY <1>1, <1>2
 
-(* Whether the update failed on a wrong value is read by no group: the      *)
-(* update fails or is abandoned on a report with every other field kept.    *)
-
-LEMMA FailsOnR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW r
-  PROVE  /\ WorldR(FailsOn(w, r), b) /\ WorldR(AbandonsOn(w, r), b)
-         /\ FailsOn(w, r).d.active = w.d.active /\ AbandonsOn(w, r).d.active = w.d.active
-         /\ \A g \in UFields \ {"incorrect"} : U(FailsOn(w, r))[g] = U(w)[g]
-         /\ \A g \in UFields \ {"incorrect"} : U(AbandonsOn(w, r))[g] = U(w)[g]
-  <1>1. "incorrect" \in UFields \ (SeqUFields \cup TrackedU)
-    BY DEF UFields, SeqUFields, TrackedU
-  <1> QED
-    BY <1>1, SetUR DEF FailsOn, AbandonsOn
+(* Whether the update failed on a wrong value or untrusted failure is read  *)
+(* by no group: the update fails or is abandoned with every other field     *)
+(* kept.                                                                    *)
 
 LEMMA GenerationReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW r,
@@ -3671,16 +3727,19 @@ LEMMA GenerationReportR ==
       BY DEF WorldR, RollD, SafeOK, U
     <2> QED
       BY <2>1, SetUAckedR
-  <1>5. u.phase \in {"switching", "trial"} /\ r.k = "rolled_back" /\ r.n = u.n => WorldR(RollBack(w, i), b)
-    BY RollBackR
+  <1>5. u.phase \in {"switching", "trial"} /\ r.k = "rolled_back" /\ r.n = u.n => WorldR(RollBack(FailsUntrusted(w), i), b)
+    <2>1. {"phase", "form", "program", "nodes", "back"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <2>1, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
   \* A fault rolls back or abandons the update, which records whether it is a wrong value.
   <1>6. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), 0), b)
-    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
+    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect", "untrusted"}
       BY DEF UFields
     <2> QED
       BY <2>1, FailsOnR, RollBackR DEF U
   <1>7. u.phase = "preparing" => WorldR(Abandon(AbandonsOn(w, r)), b)
-    <2>1. "phase" \in UFields \ {"incorrect"}
+    <2>1. "phase" \in UFields \ {"incorrect", "untrusted"}
       BY DEF UFields
     <2> QED
       BY <2>1, FailsOnR, AbandonR DEF U
@@ -3743,13 +3802,18 @@ LEMMA TargetReportR ==
   <1>8a. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(w, j), b)
     BY <1>8, RollBackR DEF U
   <1>9. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), j), b)
-    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
+    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect", "untrusted"}
       BY DEF UFields
     <2> QED
       BY <2>1, FailsOnR, RollBackR DEF GenOn, GenForm, U
+  <1>10. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w)), b)
+    <2>1. "phase" \in UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <2>1, FailsUntrustedR, AbandonR DEF U
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, AbandonR DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, <1>10, AbandonR DEF TargetReport, t, v
 
 LEMMA PreviousReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW r, U(w).form = "epoch"
@@ -3774,14 +3838,14 @@ LEMMA PreviousReportR ==
     <2> QED
       BY <1>1, <2>1, GrowOnR
   \* A fault of a previous engine whose regions a target maps ends the update as a target's does.
-  <1>6a. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
+  <1>6a. {"phase", "form", "program"} \subseteq UFields \ {"incorrect", "untrusted"}
     BY DEF UFields
   <1>6. u.phase = "preparing" => WorldR(Abandon(AbandonsOn(w, r)), b)
     BY <1>6a, FailsOnR, AbandonR DEF U
   <1>7. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), 0), b)
     BY <1>6a, FailsOnR, RollBackR DEF U
-  <1>7b. u.phase \in {"switching", "trial"} => WorldR(RollBack(w, 0), b)
-    BY RollBackR DEF U
+  <1>7b. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w), 0), b)
+    BY <1>6a, FailsUntrustedR, RollBackR DEF U
   <1> QED
     BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>7b, PreviousServesR DEF PreviousReport
 
@@ -3903,9 +3967,17 @@ LEMMA ExitR ==
         BY <2>0, <2>1, FirstIndexProp
     <2> QED
       BY <2>1, <2>2 DEF PT
-  <1>1. u.program.on /\ u.phase = "switching" /\ u.form # "epoch" =>
-          WorldR(ProgramRollBack(w, IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>), b)
-    BY ProgramRollBackR, WorldFactsR, IsSeqEmpty
+  <1>1. u.program.on /\ u.phase = "switching" /\ ~u.back /\ u.form # "epoch" =>
+          WorldR(ProgramRollBack(FailsUntrusted(w), IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>), b)
+    <2>1. {"phase", "program"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
+    <2>2. WorldR(FailsUntrusted(w), b) /\ U(FailsUntrusted(w)).program = u.program
+          /\ U(FailsUntrusted(w)).phase = u.phase
+      BY <2>1, FailsUntrustedR DEF U
+    <2>3. IsSeq(IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>)
+      BY WorldFactsR, IsSeqEmpty
+    <2> QED
+      BY <2>2, <2>3, ProgramRollBackR
   \* An engine that exited is safe, so it is counted back with those counted before it.
   <1>2. i # 0 /\ ~at.target => WorldR(SetU(w, "acked", u.acked \cup {i}), b)
     <2> SUFFICES ASSUME i # 0, ~at.target PROVE WorldR(SetU(w, "acked", u.acked \cup {i}), b)
@@ -3917,24 +3989,39 @@ LEMMA ExitR ==
       BY <1>a DEF SafeOut
     <2> QED
       BY <2>1, <2>2, SetUAckedR
-  <1>3. i # 0 /\ ~at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(w, i), b)
-    BY <1>a, RollBackR DEF SafeOut
+  <1>3. i # 0 /\ ~at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w), i), b)
+    <2>1. {"phase", "nodes"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
+    <2>2. WorldR(FailsUntrusted(w), b) /\ FailsUntrusted(w).out = w.out
+          /\ U(FailsUntrusted(w)).phase = u.phase /\ U(FailsUntrusted(w)).nodes = u.nodes
+      BY <2>1, FailsUntrustedR DEF U
+    <2>3. i # 0 /\ ~at.target =>
+            i \in DOMAIN U(FailsUntrusted(w)).nodes /\ SafeOut(U(FailsUntrusted(w)).nodes[i].launch, FailsUntrusted(w).out)
+      BY <1>a, <2>2 DEF SafeOut
+    <2> QED
+      BY <2>2, <2>3, RollBackR
+  <1>3a. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w)), b)
+    <2>1. "phase" \in UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <2>1, FailsUntrustedR, AbandonR DEF U
   <1>4. i # 0 /\ at.target =>
           LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
           IN /\ WorldR(w1, b)
-             /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(w1, i), b))
-             /\ (u.phase = "preparing" => WorldR(Abandon(w1), b))
+             /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b))
+             /\ (u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w1)), b))
              /\ (u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back) => WorldR(RelaunchTarget(w1, i, launch), b))
     <2> SUFFICES ASSUME i # 0, at.target
                  PROVE  LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                         IN /\ WorldR(w1, b)
-                           /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(w1, i), b))
-                           /\ (u.phase = "preparing" => WorldR(Abandon(w1), b))
+                           /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b))
+                           /\ (u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w1)), b))
                            /\ (u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back) => WorldR(RelaunchTarget(w1, i, launch), b))
       OBVIOUS
     <2> DEFINE w0 == SetU(w, "tleft", u.tleft \cup {i})
                w1 == SetU(w0, "texited", u.texited \cup {launch})
     <2>0. "tleft" \in UFields \ (SeqUFields \cup TrackedU) /\ {"form", "phase", "targets"} \subseteq UFields \ {"texited"}
+          /\ {"form", "phase", "program", "targets", "texited"} \subseteq UFields \ {"untrusted"}
       BY DEF UFields, SeqUFields, TrackedU
     <2>1. WorldR(w0, b) /\ U(w0).texited = u.texited /\ w0.d.active = w.d.active /\ U(w0).phase = u.phase
           /\ U(w0).form = u.form /\ U(w0).targets = u.targets /\ w0.d.cont = w.d.cont
@@ -3960,12 +4047,15 @@ LEMMA ExitR ==
         BY <3>5, <3>6
       <3> QED
         BY <1>b, <2>0, <2>1, <3>5, <3>7
-    <2>3. ~GenOn(w1.d)
-      BY <2>2 DEF GenOn, GenForm, U
+    <2>3. ~GenOn(FailsUntrusted(w1).d)
+      BY <2>0, <2>2, FailsUntrustedR DEF GenOn, GenForm, U
     <2>4. U(w1).targets = u.targets /\ launch \in U(w1).texited
       BY <2>2
-    <2>5. u.phase = "preparing" => WorldR(Abandon(w1), b)
-      BY <2>2, <2>4, AbandonR
+    <2>5. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w1)), b)
+      <3>1. WorldR(AbandonsUntrusted(w1), b) /\ U(AbandonsUntrusted(w1)).phase = u.phase
+        BY <2>0, <2>2, FailsUntrustedR
+      <3> QED
+        BY <3>1, AbandonR
     \* No rollback's claims run while the update goes forward or is on trial.
     <2>6. u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back) =>
             ~(w1.d.cont.k = "claims" /\ w1.d.cont.finish.k = "rollback")
@@ -3973,8 +4063,10 @@ LEMMA ExitR ==
         BY DEF SetU, WorldR, WorldOK, DaemonOK, DFields
       <3> QED
         BY <3>1 DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, U
+    <2>7. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b)
+      BY <1>c, <2>0, <2>2, <2>3, FailsUntrustedR, RollBackR DEF U
     <2> QED
-      BY <1>c, <2>2, <2>3, <2>4, <2>5, <2>6, RollBackR, RelaunchTargetR
+      BY <1>c, <2>2, <2>4, <2>5, <2>6, <2>7, RelaunchTargetR
   <1>5. LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
             w3 == SetU(w1, "drained", u.drained \ {i})
         IN /\ WorldR(w1, b) /\ WorldR(SetU(w1, "drained", u.drained \cup {i}), b) /\ WorldR(w3, b)
@@ -3983,12 +4075,12 @@ LEMMA ExitR ==
            /\ \A w2 \in {w1, SetU(w1, "drained", u.drained \cup {i}), w3,
                          Ask(SetU(w3, "relaunchDue", u.relaunchDue \cup {i}),
                              [k |-> "relaunch", ticket |-> Ticket(w3), launch |-> launch])} :
-                 u.phase = "preparing" => WorldR(Abandon(w2), b)
+                 u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w2)), b)
     <2> DEFINE y1 == SetU(w, "prevExited", u.prevExited \cup {i})
     \* The exited engine is counted proven ended (`prevExited`), then its drain and restart.
     \* Each world on the way keeps the update's phase, which `AbandonR` reads.
     <2>2. "drained" \in UFields \ (SeqUFields \cup TrackedU) /\ "relaunchDue" \in UFields \ (SeqUFields \cup TrackedU)
-          /\ "phase" \in UFields \ {"prevExited"}
+          /\ "phase" \in UFields \ {"prevExited"} /\ "phase" \in UFields \ {"untrusted"}
       BY DEF UFields, SeqUFields, TrackedU
     <2>1. WorldR(y1, b) /\ U(y1).phase = u.phase
       BY <2>2, SetUPrevExitedR
@@ -4001,20 +4093,28 @@ LEMMA ExitR ==
              /\ WorldR(Ask(SetU(SetU(y1, "drained", v), "relaunchDue", v2), m), b)
              /\ U(Ask(SetU(SetU(y1, "drained", v), "relaunchDue", v2), m)).phase = u.phase
       BY <2>4, AskR DEF GenCmd
+    <2>6. \A x : WorldR(x, b) /\ U(x).phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(x)), b)
+      <3> SUFFICES ASSUME NEW x, WorldR(x, b), U(x).phase = "preparing"
+                   PROVE  WorldR(Abandon(AbandonsUntrusted(x)), b)
+        OBVIOUS
+      <3>1. WorldR(AbandonsUntrusted(x), b) /\ U(AbandonsUntrusted(x)).phase = "preparing"
+        BY <2>2, FailsUntrustedR
+      <3> QED
+        BY <3>1, AbandonR
     <2> QED
-      BY <2>1, <2>3, <2>4, <2>5, AbandonR
+      BY <2>1, <2>3, <2>4, <2>5, <2>6
   <1> HIDE DEF at, i
   \* `Exit`'s branches one by one: no update's engine, a program update's, a generation update's,
   \* a target, a previous epoch's engine.
   <1>6. CASE i = 0
     BY <1>6 DEF Exit, at, i
   <1>7. CASE i # 0 /\ u.form # "epoch" /\ u.program.on
-    BY <1>1, <1>7, AbandonR DEF Exit, at, i
+    BY <1>1, <1>3a, <1>7 DEF Exit, at, i
   <1>8. CASE i # 0 /\ u.form # "epoch" /\ ~u.program.on
     <2>1. ~at.target
       BY <1>b, <1>8
     <2> QED
-      BY <1>2, <1>3, <1>8, <2>1, AbandonR DEF Exit, at, i
+      BY <1>2, <1>3, <1>3a, <1>8, <2>1 DEF Exit, at, i
   <1>9. CASE i # 0 /\ u.form = "epoch" /\ at.target
     BY <1>4, <1>9 DEF Exit, at, i
   <1>10. CASE i # 0 /\ u.form = "epoch" /\ ~at.target
@@ -4031,7 +4131,7 @@ LEMMA ExitR ==
                   Ask(SetU(e3, "relaunchDue", u.relaunchDue \cup {i}),
                       [k |-> "relaunch", ticket |-> Ticket(e3), launch |-> launch])}
       OBVIOUS
-    <2>2. WorldR(e2, b) /\ (u.phase = "preparing" => WorldR(Abandon(e2), b))
+    <2>2. WorldR(e2, b) /\ (u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(e2)), b))
       <3> HIDE DEF e1, e2, e3
       <3> QED
         BY <1>5, <2>1 DEF e1, e3
@@ -4074,22 +4174,30 @@ LEMMA UndeliveredR ==
   <1>c. u.phase = "trial" => ~u.back
     BY DEF WorldR, RollD, PhaseOK, U
   <1>1. i # 0 /\ ~at.target /\ u.form # "epoch" /\ u.phase \in {"switching", "trial"} /\ ~(u.phase = "switching" /\ u.back)
-          /\ n \in {0, u.n} => WorldR(RollBack(w, i), b)
+          /\ n \in {0, u.n} => WorldR(RollBack(FailsUntrusted(w), i), b)
     <2> SUFFICES ASSUME i # 0, ~at.target, u.form # "epoch", u.phase \in {"switching", "trial"},
                         ~(u.phase = "switching" /\ u.back), n \in {0, u.n}
-                 PROVE  WorldR(RollBack(w, i), b)
+                 PROVE  WorldR(RollBack(FailsUntrusted(w), i), b)
       OBVIOUS
     \* The engine the command did not reach is safe when the update counts it.
     <2>1. ~u.back
       BY <1>c
     <2>2. GenOn(w.d) => i \in DOMAIN u.nodes /\ SafeOut(u.nodes[i].launch, w.out)
       BY <1>a, <2>1 DEF SafeOut
-    <2>3. w.d.active => u.phase \in {"switching", "trial"}
-      OBVIOUS
+    <2>3. {"phase", "form", "program", "nodes", "back"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
     <2> QED
-      BY <2>2, <2>3, RollBackR
-  <1>2. i # 0 /\ at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(w, i), b)
-    BY <1>b, RollBackR DEF GenOn, GenForm, U
+      BY <2>2, <2>3, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+  <1>2. i # 0 /\ at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w), i), b)
+    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <1>b, <2>1, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+  <1>2a. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w)), b)
+    <2>1. "phase" \in UFields \ {"untrusted"}
+      BY DEF UFields
+    <2> QED
+      BY <2>1, FailsUntrustedR, AbandonR DEF U
   <1>3. WorldR(Stop(w, launch), b)
     BY StopR
   <1>4. \A v : WorldR(Stop(SetU(w, "tleft", v), launch), b) /\ WorldR(Stop(SetU(w, "drained", v), launch), b)
@@ -4098,7 +4206,7 @@ LEMMA UndeliveredR ==
     BY SetUAckedR, StopR DEF GenOn, GenForm, U
   <1> HIDE DEF at, i
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonR DEF Undelivered, at, i
+    BY <1>1, <1>2, <1>2a, <1>3, <1>4, <1>5 DEF Undelivered, at, i
 
 LEMMA EventsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
@@ -4929,8 +5037,11 @@ LEMMA TargetRelaunchedR ==
     <2> QED
       BY <1>0, <1>2, <2>5, ProgressR, SettleR DEF TargetRelaunched, w1, w2, v, L
   <1>3. CASE outcome.k # "started"
-    <2>1. WorldR(RollBack(w1, 0), b)
-      BY <1>1, <1>a, <1>b, RollBackR
+    <2>1. WorldR(RollBack(FailsUntrusted(w1), 0), b)
+      <3>1. {"phase", "form", "program"} \subseteq UFields \ {"untrusted"}
+        BY DEF UFields
+      <3> QED
+        BY <1>1, <1>a, <1>b, <3>1, FailsUntrustedR, RollBackR DEF U
     <2> QED
       BY <1>0, <1>1, <1>3, <2>1, ProgressR, SettleR DEF TargetRelaunched
   <1> QED
