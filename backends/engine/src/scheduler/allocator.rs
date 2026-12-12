@@ -648,6 +648,29 @@ impl Allocator {
         }
     }
 
+    /// The ledger instance index that will answer an upcall naming `(arena, demands, held)`.
+    pub(super) fn upcall_instance(
+        &self,
+        arena: Option<u32>,
+        demands: &[runtime::Demand],
+        held: &Option<Vec<runtime::Page>>,
+    ) -> Option<usize> {
+        self.target_for_upcall(arena, demands, held).ok()
+    }
+
+    /// Whether `arena` belongs to ledger instance `instance`.
+    pub(super) fn arena_in_instance(&self, arena: u32, instance: usize) -> bool {
+        self.instance_of(arena) == instance
+    }
+
+    /// Whether any move answered into `arena` has not yet been confirmed by `Completion::Move`.
+    pub(super) fn has_unstarted(&self, arena: u32) -> bool {
+        self.instances[self.instance_of(arena)]
+            .unstarted
+            .keys()
+            .any(|&(a, _)| a == arena)
+    }
+
     pub(super) fn answer(
         &mut self,
         (question, migrate): (u64, bool),

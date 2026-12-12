@@ -2269,6 +2269,9 @@ impl Scheduler {
                 arena,
             } => {
                 let read = service::span::now();
+                let migrate_instance = (migrate && demands.is_empty())
+                    .then(|| self.allocator.upcall_instance(arena, &demands, &held))
+                    .flatten();
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
                 let answers = if migrate
@@ -2317,6 +2320,11 @@ impl Scheduler {
                     }
                 };
                 super::spans::answered(question, &demands, read);
+                if let Ok(ref reqs) = answers
+                    && migrate_instance.is_some()
+                {
+                    self.note_compact_migrate_answer(migrate_instance, reqs);
+                }
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
                 // or cross-frontier migration immediately.
@@ -2365,6 +2373,7 @@ impl Scheduler {
             }
             Completion::Move { page, to, .. } => {
                 self.allocator.moving(&page, &to);
+                self.note_compact_move(&page, &to);
                 Ok(Vec::new())
             }
             // The pool states places fixed before the question that follows them on the same
@@ -2458,6 +2467,7 @@ impl Scheduler {
         }
         self.respond_to_drain();
         self.give_back();
+        self.note_compact_freed(pages);
         self.approach_bounds(Some(pages));
         if !pages.is_empty() {
             self.retry_drain_shrink();

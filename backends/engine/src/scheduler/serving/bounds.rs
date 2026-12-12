@@ -93,6 +93,21 @@ use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{BoundMode, Bounded, KeepFailure, TailState};
 
+/// Event-driven progress phase of a [`BoundMode::Compact`] donor shrink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactState {
+    /// Waiting for an in-flight `Request::SetTarget` to settle.
+    Resizing,
+    /// `SetTarget` stopped short; waiting for below-bound evictions and in-flight compaction moves
+    /// to complete before probing `migrate(&[])`.
+    Preparing,
+    /// Waiting for a `migrate(&[])` upcall on the arena's ledger after all in-flight evictions and
+    /// moves settled; `empty` flips to `true` once that upcall answers with zero moves on `arena`,
+    /// and `carried` ensures at most one idle carrier batch is launched to bump `completed` if no
+    /// batch is in flight.
+    Probing { empty: bool, carried: bool },
+}
+
 /// A bound the scheduler waits for its region to reach.
 pub(in crate::scheduler) struct Bound {
     /// The region's arena, by the pool's number.
@@ -141,6 +156,11 @@ pub(in crate::scheduler) struct Bound {
     /// owned by this `Bound` so ending, expiring, reaching, or unkeeping the bound clears them
     /// automatically without leaking stale marks into `exec.yielding`.
     pub(in crate::scheduler) yielding: BTreeSet<RequestId>,
+    /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
+    compact: Option<CompactState>,
+    /// In-flight intra-arena compaction moves `(src_offset, dst_offset)` on `arena`, cleared once
+    /// `Completion::Freed` releases either the moved source or a failed destination.
+    moving: Vec<(u64, u64)>,
 }
 
 /// One live unheld cached tail block eligible for switch-time host offload.
@@ -365,6 +385,7 @@ impl Scheduler {
             self.pair.submit(runtime::Request::Lease { arena });
         }
         let yields = mode.yields();
+        let is_compact = matches!(mode, BoundMode::Compact);
         self.begin_bound(arena, bytes, deadline, mode, reply);
         // A yield issues its stores and marks its requests before the bound is first approached:
         // a reclaim bound is answered as held once no release it issued can move its region
@@ -373,6 +394,16 @@ impl Scheduler {
             self.begin_yield(arena);
         }
         self.approach_bounds(Some(&[]));
+        if is_compact
+            && !self.resizing(arena)
+            && let Some(bound) = self
+                .arenas
+                .bounds
+                .iter_mut()
+                .find(|bound| bound.arena == arena)
+        {
+            bound.compact = Some(CompactState::Preparing);
+        }
     }
 
     /// The `Resize` of arena `arena` was answered with more bytes than `bytes`, the most this
@@ -402,6 +433,8 @@ impl Scheduler {
             offloading: HashSet::new(),
             keeping: None,
             yielding: BTreeSet::new(),
+            compact: None,
+            moving: Vec::new(),
         });
         self.sync_expand_bound(arena);
     }
@@ -425,6 +458,7 @@ impl Scheduler {
         } else {
             HashSet::default()
         };
+        let is_compact = matches!(mode, BoundMode::Compact);
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
@@ -439,6 +473,8 @@ impl Scheduler {
             offloading: HashSet::new(),
             keeping: None,
             yielding: BTreeSet::new(),
+            compact: is_compact.then_some(CompactState::Resizing),
+            moving: Vec::new(),
         });
         self.sync_expand_bound(arena);
     }
@@ -1041,6 +1077,9 @@ impl Scheduler {
             {
                 bound.freed = false;
                 bound.last_resize_reach_units = reach_units;
+                if bound.compact.is_some() {
+                    bound.compact = Some(CompactState::Resizing);
+                }
             }
             self.submit_target(arena, bytes, None);
             index += 1;
@@ -1157,6 +1196,11 @@ impl Scheduler {
             return;
         };
         if bytes > self.arenas.bounds[position].bytes {
+            if self.arenas.bounds[position].compact.is_some() {
+                self.arenas.bounds[position].compact = Some(CompactState::Preparing);
+                self.approach_bounds(Some(&[]));
+                return;
+            }
             let bound = &self.arenas.bounds[position];
             if matches!(bound.mode, BoundMode::Reclaim { .. })
                 && bound.keeping.is_none()
@@ -1182,6 +1226,264 @@ impl Scheduler {
         self.release_bound_yielding(bound.yielding);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
+        }
+    }
+
+    /// Records an intra-arena `Completion::Move` for any active [`BoundMode::Compact`] bound on
+    /// that arena so compaction never declares itself stuck while a move is still in flight.
+    pub(in crate::scheduler) fn note_compact_move(
+        &mut self,
+        page: &runtime::Page,
+        to: &runtime::Location,
+    ) {
+        let runtime::Location::Page(dest) = to else {
+            return;
+        };
+        if page.arena != dest.arena {
+            return;
+        }
+        for bound in &mut self.arenas.bounds {
+            if bound.arena == page.arena && bound.compact.is_some() {
+                bound.moving.push((page.offset, dest.offset));
+                bound.compact = Some(CompactState::Preparing);
+            }
+        }
+    }
+
+    /// Clears completed intra-arena moves whose source or failed destination returned via
+    /// `Completion::Freed`, and resets any stale `Probing` state when new room or move completions
+    /// arrive in a [`BoundMode::Compact`] bound's arena.
+    pub(in crate::scheduler) fn note_compact_freed(&mut self, pages: &[runtime::Page]) {
+        if pages.is_empty() || self.arenas.bounds.is_empty() {
+            return;
+        }
+        for bound in &mut self.arenas.bounds {
+            if bound.compact.is_none() {
+                continue;
+            }
+            let arena = bound.arena;
+            let mut touched = false;
+            for page in pages {
+                if page.arena != arena {
+                    continue;
+                }
+                touched = true;
+                bound
+                    .moving
+                    .retain(|&(src, dst)| src != page.offset && dst != page.offset);
+            }
+            if touched && matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                bound.compact = Some(CompactState::Preparing);
+            }
+        }
+    }
+
+    /// Observes the scheduler's answer to an empty periodic `migrate(&[])` upcall: if it covered a
+    /// [`BoundMode::Compact`] bound's ledger, moves on that arena record progress (`Preparing`)
+    /// while zero moves mark the active probe empty (`Probing { empty: true }`).
+    pub(in crate::scheduler) fn note_compact_migrate_answer(
+        &mut self,
+        instance: Option<usize>,
+        answers: &[runtime::Request],
+    ) {
+        let Some(instance) = instance else {
+            return;
+        };
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let moves = answers.iter().find_map(|req| match req {
+            runtime::Request::Reply { moves, .. } => Some(moves.as_slice()),
+            _ => None,
+        });
+        let Some(moves) = moves else {
+            return;
+        };
+        for bound in &mut self.arenas.bounds {
+            if bound.compact.is_none() || !self.allocator.arena_in_instance(bound.arena, instance) {
+                continue;
+            }
+            let moved_here = moves.iter().any(|(page, _)| page.arena == bound.arena);
+            if moved_here {
+                bound.compact = Some(CompactState::Preparing);
+            } else if let Some(CompactState::Probing { empty, .. }) = bound.compact.as_mut() {
+                *empty = true;
+            }
+        }
+    }
+
+    /// Drives [`BoundMode::Compact`] bounds after `refill()` and `flush_evicts()`:
+    /// - waits while any `SetTarget`, below-bound eviction, offload, or compaction move is in
+    ///   flight;
+    /// - once idle with free room below the bound (or nothing left to evict), enters `Probing` and
+    ///   launches an empty carrier batch if no batch is currently in flight so `BufferPool::advance`
+    ///   triggers `migrate(&[])`;
+    /// - once a probe answers with zero moves and nothing remains in flight or evictable, answers
+    ///   [`Bounded::Held`] immediately with no timeout.
+    pub(in crate::scheduler) fn advance_compact_bounds(&mut self, halted: bool) {
+        if !self
+            .arenas
+            .bounds
+            .iter()
+            .any(|bound| bound.compact.is_some())
+        {
+            return;
+        }
+        let mut to_hold: Vec<u32> = Vec::new();
+        let mut to_carry: Vec<runtime::GroupId> = Vec::new();
+        let mut need_approach = false;
+
+        for index in 0..self.arenas.bounds.len() {
+            let Some(state) = self.arenas.bounds[index].compact else {
+                continue;
+            };
+            let arena = self.arenas.bounds[index].arena;
+            let bytes = self.arenas.bounds[index].bytes;
+            let groups_of_arena: Vec<(usize, runtime::GroupId)> = self
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| {
+                    self.arenas.contexts.iter().any(|&class| {
+                        group
+                            .regions(class)
+                            .iter()
+                            .any(|&region| self.arena(region) == arena)
+                    })
+                })
+                .map(|(gidx, group)| (gidx, group.id()))
+                .collect();
+
+            let evictions_in_flight = groups_of_arena.iter().any(|&(gidx, _)| {
+                self.blocks
+                    .reserve
+                    .returning(gidx)
+                    .bytes()
+                    .get(&arena)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                    || self
+                        .in_flight_eviction_demote_places_for_group(gidx)
+                        .bytes()
+                        .get(&arena)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            }) || !self.blocks.evicts.pending_evicts.is_empty()
+                || !self.blocks.evicts.kept.is_empty();
+            let in_flight = self.resizing(arena)
+                || !self.arenas.bounds[index].offloading.is_empty()
+                || self.arenas.bounds[index].freed
+                || !self.arenas.bounds[index].moving.is_empty()
+                || self.allocator.has_unstarted(arena)
+                || self.pair.has_moves()
+                || !self.tier.listing.is_empty()
+                || evictions_in_flight;
+
+            if in_flight {
+                if evictions_in_flight
+                    && matches!(
+                        self.arenas.bounds[index].compact,
+                        Some(CompactState::Probing { .. })
+                    )
+                {
+                    self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                continue;
+            }
+
+            let (reach_bytes, _) = self.allocator.reach(arena);
+            if reach_bytes <= bytes {
+                self.arenas.bounds[index].freed = true;
+                self.arenas.bounds[index].compact = Some(CompactState::Resizing);
+                need_approach = true;
+                continue;
+            }
+
+            if groups_of_arena.is_empty() {
+                to_hold.push(arena);
+                continue;
+            }
+
+            match state {
+                CompactState::Resizing | CompactState::Preparing => {
+                    if halted {
+                        self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                        continue;
+                    }
+                    let any_active_batch = groups_of_arena.iter().any(|&(gidx, gid)| {
+                        self.groups[gidx].in_flight > 0
+                            || self.exec.pending_carriers.contains_key(&gid)
+                    });
+                    if any_active_batch {
+                        self.arenas.bounds[index].compact = Some(CompactState::Probing {
+                            empty: false,
+                            carried: false,
+                        });
+                    } else {
+                        let gid = groups_of_arena[0].1;
+                        self.arenas.bounds[index].compact = Some(CompactState::Probing {
+                            empty: false,
+                            carried: true,
+                        });
+                        if !to_carry.contains(&gid) {
+                            to_carry.push(gid);
+                        }
+                    }
+                }
+                CompactState::Probing {
+                    empty: false,
+                    carried: false,
+                } => {
+                    if !halted {
+                        let any_active_batch = groups_of_arena.iter().any(|&(gidx, gid)| {
+                            self.groups[gidx].in_flight > 0
+                                || self.exec.pending_carriers.contains_key(&gid)
+                        });
+                        if !any_active_batch {
+                            let gid = groups_of_arena[0].1;
+                            self.arenas.bounds[index].compact = Some(CompactState::Probing {
+                                empty: false,
+                                carried: true,
+                            });
+                            if !to_carry.contains(&gid) {
+                                to_carry.push(gid);
+                            }
+                        }
+                    }
+                }
+                CompactState::Probing {
+                    empty: false,
+                    carried: true,
+                } => {}
+                CompactState::Probing { empty: true, .. } => {
+                    to_hold.push(arena);
+                }
+            }
+        }
+
+        for gid in to_carry {
+            self.exec.mark_carrier(gid, true);
+            self.carry(gid);
+        }
+        if need_approach {
+            self.approach_bounds(None);
+        }
+        if !to_hold.is_empty() {
+            let running = self.running_owners();
+            for arena in to_hold {
+                if let Some(pos) = self
+                    .arenas
+                    .bounds
+                    .iter()
+                    .position(|bound| bound.arena == arena && bound.compact.is_some())
+                {
+                    let bound = self.arenas.bounds.remove(pos);
+                    self.sync_expand_bound(arena);
+                    self.answer_held(bound, &running);
+                }
+            }
         }
     }
 
@@ -2768,6 +3070,8 @@ mod tests {
             offloading: std::collections::HashSet::new(),
             keeping: None,
             yielding: std::collections::BTreeSet::from([req_id]),
+            compact: None,
+            moving: Vec::new(),
         });
         assert!(sched.is_yielding(req_id));
         assert!(sched.has_yielding());
@@ -2796,10 +3100,238 @@ mod tests {
             offloading: std::collections::HashSet::new(),
             keeping: None,
             yielding: std::collections::BTreeSet::from([req_id]),
+            compact: None,
+            moving: Vec::new(),
         });
         assert!(sched.is_yielding(req_id));
         sched.end_bounds(Some(0));
         assert!(matches!(end_rx.try_recv(), Ok(Bounded::Ended(_))));
         assert!(!sched.is_yielding(req_id));
+    }
+
+    /// A `BoundMode::Compact` bound with no deadline answers `Bounded::Held` immediately on the
+    /// exact event that its `migrate(&[])` probe returns zero moves and no below-bound room can be
+    /// freed — never waiting for a timeout or stalling the caller.
+    #[test]
+    fn compact_bound_answers_held_immediately_when_tail_cannot_compact() {
+        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+            .expect("QueuePair::open");
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).expect("drain init") {}
+
+        let part = 2 * PAGE;
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-0".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 2,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-0-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 2,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 16,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 2), (1, 2), (2, 16)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![4, 4, 16],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let clock = crate::scheduler::Clock::driven();
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(TestExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        sched.set_clock(clock);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Fill all 4 pages of `kv-0-ro` (arena 1, 2 units * 2 pages) as held pages so `ro` holds
+        // 2 units with zero unheld room below `bound = 1`.
+        let held_pages: Vec<storage::runtime::Page> = (0u64..4)
+            .map(|i| storage::runtime::Page {
+                arena: 1,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_pages),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert_eq!(sched.allocator.usage(1), (2 * part, 2 * part));
+
+        // Issue `BoundMode::Compact` to 1 unit with `deadline = None`.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            1,
+            None,
+            crate::scheduler::BoundMode::Compact,
+            bound_tx,
+        ));
+        sched.step();
+
+        // Answer `Lease` + `SetTarget(1 * part)` with `Resized { bytes: 2 * part }` (tail pinned).
+        let mut saw_set_target = false;
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    saw_set_target = true;
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                PoolRequest::List => {
+                    push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_set_target, "Compact bound must attempt SetTarget first");
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            if matches!(req, PoolRequest::List) {
+                push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+            }
+        }
+        sched.step();
+        assert!(
+            bound_rx.try_recv().is_err(),
+            "Compact bound must wait for migrate(&[]) probe before answering Held"
+        );
+
+        // Answer the empty `migrate(&[])` upcall on arena 1: zero moves exist, so the next step
+        // must settle the bound as `Bounded::Held` immediately with zero clock advance.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        match bound_rx.try_recv() {
+            Ok(Bounded::Held { reach, .. }) => assert_eq!(reach, 2),
+            other => panic!("expected Bounded::Held {{ reach: 2 }}, got {other:?}"),
+        }
     }
 }
