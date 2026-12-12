@@ -902,9 +902,8 @@ pub(crate) fn start(
                 background,
                 launch,
                 startup,
-                (&model_runner, ranks),
-                (channel, numerics),
-                liveness,
+                (&model_runner, ranks, numerics),
+                (channel, liveness),
                 (store, egress, nvtx_ranges, kernel_records),
                 &progress,
             );

@@ -291,7 +291,8 @@ impl ModelRunner {
     }
 
     /// The request slots and the units of the cache planes on `device` (steps 11-12 and 14-15)
-    /// with the units of them the rank's start creates: `(slots, (units, first))`.
+    /// with the units of them the rank's start creates: `(slots, (units, first))`. The division
+    /// takes the quota of `device` that `client`, the rank's Storage Server client, states.
     ///
     /// `regions` are the `(name, bytes)` of the rank's regions that do not grow with the request
     /// slots, made at its start: its graph pool ([`Self::pools`]) and, on a rank that encodes
@@ -325,8 +326,7 @@ impl ModelRunner {
     pub(crate) fn divide(
         &self,
         background: &Background,
-        client: &StorageClient,
-        device: DeviceId,
+        (client, device): (&StorageClient, DeviceId),
         host: &HostGroup,
         model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,

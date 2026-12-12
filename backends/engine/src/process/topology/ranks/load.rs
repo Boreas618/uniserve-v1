@@ -825,9 +825,7 @@ pub(crate) fn load_ranks_with_hook(
                         load_rank(
                             background,
                             model_runner,
-                            host,
-                            union,
-                            meets,
+                            Memberships { host, union, meets },
                             (backing, profilers, profile_role),
                             (index, host_share),
                             weights_loaded,
@@ -1279,21 +1277,30 @@ fn check_slot_alive() -> Result<()> {
     Ok(())
 }
 
-/// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
-/// group, and in an expert union `union`, its member of the union's host group with the union's
-/// join targets. `meets` holds the meeting of each of the rank's collective groups with the
-/// group's other ranks in this process ([`meetings`]). The rank's profile pass runs over
-/// `profilers` instances of its runner at once.
+/// The groups through which one rank of this process meets the deployment's other ranks, which
+/// [`load_ranks_with_hook`] hands each rank's load together.
+struct Memberships {
+    /// The rank's member of the deployment's host group.
+    host: HostGroup,
+    /// In an expert union, the rank's member of the union's host group with the union's join
+    /// targets; `None` outside a union.
+    union: Option<(HostGroup, Members)>,
+    /// The meeting of each of the rank's collective groups with the group's other ranks in this
+    /// process ([`meetings`]), in the order of [`collective_groups`].
+    meets: Vec<Option<Arc<ops::collective::Meeting>>>,
+}
+
+/// Loads one rank onto `backing` to its division over the groups of `memberships`. The rank's
+/// profile pass runs over `profilers` instances of its runner at once.
 fn load_rank(
     background: &Background,
     model_runner: ModelRunner,
-    host: HostGroup,
-    union: Option<(HostGroup, Members)>,
-    meets: Vec<Option<Arc<ops::collective::Meeting>>>,
+    memberships: Memberships,
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
 ) -> Result<LoadedRank> {
+    let Memberships { host, union, meets } = memberships;
     let device = model_runner
         .device()
         .context("this rank serves no device")?;
@@ -1457,8 +1464,7 @@ fn load_rank(
                         runtime,
                         &collective,
                         client.is_some(),
-                        meet,
-                        least_priority,
+                        (meet, least_priority),
                     )
                     .context("forming the worker group's communicator")?;
                     (idx, members)
@@ -1486,8 +1492,7 @@ fn load_rank(
                     runtime,
                     &kind.collective,
                     client.is_some(),
-                    meets.next().flatten(),
-                    least_priority,
+                    (meets.next().flatten(), least_priority),
                 )
                 .with_context(|| {
                     format!(
@@ -2441,8 +2446,7 @@ fn load_rank(
     check_slot_alive()?;
     let (slots, (units, first)) = model_runner.divide(
         background,
-        &client,
-        device,
+        (&client, device),
         &host,
         model.as_ref(),
         &layout,
@@ -3155,8 +3159,11 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 /// for a group of one and for a start that `communicates` none. One that does not communicate
 /// states the split alone, which the runner's graphs take ([`Graphs::set_group`]).
 ///
-/// `meet` is where the group's ranks in this process meet before each collective launch outside
-/// a capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
+/// `(meet, least_priority)` states how the group launches once its communicator forms. `meet` is
+/// where the group's ranks in this process meet before each collective launch outside a capture
+/// (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
+/// `least_priority` runs the group's started-collective side stream at the least priority, so a
+/// shadow rank's collectives never preempt the serving streams (`ops::Group::with_least_priority`).
 pub(crate) fn group_over(
     background: &Background,
     host: &HostGroup,
@@ -3164,8 +3171,7 @@ pub(crate) fn group_over(
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
     communicates: bool,
-    meet: Option<Arc<ops::collective::Meeting>>,
-    least_priority: bool,
+    (meet, least_priority): (Option<Arc<ops::collective::Meeting>>, bool),
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator =
         communicator_over(background, host, device, runtime, collective, communicates)?;
