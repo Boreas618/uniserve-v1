@@ -306,6 +306,7 @@ fn store(id: u64, from: Page, to: Page) -> Hand {
         group: GROUP,
         keys: vec![key(id as u8)],
         tier: Medium::Host,
+        reservation: None,
     };
     map(0, id, request, copied(id, from, to))
 }

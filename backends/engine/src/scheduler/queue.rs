@@ -2889,6 +2889,7 @@ mod tests {
             group: GroupId(0),
             keys: vec![storage::Key([1; 32]), storage::Key([2; 32])],
             tier: runtime::Medium::Host,
+            reservation: None,
         };
         let copy_bytes = framed(runtime::Completion::Copy {
             group: GroupId(0),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::buffer_pool::Reserved;
 use crate::storage::{Location, Segment};
 
 #[test]
@@ -331,6 +332,7 @@ fn a_move_s_hold_keeps_a_host_copy_until_it_is_released() {
                 group: PREFILL,
                 keys: vec![key(name)],
                 tier: Medium::Host,
+                reservation: None,
             },
         );
         fixture.finish(store, true);
@@ -348,6 +350,7 @@ fn a_move_s_hold_keeps_a_host_copy_until_it_is_released() {
         group: PREFILL,
         keys: vec![key(9)],
         tier: Medium::Host,
+        reservation: None,
     };
     assert_eq!(
         fixture.ask(store),
@@ -1470,6 +1473,7 @@ fn a_store_fills_the_host_parts_a_host_copy_lacks() {
         group,
         keys: vec![key(7)],
         tier: Medium::Host,
+        reservation: None,
     };
     // The parts each copy writes, a bit per part of the storing group in the order it states
     // them.
@@ -1520,6 +1524,7 @@ fn duplicate_keys_in_store_or_load_never_schedule_overlapping_fill_copies() {
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     fixture.finish(first, true);
@@ -1530,6 +1535,7 @@ fn duplicate_keys_in_store_or_load_never_schedule_overlapping_fill_copies() {
             group: DECODE,
             keys: vec![key(7), key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     assert_eq!(
@@ -1558,6 +1564,7 @@ fn duplicate_keys_in_store_or_load_never_schedule_overlapping_fill_copies() {
             group: PREFILL,
             keys: vec![key(9)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     load_fix.finish(s2, true);
@@ -1597,6 +1604,7 @@ fn a_host_copy_on_other_host_parts_is_neither_offered_nor_loaded_nor_restored() 
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     fixture.finish(stored, true);
@@ -1799,6 +1807,7 @@ fn host_copies(names: &[u8]) -> Fixture {
                 group: PREFILL,
                 keys: vec![key(*name)],
                 tier: Medium::Host,
+                reservation: None,
             },
         );
         fixture.finish(store, true);
@@ -1990,6 +1999,7 @@ fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_la
         group: PREFILL,
         keys: vec![key(42)],
         tier: Medium::Host,
+        reservation: None,
     });
     assert_eq!(store_before, Some(Completion::Stored { keys: Vec::new() }));
 
@@ -2023,6 +2033,7 @@ fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_la
             group: PREFILL,
             keys: vec![key(42)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     fixture.finish(copy_req, true);
@@ -2044,6 +2055,202 @@ fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_la
     assert_eq!(fixture.pool.detach_host(2, host_reg), (true, true));
     assert!(fixture.pool.retired(host_reg));
     assert_eq!(host_keys(&fixture.pool), 0);
+}
+
+/// A session attached to a switch host region of one unit a block with no steady-state host tier,
+/// with device copies of `names` cached (each by an owner of its own), and the host region's
+/// number.
+fn switch_host_with(units: u32, names: &[u8]) -> (Fixture, u8) {
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.regions.pop();
+    layout.classes[0].host = None;
+    layout.groups[0].parts.clear();
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let _ = pool.admit(SERVING, &layout).expect("admit the session");
+    let mut fixture = Fixture {
+        pool,
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
+    };
+    for &name in names {
+        fixture.cached(u64::from(name), name);
+    }
+    let attach = crate::storage::HostAttachment {
+        region: crate::storage::Region {
+            name: "host kv switch 0".to_owned(),
+            tier: Medium::Host,
+            space: "host kv switch 0".to_owned(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units,
+            limit: 16,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(KV, 1)],
+        parts: vec![(PREFILL, vec![(KV, vec![("host-0".to_owned(), 0)])])],
+    };
+    let (region, granted) = fixture
+        .pool
+        .attach_host(SERVING, &attach)
+        .expect("attach the switch host region");
+    assert_eq!(granted, units);
+    (fixture, region)
+}
+
+/// A host store of the session: `Some(copy)` when the pool answered with a copy (finished here),
+/// otherwise the completion it answered with at once.
+fn host_store(fixture: &mut Fixture, name: u8, reservation: Option<u64>) -> Option<Completion> {
+    let id = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(name)],
+            tier: Medium::Host,
+            reservation,
+        },
+    );
+    match fixture.response(id) {
+        Some(Completion::Copy { .. }) => fixture.finish(id, true),
+        other => other,
+    }
+}
+
+/// A reservation holds its units against every store that names none: a store without a
+/// reservation finds the reserved units taken and answers `Shortage`, while the reserved store
+/// takes them whatever was stored meanwhile. A reservation the free units cannot hold whole is
+/// refused with the units they hold, and the end of a reservation returns what it still holds.
+#[test]
+fn a_reservation_keeps_its_units_from_stores_without_one() {
+    let (mut fixture, region) = switch_host_with(2, &[41, 42, 43]);
+
+    let reservation = match fixture.pool.reserve_host(SERVING, region, 1) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("one of two free units is reservable, got {other:?}"),
+    };
+    assert_eq!(
+        fixture.pool.reserve_host(SERVING, region, 2),
+        Ok(Reserved::Short(1))
+    );
+    fixture.checked();
+
+    // The one unreserved unit holds one store; the next store without a reservation is short.
+    assert!(matches!(
+        host_store(&mut fixture, 41, None),
+        Some(Completion::Stored { .. })
+    ));
+    assert!(matches!(
+        host_store(&mut fixture, 42, None),
+        Some(Completion::Shortage { .. })
+    ));
+    // The reserved unit is still there for the store that names the reservation.
+    assert!(matches!(
+        host_store(&mut fixture, 42, Some(reservation)),
+        Some(Completion::Stored { .. })
+    ));
+    assert_eq!(host_keys(&fixture.pool), 2);
+    // Its units are used up: a further reserved store is short like any other.
+    assert!(matches!(
+        host_store(&mut fixture, 43, Some(reservation)),
+        Some(Completion::Shortage { .. })
+    ));
+    assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(0));
+    assert_eq!(fixture.pool.end_reservation(SERVING, reservation), None);
+    fixture.checked();
+}
+
+/// The units a reservation still holds return to every store at its end, and when its session
+/// lets go of the region; a reservation names a region a class of the session binds.
+#[test]
+fn a_reservation_ends_with_its_holder() {
+    let (mut fixture, region) = switch_host_with(2, &[41, 42]);
+    let reservation = match fixture.pool.reserve_host(SERVING, region, 2) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("both free units are reservable, got {other:?}"),
+    };
+    assert!(matches!(
+        host_store(&mut fixture, 41, None),
+        Some(Completion::Shortage { .. })
+    ));
+    assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(2));
+    assert!(matches!(
+        host_store(&mut fixture, 41, None),
+        Some(Completion::Stored { .. })
+    ));
+
+    let again = match fixture.pool.reserve_host(SERVING, region, 1) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("the last free unit is reservable, got {other:?}"),
+    };
+    assert_ne!(again, reservation, "no two reservations share a number");
+    assert!(fixture.pool.reserve_host(SERVING, UNITS, 1).is_err());
+    let _ = fixture.pool.detach_host(SERVING, region);
+    assert_eq!(fixture.pool.end_reservation(SERVING, again), None);
+    fixture.checked();
+}
+
+/// An image of a format before reservations cannot state a pool whose host region holds one,
+/// and states the pool once the reservation ended, leaving the count of reservations out; the
+/// newest format states the reservation, which a restored pool holds.
+#[test]
+fn an_older_image_format_waits_for_reservations_to_end() {
+    let (mut fixture, region) = switch_host_with(2, &[41, 42]);
+    let reservation = match fixture.pool.reserve_host(SERVING, region, 1) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("a free unit is reservable, got {other:?}"),
+    };
+    let mut newest = fixture.pool.snapshot().unwrap();
+    let restored = crate::buffer_pool::BufferPool::from_snapshot(newest.clone()).unwrap();
+    assert_eq!(
+        restored.topology.regions[usize::from(region)].reserved_units(),
+        1,
+        "the newest format states the reservation"
+    );
+    assert!(newest.express(crate::buffer_pool::FORMATS.newest()).is_ok());
+    let mut older = fixture.pool.snapshot().unwrap();
+    assert!(
+        older.express(crate::buffer_pool::FORMATS.newest() - 1).is_err(),
+        "an older format cannot state a held reservation"
+    );
+
+    assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(1));
+    let mut older = fixture.pool.snapshot().unwrap();
+    assert!(older.express(crate::buffer_pool::FORMATS.newest() - 1).is_ok());
+    assert_eq!(older.issued, 0, "the count of reservations is left out");
+    fixture.checked();
+}
+
+/// A host copy the cache alone holds leaves at `EvictHost` from the only session naming its
+/// region, and its unit takes the next store.
+#[test]
+fn evict_host_returns_the_unit_of_a_forgotten_copy() {
+    let (mut fixture, _region) = switch_host_with(1, &[41, 42]);
+    assert!(matches!(
+        host_store(&mut fixture, 41, None),
+        Some(Completion::Stored { .. })
+    ));
+    assert!(matches!(
+        host_store(&mut fixture, 42, None),
+        Some(Completion::Shortage { .. })
+    ));
+    assert_eq!(
+        fixture.ask(Request::EvictHost {
+            keys: vec![key(41), key(42)]
+        }),
+        Some(Completion::Evicted {
+            keys: vec![key(41)]
+        })
+    );
+    assert_eq!(host_keys(&fixture.pool), 0);
+    assert!(matches!(
+        host_store(&mut fixture, 42, None),
+        Some(Completion::Stored { .. })
+    ));
+    fixture.checked();
 }
 
 /// Attaching a host region must never overwrite a steady-state host tier already bound on a class.
@@ -4703,6 +4910,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
             group: GroupId(0),
             keys: vec![key(42)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     assert!(matches!(
@@ -6367,8 +6575,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 22),
-        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v22 (pending step-end migrate)"
+        crate::storage::Versions::new(21, 23),
+        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v23 (host region reservations)"
     );
 
     let mut layout = paged_layout(vec![stated(

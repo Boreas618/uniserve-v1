@@ -275,6 +275,20 @@ fn act(
                 pool.detach_host_budgeted(*client, number, *budget);
             }
         }
+        // The server reserves and grows only a region the pool names.
+        Input::ReserveHost(client, region, units) => {
+            if let Some(number) = pool.region_number(region) {
+                pool.reserve_host(*client, number, *units)?;
+            }
+        }
+        Input::GrowHost(client, region, units) => {
+            if let Some(number) = pool.region_number(region) {
+                pool.grow_host(*client, number, *units);
+            }
+        }
+        Input::EndReservation(client, reservation) => {
+            pool.end_reservation(*client, *reservation);
+        }
     }
     Ok(None)
 }

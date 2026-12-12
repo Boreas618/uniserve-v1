@@ -494,6 +494,7 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
         group: GROUP,
         keys: vec![Key([4; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -1216,6 +1217,7 @@ fn cross_host_runner_prepare_failure_aborts_peer_clears_staged_and_preserves_cop
         group: GROUP,
         keys: vec![Key([7; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
