@@ -752,7 +752,9 @@ impl<'a> Session<'a> {
         }
         // Detach isolated `PrivateScope` accounting hooks LAST, after every GPU resource, stream
         // quiesce, and deferred VMM unmap flush has completed.
-        drop(private_guards);
+        for guard in private_guards {
+            guard.retire(background);
+        }
         tracing::info!(
             poisoned,
             elapsed_ms = began.elapsed().as_millis() as u64,
@@ -777,7 +779,9 @@ impl Drop for Session<'_> {
                 let _ = platform::quiesce(background, device);
             }
             let _ = platform::reclaim::flush(background);
-            drop(private_guards);
+            for guard in private_guards {
+                guard.retire(background);
+            }
         }
     }
 }
@@ -974,7 +978,9 @@ fn size_and_warm_golden(
             move |ranks| {
                 let private_guards = teardown_ranks(background, ranks, memory_limit, false);
                 let _ = platform::reclaim::flush(background);
-                drop(private_guards);
+                for guard in private_guards {
+                    guard.retire(background);
+                }
             },
         );
 

@@ -653,79 +653,85 @@ mod tests {
     #[test]
     #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn device_per_page_writes_moves_and_resets_flags_and_scales_on_gpu() {
-        use super::super::fault_probe;
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use super::super::fault_probe;
 
-        let (layout, appended) = scaled_appended();
-        let device = DeviceId(0);
-        let stream = Stream::with_least_priority(device).unwrap();
-        let state = PerPage::new(
-            0,
-            &appended,
-            layout.positions,
-            (0, 64),
-            Some((device, &stream)),
-        )
-        .unwrap();
-        let (written, scales) = state.tensors().unwrap();
-        let k_scales = scales[0].as_ref().unwrap();
-        let w_op = ops::operand(&written).unwrap();
-        let s_op = ops::operand(k_scales).unwrap();
-        let w_lease = w_op.lease().unwrap();
-        let s_lease = s_op.lease().unwrap();
-
-        let src_idx = 5_u64;
-        let dst_idx = 12_u64;
-        let want_scale = 2.5_f32;
-        fault_probe::write_u8(device, &stream, w_op.address() + src_idx, 1).unwrap();
-        fault_probe::write_u32(
-            device,
-            &stream,
-            s_op.address() + src_idx * 4,
-            want_scale.to_bits(),
-        )
-        .unwrap();
-
-        let mut batch = CopyBatch::new();
-        state
-            .push_move_range(&mut batch, dst_idx, src_idx, 1)
+            let (layout, appended) = scaled_appended();
+            let device = DeviceId(0);
+            let stream = Stream::with_least_priority(device).unwrap();
+            let state = PerPage::new(
+                0,
+                &appended,
+                layout.positions,
+                (0, 64),
+                Some((background, device, &stream)),
+            )
             .unwrap();
-        batch.submit(&stream).unwrap().wait().unwrap();
+            let (written, scales) = state.tensors().unwrap();
+            let k_scales = scales[0].as_ref().unwrap();
+            let w_op = ops::operand(&written).unwrap();
+            let s_op = ops::operand(k_scales).unwrap();
+            let w_lease = w_op.lease().unwrap();
+            let s_lease = s_op.lease().unwrap();
 
-        let mut moved_flag = [0_u8; 1];
-        platform::copy_to_host(
-            &mut moved_flag,
-            &w_lease.slice(dst_idx, 1).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        assert_eq!(moved_flag, [1]);
-        let mut moved_scale = [0_u8; 4];
-        platform::copy_to_host(
-            &mut moved_scale,
-            &s_lease.slice(dst_idx * 4, 4).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        assert_eq!(f32::from_le_bytes(moved_scale), want_scale);
-
-        state
-            .reset_run(dst_idx as usize, 1, &stream)
-            .unwrap()
-            .wait()
+            let src_idx = 5_u64;
+            let dst_idx = 12_u64;
+            let want_scale = 2.5_f32;
+            fault_probe::write_u8(device, &stream, w_op.address() + src_idx, 1).unwrap();
+            fault_probe::write_u32(
+                device,
+                &stream,
+                s_op.address() + src_idx * 4,
+                want_scale.to_bits(),
+            )
             .unwrap();
-        platform::copy_to_host(
-            &mut moved_flag,
-            &w_lease.slice(dst_idx, 1).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        assert_eq!(moved_flag, [0]);
-        platform::copy_to_host(
-            &mut moved_scale,
-            &s_lease.slice(dst_idx * 4, 4).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        assert_eq!(f32::from_le_bytes(moved_scale), 1.0_f32);
+
+            let mut batch = CopyBatch::new();
+            state
+                .push_move_range(&mut batch, dst_idx, src_idx, 1)
+                .unwrap();
+            batch.submit(&stream).unwrap().wait().unwrap();
+
+            let mut moved_flag = [0_u8; 1];
+            platform::copy_to_host(
+                background,
+                &mut moved_flag,
+                &w_lease.slice(dst_idx, 1).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            assert_eq!(moved_flag, [1]);
+            let mut moved_scale = [0_u8; 4];
+            platform::copy_to_host(
+                background,
+                &mut moved_scale,
+                &s_lease.slice(dst_idx * 4, 4).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            assert_eq!(f32::from_le_bytes(moved_scale), want_scale);
+
+            state
+                .reset_run(dst_idx as usize, 1, &stream)
+                .unwrap()
+                .wait()
+                .unwrap();
+            platform::copy_to_host(
+                background,
+                &mut moved_flag,
+                &w_lease.slice(dst_idx, 1).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            assert_eq!(moved_flag, [0]);
+            platform::copy_to_host(
+                background,
+                &mut moved_scale,
+                &s_lease.slice(dst_idx * 4, 4).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            assert_eq!(f32::from_le_bytes(moved_scale), 1.0_f32);
+        });
     }
 }

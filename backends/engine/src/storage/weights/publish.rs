@@ -1,11 +1,10 @@
 //! Resident mapping resolution, Storage Server fetch, small-weight packing, writable storage
 //! allocation, and replacement publication.
 
-use platform::Background;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use platform::{Protection, Stream};
+use platform::{Background, Protection, Stream};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode};

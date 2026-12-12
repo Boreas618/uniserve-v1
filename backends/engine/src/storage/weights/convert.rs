@@ -15,11 +15,10 @@
 //! (`crate::profiling::markers`). A conversion is ordered on the stream it is launched on; its
 //! caller observes its completion before anything reads what it wrote or reuses what it read.
 
-use platform::Background;
 use std::sync::Arc;
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceId, Lease, Stream};
+use platform::{Background, DeviceId, Lease, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};

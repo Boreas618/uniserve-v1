@@ -617,8 +617,9 @@ pub(super) fn reclaim_oversized_ranks(
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
 ///
-/// Returns each rank's isolated [`crate::storage::client::AccountingGuard`] so the caller drops
-/// them LAST, after image/module release, scoped stream quiesce, and deferred VMM unmap flush.
+/// Returns each rank's isolated [`crate::storage::client::AccountingGuard`] so the caller retires
+/// them LAST ([`crate::storage::client::AccountingGuard::retire`]), after image/module release,
+/// scoped stream quiesce, and deferred VMM unmap flush.
 pub(super) fn teardown_ranks(
     background: &Background,
     ranks: Vec<GoldenRank>,
