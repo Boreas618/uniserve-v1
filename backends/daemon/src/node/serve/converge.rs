@@ -680,7 +680,7 @@ impl Node {
             .as_ref()
             .and_then(|descriptor| descriptor.try_clone().ok());
         let mut command = commanded.and_then(|descriptor| {
-            command::Connection::resume(descriptor, self.phases())
+            command::Connection::resume(descriptor, self.phases(), self.traffic())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });

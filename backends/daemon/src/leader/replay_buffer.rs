@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow};
+use serde::{Deserialize, Serialize};
 
 /// Default host-RAM byte ceiling of the in-memory replay ring (64 MiB, exact byte accounting).
 pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 64 << 20;
@@ -88,6 +89,14 @@ impl WalRowRef {
 
     fn metadata_bytes() -> usize {
         std::mem::size_of::<Self>()
+    }
+
+    /// The identity of the token log this row reads, by which the ring charges a log's backing
+    /// tokens once however many of its rows it holds. A live request's rows share the one log its
+    /// stream opened; the logs a successor restored ([`ReplayBuffer::restore`]) are logs of their
+    /// own, even for a request that goes on recording into the live log of the same id.
+    fn log_key(&self) -> usize {
+        Arc::as_ptr(&self.source).cast::<()>() as usize
     }
 
     /// Materializes a full [`ReplayRow`] on demand from the referenced WAL token range.
@@ -240,10 +249,16 @@ struct RingState {
     /// [`MAX_FOLLOWUP_TOKENS`] real observed subsequent tokens attached. (`WalRowRef` rows read
     /// follow-up tokens directly from their shared WAL log on snapshot without per-step mutation.)
     followup_targets: HashMap<u64, Vec<u64>>,
-    /// Per-request reference count and uniquely accounted backing token bytes for `WalRowRef` rows
-    /// currently live in `batches`, so a single request's prompt/generated buffer is counted once
+    /// Per token log ([`WalRowRef::log_key`]): the rows of `batches` that read it and its uniquely
+    /// accounted backing token bytes, so a request's prompt/generated buffer is counted once
     /// across all its decode steps rather than multiplied by step count.
-    backed_logs: HashMap<u64, (usize, usize)>,
+    backed_logs: HashMap<usize, (usize, usize)>,
+    /// The sequence numbers [`ReplayBuffer::reserve`] set apart for a predecessor's batches,
+    /// which [`ReplayBuffer::restore`] takes.
+    restored: std::ops::Range<u64>,
+    /// Whether a predecessor's batches are reserved for and not yet restored (or given up), which
+    /// [`ReplayBuffer::settle`] waits for.
+    restoring: bool,
 }
 
 impl RingState {
@@ -301,6 +316,23 @@ pub struct ReplayBuffer {
     waiters: AtomicUsize,
     state: Mutex<RingState>,
     non_empty: Condvar,
+    /// Whether an update waits in [`Self::wait_for_matching`] for real traffic, which the command
+    /// that submitted the update reports while it waits.
+    traffic: tokio::sync::watch::Sender<TrafficWait>,
+}
+
+/// An update's wait for real traffic in [`ReplayBuffer::wait_for_matching`], as the command that
+/// submitted the update reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficWait {
+    /// No update waits.
+    Idle,
+    /// An update waits for a real request, at most this long.
+    Waiting(Duration),
+    /// The request the update waited for arrived, after this long.
+    Arrived(Duration),
+    /// No request arrived within the wait; the update is refused.
+    TimedOut,
 }
 
 impl Default for ReplayBuffer {
@@ -330,6 +362,7 @@ impl ReplayBuffer {
             waiters: AtomicUsize::new(0),
             state: Mutex::new(state),
             non_empty: Condvar::new(),
+            traffic: tokio::sync::watch::Sender::new(TrafficWait::Idle),
         }
     }
 
@@ -534,27 +567,54 @@ impl ReplayBuffer {
     /// Waits up to `timeout` until at least one real batch matching `filter` is available (no
     /// synthetic fallback). Returns the matching batches, or an empty `Vec` if `timeout` elapses
     /// without matching real traffic.
+    ///
+    /// While it sleeps it states [`TrafficWait::Waiting`] ([`Self::traffic`]), and on return
+    /// whether the traffic arrived.
     pub fn wait_for_matching(&self, filter: &ReplayFilter, timeout: Duration) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
+        let began = Instant::now();
+        let (batches, waited) = self.wait_matching(filter, timeout, began);
+        if waited {
+            self.traffic.send_replace(if batches.is_empty() {
+                TrafficWait::TimedOut
+            } else {
+                TrafficWait::Arrived(began.elapsed())
+            });
+        }
+        batches
+    }
+
+    /// The update's wait for real traffic ([`TrafficWait`]), as it changes.
+    pub fn traffic(&self) -> tokio::sync::watch::Receiver<TrafficWait> {
+        self.traffic.subscribe()
+    }
+
+    fn wait_matching(
+        &self,
+        filter: &ReplayFilter,
+        timeout: Duration,
+        began: Instant,
+    ) -> (Vec<ReplayBatch>, bool) {
         struct WaiterGuard<'a>(&'a AtomicUsize);
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = began + timeout;
         let mut state = self.lock();
         // Register waiter while holding `state` so producers inspecting `waiters` under `state`
         // can never miss notifying a thread that is about to sleep in `wait_timeout`.
         self.waiters.fetch_add(1, Ordering::AcqRel);
         let _waiter = WaiterGuard(&self.waiters);
         let mut bumped_epoch = false;
+        let mut waited = false;
         loop {
             let batches = self.snapshot_locked(&mut state, filter);
             if !batches.is_empty() {
-                return batches;
+                return (batches, waited);
             }
             // If recording is active and nothing currently matches, bump the recording epoch once
             // so already-streaming long-context requests register their live step on the very next
@@ -566,7 +626,11 @@ impl ReplayBuffer {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Vec::new();
+                return (Vec::new(), waited);
+            }
+            if !waited {
+                waited = true;
+                self.traffic.send_replace(TrafficWait::Waiting(timeout));
             }
             let (next, _) = self
                 .non_empty
@@ -624,11 +688,11 @@ impl ReplayBuffer {
         }
         let fixed_bytes: usize = rows.iter().map(RecordedRow::fixed_bytes).sum();
         // Compute unique backing token bytes required for `WalRowRef` rows in this batch.
-        let mut batch_ref_logs: HashMap<u64, (usize, usize)> = HashMap::new();
+        let mut batch_ref_logs: HashMap<usize, (usize, usize)> = HashMap::new();
         for row in &rows {
             if let RecordedRow::Ref(r) = row {
                 let backing_bytes = r.max_read_end().saturating_mul(std::mem::size_of::<u32>());
-                let entry = batch_ref_logs.entry(r.request_id).or_insert((0, 0));
+                let entry = batch_ref_logs.entry(r.log_key()).or_insert((0, 0));
                 entry.0 += 1;
                 entry.1 = entry.1.max(backing_bytes);
             }
@@ -649,7 +713,7 @@ impl ReplayBuffer {
             let incremental_backing: usize = batch_ref_logs
                 .iter()
                 .map(
-                    |(req_id, &(_, needed_bytes))| match state.backed_logs.get(req_id) {
+                    |(log, &(_, needed_bytes))| match state.backed_logs.get(log) {
                         Some(&(_, charged)) => needed_bytes.saturating_sub(charged),
                         None => needed_bytes,
                     },
@@ -658,8 +722,8 @@ impl ReplayBuffer {
             let added = fixed_bytes.saturating_add(incremental_backing);
             if state.used_bytes.saturating_add(added) <= self.max_host_bytes {
                 state.used_bytes = state.used_bytes.saturating_add(added);
-                for (req_id, (count, needed_bytes)) in batch_ref_logs {
-                    let entry = state.backed_logs.entry(req_id).or_insert((0, 0));
+                for (log, (count, needed_bytes)) in batch_ref_logs {
+                    let entry = state.backed_logs.entry(log).or_insert((0, 0));
                     entry.0 += count;
                     entry.1 = entry.1.max(needed_bytes);
                 }
@@ -703,7 +767,7 @@ impl ReplayBuffer {
                 RecordedRow::Ref(r) => {
                     let mut drop_entry = false;
                     let mut freed_backing = 0usize;
-                    if let Some((refcount, charged)) = state.backed_logs.get_mut(&r.request_id) {
+                    if let Some((refcount, charged)) = state.backed_logs.get_mut(&r.log_key()) {
                         *refcount = refcount.saturating_sub(1);
                         if *refcount == 0 {
                             drop_entry = true;
@@ -711,7 +775,7 @@ impl ReplayBuffer {
                         }
                     }
                     if drop_entry {
-                        state.backed_logs.remove(&r.request_id);
+                        state.backed_logs.remove(&r.log_key());
                         state.used_bytes = state.used_bytes.saturating_sub(freed_backing);
                     }
                 }
@@ -747,6 +811,286 @@ impl ReplayBuffer {
         } else {
             state.followup_targets.insert(request_id, remaining);
         }
+    }
+}
+
+/// The ring's committed batches as they cross a daemon succession ([`ReplayBuffer::save`],
+/// [`ReplayBuffer::restore`]): every token log a row reads, once, and the batches oldest first.
+///
+/// The ring lives in the daemon's memory, so without it a successor would start with no real
+/// batch, and the first update after a change of the daemon's image would find nothing to verify
+/// with until traffic is recorded again.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SavedReplay {
+    /// Each log's tokens up to the furthest token one of its rows reads, as little-endian `u32`.
+    logs: Vec<serde_bytes::ByteBuf>,
+    /// The committed batches, oldest first.
+    batches: Vec<Vec<SavedRow>>,
+}
+
+impl SavedReplay {
+    /// The number of batches saved.
+    pub fn batches(&self) -> usize {
+        self.batches.len()
+    }
+}
+
+/// One row of a [`SavedReplay`] batch: owned, or a range of one of its logs.
+#[derive(Debug, Serialize, Deserialize)]
+enum SavedRow {
+    Owned(ReplayRow),
+    Ref {
+        /// Index into [`SavedReplay::logs`].
+        log: u32,
+        request_id: u64,
+        prefix_len: usize,
+        step_start: usize,
+        step_len: usize,
+        seed: Option<u64>,
+        kind: ReplayKind,
+        has_multimodal: bool,
+    },
+}
+
+/// A token log a successor restored: the tokens its predecessor's rows read, owned by the ring.
+struct SavedLog(Vec<u32>);
+
+impl TokenRangeSource for SavedLog {
+    fn total_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+        let start = start.min(self.0.len());
+        let end = start.saturating_add(len).min(self.0.len());
+        out.extend_from_slice(&self.0[start..end]);
+    }
+}
+
+impl ReplayBuffer {
+    /// The committed batches (staged rows committed first) with the tokens their rows read, for
+    /// a successor of this daemon ([`Self::restore`]). Empty while recording is off.
+    ///
+    /// The lock is held only to take the rows and their logs' handles; the tokens are copied
+    /// after it is released, so recording goes on meanwhile.
+    pub fn save(&self) -> SavedReplay {
+        enum Taken {
+            Owned(ReplayRow),
+            Ref(WalRowRef, u32),
+        }
+        let (taken, sources) = {
+            let mut state = self.lock();
+            if !state.is_recording() {
+                return SavedReplay::default();
+            }
+            self.flush_locked(&mut state);
+            let mut index: HashMap<usize, u32> = HashMap::new();
+            let mut sources: Vec<(Arc<dyn TokenRangeSource>, usize)> = Vec::new();
+            let taken: Vec<Vec<Taken>> = state
+                .batches
+                .iter()
+                .map(|batch| {
+                    batch
+                        .rows
+                        .iter()
+                        .map(|row| match row {
+                            RecordedRow::Owned(owned) => Taken::Owned(owned.clone()),
+                            RecordedRow::Ref(r) => {
+                                let log = *index.entry(r.log_key()).or_insert_with(|| {
+                                    sources.push((Arc::clone(&r.source), 0));
+                                    u32::try_from(sources.len() - 1).unwrap_or(u32::MAX)
+                                });
+                                let end = &mut sources[log as usize].1;
+                                *end = (*end).max(r.max_read_end());
+                                Taken::Ref(r.clone(), log)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            (taken, sources)
+        };
+
+        let logs = sources
+            .into_iter()
+            .map(|(source, end)| {
+                let mut tokens = Vec::with_capacity(end);
+                source.copy_range(0, end.min(source.total_len()), &mut tokens);
+                serde_bytes::ByteBuf::from(
+                    tokens
+                        .iter()
+                        .flat_map(|token| token.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+            })
+            .collect();
+        let batches = taken
+            .into_iter()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| match row {
+                        Taken::Owned(owned) => SavedRow::Owned(owned),
+                        Taken::Ref(r, log) => SavedRow::Ref {
+                            log,
+                            request_id: r.request_id,
+                            prefix_len: r.prefix_len,
+                            step_start: r.step_start,
+                            step_len: r.step_len,
+                            seed: r.seed,
+                            kind: r.kind,
+                            has_multimodal: r.has_multimodal,
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+        SavedReplay { logs, batches }
+    }
+
+    /// Sets the sequence numbers of `batches` restored batches apart, below every batch this
+    /// ring records from now on: a successor calls it before it serves, and [`Self::restore`]
+    /// later places the predecessor's batches older than everything recorded meanwhile.
+    pub fn reserve(&self, batches: usize) {
+        let mut state = self.lock();
+        let first = state.next_seq;
+        state.next_seq = first.wrapping_add(batches as u64);
+        state.restored = first..state.next_seq;
+        state.restoring = true;
+    }
+
+    /// Gives up the batches [`Self::reserve`] set apart for, when the predecessor's batches cannot
+    /// be read: whoever waits in [`Self::settle`] goes on with what the ring holds.
+    pub fn abandon_restore(&self) {
+        let mut state = self.lock();
+        state.restoring = false;
+        state.restored = 0..0;
+        drop(state);
+        self.non_empty.notify_all();
+    }
+
+    /// Waits until the predecessor's batches a successor reserved for are restored or given up,
+    /// so a snapshot an update takes right after a succession reads them. Returns at once when no
+    /// restore is pending. The restore is a local decode the successor started at its boundary,
+    /// and both of its ends clear the wait.
+    pub fn settle(&self) {
+        let state = self.lock();
+        let _settled = self
+            .non_empty
+            .wait_while(state, |state| state.restoring)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Places a predecessor's batches before every batch the ring holds, newest first, as many as
+    /// fit within the ring's ceiling beside what it recorded since [`Self::reserve`]: the oldest
+    /// are those left out, as the ring would have evicted them first. Returns how many it placed.
+    /// Places none while recording is off, or when a row names a log `saved` does not hold.
+    pub fn restore(&self, saved: SavedReplay) -> usize {
+        let SavedReplay { logs, batches } = saved;
+        let logs: Vec<Arc<dyn TokenRangeSource>> = logs
+            .into_iter()
+            .map(|bytes| {
+                // Each token is four little-endian bytes ([`Self::save`]).
+                let (words, _) = bytes.as_chunks::<4>();
+                let tokens = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+                Arc::new(SavedLog(tokens)) as Arc<dyn TokenRangeSource>
+            })
+            .collect();
+        let mut rebuilt = Vec::with_capacity(batches.len());
+        for rows in batches {
+            let mut batch = Vec::with_capacity(rows.len());
+            for row in rows {
+                batch.push(match row {
+                    SavedRow::Owned(owned) => RecordedRow::Owned(owned),
+                    SavedRow::Ref {
+                        log,
+                        request_id,
+                        prefix_len,
+                        step_start,
+                        step_len,
+                        seed,
+                        kind,
+                        has_multimodal,
+                    } => {
+                        let Some(source) = logs.get(log as usize) else {
+                            self.abandon_restore();
+                            return 0;
+                        };
+                        RecordedRow::Ref(WalRowRef {
+                            request_id,
+                            source: Arc::clone(source),
+                            prefix_len,
+                            step_start,
+                            step_len,
+                            seed,
+                            kind,
+                            has_multimodal,
+                        })
+                    }
+                });
+            }
+            rebuilt.push(batch);
+        }
+
+        let mut state = self.lock();
+        state.restoring = false;
+        if !state.is_recording() {
+            drop(state);
+            self.non_empty.notify_all();
+            return 0;
+        }
+        let restored = std::mem::replace(&mut state.restored, 0..0);
+        let seqs = restored.end.wrapping_sub(restored.start) as usize;
+        let mut placed = 0;
+        // Newest first, each one older than everything placed before it.
+        for (offset, rows) in rebuilt
+            .into_iter()
+            .enumerate()
+            .rev()
+            .filter(|(offset, _)| *offset < seqs)
+        {
+            let fixed_bytes: usize = rows.iter().map(RecordedRow::fixed_bytes).sum();
+            let mut logs: HashMap<usize, (usize, usize)> = HashMap::new();
+            for row in &rows {
+                if let RecordedRow::Ref(r) = row {
+                    let entry = logs.entry(r.log_key()).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = entry
+                        .1
+                        .max(r.max_read_end().saturating_mul(std::mem::size_of::<u32>()));
+                }
+            }
+            let backing: usize = logs
+                .iter()
+                .map(|(log, &(_, needed))| match state.backed_logs.get(log) {
+                    Some(&(_, charged)) => needed.saturating_sub(charged),
+                    None => needed,
+                })
+                .fold(0usize, usize::saturating_add);
+            let added = fixed_bytes.saturating_add(backing);
+            if rows.is_empty() || state.used_bytes.saturating_add(added) > self.max_host_bytes {
+                break;
+            }
+            state.used_bytes = state.used_bytes.saturating_add(added);
+            for (log, (count, needed)) in logs {
+                let entry = state.backed_logs.entry(log).or_insert((0, 0));
+                entry.0 += count;
+                entry.1 = entry.1.max(needed);
+            }
+            // The batch keeps its place in the predecessor's order: the reserved numbers are
+            // assigned oldest first, and this one is the `offset`-th of the saved batches. Its
+            // owned rows take no follow-up tokens: their requests record into this ring anew.
+            state.batches.push_front(RecordedBatch {
+                seq: restored.start.wrapping_add(offset as u64),
+                rows,
+                fixed_bytes,
+            });
+            placed += 1;
+        }
+        drop(state);
+        // Wakes an update settling on the restore ([`Self::settle`]) and, when batches were
+        // placed, one waiting for traffic.
+        self.non_empty.notify_all();
+        placed
     }
 }
 
@@ -1570,5 +1914,188 @@ mod tests {
         buf.set_recording(false);
         assert!(buf.is_empty());
         assert_eq!(buf.used_bytes(), 0);
+    }
+
+    /// A request's token log recorded by reference, as the WAL's live logs are.
+    fn log_rows(request_id: u64, tokens: &[u32], prompt: usize) -> Vec<WalRowRef> {
+        let source: Arc<dyn TokenRangeSource> = Arc::new(SavedLog(tokens.to_vec()));
+        let mut rows = vec![WalRowRef {
+            request_id,
+            source: Arc::clone(&source),
+            prefix_len: 0,
+            step_start: 0,
+            step_len: prompt,
+            seed: Some(request_id),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        }];
+        for at in prompt..tokens.len() {
+            rows.push(WalRowRef {
+                request_id,
+                source: Arc::clone(&source),
+                prefix_len: at,
+                step_start: at,
+                step_len: 1,
+                seed: Some(request_id),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            });
+        }
+        rows
+    }
+
+    fn every_batch() -> ReplayFilter {
+        ReplayFilter {
+            max_total_tokens: 1 << 20,
+            max_row_tokens: None,
+            max_batches: 1 << 10,
+            exclude_multimodal: false,
+        }
+    }
+
+    #[test]
+    fn a_successor_restores_its_predecessors_batches_older_than_its_own() {
+        let predecessor = ReplayBuffer::default();
+        let first: Vec<u32> = (100..140).collect();
+        let second: Vec<u32> = (500..530).collect();
+        for row in log_rows(1, &first, 32)
+            .into_iter()
+            .chain(log_rows(2, &second, 24))
+        {
+            predecessor.record_request_ref(row);
+        }
+        predecessor.record_batch(vec![row(3, &[7, 8], &[9], ReplayKind::Decode)]);
+        let before = predecessor.snapshot(&every_batch());
+        assert!(!before.is_empty());
+
+        // The saved form crosses the boundary encoded, as the checkpoint passes it.
+        let saved = predecessor.save();
+        let batches = saved.batches();
+        let encoded = service::msgpack::encode(&saved).unwrap();
+        let saved: SavedReplay = service::msgpack::decode(&encoded).unwrap();
+
+        // The successor sets the numbers apart before it serves, records a batch of its own, and
+        // then places the predecessor's batches.
+        let successor = ReplayBuffer::default();
+        successor.reserve(batches);
+        successor.record_batch(vec![row(9, &[1, 2, 3], &[4], ReplayKind::Decode)]);
+        assert_eq!(successor.restore(saved), batches);
+
+        // Every batch came over, charged as the predecessor charged it, beside the successor's
+        // own; and every row a snapshot took before is one a snapshot takes now, token for token.
+        let own = ReplayBuffer::default();
+        own.record_batch(vec![row(9, &[1, 2, 3], &[4], ReplayKind::Decode)]);
+        assert_eq!(successor.len(), predecessor.len() + 1);
+        assert_eq!(
+            successor.used_bytes(),
+            predecessor.used_bytes() + own.used_bytes()
+        );
+        let after: Vec<ReplayRow> = successor
+            .snapshot(&every_batch())
+            .into_iter()
+            .flat_map(|batch| batch.rows)
+            .collect();
+        for row in before.iter().flat_map(|batch| &batch.rows) {
+            assert!(
+                after.contains(row),
+                "row of request {} is missing",
+                row.request_id
+            );
+        }
+    }
+
+    #[test]
+    fn a_snapshot_after_a_succession_reads_the_predecessors_batches() {
+        let predecessor = ReplayBuffer::default();
+        predecessor.record_batch(vec![row(1, &[1, 2], &[3], ReplayKind::Decode)]);
+        let saved = predecessor.save();
+
+        let successor = Arc::new(ReplayBuffer::default());
+        successor.reserve(saved.batches());
+        let reader = Arc::clone(&successor);
+        let snapshot = std::thread::spawn(move || {
+            reader.settle();
+            reader.snapshot(&every_batch())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        successor.restore(saved);
+        assert_eq!(snapshot.join().unwrap().len(), 1);
+
+        // A restore given up releases the wait as well, with what the ring holds.
+        let other = Arc::new(ReplayBuffer::default());
+        other.reserve(1);
+        let reader = Arc::clone(&other);
+        let snapshot = std::thread::spawn(move || {
+            reader.settle();
+            reader.snapshot(&every_batch())
+        });
+        other.abandon_restore();
+        assert!(snapshot.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_restore_leaves_out_the_oldest_batches_that_do_not_fit() {
+        let predecessor = ReplayBuffer::default();
+        for request in 0..4u64 {
+            predecessor.record_batch(vec![row(request, &[1; 64], &[2], ReplayKind::Decode)]);
+        }
+        let one = predecessor.used_bytes() / 4;
+        let saved = predecessor.save();
+        assert_eq!(saved.batches(), 4);
+
+        // Room for the successor's own batch and two of the predecessor's.
+        let successor = ReplayBuffer::new(3 * one);
+        successor.reserve(saved.batches());
+        successor.record_batch(vec![row(9, &[1; 64], &[2], ReplayKind::Decode)]);
+        assert_eq!(successor.restore(saved), 2);
+
+        let mut kept: Vec<u64> = successor
+            .snapshot(&every_batch())
+            .iter()
+            .flat_map(|batch| batch.rows.iter().map(|row| row.request_id))
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![2, 3, 9]);
+        assert!(successor.used_bytes() <= successor.max_host_bytes());
+    }
+
+    #[test]
+    fn a_wait_for_traffic_states_that_it_waits_and_how_it_ended() {
+        let buf = Arc::new(ReplayBuffer::default());
+        let mut traffic = buf.traffic();
+
+        assert!(
+            buf.wait_for_matching(&every_batch(), Duration::from_millis(20))
+                .is_empty()
+        );
+        assert_eq!(*traffic.borrow_and_update(), TrafficWait::TimedOut);
+
+        let recorder = Arc::clone(&buf);
+        let waiting = std::thread::spawn(move || {
+            recorder.wait_for_matching(&every_batch(), Duration::from_secs(30))
+        });
+        let mut states = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            traffic.changed().await.unwrap();
+            states.push(*traffic.borrow_and_update());
+        });
+        buf.record_batch(vec![row(1, &[1, 2], &[3], ReplayKind::Decode)]);
+        assert_eq!(waiting.join().unwrap().len(), 1);
+        states.push(*traffic.borrow_and_update());
+
+        assert_eq!(states[0], TrafficWait::Waiting(Duration::from_secs(30)));
+        assert!(matches!(states[1], TrafficWait::Arrived(_)));
+
+        // A batch already recorded is taken without a wait, which states nothing.
+        assert_eq!(
+            buf.wait_for_matching(&every_batch(), Duration::from_secs(30))
+                .len(),
+            1
+        );
+        assert!(!traffic.has_changed().unwrap());
     }
 }

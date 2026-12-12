@@ -634,6 +634,7 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
         highest_epoch: 2,
         launches: Vec::new(),
         policy_states: policy_states.clone(),
+        replay: None,
     };
     let encoded_serving = service::msgpack::encode(&serving).unwrap();
     let decoded_serving: ServingState = service::msgpack::decode(&encoded_serving).unwrap();

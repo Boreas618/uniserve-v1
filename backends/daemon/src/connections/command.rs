@@ -26,6 +26,7 @@ use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::leader::replay_buffer::TrafficWait;
 use crate::node::serve::Node;
 use crate::package::revision::Record;
 
@@ -660,6 +661,7 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
             let submitted = node.submit_package(address, image, sysroot, held.clone(), connection);
             tokio::pin!(submitted);
             let mut phases = node.phases();
+            let mut traffic = node.traffic();
             let mut last = None;
             let mut switched: Option<(std::time::Instant, i64)> = None;
             let mut second = tokio::time::interval(Duration::from_secs(1));
@@ -670,8 +672,24 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
                         None => std::future::pending().await,
                     }
                 };
+                let waited = async {
+                    match traffic.as_mut() {
+                        Some(traffic) => traffic.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     ended = &mut submitted => break ended,
+                    alive = waited => {
+                        if !alive {
+                            traffic = None;
+                            continue;
+                        }
+                        let wait = traffic.as_mut().map(|traffic| *traffic.borrow_and_update());
+                        if let Some(phase) = wait.and_then(traffic_line) {
+                            let _ = write(&mut writer, &Report::Phase { phase }).await;
+                        }
+                    }
                     _ = second.tick() => {
                         if switched.is_some()
                             && let Some(line) = node.probe_line_completed(Duration::from_secs(1))
@@ -726,6 +744,24 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
     node.on_ended();
 }
 
+/// The line a command reports for an update's wait for real traffic ([`TrafficWait`]): that the
+/// update waits and for how long at most, or that the request it waited for arrived. A wait that
+/// ran out reports nothing here: the refusal that follows states it.
+fn traffic_line(wait: TrafficWait) -> Option<String> {
+    match wait {
+        TrafficWait::Waiting(timeout) => Some(format!(
+            "waiting up to {} s for a real request: the sanitizer verifies an update only on \
+             real traffic, and the replay buffer holds no batch it can use",
+            timeout.as_secs()
+        )),
+        TrafficWait::Arrived(after) => Some(format!(
+            "a real request arrived after {:.1} s: the update goes on",
+            after.as_secs_f64()
+        )),
+        TrafficWait::Idle | TrafficWait::TimedOut => None,
+    }
+}
+
 /// A command's connection the process's previous image passed on with the change it follows.
 pub(crate) struct Connection {
     writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
@@ -739,6 +775,7 @@ impl Connection {
     pub(crate) fn resume(
         descriptor: OwnedFd,
         phases: Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Stage)>>>,
+        traffic: Option<tokio::sync::watch::Receiver<TrafficWait>>,
     ) -> anyhow::Result<Self> {
         let stream = std::os::unix::net::UnixStream::from(descriptor);
         stream.set_nonblocking(true)?;
@@ -765,6 +802,17 @@ impl Connection {
                             phase: phase.name().to_owned(),
                         };
                         let _ = write(&mut *writer.lock().await, &report).await;
+                    }
+                }
+            }));
+        }
+        if let Some(mut traffic) = traffic {
+            let writer = Arc::clone(&writer);
+            tasks.push(tokio::spawn(async move {
+                while traffic.changed().await.is_ok() {
+                    let wait = *traffic.borrow_and_update();
+                    if let Some(phase) = traffic_line(wait) {
+                        let _ = write(&mut *writer.lock().await, &Report::Phase { phase }).await;
                     }
                 }
             }));

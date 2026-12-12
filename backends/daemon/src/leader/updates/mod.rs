@@ -1712,10 +1712,28 @@ impl Leader {
     ) -> Result<Vec<u8>, UpdateError> {
         let filter = Self::replay_filter(engine);
         let buffer = Arc::clone(self.replay_buffer());
+        // Right after a succession the predecessor's batches may still be on their way into the
+        // ring ([`ReplayBuffer::settle`]); the snapshot reads them once they are.
+        let settling = Arc::clone(&buffer);
+        tokio::task::spawn_blocking(move || settling.settle())
+            .await
+            .map_err(|error| {
+                UpdateError::Failed(anyhow::anyhow!(
+                    "waiting for the predecessor's replay batches: {error}"
+                ))
+            })?;
         let mut batches = buffer.snapshot(&filter);
         if batches.is_empty() && wait_if_empty {
             let recording = buffer.enable_recording_temporarily();
             let timeout = engine.sanitizer.timeout;
+            // The sanitizer verifies a candidate only on real traffic: the update waits for a
+            // request, which the submitting command also reports ([`ReplayBuffer::traffic`]).
+            tracing::info!(
+                timeout_s = timeout.as_secs(),
+                "the update waits for a real request: the sanitizer verifies only on real \
+                 traffic, and the replay buffer holds no batch it can use"
+            );
+            let began = std::time::Instant::now();
             let wait_buf = Arc::clone(&buffer);
             let wait_filter = filter.clone();
             batches = tokio::task::spawn_blocking(move || {
@@ -1724,6 +1742,13 @@ impl Leader {
             })
             .await
             .unwrap_or_default();
+            if !batches.is_empty() {
+                tracing::info!(
+                    waited_ms = began.elapsed().as_millis() as u64,
+                    batches = batches.len(),
+                    "a real request arrived: the update goes on"
+                );
+            }
             if batches.is_empty() {
                 return Err(UpdateError::Failed(anyhow::anyhow!(
                     "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \

@@ -351,6 +351,122 @@ struct ServingState {
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     policy_states: Vec<proto::config::PolicyState>,
+    /// The replay ring's batches, which the sanitizer verifies updates with, saved before the
+    /// boundary ([`save_replay`]); `None` when the ring held none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<ReplaySnapshot>,
+}
+
+/// Where a boundary passes the replay ring's batches ([`crate::leader::replay_buffer::SavedReplay`],
+/// encoded): a sealed shared-memory file by its slot in the boundary's [`FdTable`].
+#[derive(Debug, Serialize, Deserialize)]
+struct ReplaySnapshot {
+    fd: usize,
+    length: u64,
+    /// How many batches it holds, whose sequence numbers the successor sets apart before it
+    /// serves ([`crate::leader::replay_buffer::ReplayBuffer::reserve`]).
+    batches: u64,
+}
+
+/// Saves the leader's replay ring into a sealed shared-memory file whose descriptor the
+/// boundary passes in `fds`; `None` when the ring holds no batch.
+///
+/// Runs while the deployment serves, before its boundary: the tokens are copied and encoded on a
+/// blocking thread, and only the descriptor crosses at the boundary, so the pause does not grow
+/// with the ring. Batches recorded after the copy stay with this daemon.
+///
+/// # Errors
+///
+/// When the ring cannot be encoded or the kernel refuses the memory file.
+async fn save_replay(
+    leader: &Arc<Leader>,
+    fds: &mut FdTable,
+) -> anyhow::Result<Option<ReplaySnapshot>> {
+    use proto::media::ArtifactMedia as _;
+
+    let buffer = Arc::clone(leader.replay_buffer());
+    let began = std::time::Instant::now();
+    let (encoded, batches) = tokio::task::spawn_blocking(move || {
+        let saved = buffer.save();
+        let batches = saved.batches();
+        service::msgpack::encode(&saved).map(|encoded| (encoded, batches))
+    })
+    .await
+    .context("saving the replay ring panicked")?
+    .context("encoding the replay ring")?;
+    if batches == 0 {
+        return Ok(None);
+    }
+    let medium = proto::media::MappedMedia::copy(&encoded)
+        .context("copying the replay ring into shared memory")?;
+    let descriptor = medium
+        .descriptor()
+        .context("the replay ring's memory file has no descriptor")?
+        .try_clone_to_owned()
+        .context("passing the replay ring to the successor")?;
+    info!(
+        batches,
+        bytes = encoded.len(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "the replay ring goes to the successor"
+    );
+    Ok(Some(ReplaySnapshot {
+        fd: fds.push(descriptor),
+        length: encoded.len() as u64,
+        batches: batches as u64,
+    }))
+}
+
+/// Gives the successor's leader its predecessor's replay batches: sets their sequence numbers
+/// apart now, before the successor serves, and decodes and places them on a blocking thread, so
+/// the boundary does not wait for them. A batch recorded meanwhile stays newer than all of them.
+fn restore_replay(leader: &Arc<Leader>, replay: ReplaySnapshot, fds: &mut FdTable) {
+    use proto::media::ArtifactMedia as _;
+
+    let descriptor = match fds.take(replay.fd) {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            warn!(%error, "the predecessor's replay batches are not restored");
+            return;
+        }
+    };
+    let buffer = Arc::clone(leader.replay_buffer());
+    buffer.reserve(usize::try_from(replay.batches).unwrap_or(usize::MAX));
+    // An update's snapshot settles on this restore ([`ReplayBuffer::settle`]); the guard gives
+    // it up should the thread end without restoring, so no update waits on it forever.
+    struct Restoring(Arc<crate::leader::replay_buffer::ReplayBuffer>);
+    impl Drop for Restoring {
+        fn drop(&mut self) {
+            self.0.abandon_restore();
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let _restoring = Restoring(Arc::clone(&buffer));
+        let began = std::time::Instant::now();
+        let saved = proto::media::MappedMedia::map(descriptor, replay.length)
+            .context("mapping the predecessor's replay batches")
+            .and_then(|medium| {
+                service::msgpack::decode::<crate::leader::replay_buffer::SavedReplay>(
+                    medium.bytes(),
+                )
+                .context("decoding the predecessor's replay batches")
+            });
+        match saved {
+            Ok(saved) => {
+                let placed = buffer.restore(saved);
+                info!(
+                    batches = replay.batches,
+                    placed,
+                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    "the predecessor's replay batches are restored"
+                );
+            }
+            Err(error) => {
+                buffer.abandon_restore();
+                warn!("the predecessor's replay batches are not restored: {error:#}");
+            }
+        }
+    });
 }
 
 /// Node supervision snapshot and predecessor-image rollback metadata carried across succession.
@@ -629,6 +745,10 @@ pub(crate) async fn exec(
 
     // From here on the storage server may serve in the successor: a succession that stops before
     // the boundary leaves takes it back first ([`abandon`]).
+    let replay = match save_replay(&leader, &mut fds).await {
+        Ok(replay) => replay,
+        Err(error) => return Err(abandon(successor, &daemon, &node, error)),
+    };
     let stopped = std::time::Instant::now();
     let _quiet = leader.quiesce().await;
     leader.end_standbys().await;
@@ -746,6 +866,7 @@ pub(crate) async fn exec(
                 highest_epoch: leader.epochs().highest_epoch(),
                 launches: leader.updater().launch_records(),
                 policy_states,
+                replay,
             },
             supervision: SupervisionState {
                 service,
@@ -1741,6 +1862,7 @@ async fn restore(
                 highest_epoch,
                 launches,
                 policy_states,
+                replay,
             },
         supervision,
         ingress,
@@ -1887,6 +2009,9 @@ async fn restore(
         next == Next::Serve,
     ));
     leader.restore_policy_states(policy_states);
+    if let Some(replay) = replay {
+        restore_replay(&leader, replay, &mut fds);
+    }
 
     let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());
