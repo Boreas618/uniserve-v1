@@ -54,13 +54,13 @@ pub ghost struct SpecTs {
 
 /// Joint specification state composing the ledger (`DeviceStorageSpec`) with the Transfer Server's
 /// external process lifecycle and copy-task table (`ts`, `tasks`).
-pub ghost struct TransferSpec {
+pub ghost struct SpecTransfer {
     pub storage: DeviceStorageSpec,
     pub ts: SpecTs,
     pub tasks: Map<u64, SpecTask>,
 }
 
-impl TransferSpec {
+impl SpecTransfer {
     /// `Copying(t)` in `DeviceStorage.tla`.
     pub open spec fn task_copying(self, t: u64) -> bool {
         self.tasks.contains_key(t)
@@ -109,7 +109,7 @@ impl TransferSpec {
 }
 
 /// S2 Task submission scoping (`ScopedStep` task clause in `StorageSafety.tla`).
-pub open spec fn spec_transfer_scoped_step(pre: TransferSpec, post: TransferSpec) -> bool {
+pub open spec fn spec_transfer_scoped_step(pre: SpecTransfer, post: SpecTransfer) -> bool {
     forall|t: u64|
         post.tasks.contains_key(t)
         && (!pre.tasks.contains_key(t) || pre.tasks[t].st == SpecTaskState::Free)
@@ -121,12 +121,12 @@ pub open spec fn spec_transfer_scoped_step(pre: TransferSpec, post: TransferSpec
 }
 
 /// S3 `HandsOver` in `StorageSafety.tla`: handover preserves all carried ledger state.
-pub open spec fn spec_transfer_hands_over_step(pre: TransferSpec, post: TransferSpec) -> bool {
+pub open spec fn spec_transfer_hands_over_step(pre: SpecTransfer, post: SpecTransfer) -> bool {
     spec_handover(pre, post) ==> same_carried(pre.storage, post.storage)
 }
 
 /// S6 `PriorityStep` in `StorageSafety.tla`: only a highest-priority queued task starts a chunk.
-pub open spec fn spec_priority_order_step(pre: TransferSpec, post: TransferSpec) -> bool {
+pub open spec fn spec_priority_order_step(pre: SpecTransfer, post: SpecTransfer) -> bool {
     forall|t: u64|
         post.tasks.contains_key(t)
         && !(pre.tasks.contains_key(t) && pre.tasks[t].inflight)
@@ -136,8 +136,8 @@ pub open spec fn spec_priority_order_step(pre: TransferSpec, post: TransferSpec)
 
 /// `Submit` task action (`DeviceStorage.tla` `Submit`) for S2/S4/S6 specification coverage.
 pub open spec fn spec_submit_task(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
     task_id: u64,
     owner_proc: Option<ProcId>,
     owner_head: Option<HeadId>,
@@ -174,8 +174,8 @@ pub open spec fn spec_submit_task(
 
 /// `StartChunk(t)` (`DeviceStorage.tla`) enforcing S6 `PriorityOrder`.
 pub open spec fn spec_start_chunk(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
     task_id: u64,
 ) -> bool {
     &&& pre.ts.alive
@@ -192,8 +192,8 @@ pub open spec fn spec_start_chunk(
 
 /// `EndChunk(t)` (`DeviceStorage.tla`).
 pub open spec fn spec_end_chunk(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
     task_id: u64,
 ) -> bool {
     &&& pre.ts.alive
@@ -213,8 +213,8 @@ pub open spec fn spec_end_chunk(
 
 /// `TsReport(t)` (`DeviceStorage.tla`) enforcing S4 `TaskEnd`.
 pub open spec fn spec_ts_report(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
     task_id: u64,
 ) -> bool {
     &&& pre.ts.conn && pre.ts.alive
@@ -231,8 +231,8 @@ pub open spec fn spec_ts_report(
 
 /// `Handover` (`DeviceStorage.tla`) enforcing S3 `HandsOver`, `ReservedLive`, and `TaskFinality`.
 pub open spec fn spec_handover(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
 ) -> bool {
     &&& forall|p: ProcId| #[trigger] pre.storage.procs.contains_key(p) ==> pre.storage.procs[p].shoot != ShootState::Killing
     &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
@@ -246,8 +246,8 @@ pub open spec fn spec_handover(
 /// (`Scoped`), S3 (`HandsOver` / `ReservedLive`), S4 (`TaskEnd`), S6 (`PriorityOrder`), and
 /// `TaskFinality`.
 pub proof fn lemma_transfer_step_preserves(
-    pre: TransferSpec,
-    post: TransferSpec,
+    pre: SpecTransfer,
+    post: SpecTransfer,
 )
     requires
         pre.inv(),

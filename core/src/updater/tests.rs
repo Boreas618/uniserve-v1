@@ -26,8 +26,8 @@ fn adopt_serving(u: &mut Updater) {
     let _ = drain(u);
 }
 
-fn gen_spec() -> UpdateSpec {
-    UpdateSpec {
+fn gen_spec() -> UpdateConfig {
+    UpdateConfig {
         number: 1,
         digest: "d1".to_owned(),
         serving_epoch: 1,
@@ -613,7 +613,7 @@ fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
     let mut u = Updater::new();
     adopt_serving(&mut u);
     u.take(Input::Apply {
-        spec: UpdateSpec {
+        spec: UpdateConfig {
             number: 2,
             ..gen_spec()
         },
@@ -685,8 +685,8 @@ fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
 
 /// A program update of `gen_spec`'s two replicas, whose engines of launches 4 and 5 each hold
 /// their world's first rank.
-fn program_spec() -> UpdateSpec {
-    UpdateSpec {
+fn program_spec() -> UpdateConfig {
+    UpdateConfig {
         form: UpdateForm::Program {
             standbys: Vec::new(),
         },
@@ -898,8 +898,8 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
 /// A program update of `gen_spec`'s two replicas (launch 4 on `host-0`, launch 5 on `host-1`)
 /// whose target carries the deployment package's source, with a parked standby (launch 8) on
 /// `host-2`.
-fn program_spec_with_source() -> UpdateSpec {
-    UpdateSpec {
+fn program_spec_with_source() -> UpdateConfig {
+    UpdateConfig {
         has_package_source: true,
         form: UpdateForm::Program {
             standbys: vec![("host-2".to_owned(), 8)],
@@ -1104,8 +1104,8 @@ fn a_retention_whose_stop_proves_nothing_releases_no_storage() {
 
 /// A recovery of replicas 0 and 1, whose engines' first ranks are on `host-0` and `host-1`, at
 /// epoch 2, which both hosts publish.
-fn recovery_spec() -> UpdateSpec {
-    UpdateSpec {
+fn recovery_spec() -> UpdateConfig {
+    UpdateConfig {
         number: 3,
         nodes: Vec::new(),
         form: UpdateForm::Recovery {
@@ -1309,7 +1309,7 @@ fn standbys_take_programs_through_the_updater() {
     let mut u = Updater::new();
     adopt_serving(&mut u);
     u.take(Input::Apply {
-        spec: UpdateSpec {
+        spec: UpdateConfig {
             form: UpdateForm::Program {
                 standbys: vec![("host-0".to_owned(), 8)],
             },
@@ -1359,8 +1359,8 @@ fn standbys_take_programs_through_the_updater() {
 }
 
 /// Builds a single-node epoch update specification targeting `target_epoch` (launch 10 on `host-0`).
-fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> UpdateSpec {
-    UpdateSpec {
+fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> UpdateConfig {
+    UpdateConfig {
         number,
         digest: format!("d{number}"),
         serving_epoch: 1,
@@ -1407,7 +1407,7 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
 
 /// Drives an epoch update on `u` from `Apply` through `HoldSanitizer`, `Spawn`, `Claim`, `Parked`,
 /// `Serving`, and (when `share == WHOLE`) `Drained` until it enters `Stage::Trial`.
-fn epoch_to_trial(u: &mut Updater, spec: UpdateSpec) {
+fn epoch_to_trial(u: &mut Updater, spec: UpdateConfig) {
     let (target_epoch, share, target_launches): (u64, u32, Vec<(String, u64)>) = match &spec.form {
         UpdateForm::Epoch(plan) => (
             plan.epoch,
@@ -2191,7 +2191,7 @@ fn untagged_zero_update_reports_are_ignored_while_faults_still_apply() {
 
 /// Helper: drives an epoch update to `Stage::Switching (!back)` with the target serving and the
 /// previous engine sent `Drain` (not yet drained).
-fn epoch_to_draining_switch(u: &mut Updater, spec: UpdateSpec, shares_regions: Option<bool>) {
+fn epoch_to_draining_switch(u: &mut Updater, spec: UpdateConfig, shares_regions: Option<bool>) {
     u.take(Input::Apply { spec, now_ns: 10 });
     let mut outputs = drain(u);
     let mut t = 20u64;

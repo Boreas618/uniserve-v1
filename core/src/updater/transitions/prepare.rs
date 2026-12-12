@@ -7,7 +7,7 @@ use super::*;
 verus! {
 
 impl Updater {
-    pub(super) fn apply_update(&mut self, spec: UpdateSpec, now_ns: u64)
+    pub(super) fn apply_update(&mut self, spec: UpdateConfig, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -75,7 +75,7 @@ impl Updater {
                 // update's first claim retires them.
                 let retire = clone_u64_vec(self.retire.queued.as_slice());
                 self.retire.queued.clear();
-                ActiveForm::Epoch(Box::new(EpochTrial {
+                ActiveForm::Epoch(Box::new(EpochUpdate {
                     plan: *plan,
                     retire,
                     targets: Vec::new(),
