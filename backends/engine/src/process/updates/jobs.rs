@@ -573,7 +573,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                 let queued = std::mem::take(&mut proc.storage.growth.next_waiters);
                 if retrigger {
                     proc.storage.growth.waiters = queued;
-                    proc.request_grow(super::GrowTrigger::ReclaimLifted);
+                    proc.request_grow(background, super::GrowTrigger::ReclaimLifted);
                     if !proc.storage.growth.in_flight {
                         for (front, id) in proc.storage.growth.take_all_waiters() {
                             proc.operated(front, id, Ok(None));
