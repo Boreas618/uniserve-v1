@@ -34,6 +34,11 @@ struct hlse_gdn_layer_call {
   const void *logits;
   /// The layer's packed weights (`weights.cuh`), `weight_bytes` bytes.
   const void *weights;
+  /// Routed experts share the same packed value and block-scale tiles with prefill.
+  const void *up_gate;
+  const void *up_gate_scales;
+  const void *down;
+  const void *down_scales;
   /// The snapshot handoff scratch (`common.cuh`'s `kS`), `snap_scratch_bytes` bytes: written by
   /// `part == 1` (`inproj`, `k_gdn`), read and claimed by `part == 2` (`k_snap`), untouched by
   /// `part == 3` (`tail`) so parts 2 and 3 run concurrently with disjoint tensor borrows.
@@ -88,11 +93,11 @@ struct hlse_gdn_layer_call {
 };
 
 static_assert(offsetof(hlse_gdn_layer_call, streams) == 0, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, snap_scratch) == 32, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, lengths) == 104, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, unicast) == 128, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, scratch) == 160, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, weight_bytes) == 192, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, part) == 288, "the package's packing of hlse_gdn_layer_call");
-static_assert(offsetof(hlse_gdn_layer_call, error) == 296, "the package's packing of hlse_gdn_layer_call");
-static_assert(sizeof(hlse_gdn_layer_call) == 808, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, snap_scratch) == 64, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, lengths) == 136, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, unicast) == 160, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, scratch) == 192, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, weight_bytes) == 224, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, part) == 320, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, error) == 328, "the package's packing of hlse_gdn_layer_call");
+static_assert(sizeof(hlse_gdn_layer_call) == 840, "the package's packing of hlse_gdn_layer_call");

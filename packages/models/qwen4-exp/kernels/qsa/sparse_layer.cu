@@ -213,41 +213,6 @@ CUresult encode_rows(CUtensorMap* map, const void* field, int64_t rows) {
 
 int pack(Call* call, cudaStream_t stream) {
     switch (call->stage) {
-    case HLSE_SPARSE_PACK_FIRST: {
-        // [512, 2 · ED, 1280] FP4 pairs and their linear scales (`EXPERT_ROWS` rows) repacked
-        // into dedicated `pack_scratch`, tiled into `pack_tiles`, then streamed into `pack_stream`.
-        if (call->pack_scratch == nullptr)
-            return refuse(call, "sparse_layer: PACK_FIRST requires dedicated pack_scratch");
-        int n = 2 * ED, k = 2560, kp = 2560, np = EXPERT_ROWS;
-        auto* scratch = as<uint8_t>(call->pack_scratch);
-        uint8_t* values = scratch;
-        uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
-        int work = n * kp / 2 > np * kp / 16 ? n * kp / 2 : np * kp / 16;
-        repack_weights_kernel<<<dim3((work + 255) / 256, EXPERTS), 256, 0, stream>>>(
-            as<uint8_t>(call->pack_source), as<uint8_t>(call->pack_scales), values, scales, n, k, kp);
-        CHECKED(cudaGetLastError());
-        CHECKED(qsa_pack_first_tiles(values, scales, as<uint8_t>(call->pack_tiles), stream));
-        stream_first_tiles_kernel<<<dim3(EXPERTS, EXPERT_SEGMENTS), 256, 0, stream>>>(
-            as<uint4>(call->pack_tiles), as<uint4>(call->pack_stream));
-        CHECKED(cudaGetLastError());
-        return 0;
-    }
-    case HLSE_SPARSE_PACK_SECOND: {
-        // [512, 2560, ED / 2] FP4 pairs, contraction `ED` padded to `DOWN_K` with zero codes and
-        // zero scales, repacked into dedicated `pack_scratch`, then tiled into `pack_tiles`.
-        if (call->pack_scratch == nullptr)
-            return refuse(call, "sparse_layer: PACK_SECOND requires dedicated pack_scratch");
-        int n = 2560, k = ED, kp = DOWN_K, np = 2560;
-        auto* scratch = as<uint8_t>(call->pack_scratch);
-        uint8_t* values = scratch;
-        uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
-        int work = n * kp / 2 > np * kp / 16 ? n * kp / 2 : np * kp / 16;
-        repack_weights_kernel<<<dim3((work + 255) / 256, EXPERTS), 256, 0, stream>>>(
-            as<uint8_t>(call->pack_source), as<uint8_t>(call->pack_scales), values, scales, n, k, kp);
-        CHECKED(cudaGetLastError());
-        CHECKED(qsa_pack_down_tiles(values, scales, as<uint8_t>(call->pack_tiles), stream));
-        return 0;
-    }
     case HLSE_SPARSE_PACK_DENSE: {
         int columns = int(call->pack_rows), inner = int(call->pack_columns);
         if (inner % 8 != 0 || columns <= 0) return refuse(call, "a dense weight of %d columns over %d", columns, inner);
@@ -671,18 +636,19 @@ int experts(Call* call, cudaStream_t stream) {
     const uint8_t* a = quantized;
     const uint8_t* sfa = reinterpret_cast<const uint8_t*>(quantized_scales);
     float* routed = as<float>(call->routed);
+    const ExpertWeights experts{as<uint8_t>(call->up_gate), as<uint8_t>(call->up_gate_scales),
+        as<uint8_t>(call->down), as<uint8_t>(call->down_scales)};
     if (rows == 4) {
         if (call->expert_partials == nullptr)
             return refuse(call, "sparse_layer: four-row experts require expert_partials");
-        CHECKED(qsa_first_split_partials(a, sfa, as<uint8_t>(call->first_stream), counts, active,
-            first_scales, groups, route_rows, route_slots, rows, as<float>(call->expert_partials),
+        CHECKED(qsa_first_split_partials(a, sfa, experts, counts, active,
+            groups, route_rows, rows, as<float>(call->expert_partials),
             stream));
         CHECKED(qsa_down_from_partials(as<float>(call->expert_partials),
-            as<uint8_t>(call->second_tiles), counts, active, first_scales, groups, route_slots,
+            experts, counts, active, first_scales, groups, route_slots,
             rows, routed, stream));
     } else {
-        CHECKED(qsa_expert_fused(a, sfa, as<uint8_t>(call->first_tiles),
-            as<uint8_t>(call->second_tiles), counts, active, first_scales, groups, route_rows,
+        CHECKED(qsa_expert_fused(a, sfa, experts, counts, active, first_scales, groups, route_rows,
             route_slots, rows, routed, stream));
     }
     return 0;

@@ -17,34 +17,30 @@
 
 /// The stages of one layer step and of the model's open, by the code `stage` carries.
 enum hlse_sparse_layer_stage : int64_t {
-    /// Open: the experts' first products repacked into the first kernels' tiles.
-    HLSE_SPARSE_PACK_FIRST = 1,
-    /// Open: the experts' second products repacked into the down kernels' tiles.
-    HLSE_SPARSE_PACK_SECOND = 2,
     /// Open: a dense BF16 weight packed for four-token products.
-    HLSE_SPARSE_PACK_DENSE = 3,
+    HLSE_SPARSE_PACK_DENSE = 1,
     /// Open: a hyper-connection's up projection packed for four-token steps.
-    HLSE_SPARSE_PACK_STREAM_GATES = 4,
+    HLSE_SPARSE_PACK_STREAM_GATES = 2,
     /// Open: the experts' dequantization scales.
-    HLSE_SPARSE_PACK_SCALES = 5,
+    HLSE_SPARSE_PACK_SCALES = 3,
     /// Step: a hyper-connection's combine and norm, and for four rows its two products.
-    HLSE_SPARSE_HYPER_NORM = 6,
+    HLSE_SPARSE_HYPER_NORM = 4,
     /// Step: the stream gate's activation from the down product (not four rows).
-    HLSE_SPARSE_HYPER_LOW = 7,
+    HLSE_SPARSE_HYPER_LOW = 5,
     /// Step: the stream mixture from the up product (not four rows).
-    HLSE_SPARSE_HYPER_MIX = 8,
+    HLSE_SPARSE_HYPER_MIX = 6,
     /// Step: the attention block's dense projection of four rows.
-    HLSE_SPARSE_PROJECT = 9,
+    HLSE_SPARSE_PROJECT = 7,
     /// Step: queries, staged keys and values, the indexer's keys and ring.
-    HLSE_SPARSE_PREPARE = 10,
+    HLSE_SPARSE_PREPARE = 8,
     /// Step: index scores, selection, sparse attention and its gate.
-    HLSE_SPARSE_ATTEND = 11,
+    HLSE_SPARSE_ATTEND = 9,
     /// Step (collective): the output projection and its all-reduce.
-    HLSE_SPARSE_OUTPUT = 12,
+    HLSE_SPARSE_OUTPUT = 10,
     /// Step: routing, the input's quantization and the routed experts' products.
-    HLSE_SPARSE_EXPERTS = 13,
+    HLSE_SPARSE_EXPERTS = 11,
     /// Step (collective): the experts' combine with the shared expert, and its all-reduce.
-    HLSE_SPARSE_COMBINE = 14,
+    HLSE_SPARSE_COMBINE = 12,
 };
 
 /// The top-k selection algorithm chosen by the host for `HLSE_SPARSE_ATTEND`.
@@ -206,11 +202,12 @@ struct hlse_sparse_layer_call {
     void *shared_mid;
     void *quantized;
     void *quantized_scales;
-    /// EXPERTS: the experts' packed products and scales (`fp4.h`), the products' intermediates
+    /// EXPERTS: the experts' NVFP4 values and scales (`fp4.h`), the products' intermediates
     /// and the routed outputs `[rows · 10, 2560]` F32.
-    void *first_tiles;
-    void *first_stream;
-    void *second_tiles;
+    void *up_gate;
+    void *up_gate_scales;
+    void *down;
+    void *down_scales;
     void *first_scales;
     void *second_scales;
     void *expert_partials;
@@ -221,15 +218,12 @@ struct hlse_sparse_layer_call {
     void *shared_down;
     void *combined;
 
-    /// PACK_*: the source and its scales, the outputs, dedicated temporary repack scratch
-    /// (`pack_scratch`, never aliasing `pack_stream`), and the source's extents.
+    /// The loader computes the dense projections and expert output multipliers.
     void *pack_source;
     void *pack_scales;
     void *pack_output;
     void *pack_output_scales;
     void *pack_tiles;
-    void *pack_stream;
-    void *pack_scratch;
     /// PACK_SCALES: the input's and the intermediate's global scales, `[1]` F32 each.
     void *pack_input_scale;
     void *pack_intermediate_scale;
@@ -350,31 +344,30 @@ HLSE_SPARSE_ASSERT_SLOT(route_scales, 96);
 HLSE_SPARSE_ASSERT_SLOT(shared_mid, 97);
 HLSE_SPARSE_ASSERT_SLOT(quantized, 98);
 HLSE_SPARSE_ASSERT_SLOT(quantized_scales, 99);
-HLSE_SPARSE_ASSERT_SLOT(first_tiles, 100);
-HLSE_SPARSE_ASSERT_SLOT(first_stream, 101);
-HLSE_SPARSE_ASSERT_SLOT(second_tiles, 102);
-HLSE_SPARSE_ASSERT_SLOT(first_scales, 103);
-HLSE_SPARSE_ASSERT_SLOT(second_scales, 104);
-HLSE_SPARSE_ASSERT_SLOT(expert_partials, 105);
-HLSE_SPARSE_ASSERT_SLOT(routed, 106);
-HLSE_SPARSE_ASSERT_SLOT(shared_down, 107);
-HLSE_SPARSE_ASSERT_SLOT(combined, 108);
-HLSE_SPARSE_ASSERT_SLOT(pack_source, 109);
-HLSE_SPARSE_ASSERT_SLOT(pack_scales, 110);
-HLSE_SPARSE_ASSERT_SLOT(pack_output, 111);
-HLSE_SPARSE_ASSERT_SLOT(pack_output_scales, 112);
-HLSE_SPARSE_ASSERT_SLOT(pack_tiles, 113);
-HLSE_SPARSE_ASSERT_SLOT(pack_stream, 114);
-HLSE_SPARSE_ASSERT_SLOT(pack_scratch, 115);
-HLSE_SPARSE_ASSERT_SLOT(pack_input_scale, 116);
-HLSE_SPARSE_ASSERT_SLOT(pack_intermediate_scale, 117);
-HLSE_SPARSE_ASSERT_SLOT(pack_rows, 118);
-HLSE_SPARSE_ASSERT_SLOT(pack_columns, 119);
-HLSE_SPARSE_ASSERT_SLOT(ring_override, 120);
-HLSE_SPARSE_ASSERT_SLOT(error, 121);
+HLSE_SPARSE_ASSERT_SLOT(up_gate, 100);
+HLSE_SPARSE_ASSERT_SLOT(up_gate_scales, 101);
+HLSE_SPARSE_ASSERT_SLOT(down, 102);
+HLSE_SPARSE_ASSERT_SLOT(down_scales, 103);
+HLSE_SPARSE_ASSERT_SLOT(first_scales, 104);
+HLSE_SPARSE_ASSERT_SLOT(second_scales, 105);
+HLSE_SPARSE_ASSERT_SLOT(expert_partials, 106);
+HLSE_SPARSE_ASSERT_SLOT(routed, 107);
+HLSE_SPARSE_ASSERT_SLOT(shared_down, 108);
+HLSE_SPARSE_ASSERT_SLOT(combined, 109);
+HLSE_SPARSE_ASSERT_SLOT(pack_source, 110);
+HLSE_SPARSE_ASSERT_SLOT(pack_scales, 111);
+HLSE_SPARSE_ASSERT_SLOT(pack_output, 112);
+HLSE_SPARSE_ASSERT_SLOT(pack_output_scales, 113);
+HLSE_SPARSE_ASSERT_SLOT(pack_tiles, 114);
+HLSE_SPARSE_ASSERT_SLOT(pack_input_scale, 115);
+HLSE_SPARSE_ASSERT_SLOT(pack_intermediate_scale, 116);
+HLSE_SPARSE_ASSERT_SLOT(pack_rows, 117);
+HLSE_SPARSE_ASSERT_SLOT(pack_columns, 118);
+HLSE_SPARSE_ASSERT_SLOT(ring_override, 119);
+HLSE_SPARSE_ASSERT_SLOT(error, 120);
 
 #undef HLSE_SPARSE_ASSERT_SLOT
 
-static_assert(HLSE_SPARSE_COMBINE == 14, "hlse_sparse_layer_stage enum must stay contiguous 1..=14");
-static_assert(sizeof(hlse_sparse_layer_call) == 121 * 8 + HLSE_MESSAGE,
+static_assert(HLSE_SPARSE_COMBINE == 12, "hlse_sparse_layer_stage enum must stay contiguous 1..=12");
+static_assert(sizeof(hlse_sparse_layer_call) == 120 * 8 + HLSE_MESSAGE,
     "the package's packing of hlse_sparse_layer_call");
