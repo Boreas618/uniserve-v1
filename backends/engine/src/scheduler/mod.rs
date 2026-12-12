@@ -1183,11 +1183,11 @@ impl Scheduler {
             Message::TailDemand(blocks, reply) => {
                 let _ = reply.send(self.tail_host_demand(&blocks));
             }
-            Message::DemoteUnheld(region, blocks, _reservations, reply) => {
-                self.demote_unheld(region, &blocks, reply);
+            Message::DemoteUnheld(region, blocks, reservations, reply) => {
+                self.demote_unheld(region, &blocks, reservations, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
-                self.tier.attach_switch_host(classes, bps);
+                self.attach_host(classes, bps);
                 let _ = reply.send(());
             }
             Message::DetachHost(classes, reply) => self.detach_host(classes, reply),
