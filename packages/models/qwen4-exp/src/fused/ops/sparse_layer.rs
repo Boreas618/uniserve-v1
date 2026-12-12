@@ -252,8 +252,11 @@ operator! {
 }
 
 operator! {
-    /// Prefill and decode share the same matrices. Only the output scales are computed at load time.
-    /// The last two elements of the first output hold the intermediate and input scales respectively.
+    /// The routed experts' output scales, computed at the model's open from the weight and
+    /// activation scales (prefill and decode read the same matrices): `first_out_scales` `[2 ·
+    /// 512 + 2]` F32, each expert's gate and up rows' output scales and then the input's and the
+    /// intermediate's global scales; `second_out_scales` `[512]` F32, each expert's second
+    /// product's output scale.
     ExpertScales, ExpertScalesArgs = "expert_scales" {
         first_global: read,
         second_global: read,

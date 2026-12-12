@@ -106,7 +106,9 @@ impl Kernel<ExpertScales> for NativeExpertScales {
         )?;
         let module = module_of(shape)?;
 
-        let mut first_out = Tensor::new(&[EXPERTS + 2], DType::F32);
+        // Each expert's gate and up output scales, then the input's and the intermediate's
+        // global scales (`pack.cuh`).
+        let mut first_out = Tensor::new(&[2 * EXPERTS + 2], DType::F32);
         let mut second_out = Tensor::new(&[EXPERTS], DType::F32);
         Launch::new(Stage::PackScales)
             .read(Field::PackSource, a.first_global)
