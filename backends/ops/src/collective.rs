@@ -10,12 +10,15 @@
 //! A collective launch holds its device until every member of the group reached it. The members
 //! of a host are threads of one process, and a member's thread can need its process while a
 //! peer's device waits in such a launch: the first use of a kernel takes a lock of the whole
-//! process and waits for the work in flight to drain, and a pipeline stage's thread issues a
-//! whole stage of layers while the next stage's device waits in their broadcast (an eager
-//! pipeline forward stalled there). A group that states how its members on the host meet
-//! ([`Group::with_meet`]) therefore meets before each such launch issued outside a capture, so
-//! no member's device waits on a member whose thread has not reached the launch. A captured
-//! launch holds no device, and a replay finds every kernel ready.
+//! process, and the driver does not finish loading a kernel while a launch waits on a device of
+//! the process. The thread that holds that lock need not be a member's: another generation of
+//! the deployment that plans its kernels in the same process holds it as well. A member's thread
+//! then queues on the lock in front of its own launch while a peer's device waits in that
+//! launch, and neither ends. The ranks of a group in one process therefore meet on the host
+//! ([`Meeting`], [`Group::with_meet`]) before each such launch issued outside a capture, so no
+//! member's device waits on a member whose thread has not reached the launch. A captured launch
+//! holds no device, a replay runs no host work between its launches, and a planning walk issues
+//! nothing, so none of them meets.
 //!
 //! Under a context that launches, a collective is issued through the context's [`Group`] on the
 //! context's stream, and while that stream is being captured it becomes nodes of the graph.
@@ -56,7 +59,7 @@ use crate::moe::ExchangeArgs;
 use crate::moe::exchange::Mode;
 use crate::{Error, Result};
 
-pub use crate::base::Meet;
+pub use crate::base::Meeting;
 pub use crate::context::{Group, Member};
 
 impl Group {
@@ -628,18 +631,19 @@ pub fn settle() -> Result<()> {
 /// its module with no transport set.
 ///
 /// An exchange launch waits on its device for the same launch of every rank of the expert
-/// group. Under a context that launches, the context's `meet` is therefore called first, and the
-/// stream is waited for afterwards unless it is being captured ([`settle`]).
+/// group. Under a context that launches outside a capture, the group's ranks in this process
+/// therefore meet first ([`Context::set_exchange`]), and the stream is waited for afterwards
+/// ([`settle`]).
 ///
 /// # Errors
 ///
-/// [`Error::NoContext`]; [`Error::Collective`] when a context that launches holds no transport;
-/// what `meet` returns; the transport's refusal; [`Error::Platform`] when the stream cannot be
+/// [`Error::NoContext`]; [`Error::Collective`] when a context that launches holds no transport
+/// or the meeting ended; the transport's refusal; [`Error::Platform`] when the stream cannot be
 /// waited for.
 pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
-    let (transport, meet) = {
+    let (transport, meeting) = {
         let state = context.state();
         (state.exchange, state.meet.clone())
     };
@@ -651,12 +655,12 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
                 "an exchange runs over the expert group's transport, and the context holds none",
             ));
         }
-        // Only meet peers outside capture, matching `Group::meet_host`, so capturing ranks do not
-        // deadlock on a host barrier.
-        if let Some(meet) = meet
+        // A captured launch holds no device, so a capturing rank meets no one, as a group's
+        // collectives do not (`Group::meet_host`).
+        if let Some(meeting) = meeting
             && stream.capture_status()? == CaptureStatus::None
         {
-            meet()?;
+            meeting.meet()?;
         }
     }
 
@@ -863,6 +867,9 @@ fn exchange(send: &Operand, recv: &Operand, ranks: u64) -> Result<(usize, usize,
 /// eager forward of a bucket is where those first calls happen, and the forwards of a group's
 /// ranks are not in step, because a rank's rows of each modality are its own.
 ///
+/// This wait keeps a rank from going on past a collective in flight. The group's meeting
+/// ([`Meeting`]) keeps a rank from launching one before its peers in the process reached it.
+///
 /// A collective inside a capture runs in a replay, by which time every kernel is ready, so it is
 /// not waited for.
 fn wait_unless_captured(stream: &Stream) -> Result<()> {
@@ -876,15 +883,16 @@ fn wait_unless_captured(stream: &Stream) -> Result<()> {
 mod tests {
     use tensor::{DType, Device, Tensor};
 
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
 
     use crate::moe::ExchangeArgs;
     use crate::moe::exchange::{Mode, TransportShape};
 
     use super::{
-        all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle, split,
-        start_all_to_all, start_gather_rows,
+        Meeting, all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle,
+        split, start_all_to_all, start_gather_rows,
     };
     use crate::{Context, Error, meta_at, operand};
 
@@ -1046,22 +1054,131 @@ mod tests {
     /// Under a meta context the exchange meets no rank: the launch is keyed and issued nowhere.
     #[test]
     fn a_meta_context_meets_no_rank() {
-        let met = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&met);
+        // A meeting that ended fails every rank that meets in it, so an exchange that met would
+        // fail with the meeting's reason.
+        let meeting = Meeting::new(2);
+        meeting.end("no rank meets under a meta context");
 
         let context = Context::meta(None);
-        context.set_exchange(
-            None,
-            Some(Arc::new(move || {
-                counted.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })),
-        );
+        context.set_exchange(None, Some(meeting));
         let _guard = context.enter();
 
         // A context whose generation states no build keys no module; it met no rank before.
-        assert!(expert_exchange(dispatch()).is_err());
-        assert_eq!(met.load(Ordering::Relaxed), 0);
+        let refused = expert_exchange(dispatch()).unwrap_err();
+        assert!(!matches!(
+            refused,
+            Error::Collective {
+                collective: "meeting",
+                ..
+            }
+        ));
+    }
+
+    /// The meeting of a group's ranks before each eager launch that waits on its device for the
+    /// other ranks: a rank that reached the launch does not pass while another rank is still
+    /// held on the host before it, in every round, and passes once that rank arrives.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the ranks of a meeting are threads, which the test starts"
+    )]
+    fn a_rank_does_not_launch_before_every_rank_of_the_meeting_reached_the_launch() {
+        // Two rounds. The early rank reaches each launch at once and reports each launch it
+        // issues; the late rank is this thread, held on the host before the launch.
+        let meeting = Meeting::new(2);
+        let (launched_tx, launched_rx) = mpsc::channel::<crate::Result<()>>();
+        let early = {
+            let meeting = Arc::clone(&meeting);
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    launched_tx.send(meeting.meet()).unwrap();
+                }
+            })
+        };
+
+        for round in 1..=2 {
+            assert!(
+                launched_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err(),
+                "a rank launched in round {round} while the other rank was held on the host"
+            );
+            meeting
+                .meet()
+                .expect("the last rank to arrive passes at once");
+            launched_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the waiting rank passes once every rank arrived")
+                .expect("a round every rank met in is no error");
+        }
+        early.join().unwrap();
+    }
+
+    /// A rank that waits in a meeting for a rank that does not come is released when the meeting
+    /// ends, with the reason, and so is every rank that meets afterwards.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the ranks of a meeting are threads, which the test starts"
+    )]
+    fn an_ended_meeting_fails_the_rank_waiting_in_it_and_every_later_one() {
+        let meeting = Meeting::new(2);
+        let waiting = {
+            let meeting = Arc::clone(&meeting);
+            thread::spawn(move || meeting.meet())
+        };
+
+        // Whether the end finds the rank already waiting or not yet arrived, the rank fails.
+        meeting.end("the epoch of the group's ranks was cancelled");
+        let ended = waiting.join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                &ended,
+                Error::Collective { collective: "meeting", problem }
+                    if problem.contains("the epoch of the group's ranks was cancelled")
+            ),
+            "{ended}"
+        );
+
+        // The first reason is the one every later rank is told.
+        meeting.end("a later reason");
+        let later = meeting.meet().unwrap_err();
+        assert!(
+            later
+                .to_string()
+                .contains("the epoch of the group's ranks was cancelled"),
+            "{later}"
+        );
+    }
+
+    /// A round that every rank met in releases every rank, also one that the meeting's end found
+    /// still asleep: the other ranks of the round launch, so it must launch with them.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the ranks of a meeting are threads, which the test starts"
+    )]
+    fn a_round_every_rank_met_in_passes_though_the_meeting_ends_right_after() {
+        let meeting = Meeting::new(2);
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let waiting = {
+            let meeting = Arc::clone(&meeting);
+            thread::spawn(move || {
+                arrived_tx.send(()).unwrap();
+                meeting.meet()
+            })
+        };
+        arrived_rx.recv().unwrap();
+
+        // Whichever of the two ranks arrives last completes the round; the end comes after it.
+        meeting.meet().expect("the round completes with this rank");
+        meeting.end("a rank stopped after the round");
+
+        waiting
+            .join()
+            .unwrap()
+            .expect("the round completed before the meeting ended");
+        assert!(meeting.meet().is_err());
     }
 
     #[test]
