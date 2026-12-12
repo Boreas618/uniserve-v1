@@ -314,9 +314,9 @@ fn a_move_repoints_every_entry_of_its_page_once_carried_out() {
         after: vec![],
     };
     tables.map(u32::MAX, RequestId(0), None, &moved).unwrap();
-    assert!(tables.has_moves());
+    assert!(tables.has_moves(u64::MAX));
 
-    let moves = tables.start_moves(u64::MAX);
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
     assert_eq!(moves.len(), 1);
     assert!(moves[0].copies && moves[0].possible);
     assert_eq!(tables.pages(3, KV, 0)[0], shared[0]);
@@ -363,7 +363,7 @@ fn a_completion_the_pool_wrote_before_a_carried_move_ended_names_the_new_place()
         after: vec![],
     };
     tables.map(u32::MAX, RequestId(0), None, &moved).unwrap();
-    let moves = tables.start_moves(u64::MAX);
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
     tables.moved(&moves[0], true);
     assert_eq!(tables.pages(3, KV, 0), [to, shared[1]]);
 
@@ -385,7 +385,7 @@ fn a_completion_the_pool_wrote_before_a_carried_move_ended_names_the_new_place()
     tables
         .map(u32::MAX, RequestId(7), Some(&store), &stored)
         .unwrap();
-    let copy = tables.start_copy().unwrap();
+    let copy = tables.start_copy(u64::MAX).unwrap();
     assert_eq!(copy.pages[0].0, to);
     assert_eq!(copy.pages[1].0, shared[1]);
 
@@ -430,10 +430,10 @@ fn a_copy_queued_before_a_carried_move_reads_the_new_place() {
         after: vec![],
     };
     tables.map(u32::MAX, RequestId(0), None, &moved).unwrap();
-    let moves = tables.start_moves(u64::MAX);
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
     tables.moved(&moves[0], true);
 
-    let copy = tables.start_copy().unwrap();
+    let copy = tables.start_copy(u64::MAX).unwrap();
     assert_eq!(copy.pages[0].0, block[0]);
     assert_eq!(copy.pages[1].0, to);
 }
@@ -448,7 +448,7 @@ fn carry(tables: &mut PageTable, page: Page, to: Page) {
     };
     tables.map(u32::MAX, RequestId(0), None, &asked).unwrap();
 
-    for page_move in tables.start_moves(u64::MAX) {
+    for page_move in tables.start_moves(u64::MAX, u64::MAX) {
         tables.moved(&page_move, true);
     }
 }
@@ -481,7 +481,7 @@ fn read_for(tables: &mut PageTable, page: Page) -> Page {
         .map(u32::MAX, RequestId(7), Some(&store), &stored)
         .unwrap();
 
-    tables.start_copy().unwrap().pages[0].0
+    tables.start_copy(u64::MAX).unwrap().pages[0].0
 }
 
 /// The page of the device arena numbered `index`.
@@ -653,6 +653,60 @@ fn a_move_and_a_freed_place_visit_only_the_translations_of_their_page() {
 }
 
 #[test]
+fn a_batch_starts_the_copies_and_moves_queued_up_to_the_table_job_it_reads_behind() {
+    let mut tables = host_tables();
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: ::storage::runtime::Medium::Host,
+    };
+    let stored = |offset: u64| Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: vec![numbered(offset)],
+        to: vec![arena_page(HOST, offset * 4096, 4096)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    let asked = |id: u64| Completion::Move {
+        id,
+        page: numbered(10 + id),
+        to: Location::Page(numbered(20 + id)),
+        after: vec![],
+    };
+
+    // Table jobs 1 and 2 queue a copy and a move, and so do table jobs 3 and 4.
+    for (position, copy, id) in [(1, 1, 1), (3, 2, 2)] {
+        tables.advance(position);
+        tables
+            .map(u32::MAX, RequestId(copy), Some(&store), &stored(copy))
+            .unwrap();
+        tables.advance(position + 1);
+        tables
+            .map(u32::MAX, RequestId(0), None, &asked(id))
+            .unwrap();
+    }
+
+    // A batch that reads the tables behind job 2 starts and carries what jobs 1 and 2 queued,
+    // although the rank applied jobs 3 and 4 already.
+    assert_eq!(tables.queued_copies(2).count(), 1);
+    assert_eq!(tables.start_copy(2).unwrap().request, RequestId(1));
+    assert!(tables.start_copy(2).is_none());
+    let carried: Vec<u64> = tables
+        .start_moves(u64::MAX, 2)
+        .iter()
+        .map(|page_move| page_move.id)
+        .collect();
+    assert_eq!(carried, [1]);
+    assert!(!tables.has_moves(2));
+
+    // The next batch reads behind job 4.
+    assert!(tables.has_moves(4));
+    assert_eq!(tables.start_copy(4).unwrap().request, RequestId(2));
+    assert_eq!(tables.start_moves(u64::MAX, 4).len(), 1);
+}
+
+#[test]
 fn moves_start_within_the_copy_budget() {
     let mut tables = host_tables();
     for (id, offset) in [(1, 0), (2, 4096), (3, 8192)] {
@@ -673,12 +727,12 @@ fn moves_start_within_the_copy_budget() {
     tables.map(u32::MAX, RequestId(0), None, &tier).unwrap();
 
     let ids = |moves: Vec<PageMove>| moves.iter().map(|m| m.id).collect::<Vec<_>>();
-    assert_eq!(ids(tables.start_moves(8192)), [1, 2]);
-    assert_eq!(ids(tables.start_moves(1024)), [3]);
-    let last = tables.start_moves(u64::MAX);
+    assert_eq!(ids(tables.start_moves(8192, u64::MAX)), [1, 2]);
+    assert_eq!(ids(tables.start_moves(1024, u64::MAX)), [3]);
+    let last = tables.start_moves(u64::MAX, u64::MAX);
     assert_eq!(ids(last.clone()), [4]);
     assert!(!last[0].possible);
-    assert!(!tables.has_moves());
+    assert!(!tables.has_moves(u64::MAX));
 }
 
 #[test]
@@ -741,9 +795,9 @@ fn a_clone_is_an_entry_only_once_its_copy_is_responded() {
     tables.map(3, RequestId(7), Some(&clone), &copy).unwrap();
     assert!(tables.pages(3, KV, 2).is_empty());
 
-    let (queued, bytes) = tables.queued_copies().next().unwrap();
+    let (queued, bytes) = tables.queued_copies(u64::MAX).next().unwrap();
     assert_eq!((queued.pages.len(), bytes), (2, 8192));
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
     tables.apply_request(&finish(7, true)).unwrap();
     tables
         .map(3, RequestId(8), Some(&finish(7, true)), &Completion::Cloned)
@@ -752,7 +806,7 @@ fn a_clone_is_an_entry_only_once_its_copy_is_responded() {
 
     tables.map(3, RequestId(9), Some(&clone), &copy).unwrap();
     tables.apply_request(&finish(9, false)).unwrap();
-    assert!(tables.queued_copies().next().is_none());
+    assert!(tables.queued_copies(u64::MAX).next().is_none());
 }
 
 #[test]
@@ -775,7 +829,7 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
     tables
         .map(u32::MAX, RequestId(7), Some(&store), &stored)
         .unwrap();
-    let (queued, bytes) = tables.queued_copies().next().unwrap();
+    let (queued, bytes) = tables.queued_copies(u64::MAX).next().unwrap();
     assert_eq!(
         queued.pages,
         vec![
@@ -784,7 +838,7 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
         ]
     );
     assert_eq!(bytes, 8192);
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
 
     let load = Request::Load {
         owner: OwnerId(1),
@@ -801,7 +855,7 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
         parts: Vec::new(),
     };
     tables.map(3, RequestId(8), Some(&load), &loaded).unwrap();
-    let (queued, _) = tables.queued_copies().next().unwrap();
+    let (queued, _) = tables.queued_copies(u64::MAX).next().unwrap();
     assert_eq!(
         queued.pages,
         vec![
@@ -897,7 +951,7 @@ fn failed_finish_drops_pending_destination_and_detach_releases_slot_index() {
     };
     tables.map(2, RequestId(20), Some(&load), &copy).unwrap();
     assert!(tables.destinations.contains_key(&RequestId(20)));
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
 
     let fin = finish(20, true);
     tables.apply_request(&fin).unwrap();
@@ -1491,7 +1545,7 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             },
         )
         .unwrap();
-    let moves = tables.start_moves(u64::MAX);
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
     assert_eq!(moves.len(), 1);
     tables.moved(&moves[0], true);
 
@@ -1553,7 +1607,7 @@ fn dual_arena_import_naming_immutable_or_carried_ro_page_enters_read_only() {
             },
         )
         .unwrap();
-    let moves = tables.start_moves(u64::MAX);
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
     tables.moved(&moves[0], true);
 
     let import = |owner: u64, count: u32| Request::Import {
@@ -1648,9 +1702,12 @@ fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
     tables
         .map(u32::MAX, RequestId(1), Some(&store), &stored)
         .unwrap();
-    let (empty_before, _) = tables.queued_copies().next().expect("queued empty copy");
+    let (empty_before, _) = tables
+        .queued_copies(u64::MAX)
+        .next()
+        .expect("queued empty copy");
     assert!(empty_before.pages.is_empty());
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
     assert!(tables.map(3, RequestId(2), Some(&load), &loaded).is_err());
 
     // After dynamically attaching TEMP_HOST with part bit 0, `map` admits both device->host
@@ -1659,7 +1716,10 @@ fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
     tables
         .map(u32::MAX, RequestId(3), Some(&store), &stored)
         .unwrap();
-    let (queued, bytes) = tables.queued_copies().next().expect("queued host store");
+    let (queued, bytes) = tables
+        .queued_copies(u64::MAX)
+        .next()
+        .expect("queued host store");
     assert_eq!(bytes, 8192);
     assert_eq!(
         queued.pages,
@@ -1674,20 +1734,26 @@ fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
             ),
         ]
     );
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
 
     tables.map(3, RequestId(4), Some(&load), &loaded).unwrap();
-    let (queued_load, _) = tables.queued_copies().next().expect("queued host load");
+    let (queued_load, _) = tables
+        .queued_copies(u64::MAX)
+        .next()
+        .expect("queued host load");
     assert_eq!(queued_load.pages.len(), 2);
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
 
     // After detaching TEMP_HOST, `Store` queues 0 local page copies and `Load` is rejected again.
     tables.detach_host_regions(&[TEMP_HOST]);
     tables
         .map(u32::MAX, RequestId(5), Some(&store), &stored)
         .unwrap();
-    let (empty_after, _) = tables.queued_copies().next().expect("queued empty copy");
+    let (empty_after, _) = tables
+        .queued_copies(u64::MAX)
+        .next()
+        .expect("queued empty copy");
     assert!(empty_after.pages.is_empty());
-    tables.start_copy().unwrap();
+    tables.start_copy(u64::MAX).unwrap();
     assert!(tables.map(3, RequestId(6), Some(&load), &loaded).is_err());
 }

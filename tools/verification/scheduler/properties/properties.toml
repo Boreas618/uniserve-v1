@@ -176,6 +176,25 @@ proof = "proof/ExecProof.tla"
 configurations = ["MC_Executor"]
 
 [[property]]
+id = "X5"
+file = "ExecutorSafety.tla"
+name = "Visible (a batch reads the entries it was handed)"
+kind = "safety"
+statement = """A running batch reads the entry of every map among the table jobs it reads the \
+tables behind, unless a request to stamp that entry was handed before the batch, whichever way a \
+rank interleaves its table jobs and its batches: a rank launches a batch once it applied those \
+table jobs, and applies a request to stamp once it launched the last batch handed before it."""
+formulas = ["Visible"]
+assumptions = []
+violated_by = ["EarlyStamp", "EarlyBatch"]
+status = "checked"
+configurations = ["MC_Executor"]
+not_proved = """Checked in a complete TLC search of `MC_Executor` and on the Rust -> TLC trace of \
+the executor's parties. Not proved: X1 to X4 (`proof/ExecProof.tla`) are proved in TLAPS and \
+do not rest on it; a proof of `Visible` needs each rank's table stated as the replay of the \
+table jobs it applied, which `ExecIndInv` does not carry."""
+
+[[property]]
 id = "C1"
 file = "SchedulerCore.tla"
 name = "A group's queue holds at most its depth"
