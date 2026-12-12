@@ -532,25 +532,25 @@ impl EpochLoop {
             .unwrap_or_default();
         let launch_states = self.launch.policy_states.clone();
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
-            let snapshot_scheduler = || -> Vec<proto::config::PolicyState> {
+            let snapshot_scheduler = || -> Result<Vec<proto::config::PolicyState>> {
                 let Some(scheduler) = schedulers.first() else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 if scheduler
                     .send(crate::scheduler::Message::SavePolicies(tx))
                     .is_err()
                 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
-                rx.recv().unwrap_or_default()
+                Ok(epoch::receive(rx)?.unwrap_or_default())
             };
 
             if req.snapshot_only {
                 let mut states = slot
                     .with_loaded(version, controllers::ControllerHost::save_synced_policies)
                     .unwrap_or_default();
-                states.extend(snapshot_scheduler());
+                states.extend(snapshot_scheduler()?);
                 let decision = wire::ControllerDecision {
                     policy_states: states.into_iter().map(Into::into).collect(),
                     ..Default::default()
@@ -597,7 +597,7 @@ impl EpochLoop {
             )?;
 
             let mut policy_states = tuned.policy_states;
-            policy_states.extend(snapshot_scheduler());
+            policy_states.extend(snapshot_scheduler()?);
             let policy_states: Vec<wire::PolicyState> =
                 policy_states.into_iter().map(Into::into).collect();
 

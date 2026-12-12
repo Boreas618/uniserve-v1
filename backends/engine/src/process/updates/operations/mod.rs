@@ -64,7 +64,7 @@ pub(crate) fn sleep(
 ) -> Result<()> {
     let drained = epoch::drain(schedulers, Some(Instant::now()), true, false)?;
     for (index, replied) in drained.into_iter().enumerate() {
-        replied.recv().map_err(|_| stopped(index))?;
+        epoch::receive(replied)?.ok_or_else(|| stopped(index))?;
     }
 
     // Every segment of every device region of the KV planes leaves its
