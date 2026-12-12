@@ -3016,6 +3016,7 @@ fn a_short_yield_renews_its_class_reservation_with_the_units_its_stores_need() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
