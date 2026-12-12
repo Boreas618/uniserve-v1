@@ -392,6 +392,112 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     );
 }
 
+/// A leader serving epoch 1 through a scripted engine, which the test keeps to state what the
+/// engine answers, with its node's processes supervised by `supervision`.
+fn serving_scripted(
+    supervision: &crate::test_support::Supervision,
+    directory: &std::path::Path,
+) -> (Leader, crate::test_support::ScriptedEngine) {
+    let (client, engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+    // The engine's process runs on the leader's host, where its world places its first rank.
+    let host = crate::config::leader_host(&crate::test_support::default_config());
+    let leader = crate::test_support::leader_over(
+        crate::test_support::SERVED_MODEL.to_owned(),
+        vec![Arc::new(client.on_host(&host))],
+    );
+    let config = leader.serving_config();
+    let serving = crate::config::engine_config(&config).unwrap();
+    for replica in leader.replicas() {
+        replica.set_control(supervised_control(supervision, directory, &config));
+        replica.set_served(proto::config::EngineArgs::new(serving.clone()));
+    }
+    leader.epochs().record(
+        1,
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving,
+            previous: None,
+            status: hlse_core::updater::EpochStatus::Serving,
+            generation: Some(1),
+        },
+    );
+    (leader, engine)
+}
+
+/// The serving configuration of `leader` with the deployment's package at source digest
+/// `digest`: a change of the modules alone, whose options declare a generation.
+fn with_package(leader: &Leader, digest: &str) -> Config {
+    changed(leader, |config| {
+        config.engine.package = Some(proto::config::Package {
+            directory: "/srv/deployment".to_owned(),
+            digest: digest.to_owned(),
+            kernels: proto::config::Kernels::new(),
+        });
+    })
+}
+
+/// A change of the deployment's package whose model reads weights the serving epoch does not
+/// hold (here another layout of the routed experts' scales) changes the epoch's weights: it is
+/// planned as an epoch, and the change states that its modules made it one. The same change
+/// whose model reads only the serving weights stays the generation (here the program) its
+/// options declare.
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_that_read_other_weights_are_an_epoch() {
+    // The node describes the target as holding none of its weights yet: each rank reads all of
+    // them, on the GPUs the launch names.
+    let supervision = crate::test_support::Supervision::describing(
+        |_| Ok(()),
+        Box::new(|args| {
+            let devices = rank_devices(&args.engine_config);
+            let ranks = devices.len();
+            Ok(proto::config::Description {
+                devices,
+                local: vec![vec![0; ranks]; ranks],
+                seconds: vec![vec![0.0; ranks]; ranks],
+            })
+        }),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let (leader, engine) = serving_scripted(&supervision, directory.path());
+
+    *service::lock(&engine.added) = proto::request::wire::AddedWeights {
+        weights: 48,
+        bytes: 1_509_949_440,
+        first: Some(
+            "model.language_model.layers.0.mlp.experts.0.up_proj.weight_scale in layout \
+             interleaved16_swizzled_128x4"
+                .to_owned(),
+        ),
+    };
+    let relaid = apply(&leader, with_package(&leader, "relaid")).await;
+    match relaid {
+        Ok(Convergence::Update { report, weights }) => {
+            assert_eq!(report.change, proto::admin::ChangeForm::Epoch);
+            assert!(
+                weights,
+                "the change states that its modules made it an epoch"
+            );
+        }
+        other => panic!("modules that read other weights start an epoch update: {other:?}"),
+    }
+    leader.shutdown().await.unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let (leader, engine) = serving_scripted(&supervision, directory.path());
+    let kept = apply(&leader, with_package(&leader, "kept")).await;
+    match kept {
+        Ok(Convergence::Update { report, weights }) => {
+            assert_ne!(report.change, proto::admin::ChangeForm::Epoch);
+            assert!(!weights);
+        }
+        other => panic!("modules over the serving weights start a generation's update: {other:?}"),
+    }
+    // The program the update asks of the engine is never answered; the update ends with the
+    // leader.
+    drop(engine);
+    leader.shutdown().await.unwrap();
+}
+
 /// A committed epoch a world serves is published at every host of its world, as an epoch update
 /// does before it starts its targets, so the targets map the weights it retains; an epoch on
 /// trial is its commit's to publish and is left as it is.

@@ -7,7 +7,7 @@ use anyhow::Result;
 use proto::request::wire;
 
 use super::EpochLoop;
-use super::jobs::{FnJob, Lane};
+use super::jobs::{FnJob, Lane, OperatedJob};
 use super::reports::starting;
 use crate::executor::messages::RankOperation;
 use crate::process::ingress::{handlers, router};
@@ -246,6 +246,62 @@ impl EpochLoop {
                     proc.end_program_update();
                     proc.operated(front, id, Err(error));
                 }
+            },
+        ));
+    }
+
+    /// `ReadAddedWeights`: the weights the model computed by `req`'s packages (the built-in
+    /// packages and the deployment's) reads, on every rank of every host of the epoch, that the
+    /// ranks do not serve (`WeightBinding::added_weights`), responding with `AddedWeights`. The
+    /// daemon asks before it plans an update whose modules change: modules that read weights the
+    /// epoch does not serve change its weights, which a new epoch loads beside the serving one.
+    ///
+    /// The modules are built off the control thread, as a program's are, and kept by their
+    /// digest, so the update that follows finds them built; this process hands the peers the
+    /// modules it built, so no peer host needs the target's source.
+    pub(in crate::process) fn read_added_weights(
+        &mut self,
+        front: usize,
+        req: wire::ReadAddedWeights,
+    ) {
+        let id = req.id;
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, id, Err(starting()));
+        };
+        let binding = Arc::clone(&engine.execution.binding);
+        let builtins = proto::config::Package {
+            directory: req.builtins,
+            digest: req.builtins_digest,
+            kernels: proto::config::Package::kernels_of(req.builtins_kernels),
+        };
+        let package = req.directory.map(|directory| proto::config::Package {
+            directory,
+            digest: req.digest,
+            kernels: proto::config::Package::kernels_of(req.kernels),
+        });
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
+                let built = (
+                    crate::modules::Built::of(&crate::modules::module(&builtins)?),
+                    package
+                        .as_ref()
+                        .map(|package| {
+                            crate::modules::module(package)
+                                .map(|module| crate::modules::Built::of(&module))
+                        })
+                        .transpose()?,
+                );
+                let added = binding.added_weights((&builtins, package.as_ref()), &built)?;
+                Ok(Some(wire::operated::Reports::AddedWeights(
+                    wire::AddedWeights {
+                        weights: added.weights,
+                        bytes: added.bytes,
+                        first: added.first,
+                    },
+                )))
             },
         ));
     }

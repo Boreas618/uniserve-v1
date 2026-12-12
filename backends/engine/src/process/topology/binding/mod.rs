@@ -89,6 +89,7 @@ mod models;
 mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
+pub(crate) use self::models::AddedWeights;
 pub(crate) use self::segments::DualPoolSnapshot;
 #[cfg(test)]
 pub(crate) use self::segments::compute_temporary_host_table_parts;
@@ -1620,6 +1621,19 @@ impl WeightBinding {
                     .map(|(group, encodes, keys)| (group.0, encodes, keys))
                     .collect();
                 OperatedReply::ServingOrder(wire)
+            }
+            Op::AddedWeights {
+                builtins,
+                package,
+                built,
+            } => {
+                // The scheduler node's modules are installed rather than built here: a peer's host
+                // need not hold the target's source before the update that copies it.
+                crate::modules::installed(&builtins, Some(&built.0))?;
+                if let Some(package) = package.as_ref() {
+                    crate::modules::installed(package, built.1.as_ref())?;
+                }
+                OperatedReply::AddedWeights(self.added_here((&builtins, package.as_ref()))?)
             }
             other => return Ok(Err(other)),
         };

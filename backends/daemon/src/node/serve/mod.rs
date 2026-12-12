@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use proto::admin::Stage;
 use proto::checkpoint::Locks;
+use proto::reload::Effect;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -706,7 +707,7 @@ impl Node {
         match Box::pin(self.bring(&package, &checkpoints, number, join)).await {
             Ok(Some(brought)) => {
                 self.revisions
-                    .converged(number, began.elapsed().as_secs_f64(), false)?;
+                    .converged(number, began.elapsed().as_secs_f64(), None)?;
                 self.revisions.prune(KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
                 self.observe_revision(number);
@@ -1725,8 +1726,11 @@ impl Node {
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
         let id = number;
-        // Whether the change committed as a program, which its record states.
-        let mut program = false;
+        // The effect the change of the modules took when it was not the generation their options
+        // declare: a program, when the update committed as a swap of host code alone, or an
+        // epoch, when the target's modules read weights the serving epoch does not hold. The
+        // change's record states it.
+        let mut modules = None;
         let leader = &live.leader;
         let serving_config = leader.serving_config();
         if let Some(target) = crate::config::leader_switchover_target(
@@ -1784,10 +1788,16 @@ impl Node {
         let mut followed = None;
         let ended = match applied {
             Ok(Convergence::Unchanged) => Ok(()),
-            Ok(Convergence::Update(_)) => {
+            Ok(Convergence::Update { weights, .. }) => {
                 match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
                     Ok(update) => {
-                        program = update.program;
+                        modules = if update.program {
+                            Some(Effect::Program)
+                        } else if weights {
+                            Some(Effect::Epoch)
+                        } else {
+                            None
+                        };
                         followed = Some(update);
                         Ok(())
                     }
@@ -1839,7 +1849,7 @@ impl Node {
         let refused = ended.as_ref().err().map(|refused| refused.message.clone());
         revised(move || match refused {
             None => service::logging::timed("converged", || {
-                revisions.converged(number, seconds, program)
+                revisions.converged(number, seconds, modules)
             }),
             Some(reason) => revisions.ended(number, Status::RolledBack, reason, seconds),
         })
