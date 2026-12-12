@@ -345,7 +345,7 @@ impl LoadedRank {
     /// # Errors
     ///
     /// A rank of no device, or what a bucket's sizing walk fails with.
-    pub(crate) fn size_replay_workspaces(&mut self) -> Result<()> {
+    pub(crate) fn size_replay_workspaces(&mut self, background: &Background) -> Result<()> {
         let device = self
             .model_runner
             .device()
@@ -1999,7 +1999,7 @@ fn load_rank(
             // replay workspaces here; a rank loaded with no compiler is given its modules by its
             // caller, which sizes them once it has (`LoadedRank::size_replay_workspaces`).
             if compiler.is_some() {
-                rank.size_replay_workspaces()?;
+                rank.size_replay_workspaces(background)?;
             }
             return Ok(rank);
         }

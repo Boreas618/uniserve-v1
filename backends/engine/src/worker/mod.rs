@@ -1225,6 +1225,7 @@ impl Worker {
     /// Tables and watermark of different groups, a rank that does not report to the watermark,
     /// or a thread that cannot start.
     pub fn spawn(
+        background: &Background,
         device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,

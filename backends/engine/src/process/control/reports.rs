@@ -862,7 +862,7 @@ impl EpochLoop {
                 }));
             }
             Ok(wire::CacheChange::Grow) => {
-                self.request_grow(background, super::super::updates::GrowTrigger::Operated { front, id });
+                self.request_grow(super::super::updates::GrowTrigger::Operated { front, id });
             }
             Ok(wire::CacheChange::Fraction) => {
                 let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {

@@ -890,7 +890,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Prepare(next, change) => {
-                self.prepare(&next, change)?;
+                self.prepare(handed(background)?, &next, change)?;
                 Ok(done)
             }
             Job::Captured { generation, key } => {
@@ -2083,7 +2083,12 @@ impl Thread {
     ///   it beside the serving model (`Runner::prepare_model`) and hands the buckets whose
     ///   launches the model changes, which the generation examined already, with the instances
     ///   that profiled them; every other bucket keeps its graph.
-    fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare(
+        &mut self,
+        background: &Background,
+        next: &Arc<Generation>,
+        change: Change,
+    ) -> Result<()> {
         let number = next.number();
         // Cancel only currently in-flight background cold captures of older serving generations so
         // the capture thread transitions promptly to `next` without pausing new cold captures on the
