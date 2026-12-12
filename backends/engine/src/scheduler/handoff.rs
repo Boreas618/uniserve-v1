@@ -250,6 +250,32 @@ pub(in crate::scheduler) enum FollowOrigin {
     Precopy,
 }
 
+/// What follows the pool's answer to the zero-page import that returns a standing lend
+/// ([`ImportPhase::Returning`]).
+pub(in crate::scheduler) enum AfterReturn {
+    /// The request's import was given up before it was submitted (cancelled, expired, or it can
+    /// never fit): it fails in `Serving`, and the request computes its positions here on the
+    /// owner it keeps.
+    Fail(hlse_core::serving::Import),
+    /// The request imports none of the positions its lend holds (`Output::Return`): `Serving`
+    /// asks the model for its next step, on the owner it keeps.
+    Resume(hlse_core::serving::Return),
+    /// The import's owner was attached for the return alone, on behalf of a request that holds
+    /// no owner: it is detached, which frees its slot row.
+    Detach,
+}
+
+impl AfterReturn {
+    /// The request whose owner submitted the return, when one did.
+    pub(in crate::scheduler) fn request(&self) -> Option<RequestId> {
+        match self {
+            Self::Fail(token) => Some(token.request()),
+            Self::Resume(token) => Some(token.request()),
+            Self::Detach => None,
+        }
+    }
+}
+
 /// Role-specific lifecycle phase of a [`PendingImport`] entry in `HandoffState::imports`.
 pub(in crate::scheduler) enum ImportPhase {
     /// Streaming follower holder copying (and optionally zero-copy pinning for seeded config-switch
@@ -297,14 +323,8 @@ pub(in crate::scheduler) enum ImportPhase {
         transfer: ImportTransfer,
     },
     /// Zero-page `Request::Import { tables: Vec::new(), follow: false }` in flight solely to
-    /// return a lender's standing lend:
-    /// - `token: Some(...)`: unsubmitted `Handoff` import cancelled/expired/unfit (borrower owner
-    ///   stays owned by `Serving` until `token.failed()` detaches it);
-    /// - `token: None`: transient zero-page owner attached by `return_unattached_lend` /
-    ///   `return_own_lend` (detached automatically upon completion to release its slot).
-    Returning {
-        token: Option<hlse_core::serving::Import>,
-    },
+    /// return a lender's standing lend; `then` is what the pool's answer is followed by.
+    Returning { then: AfterReturn },
     /// Intra-engine group migration (`Output::Migrate`) moving a request from `from_home` to
     /// `home`.
     Moving {
@@ -729,7 +749,7 @@ impl HandoffState {
     }
 
     /// Finds the active import entry in `imports` belonging to `request` across all
-    /// request-owned phases (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving`).
+    /// request-owned phases (`Adopting`, `Handoff`, a request's `Returning`, and `Moving`).
     pub(super) fn request_import_owner(&self, request: RequestId) -> Option<OwnerId> {
         self.imports.values().find_map(|entry| match &entry.phase {
             ImportPhase::Adopting { token, .. } | ImportPhase::Handoff { token, .. }
@@ -737,9 +757,7 @@ impl HandoffState {
             {
                 Some(entry.owner)
             }
-            ImportPhase::Returning { token: Some(token) } if token.request() == request => {
-                Some(entry.owner)
-            }
+            ImportPhase::Returning { then } if then.request() == Some(request) => Some(entry.owner),
             ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
                 Some(entry.owner)
             }

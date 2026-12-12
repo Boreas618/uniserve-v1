@@ -2133,7 +2133,7 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
         )));
     }
 
-    // 3. `ImportPhase::Returning { token: Some(_) }` (unsubmitted `Handoff` transitioned to
+    // 3. `ImportPhase::Returning` of a request (unsubmitted `Handoff` transitioned to
     // zero-page return before its `Request::Attach` reply arrived):
     {
         let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
@@ -2156,7 +2156,7 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
             PoolRequest::Import { owner: o, .. } if *o == owner => Some(*pid),
             _ => None,
         });
-        // Transition the pending `Handoff` entry into `ImportPhase::Returning { token: Some(_) }`
+        // Transition the pending `Handoff` entry into `ImportPhase::Returning` of a request
         // as `return_failed_handoff` does before `Attach` replies.
         let pending = fix
             .sched
@@ -2174,7 +2174,9 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
                 home: pending.home,
                 lender: pending.lender,
                 held: pending.held,
-                phase: crate::scheduler::handoff::ImportPhase::Returning { token: Some(token) },
+                phase: crate::scheduler::handoff::ImportPhase::Returning {
+                    then: crate::scheduler::handoff::AfterReturn::Fail(token),
+                },
             },
         );
 

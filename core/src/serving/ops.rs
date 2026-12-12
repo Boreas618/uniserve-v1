@@ -703,6 +703,7 @@ impl Serving {
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),
+            Input::Returned(returned) => self.returned(returned),
             Input::Cancelled { request } => self.cancelled(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Resume { request } => self.resume(request),

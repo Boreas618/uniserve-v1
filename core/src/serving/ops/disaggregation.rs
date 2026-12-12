@@ -156,7 +156,9 @@ impl Serving {
     /// past the prefix it maps through `through`, which another host computed, as one step of
     /// its own (`Contexts` `Import`), placed and filled by the pool ([`Import`]); the model is
     /// asked nothing about it until the copy ends ([`Input::Imported`]). With nothing to import
-    /// (it maps them all) the model is asked for its next step.
+    /// (the lend holds no position, or the request maps them all) the lend is given back
+    /// ([`Return`]): the host that lent waits for an answer to every lend it made, and the model
+    /// is asked for the request's next step once the pool answered ([`Input::Returned`]).
     pub(super) fn start_import(&mut self, slot: usize, through: usize)
         requires
             old(self).spec_inv(),
@@ -178,10 +180,23 @@ impl Serving {
             Some(s) => s == slot,
             None => false,
         };
-        if !free || !runs || !held || self.contexts.reqs[slot].steps.len() > 0
-            || through <= self.contexts.reqs[slot].n || through > self.contexts.reqs[slot].rec.len()
-        {
+        if !free || !runs || !held || self.contexts.reqs[slot].steps.len() > 0 {
             self.ask_next(slot);
+            return;
+        }
+        if through <= self.contexts.reqs[slot].n || through > self.contexts.reqs[slot].rec.len() {
+            // The request takes no position of the lend: the lend still stands at the host that
+            // made it until this one answers it.
+            let ghost before = *self;
+            self.set_handoff(slot, Some(Handoff::Return));
+            proof {
+                lemma_same_marks(before, *self, Set::empty());
+            }
+            let ghost held_back = *self;
+            self.emit(Output::Return(Return { request, slot, group }));
+            proof {
+                lemma_same_links(held_back, *self, Set::empty());
+            }
             return;
         }
         let ghost before = *self;
@@ -229,6 +244,47 @@ impl Serving {
         proof {
             lemma_same_links(reserved, *self, Set::empty());
         }
+    }
+
+    /// The end of a [`Return`]: the lend the request arrived with waits for it no more, and the
+    /// model is asked for the request's next step. A request that ended while the lend was given
+    /// back is forgotten now.
+    pub(super) fn returned(&mut self, returned: Returned)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let request = returned.request;
+        let slot = returned.slot;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let (ours, ended) = match &self.entries[slot] {
+            Some(e) => (e.id == request && matches!(e.handoff, Some(Handoff::Return)), e.ended.is_some()),
+            None => (false, false),
+        };
+        if !ours {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        self.set_handoff(slot, None);
+        proof {
+            lemma_same_marks(pre, *self, Set::empty());
+        }
+        if ended {
+            self.forget(slot, Ghost(Set::empty()));
+            return;
+        }
+        self.ask_next(slot);
     }
 
     /// The end of an [`Import`]. With the other host's tokens, the import's step lands as a row
