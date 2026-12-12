@@ -291,16 +291,16 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     Ok((replayed, requests))
 }
 
-/// What a pool sent its queue pairs after an input: each completion and each question or move
-/// it asked an allocator, with its queue pair and request number, as an operator reads it, in
-/// the order the thread writes them. Drains the pool's and `held`'s outputs.
-fn sent(pool: &mut BufferPool, held: &mut Held) -> Vec<(super::QueueId, String)> {
+/// What a pool sent its queue pairs after an input: each completion under its request number
+/// and each question or move it asked an allocator (under request number 0), with its queue
+/// pair, in the order the thread writes them. Drains the pool's and `held`'s outputs.
+fn sent(pool: &mut BufferPool, held: &mut Held) -> Vec<(super::QueueId, RequestId, Completion)> {
     let mut sent = Vec::new();
-    while let Some((queue, request, completion)) = pool.next_completion() {
-        sent.push((queue, format!("request {}: {completion:?}", request.0)));
+    while let Some(completion) = pool.next_completion() {
+        sent.push(completion);
     }
     while let Some((queue, completion)) = held.asked.pop_front() {
-        sent.push((queue, format!("asked: {completion:?}")));
+        sent.push((queue, RequestId(0), completion));
     }
     super::log::discard_effects(pool, held);
     sent
@@ -380,12 +380,18 @@ pub fn handover(inputs: &Path, every: usize, span: usize) -> Result<(u64, u64), 
     let mut successors: Vec<Successor> = Vec::new();
     let mut checked = 0u64;
     for (index, (at, input)) in records.iter().enumerate() {
-        let stated = stated_input(&pool, &names, input);
+        // The input as the pool it acts on names it, for a difference a successor may show:
+        // rendered only while a successor runs, as rendering reads the whole pool.
+        let stated = if successors.is_empty() {
+            String::new()
+        } else {
+            stated_input(&pool, &names, input)
+        };
         apply(&mut pool, &mut held, input)
-            .map_err(|error| format!("the input at byte {at} ({stated}): {error}"))?;
+            .map_err(|error| format!("the input at byte {at}: {error}"))?;
         names.update(&pool.open_sessions());
         let ours = sent(&mut pool, &mut held);
-        let awaited = super::outstanding::Awaited::of(&pool);
+        let awaited = (!successors.is_empty()).then(|| super::outstanding::Awaited::of(&pool));
         for successor in &mut successors {
             let named = || {
                 format!(
@@ -402,9 +408,9 @@ pub fn handover(inputs: &Path, every: usize, span: usize) -> Result<(u64, u64), 
                     named()
                 ));
             }
-            if let Some(difference) =
+            if let Some(difference) = awaited.as_ref().and_then(|awaited| {
                 awaited.difference(&super::outstanding::Awaited::of(&successor.pool))
-            {
+            }) {
                 return Err(format!(
                     "{}: the run's pool and the successor's wait for other answers: {difference}",
                     named()
