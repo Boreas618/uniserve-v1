@@ -2159,8 +2159,10 @@ fn switch_host_region_parts_promise_their_active_prefix_not_their_range() {
 /// A head of the version with reservations attaches a switch host region growing nothing, and
 /// the units its reclaim's stores take are the ones it reserves: a reservation grows the region by
 /// exactly the units the unreserved free units lack, one past the head's limit reserves nothing
-/// and states the units it lacks, an ended reservation's units serve the next one without growth,
-/// and a growth this host's memory cannot hold is refused with the units it lacks.
+/// and states the units it lacks, and an ended reservation's units serve the next one without
+/// growth. A growth this host's memory cannot admit is refused whole with the units and bytes it
+/// lacks, growing and reserving nothing: a region of sixteen TiB a unit takes more memory with
+/// its first unit than any host holds, whatever it has available.
 #[test]
 fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
     let server = Running::with_children(None);
@@ -2198,30 +2200,13 @@ fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
     }
     let _ = head.open_pool(open).unwrap();
 
-    // An address range twice the host's available memory, at a MiB a unit.
-    const PART: u64 = 1 << 20;
-    let available = std::fs::read_to_string("/proc/meminfo")
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|rest| {
-            rest.trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse::<u64>()
-                .ok()
-        })
-        .unwrap()
-        * 1024;
-    let limit = u32::try_from(2 * available / PART).unwrap();
-    let name = "host kv switch reservations".to_owned();
-    let attach = ::storage::runtime::HostAttachment {
+    let attach = |name: &str, part: u64, limit: u32| ::storage::runtime::HostAttachment {
         region: Region {
-            name: name.clone(),
+            name: name.to_owned(),
             tier: Medium::Host,
-            space: name.clone(),
-            unit_bytes: PART,
-            part_bytes: PART,
+            space: name.to_owned(),
+            unit_bytes: part,
+            part_bytes: part,
             reserved: 0,
             units: 4,
             limit,
@@ -2231,13 +2216,19 @@ fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
         bindings: vec![(0, 1)],
         parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
     };
-    let (_, units, granted_limit) = head.attach_host_with_limit(attach).unwrap();
+
+    // A region of a KiB a unit, whose growths any host admits.
+    const SMALL: u64 = 1 << 10;
+    let name = "host kv switch reservations".to_owned();
+    let (_, units, granted_limit) = head
+        .attach_host_with_limit(attach(&name, SMALL, 8))
+        .unwrap();
     assert_eq!(
         (units, granted_limit),
-        (0, limit),
+        (0, 8),
         "a head's attachment grows nothing"
     );
-    let (_, _fd) = worker.host_part(name.clone(), 0, PART, None).unwrap();
+    let (_, _small_fd) = worker.host_part(name.clone(), 0, SMALL, None).unwrap();
 
     let (first, active) = head.reserve_host(name.clone(), 3, 8).unwrap().unwrap();
     assert_eq!(active, 3, "the region grows by the three units it lacks");
@@ -2252,22 +2243,28 @@ fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
         Err(3),
         "a limit of six active units leaves one of the four units to grow by"
     );
-
     head.end_reservation(first).unwrap();
     let (_, active) = head.reserve_host(name.clone(), 3, 5).unwrap().unwrap();
     assert_eq!(
         active, 5,
         "the ended reservation's units serve the next without growth"
     );
-
-    let Err(lacking) = head.reserve_host(name.clone(), limit - 5, limit).unwrap() else {
-        panic!("a growth past the host's memory must reserve nothing");
-    };
-    assert!(
-        lacking > 0 && lacking < limit - 5,
-        "the refusal states the units the host's memory lacks: {lacking}"
-    );
     assert!(head.detach_host(name).unwrap());
+
+    // A region of sixteen TiB a unit: its part is created while it promises no unit, and the
+    // growth by one unit is more memory than the host admits.
+    const HUGE: u64 = 1 << 44;
+    let huge = "host kv switch beyond memory".to_owned();
+    let _ = head.attach_host_with_limit(attach(&huge, HUGE, 2)).unwrap();
+    let (_, _huge_fd) = worker.host_part(huge.clone(), 0, HUGE, None).unwrap();
+    assert_eq!(
+        head.reserve_host(huge.clone(), 1, 2).unwrap(),
+        Err(1),
+        "a growth the host's memory cannot admit reserves nothing and lacks its one unit"
+    );
+    let (_, units, _) = head.attach_host_with_limit(attach(&huge, HUGE, 2)).unwrap();
+    assert_eq!(units, 0, "the refused growth left the region as it was");
+    assert!(head.detach_host(huge).unwrap());
 }
 
 /// Reopening a retired host region (via `Request::AttachHost` or `Request::Open`) with a smaller
