@@ -420,7 +420,12 @@ impl EpochLoop {
             Lane::Serial,
             move |_| apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
             move |ProgramSwap {
-                      target, built, _| {
+                      target,
+                      built,
+                      result,
+                  },
+                  proc: &mut EpochLoop,
+                  _| {
                 proc.program_installed(front, id, target, built, result);
             },
         ));
