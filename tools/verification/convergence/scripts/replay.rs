@@ -363,6 +363,7 @@ fn parse_event(v: &JsonValue) -> EngineEvent {
                 "shrunk" => EngineReport::Shrunk {
                     host: r.get("host").as_str().to_owned(),
                 },
+                "handed_back" => EngineReport::HandedBack,
                 "fault" => EngineReport::Fault(Failure::new(FailureKind::Fault, "fault".to_owned())),
                 "incorrect" => EngineReport::Fault(Failure::new(
                     FailureKind::Incorrect,

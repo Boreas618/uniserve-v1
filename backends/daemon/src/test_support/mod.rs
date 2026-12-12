@@ -1605,6 +1605,16 @@ impl Engines {
             .collect()
     }
 
+    pub(crate) fn give_ups(&self) -> Vec<proto::process::GiveUpEpochs> {
+        self.requests()
+            .into_iter()
+            .filter_map(|kind| match kind {
+                proto::process::request::Kind::GiveUpEpochs(give_up) => Some(give_up),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn stops(&self) -> Vec<Option<u64>> {
         self.requests()
             .into_iter()

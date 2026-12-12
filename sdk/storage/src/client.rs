@@ -328,6 +328,33 @@ impl Client {
         self.events.pop_front()
     }
 
+    /// Reads the connection to the server's close, which a connection that gave its claim over
+    /// reaches once the server wrote everything it owed it ([`Request::TakeClaim`]), and returns
+    /// every event received and not yet taken, in the order the server sent them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection fails otherwise than by the server's close, or when a response
+    /// arrives: a connection that gave its claim over had no request in flight.
+    fn read_to_end(mut self) -> Result<VecDeque<(Event, Vec<OwnedFd>)>> {
+        loop {
+            match receive(&mut self.connection, None) {
+                Ok((ServerMessage::Event(event), descriptors)) => {
+                    self.events.push_back((event, descriptors));
+                }
+                Ok((other, _)) => {
+                    return Err(Error::Protocol(format!(
+                        "{other:?} on a connection that gave its claim over"
+                    )));
+                }
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Ok(self.events);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Blocks until task `task` ended, `interrupt` (when given) becomes readable or reaches its
     /// end, or `deadline` (when given) passes; returns the bytes the task copied and how it
     /// ended. Its
@@ -549,6 +576,18 @@ impl Client {
         match self.request(&Request::Publish { epochs }, &[])?.0 {
             Response::Published => Ok(()),
             other => Err(unexpected("publish", &other)),
+        }
+    }
+
+    /// See [`Request::GiveUp`]: give up the head's unpublished `epochs`. A server whose agreed
+    /// version predates the request (60) keeps no such state: `Ok(false)`, nothing asked.
+    pub fn give_up(&mut self, epochs: Vec<u64>) -> Result<bool> {
+        if self.version() < 60 {
+            return Ok(false);
+        }
+        match self.request(&Request::GiveUp { epochs }, &[])?.0 {
+            Response::GivenUp => Ok(true),
+            other => Err(unexpected("give_up", &other)),
         }
     }
 
@@ -1533,6 +1572,70 @@ impl ClaimClient {
     /// See [`Request::Publish`]: publish the committed `epochs` together.
     pub fn publish(&mut self, epochs: Vec<u64>) -> Result<()> {
         self.client.publish(epochs)
+    }
+
+    /// See [`Request::GiveUp`]: give up the unpublished `epochs`; `Ok(false)` from a server that
+    /// predates the request.
+    pub fn give_up(&mut self, epochs: Vec<u64>) -> Result<bool> {
+        self.client.give_up(epochs)
+    }
+
+    /// The next event the claim's connection received, with the descriptors that came with it.
+    pub fn next_event(&mut self) -> Option<(Event, Vec<OwnedFd>)> {
+        self.client.next_event()
+    }
+
+    /// Moves the claim to a connection that speaks the newest version this build and the server
+    /// at `socket` both speak, when the connection holding it agreed on an older one: the daemon
+    /// or the server changed image since the claim's connection said hello. A new connection
+    /// says hello in this build's window; when it agrees on a newer version that has
+    /// [`Request::TakeClaim`] (61), it takes the claim over, and the connection that held it is
+    /// read to the server's close, its events kept ahead of the new connection's, in order.
+    /// Returns the version the claim speaks from then on, or `None` when it stays where it is:
+    /// no claim was made yet, its connection speaks this build's newest version already, or the
+    /// server speaks no newer version that has the request (the new connection then closes, and
+    /// the claim's connection goes on unchanged).
+    ///
+    /// The caller has no request in flight on the claim's connection.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached, refuses the hello, refuses the takeover, or the
+    /// connection that held the claim fails before the server's close. A refused hello or
+    /// takeover leaves the claim on its connection; a failure after the takeover leaves the
+    /// claim on the new connection, without the events the old one failed to deliver.
+    pub fn upgrade(&mut self, socket: &Path) -> Result<Option<u32>> {
+        let Some(claim) = self.claim else {
+            return Ok(None);
+        };
+        let held = self.client.version();
+        if held >= VERSIONS.newest() {
+            return Ok(None);
+        }
+
+        let role = Role::Head {
+            deployment: self.deployment.clone(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        };
+        let mut taking = Client::connect(socket, role)?;
+        let version = taking.version();
+        if version <= held || version < 61 {
+            return Ok(None);
+        }
+        match taking.request(&Request::TakeClaim { claim }, &[])?.0 {
+            Response::ClaimTaken => {}
+            other => return Err(unexpected("take_claim", &other)),
+        }
+
+        // The server answers the old connection nothing more and ends it once it wrote what it
+        // owed it: its events come first, then whatever the new connection received.
+        let gave = std::mem::replace(&mut self.client, taking);
+        let mut events = gave.read_to_end()?;
+        events.append(&mut self.client.events);
+        self.client.events = events;
+        Ok(Some(version))
     }
 
     /// See [`Request::Peers`]: state the deployment's peer secret, which connections from the

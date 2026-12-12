@@ -62,6 +62,11 @@ pub(super) struct Client {
     /// A stop confirmation on a second connection can overtake an unacknowledged
     /// submission. Its original connection can still deliver that frame until it closes.
     pub(super) cancelled_tokens: BTreeSet<[u8; 16]>,
+    /// Whether the connection gave its deployment's claim over to another connection
+    /// (`Request::TakeClaim`): the server answers it nothing more and ends its sending side once
+    /// every response and event it owed the connection was written, so the peer reads all of it
+    /// before the end.
+    pub(super) retiring: bool,
 }
 
 impl Client {
@@ -84,6 +89,7 @@ impl Client {
             challenge: None,
             local_copy_enabled: false,
             cancelled_tokens: BTreeSet::new(),
+            retiring: false,
         }
     }
 
@@ -163,6 +169,8 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Cancel { .. }
         | Request::Claim { .. }
         | Request::Publish { .. }
+        | Request::GiveUp { .. }
+        | Request::TakeClaim { .. }
         | Request::Peers { .. } => true,
         // O(N) snapshots, status/telemetry polls, background weight
         // moves/derivations/cleanups, and admin/program configuration.
@@ -381,12 +389,26 @@ impl Connections {
         }
     }
 
-    /// Flushes outbound buffers on all clients and returns IDs whose sockets errored.
+    /// Flushes outbound buffers on all clients and returns IDs whose sockets errored. A retiring
+    /// connection whose buffer emptied has its sending side ended: its peer reads what was sent
+    /// and then the end, and closes it, which disconnects it here.
     pub(super) fn flush_failed(&mut self) -> Vec<ClientId> {
         let mut gone = Vec::new();
         for (id, client) in &mut self.clients {
-            if client.connection.try_flush().is_err() {
-                gone.push(*id);
+            match client.connection.try_flush() {
+                Err(_) => gone.push(*id),
+                Ok(true) if client.retiring => {
+                    client.retiring = false;
+                    if rustix::net::shutdown(
+                        std::os::fd::AsFd::as_fd(&client.connection),
+                        rustix::net::Shutdown::Write,
+                    )
+                    .is_err()
+                    {
+                        gone.push(*id);
+                    }
+                }
+                Ok(_) => {}
             }
         }
         gone
@@ -428,8 +450,10 @@ impl MustBeEmpty for Connections {
                     challenge,
                     local_copy_enabled: _,
                     cancelled_tokens: _,
+                    retiring,
                 } = client;
                 !*held
+                    && !*retiring
                     && high.is_empty()
                     && low.is_empty()
                     && challenge.is_none()

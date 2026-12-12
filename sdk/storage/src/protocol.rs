@@ -273,7 +273,11 @@ use crate::runtime::{Open, Opened};
 /// [`Request::Submit`] and [`Request::Pages`] for end-to-end fencing across mid-submit disconnects,
 /// and optional [`PeerReader`] identities on [`Request::Expose`] and [`Request::Unexpose`] so
 /// revoked fabric exposures settle across peer reconnects and Transfer Server restarts.
-pub const VERSIONS: service::Versions = service::Versions::new(59, 59);
+/// In version 60 a head gives up the targets of an update that rolls back ([`Request::GiveUp`]).
+/// In version 61 a head's connection takes the deployment's claim over from the connection that
+/// holds it ([`Request::TakeClaim`]), so that the daemon's claim speaks the newest version both
+/// images speak once either of them changed image.
+pub const VERSIONS: service::Versions = service::Versions::new(59, 61);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -379,6 +383,25 @@ pub enum Request {
     /// private until this request, including during preparation and trial.
     /// Every listed epoch must be claimed by the head's deployment.
     Publish { epochs: Vec<u64> },
+    /// Give up the listed epochs of the head's deployment (version 60): the targets of an update
+    /// that rolls back or is abandoned, which still run until their engines stop. A given-up
+    /// epoch takes nothing back of what the epochs that serve need: every booking of released
+    /// bytes to it ends at once, its unused bytes returning to the deployment's quota, and what
+    /// it releases from then on is booked to the deployment's published epochs, beside which
+    /// alone its own raises are admitted. Its storages stay its own until a claim retires it.
+    /// Every listed epoch must be held by the head's deployment and not published.
+    GiveUp { epochs: Vec<u64> },
+    /// Take the deployment's claim over from the head connection that holds it (version 61), as
+    /// the claim's holder stating its token (`claim`): the connection asking becomes the
+    /// deployment's head at once, with the claim, its epochs and their storages unchanged. The
+    /// connection that held the claim answers nothing more: the server ends it once every
+    /// response and event it owes that connection was written, so its holder reads it to its
+    /// end and loses nothing sent there. The daemon asks it of a connection it opens in the
+    /// window of its own image, when the connection that holds the claim agreed on an older
+    /// version: after the daemon or the Storage Server changed image. Refused when `claim` is
+    /// not the deployment's claim, when no other connection of this process holds it, or when
+    /// that connection has a request in flight.
+    TakeClaim { claim: Claim },
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
@@ -1138,6 +1161,10 @@ impl Request {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Published,
+    /// The epochs a [`Request::GiveUp`] listed are given up.
+    GivenUp,
+    /// The connection that asked [`Request::TakeClaim`] holds the deployment's claim.
+    ClaimTaken,
     Claimed {
         claim: Claim,
     },

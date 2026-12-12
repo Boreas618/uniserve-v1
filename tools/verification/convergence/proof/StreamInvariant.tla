@@ -1198,8 +1198,13 @@ LEMMA StepReceive ==
         <4>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
               /\ DOMAIN switching' = Worlds /\ switching'[l] = {} /\ \A v \in Worlds \ {l} : switching'[v] = switching[v]
           BY <1>1, <3>1, <4>2 DEF StreamInv, StreamTypeOK
+        <4>7. /\ DOMAIN e2 = EFields /\ e2.gst \in GStates /\ e2.gen \in Nat \ {0} /\ e2.next \in Nat
+              /\ e2.numbered \in Nat \ {0} /\ e2.whole \in BOOLEAN
+          BY <1>1 DEF EFields, GStates
+        <4>8. UNCHANGED <<pos, graph, installed, released, ran, misrun>>
+          BY <1>2, <4>2
         <4> QED
-          BY <1>1, <1>2, <3>1, <4>2, <4>4, <4>5, <4>6, JobStep DEF EFields, GStates
+          BY <3>1, <4>2, <4>4, <4>5, <4>6, <4>7, <4>8, JobStep
       <3>2. CASE l \notin Worlds
         <4> DEFINE e2 == [e EXCEPT !.gst = "trial"]
         <4>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
@@ -1695,18 +1700,18 @@ LEMMA StreamNext ==
       BY <2>4, <2>6, <2>7, <2>8, <2>8a, <2>9, <2>10, <2>11
   <1>4. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  StreamInv'
       BY <1>4
     <2>1. CASE Receive(l)
       BY <2>1, StepReceive
     <2>2. CASE PrepareEnds(l)
       BY <2>2, StepPrepareEnds
-    <2>3. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l)
-      BY <2>3, <1>0 DEF Fault, Undeliver, GiveBack, batchVars
+    <2>3. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l) \/ HandBack(l)
+      BY <2>3, <1>0 DEF Fault, Undeliver, GiveBack, HandBack, batchVars
     <2>4. CASE Lose(l)
       <3>1. eng' = [eng EXCEPT ![l].life = "exited"]
         BY <2>4 DEF Lose, EndRequests

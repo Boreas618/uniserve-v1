@@ -157,6 +157,19 @@ configurations = ["MC_Borrow"]
 violated_by = ["KeepCopied"]
 status = "checked"
 
+[[property]]
+id = "C13"
+file = "ConvergenceLiveness.tla"
+name = "Rollbacks end"
+kind = "liveness"
+statement = """Every rollback of an epoch update ends under the fairness the deployment provides, \
+whether or not a target ever finishes its own drain: the daemon reports a target that runs no \
+request and holds no unended lend as handed back, and the rollback stops it (`RollbackEnds`)."""
+formulas = ["RollbackEnds"]
+configurations = ["MC_RollbackEnds"]
+violated_by = ["NoHandBack"]
+status = "checked"
+
 # The guarantees the data plane's model assumes of convergence
 # (tools/verification/data-plane/README.md).
 

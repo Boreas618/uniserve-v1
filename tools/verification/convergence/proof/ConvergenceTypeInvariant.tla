@@ -528,10 +528,10 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       BY <2>4, <2>5, <2>6, <1>0 DEF Perform
   <1>9. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  TypeInv'
       BY <1>9
     <2>0. \A r : KindsIn(Append(reports, [k |-> "report", host |-> Info[l].host, launch |-> l, r |-> r]), {"report"})
@@ -579,8 +579,8 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
         BY <2>7, <3>4, <1>0 DEF Undeliver, blockVars
     <2>8. CASE GiveBack(l)
       BY <2>8, <2>0, <1>0 DEF GiveBack, Report, effectVars
-    <2>9. CASE Drained(l)
-      BY <2>9, <2>0, <1>0 DEF Drained, Report, effectVars, blockVars
+    <2>9. CASE Drained(l) \/ HandBack(l)
+      BY <2>9, <2>0, <1>0 DEF Drained, HandBack, Report, effectVars, blockVars
     <2>10. CASE Run(l)
       BY <2>10, <1>0 DEF Run, engineVars, effectVars, blockVars
     <2>11. CASE \E b \in Buckets : Install(l, b)
@@ -673,10 +673,10 @@ LEMMA StepKeptEpoch ==
       BY <1>0, <2>2, <2>3, EndsOfOK
   <1>4. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  KeepsEpochs(req, req')
       BY <1>4
     <2>1. CASE Lose(l)
@@ -686,8 +686,8 @@ LEMMA StepKeptEpoch ==
       <3> QED
         BY <1>0, <3>1, EndRequestsOK
     <2>2. CASE ~Lose(l)
-      BY <2>2, <1>a DEF Receive, PrepareEnds, Fault, Greet, Park, Undeliver, GiveBack, Drained, Run, Install,
-                        blockVars
+      BY <2>2, <1>a DEF Receive, PrepareEnds, Fault, Greet, Park, Undeliver, GiveBack, Drained, HandBack, Run,
+                        Install, blockVars
     <2> QED
       BY <2>1, <2>2
   <1>5. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)

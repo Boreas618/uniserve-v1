@@ -2101,6 +2101,110 @@ fn rollback_during_epoch_switching_takes_effect_immediately_and_promotes_undrain
     assert!(u.check().is_ok());
 }
 
+/// A rollback in an epoch update's switch whose target never reports `Drained` ends once the
+/// daemon accounts that the target holds no request (`EngineReport::HandedBack`): the target is
+/// stopped, the update settles rolled back, and the next update is accepted. The same account
+/// before the rollback, while the target serves the update, leaves the update going.
+#[test]
+fn rollback_ends_on_handed_back_target_without_its_drained() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, WHOLE, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches[0].layout = "L1".to_owned();
+        plan.target_layouts = vec!["L1".to_owned()];
+    }
+    epoch_to_draining_switch(&mut u, spec, Some(false));
+    let handed_back = |now_ns| Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns,
+    };
+
+    // The target serves the update: an account of it moves nothing.
+    u.take(handed_back(90));
+    let outputs = drain(&mut u);
+    assert!(
+        !outputs
+            .iter()
+            .any(|o| matches!(o, Output::Stop(s) if s.launch() == 10)),
+        "a target that serves the update is not stopped: {outputs:?}"
+    );
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 100,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 110,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 10 && matches!(c.command(), EngineCommand::Drain { .. })
+    )));
+
+    // The target's drain never ends; the daemon's account of it does.
+    u.take(handed_back(120));
+    let mut outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, Output::Stop(s) if s.launch() == 10)),
+        "a handed-back target is stopped: {outputs:?}"
+    );
+    let mut t = 130u64;
+    let mut settled = None;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Stop(s) => {
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::UpdateEnded { snapshot, .. } => settled = Some(*snapshot),
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert_eq!(settled.map(|s| s.stage), Some(Stage::RolledBack));
+    assert_eq!(u.in_flight(), None);
+
+    u.take(Input::Apply {
+        spec: epoch_spec(2, 3, WHOLE, false),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+    assert!(u.check().is_ok());
+}
+
 #[test]
 fn rollback_during_generation_switching_takes_effect_immediately() {
     let mut u = Updater::new();
