@@ -151,7 +151,17 @@ pub(super) struct Pair {
     /// submitted, and for the owners whose releases then waited for their growth
     /// ([`Pair::behind_grows`]): an eviction reaches the pool after every release submitted
     /// before it, so a block a request just gave up is evicted rather than refused as still held.
-    behind_stamps: Vec<(Vec<u64>, Vec<OwnerId>, runtime::Request)>,
+    /// Each carries the lane it is written on once ready: a shortage eviction or a target goes to
+    /// [`Lane::Hot`], a maintenance eviction to [`Pair::cold_evicts`].
+    behind_stamps: Vec<(Vec<u64>, Vec<OwnerId>, runtime::Request, Lane)>,
+    /// Maintenance `Evict`s ([`Pair::submit_maintenance_evicts`]) whose stamps and growth ahead
+    /// were settled, waiting for the cross-lane fence before they are held on [`Lane::Cold`]: the
+    /// pool reads the two lanes independently, so the order a single lane gives a hot eviction
+    /// does not hold here. Each waits first until every hot request submitted ahead of it was
+    /// written (its fence is then the next submission number), then until every written request
+    /// that takes entries away (`Release`, `Lend`, `Detach`) numbered below its fence was
+    /// answered: the pool then took those give-ups before it reads the eviction.
+    cold_evicts: Vec<(Option<u64>, runtime::Request)>,
     /// Per owner, its group and its requests from the first that gives up blocks (`Release`,
     /// `Lend`) submitted while a `Grow` of the owner was unanswered, in order (each paired with
     /// whether it requires worker stamping): they wait until no `Grow` of the owner submitted
@@ -254,6 +264,7 @@ impl Pair {
             classes,
             moves: VecDeque::new(),
             behind_stamps: Vec::new(),
+            cold_evicts: Vec::new(),
             behind_grows: HashMap::new(),
             filling: HashMap::new(),
             given_up: Vec::new(),
@@ -469,30 +480,32 @@ impl Pair {
     pub(super) fn evicting(&self) -> bool {
         let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
         self.held_iter().any(evict)
+            || !self.cold_evicts.is_empty()
             || self
                 .behind_stamps
                 .iter()
-                .any(|(_, _, request)| evict(request))
+                .any(|(_, _, request, _)| evict(request))
             || self
                 .outstanding
                 .values()
                 .any(|(_, request, _, _)| evict(request))
     }
 
-    /// Whether any unsent `Request::Evict` is still held locally (in either lane's held queue or
-    /// waiting behind pending stamps).
+    /// Whether any unsent `Request::Evict` is still held locally (in either lane's held queue,
+    /// waiting behind pending stamps, or waiting for the cold lane's fence).
     pub(super) fn has_held_evicts(&self) -> bool {
         let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
         self.held_iter().any(evict)
+            || !self.cold_evicts.is_empty()
             || self
                 .behind_stamps
                 .iter()
-                .any(|(_, _, request)| evict(request))
+                .any(|(_, _, request, _)| evict(request))
     }
 
     /// Removes keys matching `cancel` from unsent `Request::Evict` records still held locally in
-    /// either lane's held queue or behind pending stamps, dropping records whose key list becomes
-    /// empty.
+    /// either lane's held queue, behind pending stamps, or behind the cold lane's fence, dropping
+    /// records whose key list becomes empty.
     ///
     /// Called when a catalogue listing or commit re-learns live keys so a stale unsent `Evict`
     /// queued before the listing cannot destroy a block `Serving` now considers live.
@@ -507,7 +520,15 @@ impl Pair {
                 }
             });
         }
-        self.behind_stamps.retain_mut(|(_, _, request)| {
+        self.behind_stamps.retain_mut(|(_, _, request, _)| {
+            if let runtime::Request::Evict { keys } = request {
+                keys.retain(|key| !cancel(key));
+                !keys.is_empty()
+            } else {
+                true
+            }
+        });
+        self.cold_evicts.retain_mut(|(_, request)| {
             if let runtime::Request::Evict { keys } = request {
                 keys.retain(|key| !cancel(key));
                 !keys.is_empty()
@@ -639,7 +660,8 @@ impl Pair {
         {
             let waits = self.stamping.keys().copied().collect();
             let growing = self.behind_grows.keys().copied().collect();
-            self.behind_stamps.push((waits, growing, request));
+            self.behind_stamps
+                .push((waits, growing, request, Lane::Hot));
             return;
         }
         self.enqueue(request, owner.zip(group), true);
@@ -663,9 +685,10 @@ impl Pair {
     /// post-shrink catalogue reconciliation `relist_shrunk`) onto [`Lane::Cold`].
     ///
     /// Online requests and every request on a waiting causal chain (`Lease`, `SetTarget`,
-    /// continuation/prefix-seed `List`, shortage/reclaim `Evict`) use [`Self::submit`] on
-    /// [`Lane::Hot`], so causal ordering holds naturally within one lane without cross-lane
-    /// backpressure coupling (`HANDOFF.md:494-505`).
+    /// continuation/prefix-seed `List`, shortage `Evict`) use [`Self::submit`] on [`Lane::Hot`],
+    /// so causal ordering holds naturally within one lane without cross-lane backpressure
+    /// coupling. A maintenance `Evict`, which must still follow the releases ahead of it, uses
+    /// [`Self::submit_maintenance_evicts`].
     pub(super) fn submit_cold(&mut self, request: runtime::Request) {
         debug_assert!(matches!(
             request,
@@ -683,10 +706,90 @@ impl Pair {
         (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1)
     }
 
+    /// Maximum keys per maintenance `Request::Evict`: [`Pair::max_evict_keys`], further bounded so
+    /// its `Completion::Evicted` takes at most a quarter of the cold completion ring it travels on.
+    fn max_cold_evict_keys(&self) -> usize {
+        let bound = self.ring_on(Lane::Cold) / 4;
+        let overhead =
+            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
+        let cold = (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1);
+        cold.min(self.max_evict_keys())
+    }
+
+    /// Submits `keys` of blocks the scheduler gave up as maintenance (an eviction no online
+    /// request waits for, such as the switch's offload of unheld tail blocks) for eviction on
+    /// [`Lane::Cold`], in batches of at most [`Pair::max_cold_evict_keys`] keys.
+    ///
+    /// The pool advances a cold eviction in bounded slices between online requests, whereas a hot
+    /// eviction is one indivisible transition that every later request of this queue pair waits
+    /// behind; a large maintenance batch on the hot lane therefore held the next step's `Grow`
+    /// for the whole batch. Causal order is kept explicitly: each batch first waits behind the
+    /// stamps and growth of the releases submitted before it, exactly as a hot eviction does, and
+    /// then behind the cold lane's fence ([`Pair::cold_evicts`], applied in [`Pair::post`]).
+    pub(super) fn submit_maintenance_evicts(&mut self, keys: Vec<storage::Key>) {
+        if keys.is_empty() {
+            return;
+        }
+        let max_keys = self.max_cold_evict_keys();
+        let mut iter = keys.into_iter();
+        loop {
+            let chunk: Vec<storage::Key> = iter.by_ref().take(max_keys).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let request = runtime::Request::Evict { keys: chunk };
+            if !self.stamping.is_empty()
+                || !self.behind_grows.is_empty()
+                || !self.behind_stamps.is_empty()
+            {
+                let waits = self.stamping.keys().copied().collect();
+                let growing = self.behind_grows.keys().copied().collect();
+                self.behind_stamps
+                    .push((waits, growing, request, Lane::Cold));
+            } else {
+                self.cold_evicts.push((None, request));
+            }
+        }
+    }
+
+    /// Moves the maintenance evictions whose fence passed onto [`Lane::Cold`]'s held queue, in
+    /// order. Runs right after [`Lane::Hot`] was written, so an eviction whose fence is still
+    /// unset takes the next submission number as its fence exactly when no request that takes
+    /// entries away is still held for the hot lane (each held one was submitted before it, and
+    /// is written under a number below the fence).
+    fn fence_cold_evicts(&mut self) {
+        if self.cold_evicts.is_empty() {
+            return;
+        }
+        let gives_up_held = self.held[lane_index(Lane::Hot)]
+            .iter()
+            .any(|request| taken_away(request).is_some());
+        let fence = self.next_submission;
+        let earliest_unanswered = self
+            .outstanding
+            .iter()
+            .filter(|(_, (_, request, _, _))| taken_away(request).is_some())
+            .map(|(&number, _)| number)
+            .min();
+        let mut passed = true;
+        for (set, request) in std::mem::take(&mut self.cold_evicts) {
+            let set = set.or((!gives_up_held).then_some(fence));
+            // Evictions keep their order: once one waits, those behind it wait too.
+            passed = passed
+                && set.is_some_and(|set| earliest_unanswered.is_none_or(|number| number >= set));
+            if passed {
+                self.held[lane_index(Lane::Cold)].push(request);
+            } else {
+                self.cold_evicts.push((set, request));
+            }
+        }
+    }
+
     /// Submits `keys` for eviction in as few `Request::Evict` batches as the hot ring allows
     /// (each response at most a quarter of the hot ring, matching [`Pair::submit_grows`]).
-    /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`] on [`Lane::Hot`] so
-    /// shortage/reclaim evictions are never starved behind background maintenance.
+    /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`] on [`Lane::Hot`]:
+    /// a shortage eviction frees the pages a waiting `Grow` is retried on, so it is written in
+    /// order with that `Grow` rather than behind background maintenance.
     pub(super) fn submit_evicts(&mut self, keys: Vec<storage::Key>) {
         if keys.is_empty() {
             return;
@@ -888,7 +991,7 @@ impl Pair {
             .filter(|(_, waiting)| waiting.owner == Some(owner))
             .map(|(key, _)| *key)
             .collect();
-        for (waits, growing, _) in &mut self.behind_stamps {
+        for (waits, growing, ..) in &mut self.behind_stamps {
             if growing.contains(&owner) {
                 growing.retain(|of| *of != owner);
                 waits.extend(stamping.iter().copied());
@@ -1078,7 +1181,7 @@ impl Pair {
         if added.is_empty() && growing_owner.is_none() {
             return;
         }
-        for (waits, growing, _) in &mut self.behind_stamps {
+        for (waits, growing, ..) in &mut self.behind_stamps {
             if waits.contains(&finished) {
                 waits.retain(|&key| key != finished);
                 waits.extend(added.iter().copied());
@@ -1110,21 +1213,25 @@ impl Pair {
         let stamping = &self.stamping;
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_stamps)
             .into_iter()
-            .partition(|(waits, growing, _)| {
+            .partition(|(waits, growing, ..)| {
                 growing.is_empty() && waits.iter().all(|key| !stamping.contains_key(key))
             });
         self.behind_stamps = waiting;
-        for (.., request) in ready {
-            self.push_held(request);
+        for (.., request, lane) in ready {
+            match lane {
+                Lane::Hot => self.push_held(request),
+                Lane::Cold => self.cold_evicts.push((None, request)),
+            }
         }
 
         // Always flush `Lane::Hot` before `Lane::Cold` so saturated background maintenance never
-        // head-of-line blocks latency-critical online traffic. Because every request on a waiting
-        // causal chain (`Lease`, `SetTarget`, waiting `List`, shortage/reclaim `Evict`, `Pin`,
-        // `Load`, `Grow`) travels on `Lane::Hot` and background `Lane::Cold` requests pair strictly
-        // by request ID without causal dependencies on `Lane::Hot`, the two lanes flush
-        // independently with zero cross-lane backpressure coupling.
+        // head-of-line blocks latency-critical online traffic. Every request on a waiting causal
+        // chain (`Lease`, `SetTarget`, waiting `List`, shortage `Evict`, `Pin`, `Load`, `Grow`)
+        // travels on `Lane::Hot`. Of the background `Lane::Cold` requests, only a maintenance
+        // `Evict` depends on hot requests (the releases ahead of it); the fence between the two
+        // writes keeps that order without coupling the lanes' room.
         self.post_lane(Lane::Hot)?;
+        self.fence_cold_evicts();
         self.post_lane(Lane::Cold)?;
         Ok(())
     }
@@ -2317,6 +2424,131 @@ mod tests {
             pair.post().unwrap();
         }
         assert_eq!(lengths, vec![cap, cap, 5]);
+    }
+
+    /// The requests written on `lane`, each with its number, in order.
+    fn drain_lane(pool: &mut QueuePair, lane: Lane) -> Vec<(runtime::RequestId, runtime::Request)> {
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while pool.next_request_on(lane, &mut record).unwrap() {
+            out.push(runtime::Request::decode(&record).unwrap());
+        }
+        out
+    }
+
+    /// A maintenance eviction of more keys than one request carries travels on the cold lane,
+    /// split into bounded requests, and a `Grow` submitted after it is written on the hot lane
+    /// at once: the step's growth never waits behind the eviction on the lane the pool serves
+    /// first.
+    #[test]
+    fn maintenance_evictions_travel_on_the_cold_lane_and_never_hold_a_later_grow() {
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owner = OwnerId(3);
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.post().unwrap();
+        assert_eq!(drain_lane(&mut pool, Lane::Hot).len(), 1);
+
+        let cap = pair.max_cold_evict_keys();
+        let total = cap * 2 + 5;
+        let keys: Vec<storage::Key> = (0..total)
+            .map(|index| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                storage::Key(bytes)
+            })
+            .collect();
+        pair.submit_maintenance_evicts(keys.clone());
+        pair.submit_grows(group, 1, vec![(owner, vec![(0, 16)])]);
+        pair.post().unwrap();
+
+        let hot = drain_lane(&mut pool, Lane::Hot);
+        assert!(
+            matches!(hot.as_slice(), [(_, runtime::Request::Grow { .. })]),
+            "only the Grow is written on the hot lane: {hot:?}"
+        );
+        let mut evicted = Vec::new();
+        let mut lengths = Vec::new();
+        for (_, request) in drain_lane(&mut pool, Lane::Cold) {
+            match request {
+                runtime::Request::Evict { keys } => {
+                    lengths.push(keys.len());
+                    evicted.extend(keys);
+                }
+                other => panic!("expected Request::Evict on the cold lane, got {other:?}"),
+            }
+        }
+        assert_eq!(lengths, vec![cap, cap, 5]);
+        assert_eq!(evicted, keys, "the cold lane carries every key, in order");
+    }
+
+    /// A maintenance eviction submitted after a `Release` reaches the pool only once the pool
+    /// answered that `Release`: the pool reads the two lanes independently, so being written
+    /// after it is not enough for a block the `Release` gave up to be evicted rather than refused
+    /// as still held.
+    #[test]
+    fn maintenance_eviction_is_written_after_the_release_ahead_of_it_was_answered() {
+        let (mut pair, mut pool) = test_pair();
+        let owner = OwnerId(7);
+        let group = GroupId(0);
+        let key = storage::Key([9u8; 32]);
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.post().unwrap();
+        let attach = drain_lane(&mut pool, Lane::Hot);
+
+        let release = runtime::Request::Release {
+            owner,
+            class: 0,
+            at: 0,
+            count: 1,
+            after: Vec::new(),
+        };
+        pair.submit(release.clone());
+        pair.submit_maintenance_evicts(vec![key]);
+        pair.post().unwrap();
+        assert!(
+            drain_lane(&mut pool, Lane::Cold).is_empty(),
+            "the eviction waits while the Release is being stamped"
+        );
+
+        // The Release's stamp returns: the Release is written, the eviction still waits for the
+        // pool's answer to it.
+        let mut stamped = release;
+        if let Some(after) = stamps_of(&mut stamped) {
+            after.push((group, 1));
+        }
+        pair.stamped(vec![stamped]);
+        pair.post().unwrap();
+        let hot = drain_lane(&mut pool, Lane::Hot);
+        let release_id = match hot.as_slice() {
+            [(id, runtime::Request::Release { .. })] => *id,
+            other => panic!("expected the Release on the hot lane, got {other:?}"),
+        };
+        assert!(
+            drain_lane(&mut pool, Lane::Cold).is_empty(),
+            "the eviction waits until the pool answered the Release"
+        );
+
+        struct NoopExecutor;
+        impl Executor for NoopExecutor {
+            fn submit(&self, _: crate::batch::ScheduleOutput) {}
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
+            fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
+        }
+        let mut record = Vec::new();
+        Completion::Attached { slot: 0 }.encode(attach[0].0, &mut record);
+        assert!(pool.complete_on(Lane::Hot, &record).unwrap());
+        record.clear();
+        Completion::Done.encode(release_id, &mut record);
+        assert!(pool.complete_on(Lane::Hot, &record).unwrap());
+        while pair.next_completion(&NoopExecutor).unwrap().is_some() {}
+        pair.post().unwrap();
+
+        let cold = drain_lane(&mut pool, Lane::Cold);
+        assert!(
+            matches!(cold.as_slice(), [(_, runtime::Request::Evict { keys })] if keys == &vec![key]),
+            "the eviction is written on the cold lane once the Release was answered: {cold:?}"
+        );
     }
 
     /// Dual-lane v4 isolation: saturating the cold lane with background `List`/`Evict` requests
