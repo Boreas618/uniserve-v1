@@ -69,11 +69,12 @@ pub(super) struct ArenaState {
     pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     pub(super) bounds: Vec<Bound>,
-    /// The byte offset of each arena below which a release plan of the leaving epoch keeps its
-    /// objects (`Message::Fence`): the allocator places no page at or past it, and no admission
-    /// maps a cached block there, so no object of the plan gains a holder. A bound of the arena
-    /// never lifts it; the end of the update does (`Message::Unfence`).
-    pub(super) fences: HashMap<u32, u64>,
+    /// Byte intervals `[start, end)` per arena where a release plan of the leaving epoch keeps its
+    /// objects (`Message::Fence`): the allocator places no page overlapping any fenced interval,
+    /// and no admission maps a cached block there, so no object of the plan gains a holder. A
+    /// bound of the arena never lifts it; relocation or the end of the update does
+    /// (`Message::Relocate`, `Message::Unfence`).
+    pub(super) fences: HashMap<u32, Vec<(u64, u64)>>,
     /// The bytes of each arena's demand the engine head has not answered yet (`Output::Demand`),
     /// by number: an arena has one at a time, and what it lacks is judged again once it is
     /// answered (`Message::Answered`).

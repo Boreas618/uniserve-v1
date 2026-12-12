@@ -58,6 +58,7 @@ mod tests {
             bytes: 4 << 20,
             pages: vec![(4096, 256)],
             granularity: 2 << 20,
+            fenced: Vec::new(),
         });
         base.hold(Page {
             arena: 0,
@@ -85,6 +86,7 @@ mod tests {
             bytes: 8 << 20,
             pages: vec![(4096, 256)],
             granularity: 2 << 20,
+            fenced: Vec::new(),
         });
         base.run(|| table.begin([0]));
         let resized = table.get(0).unwrap();

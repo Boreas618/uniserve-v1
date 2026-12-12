@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use hlse::allocator::slab::Slabs;
+use crossbeam_channel::Sender;
+use hlse::allocator::slab::{Slabs, normalize_fenced, overlaps_fenced};
 use hlse::allocator::{Arena, Demand, Fit, Location, Medium, Move, Page, Room, Vacancy};
 use hlse::objects::Scheduler;
 use hlse::request::Request as View;
@@ -370,11 +371,32 @@ enum Backend {
     Custom(Box<CustomWasm>),
 }
 
+/// Active page-relocation state for one arena after phase 1 of `DualPoolInput::Relocate`.
+///
+/// Tracks every move of a page from a relocating slot above `new_bytes` to its alias hole below
+/// `new_bytes`: proposed all at once (unbatched) on the next `migrate` upcall, re-proposed if
+/// the buffer pool refuses or drops any move, and signalling `drained` as soon as the allocator
+/// holds no page ending past `new_bytes`.
+struct PendingRelocation {
+    new_bytes: u64,
+    windows: Vec<(u64, u64, u64)>,
+    queued: Vec<(runtime::Page, runtime::Page)>,
+    in_flight_by_dst: BTreeMap<u64, (runtime::Page, runtime::Page)>,
+    in_flight_by_src: BTreeMap<u64, u64>,
+    drained: Option<Sender<()>>,
+}
+
 /// One ledger's allocator instance and its arena quota/fixity/owner bookkeeping.
 struct LedgerAllocator {
     backend: Backend,
     arenas: Vec<Arena>,
     bounds: BTreeMap<u32, u64>,
+    /// Active byte-range hole fences `[start, end)` per arena (normalized, non-overlapping).
+    fences: BTreeMap<u32, Vec<(u64, u64)>>,
+    /// Active page relocations per arena awaiting repoint completion past `new_bytes`.
+    relocations: BTreeMap<u32, PendingRelocation>,
+    /// Post-relocation allocation ceiling held until phase 3 `Resize` shrinks the pool arena.
+    relocation_limits: BTreeMap<u32, u64>,
     mapped: BTreeMap<u32, u64>,
     owners: OwnerLedger,
     checkpoint_interval: u32,
@@ -519,6 +541,42 @@ impl Allocator {
     pub(super) fn bound(&mut self, arena: u32, bytes: Option<u64>) {
         let idx = self.instance_of(arena);
         self.instances[idx].bound(arena, bytes);
+    }
+
+    pub(super) fn set_fences(&mut self, arena: u32, ranges: Vec<(u64, u64)>) {
+        let idx = self.instance_of(arena);
+        self.instances[idx].set_fences(arena, ranges);
+    }
+
+    pub(super) fn relocate(
+        &mut self,
+        arena: u32,
+        new_bytes: u64,
+        windows: Vec<(u64, u64, u64)>,
+        drained: Sender<()>,
+    ) -> Result<bool, Fault> {
+        let idx = self.instance_of(arena);
+        self.instances[idx].relocate(arena, new_bytes, windows, drained)
+    }
+
+    pub(super) fn is_alias_move(&self, page: &runtime::Page, to: &runtime::Location) -> bool {
+        let runtime::Location::Page(dst) = to else {
+            return false;
+        };
+        if dst.arena != page.arena {
+            return false;
+        }
+        self.instances[self.instance_of(page.arena)].is_alias_move(page, dst)
+    }
+
+    pub(super) fn is_fixed(&self, arena: u32, offset: u64) -> bool {
+        self.instances[self.instance_of(arena)]
+            .fixed
+            .contains_key(&(arena, offset))
+    }
+
+    pub(super) fn has_queued_relocations(&self, arena: u32) -> bool {
+        self.instances[self.instance_of(arena)].has_queued_relocations(arena)
     }
 
     pub(super) fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
@@ -990,6 +1048,9 @@ impl LedgerAllocator {
             backend,
             arenas,
             bounds: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            relocations: BTreeMap::new(),
+            relocation_limits: BTreeMap::new(),
             mapped: BTreeMap::new(),
             owners: OwnerLedger::default(),
             checkpoint_interval,
@@ -1011,6 +1072,9 @@ impl LedgerAllocator {
             .map_or(0, |known| known.bytes);
         if let Some(&bound) = self.bounds.get(&arena) {
             cap = cap.min(bound);
+        }
+        if let Some(&limit) = self.relocation_limits.get(&arena) {
+            cap = cap.min(limit);
         }
         if let Some(&mapped) = self.mapped.get(&arena) {
             cap = cap.min(mapped);
@@ -1035,6 +1099,9 @@ impl LedgerAllocator {
         if let Some(known) = self.arenas.iter_mut().find(|known| known.index == arena) {
             known.bytes = bytes;
         }
+        if !self.relocations.contains_key(&arena) {
+            self.relocation_limits.remove(&arena);
+        }
         self.sync_arena_quota(arena);
     }
 
@@ -1048,6 +1115,177 @@ impl LedgerAllocator {
             }
         }
         self.sync_arena_quota(arena);
+    }
+
+    fn set_fences(&mut self, arena: u32, ranges: Vec<(u64, u64)>) {
+        let normalized = normalize_fenced(&ranges);
+        if normalized.is_empty() {
+            self.fences.remove(&arena);
+        } else {
+            self.fences.insert(arena, normalized.clone());
+        }
+        if let Some(known) = self.arenas.iter_mut().find(|known| known.index == arena) {
+            known.fenced = normalized.clone();
+        }
+        match &mut self.backend {
+            Backend::Native(slabs) => slabs.set_arena_fenced(arena, normalized),
+            Backend::Custom(wasm) => {
+                let mut places = lock(&wasm.host.0);
+                if let Some(known) = places.arenas.iter_mut().find(|known| known.index == arena) {
+                    known.fenced = normalized;
+                }
+            }
+        }
+    }
+
+    fn count_pages_past(&self, arena: u32, bound: u64) -> usize {
+        match &self.backend {
+            Backend::Native(slabs) => slabs.count_pages_past(arena, bound),
+            Backend::Custom(wasm) => lock(&wasm.host.0)
+                .held
+                .range((arena, 0)..=(arena, u64::MAX))
+                .filter(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
+                .count(),
+        }
+    }
+
+    fn holds_page(&self, page: runtime::Page) -> bool {
+        match &self.backend {
+            Backend::Native(slabs) => slabs.holds_page(page),
+            Backend::Custom(wasm) => {
+                lock(&wasm.host.0).held.get(&(page.arena, page.offset)) == Some(&page.bytes)
+            }
+        }
+    }
+
+    fn relocate(
+        &mut self,
+        arena: u32,
+        new_bytes: u64,
+        windows: Vec<(u64, u64, u64)>,
+        drained: Sender<()>,
+    ) -> Result<bool, Fault> {
+        self.set_fences(arena, Vec::new());
+        self.relocation_limits.insert(arena, new_bytes);
+        self.sync_arena_quota(arena);
+        let queued: Vec<(runtime::Page, runtime::Page)> = match &mut self.backend {
+            Backend::Native(slabs) => slabs
+                .relocate_native(arena, new_bytes, &windows)
+                .into_iter()
+                .filter_map(|mv| match mv.to {
+                    Location::Page(dst) => Some((mv.page, dst)),
+                    Location::Tier(_) => None,
+                })
+                .collect(),
+            Backend::Custom(wasm) => {
+                let mut pairs = Vec::new();
+                {
+                    let mut places = lock(&wasm.host.0);
+                    let candidates: Vec<(u64, u64)> = places
+                        .held
+                        .range((arena, 0)..=(arena, u64::MAX))
+                        .map(|(&(_, offset), &bytes)| (offset, bytes))
+                        .collect();
+                    for (offset, bytes) in candidates {
+                        if self.fixed.contains_key(&(arena, offset)) {
+                            continue;
+                        }
+                        let end = offset.saturating_add(bytes);
+                        if let Some(&(_, _, shift)) = windows
+                            .iter()
+                            .find(|&&(s, e, sh)| offset >= s && end <= e && offset >= sh)
+                        {
+                            let src = runtime::Page {
+                                arena,
+                                offset,
+                                bytes,
+                            };
+                            let dst = runtime::Page {
+                                arena,
+                                offset: offset - shift,
+                                bytes,
+                            };
+                            places.held.insert((arena, dst.offset), bytes);
+                            pairs.push((src, dst));
+                        }
+                    }
+                }
+                if !pairs.is_empty() && wasm.called {
+                    wasm.reset_uncalled()?;
+                }
+                pairs
+            }
+        };
+
+        if self.count_pages_past(arena, new_bytes) == 0 {
+            let _ = drained.send(());
+            return Ok(false);
+        }
+
+        let has_moves = !queued.is_empty();
+        self.relocations.insert(
+            arena,
+            PendingRelocation {
+                new_bytes,
+                windows,
+                queued,
+                in_flight_by_dst: BTreeMap::new(),
+                in_flight_by_src: BTreeMap::new(),
+                drained: Some(drained),
+            },
+        );
+        Ok(has_moves)
+    }
+
+    fn is_alias_move(&self, page: &runtime::Page, dst: &runtime::Page) -> bool {
+        let Some(reloc) = self.relocations.get(&page.arena) else {
+            return false;
+        };
+        let end = page.offset.saturating_add(page.bytes);
+        reloc.windows.iter().any(|&(s, e, shift)| {
+            page.offset >= s && end <= e && dst.offset.saturating_add(shift) == page.offset
+        })
+    }
+
+    fn has_queued_relocations(&self, arena: u32) -> bool {
+        self.relocations
+            .get(&arena)
+            .is_some_and(|reloc| !reloc.queued.is_empty())
+    }
+
+    fn requeue_relocation_move(&mut self, src: runtime::Page, dst: runtime::Page) -> bool {
+        if !self.holds_page(src) {
+            return false;
+        }
+        match &mut self.backend {
+            Backend::Native(slabs) => slabs.requeue_relocation_native(src, dst),
+            Backend::Custom(wasm) => {
+                lock(&wasm.host.0)
+                    .held
+                    .insert((dst.arena, dst.offset), dst.bytes);
+                true
+            }
+        }
+    }
+
+    fn check_relocations_drained(&mut self) {
+        if self.relocations.is_empty() {
+            return;
+        }
+        let finished: Vec<u32> = self
+            .relocations
+            .iter()
+            .filter_map(|(&arena, reloc)| {
+                (self.count_pages_past(arena, reloc.new_bytes) == 0).then_some(arena)
+            })
+            .collect();
+        for arena in finished {
+            if let Some(mut reloc) = self.relocations.remove(&arena)
+                && let Some(drained) = reloc.drained.take()
+            {
+                let _ = drained.send(());
+            }
+        }
     }
 
     fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
@@ -1316,7 +1554,13 @@ impl LedgerAllocator {
     }
 
     fn migrates_nothing(&self) -> bool {
-        self.uses_builtin() && !self.compacting && !self.has_tail_past_bound()
+        self.uses_builtin()
+            && !self.compacting
+            && !self.has_tail_past_bound()
+            && self
+                .relocations
+                .values()
+                .all(|reloc| reloc.queued.is_empty())
     }
 
     fn apply_upcall_preamble(
@@ -1371,6 +1615,7 @@ impl LedgerAllocator {
                     }
                 }
             }
+            self.check_relocations_drained();
         }
         Ok(answers)
     }
@@ -1418,32 +1663,54 @@ impl LedgerAllocator {
             self.compacting = false;
         }
 
-        let answer = match &mut self.backend {
-            Backend::Native(slabs) => {
-                if migrate {
-                    let moves = slabs
-                        .migrate_native(&asked, self.copy_budget, &self.mapped)
-                        .into_iter()
-                        .map(|moved| self.move_of(moved))
-                        .collect::<Result<Vec<_>, Fault>>()?;
-                    Asked::Moves(moves)
-                } else {
-                    let offsets =
-                        slabs.allocate_native(&asked, |req_id| pending(RequestId(req_id.0)));
-                    Asked::Offsets(offsets)
+        let mut relocation_moves: Vec<(runtime::Page, runtime::Location)> = Vec::new();
+        if migrate {
+            for reloc in self.relocations.values_mut() {
+                for (src, dst) in std::mem::take(&mut reloc.queued) {
+                    reloc.in_flight_by_dst.insert(dst.offset, (src, dst));
+                    reloc.in_flight_by_src.insert(src.offset, dst.offset);
+                    relocation_moves.push((src, runtime::Location::Page(dst)));
                 }
             }
-            Backend::Custom(_) => {
-                let method = if migrate { "migrate" } else { "allocate" };
-                let items = asked.len();
-                match self.ask_custom(&asked, migrate) {
-                    Ok(answer) => answer,
-                    Err(fault) => {
-                        tracing::error!(%fault, method, items, "the deployment's custom allocator faulted");
-                        return Err(fault);
+        }
+
+        let answer = if migrate && !relocation_moves.is_empty() && asked.is_empty() {
+            Asked::Moves(relocation_moves)
+        } else {
+            let mut answer = match &mut self.backend {
+                Backend::Native(slabs) => {
+                    if migrate {
+                        let moves = slabs
+                            .migrate_native(&asked, self.copy_budget, &self.mapped)
+                            .into_iter()
+                            .map(|moved| self.move_of(moved))
+                            .collect::<Result<Vec<_>, Fault>>()?;
+                        Asked::Moves(moves)
+                    } else {
+                        let offsets =
+                            slabs.allocate_native(&asked, |req_id| pending(RequestId(req_id.0)));
+                        Asked::Offsets(offsets)
                     }
                 }
+                Backend::Custom(_) => {
+                    let method = if migrate { "migrate" } else { "allocate" };
+                    let items = asked.len();
+                    match self.ask_custom(&asked, migrate) {
+                        Ok(answer) => answer,
+                        Err(fault) => {
+                            tracing::error!(%fault, method, items, "the deployment's custom allocator faulted");
+                            return Err(fault);
+                        }
+                    }
+                }
+            };
+            if !relocation_moves.is_empty()
+                && let Asked::Moves(moves) = &mut answer
+            {
+                relocation_moves.extend(std::mem::take(moves));
+                *moves = relocation_moves;
             }
+            answer
         };
 
         let (offsets, moves) = match answer {
@@ -1519,7 +1786,7 @@ impl LedgerAllocator {
             self.owners.remove(page.arena, page.offset);
             self.fixed.remove(&(page.arena, page.offset));
         }
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::Native(slabs) => {
                 slabs.deallocate_native(pages);
                 Ok(Vec::new())
@@ -1532,11 +1799,56 @@ impl LedgerAllocator {
                     }
                 }
                 if !wasm.called {
-                    return Ok(Vec::new());
+                    Ok(Vec::new())
+                } else {
+                    self.deallocate_custom(pages.to_vec())
                 }
-                self.deallocate_custom(pages.to_vec())
             }
+        }?;
+
+        if !self.relocations.is_empty() {
+            let mut drop_pre_adopted: Vec<runtime::Page> = Vec::new();
+            let mut retry_pairs: Vec<(runtime::Page, runtime::Page)> = Vec::new();
+            for page in pages {
+                let Some(reloc) = self.relocations.get_mut(&page.arena) else {
+                    continue;
+                };
+                if let Some(pos) = reloc
+                    .queued
+                    .iter()
+                    .position(|(src, _)| src.offset == page.offset)
+                {
+                    let (_, dst) = reloc.queued.swap_remove(pos);
+                    drop_pre_adopted.push(dst);
+                } else if let Some(dst_offset) = reloc.in_flight_by_src.remove(&page.offset) {
+                    reloc.in_flight_by_dst.remove(&dst_offset);
+                } else if let Some((src, dst)) = reloc.in_flight_by_dst.remove(&page.offset) {
+                    reloc.in_flight_by_src.remove(&src.offset);
+                    retry_pairs.push((src, dst));
+                }
+            }
+            if !drop_pre_adopted.is_empty() {
+                match &mut self.backend {
+                    Backend::Native(slabs) => slabs.deallocate_native(&drop_pre_adopted),
+                    Backend::Custom(wasm) => {
+                        let mut places = lock(&wasm.host.0);
+                        for dst in &drop_pre_adopted {
+                            places.held.remove(&(dst.arena, dst.offset));
+                        }
+                    }
+                }
+            }
+            for (src, dst) in retry_pairs {
+                if self.requeue_relocation_move(src, dst)
+                    && let Some(reloc) = self.relocations.get_mut(&src.arena)
+                {
+                    reloc.queued.push((src, dst));
+                }
+            }
+            self.check_relocations_drained();
         }
+
+        Ok(result)
     }
 
     fn fixed(
@@ -1632,13 +1944,33 @@ impl LedgerAllocator {
             pages = pages.len(),
             "the pool started none of these moves: their destinations are free again"
         );
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::Native(slabs) => {
                 slabs.deallocate_native(&pages);
                 Ok(Vec::new())
             }
-            Backend::Custom(_) => self.deallocate_custom(pages),
+            Backend::Custom(_) => self.deallocate_custom(pages.clone()),
+        }?;
+        if !self.relocations.is_empty() {
+            let mut retry_pairs = Vec::new();
+            for page in &pages {
+                if let Some(reloc) = self.relocations.get_mut(&page.arena)
+                    && let Some((src, dst)) = reloc.in_flight_by_dst.remove(&page.offset)
+                {
+                    reloc.in_flight_by_src.remove(&src.offset);
+                    retry_pairs.push((src, dst));
+                }
+            }
+            for (src, dst) in retry_pairs {
+                if self.requeue_relocation_move(src, dst)
+                    && let Some(reloc) = self.relocations.get_mut(&src.arena)
+                {
+                    reloc.queued.push((src, dst));
+                }
+            }
+            self.check_relocations_drained();
         }
+        Ok(result)
     }
 
     fn deallocate_custom(&mut self, pages: Vec<Page>) -> Result<Vec<runtime::Request>, Fault> {
@@ -1716,6 +2048,7 @@ impl LedgerAllocator {
                 let known = self.arenas.iter().find(|known| known.index == index)?;
                 Some(Arena {
                     bytes,
+                    fenced: Vec::new(),
                     ..known.clone()
                 })
             })
@@ -1817,6 +2150,19 @@ impl LedgerAllocator {
                 .into_iter()
                 .map(|moved| self.move_of(moved))
                 .collect::<Result<Vec<_>, Fault>>()?;
+            for (page, to) in &moves {
+                if let runtime::Location::Page(dst) = to
+                    && let Some(fences) = self.fences.get(&dst.arena)
+                    && overlaps_fenced(dst.offset, page.bytes, fences)
+                {
+                    return Err(Fault::Illegal(format!(
+                        "the allocator moved a page to {}..{} inside a fenced range of arena {}",
+                        dst.offset,
+                        dst.offset.saturating_add(page.bytes),
+                        dst.arena
+                    )));
+                }
+            }
             return Ok(Asked::Moves(moves));
         }
         let offsets: Vec<Option<u64>> = wasm.call(
@@ -1831,6 +2177,19 @@ impl LedgerAllocator {
                 offsets.len(),
                 demands.len()
             )));
+        }
+        for (demand, offset) in demands.iter().zip(&offsets) {
+            if let Some(offset) = *offset
+                && let Some(fences) = self.fences.get(&demand.arena)
+                && overlaps_fenced(offset, demand.bytes, fences)
+            {
+                return Err(Fault::Illegal(format!(
+                    "the allocator placed a page at {}..{} inside a fenced range of arena {}",
+                    offset,
+                    offset.saturating_add(demand.bytes),
+                    demand.arena
+                )));
+            }
         }
         Ok(Asked::Offsets(offsets))
     }
@@ -1895,6 +2254,7 @@ pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Ar
                 bytes: u64::from(units).saturating_mul(region.part_bytes),
                 pages: arena_pages(layout, position),
                 granularity: region.part_bytes,
+                fenced: Vec::new(),
             })
         })
         .collect()
@@ -1950,6 +2310,7 @@ mod tests {
             bytes,
             pages: Vec::new(),
             granularity: 2 * MIB,
+            fenced: Vec::new(),
         };
 
         Allocator::new(
@@ -2400,6 +2761,7 @@ mod tests {
             bytes,
             pages: Vec::new(),
             granularity: 2 * MIB,
+            fenced: Vec::new(),
         };
 
         Allocator::new(
@@ -2498,6 +2860,7 @@ mod tests {
             bytes: 4 * PAGE,
             pages: Vec::new(),
             granularity: 2 * MIB,
+            fenced: Vec::new(),
         };
         let mut deployed = Allocator::new(
             Some(module),
@@ -2683,6 +3046,7 @@ mod tests {
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
             granularity: PAGE,
+            fenced: Vec::new(),
         };
         let rw_arena = Arena {
             index: RW,
@@ -2690,6 +3054,7 @@ mod tests {
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
             granularity: PAGE,
+            fenced: Vec::new(),
         };
         let mut allocator = Allocator::new_partitioned(
             None,
@@ -2770,6 +3135,7 @@ mod tests {
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
             granularity: PAGE,
+            fenced: Vec::new(),
         };
         let mut allocator = Allocator::new(
             None,
@@ -2864,6 +3230,7 @@ mod tests {
             bytes: 32 * MIB,
             pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
             granularity: 2 * MIB,
+            fenced: Vec::new(),
         };
         let mut allocator = Allocator::new(
             None,
@@ -2945,6 +3312,7 @@ mod tests {
                 bytes: 32 * MIB,
                 pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
                 granularity: 2 * MIB,
+                fenced: Vec::new(),
             },
             Arena {
                 index: RO,
@@ -2952,6 +3320,7 @@ mod tests {
                 bytes: 64 * MIB,
                 pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
                 granularity: 2 * MIB,
+                fenced: Vec::new(),
             },
         ];
         let mut allocator = Allocator::new(
@@ -3242,5 +3611,162 @@ mod tests {
         .expect("alloc2 opens");
         alloc2.restore_state(&saved);
         assert_eq!(alloc2.save_state(), updated);
+    }
+
+    /// A custom WebAssembly allocator returning an offset that overlaps any active hole fence
+    /// fails immediately with `Fault::Illegal` via the existing illegal-answer rule (no fallback).
+    #[test]
+    fn custom_wasm_allocator_violating_hole_fence_faults_as_illegal() {
+        const SLAB: u64 = 2 * MIB;
+        let placed_reply = hlse::interface::output(&vec![Some(2 * SLAB)]).unwrap();
+        let placed_len = placed_reply.len();
+        let placed_hex: String = placed_reply.iter().map(|b| format!("\\{b:02x}")).collect();
+        let ok_unit = hlse::interface::output(&()).unwrap();
+        let ok_unit_len = ok_unit.len();
+        let ok_unit_hex: String = ok_unit.iter().map(|b| format!("\\{b:02x}")).collect();
+        let wat = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "Allocator")
+                (data (i32.const 32) "allocator")
+                (data (i32.const 128) "{placed_hex}")
+                (data (i32.const 192) "{ok_unit_hex}")
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 512)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param i32) (param i32) (param $method i32)
+                    (param i32) (param i32) (result i64)
+                    (if (i32.eq (local.get $method) (i32.const {allocate}))
+                        (then
+                            (return (i64.or
+                                (i64.shl (i64.extend_i32_u (i32.const 128)) (i64.const 32))
+                                (i64.extend_i32_u (i32.const {placed_len}))))))
+                    (return (i64.or
+                        (i64.shl (i64.extend_i32_u (i32.const 192)) (i64.const 32))
+                        (i64.extend_i32_u (i32.const {ok_unit_len})))))
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register
+                        (i32.const 0) (i32.const 9)
+                        (i32.const 32) (i32.const 9)
+                        (i32.const 1) (i32.const 0)))
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+            allocate = hlse::abi::allocator::ALLOCATE,
+        );
+        let module = Module::new(&wat::parse_str(&wat).expect("allocator wat parses"))
+            .expect("allocator wasm compiles");
+        let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: 4 * SLAB,
+            pages: vec![(SLAB, SLAB)],
+            granularity: SLAB,
+            fenced: Vec::new(),
+        };
+        let mut allocator = Allocator::new(
+            Some(module),
+            Records::default(),
+            (fuel, 1, 0),
+            vec![arena],
+            vec![Some(0)],
+        )
+        .expect("custom allocator opens");
+        allocator.set_fences(0, vec![(2 * SLAB, 3 * SLAB)]);
+
+        let err = allocator
+            .answer((1, false), Some(0), &[demand(SLAB)], None, |_| None, |_| 0)
+            .expect_err("placing inside a fenced hole must fault as Illegal");
+        assert!(
+            matches!(err, Fault::Illegal(_)),
+            "expected Fault::Illegal, got {err:?}"
+        );
+    }
+
+    /// `Allocator::relocate` proposes all queued alias moves in one `migrate` upcall regardless of
+    /// `copy_budget`, re-proposes unstarted moves after `forget_unstarted`, signals `drained` when
+    /// all source pages past `new_bytes` are freed, and clears its relocation cap on `resized`.
+    #[test]
+    fn relocate_proposes_all_moves_retries_unstarted_drains_and_clears_cap_on_resize() {
+        const SLAB: u64 = 2 * MIB;
+        let mut allocator = built_in(6 * SLAB);
+        allocator.set_copy_budget(MIB);
+        allocator.set_fences(0, vec![(2 * SLAB, 3 * SLAB), (4 * SLAB, 5 * SLAB)]);
+
+        // Fill owned slabs 0, 1, 3, and 5 (2 pages of 1 MiB each per slab = 8 pages).
+        let demands: Vec<runtime::Demand> = (0..8).map(|_| demand(MIB)).collect();
+        let placed = offsets(
+            allocator
+                .answer((1, false), Some(0), &demands, None, |_| None, |_| 0)
+                .expect("allocate across owned slabs"),
+        );
+        assert!(placed.iter().all(Option::is_some));
+        let slab5_offsets: Vec<u64> = placed
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&off| off >= 5 * SLAB)
+            .collect();
+        assert_eq!(slab5_offsets.len(), 2);
+
+        let (drained_tx, drained_rx) = crossbeam_channel::bounded(1);
+        let has_moves = allocator
+            .relocate(
+                0,
+                4 * SLAB,
+                vec![(5 * SLAB, 6 * SLAB, 3 * SLAB)],
+                drained_tx,
+            )
+            .expect("relocate");
+        assert!(has_moves);
+        assert!(!allocator.migrates_nothing(Some(0)));
+        assert!(drained_rx.try_recv().is_err());
+
+        // First migrate upcall proposes BOTH moves in one batch even though `copy_budget == MIB`.
+        let first = moves(
+            allocator
+                .answer((2, true), Some(0), &[], None, |_| None, |_| 0)
+                .expect("first migrate"),
+        );
+        assert_eq!(first.len(), 2);
+        for (src, to) in &first {
+            let runtime::Location::Page(dst) = to else {
+                panic!("expected arena destination");
+            };
+            assert!(allocator.is_alias_move(src, to));
+            assert_eq!(dst.offset + 3 * SLAB, src.offset);
+        }
+
+        // Neither move started (`forget_unstarted` on next upcall): both are re-proposed!
+        let retried = moves(
+            allocator
+                .answer((3, true), Some(0), &[], None, |_| None, |_| 0)
+                .expect("retry migrate after unstarted"),
+        );
+        assert_eq!(retried.len(), 2);
+
+        // Confirm both moves started and free their source pages: `drained` fires!
+        let mut sources = Vec::new();
+        for (src, to) in &retried {
+            allocator.moving(src, to);
+            sources.push(*src);
+        }
+        assert!(drained_rx.try_recv().is_err());
+        assert!(allocator.freed(&sources).expect("freed sources").is_empty());
+        assert_eq!(drained_rx.try_recv(), Ok(()));
+
+        // Phase 3 resize shrinks to `4 * SLAB` and clears the relocation cap; a subsequent grow to
+        // `5 * SLAB` allows placing new pages in slab 4.
+        allocator.resized(0, 4 * SLAB);
+        allocator.resized(0, 5 * SLAB);
+        let after_grow = offsets(
+            allocator
+                .answer((4, false), Some(0), &[demand(MIB)], None, |_| None, |_| 0)
+                .expect("allocate after grow"),
+        );
+        assert_eq!(after_grow, vec![Some(4 * SLAB)]);
     }
 }

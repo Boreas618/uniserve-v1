@@ -258,7 +258,7 @@ pub(crate) fn shrink_for_limits(
             .ok_or_else(|| stopped(scheduler))?;
 
         let mut dual_info = binding.dual_layout(&groups, number)?;
-        if let Some(info) = dual_info
+        if let Some(info) = dual_info.clone()
             && info.peer_borrowed > 0
             && info.seg_units > 0
         {
@@ -293,12 +293,13 @@ pub(crate) fn shrink_for_limits(
                 scheduler,
                 part_bytes,
                 groups: &groups,
-                info,
+                info: info.clone(),
             };
             let options = epoch::PeerReturnOptions {
                 protect_writable: false,
                 restore_writable_headroom: false,
                 allow_partial_park: false,
+                relocate: false,
                 is_cancelled: &|| false,
                 wait: epoch::TailWait::Bound {
                     deadline: Some(peer_deadline),
@@ -354,7 +355,9 @@ pub(crate) fn shrink_for_limits(
             }
         }
 
-        let needs_mapped_bound = dual_info.is_none_or(|info| (first as u32) < info.mapped);
+        let needs_mapped_bound = dual_info
+            .as_ref()
+            .is_none_or(|info| (first as u32) < info.mapped);
         let bounded_mapped = if needs_mapped_bound {
             let bounded = held.unlocked(|| -> Result<Vec<Bounded>> {
                 if demote {
@@ -414,7 +417,9 @@ pub(crate) fn shrink_for_limits(
                 ),
             }
         } else {
-            dual_info.map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)
+            dual_info
+                .as_ref()
+                .map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)
         };
 
         // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments_bounded`

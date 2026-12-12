@@ -10126,12 +10126,11 @@ fn slot_holders_name_the_requests_on_each_mapped_chunk() {
     assert_eq!(vacant, vec![(group, vec![2])]);
 }
 
-/// The writable half of a dual arena gives back the handles it borrows of its read-only half only
-/// by unmapping every slot from its lowest borrowed one (its floor) on, so the release plan names
-/// each request whose page lies past the floor as a holder of that return, and no other. While
-/// the writable half is fenced at the floor, no page of a later request lies past it: it waits
-/// while the units below the floor are taken and lies in the room a request below the floor
-/// leaves when it ends.
+/// The writable half of a dual arena returns the handles it borrows of its read-only half via
+/// page relocation, so the release plan fences only the borrowed slot ranges (hole fence) and
+/// names each request holding a page in a borrowed hole (or a non-relocatable page in a mover
+/// slot). Owned slots above a borrowed hole remain usable for new pages while the hole fence
+/// stands.
 #[test]
 fn a_writable_floor_names_its_holders_and_keeps_new_pages_below() {
     let DualSchedulerFixture {
@@ -10285,23 +10284,38 @@ fn a_writable_floor_names_its_holders_and_keeps_new_pages_below() {
         .request_key(holder)
         .expect("every admitted request has a key");
 
-    // The request whose page lies past the floor holds the return; the other does not.
+    // The request whose page lies in the borrowed hole `[floor, floor + PAGE)` blocks relocation;
+    // the request below does not.
+    let borrowed = vec![(floor, floor + PAGE)];
     let (reply, replies) = crossbeam_channel::bounded(1);
-    sched.apply(Message::Holders(region, vec![floor], Arc::from([]), reply));
+    sched.apply(Message::RelocateHolders {
+        region,
+        borrowed: borrowed.clone(),
+        movers: Vec::new(),
+        blocks: Arc::from([]),
+        reply,
+    });
     let found = replies.try_recv().expect("answered at once");
-    assert_eq!(found[0].holders, vec![(key, false)]);
-    assert!(!found[0].foreign);
+    assert_eq!(found.holders, vec![(key, false)]);
+    assert!(!found.foreign);
 
-    // Fenced at the floor, the writable half places no page of a later request past it, though
-    // the units past the holder's page are free: while the units below the floor are taken the
-    // page waits unplaced, and once the request below the floor ended it lies in the room left.
-    sched.apply(Message::Fence(region, Some(floor)));
+    // Fenced by the borrowed hole `[floor, floor + PAGE)`, the writable half places no page of a
+    // later request inside the hole while owned slots above the hole remain open to new pages.
+    sched.apply(Message::Fence(region, borrowed));
     let later = proto::request::RequestId(503);
     admit(&mut sched, &mut pool, later);
-    let fenced = place(&mut sched, &mut pool, later);
+    let placed_above = place(&mut sched, &mut pool, later)
+        .expect("owned space above the borrowed hole remains usable under a hole fence");
     assert!(
-        fenced.is_none_or(|offset| offset + PAGE <= floor),
-        "no page lies past the fence: {fenced:?} (floor {floor})"
+        placed_above + PAGE <= floor || placed_above >= floor + PAGE,
+        "no page lands inside the borrowed hole [{floor}, {}): got {placed_above}",
+        floor + PAGE
+    );
+    assert!(
+        placed_above >= floor + PAGE,
+        "with space below the hole full, the later page lands in an owned slot above the hole: \
+         {placed_above} (hole [{floor}, {}))",
+        floor + PAGE
     );
     let ended = pages_of(&sched, below);
     sched.apply(Message::Cancel(
@@ -10310,9 +10324,304 @@ fn a_writable_floor_names_its_holders_and_keeps_new_pages_below() {
     ));
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
     free(&mut sched, &mut pool, &ended);
-    let placed = place(&mut sched, &mut pool, later).expect("the room below the floor takes it");
+    let placed_below =
+        place(&mut sched, &mut pool, later).expect("the room below the hole takes a new page too");
     assert!(
-        placed + PAGE <= floor,
-        "the later page lies below the floor: {placed} (floor {floor})"
+        placed_below + PAGE <= floor || placed_below >= floor + PAGE,
+        "no page lands inside the borrowed hole [{floor}, {}): got {placed_below}",
+        floor + PAGE
     );
+}
+
+/// End-to-end scheduler test for the `[o0, o1, B2, o3, B4, o5]` dual-arena relocation layout:
+/// - Hole fence excludes `B2` and `B4` while owned slots above floor (`o3`, `o5`) accept new
+///   pages.
+/// - `Message::RelocateHolders` names only holders in `B2`/`B4` (excluding movable pages in `o3`
+///   and `o5`).
+/// - After `B2`/`B4` clear, `Message::Relocate` atomically lifts the hole fence, caps allocations
+///   at `L' = 4` slots, adopts `o5`'s pages into hole `B2`, proposes all alias moves in a single
+///   `migrate` upcall, dispatches `Completion::Move` with zero copy budget and urgent carrier,
+///   and signals `drained` once `o5`'s source pages receive `Completion::Freed` (with `o3`
+///   untouched).
+#[test]
+fn page_relocation_moves_only_movers_above_new_end_with_zero_copy_budget() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = transfer_scheduler(true);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let writable = (0..=u32::from(u8::MAX))
+        .find(|&arena| sched.dual_pair(arena).is_some_and(|(rw, _)| rw == arena))
+        .expect("the fixture has a dual arena");
+    let region = u8::try_from(writable).unwrap();
+    let length = std::num::NonZeroU32::new(16).unwrap();
+
+    // Ensure the writable arena holds 6 single-page slots `[o0, o1, B2, o3, B4, o5]`.
+    let seg = PAGE;
+    let total_bytes = 6 * seg;
+    let part = sched.arenas.part_bytes[&writable];
+    assert!(
+        total_bytes.is_multiple_of(part),
+        "test page size must be a multiple of part bytes"
+    );
+    let seg_units = u32::try_from(seg / part).unwrap();
+    let six_units = 6 * seg_units;
+    let (rtx, _rrx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(region, six_units, rtx));
+    for (number, request) in drain_requests(&mut pool) {
+        if let Request::SetTarget { arena, bytes } = request {
+            push_completion(&mut pool, number, Completion::Resized { bytes });
+            let _ = arena;
+        }
+    }
+    sched.step();
+
+    let owner_of = |sched: &Scheduler, id: proto::request::RequestId| {
+        sched
+            .requests
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner)
+            .expect("a running request has an owner")
+    };
+    let mut question = 0_u64;
+    let mut place = |sched: &mut Scheduler, pool: &mut QueuePair, id| -> Option<u64> {
+        question += 1;
+        let demand = storage::runtime::Demand {
+            owner: owner_of(sched, id),
+            context: 0,
+            position: 16,
+            arena: writable,
+            bytes: PAGE,
+            align: PAGE,
+            optional: false,
+            copy_of: None,
+        };
+        push_completion(
+            pool,
+            RequestId(0),
+            Completion::Upcall {
+                question,
+                migrate: false,
+                arena: Some(writable),
+                demands: vec![demand],
+                held: None,
+            },
+        );
+        sched.step();
+        drain_requests(pool)
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::Reply {
+                    question: answered,
+                    offsets,
+                    ..
+                } if answered == question => Some(offsets.first().copied().flatten()),
+                _ => None,
+            })
+            .expect("allocator answers")
+    };
+    let pages_of = |sched: &Scheduler, id: proto::request::RequestId| -> Vec<(u64, u64)> {
+        let owner = Some(owner_of(sched, id));
+        sched
+            .allocator
+            .held_past(writable, 0)
+            .into_iter()
+            .filter(|&(_, _, holder)| holder == owner)
+            .map(|(offset, bytes, _)| (offset, bytes))
+            .collect()
+    };
+    let free = |sched: &mut Scheduler, pool: &mut QueuePair, pages: &[(u64, u64)]| {
+        let pages = pages
+            .iter()
+            .map(|&(offset, bytes)| Page {
+                arena: writable,
+                offset,
+                bytes,
+            })
+            .collect();
+        push_completion(pool, RequestId(0), Completion::Freed { pages });
+        sched.step();
+    };
+    let mut slot = 0_u32;
+    let mut admit = |sched: &mut Scheduler, pool: &mut QueuePair, id: proto::request::RequestId| {
+        sched.resume();
+        sched.apply(Message::AddRequest(
+            gen_req(id.0, 16, false),
+            length,
+            Vec::new(),
+        ));
+        sched.step();
+        flush_stamped(sched, &stamped);
+        for (number, request) in drain_requests(pool) {
+            match request {
+                Request::Attach { .. } => {
+                    push_completion(pool, number, Completion::Attached { slot });
+                    slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(pool, number, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        let _ = pump_pool_for_transfer(sched, pool, &stamped, 8);
+        sched.lifecycle.paused = true;
+        let batches: Vec<ScheduleOutput> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            sched.apply(complete_batch_with_token(batch, 16, 42));
+        }
+        let _ = pump_pool_for_transfer(sched, pool, &stamped, 8);
+    };
+
+    // Place 5 requests across slots 0..5: o0=r0, o1=r1, B2=r2, o3=r3, B4=r4 (leaving o5 free).
+    let reqs = [601, 602, 603, 604, 605, 606].map(proto::request::RequestId);
+    for &id in &reqs {
+        admit(&mut sched, &mut pool, id);
+    }
+    let mut placed_by_slot: Vec<(u64, proto::request::RequestId)> = Vec::new();
+    for &id in &reqs[..5] {
+        let off = place(&mut sched, &mut pool, id).expect("slot available");
+        placed_by_slot.push((off, id));
+    }
+    placed_by_slot.sort_by_key(|&(off, _)| off);
+    let r_b2 = placed_by_slot[2].1;
+    let r_o3 = placed_by_slot[3].1;
+    let r_b4 = placed_by_slot[4].1;
+    let r_o5 = reqs[5];
+
+    let borrowed = vec![(2 * seg, 3 * seg), (4 * seg, 5 * seg)];
+    let movers = vec![(5 * seg, 6 * seg, 3 * seg)];
+    let mut fence_ranges = borrowed.clone();
+    fence_ranges.push((6 * seg, u64::MAX));
+
+    // Apply hole fence `[B2, B4, 6*seg..MAX]`: a new page for `r_o5` MUST land in `o5` (`5*seg`),
+    // NOT inside `B2` or `B4`!
+    sched.apply(Message::Fence(region, fence_ranges));
+    let o5_off = place(&mut sched, &mut pool, r_o5)
+        .expect("owned slot o5 above the borrowed holes stays open under hole fence");
+    assert_eq!(o5_off, 5 * seg);
+
+    // `RelocateHolders` names ONLY `r_b2` and `r_b4`; `r_o3` and movable `r_o5` are excluded!
+    let (htx, hrx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::RelocateHolders {
+        region,
+        borrowed: borrowed.clone(),
+        movers: movers.clone(),
+        blocks: Arc::from([]),
+        reply: htx,
+    });
+    let holders = hrx.try_recv().expect("answered immediately");
+    let mut expected_keys = vec![
+        (sched.request_key(r_b2).unwrap(), false),
+        (sched.request_key(r_b4).unwrap(), false),
+    ];
+    expected_keys.sort_unstable();
+    assert_eq!(holders.holders, expected_keys);
+    assert!(!holders.foreign);
+
+    // Hand over / free `r_b2` and `r_b4`, then confirm `RelocatePages` is empty.
+    for id in [r_b2, r_b4] {
+        let pages = pages_of(&sched, id);
+        sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+        let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+        free(&mut sched, &mut pool, &pages);
+    }
+    let (ptx, prx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::RelocatePages {
+        region,
+        borrowed: borrowed.clone(),
+        movers: movers.clone(),
+        reply: ptx,
+    });
+    assert!(prx.try_recv().unwrap().offsets.is_empty());
+
+    // Phase 2: `Message::Relocate` with `new_units = 4 * seg_units` and mover `o5 -> B2`.
+    let (dtx, drx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Relocate {
+        region,
+        new_units: 4 * seg_units,
+        windows: movers,
+        drained: dtx,
+    });
+    assert!(drx.try_recv().is_err(), "o5 source page not yet freed");
+
+    // Pool asks `migrate(&[])`: scheduler proposes `(5*seg -> 2*seg)` in one upcall.
+    question += 1;
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question,
+            migrate: true,
+            arena: Some(writable),
+            demands: Vec::new(),
+            held: None,
+        },
+    );
+    sched.step();
+    let proposed: Vec<(Page, storage::runtime::Location)> = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(_, request)| match request {
+            Request::Reply {
+                question: answered,
+                moves,
+                ..
+            } if answered == question => Some(moves),
+            _ => None,
+        })
+        .expect("migrate answered");
+    assert_eq!(
+        proposed,
+        vec![(
+            Page {
+                arena: writable,
+                offset: 5 * seg,
+                bytes: PAGE,
+            },
+            storage::runtime::Location::Page(Page {
+                arena: writable,
+                offset: 2 * seg,
+                bytes: PAGE,
+            })
+        )],
+        "only o5 moves into B2; o3 stays untouched"
+    );
+
+    // Pool emits `Completion::Move` for the alias move: scheduler tracks zero copy budget and
+    // marks the worker group as urgent carrier.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 77,
+            page: Page {
+                arena: writable,
+                offset: 5 * seg,
+                bytes: PAGE,
+            },
+            to: storage::runtime::Location::Page(Page {
+                arena: writable,
+                offset: 2 * seg,
+                bytes: PAGE,
+            }),
+            after: Vec::new(),
+        },
+    );
+    sched.step();
+    assert_eq!(
+        sched.exec.pending_carriers.get(&sched.groups[0].id()),
+        Some(&true),
+        "alias move must mark worker group as urgent carrier"
+    );
+
+    // Pool finishes repointing and frees the source page in `o5`: `drained` fires immediately,
+    // `r_o5` now holds `2 * seg`, and `r_o3` still holds `3 * seg`!
+    free(&mut sched, &mut pool, &[(5 * seg, PAGE)]);
+    assert_eq!(drx.try_recv(), Ok(()));
+    assert_eq!(pages_of(&sched, r_o5), vec![(2 * seg, PAGE)]);
+    assert_eq!(pages_of(&sched, r_o3), vec![(3 * seg, PAGE)]);
 }

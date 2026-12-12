@@ -351,26 +351,72 @@ impl Writable {
             .saturating_sub(self.reserved)
     }
 
-    /// The writable half's units below its floor: what it keeps once it gave every borrowed handle
-    /// back.
+    /// The byte offset in the writable half's arena where slot `slot` starts.
+    fn slot_bytes(&self, slot: u32) -> u64 {
+        u64::from(self.units_below(slot)).saturating_mul(self.part_bytes)
+    }
+
+    /// The writable half's units below its floor (lowest borrowed slot).
     fn floor_units(&self) -> u32 {
         self.units_below(self.layout.peer_borrowed_floor.min(self.layout.peer_mapped))
     }
 
-    /// The byte offset in the writable half's arena where its floor starts.
-    fn floor_bytes(&self) -> u64 {
-        u64::from(self.floor_units()).saturating_mul(self.part_bytes)
+    /// Byte ranges `[start, end)` of every slot the writable half currently borrows from the
+    /// read-only half.
+    fn borrowed_ranges(&self) -> Vec<(u64, u64)> {
+        self.layout
+            .borrowed_slots()
+            .iter()
+            .map(|&slot| {
+                (
+                    self.slot_bytes(slot),
+                    self.slot_bytes(slot.saturating_add(1)),
+                )
+            })
+            .filter(|&(start, end)| start < end)
+            .collect()
     }
 
-    /// Where the writable half's fence stands while a plan holds an object of the read-only half:
-    /// at its floor while it borrows a handle, so no page lands where the return unmaps; at the
-    /// end of what it maps otherwise, so a handle it borrows meanwhile holds no page when the
-    /// read-only half releases.
-    fn fence_bytes(&self) -> u64 {
-        if self.layout.peer_borrowed > 0 {
-            return self.floor_bytes();
+    /// Relocation windows `(src_start, src_end, shift)` for every peer-owned slot at or above
+    /// `L' = peer_mapped - peer_borrowed` that `DualPoolInput::Relocate` will alias into a
+    /// borrowed hole below `L'`.
+    fn mover_windows(&self) -> Vec<(u64, u64, u64)> {
+        let seg_bytes = u64::from(self.layout.seg_units).saturating_mul(self.part_bytes);
+        self.layout
+            .relocation_aliases()
+            .iter()
+            .map(|&(src_slot, dst_slot)| {
+                let start = self.slot_bytes(src_slot);
+                let end = self.slot_bytes(src_slot.saturating_add(1));
+                let shift = u64::from(src_slot.saturating_sub(dst_slot)).saturating_mul(seg_bytes);
+                (start, end, shift)
+            })
+            .filter(|&(start, end, _)| start < end)
+            .collect()
+    }
+
+    /// Byte ranges fenced on the writable half while a plan holds an object of the read-only half:
+    /// every borrowed slot range (plus any non-relocatable reserved prefix of a mover targeting
+    /// slot 0 when `reserved > 0`), and `[mapped_bytes, u64::MAX)` so a handle borrowed meanwhile
+    /// holds no page when the read-only half releases. Owned slots remain open to new pages.
+    fn fence_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges = self.borrowed_ranges();
+        if self.reserved > 0 {
+            let reserved_bytes = u64::from(self.reserved).saturating_mul(self.part_bytes);
+            for &(src_slot, dst_slot) in self.layout.relocation_aliases() {
+                if dst_slot == 0 {
+                    let start = self.slot_bytes(src_slot);
+                    let end = start
+                        .saturating_add(reserved_bytes)
+                        .min(self.slot_bytes(src_slot.saturating_add(1)));
+                    if start < end {
+                        ranges.push((start, end));
+                    }
+                }
+            }
         }
-        u64::from(self.units_below(self.layout.peer_mapped)).saturating_mul(self.part_bytes)
+        ranges.push((self.slot_bytes(self.layout.peer_mapped), u64::MAX));
+        ranges
     }
 
     /// The scheduler's inbox of the writable half.
@@ -432,15 +478,15 @@ fn give_back(
         scheduler: region.scheduler,
         part_bytes: region.part_bytes,
         groups: &region.groups,
-        info: writable.layout,
+        info: writable.layout.clone(),
     };
-    // Every slot from the floor on is unmapped in one pass or none is: a part of them given back
-    // frees no byte while the read-only half still lends a handle. The read-only half's segments
-    // stay as the plan names them: no borrowed handle changes owner.
+    // Every borrowed handle is returned via three-phase page relocation: peer-owned handles and
+    // their live pages stay in place while borrowed holes are parked and movers alias into them.
     let options = epoch::PeerReturnOptions {
         protect_writable: false,
         restore_writable_headroom: true,
         allow_partial_park: false,
+        relocate: true,
         is_cancelled: &never,
         wait: epoch::TailWait::Immediate,
     };
@@ -455,8 +501,8 @@ fn give_back(
 }
 
 /// Gives back now the handles of `region` the writable half of its dual arena borrows when no
-/// page lies in the writable half from its floor on, so no request holds the return. Returns
-/// whether the dual pool's layout changed.
+/// page blocks relocation (no page in borrowed slots and no non-relocatable/fixed page in mover
+/// slots), so no request holds the return. Returns whether the dual pool's layout changed.
 fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
     let mut held = parts.binding.restructuring();
     let Some(writable) = writable_of(parts, region)? else {
@@ -465,9 +511,15 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
     if writable.layout.peer_borrowed == 0 {
         return Ok(false);
     }
-    let floor = writable.floor_units();
+    let borrowed = writable.borrowed_ranges();
+    let movers = writable.mover_windows();
     let pages = ask_one(writable.inbox(parts)?, writable.scheduler, |reply| {
-        Message::TailPages(writable.region, floor, reply)
+        Message::RelocatePages {
+            region: writable.region,
+            borrowed: borrowed.clone(),
+            movers: movers.clone(),
+            reply,
+        }
     })?;
     if !pages.offsets.is_empty() {
         return Ok(false);
@@ -478,15 +530,14 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
     ))
 }
 
-/// Fences the writable half of `region`'s dual arena ([`Writable::fence_bytes`]) and reads the
-/// requests whose pages lie there from its floor on: the running requests that own a page and
-/// the requests that map a cached block whose page lies there. `None` when `region` is no dual
-/// arena's read-only half or its writable half borrows none of its handles, so its return waits
-/// for nobody.
+/// Fences the writable half of `region`'s dual arena ([`Writable::fence_ranges`]) and reads the
+/// requests whose pages block relocation: pages overlapping borrowed slots, plus fixed or
+/// non-relocatable pages in mover slots. `None` when `region` is no dual arena's read-only half
+/// or its writable half borrows none of its handles, so its return waits for nobody.
 ///
-/// The fence is sent under the structural lock the layout is read under: a handle the writable
-/// half borrows after the read is mapped only once the fence stands in its scheduler, so no page
-/// lands past what the fence states. Returns the writable half's scheduler with the holders.
+/// The hole fence is sent under the structural lock the layout is read under: a handle the
+/// writable half borrows after the read is mapped only once the fence stands in its scheduler, so
+/// no page lands in any borrowed hole or past the mapped end, while owned slots stay usable.
 fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, SegmentHolders)>> {
     let writable = {
         let _held = parts.binding.restructuring();
@@ -495,10 +546,7 @@ fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, S
         };
         writable
             .inbox(parts)?
-            .send(Message::Fence(
-                writable.region,
-                Some(writable.fence_bytes()),
-            ))
+            .send(Message::Fence(writable.region, writable.fence_ranges()))
             .map_err(|_| stopped(writable.scheduler))?;
         writable
     };
@@ -506,23 +554,29 @@ fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, S
         return Ok(None);
     }
     let inbox = writable.inbox(parts)?;
-    let floor = writable.floor_units();
-    let pages = ask_one(inbox, writable.scheduler, |reply| {
-        Message::TailPages(writable.region, floor, reply)
+    let borrowed = writable.borrowed_ranges();
+    let movers = writable.mover_windows();
+    let pages = ask_one(inbox, writable.scheduler, |reply| Message::RelocatePages {
+        region: writable.region,
+        borrowed: borrowed.clone(),
+        movers: movers.clone(),
+        reply,
     })?;
     let blocks: Arc<[storage::protocol::CachedBlock]> = if pages.offsets.is_empty() {
         Arc::from([])
     } else {
         parts.head.cached_blocks(&writable.name, pages)?.into()
     };
-    let starts = vec![writable.floor_bytes()];
     let found = ask_one(inbox, writable.scheduler, |reply| {
-        Message::Holders(writable.region, starts.clone(), Arc::clone(&blocks), reply)
+        Message::RelocateHolders {
+            region: writable.region,
+            borrowed: borrowed.clone(),
+            movers: movers.clone(),
+            blocks: Arc::clone(&blocks),
+            reply,
+        }
     })?;
-    Ok(Some((
-        writable.scheduler,
-        found.into_iter().next().unwrap_or_default(),
-    )))
+    Ok(Some((writable.scheduler, found)))
 }
 
 /// Asks `inbox` and waits for its one reply.
@@ -579,7 +633,7 @@ fn fence(parts: &Parts<'_>, region: &Region, segment: usize) -> Result<()> {
     inbox
         .send(Message::Fence(
             region.number,
-            Some(region.start_bytes(segment)),
+            vec![(region.start_bytes(segment), u64::MAX)],
         ))
         .map_err(|_| stopped(region.scheduler))
 }
@@ -868,11 +922,13 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .schedulers
             .get(region.scheduler)
             .ok_or_else(|| stopped(region.scheduler))?;
-        let at = lowest
+        let ranges = lowest
             .get(&region.number)
-            .map(|&segment| region.start_bytes(segment));
+            .map_or_else(Vec::new, |&segment| {
+                vec![(region.start_bytes(segment), u64::MAX)]
+            });
         inbox
-            .send(Message::Fence(region.number, at))
+            .send(Message::Fence(region.number, ranges))
             .map_err(|_| stopped(region.scheduler))?;
     }
     // The writable half of a dual arena whose read-only half a plan holds keeps the fence it was
@@ -937,7 +993,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         if let Some(writable) = writable_of(parts, region)? {
             writable
                 .inbox(parts)?
-                .send(Message::Fence(writable.region, None))
+                .send(Message::Fence(writable.region, Vec::new()))
                 .map_err(|_| stopped(writable.scheduler))?;
         }
     }
@@ -1022,20 +1078,12 @@ pub(crate) fn release(
 /// Releases the segments of `region` from `from` on: demotes the cached blocks no request holds
 /// there to the switch's host memory, bounds the region at `from`, which it reaches once the
 /// pool's shrink evicted them, and withdraws and releases the segments on every rank. A dual
-/// arena's writable half gives the handles it borrows of `region` back first
+/// arena's writable half clears any unheld blocking cached blocks in its borrowed slots and gives
+/// the handles it borrows of `region` back via three-phase page relocation
 /// ([`empty_writable_tail`], [`give_back`]). Returns the bytes freed on `gpu`.
 fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) -> Result<u64> {
-    let emptied = empty_writable_tail(parts, gpu, region)?;
-    let released = release_segments(parts, gpu, region, from);
-    // The writable half's bound at its floor ends with the release, whether it released or
-    // failed: from now on its fence alone keeps its pages where the plans need them.
-    if let Some(writable) = emptied {
-        writable
-            .inbox(parts)?
-            .send(Message::LiftBound(Some(writable.region)))
-            .map_err(|_| stopped(writable.scheduler))?;
-    }
-    released
+    empty_writable_tail(parts, gpu, region)?;
+    release_segments(parts, gpu, region, from)
 }
 
 /// The release of [`release_tail`] once the writable half of a dual arena emptied its tail.
@@ -1108,18 +1156,18 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
         kept,
         reached,
         bounded_mapped,
-        peer_borrowed = before.map(|layout| layout.peer_borrowed),
-        peer_borrowed_floor = before.map(|layout| layout.peer_borrowed_floor),
-        borrowed_tail = before.map(|layout| layout.borrowed_tail),
-        mapped = before.map(|layout| layout.mapped),
-        owned = before.map(|layout| layout.owned),
+        peer_borrowed = before.as_ref().map(|layout| layout.peer_borrowed),
+        peer_borrowed_floor = before.as_ref().map(|layout| layout.peer_borrowed_floor),
+        borrowed_tail = before.as_ref().map(|layout| layout.borrowed_tail),
+        mapped = before.as_ref().map(|layout| layout.mapped),
+        owned = before.as_ref().map(|layout| layout.owned),
         "a planned KV tail is withdrawn and released"
     );
     let (released_from, withdrawn) =
         epoch::withdraw_from_reclaim(parts.head, region.index, from, region.retained);
     let first = u32::try_from(released_from).unwrap_or(u32::MAX);
     let layout = parts.binding.dual_layout(&region.groups, region.number)?;
-    let keep_owned = layout.map_or(first, |layout| {
+    let keep_owned = layout.as_ref().map_or(first, |layout| {
         layout.safe_keep_owned(first, bounded_mapped)
     });
     parts.binding.release_segments_bounded(
@@ -1158,7 +1206,11 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
             .inbox(parts)?
             .send(Message::Fence(
                 writable.region,
-                planned.then(|| writable.fence_bytes()),
+                if planned {
+                    writable.fence_ranges()
+                } else {
+                    Vec::new()
+                },
             ))
             .map_err(|_| stopped(writable.scheduler))?;
     }
@@ -1168,41 +1220,40 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
         .sum())
 }
 
-/// Empties the writable half of `region`'s dual arena from its floor on before `region` releases,
-/// when the writable half borrows a handle of it: demotes the cached blocks no request holds
-/// there to the switch's host memory and bounds the writable half at its floor, which it reaches
-/// once the pool's shrink evicted them. Returns the writable half it bounded, whose bound the
-/// caller ends once the release ended.
+/// Empties every page of the writable half of `region`'s dual arena that would block relocation
+/// before `region` releases (pages in borrowed slots, plus fixed or non-relocatable pages in
+/// mover slots): demotes unheld cached blocks there to the switch's host memory and waits
+/// event-driven for their evictions to free (`Message::WaitRelocateClear`), without bounding
+/// owned slots above the floor.
 ///
-/// No request's page lies there any more: the plan named every request whose page did as a
+/// No request's blocking page lies there any more: the plan named every request holding one as a
 /// holder of the region's first object, the Storage Server had each handed over before it
-/// commanded this release, and the writable half's fence kept every later page below the floor.
-/// A running request's page found there is a broken plan, and the release fails with it rather
-/// than wait for a request no command names.
-fn empty_writable_tail(
-    parts: &Parts<'_>,
-    gpu: [u8; 16],
-    region: &Region,
-) -> Result<Option<Writable>> {
+/// commanded this release, and the writable half's hole fence kept every later page out of
+/// borrowed slots. A running request's blocking page found there is a broken plan, and the
+/// release fails with it rather than wait for a request no command names.
+fn empty_writable_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region) -> Result<()> {
     let Some(writable) = writable_of(parts, region)? else {
-        return Ok(None);
+        return Ok(());
     };
     if writable.layout.peer_borrowed == 0 {
-        return Ok(None);
+        return Ok(());
     }
     let inbox = writable.inbox(parts)?;
-    let floor = writable.floor_units();
-    let starts = vec![writable.floor_bytes()];
+    let borrowed = writable.borrowed_ranges();
+    let movers = writable.mover_windows();
     let found = ask_one(inbox, writable.scheduler, |reply| {
-        Message::Holders(writable.region, starts.clone(), Arc::from([]), reply)
-    })?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
+        Message::RelocateHolders {
+            region: writable.region,
+            borrowed: borrowed.clone(),
+            movers: movers.clone(),
+            blocks: Arc::from([]),
+            reply,
+        }
+    })?;
     if !found.holders.is_empty() || found.foreign {
         bail!(
-            "pages of the writable half (region {}) of region {}'s dual arena past its floor at \
-             unit {floor} are held by {:?}{}, while the release of region {} needs none there",
+            "blocking pages of the writable half (region {}) of region {}'s dual arena are held \
+             by {:?}{}, while the release of region {} needs none there",
             writable.region,
             region.number,
             found.holders,
@@ -1214,28 +1265,38 @@ fn empty_writable_tail(
             region.number
         );
     }
-    demote_unheld(
-        parts,
-        gpu,
-        (writable.scheduler, writable.region, &writable.name),
-        floor,
-    )?;
-    match ask_one(inbox, writable.scheduler, |reply| {
-        Message::Bound(writable.region, floor, None, BoundMode::Wait, reply)
-    })? {
-        Bounded::Reached(_) => Ok(Some(writable)),
-        other => {
-            inbox
-                .send(Message::LiftBound(Some(writable.region)))
-                .map_err(|_| stopped(writable.scheduler))?;
+    let pages = ask_one(inbox, writable.scheduler, |reply| Message::RelocatePages {
+        region: writable.region,
+        borrowed: borrowed.clone(),
+        movers: movers.clone(),
+        reply,
+    })?;
+    if !pages.offsets.is_empty() {
+        demote_pages(
+            parts,
+            gpu,
+            (writable.scheduler, writable.region, &writable.name),
+            pages,
+            format!("in borrowed slots of region {}", writable.region),
+        )?;
+        let cleared = ask_one(inbox, writable.scheduler, |reply| {
+            Message::WaitRelocateClear {
+                region: writable.region,
+                borrowed: borrowed.clone(),
+                movers: movers.clone(),
+                reply,
+            }
+        })?;
+        if !cleared {
             bail!(
-                "the writable half (region {}) of region {}'s dual arena did not reach its floor \
-                 at unit {floor}: {other:?}",
+                "the writable half (region {}) of region {}'s dual arena stopped before its \
+                 blocking pages cleared",
                 writable.region,
                 region.number
-            )
+            );
         }
     }
+    Ok(())
 }
 
 /// Demotes the published blocks no request holds past `kept` units of the region `number` (named
@@ -1259,6 +1320,28 @@ fn demote_unheld(
     if pages.offsets.is_empty() {
         return Ok(());
     }
+    demote_pages(
+        parts,
+        gpu,
+        (scheduler, number, name),
+        pages,
+        format!("past unit {kept} of region {number}"),
+    )
+}
+
+/// Resolves `pages` of region `number` (`name`) to cached blocks, grows the switch's host regions
+/// for their unheld demand, and stores and evicts them via `Message::DemoteUnheld`.
+fn demote_pages(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    (scheduler, number, name): (usize, u8, &str),
+    pages: storage::protocol::TailPages,
+    where_desc: String,
+) -> Result<()> {
+    let inbox = parts
+        .schedulers
+        .get(scheduler)
+        .ok_or_else(|| stopped(scheduler))?;
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         parts.head.cached_blocks(name, pages)?.into();
     if blocks.is_empty() {
@@ -1272,10 +1355,7 @@ fn demote_unheld(
         Message::DemoteUnheld(number, Arc::clone(&blocks), reply)
     })?;
     if let Some(failure) = &demoted.unkept {
-        bail!(
-            "the host could not keep the cached blocks no request holds past unit {kept} of region \
-             {number}: {failure}"
-        );
+        bail!("the host could not keep the cached blocks no request holds {where_desc}: {failure}");
     }
     Ok(())
 }

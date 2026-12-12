@@ -1572,3 +1572,160 @@ fn extent_cancellation_uses_explicit_signal_and_ignores_unrelated_tls_context() 
         .expect("unrelated TLS cancel must not fail an uncancellable extent");
     t2.join().unwrap();
 }
+
+/// Verifies `DualShell`'s three-phase page relocation on `[o0, o1, B2, o3, B4, o5]`:
+/// - `dual_layout` reports exact `peer_borrowed_slots = [2, 4]` and `relocation_aliases = [(5, 2)]`.
+/// - Phase 1 (`plan_relocate` + `commit_relocate`) parks borrowed slots 2 and 4, aliases mover 5
+///   into hole 2, and keeps `mapped_slots_including_aliases(Mutable) == 6` during Phase 2 so
+///   pre-repoint launches can still read old alias sources.
+/// - Phase 3 (`plan_complete_retire` + `commit_complete_retire`) emits `Unaliased` for slot 5,
+///   clears `pending`, and drops `mapped_slots_including_aliases(Mutable)` to 4 with
+///   `peer_borrowed == 0`.
+#[test]
+fn dual_shell_relocate_plans_aliases_keeps_extent_during_phase_2_and_unaliases_in_phase_3() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::CacheSegment;
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
+    };
+
+    let make_seg = |epoch: u64, ordinal: u32| CacheSegment {
+        epoch,
+        ordinal,
+        units: 16,
+    };
+
+    let mut shell = DualShell {
+        pool: DualPool::new(12),
+        mut_va_start: 1 << 30,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        rw_warm_segments: 6,
+        rw_demand_segments: 0,
+        pre_detach: None,
+    };
+    let rw_start = shell.pool.rw_start_index();
+
+    // Seed 4 Immutable handles and 2 Mutable handles (`o0`, `o1`).
+    for i in 0..4u32 {
+        let h = shell.alloc_handle(Subregion::Immutable, make_seg(1, i), i as usize, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: h,
+        });
+        let _ = shell.pool.next();
+    }
+    for i in 0..2u32 {
+        let h = shell.alloc_handle(
+            Subregion::Mutable,
+            make_seg(2, i),
+            rw_start + i as usize,
+            None,
+        );
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: h,
+        });
+        let _ = shell.pool.next();
+    }
+
+    // Build `[o0, o1, B2, o3, B4, o5]` on `rw_slots`:
+    // borrow 1 (`B2`), seed `o3`, borrow 1 (`B4`), seed `o5`.
+    let borrow_one = |shell: &mut DualShell| {
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        while shell.pool.next().is_some() {}
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        while shell.pool.next().is_some() {}
+    };
+    borrow_one(&mut shell);
+    let o3 = shell.alloc_handle(Subregion::Mutable, make_seg(2, 2), rw_start + 3, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Mutable,
+        handle: o3,
+    });
+    while shell.pool.next().is_some() {}
+    borrow_one(&mut shell);
+    let o5 = shell.alloc_handle(Subregion::Mutable, make_seg(2, 3), rw_start + 5, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Mutable,
+        handle: o5,
+    });
+    while shell.pool.next().is_some() {}
+
+    // Inspect layout from `Immutable` perspective: `rw` has 6 slots with borrowed holes at [2, 4].
+    let (borrowed_slots, aliases) = shell.pool.relocation_plan(Subregion::Mutable);
+    let layout = crate::storage::pool::info::DualLayout {
+        peer_region: 0,
+        mapped: shell.pool.ro_held() as u32,
+        peer_mapped: shell.pool.rw_held() as u32,
+        peer_borrowed: shell.pool.borrowed_by_peer(Subregion::Immutable) as u32,
+        peer_borrowed_floor: shell.pool.peer_borrowed_floor(Subregion::Immutable) as u32,
+        peer_borrowed_slots: borrowed_slots.into_iter().map(|s| s as u32).collect(),
+        peer_relocation_aliases: aliases
+            .into_iter()
+            .map(|(s, d)| (s as u32, d as u32))
+            .collect(),
+        parked_owned: shell.pool.parked_owned(Subregion::Immutable) as u32,
+        peer_parked_owned: shell.pool.parked_owned(Subregion::Mutable) as u32,
+        borrowed_tail: shell.pool.borrowed_tail_count(Subregion::Immutable) as u32,
+        owned: shell.pool.owned_count(Subregion::Immutable) as u32,
+        seg_units: 16,
+    };
+    assert_eq!(layout.peer_mapped, 6);
+    assert_eq!(layout.peer_borrowed, 2);
+    assert_eq!(layout.peer_borrowed_floor, 2);
+    assert_eq!(layout.peer_borrowed_slots, vec![2, 4]);
+    assert_eq!(layout.peer_relocated_slots(), 4);
+    assert_eq!(layout.relocation_aliases(), &[(5, 2)]);
+
+    // Phase 1: plan & commit relocate on `Mutable`.
+    let planned = shell.plan_relocate(Subregion::Mutable).unwrap();
+    assert_eq!(
+        planned,
+        DualPoolOutput::Relocated {
+            subregion: Subregion::Mutable,
+            parked: vec![rw_start + 2, rw_start + 4],
+            aliases: vec![(rw_start + 5, rw_start + 2)],
+        }
+    );
+    shell.commit_relocate(Subregion::Mutable, &planned).unwrap();
+
+    // During Phase 2: `rw_held()` is 4, `peer_borrowed` is 0, `pending` is `Relocate(Mutable)`,
+    // and `mapped_slots_including_aliases(Mutable)` stays 6 so pre-repoint launches stay valid!
+    assert_eq!(shell.pool.rw_held(), 4);
+    assert_eq!(shell.pool.borrowed_by_peer(Subregion::Immutable), 0);
+    assert_eq!(shell.mapped_slots_including_aliases(Subregion::Mutable), 6);
+    assert_eq!(shell.pool.aliases(), &[(5, 2)]);
+
+    // Phase 3: observe lease drain and complete retire -> `Unaliased { slots: [rw_start + 5] }`.
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    while shell.pool.next().is_some() {}
+    let unaliased = shell
+        .plan_complete_retire()
+        .expect("complete retire must emit Unaliased");
+    assert_eq!(
+        unaliased,
+        DualPoolOutput::Unaliased {
+            subregion: Subregion::Mutable,
+            slots: vec![rw_start + 5],
+        }
+    );
+    shell.commit_complete_retire().unwrap();
+    assert_eq!(shell.mapped_slots_including_aliases(Subregion::Mutable), 4);
+    assert!(shell.pool.aliases().is_empty());
+    assert!(shell.pool.pending().is_none());
+    assert!(
+        shell
+            .pool
+            .rw_slots()
+            .iter()
+            .all(|h| h.owner == Subregion::Mutable)
+    );
+}
