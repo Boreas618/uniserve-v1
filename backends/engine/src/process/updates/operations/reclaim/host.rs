@@ -303,6 +303,14 @@ pub(super) fn ensure_switch_host_attached(
             let req_limit = plan.attachment.region.limit;
             let requested = plan.attachment.region.units;
             let mut spec = plan.attachment.clone();
+            // The units the grow makes active are registered in this process's parts first, so
+            // no step's host page lease lands in an unregistered segment.
+            ctx.binding.register_host_ahead(
+                background,
+                Some(ctx.head.deployment()),
+                &name,
+                requested,
+            )?;
             let (region_number, actual_units, actual_limit) =
                 ctx.head.attach_host_with_limit(plan.attachment)?;
             if plan.is_new {

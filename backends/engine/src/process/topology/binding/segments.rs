@@ -2627,6 +2627,27 @@ impl WeightBinding {
     /// [`Worker::attach_host_regions`], advertises local head parts to Storage Server, and returns
     /// deduplicated `(endpoint, Place)` records for peer ranks so the scheduler node states them
     /// via `PlaceRemote`.
+    /// Registers, in this process's mapped parts of the host region `region` of `deployment`, the
+    /// segments of units `0..units`: what a grow of the region to `units` makes active, so the
+    /// step path's host page leases land in registered segments only
+    /// ([`crate::storage::pool::host_pages::HostParts::register_ahead`]). Called before the
+    /// Storage Server is asked to grow the region. Returns how many mapped parts it registered in;
+    /// a region of no mapped part registers nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses a registration.
+    pub(crate) fn register_host_ahead(
+        &self,
+        background: &Background,
+        deployment: Option<&str>,
+        region: &str,
+        units: u32,
+    ) -> Result<usize> {
+        self.switch_host_parts
+            .register_ahead(background, deployment, region, units)
+    }
+
     pub(crate) fn attach_temporary_host_parts_here(
         &self,
         background: &Background,
