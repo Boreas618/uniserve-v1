@@ -1062,10 +1062,19 @@ impl Scheduler {
                     self.admit();
                 }
             }
-            Completion::Shortage { .. } => {
+            Completion::Shortage { .. }
+                if !self
+                    .handoff
+                    .imports
+                    .get(&owner)
+                    .is_some_and(|entry| entry.is_precopy() && !entry.held.is_empty()) =>
+            {
                 self.abandon_follower(owner);
             }
-            Completion::Failed | Completion::Refused { .. } => {
+            // A failed follow batch only rolls back its own pages. The pre-copy
+            // holder still owns all earlier deliveries, so a continuation can
+            // adopt them and request just the positions it lacks.
+            Completion::Shortage { .. } | Completion::Failed | Completion::Refused { .. } => {
                 let drop_empty = self.handoff.imports.get_mut(&owner).is_some_and(|entry| {
                     if let ImportPhase::Following {
                         follow_active,
