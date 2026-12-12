@@ -1,4 +1,7 @@
-//! Run both NVFP4 projections between routing and the shared expert using the fused layer's weights.
+//! A prompt step's routed experts, both NVFP4 projections between routing and the shared expert,
+//! over the weights the fused decoder layers read. A gated delta layer and a sparse attention layer
+//! store their experts in one layout, that of the routed-expert kernel (`gdn/experts.cuh`), so one
+//! module of a rank shape serves both.
 
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::kernel::Kernel;
@@ -6,9 +9,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 
 use super::{expect_contiguous, require_sm10x};
-use crate::fused::ops::{
-    DeltaShape, PackedExperts, PackedExpertsArgs, SPARSE_HIDDEN as HIDDEN, SparseShape,
-};
+use crate::fused::ops::{DeltaShape, PackedExperts, PackedExpertsArgs, SPARSE_HIDDEN as HIDDEN};
 
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
@@ -22,21 +23,22 @@ const PREFILL: Source = Source::Cuda {
         kernel_file!("common.cuh", "gdn/common.cuh"),
         kernel_file!("tc.cuh", "gdn/tc.cuh"),
         kernel_file!("weights.cuh", "gdn/weights.cuh"),
-        kernel_file!("fp4.h", "qsa/fp4.h"),
-        kernel_file!("shape.h", "qsa/shape.h"),
-        kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
     ],
     module: "build",
 };
 
-/// Both products group scales by 64 columns. The last delta tile may hold only 32 value columns.
+/// Refuses a rank's routed-expert stacks unless they hold `columns` intermediate columns of every
+/// expert in the routed-expert kernel's layout. The values are padded to a multiple of 32
+/// columns, because a rank's last part of an expert's channels may hold only 32 of them. The block
+/// scales are padded to a multiple of 64 columns, because the 128x4 scale atom covers 128 gate and
+/// up rows (64 channels of each) and four 16-value blocks of the down projection's columns.
+/// `up_gate` holds an expert's gate and up rows, `down` its output rows.
 pub(super) fn check_stacks(
     name: &str,
     columns: usize,
-    indexed: bool,
     [up_gate, up_scales, down, down_scales]: [&Tensor; 4],
 ) -> Result<()> {
-    let values = columns.next_multiple_of(if indexed { 64 } else { 32 });
+    let values = columns.next_multiple_of(32);
     let scales = columns.next_multiple_of(64);
     for (field, tensor, dims, dtype) in [
         (
@@ -71,10 +73,7 @@ impl Kernel<PackedExperts> for Products {
         const NAME: &str = "packed_experts";
         let sms = require_sm10x(NAME)?.multiprocessors as usize;
         let rows = a.hidden.len();
-        let (Some(delta), Some(sparse)) = (
-            DeltaShape::of_ranks(a.ranks),
-            SparseShape::of_ranks(a.ranks),
-        ) else {
+        let Some(delta) = DeltaShape::of_ranks(a.ranks) else {
             return Err(Error::new(format!(
                 "the two expert projections cannot be sharded across {} ranks",
                 a.ranks
@@ -83,7 +82,6 @@ impl Kernel<PackedExperts> for Products {
         check_stacks(
             NAME,
             delta.columns,
-            a.indexed != 0,
             [a.up_gate, a.up_gate_scales, a.down, a.down_scales],
         )?;
         for (name, tensor, dims, dtype) in [
@@ -116,17 +114,19 @@ impl Kernel<PackedExperts> for Products {
                 ("ranks", Value::from(a.ranks)),
                 ("key_heads", Value::from(delta.key_heads)),
                 ("value_heads", Value::from(delta.value_heads)),
-                ("heads", Value::from(sparse.heads)),
                 ("columns", Value::from(delta.columns)),
             ],
         )?;
 
-        // Both projections reuse the quantized inputs. Each expert input row has two 32-bit routing
-        // fields. Store outputs by route slot to keep accumulation independent of expert scheduling.
+        // Each token is quantized once, its NVFP4 codes then their block scales, for every expert
+        // it routes to. `scales` holds each expert's (gate, up) GEMM1 output scales, the two
+        // activation scales and each expert's GEMM2 output scale; `counts` each expert's tokens and
+        // the kernel's next task; `routes` each expert's list of route slots, two 32-bit fields an
+        // entry. Outputs are stored by route slot, so their sum is independent of the experts'
+        // schedule.
         let mut quantized = Tensor::temporary(&[rows, HIDDEN / 2 + HIDDEN / 16], DType::U8);
         let mut scales = Tensor::temporary(&[3 * EXPERTS + 2], DType::F32);
         let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::U32);
-        let mut active = Tensor::temporary(&[EXPERTS], DType::U32);
         let mut routes = Tensor::temporary(&[EXPERTS, rows, 2], DType::U32);
         let mut routed = Tensor::temporary(&[rows, TOP, HIDDEN], DType::F32);
         compute::launch(
@@ -148,13 +148,11 @@ impl Kernel<PackedExperts> for Products {
                 Arg::Clobber(&mut quantized),
                 Arg::Clobber(&mut scales),
                 Arg::Clobber(&mut counts),
-                Arg::Clobber(&mut active),
                 Arg::Clobber(&mut routes),
                 Arg::Clobber(&mut routed),
                 Arg::Write(a.out),
                 Arg::from(rows),
                 Arg::from(sms),
-                Arg::from(a.indexed),
             ],
         )
     }

@@ -18,10 +18,10 @@ use super::super::{expect_contiguous, require_sm10x};
 
 use super::{
     BUFFER, COMPRESS, EXPERTS, Extents, FOUR, Field, HEAD, HISTOGRAM_COLUMNS, Hyper, HyperWeights,
-    INDEX_HEAD, Launch, MAX_ROWS, RADIX_COLUMNS, RADIX_WIDE_COLUMNS, SELECT_HISTOGRAM,
-    SELECT_PARTITION, SELECT_RADIX, SELECTION, STATE_BYTES, Stage, TOP, block_stride,
-    expert_segments, lamport_bytes, module_of, product, radix_parts, rows_of, run_hyper, shape_of,
-    splits_of,
+    INDEX_HEAD, Launch, MAX_ROWS, QUANTIZED_ROW, RADIX_COLUMNS, RADIX_WIDE_COLUMNS,
+    SELECT_HISTOGRAM, SELECT_PARTITION, SELECT_RADIX, SELECTION, STATE_BYTES, Stage, TOP,
+    block_stride, lamport_bytes, module_of, product, radix_parts, routed_parts, rows_of, run_hyper,
+    shape_of, splits_of,
 };
 
 /// Incoming hyper-connected residual streams and optional pending block output + combine logits
@@ -724,7 +724,6 @@ fn run_experts_and_combine(
     crate::kernels::experts::check_stacks(
         "sparse_layer",
         rt.shape.columns,
-        true,
         [
             experts.up_gate,
             experts.up_gate_scales,
@@ -742,59 +741,54 @@ fn run_experts_and_combine(
         )));
     }
     let at = rt.at;
-    let routes = at.rows * TOP;
-    let groups = routes.min(EXPERTS);
+    let choices = at.rows * TOP;
     let fuse_router = matches!(at.rows, FOUR | 32);
     let mut router = match fuse_router {
         true => Tensor::temporary(&[at.rows, rt.shape.gate_rows()], DType::F32),
         false => product(moe_input, experts.gate, DType::F32)?,
     };
-    let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::I32);
-    let mut active = Tensor::temporary(&[EXPERTS], DType::I32);
-    let mut route_rows = Tensor::temporary(&[EXPERTS * at.rows], DType::I32);
-    let mut route_slots = Tensor::temporary(&[EXPERTS * at.rows], DType::I32);
-    let mut slot_experts = Tensor::temporary(&[routes], DType::I32);
-    let mut slot_indices = Tensor::temporary(&[routes], DType::I32);
-    let mut route_weights = Tensor::temporary(&[routes], DType::F32);
-    let mut route_scales = Tensor::temporary(&[routes], DType::F32);
+    // The step as the routed experts' kernel reads it (`sparse_layer.h`): each expert's tokens
+    // and the job counter, each expert's list of its tokens (a token and its slot, its weight;
+    // lists `MAX_ROWS` apart), each choice's expert, weight and first output scales, and the
+    // quantized input.
+    let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::U32);
+    let mut lists = Tensor::temporary(&[EXPERTS * MAX_ROWS * 2], DType::U32);
+    let mut choice_experts = Tensor::temporary(&[choices], DType::I32);
+    let mut choice_weights = Tensor::temporary(&[choices], DType::F32);
+    let mut choice_scales = Tensor::temporary(&[choices * 2], DType::F32);
     let mut shared_mid = Tensor::temporary(&[at.rows, rt.shape.columns], DType::Bf16);
-    let mut quantized = Tensor::temporary(&[at.rows, SPARSE_HIDDEN / 2], DType::U8);
-    let mut quantized_scales = Tensor::temporary(&[at.rows, SPARSE_HIDDEN / 16], DType::U8);
-    // The four-row first product's two K halves of an expert's segment rows (`fp4.h`).
-    let expert_rows = 128 * expert_segments(rt.shape);
-    let mut expert_partials = match at.rows {
-        FOUR => Tensor::temporary(&[groups * 2 * at.rows * expert_rows], DType::F32),
-        _ => Tensor::unbound(),
-    };
-    let mut routed = Tensor::temporary(&[routes, SPARSE_HIDDEN], DType::F32);
+    let mut quantized = Tensor::temporary(&[at.rows, QUANTIZED_ROW], DType::U8);
+    let parts = routed_parts(rt.shape, at.rows);
+    let mut routed = Tensor::temporary(&[choices * parts, SPARSE_HIDDEN], DType::F32);
     Launch::new(Stage::Experts)
         .step(at.rows, at.tokens, at.multiprocessors)
         .read(Field::BlockInput, moe_input)
         .read(Field::GateTiles, experts.gate_tiles)
         .integer(Field::FuseRouter, usize::from(fuse_router))
         .write(Field::Logits, &mut router)
-        .write(Field::Counts, &mut counts)
-        .write(Field::Active, &mut active)
-        .write(Field::RouteRows, &mut route_rows)
-        .write(Field::RouteSlots, &mut route_slots)
-        .write(Field::SlotExperts, &mut slot_experts)
-        .write(Field::SlotIndices, &mut slot_indices)
-        .write(Field::RouteWeights, &mut route_weights)
-        .write(Field::RouteScales, &mut route_scales)
+        .write(Field::ExpertCounts, &mut counts)
+        .write(Field::ExpertLists, &mut lists)
+        .write(Field::ChoiceExperts, &mut choice_experts)
+        .write(Field::ChoiceWeights, &mut choice_weights)
+        .write(Field::ChoiceScales, &mut choice_scales)
         .write(Field::SharedMid, &mut shared_mid)
         .write(Field::Quantized, &mut quantized)
-        .write(Field::QuantizedScales, &mut quantized_scales)
         .read(Field::UpGate, experts.up_gate)
         .read(Field::UpGateScales, experts.up_gate_scales)
         .read(Field::Down, experts.down)
         .read(Field::DownScales, experts.down_scales)
         .read(Field::FirstScales, experts.first_scales)
         .read(Field::SecondScales, experts.second_scales)
-        .bound_mut(Field::ExpertPartials, &mut expert_partials)
         .write(Field::Routed, &mut routed)
         .run(&rt.module)?;
-    drop((quantized, quantized_scales, expert_partials));
-    drop((counts, active, route_rows, route_slots, slot_indices));
+    drop((
+        counts,
+        lists,
+        choice_experts,
+        choice_weights,
+        choice_scales,
+        quantized,
+    ));
 
     // Fuse `shared_down` directly into `Stage::Combine` for all step sizes (`rows <= 256`),
     // avoiding the separate non-PDL `shared_down` GEMM and `[rows, 2560]` F32 buffer.
@@ -804,11 +798,7 @@ fn run_experts_and_combine(
         .read(Field::SharedMid, &shared_mid)
         .read(Field::SharedDown, experts.shared_down)
         .read(Field::Routed, &routed)
-        .read(Field::RouteWeights, &route_weights)
-        .read(Field::RouteScales, &route_scales)
         .read(Field::Logits, &router)
-        .read(Field::SlotExperts, &slot_experts)
-        .read(Field::SecondScales, experts.second_scales)
         .write(Field::Combined, &mut combined)
         .symmetric(&mut rt.buffer)
         .run_along(rt.axis, &rt.module)?;
