@@ -176,7 +176,13 @@ pub open(crate) spec fn commit_pval(
 
 /// What the commit of `r` leaves in `post`, cell by cell and entry by entry: the facts
 /// `lemma_commit_refines` turns into `spec_commit`.
-pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>) -> bool {
+pub open(crate) spec fn commit_landed(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+) -> bool {
     let p = pre.reqs@[r];
     let q = post.reqs@[r];
     let s = p.steps@[0];
@@ -213,7 +219,7 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
         &&& q.live@ == p.live@
         &&& q.lval@ == p.lval@
         &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==>
-            commit_cell(pre, p, snaps, c, k, #[trigger] q.tab@[c]@[k])
+            commit_cell(pre, p, snaps, adopted, c, k, #[trigger] q.tab@[c]@[k])
         &&& q.pval@ == commit_pval(pre, p, q.tab@)
     }
 }
@@ -375,7 +381,14 @@ pub(crate) proof fn lemma_commit_dev(pre: Contexts, r: int, q: Request)
 /// positions newly fill, and the commit leaves it as it is: a private block there lies within
 /// the committed positions (a duplicate an earlier commit kept, or a block a request that writes
 /// nothing filled), which no window passes there.
-pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+pub(crate) proof fn lemma_commit_outside(
+    pre: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+)
     requires
         pre.state_wf(),
         commit_landing(pre, r),
@@ -385,7 +398,7 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
         k < commit_lo(pre, pre.reqs@[r], c) || k >= commit_hi(pre, pre.reqs@[r], c),
     ensures
         !commit_full(pre, pre.reqs@[r], c, k),
-        commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
+        commit_cell(pre, pre.reqs@[r], snaps, adopted, c, k, pre.reqs@[r].tab@[c]@[k]),
 {
     let p = pre.reqs@[r];
     assert(pre.reqs@[r] == p);
@@ -441,7 +454,14 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
 /// window after advancing to `kept`) is neither passed by the window nor newly filled nor
 /// dropped: it stays unchanged and adds nothing to the catalogue.
 #[verifier::spinoff_prover]
-proof fn lemma_commit_window_mid(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+proof fn lemma_commit_window_mid(
+    pre: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+)
     requires
         pre.state_wf(),
         commit_landing(pre, r),
@@ -455,7 +475,7 @@ proof fn lemma_commit_window_mid(pre: Contexts, r: int, snaps: Seq<usize>, c: in
                 / (pre.block_size as int),
     ensures
         !commit_full(pre, pre.reqs@[r], c, k),
-        commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
+        commit_cell(pre, pre.reqs@[r], snaps, adopted, c, k, pre.reqs@[r].tab@[c]@[k]),
 {
     let p = pre.reqs@[r];
     assert(pre.reqs@[r] == p);
@@ -718,6 +738,33 @@ proof fn lemma_commit_memo_slice(
     }
 }
 
+/// Whether cell `(c, k)` lies in any half-open range of `adopted`.
+fn is_adopted(adopted: &[CellRange], c: usize, k: usize) -> (res: bool)
+    ensures
+        res == commit_adopted(adopted@, c as int, k as int),
+{
+    let len = adopted.len();
+    let mut i: usize = 0;
+    while i < len
+        invariant
+            0 <= i <= len,
+            len == adopted@.len(),
+            forall|j: int| 0 <= j < i as int ==> !(
+                (#[trigger] adopted@[j]).context as int == c as int
+                && adopted@[j].start as int <= k as int
+                && (k as int) < adopted@[j].end as int
+            ),
+        decreases len - i,
+    {
+        let r = adopted[i];
+        if r.context == c && r.start <= k && k < r.end {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 /// Read-only commit context shared across [`Contexts::land_row`], [`Contexts::land_range`],
 /// [`Contexts::land_cell`], [`Contexts::land_filled`], and [`Contexts::land_snapshot`].
 struct CommitEnv<'a> {
@@ -725,6 +772,7 @@ struct CommitEnv<'a> {
     inputs: &'a Vec<Placeholder>,
     chain: &'a Vec<Key>,
     memo: &'a [Key],
+    adopted: &'a [CellRange],
     computation: Key,
     b: usize,
     n: usize,
@@ -777,12 +825,13 @@ impl Contexts {
     /// snapshot, whatever `snapshots` lists. Emits `Output::Rejected` and changes nothing else
     /// when the request is not running, its oldest step has not run, or `snapshots` lists a
     /// context that is not overwritten, or any for a request that writes nothing.
-    pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>)
+    pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>, adopted: Vec<CellRange>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_commit(*old(self), *final(self), request, snapshots@) || spec_stutter(*old(self), *final(self)),
+            spec_commit(*old(self), *final(self), request, snapshots@, adopted@)
+                || spec_stutter(*old(self), *final(self)),
     {
         if request >= self.reqs.len() {
             self.emit(Output::Rejected { reason: "commit: no such request" });
@@ -828,7 +877,7 @@ impl Contexts {
         // them: the blocks the commit empties at or past it only an unplaced reservation made
         // private.
         let marks = unplaced_marks(&self.reqs[request], &self.decls, Ghost(*self), Ghost(request as int));
-        self.land(request, boundary, &mask, &marks, Ghost(snapshots@));
+        self.land(request, boundary, &mask, &marks, adopted.as_slice(), Ghost(snapshots@));
     }
 
     /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: those
@@ -931,6 +980,7 @@ impl Contexts {
         boundary: usize,
         mask: &Vec<bool>,
         marks: &Vec<usize>,
+        adopted: &[CellRange],
         snaps: Ghost<Seq<usize>>,
     )
         requires
@@ -944,7 +994,7 @@ impl Contexts {
                 (#[trigger] mask@[c] == commit_snap(*old(self), old(self).reqs@[r as int], snaps@, c)),
         ensures
             final(self).wf(),
-            spec_commit(*old(self), *final(self), r, snaps@),
+            spec_commit(*old(self), *final(self), r, snaps@, adopted@),
     {
         hide(crate::collections::seqs_to_map);
         hide(spec_chain);
@@ -1164,7 +1214,7 @@ impl Contexts {
                 req.tab@.len() == nc,
                 forall|cc: int| 0 <= cc < nc ==> (#[trigger] req.tab@[cc])@.len() == ni,
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>
-                    commit_cell(pre, p, snaps@, cc, k, #[trigger] req.tab@[cc]@[k]),
+                    commit_cell(pre, p, snaps@, adopted@, cc, k, #[trigger] req.tab@[cc]@[k]),
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
@@ -1230,6 +1280,7 @@ impl Contexts {
                     inputs: &req.inputs,
                     chain: &req.chain,
                     memo,
+                    adopted,
                     computation,
                     b,
                     n,
@@ -1257,6 +1308,7 @@ impl Contexts {
                     inputs: &req.inputs,
                     chain: &req.chain,
                     memo: empty_memo.as_slice(),
+                    adopted,
                     computation,
                     b,
                     n,
@@ -1281,13 +1333,13 @@ impl Contexts {
                 // An overwritten context that takes no snapshot keeps its cells.
                 proof {
                     assert forall|k: int| 0 <= k < ni implies
-                        commit_cell(pre, p, snaps@, c as int, k, #[trigger] req.tab@[c as int]@[k]) by {};
+                        commit_cell(pre, p, snaps@, adopted@, c as int, k, #[trigger] req.tab@[c as int]@[k]) by {};
                     lemma_map_at_advance(pre, p, snaps@, out.map.map_view(), c as int, 0, c as int + 1, 0);
                 }
             }
             proof {
                 assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < ni implies
-                    commit_cell(pre, p, snaps@, cc, k, #[trigger] req.tab@[cc]@[k]) by {};
+                    commit_cell(pre, p, snaps@, adopted@, cc, k, #[trigger] req.tab@[cc]@[k]) by {};
                 assert forall|cc: int|
                     0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
                 implies row_snap_slot_ok(#[trigger] req.tab@[cc]@, req.snap_slot@[cc], ni as int) by {
@@ -1357,7 +1409,7 @@ impl Contexts {
                         if d.kind == Kind::Overwrite {
                             assert(row_snap_slot_ok(qr.tab@[cc]@, qr.snap_slot@[cc], ni as int));
                         } else {
-                            assert(commit_cell(pre, p, snaps@, cc, kk, qr.tab@[cc]@[kk]));
+                            assert(commit_cell(pre, p, snaps@, adopted@, cc, kk, qr.tab@[cc]@[kk]));
                             assert(commit_reserved(pre, p, cc) == spec_upper(qr) + if qr.steps@.len() > 0 { d.ahead as int } else { 0 });
                             match qr.tab@[cc]@[kk] {
                                 Cell::Empty => {},
@@ -1557,9 +1609,9 @@ impl Contexts {
                     }
                 };
             };
-            assert(commit_landed(pre, post, r as int, snaps@));
-            lemma_commit_refines(pre, post, r as int, snaps@);
-            lemma_commit_preserves(pre, post, r as int, snaps@);
+            assert(commit_landed(pre, post, r as int, snaps@, adopted@));
+            lemma_commit_refines(pre, post, r as int, snaps@, adopted@);
+            lemma_commit_preserves(pre, post, r as int, snaps@, adopted@);
             reveal(spec_commit);
             assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) && post.entry(gg, d).id.is_some() implies
                 pre.has(gg, d) && pre.entry(gg, d).id == post.entry(gg, d).id
@@ -1582,15 +1634,21 @@ impl Contexts {
             lemma_snap_slot_same_reqs(before_emit, post);
             lemma_digests_same_reqs(before_emit, post);
             lemma_free_hint_same_reqs(before_emit, post);
-            Self::lemma_commit_tail_count(pre, post, r, snaps@);
+            Self::lemma_commit_tail_count(pre, post, r, snaps@, adopted@);
         }
     }
 
     /// `Commit` never inserts a `KeyForm::Tail` block, so `tail_count_inv` is preserved.
-proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps: Seq<usize>)
+proof fn lemma_commit_tail_count(
+    pre: Contexts,
+    post: Contexts,
+    r: usize,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.tail_count_inv(),
-        spec_commit(pre, post, r, snaps),
+        spec_commit(pre, post, r, snaps, adopted),
         post.tail_count@ == pre.tail_count@,
     ensures
         post.tail_count_inv(),
@@ -1690,7 +1748,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             commit_inserted(env._pre@, env._pre@.reqs@[env._r@].group as int, final(out).map.map_view(), final(out).inserted.dom_spec()),
             final(row)@.len() == env._pre@.num_indices,
             forall|k: int| 0 <= k < env._pre@.num_indices as int ==>
-                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, bounds.c as int, k, #[trigger] final(row)@[k]),
+                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, env.adopted@, bounds.c as int, k, #[trigger] final(row)@[k]),
     {
         hide(crate::collections::seqs_to_map);
         hide(spec_chain);
@@ -1748,7 +1806,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         // The cells below `lo` add nothing to the catalogue.
         proof {
             assert forall|k2: int| 0 <= k2 < ni && k2 < lo as int implies !#[trigger] commit_fresh(pre, p, c as int, k2) by {
-                lemma_commit_outside(pre, r, snaps, c as int, k2);
+                lemma_commit_outside(pre, r, snaps, env.adopted@, c as int, k2);
             };
             lemma_map_at_advance(pre, p, snaps, out.map.map_view(), c as int, 0, c as int, lo as int);
         }
@@ -1767,10 +1825,10 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         proof {
             assert forall|k2: int| slide_hi as int <= k2 < adv as int implies {
                 &&& !commit_full(pre, p, c as int, k2)
-                &&& commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
+                &&& commit_cell(pre, p, snaps, env.adopted@, c as int, k2, #[trigger] row@[k2])
             } by {
                 assert(row@[k2] == p.tab@[c as int]@[k2]);
-                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+                lemma_commit_window_mid(pre, r, snaps, env.adopted@, c as int, k2);
             };
             assert forall|c2: int, k2: int|
                 0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
@@ -1780,7 +1838,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 exists|y: Key| out.map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
             by {
                 assert(c2 == c as int && slide_hi as int <= k2 < adv as int);
-                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+                lemma_commit_window_mid(pre, r, snaps, env.adopted@, c as int, k2);
             };
             lemma_map_at_advance(pre, p, snaps, out.map.map_view(), c as int, slide_hi as int, c as int, adv as int);
         }
@@ -1798,10 +1856,10 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
 
         // The cells outside `[lo .. slide_hi) ∪ [adv .. hi)` stay unchanged and add nothing.
         proof {
-            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
+            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, env.adopted@, c as int, k2, #[trigger] row@[k2]) by {
                 if k2 < lo as int || k2 >= hi as int {
                     assert(row@[k2] == p.tab@[c as int]@[k2]);
-                    lemma_commit_outside(pre, r, snaps, c as int, k2);
+                    lemma_commit_outside(pre, r, snaps, env.adopted@, c as int, k2);
                 } else if k2 < slide_hi as int {
                     assert(row@[k2] == mid_row[k2]);
                 } else if k2 < adv as int {
@@ -1814,7 +1872,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 && #[trigger] commit_fresh(pre, p, c2, k2) implies
                 exists|y: Key| out.map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
             by {
-                lemma_commit_outside(pre, r, snaps, c as int, k2);
+                lemma_commit_outside(pre, r, snaps, env.adopted@, c as int, k2);
             };
             lemma_map_at_advance(pre, p, snaps, out.map.map_view(), c as int, hi as int, c as int + 1, 0);
         }
@@ -1877,7 +1935,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         ensures
             final(row)@.len() == old(row)@.len(),
             forall|k2: int| 0 <= k2 < env._pre@.num_indices as int ==> if span.start as int <= k2 < span.end as int {
-                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, span.c as int, k2, #[trigger] final(row)@[k2])
+                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, env.adopted@, span.c as int, k2, #[trigger] final(row)@[k2])
             } else {
                 final(row)@[k2] == old(row)@[k2]
             },
@@ -1952,7 +2010,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 row0.len() == ni,
                 forall|k2: int| start as int <= k2 < end as int ==> row0[k2] == p.tab@[c as int]@[k2],
                 forall|k2: int| 0 <= k2 < ni ==> if start as int <= k2 < k as int {
-                    commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
+                    commit_cell(pre, p, snaps, env.adopted@, c as int, k2, #[trigger] row@[k2])
                 } else {
                     row@[k2] == row0[k2]
                 },
@@ -2038,7 +2096,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         ensures
             final(row)@.len() == old(row)@.len(),
             forall|k2: int| 0 <= k2 < old(row)@.len() && k2 != pos.k ==> #[trigger] final(row)@[k2] == old(row)@[k2],
-            commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, pos.c as int, pos.k as int, final(row)@[pos.k as int]),
+            commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, env.adopted@, pos.c as int, pos.k as int, final(row)@[pos.k as int]),
             final(out).map.wf(),
             final(out).inserted.wf(),
             Contexts::group_held_ok(final(group).held, final(group).holders@, env._pre@.reqs@.len() as int, env._pre@.decls@.len() as int, env._pre@.num_indices as int),
@@ -2162,7 +2220,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             },
         }
         proof {
-            assert(commit_cell(pre, p, snaps, c as int, k as int, row@[k as int]));
+            assert(commit_cell(pre, p, snaps, env.adopted@, c as int, k as int, row@[k as int]));
         }
     }
 
@@ -2207,7 +2265,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 == Contexts::named_at(old(out).map.map_view(), x),
             commit_map_at(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, final(out).map.map_view(), c as int, k as int + 1),
             commit_inserted(env._pre@, env._pre@.reqs@[env._r@].group as int, final(out).map.map_view(), final(out).inserted.dom_spec()),
-            commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, c as int, k as int, cell),
+            commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, env.adopted@, c as int, k as int, cell),
     {
         // The invariant's request and catalogue clauses are carried to the lemmas, not read here.
         hide(Contexts::req_inv);
@@ -2276,15 +2334,23 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         let block_key = BlockKey { computation, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
         let known = out.map.contains_key(&d);
         if known && !out.inserted.contains_key(&d) {
-            // A duplicate: the group held the key before the commit.
+            // A duplicate: the group held the key before the commit. When the pool already holds
+            // the group's shared block in place at `(c, k)` (`is_adopted`), the cell becomes
+            // `Cell::Shared(d)` so `Contexts` counts this request as a holder; otherwise it stays
+            // the request's own private copy (`Cell::Own`).
             out.published.push((c, k, block_key));
+            let adopted_cell = is_adopted(env.adopted, c, k);
             proof {
                 assert(m0.contains_key(d));
                 assert(pre.has(p.group as int, d));
                 assert(commit_dup(pre, p, c as int, k as int));
                 lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
             }
-            Cell::Own
+            if adopted_cell {
+                Cell::Shared(d)
+            } else {
+                Cell::Own
+            }
         } else if known {
             // An earlier block of this commit was published under the same key: this one is
             // published with it.
@@ -2394,7 +2460,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             commit_inserted(env._pre@, env._pre@.reqs@[env._r@].group as int, final(out).map.map_view(), final(out).inserted.dom_spec()),
             final(row)@.len() == env._pre@.num_indices,
             forall|k: int| 0 <= k < env._pre@.num_indices as int ==>
-                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, c as int, k, #[trigger] final(row)@[k]),
+                commit_cell(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, env.adopted@, c as int, k, #[trigger] final(row)@[k]),
             row_snap_slot_ok(final(row)@, Some(new_snap), env._pre@.num_indices as int),
     {
         hide(crate::collections::seqs_to_map);
@@ -2545,7 +2611,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
         );
         proof {
-            assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, c as int, k, #[trigger] row@[k]) by {
+            assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, env.adopted@, c as int, k, #[trigger] row@[k]) by {
                 if k == idx as int {
                     assert(row@[k] == Cell::Shared(d));
                 } else {

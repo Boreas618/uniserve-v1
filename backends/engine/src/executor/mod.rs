@@ -60,9 +60,9 @@ use crossbeam_channel::{Receiver, Sender};
 use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
-use crate::batch::{BatchOutput, ScheduleOutput};
+use crate::batch::{BatchOutput, ErrorCode, ScheduleOutput};
 pub use crate::scheduler::Executor;
-use crate::scheduler::{Error, Message};
+use crate::scheduler::{BatchFailure, Error, FailureSource, Message};
 use crate::worker::completion::{Status, Submission};
 
 /// The executor of one scheduler's worker groups over the node's workers and peers (module
@@ -274,7 +274,7 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
                     let _ = inbox.send(Message::Submit(finished));
                 }
                 let batch = Arc::try_unwrap(batch).unwrap_or_else(|shared| (*shared).clone());
-                let _ = inbox.send(Message::Output(batch, output.map_err(Error::Executor)));
+                let _ = inbox.send(Message::Output(batch, output.map_err(Error::Batch)));
             }
 
             Wait::Map(id, submission) => {
@@ -307,26 +307,75 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
 }
 
 /// What a submission returned once it completed: a batch's output and the requests the group's
-/// workers hand back for the submission queue; or the failure in words, the refusal of a job the
-/// route did not take included, with the `Finish { ok: false }` of each copy that had started
-/// with a failed batch, which the group's workers applied and stamped
-/// (`worker::Error::finished`; none for any other failure).
+/// workers hand back for the submission queue; or a structured [`BatchFailure`] preserving error
+/// class, originating rank/source, and fatality, with the `Finish { ok: false }` of each copy that
+/// had started with a failed batch (`worker::Error::finished`; none for any other failure).
 fn returned(
     submission: crate::worker::Result<Submission>,
-) -> Result<(BatchOutput, Vec<runtime::Request>), (String, Vec<runtime::Request>)> {
+) -> Result<(BatchOutput, Vec<runtime::Request>), (BatchFailure, Vec<runtime::Request>)> {
     match submission.map(|submission| submission.wait()) {
         Ok(Status::Success(returned)) => Ok(returned),
         Ok(Status::Failed(fault)) => {
-            let finished = fault
-                .downcast_ref::<crate::worker::Error>()
-                .map_or_else(Vec::new, |error| error.finished().to_vec());
-            Err((fault.to_string(), finished))
+            if let Some(error) = fault.downcast_ref::<crate::worker::Error>() {
+                let finished = error.finished().to_vec();
+                let source = error
+                    .source_rank()
+                    .map_or(FailureSource::GroupJoin, FailureSource::Rank);
+                // If every rank in the group only returned a secondary `PrepareAborted` with no
+                // recoverable primary cause, fail closed as a fatal worker failure.
+                let (code, fatal) = if error.is_prepare_aborted() {
+                    (ErrorCode::FatalWorkerFailure, true)
+                } else {
+                    let code = error.code();
+                    (code, error.is_fatal() || code.fatal())
+                };
+                Err((
+                    BatchFailure {
+                        source,
+                        code,
+                        fatal,
+                        message: error.to_string(),
+                    },
+                    finished,
+                ))
+            } else {
+                Err((
+                    BatchFailure {
+                        source: FailureSource::GroupJoin,
+                        code: ErrorCode::FatalWorkerFailure,
+                        fatal: true,
+                        message: fault.to_string(),
+                    },
+                    Vec::new(),
+                ))
+            }
         }
         Ok(Status::Cancelled) => Err((
-            "the workers closed before they ran the job".to_owned(),
+            BatchFailure {
+                source: FailureSource::GroupJoin,
+                code: ErrorCode::FatalWorkerFailure,
+                fatal: true,
+                message: "the workers closed before they ran the job".to_owned(),
+            },
             Vec::new(),
         )),
-        Err(refused) => Err((refused.to_string(), refused.finished().to_vec())),
+        Err(refused) => {
+            let finished = refused.finished().to_vec();
+            let source = refused
+                .source_rank()
+                .map_or(FailureSource::Dispatch, FailureSource::Rank);
+            let code = refused.code();
+            let fatal = refused.is_fatal() || code.fatal();
+            Err((
+                BatchFailure {
+                    source,
+                    code,
+                    fatal,
+                    message: refused.to_string(),
+                },
+                finished,
+            ))
+        }
     }
 }
 

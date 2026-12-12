@@ -1009,10 +1009,12 @@ impl Thread {
             let gate = ticket.report_prepared();
             if let super::PrepareOutcome::Abort(reason) = self.queue.wait_prepare(&gate) {
                 self.runners[index].abort_prepared(batch.id);
-                let abort = Error::transport(format!(
-                    "batch {} aborted at cross-host prepare barrier: {reason}",
-                    batch.id.0
-                ));
+                let abort = Error::PrepareAborted {
+                    reason: format!(
+                        "batch {} aborted at cross-host prepare barrier: {reason}",
+                        batch.id.0
+                    ),
+                };
                 let err = self.failed(abort, sequence, Vec::new());
                 drop(written);
                 return Err(err);

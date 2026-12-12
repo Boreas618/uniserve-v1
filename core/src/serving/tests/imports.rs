@@ -12,17 +12,19 @@ fn arrive_importing(
 ) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(8),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: Some(through),
-        chain: None,
     }));
     settled(s)
 }
@@ -58,7 +60,7 @@ fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
     );
     assert!(!contains(&rest, |o| matches!(o, Output::Next(_))));
 
-    s.take(import.imported(vec![50]));
+    s.take(import.imported(vec![50], Vec::new()));
     let out = settled(&mut s);
     assert!(contains(
         &out,
@@ -137,7 +139,7 @@ fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() 
         Output::Release(_) | Output::Forget(_)
     )));
 
-    s.take(import.imported(Vec::new()));
+    s.take(import.imported(Vec::new(), Vec::new()));
     let out = settled(&mut s);
     assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(

@@ -329,10 +329,6 @@ pub(super) struct CacheBinding {
     /// The shared blocks the machine maps in its table, by `(context, index)`: those its
     /// admission and its commits mapped and those it published, until released.
     pub(super) shared: CellMap<Key>,
-    /// Subset of `shared` cells that entered the owner's BufferPool table via in-place
-    /// `Request::Take` while `core::contexts` retained them as duplicate `Cell::Own`, storing
-    /// `(group_index, key)` so release/forget/migration symmetrically decrements `AdoptedHolders`.
-    pub(super) adopted_shared: CellMap<(usize, Key)>,
     /// The positions of its overwritten contexts the pool placed for its current owner of which
     /// the machine has no cell, as `(class, position)`.
     pub(super) strays: BTreeSet<(u8, u32)>,
@@ -351,7 +347,6 @@ impl CacheBinding {
             writes,
             restore: None,
             shared: CellMap::default(),
-            adopted_shared: CellMap::default(),
             strays: BTreeSet::new(),
             decode_checkpoint: None,
             admission: AdmissionMap::default(),
@@ -365,13 +360,11 @@ impl CacheBinding {
         self.admission.clear_on_preempt()
     }
 
-    /// Consumes the binding's shared-block tables on `Forget`, returning its adopted-holder
-    /// `(group, key)` pairs and its shared block keys in descending `(context, index)` order so
-    /// tail/leaf blocks always release into LRU before earlier prefix roots.
-    pub(super) fn into_release_order(self) -> (Vec<(usize, Key)>, Vec<Key>) {
-        let adopted = self.adopted_shared.into_descending_values().collect();
-        let keys = self.shared.into_descending_values().collect();
-        (adopted, keys)
+    /// Consumes the binding's shared-block table on `Forget`, returning its shared block keys in
+    /// descending `(context, index)` order so tail/leaf blocks always release into LRU before
+    /// earlier prefix roots.
+    pub(super) fn into_release_order(self) -> Vec<Key> {
+        self.shared.into_descending_values().collect()
     }
 }
 
@@ -523,7 +516,7 @@ mod tests {
         binding.shared.insert((0, 1), Key([2; 32]));
         binding.shared.insert((1, 0), Key([4; 32]));
 
-        let (_, ordered) = binding.into_release_order();
+        let ordered = binding.into_release_order();
         assert_eq!(
             ordered,
             vec![Key([4; 32]), Key([3; 32]), Key([2; 32]), Key([1; 32])]

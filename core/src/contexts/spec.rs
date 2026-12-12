@@ -2308,11 +2308,27 @@ pub open(crate) spec fn commit_dup(pre: Contexts, p: Request, c: int, k: int) ->
     commit_full(pre, p, c, k) && pre.found(p.group as int, commit_pub_bytes(pre, p, c, k))
 }
 
-/// `commit_dup`, opaque, so that the new cells a commit leaves (`commit_cell`) name the
-/// catalogue lookup without unfolding it.
+/// Whether cell `(c, k)` lies in one of the half-open ranges `adopted` whose shared blocks the
+/// pool already holds in place for the request.
+pub open(crate) spec fn commit_adopted(adopted: Seq<CellRange>, c: int, k: int) -> bool {
+    exists|i: int| 0 <= i < adopted.len()
+        && (#[trigger] adopted[i]).context as int == c
+        && adopted[i].start as int <= k
+        && k < adopted[i].end as int
+}
+
+/// A duplicate filled block that stays private (`Cell::Own`): any duplicate not already held
+/// shared in place by the pool (`!commit_adopted`), opaque so `commit_cell` names the catalogue
+/// lookup without unfolding it.
 #[verifier::opaque]
-pub open(crate) spec fn commit_kept_dup(pre: Contexts, p: Request, c: int, k: int) -> bool {
-    commit_dup(pre, p, c, k)
+pub open(crate) spec fn commit_kept_dup(
+    pre: Contexts,
+    p: Request,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+) -> bool {
+    commit_dup(pre, p, c, k) && !commit_adopted(adopted, c, k)
 }
 
 pub open(crate) spec fn commit_fresh(pre: Contexts, p: Request, c: int, k: int) -> bool {
@@ -2380,14 +2396,22 @@ pub open(crate) spec fn commit_clear(pre: Contexts, p: Request, c: int, k: int, 
 /// an earlier commit took) is released, staying in the group's catalogue for later requests, so
 /// a request holds at most one snapshot of each overwritten context however many boundaries it
 /// commits. An overwritten context that takes none keeps its cells.
-pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<usize>, c: int, k: int, cell: Cell) -> bool {
+pub open(crate) spec fn commit_cell(
+    pre: Contexts,
+    p: Request,
+    snapshots: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+    cell: Cell,
+) -> bool {
     let b = pre.block_size as int;
     if commit_snap(pre, p, snapshots, c) && (k + 1) * b == commit_boundary(pre, p) {
         exists|x: Key| cell == Cell::Shared(x) && x.0@ == commit_snap_bytes(pre, p, c)
     } else if pre.decls@[c].kind == Kind::Append {
         if commit_dropped(pre, p, c, k) || commit_unheld(pre, p, c, k) {
             cell == Cell::Empty
-        } else if commit_full(pre, p, c, k) && !commit_kept_dup(pre, p, c, k) {
+        } else if commit_full(pre, p, c, k) && !commit_kept_dup(pre, p, adopted, c, k) {
             exists|x: Key| cell == Cell::Shared(x) && x.0@ == commit_pub_bytes(pre, p, c, k)
         } else {
             cell == p.tab@[c]@[k]
@@ -2552,7 +2576,13 @@ pub(crate) proof fn lemma_commit_skipped(pre: Contexts, p: Request)
 /// `Contexts.tla` `Commit(r)`: the oldest step lands with the `snapshots` the caller lists, none
 /// for a request that writes nothing or while publication is suspended.
 #[verifier::opaque]
-pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, snapshots: Seq<usize>) -> bool {
+pub open(crate) spec fn spec_commit(
+    pre: Contexts,
+    post: Contexts,
+    r: usize,
+    snapshots: Seq<usize>,
+    adopted: Seq<CellRange>,
+) -> bool {
     let b = pre.block_size as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
@@ -2611,7 +2641,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
             &&& q.lval@ == p.lval@
             &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==> {
                 let cell = #[trigger] q.tab@[c]@[k];
-                &&& commit_cell(pre, p, snapshots, c, k, cell)
+                &&& commit_cell(pre, p, snapshots, adopted, c, k, cell)
                 &&& cell == Cell::Own ==> forall|j: int| 0 <= j < b ==>
                     #[trigger] q.pval@[c][k][j] == if commit_clear(pre, p, c, k, j) { None } else { p.pval@[c][k][j] }
                 &&& cell != Cell::Own ==> q.pval@[c][k] == blank_val(pre.block_size as nat)

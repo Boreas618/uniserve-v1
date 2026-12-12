@@ -336,20 +336,15 @@ fn respond(
                     (Status::Success((output, requests)), Ok(ended)) => {
                         MainProcessResponse::result(output, &requests, ended)
                     }
-                    (Status::Success(_), Err(error)) => {
-                        MainProcessResponse::failed(error.to_string(), &[], 0)
-                    }
+                    (Status::Success(_), Err(error)) => MainProcessResponse::from_error(&error, 0),
                     (Status::Failed(error), ended) => {
-                        // A failed batch returns the `Finish` of each copy it started.
-                        let finished = error
-                            .downcast_ref::<Error>()
-                            .map_or(&[][..], Error::finished);
                         let ended = ended.unwrap_or(0);
-                        MainProcessResponse::failed(error.to_string(), finished, ended)
+                        MainProcessResponse::from_fault(error.as_ref(), ended)
                     }
-                    (Status::Cancelled, _) => {
-                        MainProcessResponse::failed("the job was cancelled".into(), &[], 0)
-                    }
+                    (Status::Cancelled, ended) => MainProcessResponse::cancelled(
+                        "the job was cancelled".into(),
+                        ended.unwrap_or(0),
+                    ),
                 };
                 if responses.send(FromPeer { id, response }).is_err() {
                     return;
@@ -366,12 +361,7 @@ type InstallOutcome = Status<(BatchOutput, Vec<Request>), Fault>;
 fn status_to_response(status: InstallOutcome) -> MainProcessResponse {
     match status {
         Status::Success((output, requests)) => MainProcessResponse::result(output, &requests, 0),
-        Status::Failed(error) => {
-            let finished = error
-                .downcast_ref::<Error>()
-                .map_or(&[][..], Error::finished);
-            MainProcessResponse::failed(error.to_string(), finished, 0)
-        }
+        Status::Failed(error) => MainProcessResponse::from_fault(error.as_ref(), 0),
         Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
     }
 }
@@ -655,7 +645,7 @@ fn upstream_link(
                                 &[],
                                 0,
                             ),
-                            Err(error) => MainProcessResponse::failed(error.to_string(), &[], 0),
+                            Err(error) => MainProcessResponse::from_error(&error, 0),
                         };
                     if let Err(error) = channel.send(&FromPeer { id, response }) {
                         failed = Some(format!("responding to the scheduler node: {error}"));
@@ -884,11 +874,7 @@ fn upstream_link(
                 }
                 Err(error) => {
                     let ended = group.map_or(Ok(0), |group| route.completed(group));
-                    let response = MainProcessResponse::failed(
-                        error.to_string(),
-                        error.finished(),
-                        ended.unwrap_or(0),
-                    );
+                    let response = MainProcessResponse::from_error(&error, ended.unwrap_or(0));
                     if let Err(error) = channel.send(&FromPeer { id, response }) {
                         failed = Some(format!("responding to the scheduler node: {error}"));
                         break;

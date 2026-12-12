@@ -228,6 +228,16 @@ pub struct Placeholder {
     pub digest: Key,
 }
 
+/// Half-open block index range `[start, end)` of appended context `context` whose shared blocks
+/// the buffer pool already holds in place for the request (for example via `Request::Take` during
+/// a same-layout continuation handoff).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRange {
+    pub context: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// Request context record held inside [`Contexts`].
 pub struct Request {
     pub state: RequestState,
@@ -277,26 +287,9 @@ pub struct Request {
 /// Every input reaching [`Contexts`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
-    /// Register a waiting request with its home group and prompt tokens, in the lowest free
-    /// slot or a new one.
-    ///
-    /// `salt` is the request's opaque isolation key (an adapter's identity, a client's cache
-    /// salt): the root of every key the request's blocks are named under, so requests of
-    /// different salts never share a block (C15 `SaltIsolated`). `skip_reading_prefix_cache`
-    /// makes every admission of the request start at depth 0, mapping nothing. `no_write` makes
-    /// its commits publish nothing: the blocks they fill stay its own.
-    AddRequest {
-        home: usize,
-        prompt: Vec<Token>,
-        inputs: Vec<Placeholder>,
-        salt: Vec<u8>,
-        skip_reading_prefix_cache: bool,
-        no_write: bool,
-        /// The chain values of the record computed beforehand, off the thread that steps the
-        /// layer ([`Chained`]); the layer computes them itself when absent or when they are of
-        /// another record or block size.
-        chain: Option<Chained>,
-    },
+    /// Register a waiting request with its home group, prompt tokens, placeholders, isolation key,
+    /// prefix-cache flags, and optional precomputed chain in the lowest free slot or a new one.
+    AddRequest(NewRequest),
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
     /// Reserve `bound` positions for `request`'s next step past `upper(r)`, and each appended
@@ -321,8 +314,14 @@ pub enum Input {
     Forward { request: usize, tokens: Vec<Token> },
     /// Land `request`'s oldest forwarded step (`steps[0]`), publishing filled blocks, taking the
     /// listed overwritten contexts' `snapshots` at the crossed committed boundary, and releasing
-    /// positions past the remaining in-flight reservation.
-    Commit { request: usize, snapshots: Vec<usize> },
+    /// positions past the remaining in-flight reservation. Any duplicate filled cell covered by
+    /// `adopted` is already held shared in place by the buffer pool (for example via `Take`), so
+    /// the cell transitions to `Cell::Shared` and counts as a holder instead of staying `Cell::Own`.
+    Commit {
+        request: usize,
+        snapshots: Vec<usize>,
+        adopted: Vec<CellRange>,
+    },
     /// End waiting or running request `request`, whatever steps it has in flight (none of them
     /// commits), releasing all private positions.
     Discard { request: usize },
@@ -529,15 +528,33 @@ pub(crate) struct GroupHeld {
     pub(crate) holders: Ghost<GroupHolders>,
 }
 
-/// Parameters for [`Contexts::add_request`].
-pub(crate) struct NewRequest {
-    pub(crate) home: usize,
-    pub(crate) prompt: Vec<Token>,
-    pub(crate) inputs: Vec<Placeholder>,
-    pub(crate) salt: Vec<u8>,
-    pub(crate) skip_reading_prefix_cache: bool,
-    pub(crate) no_write: bool,
-    pub(crate) given: Option<Chained>,
+/// Registration parameters for a new request in [`Contexts`] ([`Input::AddRequest`]) and
+/// [`crate::serving::Arrival`].
+///
+/// `salt` is the request's opaque isolation key (an adapter's identity, a client's cache salt): the
+/// root of every key the request's blocks are named under, so requests of different salts never
+/// share a block (C15 `SaltIsolated`). `skip_reading_prefix_cache` makes every admission of the
+/// request start at depth 0, mapping nothing. `no_write` makes its commits publish nothing: the
+/// blocks they fill stay its own.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewRequest {
+    /// The group whose ranks compute the request's steps.
+    pub home: usize,
+    /// The prompt's tokens (non-empty, shorter than the length limit).
+    pub prompt: Vec<Token>,
+    /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that no
+    /// other input takes, at least one.
+    pub inputs: Vec<Placeholder>,
+    /// The request's isolation key, opaque to the core: an adapter's identity, a client's cache
+    /// salt, or empty for none.
+    pub salt: Vec<u8>,
+    /// Whether admission skips reading cached prefix and host-tier blocks, starting at position 0.
+    pub skip_reading_prefix_cache: bool,
+    /// Whether commits publish no block and take no snapshot, keeping filled blocks private.
+    pub no_write: bool,
+    /// The chain values of the record computed beforehand, off the thread that steps the layer
+    /// ([`Chained`]); computed here when absent or of another record or block size.
+    pub chain: Option<Chained>,
 }
 
 /// Pure, deterministic context layer state machine (`Contexts.tla`), speaking positions only.
@@ -947,26 +964,24 @@ impl PartialEq for Request {
 
 impl Eq for Request {}
 
+impl Clone for NewRequest {
+    fn clone(&self) -> Self {
+        Self {
+            home: self.home,
+            prompt: self.prompt.clone(),
+            inputs: self.inputs.clone(),
+            salt: self.salt.clone(),
+            skip_reading_prefix_cache: self.skip_reading_prefix_cache,
+            no_write: self.no_write,
+            chain: self.chain.clone(),
+        }
+    }
+}
+
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest {
-                home,
-                prompt,
-                inputs,
-                salt,
-                skip_reading_prefix_cache,
-                no_write,
-                chain,
-            } => Self::AddRequest {
-                home: *home,
-                prompt: prompt.clone(),
-                inputs: inputs.clone(),
-                salt: salt.clone(),
-                skip_reading_prefix_cache: *skip_reading_prefix_cache,
-                no_write: *no_write,
-                chain: chain.clone(),
-            },
+            Self::AddRequest(req) => Self::AddRequest(req.clone()),
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {
                 request: *request,
@@ -985,9 +1000,14 @@ impl Clone for Input {
                 request: *request,
                 tokens: tokens.clone(),
             },
-            Self::Commit { request, snapshots } => Self::Commit {
+            Self::Commit {
+                request,
+                snapshots,
+                adopted,
+            } => Self::Commit {
                 request: *request,
                 snapshots: snapshots.clone(),
+                adopted: adopted.clone(),
             },
             Self::Discard { request } => Self::Discard { request: *request },
             Self::Withdraw { request } => Self::Withdraw { request: *request },

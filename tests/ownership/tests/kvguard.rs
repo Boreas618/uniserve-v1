@@ -11,7 +11,7 @@
 mod support;
 
 use hlse_core::Machine;
-use hlse_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use hlse_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, NewRequest, Output};
 use hlse_core::fault::RequestId;
 use hlse_core::key::Key;
 use hlse_core::serving::{Input as ServingInput, Output as ServingOutput};
@@ -96,7 +96,7 @@ fn b05_positions_past_a_request_s_length_are_refused() {
     let mut machine = Contexts::new(2, 4, 4, 2, declarations, 1, Key([1; 32]));
     step(
         &mut machine,
-        ContextInput::AddRequest {
+        ContextInput::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3],
             inputs: Vec::new(),
@@ -104,7 +104,7 @@ fn b05_positions_past_a_request_s_length_are_refused() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
     );
     step(&mut machine, ContextInput::Admit { request: 0 });
     let picked = step(

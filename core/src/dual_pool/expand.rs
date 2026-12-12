@@ -123,6 +123,8 @@ pub fn rw_headroom_units(rw_reserve_units: u32, quantum_units: u32) -> (u: u32)
 /// Active in-flight expansion emitted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpandFlight {
+    /// Monotonic per-pair flight sequence allocated by [`DualExpandPolicy`] (`>= 1`).
+    pub id: u64,
     pub target: Subregion,
     pub donor: Subregion,
     pub units: u32,
@@ -160,6 +162,9 @@ pub enum ExpandRule {
     InsufficientRwHeadroom,
     /// Zero expansion units requested.
     ZeroUnits,
+    /// Out-of-order, duplicate, or unversioned mirror update (`version <= current` or mismatched
+    /// `flight_id`).
+    StaleVersion,
 }
 
 /// Authoritative per-pair state held by [`DualExpandPolicy`].
@@ -171,14 +176,20 @@ pub struct DualPairState {
     pub quantum_units: u32,
     /// Total physical segments (`ro + rw + free`) backing this dual-arena pool.
     pub pool_units: u32,
+    /// Highest monotonic mirror version applied to `pool_units` (`0` before any update).
+    pub pool_version: u64,
     /// Currently mapped segments in `MutableArena` (`kv_rw`).
     pub rw_mapped: u32,
     /// Currently mapped segments in `ImmutableArena` (`kv_ro`).
     pub ro_mapped: u32,
     /// Authoritative open session count naming `kv_rw`.
     pub rw_sessions: u32,
+    /// Highest monotonic mirror version applied to `rw_sessions` (`0` before any update).
+    pub rw_sessions_version: u64,
     /// Authoritative open session count naming `kv_ro`.
     pub ro_sessions: u32,
+    /// Highest monotonic mirror version applied to `ro_sessions` (`0` before any update).
+    pub ro_sessions_version: u64,
     pub rw_resizing: bool,
     pub ro_resizing: bool,
     pub rw_bounded: bool,
@@ -187,6 +198,8 @@ pub struct DualPairState {
     pub rw_donor_pinned: bool,
     /// Event-driven pinned-donor bit for `ImmutableArena` as donor (`RoToRw` returned unchanged).
     pub ro_donor_pinned: bool,
+    /// Highest monotonic expansion flight sequence issued for this pair (`0` before first flight).
+    pub flight_seq: u64,
     pub in_flight: Option<ExpandFlight>,
 }
 
@@ -198,6 +211,8 @@ impl DualPairState {
         &&& match self.in_flight {
             None => true,
             Some(f) => {
+                &&& f.id >= 1
+                &&& f.id <= self.flight_seq
                 &&& f.units > 0
                 &&& f.target != f.donor
                 &&& (!f.from_free ==> (self.rw_sessions <= 1 && self.ro_sessions <= 1))
@@ -232,10 +247,12 @@ pub enum ExpandInput {
         pool_units: u32,
         quantum_units: u32,
     },
-    /// Update total physical pool capacity (`Message::PoolCapacity`).
-    SetPoolCapacity { rw_arena: u32, pool_units: u32 },
+    /// Update total physical pool capacity (`Message::PoolCapacity` / `Message::PoolFree`).
+    /// Rejected with [`ExpandRule::StaleVersion`] whenever `version <= pool_version`.
+    SetPoolCapacity { rw_arena: u32, pool_units: u32, version: u64 },
     /// Update authoritative session count naming `arena` (`kv_rw` or `kv_ro`).
-    SetSessions { arena: u32, sessions: u32 },
+    /// Rejected with [`ExpandRule::StaleVersion`] whenever `version` is not strictly newer.
+    SetSessions { arena: u32, sessions: u32, version: u64 },
     /// Enter or leave scheduler drain mode (`Message::Drain` / `Message::Resume`).
     SetDraining { draining: bool },
     /// Record whether `arena` has an in-flight `Resize`.
@@ -247,8 +264,13 @@ pub enum ExpandInput {
     /// Deterministic wake event: pages/blocks were freed or unheld in `arena`, clearing its
     /// `donor_pinned` bit so future cross-frontier shifts may retry without a wall-clock timer.
     DonorFreed { arena: u32 },
-    /// Cancel an in-flight expansion (e.g., if engine aborted or timed out a control-plane round-trip).
-    CancelInFlight { arena: u32 },
+    /// Cancel the in-flight expansion matching `flight_id` (e.g., when the operations thread
+    /// aborts an expansion or finds the donor pinned without performing a `Resize`).
+    ///
+    /// Rejected with [`ExpandRule::StaleVersion`] when no expansion is in flight or its sequence
+    /// differs from `flight_id`. When `donor_pinned` is `true` for a cross-frontier flight, marks
+    /// that flight's donor pinned directly without fabricating a synthetic `Resized` event.
+    CancelInFlight { arena: u32, flight_id: u64, donor_pinned: bool },
     /// Request an expansion of `target_arena` by at least `missing_units`.
     RequestExpand {
         target_arena: u32,
@@ -265,8 +287,9 @@ pub enum ExpandInput {
 /// Output emitted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpandOutput {
-    /// Emit `Output::ExpandArena { target: target_arena, donor: donor_arena, units }`.
+    /// Emit `Output::ExpandArena { target: target_arena, donor: donor_arena, units, flight_id }`.
     Expand {
+        flight_id: u64,
         target_arena: u32,
         donor_arena: u32,
         units: u32,
@@ -396,14 +419,58 @@ impl DualExpandPolicy {
         }
     }
 
-    /// Unmapped free pool units remaining for the pair containing `arena`.
-    pub fn free_units(&self, arena: u32) -> (u: u32)
+    /// Active flight sequence number for `arena`'s pair, or `None` when idle or unregistered.
+    pub fn active_flight_id(&self, arena: u32) -> (id: Option<u64>)
         requires
             self.inv(),
     {
         match self.find_pair(arena) {
-            Some(i) => self.pairs[i].free_units(),
-            None => 0,
+            Some(i) => match self.pairs[i].in_flight {
+                Some(f) => Some(f.id),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Unmapped free pool units remaining for the pair containing `arena`, or `None` when
+    /// unregistered.
+    pub fn free_units(&self, arena: u32) -> (u: Option<u32>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => Some(self.pairs[i].free_units()),
+            None => None,
+        }
+    }
+
+    /// Highest monotonic mirror version applied to `pool_units` for `arena`'s pair.
+    pub fn pool_version(&self, arena: u32) -> (v: Option<u64>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => Some(self.pairs[i].pool_version),
+            None => None,
+        }
+    }
+
+    /// Highest monotonic mirror version applied to `arena`'s session count.
+    pub fn sessions_version(&self, arena: u32) -> (v: Option<u64>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => {
+                let p = self.pairs[i];
+                if p.rw_arena == arena {
+                    Some(p.rw_sessions_version)
+                } else {
+                    Some(p.ro_sessions_version)
+                }
+            }
+            None => None,
         }
     }
 
@@ -516,21 +583,25 @@ impl DualExpandPolicy {
             ro_arena,
             quantum_units,
             pool_units,
+            pool_version: 0,
             rw_mapped,
             ro_mapped,
             rw_sessions: 1,
+            rw_sessions_version: 0,
             ro_sessions: 1,
+            ro_sessions_version: 0,
             rw_resizing: false,
             ro_resizing: false,
             rw_bounded: false,
             ro_bounded: false,
             rw_donor_pinned: false,
             ro_donor_pinned: false,
+            flight_seq: 0,
             in_flight: None,
         });
     }
 
-    fn set_pool_capacity(&mut self, rw_arena: u32, pool_units: u32)
+    fn set_pool_capacity(&mut self, rw_arena: u32, pool_units: u32, version: u64)
         requires
             old(self).inv(),
         ensures
@@ -547,6 +618,17 @@ impl DualExpandPolicy {
                 &&& old(self).spec_outputs().len() <= final(self).spec_outputs().len()
                 &&& final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
                     == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == rw_arena || pre_p.ro_arena == rw_arena {
+                            &&& post_p.pool_version >= pre_p.pool_version
+                            &&& (version <= pre_p.pool_version ==> post_p == pre_p)
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
             },
     {
         let idx = match self.find_pair(rw_arena) {
@@ -554,6 +636,9 @@ impl DualExpandPolicy {
             None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
+        if version <= p.pool_version {
+            return self.refuse(ExpandRule::StaleVersion);
+        }
         let mapped_sum = (p.rw_mapped as u64) + (p.ro_mapped as u64);
         let eff_pool = if (pool_units as u64) < mapped_sum {
             if mapped_sum > (u32::MAX as u64) {
@@ -563,6 +648,7 @@ impl DualExpandPolicy {
         } else {
             pool_units
         };
+        p.pool_version = version;
         p.pool_units = eff_pool;
         if eff_pool > p.rw_mapped + p.ro_mapped {
             p.rw_donor_pinned = false;
@@ -571,7 +657,7 @@ impl DualExpandPolicy {
         self.pairs.set(idx, p);
     }
 
-    fn set_sessions(&mut self, arena: u32, sessions: u32)
+    fn set_sessions(&mut self, arena: u32, sessions: u32, version: u64)
         requires
             old(self).inv(),
         ensures
@@ -585,15 +671,31 @@ impl DualExpandPolicy {
                         rule: ExpandRule::UnknownPair,
                     })
             } else {
-                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& old(self).spec_outputs().len() <= final(self).spec_outputs().len()
+                &&& final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                    == old(self).spec_outputs()
                 &&& forall|k: int|
                     0 <= k < final(self).spec_pairs().len() ==> {
                         let pre_p = #[trigger] old(self).spec_pairs()[k];
                         let post_p = final(self).spec_pairs()[k];
                         if pre_p.rw_arena == arena {
-                            post_p.rw_sessions == sessions && post_p.ro_sessions == pre_p.ro_sessions
+                            if version <= pre_p.rw_sessions_version {
+                                post_p == pre_p
+                            } else {
+                                post_p.rw_sessions == sessions
+                                    && post_p.rw_sessions_version == version
+                                    && post_p.ro_sessions == pre_p.ro_sessions
+                                    && post_p.ro_sessions_version == pre_p.ro_sessions_version
+                            }
                         } else if pre_p.ro_arena == arena {
-                            post_p.ro_sessions == sessions && post_p.rw_sessions == pre_p.rw_sessions
+                            if version <= pre_p.ro_sessions_version {
+                                post_p == pre_p
+                            } else {
+                                post_p.ro_sessions == sessions
+                                    && post_p.ro_sessions_version == version
+                                    && post_p.rw_sessions == pre_p.rw_sessions
+                                    && post_p.rw_sessions_version == pre_p.rw_sessions_version
+                            }
                         } else {
                             post_p == pre_p
                         }
@@ -606,8 +708,16 @@ impl DualExpandPolicy {
         };
         let mut p = self.pairs[idx];
         if p.rw_arena == arena {
+            if version <= p.rw_sessions_version {
+                return self.refuse(ExpandRule::StaleVersion);
+            }
+            p.rw_sessions_version = version;
             p.rw_sessions = sessions;
         } else {
+            if version <= p.ro_sessions_version {
+                return self.refuse(ExpandRule::StaleVersion);
+            }
+            p.ro_sessions_version = version;
             p.ro_sessions = sessions;
         }
         // If session count rose above 1, cancel any cross-frontier in-flight record to keep `wf`.
@@ -837,7 +947,7 @@ impl DualExpandPolicy {
         self.pairs.set(idx, p);
     }
 
-    fn cancel_in_flight(&mut self, arena: u32)
+    fn cancel_in_flight(&mut self, arena: u32, flight_id: u64, donor_pinned: bool)
         requires
             old(self).inv(),
         ensures
@@ -851,13 +961,18 @@ impl DualExpandPolicy {
                         rule: ExpandRule::UnknownPair,
                     })
             } else {
-                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& old(self).spec_outputs().len() <= final(self).spec_outputs().len()
+                &&& final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                    == old(self).spec_outputs()
                 &&& forall|k: int|
                     0 <= k < final(self).spec_pairs().len() ==> {
                         let pre_p = #[trigger] old(self).spec_pairs()[k];
                         let post_p = final(self).spec_pairs()[k];
                         if pre_p.rw_arena == arena || pre_p.ro_arena == arena {
-                            post_p.in_flight is None
+                            match pre_p.in_flight {
+                                Some(f) if f.id == flight_id => post_p.in_flight is None,
+                                _ => post_p == pre_p,
+                            }
                         } else {
                             post_p == pre_p
                         }
@@ -869,7 +984,20 @@ impl DualExpandPolicy {
             None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
+        let matched = match p.in_flight {
+            Some(f) if f.id == flight_id => Some(f),
+            _ => None,
+        };
+        let Some(f) = matched else {
+            return self.refuse(ExpandRule::StaleVersion);
+        };
         p.in_flight = None;
+        if donor_pinned {
+            match f.donor {
+                Subregion::Mutable => p.rw_donor_pinned = true,
+                Subregion::Immutable => p.ro_donor_pinned = true,
+            }
+        }
         self.pairs.set(idx, p);
     }
 
@@ -893,8 +1021,9 @@ impl DualExpandPolicy {
             // Every emitted Expand satisfies single-session, non-draining, and hysteresis safety.
             final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
             match final(self).spec_outputs().last() {
-                ExpandOutput::Expand { target_arena: t, donor_arena: d, units: u, from_free } => {
+                ExpandOutput::Expand { flight_id, target_arena: t, donor_arena: d, units: u, from_free } => {
                     &&& !old(self).spec_draining()
+                    &&& flight_id >= 1
                     &&& t == target_arena
                     &&& t != d
                     &&& u >= 1
@@ -902,6 +1031,7 @@ impl DualExpandPolicy {
                         let p = #[trigger] old(self).spec_pairs()[i];
                         &&& (p.rw_arena == t || p.ro_arena == t)
                         &&& p.in_flight is None
+                        &&& flight_id == p.flight_seq + 1
                         &&& !p.rw_resizing && !p.ro_resizing
                         &&& !p.rw_bounded && !p.ro_bounded
                         &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
@@ -989,8 +1119,14 @@ impl DualExpandPolicy {
         } else {
             rw_max_shift
         };
+        if p.flight_seq == u64::MAX {
+            return self.refuse(ExpandRule::StaleVersion);
+        }
+        let flight_id = p.flight_seq + 1;
         let units = if aligned < cap { aligned } else { cap };
+        p.flight_seq = flight_id;
         p.in_flight = Some(ExpandFlight {
+            id: flight_id,
             target: target_side,
             donor: donor_side,
             units,
@@ -998,6 +1134,7 @@ impl DualExpandPolicy {
         });
         self.pairs.set(idx, p);
         self.outputs.push_back(ExpandOutput::Expand {
+            flight_id,
             target_arena,
             donor_arena,
             units,
@@ -1029,8 +1166,9 @@ impl Machine for DualExpandPolicy {
                     }))
                 &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
                 &&& match post.spec_outputs().last() {
-                    ExpandOutput::Expand { target_arena: t, donor_arena: d, units: u, from_free } => {
+                    ExpandOutput::Expand { flight_id, target_arena: t, donor_arena: d, units: u, from_free } => {
                         &&& !pre.spec_draining()
+                        &&& flight_id >= 1
                         &&& t == target_arena
                         &&& t != d
                         &&& u >= 1
@@ -1038,6 +1176,7 @@ impl Machine for DualExpandPolicy {
                             let p = #[trigger] pre.spec_pairs()[i];
                             &&& (p.rw_arena == t || p.ro_arena == t)
                             &&& p.in_flight is None
+                            &&& flight_id == p.flight_seq + 1
                             &&& !p.rw_resizing && !p.ro_resizing
                             &&& !p.rw_bounded && !p.ro_bounded
                             &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
@@ -1083,7 +1222,7 @@ impl Machine for DualExpandPolicy {
                     &&& post.spec_outputs() == pre.spec_outputs()
                 }
             }
-            ExpandInput::SetPoolCapacity { rw_arena, .. } => {
+            ExpandInput::SetPoolCapacity { rw_arena, version, .. } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& post.spec_pairs().len() == pre.spec_pairs().len()
                 &&& if !has_arena(pre.spec_pairs(), rw_arena) {
@@ -1096,9 +1235,20 @@ impl Machine for DualExpandPolicy {
                     &&& pre.spec_outputs().len() <= post.spec_outputs().len()
                     &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
                         == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == rw_arena || pre_p.ro_arena == rw_arena {
+                                &&& post_p.pool_version >= pre_p.pool_version
+                                &&& (version <= pre_p.pool_version ==> post_p == pre_p)
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
                 }
             }
-            ExpandInput::SetSessions { arena, sessions } => {
+            ExpandInput::SetSessions { arena, sessions, version } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& post.spec_pairs().len() == pre.spec_pairs().len()
                 &&& if !has_arena(pre.spec_pairs(), arena) {
@@ -1108,15 +1258,31 @@ impl Machine for DualExpandPolicy {
                             rule: ExpandRule::UnknownPair,
                         })
                 } else {
-                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+                    &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                        == pre.spec_outputs()
                     &&& forall|k: int|
                         0 <= k < post.spec_pairs().len() ==> {
                             let pre_p = #[trigger] pre.spec_pairs()[k];
                             let post_p = post.spec_pairs()[k];
                             if pre_p.rw_arena == arena {
-                                post_p.rw_sessions == sessions && post_p.ro_sessions == pre_p.ro_sessions
+                                if version <= pre_p.rw_sessions_version {
+                                    post_p == pre_p
+                                } else {
+                                    post_p.rw_sessions == sessions
+                                        && post_p.rw_sessions_version == version
+                                        && post_p.ro_sessions == pre_p.ro_sessions
+                                        && post_p.ro_sessions_version == pre_p.ro_sessions_version
+                                }
                             } else if pre_p.ro_arena == arena {
-                                post_p.ro_sessions == sessions && post_p.rw_sessions == pre_p.rw_sessions
+                                if version <= pre_p.ro_sessions_version {
+                                    post_p == pre_p
+                                } else {
+                                    post_p.ro_sessions == sessions
+                                        && post_p.ro_sessions_version == version
+                                        && post_p.rw_sessions == pre_p.rw_sessions
+                                        && post_p.rw_sessions_version == pre_p.rw_sessions_version
+                                }
                             } else {
                                 post_p == pre_p
                             }
@@ -1223,7 +1389,7 @@ impl Machine for DualExpandPolicy {
                         }
                 }
             }
-            ExpandInput::CancelInFlight { arena } => {
+            ExpandInput::CancelInFlight { arena, flight_id, .. } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& post.spec_pairs().len() == pre.spec_pairs().len()
                 &&& if !has_arena(pre.spec_pairs(), arena) {
@@ -1233,13 +1399,18 @@ impl Machine for DualExpandPolicy {
                             rule: ExpandRule::UnknownPair,
                         })
                 } else {
-                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+                    &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                        == pre.spec_outputs()
                     &&& forall|k: int|
                         0 <= k < post.spec_pairs().len() ==> {
                             let pre_p = #[trigger] pre.spec_pairs()[k];
                             let post_p = post.spec_pairs()[k];
                             if pre_p.rw_arena == arena || pre_p.ro_arena == arena {
-                                post_p.in_flight is None
+                                match pre_p.in_flight {
+                                    Some(f) if f.id == flight_id => post_p.in_flight is None,
+                                    _ => post_p == pre_p,
+                                }
                             } else {
                                 post_p == pre_p
                             }
@@ -1266,10 +1437,12 @@ impl Machine for DualExpandPolicy {
                 pool_units,
                 quantum_units,
             ),
-            ExpandInput::SetPoolCapacity { rw_arena, pool_units } => {
-                self.set_pool_capacity(rw_arena, pool_units)
+            ExpandInput::SetPoolCapacity { rw_arena, pool_units, version } => {
+                self.set_pool_capacity(rw_arena, pool_units, version)
             }
-            ExpandInput::SetSessions { arena, sessions } => self.set_sessions(arena, sessions),
+            ExpandInput::SetSessions { arena, sessions, version } => {
+                self.set_sessions(arena, sessions, version)
+            }
             ExpandInput::SetDraining { draining } => {
                 self.draining = draining;
             }
@@ -1279,7 +1452,9 @@ impl Machine for DualExpandPolicy {
                 self.resized(arena, units, given_units)
             }
             ExpandInput::DonorFreed { arena } => self.donor_freed(arena),
-            ExpandInput::CancelInFlight { arena } => self.cancel_in_flight(arena),
+            ExpandInput::CancelInFlight { arena, flight_id, donor_pinned } => {
+                self.cancel_in_flight(arena, flight_id, donor_pinned)
+            }
             ExpandInput::RequestExpand {
                 target_arena,
                 missing_units,
@@ -1342,6 +1517,7 @@ mod tests {
         pol.take(ExpandInput::SetSessions {
             arena: 1,
             sessions: 2,
+            version: 1,
         });
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
@@ -1359,6 +1535,7 @@ mod tests {
         pol.take(ExpandInput::SetSessions {
             arena: 1,
             sessions: 1,
+            version: 2,
         });
 
         // 3. RwToRoStealWhileRoReclaimable rejected when ro_has_reclaimable is true.
@@ -1388,6 +1565,7 @@ mod tests {
         assert_eq!(
             drain(&mut pol),
             vec![ExpandOutput::Expand {
+                flight_id: 1,
                 target_arena: 0,
                 donor_arena: 1,
                 units: 16,
@@ -1425,6 +1603,7 @@ mod tests {
         assert_eq!(
             drain(&mut pol),
             vec![ExpandOutput::Expand {
+                flight_id: 2,
                 target_arena: 0,
                 donor_arena: 1,
                 units: 16,
@@ -1437,14 +1616,21 @@ mod tests {
     fn unknown_arena_handlers_uniformly_refuse_with_unknown_pair() {
         let mut pol = DualExpandPolicy::new();
         let unknown = 99u32;
+        assert_eq!(pol.free_units(unknown), None);
+        assert_eq!(pol.pool_units(unknown), None);
+        assert_eq!(pol.pool_version(unknown), None);
+        assert_eq!(pol.sessions_version(unknown), None);
+        assert_eq!(pol.active_flight_id(unknown), None);
         let inputs = [
             ExpandInput::SetPoolCapacity {
                 rw_arena: unknown,
                 pool_units: 64,
+                version: 1,
             },
             ExpandInput::SetSessions {
                 arena: unknown,
                 sessions: 2,
+                version: 1,
             },
             ExpandInput::SetResizing {
                 arena: unknown,
@@ -1460,7 +1646,11 @@ mod tests {
                 given_units: 16,
             },
             ExpandInput::DonorFreed { arena: unknown },
-            ExpandInput::CancelInFlight { arena: unknown },
+            ExpandInput::CancelInFlight {
+                arena: unknown,
+                flight_id: 1,
+                donor_pinned: false,
+            },
             ExpandInput::RequestExpand {
                 target_arena: unknown,
                 missing_units: 4,
@@ -1479,6 +1669,173 @@ mod tests {
                 "input {input:?} must uniformly refuse unknown arena"
             );
         }
+    }
+
+    #[test]
+    fn stale_versions_and_mismatched_flight_cancellations_are_rejected_without_corrupting_mirror() {
+        let mut pol = DualExpandPolicy::new();
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 16,
+            ro_mapped: 48,
+            pool_units: 64,
+            quantum_units: 16,
+        });
+        assert!(drain(&mut pol).is_empty());
+
+        // Version 0 (unversioned) is rejected as stale.
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 96,
+            version: 0,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::StaleVersion
+            }]
+        );
+        assert_eq!(pol.pool_units(0), Some(64));
+        assert_eq!(pol.pool_version(0), Some(0));
+
+        // Newer version 10 advances pool_units; out-of-order version 5 and duplicate 10 are ignored.
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 96,
+            version: 10,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert_eq!(pol.pool_units(0), Some(96));
+        assert_eq!(pol.free_units(0), Some(32));
+        assert_eq!(pol.pool_version(0), Some(10));
+
+        for stale in [5u64, 10u64] {
+            pol.take(ExpandInput::SetPoolCapacity {
+                rw_arena: 0,
+                pool_units: 64,
+                version: stale,
+            });
+            assert_eq!(
+                drain(&mut pol),
+                vec![ExpandOutput::Refused {
+                    rule: ExpandRule::StaleVersion
+                }]
+            );
+            assert_eq!(pol.pool_units(0), Some(96));
+            assert_eq!(pol.pool_version(0), Some(10));
+        }
+
+        // Newer session version 7 applies; older session version 4 cannot re-enable cross-frontier.
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 2,
+            version: 7,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert_eq!(pol.sessions_version(1), Some(7));
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 1,
+            version: 4,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::StaleVersion
+            }]
+        );
+        assert_eq!(pol.sessions_version(1), Some(7));
+
+        // Return to single session with version 8 and exhaust free pool to test cross-frontier flights.
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 1,
+            version: 8,
+        });
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 64,
+            version: 11,
+        });
+        assert!(drain(&mut pol).is_empty());
+
+        // Start flight 1, cancel with wrong flight_id 99 (rejected), then cancel flight 1 with
+        // donor_pinned = true (sets ro_donor_pinned without synthesizing Resized).
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 0,
+            missing_units: 16,
+            ro_has_reclaimable: false,
+            rw_held_units: 16,
+            rw_reserve_units: 2,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 1,
+                target_arena: 0,
+                donor_arena: 1,
+                units: 16,
+                from_free: false,
+            }]
+        );
+        assert_eq!(pol.active_flight_id(0), Some(1));
+
+        pol.take(ExpandInput::CancelInFlight {
+            arena: 0,
+            flight_id: 99,
+            donor_pinned: true,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::StaleVersion
+            }]
+        );
+        assert_eq!(pol.active_flight_id(0), Some(1));
+        assert!(!pol.donor_pinned(1));
+
+        pol.take(ExpandInput::CancelInFlight {
+            arena: 0,
+            flight_id: 1,
+            donor_pinned: true,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert_eq!(pol.active_flight_id(0), None);
+        assert!(pol.donor_pinned(1));
+
+        // Duplicate late cancel for flight 1 after flight 2 started must not touch flight 2.
+        pol.take(ExpandInput::DonorFreed { arena: 1 });
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 0,
+            missing_units: 16,
+            ro_has_reclaimable: false,
+            rw_held_units: 16,
+            rw_reserve_units: 2,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 2,
+                target_arena: 0,
+                donor_arena: 1,
+                units: 16,
+                from_free: false,
+            }]
+        );
+        pol.take(ExpandInput::CancelInFlight {
+            arena: 0,
+            flight_id: 1,
+            donor_pinned: true,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::StaleVersion
+            }]
+        );
+        assert_eq!(pol.active_flight_id(0), Some(2));
+        assert!(!pol.donor_pinned(1));
     }
 
     #[test]
@@ -1540,6 +1897,7 @@ mod tests {
                         donor_arena: 0,
                         units,
                         from_free: false,
+                        ..
                     },
                 ] => {
                     shifts.push(*units);
@@ -1593,6 +1951,7 @@ mod tests {
         assert_eq!(
             drain(&mut clamped),
             vec![ExpandOutput::Expand {
+                flight_id: 1,
                 target_arena: 1,
                 donor_arena: 0,
                 units: 28,

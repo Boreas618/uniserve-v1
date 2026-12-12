@@ -1437,7 +1437,8 @@ pub(crate) fn spawn_workers(
             *place,
             markers.clone(),
             Arc::clone(&nvtx_ranges),
-        )?;
+        )?
+        .with_global_rank(rank.model_runner.rank());
         // Ownership of the rank's communicators has moved into the spawned worker thread; drop
         // `TextRank`'s redundant `Arc<ops::Group>` clones immediately so if `warm_up`, `placed`,
         // or `settle_warm` fails later, `Thread::retire()` holds exclusive ownership and runs

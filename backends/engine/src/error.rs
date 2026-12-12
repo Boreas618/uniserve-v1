@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use service::lock;
 
+use crate::batch::ErrorCode;
+
 /// The worker's name for one runner of its device.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RunnerId(pub u32);
@@ -104,6 +106,28 @@ pub enum Error {
     /// reports and classifies as the failure it shares.
     #[error(transparent)]
     Shared(Arc<Fault>),
+    /// A batch aborted cleanly at the cross-host Phase-1 prepare barrier before entering copies or
+    /// collectives because another participating rank failed preparation or disconnected.
+    ///
+    /// This is a secondary abort rather than a primary failure: joining across the group prefers
+    /// the triggering rank's primary error (fatal or non-fatal), and fails closed if no rank
+    /// reported a recoverable primary cause.
+    #[error("{reason}")]
+    PrepareAborted { reason: String },
+    /// A failure attributed to a specific rank within a worker group while keeping the underlying
+    /// error's classification and copy completions intact.
+    #[error("rank {rank}: {error}")]
+    AtRank { rank: u32, error: Box<Error> },
+    /// A structured failure reported by a remote peer engine process, preserving its protocol
+    /// classification (`code`, `fatal`) and originating `rank`.
+    #[error("rank {rank}'s engine process failed the job: {message}")]
+    Peer {
+        rank: u32,
+        code: ErrorCode,
+        fatal: bool,
+        quota: bool,
+        message: String,
+    },
 }
 
 impl Error {
@@ -131,7 +155,7 @@ impl Error {
     pub fn finished(&self) -> &[storage::runtime::Request] {
         match self {
             Self::Copies { finished, .. } => finished,
-            Self::InFlight { error, .. } => error.finished(),
+            Self::InFlight { error, .. } | Self::AtRank { error, .. } => error.finished(),
             Self::Shared(shared) => shared.downcast_ref::<Error>().map_or(&[], Error::finished),
             _ => &[],
         }
@@ -144,7 +168,9 @@ impl Error {
         match self {
             Self::Cuda(error) => error.is_partial_unmap(),
             Self::Fatal(_) => true,
-            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_partial_unmap(),
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.is_partial_unmap(),
             Self::Shared(shared) => shared
                 .downcast_ref::<Error>()
                 .is_some_and(Error::is_partial_unmap),
@@ -157,18 +183,115 @@ impl Error {
     /// Never matches substrings of human-readable messages.
     pub(crate) fn is_quota(&self) -> bool {
         match self {
-            Self::Quota(_) => true,
+            Self::Quota(_) | Self::Peer { quota: true, .. } => true,
             Self::Cuda(error) => error.is_quota(),
             Self::Transport {
                 source: Some(source),
                 ..
             } => quota_cause(source.as_ref()),
-            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_quota(),
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.is_quota(),
             Self::Shared(shared) => quota_cause(shared.as_ref()),
             _ => false,
         }
     }
 
+    /// Attaches `rank` to this error unless it already carries a more specific rank attribution.
+    pub fn at_rank(self, rank: u32) -> Self {
+        if self.source_rank().is_some() {
+            return self;
+        }
+        Self::AtRank {
+            rank,
+            error: Box::new(self),
+        }
+    }
+
+    /// The rank that originated this failure, if attributed to a specific rank.
+    pub fn source_rank(&self) -> Option<u32> {
+        match self {
+            Self::AtRank { rank, error } => error.source_rank().or(Some(*rank)),
+            Self::Peer { rank, .. } => Some(*rank),
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.source_rank(),
+            Self::Shared(shared) => shared.downcast_ref::<Error>().and_then(Error::source_rank),
+            _ => None,
+        }
+    }
+
+    /// Whether this failure is a secondary Phase-1 prepare-barrier abort rather than a primary
+    /// rank failure.
+    pub fn is_prepare_aborted(&self) -> bool {
+        match self {
+            Self::PrepareAborted { .. } => true,
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.is_prepare_aborted(),
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_prepare_aborted),
+            _ => false,
+        }
+    }
+
+    /// Protocol classification (`ErrorCode`) matching `CallOutput::error_code`.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Invariant(_) => ErrorCode::InvariantViolation,
+            Self::Fatal(_)
+            | Self::State(_)
+            | Self::Transport { .. }
+            | Self::Cuda(_)
+            | Self::Weights(_) => ErrorCode::FatalWorkerFailure,
+            Self::Interface(_) => ErrorCode::InvalidDescriptor,
+            Self::Invalid(_) => ErrorCode::InputError,
+            Self::Resource(_) | Self::Quota(_) => ErrorCode::ResourceError,
+            Self::Unsupported(_) => ErrorCode::UnsupportedCall,
+            Self::Ops(error) => ops_error_code(error),
+            Self::Media(error) => match error {
+                media::Error::Invalid(_) => ErrorCode::InputError,
+                media::Error::Codec(_) | media::Error::Io { .. } => ErrorCode::ComputeError,
+                media::Error::MissingCodec(_) | media::Error::Missing(_) => {
+                    ErrorCode::UnsupportedSetup
+                }
+            },
+            Self::PrepareAborted { .. } => ErrorCode::ComputeError,
+            Self::Peer { code, .. } => *code,
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.code(),
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .map_or(ErrorCode::FatalWorkerFailure, Error::code),
+        }
+    }
+
+    /// Whether this failure leaves the worker or group unsafe to serve further batches.
+    ///
+    /// Returns `false` only for recoverable pre-execution refusals (`Invalid`, `Resource`,
+    /// `Unsupported`, recoverable `Media`, non-fatal `Peer`, or secondary `PrepareAborted`);
+    /// every invariant violation, fatal VMM fault, device/CUDA/ops/state/transport/interface/
+    /// weights failure returns `true`.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::Invariant(_)
+            | Self::Fatal(_)
+            | Self::State(_)
+            | Self::Transport { .. }
+            | Self::Cuda(_)
+            | Self::Weights(_)
+            | Self::Interface(_)
+            | Self::Ops(_) => true,
+            Self::Invalid(_) | Self::Resource(_) | Self::Quota(_) | Self::Unsupported(_) => false,
+            Self::Media(error) => matches!(error, media::Error::Missing(_)),
+            Self::PrepareAborted { .. } => false,
+            Self::Peer { code, fatal, .. } => *fatal || code.fatal(),
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.is_fatal(),
+            Self::Shared(shared) => shared.downcast_ref::<Error>().is_none_or(Error::is_fatal),
+        }
+    }
     /// A transport failure `source` caused while the worker was doing
     /// `what`.
     pub fn transport_source(
@@ -190,7 +313,7 @@ impl Error {
     /// incompatibilities that write a per-generation tombstone.
     pub fn is_transient_memory_pressure(&self) -> bool {
         match self {
-            Self::Quota(_) => true,
+            Self::Quota(_) | Self::Peer { quota: true, .. } => true,
             Self::Cuda(err) => platform_error_is_transient_memory_pressure(err),
             Self::Ops(err) => ops_error_is_transient_memory_pressure(err),
             Self::Weights(err) => weights_error_is_transient_memory_pressure(err),
@@ -199,9 +322,9 @@ impl Error {
                 source: Some(source),
                 ..
             } => quota_cause(source.as_ref()),
-            Self::InFlight { error, .. } | Self::Copies { error, .. } => {
-                error.is_transient_memory_pressure()
-            }
+            Self::InFlight { error, .. }
+            | Self::Copies { error, .. }
+            | Self::AtRank { error, .. } => error.is_transient_memory_pressure(),
             Self::Shared(shared) => dyn_error_is_transient_memory_pressure(shared.as_ref()),
             _ => false,
         }
@@ -271,6 +394,25 @@ fn dyn_error_is_transient_memory_pressure(error: &(dyn std::error::Error + 'stat
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Maps a device-operator error to the engine's protocol [`ErrorCode`] vocabulary.
+fn ops_error_code(error: &ops::Error) -> ErrorCode {
+    match error {
+        ops::Error::Platform(_) => ErrorCode::FatalWorkerFailure,
+        ops::Error::MissingKernel { .. }
+        | ops::Error::MissingModule { .. }
+        | ops::Error::KernelForm { .. }
+        | ops::Error::Metadata(_)
+        | ops::Error::Signature { .. }
+        | ops::Error::Unsupported { .. } => ErrorCode::UnsupportedSetup,
+        ops::Error::OutOfMemory { .. }
+        | ops::Error::Shadow { .. }
+        | ops::Error::InputBufferExhausted { .. } => ErrorCode::ResourceError,
+        ops::Error::NoContext { .. } | ops::Error::NoInputBuffer => ErrorCode::InvariantViolation,
+        ops::Error::Launch { source, .. } => ops_error_code(source),
+        _ => ErrorCode::ComputeError,
+    }
+}
 
 /// A tensor operation's failure recovers any typed `ops::Error` the tensor library carried boxed.
 impl From<tensor::Error> for Error {

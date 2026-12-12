@@ -686,6 +686,7 @@ struct PrepareProbeRunner {
     aborted_count: Arc<std::sync::atomic::AtomicUsize>,
     fail_tables_once: Arc<std::sync::atomic::AtomicBool>,
     fail_prepare_once: Arc<std::sync::atomic::AtomicBool>,
+    fail_prepare_fatal_once: Arc<std::sync::atomic::AtomicBool>,
     on_prepared_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     on_abort_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -744,6 +745,14 @@ impl Runner for PrepareProbeRunner {
     ) -> crate::worker::Result<()> {
         if let Some(hook) = &self.on_prepared_hook {
             hook();
+        }
+        if self
+            .fail_prepare_fatal_once
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(crate::worker::Error::Invariant(
+                "injected fatal prepare_batch invariant violation".to_owned(),
+            ));
         }
         if self
             .fail_prepare_once
@@ -812,13 +821,15 @@ struct ProbeCounters {
     aborted_count: Arc<std::sync::atomic::AtomicUsize>,
     fail_tables_once: Arc<std::sync::atomic::AtomicBool>,
     fail_prepare_once: Arc<std::sync::atomic::AtomicBool>,
+    fail_prepare_fatal_once: Arc<std::sync::atomic::AtomicBool>,
     on_prepared_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     on_abort_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-fn spawn_probe_worker_with(
+fn spawn_probe_worker_with_global_rank(
     watermark: Arc<Watermark>,
     rank: usize,
+    global_rank: u32,
     counters: &ProbeCounters,
 ) -> Arc<crate::worker::Worker> {
     let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
@@ -829,6 +840,7 @@ fn spawn_probe_worker_with(
         aborted_count: Arc::clone(&counters.aborted_count),
         fail_tables_once: Arc::clone(&counters.fail_tables_once),
         fail_prepare_once: Arc::clone(&counters.fail_prepare_once),
+        fail_prepare_fatal_once: Arc::clone(&counters.fail_prepare_fatal_once),
         on_prepared_hook: counters.on_prepared_hook.clone(),
         on_abort_hook: counters.on_abort_hook.clone(),
     };
@@ -841,7 +853,21 @@ fn spawn_probe_worker_with(
             watermark,
             rank,
         )
-        .expect("probe worker"),
+        .expect("probe worker")
+        .with_global_rank(global_rank),
+    )
+}
+
+fn spawn_probe_worker_with(
+    watermark: Arc<Watermark>,
+    rank: usize,
+    counters: &ProbeCounters,
+) -> Arc<crate::worker::Worker> {
+    spawn_probe_worker_with_global_rank(
+        watermark,
+        rank,
+        u32::try_from(rank).unwrap_or(u32::MAX),
+        counters,
     )
 }
 
@@ -1639,6 +1665,7 @@ fn spawn_probe_worker_in_group(
         aborted_count: Arc::clone(&counters.aborted_count),
         fail_tables_once: Arc::clone(&counters.fail_tables_once),
         fail_prepare_once: Arc::clone(&counters.fail_prepare_once),
+        fail_prepare_fatal_once: Arc::clone(&counters.fail_prepare_fatal_once),
         on_prepared_hook: counters.on_prepared_hook.clone(),
         on_abort_hook: counters.on_abort_hook.clone(),
     };
@@ -2901,4 +2928,84 @@ fn dep4_sanitizer_slot_quiesce_aborts_cleanly_on_host_group_shutdown() {
     }
     drop(route);
     drop(workers);
+}
+
+/// Peer refusals identify the global rank and distinguish a rejected batch from a fatal error.
+#[test]
+fn cross_host_remote_prepare_failure_preserves_rank_code_and_fatality() {
+    use std::sync::atomic::Ordering;
+
+    use crate::batch::ErrorCode;
+    use crate::scheduler::{Error as SchedError, FailureSource};
+
+    let local = ProbeCounters::default();
+    let peer = ProbeCounters::default();
+
+    // Spawn the peer worker with local watermark slot 0 and global rank 5 on peer node 1 to verify
+    // exact offending global worker rank attribution travels across the peer wire protocol rather
+    // than colliding with head rank 0 or collapsing to peer base rank 1.
+    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+    let peer_worker = spawn_probe_worker_with_global_rank(Arc::clone(&peer_wm), 0, 5, &peer);
+    let (remote, upstream, _peer_route) = connect_peer(1, 29, peer_wm, vec![peer_worker]);
+
+    let head_wm = Watermark::new(GROUP, 2, Vec::new());
+    let local_worker = spawn_probe_worker_with(Arc::clone(&head_wm), 0, &local);
+    let head_route = Arc::new(
+        Route::new(
+            vec![head_wm],
+            vec![local_worker],
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+
+    let (inbox, messages) = crossbeam_channel::unbounded();
+    let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+
+    // 1. Remote non-fatal `Error::Invalid` on peer rank 5.
+    peer.fail_prepare_once.store(true, Ordering::Release);
+    groups.submit(decode(1, 1));
+    let first = messages.recv_timeout(LONG).expect("batch 1 outcome");
+    match first {
+        Message::Output(batch, Err(SchedError::Batch(failure))) => {
+            assert_eq!(batch.id, BatchId(1));
+            assert_eq!(failure.source, FailureSource::Rank(5));
+            assert_eq!(failure.code, ErrorCode::InputError);
+            assert!(
+                !failure.fatal,
+                "recoverable prepare refusal must not be fatal"
+            );
+        }
+        other => panic!("expected structured non-fatal BatchFailure from rank 5, got {other:?}"),
+    }
+    assert_eq!(local.collective_entries.load(Ordering::Acquire), 0);
+    assert_eq!(peer.collective_entries.load(Ordering::Acquire), 0);
+
+    // Next healthy batch still executes cleanly across both hosts.
+    groups.submit(decode(2, 1));
+    let second = messages.recv_timeout(LONG).expect("batch 2 outcome");
+    assert!(
+        matches!(&second, Message::Output(batch, Ok(_)) if batch.id == BatchId(2)),
+        "expected batch 2 success, got {second:?}"
+    );
+    assert_eq!(local.collective_entries.load(Ordering::Acquire), 1);
+    assert_eq!(peer.collective_entries.load(Ordering::Acquire), 1);
+
+    // 2. Remote fatal `Error::Invariant` on peer rank 5.
+    peer.fail_prepare_fatal_once.store(true, Ordering::Release);
+    groups.submit(decode(3, 1));
+    let third = messages.recv_timeout(LONG).expect("batch 3 outcome");
+    match third {
+        Message::Output(batch, Err(SchedError::Batch(failure))) => {
+            assert_eq!(batch.id, BatchId(3));
+            assert_eq!(failure.source, FailureSource::Rank(5));
+            assert_eq!(failure.code, ErrorCode::InvariantViolation);
+            assert!(failure.fatal, "remote invariant violation must stay fatal");
+        }
+        other => panic!("expected structured fatal BatchFailure from rank 5, got {other:?}"),
+    }
+
+    drop(groups);
+    remote.close();
+    upstream.close();
 }

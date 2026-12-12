@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
-use hlse_core::dual_pool::ExpandInput;
 use hlse_core::serving::Input;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::runtime::OwnerId;
@@ -161,7 +160,7 @@ impl Scheduler {
                 self.return_own_lend(owner);
             }
         }
-        self.expand_take(ExpandInput::SetDraining { draining: false });
+        self.expand_set_draining(false);
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.exec.deferred_places) {
             self.requests.mark_record_dirty(grow.request());
@@ -196,7 +195,7 @@ impl Scheduler {
             lend,
             reply,
         ));
-        self.expand_take(ExpandInput::SetDraining { draining: true });
+        self.expand_set_draining(true);
         self.end_waiting(cause);
         self.end_bounds(None);
         self.abort_precopy();
@@ -376,7 +375,7 @@ impl Scheduler {
             if self.obs.stats_dirty {
                 self.publish_stats_now(self.clock.now());
             }
-            self.expand_take(ExpandInput::SetDraining { draining: false });
+            self.expand_set_draining(false);
             self.lifecycle.paused = true;
             let _ = drain.reply.send(());
         }
