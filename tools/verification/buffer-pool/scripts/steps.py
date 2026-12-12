@@ -590,8 +590,9 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         "completed": ["Advance"], "tick": ["Deadline", "GiveBack"], "done": ["PrefetchEnd", "PutEnd"],
         "ended": ["ImportEnd", "ReplicateEnd", "PrefetchEnd", "PutEnd"], "publish": ["CommitUpdate"],
         # An import by the name of a lent owner reads its lend, or, once the lend was
-        # transferred to the importing session, the borrow that holds its blocks.
-        "import": ["Import", "TransferImport"], "borrow": ["Borrow"],
+        # transferred to the importing session, the borrow that holds its blocks; an import of
+        # no position from a lend of this pool returns the lend, or ends its transfer, at once.
+        "import": ["Import", "TransferImport", "ImportReturn"], "borrow": ["Borrow"],
         # The importer's return ends the lend, or, once it was transferred, the transfer
         # (`return_lend`), whose borrow lets the blocks go.
         "give-back": ["GiveBack", "ReleaseBorrow"],

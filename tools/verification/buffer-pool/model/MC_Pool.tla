@@ -73,6 +73,7 @@ PoolServing ==
     \/ \E d \in deferred :
          ReleaseDue(d) \/ CommitDue(d) \/ FinishDue(d) \/ LendDue(d) \/ ReplicateDue(d)
     \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
+    \/ \E o, l \in Owners : ImportReturn(o, l)
     \/ \E o \in Owners : Borrow(o)
     \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
     \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)
