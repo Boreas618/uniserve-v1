@@ -797,8 +797,10 @@ TargetReport(w, j, r) ==
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
                  ELSE SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j})
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "drained" THEN SetU(w, "tleft", u.tleft \cup {j})
+       \* A target that drains for a rollback released memory on a host: the previous engines
+       \* there grow into it, their request slots' step pages first (`ReleaseSteps`).
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "shrunk"
-            THEN GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
+            THEN GrowOn(w, {r.host}, u.nodes)
        ELSE IF u.phase = "switching" /\ u.back
             THEN IF (IsFailure(r) \/ (r.k = "drain_failed" /\ (r.epoch = 0 \/ r.epoch = t.epoch)))
                     /\ j \notin u.tleft
@@ -816,8 +818,11 @@ PreviousReport(w, i, r) ==
                /\ r.k = "drain_failed" /\ (r.epoch = 0 \/ r.epoch = u.nodes[i].epoch)
             THEN RollBack(w, 0)
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "serving" THEN PreviousServes(w, i)
+       \* A draining previous engine released memory on a host, its request slots' step pages
+       \* (`ReleaseSteps`) or pages it gave back across layouts (`GiveBack`): the targets there
+       \* grow into it, whether or not they map its regions.
        ELSE IF u.phase \in {"switching", "trial"} /\ ~u.back /\ r.k = "shrunk"
-            THEN GrowOn(w, {r.host}, Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
+            THEN GrowOn(w, {r.host}, u.targets)
        \* A fault of a serving engine whose regions a target maps ends the update on the state
        \* before it, as a target's fault does: it cannot be told apart from one the target's
        \* writes into the shared regions caused. One of regions no target maps changes nothing.

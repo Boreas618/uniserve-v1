@@ -1123,6 +1123,33 @@ impl Scheduler {
         self.handoff.imports.get(&owner).map(|entry| entry.home)
     }
 
+    /// Whether the follower holder a continuation of `lend` would take holds a slot row past
+    /// its group's step-page-backed slots (`WorkerGroup::mapped_slots`): a batch of that row
+    /// would address step pages the ranks have not mapped. A holder whose `Attached` is not
+    /// read yet has no row to compare, and waits as one past the bound does: the step that
+    /// reads the answer asks again.
+    pub(super) fn holder_past_mapped_slots(&self, lend: &proto::request::Lend) -> bool {
+        let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
+        let Some(owner) =
+            self.handoff
+                .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)
+        else {
+            return false;
+        };
+        let Some(group) = self
+            .handoff
+            .imports
+            .get(&owner)
+            .and_then(|entry| self.groups.get(entry.home))
+        else {
+            return false;
+        };
+
+        self.pair
+            .slot_of(owner)
+            .is_none_or(|slot| slot > group.mapped_slots)
+    }
+
     /// Takes the follower holder matching `lend` (same-host or cross-host) for an arriving
     /// continuation: its owner becomes the request's, already attached to its group, and the
     /// positions it holds are kept aside for the final import ([`Scheduler::import`]), which names

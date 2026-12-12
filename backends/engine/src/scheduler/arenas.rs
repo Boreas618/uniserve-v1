@@ -548,6 +548,36 @@ impl Scheduler {
         self.submit_target(arena, bytes, Some(reply));
     }
 
+    /// Asks the pool to end each group's `slots` region at the group's step-page-backed slots
+    /// again while it holds rows past them ([`WorkerGroup::unbacked_rows`]): a row that came
+    /// free leaves the region with this resize, before the pool could give it to a new owner.
+    /// Called when a slot row comes free: an owner's detach was answered and its stamps
+    /// returned, or a lend ended. A draining scheduler attaches no owner and asks nothing.
+    pub(super) fn trim_slot_rows(&mut self) {
+        if self.lifecycle.draining.is_some() {
+            return;
+        }
+        let trims: Vec<(u32, u64)> = self
+            .groups
+            .iter()
+            .filter(|group| group.unbacked_rows > 0)
+            .filter_map(|group| {
+                let arena = self
+                    .arenas
+                    .region_numbers
+                    .get(usize::from(group.layout.slots))
+                    .copied()
+                    .map(u32::from)?;
+                let part = self.arenas.part_bytes.get(&arena).copied()?;
+                Some((arena, u64::from(group.mapped_slots).saturating_mul(part)))
+            })
+            .collect();
+
+        for (arena, bytes) in trims {
+            self.submit_target(arena, bytes, None);
+        }
+    }
+
     /// Submits declarative `SetTarget { arena, bytes }` to the pool.
     pub(super) fn submit_target(&mut self, arena: u32, bytes: u64, reply: Option<Sender<u32>>) {
         self.pair
@@ -685,6 +715,18 @@ impl Scheduler {
             .max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
+        // The units the answered `SetTarget` asked for. For a group's `slots` region they are
+        // the request slots the engine mapped step pages for; the region reaches more when
+        // owners still hold rows past them, and those rows are not backed.
+        let asked_units = self
+            .arenas
+            .resizing
+            .iter()
+            .find(|entry| entry.arena == arena)
+            .map_or(units, |entry| {
+                u32::try_from(entry.asked / part).unwrap_or(u32::MAX)
+            });
+        let backed = units.min(asked_units);
         let mut slots_grew = false;
         for group in &mut self.groups {
             if self
@@ -695,13 +737,16 @@ impl Scheduler {
                 .map(u32::from)
                 == Some(arena)
             {
-                let next = units.min(group.capacity.slots);
-                if next > group.mapped_slots {
+                let open = group.open_slots();
+                group.mapped_slots = backed.min(group.capacity.slots);
+                group.unbacked_rows = units - backed;
+                if group.open_slots() > open {
                     slots_grew = true;
                 }
-                group.mapped_slots = next;
             }
         }
+        // Waiting requests are admitted by the step that reads this completion
+        // (`Scheduler::step` admits after its completions); moves and returns are woken here.
         if slots_grew {
             if self.handoff.has_waiting_move_slots() {
                 self.flush_waiting_move_slots();

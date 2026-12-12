@@ -553,12 +553,36 @@ impl Scheduler {
             .map_err(|error| format!("invalid generation resource requirements: {error}"))
     }
 
-    /// The waiting requests the schedule rejects end now; then, unless they contend for the
-    /// slots ([`Scheduler::contended`]), the waiting requests reach the machine in their order
-    /// while a group has a slot ([`Scheduler::enter`]). Contending requests wait for the step's
-    /// decision, which lends them to the schedule and admits those its answer names, in its order
-    /// ([`Scheduler::enter_named`]).
+    /// Admits the waiting requests ([`Scheduler::admit_waiting`]), one admission at a time. A
+    /// request that enters runs the machine's outputs before it returns, and those may ask for
+    /// admission themselves (an import with no room abandons the group's followers, whose slots
+    /// then take waiting requests). Such a call made while an admission is under way admits
+    /// nothing: it is owed, and the admission under way passes over the waiting queue again once
+    /// its pass ended. So no pass runs inside another's, and each pass reads a queue only its own
+    /// entries change.
     pub(in crate::scheduler) fn admit(&mut self) {
+        if self.requests.admitting {
+            self.requests.admission_owed = true;
+            return;
+        }
+
+        self.requests.admitting = true;
+        loop {
+            self.requests.admission_owed = false;
+            self.admit_waiting();
+            if !self.requests.admission_owed {
+                break;
+            }
+        }
+        self.requests.admitting = false;
+    }
+
+    /// One pass over the waiting requests. Those the schedule rejects end now; then, unless they
+    /// contend for the slots ([`Scheduler::contended`]), the waiting requests reach the machine
+    /// in their order while a group has a slot ([`Scheduler::enter`]). Contending requests wait
+    /// for the step's decision, which lends them to the schedule and admits those its answer
+    /// names, in its order ([`Scheduler::enter_named`]).
+    fn admit_waiting(&mut self) {
         if self.requests.waiting.is_empty()
             || self.lifecycle.paused
             || self.lifecycle.draining.is_some()
@@ -613,7 +637,10 @@ impl Scheduler {
                 })
                 .collect();
             for id in continuations {
-                if self.chains.is_hashing(id) || self.waiting_on_active_follow(id) {
+                if self.chains.is_hashing(id)
+                    || self.waiting_on_active_follow(id)
+                    || self.awaits_step_pages(id)
+                {
                     continue;
                 }
                 if self.enter(id, None) == Entering::Waits {
@@ -648,6 +675,12 @@ impl Scheduler {
                 idx += 1;
                 continue;
             }
+            // A continuation that waits for its holder's step pages waits for no group slot:
+            // the requests behind it are admitted as the slots allow.
+            if self.awaits_step_pages(id) {
+                idx += 1;
+                continue;
+            }
             if follow_blocked {
                 let is_cont = self
                     .requests
@@ -671,6 +704,15 @@ impl Scheduler {
             .get(&id)
             .and_then(|entry| entry.input.lend.as_ref())
             .is_some_and(|lend| self.has_active_follow_for(lend))
+    }
+
+    /// Whether waiting request `id` is a continuation whose holder's slot row lies past its
+    /// group's step-page-backed slots ([`Scheduler::holder_past_mapped_slots`]).
+    fn awaits_step_pages(&self, id: RequestId) -> bool {
+        self.requests
+            .get(&id)
+            .and_then(|entry| entry.input.lend.as_ref())
+            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
     }
 
     /// Worker-group index of an already-attached follower holder that waiting continuation `id`
@@ -724,7 +766,12 @@ impl Scheduler {
     /// cannot enter there: no slot-acquiring request named later on a group takes the slot or the
     /// room an earlier one waits for there, while ready holder-adopting continuations (which need
     /// no additional slot) and other groups' admissions go on.
+    ///
+    /// The named requests' admission is one admission, as a pass of [`Scheduler::admit`] is: an
+    /// admission asked for while they enter is owed, and runs once the last of them was offered.
     pub(in crate::scheduler) fn enter_named(&mut self, named: Vec<(RequestId, usize)>) {
+        let nested = std::mem::replace(&mut self.requests.admitting, true);
+
         let mut blocked: HashSet<usize> = HashSet::new();
         for (id, group) in named {
             if !self.requests.waiting.contains(&id) {
@@ -733,9 +780,19 @@ impl Scheduler {
             if blocked.contains(&group) && self.ready_adoptable_holder_home(id) != Some(group) {
                 continue;
             }
+            // It waits for its holder's step pages, not for the group's slots or room.
+            if self.awaits_step_pages(id) {
+                continue;
+            }
             if self.enter(id, Some(group)) == Entering::Waits {
                 blocked.insert(group);
             }
+        }
+
+        // An admission that was under way when the named requests entered keeps what is owed.
+        self.requests.admitting = nested;
+        if !nested && std::mem::take(&mut self.requests.admission_owed) {
+            self.admit();
         }
     }
 
@@ -780,16 +837,18 @@ impl Scheduler {
         })
     }
 
-    /// Takes request `id` out of the waiting queue, where it is most often the first.
-    fn unqueue(&mut self, id: RequestId) {
-        if let Some(position) = self
+    /// Takes request `id` out of the waiting queue, where it is most often the first. Returns
+    /// whether it waited.
+    fn unqueue(&mut self, id: RequestId) -> bool {
+        let position = self
             .requests
             .waiting
             .iter()
-            .position(|waiting| *waiting == id)
-        {
+            .position(|waiting| *waiting == id);
+        if let Some(position) = position {
             self.requests.waiting.remove(position);
         }
+        position.is_some()
     }
 
     /// Rejects waiting request `id` as invalid (`EXCEEDS_CAPACITY`) before any event of its
@@ -871,6 +930,17 @@ impl Scheduler {
         {
             return Entering::Waits;
         }
+        // A holder attached before the group's step-page-backed slots were stated (an epoch
+        // update's pre-copy, which precedes the promotion) may hold a slot row past them. Its
+        // continuation waits here, with its holder, until the engine mapped the row's step
+        // pages and stated them (the `slots` region's next resize): the step that reads that
+        // answer admits it.
+        if lend
+            .as_ref()
+            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
+        {
+            return Entering::Waits;
+        }
         let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));
         if let Some(taken) = holder.take_if(|taken| !homes.contains(&taken.home)) {
             self.exec.detaching.insert(taken.owner, taken.home);
@@ -893,7 +963,14 @@ impl Scheduler {
         let Some(home) = home else {
             return Entering::Waits;
         };
-        self.unqueue(id);
+        // The request's place in the waiting queue is the record that the machine does not hold
+        // it: its arrival goes to the machine with that place and with nothing else. The machine
+        // refuses the arrival of a request it holds, and the scheduler ends a refused arrival as
+        // one the machine never held ([`Scheduler::end`]), so an arrival stated for a request
+        // that no longer waits would end the request here while the machine kept it.
+        if !self.unqueue(id) {
+            return Entering::Ended;
+        }
         // A lend of a scheduler whose keys or class representations have another root (other
         // weights, another layout/encoding/TP degree, or other kernels) holds KV this scheduler's
         // kernels did not compute: KV computed by another build or representation never serves
@@ -1113,14 +1190,15 @@ impl Scheduler {
         root.finish()
     }
 
-    /// The requests a group holds at once: its pre-mapped step-page slots, bounded by both its
-    /// configured slot capacity and the deployment's running-request limit.
+    /// The requests a group holds at once while it takes another: its step-page-backed slots
+    /// ([`WorkerGroup::open_slots`]), bounded by both its configured slot capacity and the
+    /// deployment's running-request limit.
     pub(in crate::scheduler) fn slots(&self, index: usize) -> u32 {
         let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
         self.groups[index]
             .capacity
             .slots
-            .min(self.groups[index].mapped_slots)
+            .min(self.groups[index].open_slots())
             .min(running)
     }
 
@@ -1586,7 +1664,8 @@ impl Scheduler {
 enum Entering {
     /// It reached the machine on its home.
     Entered,
-    /// It left the queue without reaching the machine: rejected, or no longer held.
+    /// Nothing reached the machine: it left the queue rejected or no longer held, or it had
+    /// left the queue already.
     Ended,
     /// It waits: no group it may call home has a slot (or the room) for it now, or the first
     /// listing of the pool's catalogue is still owed.

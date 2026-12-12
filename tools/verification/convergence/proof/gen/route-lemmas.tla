@@ -298,12 +298,8 @@ LEMMA TargetReportS ==
       BY <1>2, <2>1, <2>1a, <2>1b, SetUTargetsS
     <2> QED
       BY <2>2, SetRecS, SetUS DEF UFields, SeqUFields, RouteUFields
-  <1>4. IsSeq(Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
-  <1>5. WorldS(GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n))))
-    BY <1>4, GrowOnS
+  <1>5. WorldS(GrowOn(w, {r.host}, u.nodes))
+    BY <1>1, GrowOnS
   <1>6. r.k = "serving" => WorldS(SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j}))
     <2> SUFFICES ASSUME r.k = "serving"
                  PROVE  WorldS(SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j}))
@@ -330,14 +326,10 @@ LEMMA PreviousReportS ==
   <1> DEFINE u == U(w)
   <1>1. IsSeq(u.targets)
     BY WorldFactsS
-  <1>2. IsSeq(Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
   <1>3. WorldS(SetU(w, "drained", u.drained \cup {i})) /\ U(SetU(w, "drained", u.drained \cup {i})).nodes = u.nodes
     BY SetUS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>2, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS, FailsOnS DEF PreviousReport
+    BY <1>1, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS, FailsOnS DEF PreviousReport
 
 LEMMA ReportArrivedS ==
   ASSUME NEW w, WorldS(w), NEW host, NEW launch, NEW r, r.k = "serving" => Launched(launch)

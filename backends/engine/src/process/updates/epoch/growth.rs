@@ -25,11 +25,11 @@ use crate::storage::pool::info::CacheTable;
 /// while regrowing tens of GiB cleanly at <= 20% GPU/RM duty cycle.
 pub(crate) const MAX_GROW_ROUND: u32 = 16;
 
-/// Executes one incremental grow round of at most `round` segments per region: updates exact live
-/// `kv_rw` demand first, creates fitting segments (`kv_rw` prioritized before `kv_ro`), maps any
-/// newly parked `free_slots` handles back into their owning subregion (so `Grow` never hoards
-/// thousands of unmapped zombie segments in `free_slots`), grants segmented regions, and resizes
-/// schedulers. Returns `(created, reached)`.
+/// Executes one incremental grow round of at most `round` segments per region: pre-maps the
+/// request slots' step pages that fit, updates exact live `kv_rw` demand, creates fitting
+/// segments (`kv_rw` prioritized before `kv_ro`), maps any newly parked `free_slots` handles back
+/// into their owning subregion (so `Grow` never hoards thousands of unmapped zombie segments in
+/// `free_slots`), grants segmented regions, and resizes schedulers. Returns `(created, reached)`.
 ///
 /// All region growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
@@ -45,14 +45,17 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
+    // Pre-map any trailing chunked step pages that fit in live GPU room strictly off worker
+    // threads BEFORE `grow_regions` resizes `group.slots` up to `mapped_step_slots`, and before
+    // the KV planes take that room: the memory a draining epoch's step-page release freed backs
+    // the request slots of the epoch that takes its requests over, so every request that moved
+    // has a slot before the cache grows.
+    let step_mapped = binding.grow_step_pages()? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
         map_parked_owned_after_grow(head, binding, blocked_grants)?;
     }
-    // Pre-map any trailing chunked step pages that fit in live GPU room strictly off worker
-    // threads BEFORE `grow_regions` resizes `group.slots` up to `mapped_step_slots`.
-    let step_mapped = binding.grow_step_pages()? as usize;
     let reached = grow_regions(schedulers, head, binding)?;
     Ok((created + step_mapped, reached))
 }

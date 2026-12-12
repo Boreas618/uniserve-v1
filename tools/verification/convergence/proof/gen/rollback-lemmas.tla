@@ -1190,16 +1190,12 @@ LEMMA TargetReportR ==
       BY <1>2, <1>2a, SetUTargetsSameR
     <2> QED
       BY <2>1, SetRecR, SetUR DEF UFields, SeqUFields, TrackedU
-  <1>4. IsSeq(Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
   \* A target's shrink is taken while the update goes back, so it is active (`BaseOK`).
-  <1>5. u.phase = "switching" => WorldR(GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n))), b)
+  <1>5. u.phase = "switching" => WorldR(GrowOn(w, {r.host}, u.nodes), b)
     <2>1. u.phase = "switching" => w.d.active
       BY DEF WorldR, RollD, BaseOK, U
     <2> QED
-      BY <1>4, <2>1, GrowOnR
+      BY <1>1, <2>1, GrowOnR
   <1>6. WorldR(SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j}), b)
     BY RouteR, SetUR DEF UFields, SeqUFields, TrackedU, U
   <1>7. /\ WorldR(SetU(w, "tleft", u.tleft \cup {j}), b)
@@ -1225,10 +1221,6 @@ LEMMA PreviousReportR ==
   <1> DEFINE u == U(w)
   <1>1. IsSeq(u.targets)
     BY WorldFactsR
-  <1>2. IsSeq(Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
-    <2> HIDE DEF u
-    <2> QED
-      BY ONLY <1>1, FilterSeq, IsaM("blast")
   <1>3. WorldR(SetU(w, "drained", u.drained \cup {i}), b) /\ ~GenOn(SetU(w, "drained", u.drained \cup {i}).d)
     <2>1. "drained" \in UFields \ (SeqUFields \cup TrackedU)
       BY DEF UFields, SeqUFields, TrackedU
@@ -1240,11 +1232,11 @@ LEMMA PreviousReportR ==
     BY DEF GenOn, GenForm, U
   \* A previous engine's shrink is taken while the update switches or is on trial, so it is active.
   <1>5. u.phase \in {"switching", "trial"} =>
-          WorldR(GrowOn(w, {r.host}, Filter(u.targets, LAMBDA t : GrowsAcross(u, t))), b)
+          WorldR(GrowOn(w, {r.host}, u.targets), b)
     <2>1. u.phase \in {"switching", "trial"} => w.d.active
       BY DEF WorldR, RollD, BaseOK, U
     <2> QED
-      BY <1>2, <2>1, GrowOnR
+      BY <1>1, <2>1, GrowOnR
   \* A fault of a previous engine whose regions a target maps ends the update as a target's does.
   <1>6a. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
     BY DEF UFields
@@ -1255,7 +1247,7 @@ LEMMA PreviousReportR ==
   <1>7b. u.phase \in {"switching", "trial"} => WorldR(RollBack(w, 0), b)
     BY RollBackR DEF U
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>7b, PreviousServesR DEF PreviousReport
+    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>7b, PreviousServesR DEF PreviousReport
 
 LEMMA ReportArrivedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW host, NEW launch, NEW r,

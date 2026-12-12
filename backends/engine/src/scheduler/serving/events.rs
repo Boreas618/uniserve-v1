@@ -440,7 +440,9 @@ impl Scheduler {
         entry.delivery.ended = true;
         unit.extend(terminals);
         self.send_events(id, unit);
-        // A refused arrival was never held: nothing forgets it but its end, which detaches the
+        // A refused arrival was never held: a request's arrival is stated once, as its admission
+        // takes it out of the waiting queue (`Scheduler::enter`), so the machine holds nothing of
+        // a request whose arrival it refuses. Nothing forgets it but its end, which detaches the
         // owner its arrival attached.
         if end == End::Refused {
             let home = self.requests.homes.remove(&id);
