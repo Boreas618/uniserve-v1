@@ -401,6 +401,7 @@ impl BufferPool {
             reveal(immutable_partners_wf);
             reveal(trial_keys_wf);
             reveal(non_paged_keys_wf);
+            reveal(free_blocks_wf);
             reveal(extents_unheld_sound);
             res.lemma_new_refines_spec_safety();
         }

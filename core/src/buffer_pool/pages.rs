@@ -2818,6 +2818,7 @@ impl BufferPool {
         proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+            super::lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
                 self._ghost_held@,
@@ -3273,6 +3274,7 @@ impl BufferPool {
         proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+            super::lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
                 self._ghost_held@,
