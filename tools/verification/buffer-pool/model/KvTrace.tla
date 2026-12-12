@@ -412,6 +412,9 @@ Step(in) ==
     \/ "Import" \in in.acts /\ \E o \in in.os : Import(o, in.ps, in.lender) /\ UNCHANGED rare
     \/ "TransferImport" \in in.acts /\ \E o \in in.os : TransferImport(o, in.ps, in.lender)
                                       /\ UNCHANGED rare
+    \* An import of no position from a lend of this pool returns the lend at once.
+    \/ "ImportReturn" \in in.acts /\ \E o \in in.os : in.lender \in Owners /\ ImportReturn(o, in.lender)
+                                    /\ UNCHANGED rare
     \* A swap, a take from the lent owner the input names, and a transfer to the session the
     \* next state's borrow states.
     \/ "SwapOut" \in in.acts /\ \E o \in in.os : SwapOut(o) /\ UNCHANGED rare

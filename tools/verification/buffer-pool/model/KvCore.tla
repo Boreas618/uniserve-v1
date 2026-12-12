@@ -1136,13 +1136,15 @@ Revoked(t) ==
 (* the owner's region or, once the region has none free, an evictable one, *)
 (* which leaves the cache. A position a swap moved to host memory is read  *)
 (* from the host block its lend holds for it, and an import of a lend      *)
-(* whose swap runs is refused (`Cause::Copy`).                             *)
+(* whose swap runs is refused (`Cause::Copy`). An import of no position    *)
+(* from a lend of this pool is `ImportReturn`.                             *)
 Import(o, ps, l) ==
     /\ Handoffs
     /\ ostate[o] = "live"
     /\ On("R1") => /\ ~Moving(o)
                    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
-    /\ l # NONE => /\ \E t \in tasks : /\ t.kind = "lend" /\ t.o = l
+    /\ l # NONE => /\ ps # {}
+                   /\ \E t \in tasks : /\ t.kind = "lend" /\ t.o = l
                                        /\ \A p \in ps : table[l][p] # Empty \/ HostAt(t, p)
                    /\ ~Swapping(l)
     /\ \E w \in [ps -> RegionUnits(o)] :
@@ -1162,6 +1164,22 @@ Import(o, ps, l) ==
                             !.places = {<<p, w[p]>> : p \in ps}]}
     /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial, member, valid,
                    vis, plane>>
+
+(* A zero-copy return: an import of no position from the lend of owner l  *)
+(* of this pool. Every position was mounted already (by a follower or by a *)
+(* `Take`), so nothing is copied and the import completes at once; the     *)
+(* lend ends as its importer's return ends it (`GiveBack`), or, once it    *)
+(* was transferred, the transfer ends and its borrow lets the blocks go    *)
+(* (`ReleaseBorrow`). R1: the importing owner does not move; an import of  *)
+(* a lend whose swap runs is refused (`Cause::Copy`).                       *)
+ImportReturn(o, l) ==
+    /\ Handoffs
+    /\ ostate[o] = "live"
+    /\ On("R1") => ~Moving(o)
+    /\ ~Swapping(l)
+    /\ \/ \E t \in tasks : t.kind = "lend" /\ t.o = l /\ GiveBack(t)
+       \/ /\ ~Standing(l)
+          /\ \E b \in tasks : b.kind = "borrow" /\ b.o = l /\ b.to # NONE /\ ReleaseBorrow(b)
 
 (* Streaming follow (`Request::Import { follow: true }`): reads only       *)
 (* committed (`shared`) blocks of running (non-moving) owner l (or remote  *)
@@ -1744,6 +1762,7 @@ Serving ==
     \/ \E d \in deferred :
          ReleaseDue(d) \/ CommitDue(d) \/ FinishDue(d) \/ LendDue(d) \/ ReplicateDue(d)
     \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l) \/ Follow(o, ps, l)
+    \/ \E o, l \in Owners : ImportReturn(o, l)
     \/ \E o \in Owners : Borrow(o)
     \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
     \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)
