@@ -376,7 +376,45 @@ pub fn workspace(module: &Module, arguments: &mut [Arg<'_>]) -> Result<u64> {
         name: String::new(),
         key: module.key.to_string(),
     })?;
-    image.workspace(arguments, &stream)
+    let stated = image.workspace(arguments, &stream)?;
+    // A planning walk's call states the device state its launches keep, and the most any call
+    // of the walk states is what the runner of the walked buckets holds ([`state`]).
+    if let Some(planner) = context.planner() {
+        planner.note_state(stated.state);
+    }
+    Ok(stated.workspace)
+}
+
+/// The device state the native calls of the forward under the installed context keep from one
+/// launch to the next ([`crate::plan`]): a `[bytes]` U8 tensor over the zeroed block the runner
+/// computing the forward holds for as long as it lives ([`Context::set_call_state`]), as large
+/// as the most any call of its planned buckets stated. A call takes it whole in its state operand
+/// and leaves the bytes it used zero again; the runner's launches are ordered on its stream, so
+/// they take it in turn. `None` under a meta context (a profile's forward, a planning walk), which
+/// launches nothing, and under a context whose runner holds no state.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; the backend's refusal of the tensor.
+pub fn state() -> Result<Option<tensor::Tensor>> {
+    let context = context::current("a native call's state")?;
+    let Some(ordinal) = context.ordinal() else {
+        return Ok(None);
+    };
+    let Some(held) = context.call_state() else {
+        return Ok(None);
+    };
+    let bytes = usize::try_from(held.bytes()).map_err(|_| Error::Unsupported {
+        operation: "a native call's state",
+        reason: format!("{} bytes exceed the address space", held.bytes()),
+    })?;
+    crate::backend::retained(
+        &held,
+        bytes,
+        tensor::DType::U8,
+        &crate::backend::cuda(ordinal),
+    )
+    .map(Some)
 }
 
 /// The started launch [`finish`] has nothing to wait for: one that ran on the context's stream,

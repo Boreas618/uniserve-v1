@@ -1264,7 +1264,7 @@ fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
     // The large bucket's walk reached less than its meta forward, the small one's more, through
     // a workspace its plan entry states; the eager bucket is not walked.
     let reached = std::collections::HashMap::from([(small, 2_500), (large, 1_500)]);
-    profiles.plan_peaks(&reached);
+    profiles.plan_peaks(&reached, 0);
 
     let inputs = 100;
     assert_eq!(
@@ -1273,11 +1273,65 @@ fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
     );
 
     // With a walk that reaches past every profiled forward, the region follows it.
-    profiles.plan_peaks(&std::collections::HashMap::from([(eager, 9_000)]));
+    profiles.plan_peaks(
+        &std::collections::HashMap::from([(eager.clone(), 9_000)]),
+        0,
+    );
     assert_eq!(
         profiles.region_bytes(inputs),
         inputs.next_multiple_of(ALIGNMENT) + 9_000
     );
+
+    // A walk whose calls keep device state adds the block of the most any of them stated at the
+    // region's start; a later walk stating less keeps it.
+    let state = 4_100;
+    profiles.plan_peaks(
+        &std::collections::HashMap::from([(eager.clone(), 9_000)]),
+        state,
+    );
+    profiles.plan_peaks(&std::collections::HashMap::from([(eager, 9_000)]), 64);
+    assert_eq!(profiles.state(), state);
+    assert_eq!(
+        profiles.region_bytes(inputs),
+        state.next_multiple_of(ALIGNMENT) + inputs.next_multiple_of(ALIGNMENT) + 9_000
+    );
+}
+
+/// A runner's region holds its calls' device state at its first aligned address, its input
+/// tensors after it and the allocator's region after them, so a shape that computes in the same
+/// region with other input tensors finds the state where the runner's forwards left it; a
+/// runner whose calls keep no state lays out no block, and a region too small for the state and
+/// the input tensors is refused.
+#[test]
+fn a_runners_region_holds_its_call_state_before_its_input_tensors() {
+    use ops::allocator::ALIGNMENT;
+
+    use super::update::region_ranges;
+
+    let (start, bytes) = (0x10_0000_u64, 16 * ALIGNMENT);
+    let (state, inputs) = (100, 300);
+    let [kept, block, rest] = region_ranges(start, bytes, state, inputs).unwrap();
+    assert_eq!(kept, start..start + state);
+    let block_at = start + state.next_multiple_of(ALIGNMENT);
+    assert_eq!(
+        block,
+        block_at..block_at + inputs.next_multiple_of(ALIGNMENT)
+    );
+    assert_eq!(rest, block.end..start + bytes);
+
+    // Another shape over the same region, with more input tensors, finds the same state.
+    let [other, ..] = region_ranges(start, bytes, state, 5 * ALIGNMENT).unwrap();
+    assert_eq!(other, kept);
+
+    // An unaligned region starts its blocks at its first aligned address.
+    let [kept, ..] = region_ranges(start + 8, bytes, state, inputs).unwrap();
+    assert_eq!(kept.start, start + ALIGNMENT);
+
+    let [none, block, _] = region_ranges(start, bytes, 0, inputs).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(block.start, start);
+
+    assert!(region_ranges(start, bytes, bytes, inputs).is_err());
 }
 
 /// Offline diagnostic sizing returns the exact profiled scratch peak for the requested bucket
@@ -1669,7 +1723,7 @@ fn profiles_adopt_merges_partial_bucket_metadata_and_round_trips() {
     // retaining the existing profile table and other buckets' recorded peaks/shadows.
     let mut partial = super::Profiles::default();
     let boosted = original.peak_for(std::slice::from_ref(b0)) + 4096;
-    partial.plan_peaks(&std::collections::HashMap::from([(b0.clone(), boosted)]));
+    partial.plan_peaks(&std::collections::HashMap::from([(b0.clone(), boosted)]), 0);
     runner.graphs.adopt_profiles(&partial);
 
     let merged = runner.graphs.profiles();

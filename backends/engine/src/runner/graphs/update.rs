@@ -1927,11 +1927,14 @@ impl Graphs {
     }
 
     /// The bytes of device memory a runner of the profiled buckets needs for its region: its
-    /// input tensors, and the furthest byte any profiled forward allocated.
+    /// calls' device state ([`Graphs::state_bytes`]), its input tensors, and the furthest byte
+    /// any profiled forward allocated.
     pub fn peak(&self) -> u64 {
         let adopted = self.state.borrow().profiles.peak;
 
-        self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
+        self.state_bytes().next_multiple_of(ALIGNMENT)
+            + self.inputs.next_multiple_of(ALIGNMENT)
+            + self.profile.peak().max(adopted)
     }
 
     /// The bytes of the shadow region a per-operator comparison of the forwards of `buckets`
@@ -2611,28 +2614,80 @@ impl State {
     }
 }
 
-/// Splits `region`, a runner's region, into the lease of its input tensors' block, from its
-/// first aligned address, and the lease of the allocator's region, which follows it.
+/// A runner's region split as its forwards address it ([`split_region`]).
+pub(super) struct Split {
+    /// The block of the device state the runner's native calls keep from one launch to the next
+    /// (`ops::compute::state`): `None` for a runner whose calls keep none.
+    pub(super) state: Option<Lease>,
+    /// The block of the runner's input tensors.
+    pub(super) inputs: Lease,
+    /// The allocator's region, emptied at the start of every forward.
+    pub(super) allocator: Lease,
+}
+
+/// Splits `region`, a runner's region, from its first aligned address into the block of its
+/// calls' device state (`state` bytes), the block of its input tensors (`inputs` bytes), which
+/// follows it, and the allocator's region, which follows that ([`region_ranges`]).
 ///
 /// # Errors
 ///
-/// When the region cannot hold `inputs` bytes of input tensors.
-pub(super) fn split_region(region: &Lease, inputs: u64) -> Result<(Lease, Lease)> {
-    let start = region.address();
-    let base = start.next_multiple_of(ALIGNMENT);
-    let block = inputs.next_multiple_of(ALIGNMENT);
-    let taken = (base - start) + block;
-    let rest = region.bytes().checked_sub(taken).ok_or_else(|| {
-        Error::Invalid(format!(
-            "a region of {} bytes cannot hold {inputs} bytes of input tensors",
-            region.bytes()
-        ))
-    })?;
+/// When the region cannot hold the state and the input tensors.
+pub(super) fn split_region(region: &Lease, state: u64, inputs: u64) -> Result<Split> {
+    let [kept, block, rest] = region_ranges(region.address(), region.bytes(), state, inputs)?;
+    let narrow = |range: std::ops::Range<u64>| region.narrow(range.start, range.end - range.start);
 
-    Ok((
-        region.narrow(base, block)?,
-        region.narrow(start + taken, rest)?,
-    ))
+    Ok(Split {
+        state: (state > 0).then(|| narrow(kept)).transpose()?,
+        inputs: narrow(block)?,
+        allocator: narrow(rest)?,
+    })
+}
+
+/// The address ranges of a runner's region of `bytes` bytes from `start`, as [`split_region`]
+/// splits it: from the region's first aligned address, the `state` bytes of its calls' device
+/// state, then its input tensors' block of `inputs` bytes rounded to alignment, from the next
+/// aligned address, then the allocator's region, the rest. The state lies first, so every shape
+/// of the runner that computes in the same region finds it at the same address
+/// ([`Graphs::over`]), whatever its input tensors take.
+///
+/// # Errors
+///
+/// When the region cannot hold the state and the input tensors.
+pub(super) fn region_ranges(
+    start: u64,
+    bytes: u64,
+    state: u64,
+    inputs: u64,
+) -> Result<[std::ops::Range<u64>; 3]> {
+    let base = start.next_multiple_of(ALIGNMENT);
+    let block_at = base + state.next_multiple_of(ALIGNMENT);
+    let rest_at = block_at + inputs.next_multiple_of(ALIGNMENT);
+    let end = start + bytes;
+    if rest_at > end {
+        return Err(Error::Invalid(format!(
+            "a region of {bytes} bytes cannot hold {state} bytes of call state and {inputs} bytes \
+             of input tensors"
+        )));
+    }
+
+    Ok([base..base + state, block_at..rest_at, rest_at..end])
+}
+
+/// Zeroes `state`, the block of call state at the start of a region nothing computes in yet
+/// ([`split_region`]), on `stream`, ahead of every forward later issued there: the calls that
+/// keep state find it zero at their first launch and leave it zero at every launch after
+/// (`ops::plan`). Nothing for a region that holds no call state.
+///
+/// # Errors
+///
+/// The driver's refusal of the fill.
+pub(super) fn zero_state(state: Option<&Lease>, stream: &Stream) -> Result<()> {
+    if let Some(state) = state {
+        // The fill's lease returns behind a point on the stream once its event drops; the
+        // region's own lease outlives it in any case.
+        drop(platform::fill_u8(state, 0, stream)?);
+    }
+    Ok(())
 }
 
 /// The addresses `lease` spans, as the values a meta context allocates from

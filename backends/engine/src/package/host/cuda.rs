@@ -1124,6 +1124,37 @@ impl Runtime {
         })
     }
 
+    /// The device state `module`'s native calls keep from one launch to the next
+    /// (`hlse::compute::state`): the call state of the runner computing the forward under the
+    /// installed context ([`::ops::compute::state`]), lent writable, or the unbound handle 0
+    /// where the forward launches nothing or its runner holds no state. A cached reopen's
+    /// placeholder module launches nothing and keeps none.
+    ///
+    /// # Errors
+    ///
+    /// A handle that names no module, or the context's refusal.
+    pub(super) fn module_state(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+    ) -> Result<u32, String> {
+        let entry = handles
+            .check(module, Objects::MODULE_INTERFACE, Access::Read)
+            .map_err(|fault| fault.to_string())?;
+        if entry.downcast_ref::<CachedReopenModule>().is_some() {
+            return Ok(0);
+        }
+        if entry.downcast_ref::<::ops::compute::Module>().is_none() {
+            return Err(format!("no module is named {module}"));
+        }
+        let state = ::ops::compute::state().map_err(super::record_ops_error)?;
+        // The package owns the handle as it owns a temporary's, and releases it when its tensor
+        // drops; the block itself stays the runner's.
+        Ok(state.map_or(0, |tensor| {
+            adopt_slot(handles, Slot::Bound(tensor), Access::Write)
+        }))
+    }
+
     fn try_record_launch(
         &mut self,
         handles: &Handles<ObjectEntry>,

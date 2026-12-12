@@ -54,6 +54,17 @@
 //! the run would; under a capture such a load would happen inside it, so the entry refuses the
 //! query there: the shape is planned by a planning walk first.
 //!
+//! **The state.** A call whose kernels keep device state from one launch to the next states its
+//! size in `state_bytes`: trtllm-gen's multi-CTA attention counts the CTAs of a split that
+//! arrived in counters that must read zero when a launch starts, and that its last CTA returns
+//! to zero. Such memory cannot be a forward's temporary, whose bytes another call of the step
+//! reuses, so the runner computing the call holds it ([`crate::compute::state`]): one block for
+//! as long as the runner lives, zeroed once when it is made, as large as the most any planning
+//! walk of its buckets stated ([`Planned::state`]). The launches of a runner's forwards are
+//! ordered on its stream, so its calls take the block in turn and each finds it zero. The entry
+//! writes the bytes for the shape whenever it writes `workspace_bytes`; the launch entry refuses
+//! a state operand that holds fewer.
+//!
 //! **A collective.** A module issued as a collective (`crate::collective::issue`) meets the other
 //! ranks on the device, which a planning walk never does: its plan entry runs nothing, and its
 //! work is host work (attributes, device properties).
@@ -102,6 +113,11 @@ pub struct Plan {
     /// caller allocates them and passes them in the call's workspace operand. Zero for a call
     /// that takes none.
     pub workspace_bytes: i64,
+    /// The bytes of device state a launch of the call keeps from one launch to the next, which
+    /// the entry writes: the runner computing the call holds them zeroed for as long as it lives
+    /// and passes them in the call's state operand ([`crate::compute::state`]), and every launch
+    /// leaves the bytes it used zero again. Zero for a call that keeps none.
+    pub state_bytes: i64,
 }
 
 /// What one planning walk did: the plan entries it called and the runs they enqueued, with the
@@ -114,6 +130,18 @@ pub struct Planned {
     pub runs: u64,
     /// The time of the calls that enqueued a run, their runs included.
     pub run_time: Duration,
+    /// The most bytes of device state any call the walks met stated ([`Plan::state_bytes`]):
+    /// what the runner of the walked buckets holds for their calls ([`crate::compute::state`]).
+    pub state: u64,
+}
+
+/// What a plan entry stated of one call before its launch ([`workspace`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stated {
+    /// The bytes of device workspace the launch takes ([`Plan::workspace_bytes`]).
+    pub(crate) workspace: u64,
+    /// The bytes of device state the launch keeps ([`Plan::state_bytes`]).
+    pub(crate) state: u64,
 }
 
 /// The scratch memory of a planning walk's runs, which the walk's owner holds.
@@ -175,6 +203,13 @@ impl Planner {
         *self.planned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Notes that a call the walk met keeps `bytes` of device state ([`Plan::state_bytes`]):
+    /// the walk's [`Planned::state`] is the most any of its calls stated.
+    pub(crate) fn note_state(&self, bytes: u64) {
+        let mut planned = self.planned.lock().unwrap_or_else(PoisonError::into_inner);
+        planned.state = planned.state.max(bytes);
+    }
+
     /// Hands the native call at `call` of `image` to the module's plan entry, when it exports
     /// one; `message` reads the error text the entry wrote into the call structure.
     ///
@@ -210,6 +245,9 @@ impl Planner {
         )?;
         let runs = u64::try_from(plan.runs).unwrap_or(0);
         let mut planned = self.planned.lock().unwrap_or_else(PoisonError::into_inner);
+        planned.state = planned
+            .state
+            .max(u64::try_from(plan.state_bytes).unwrap_or(0));
         planned.calls += 1;
         if runs > 0 {
             planned.runs += runs;
@@ -268,9 +306,9 @@ fn run_with_bounded_scratch<L>(
     unreachable!("bounded loop exits on final attempt")
 }
 
-/// The bytes of device workspace a launch of the native call at `call` of `image` takes, which
-/// its module's plan entry states; zero for a module that exports none, whose launches take no
-/// workspace the caller allocates.
+/// The bytes of device workspace a launch of the native call at `call` of `image` takes and the
+/// bytes of device state it keeps, which its module's plan entry states; zero for a module that
+/// exports none, whose launches take neither.
 ///
 /// The entry is given no scratch memory, so it runs nothing: it does its host work for the
 /// shape on `stream`'s device, or, under a capture, reads what an earlier plan of the shape
@@ -284,9 +322,9 @@ pub(crate) unsafe fn workspace(
     call: *mut c_void,
     message: &dyn Fn() -> Option<String>,
     stream: &Stream,
-) -> Result<u64> {
+) -> Result<Stated> {
     let Some(entry) = image.plan_entry() else {
-        return Ok(0);
+        return Ok(Stated::default());
     };
     // SAFETY: forwarded from the caller; `entry` comes from `image`.
     let (status, plan, _) = unsafe { enter_entry(entry, call, stream, None) }?;
@@ -297,17 +335,21 @@ pub(crate) unsafe fn workspace(
             message: message(),
         });
     }
-    if plan.runs != 0 || plan.workspace_bytes < 0 {
+    if plan.runs != 0 || plan.workspace_bytes < 0 || plan.state_bytes < 0 {
         return Err(Error::Native {
             entry: format!("{} ({PLAN_ENTRY})", image.name()),
             status: -1,
             message: Some(format!(
-                "a plan entry given no scratch memory stated {} runs and {} workspace bytes",
-                plan.runs, plan.workspace_bytes
+                "a plan entry given no scratch memory stated {} runs, {} workspace bytes and {} \
+                 state bytes",
+                plan.runs, plan.workspace_bytes, plan.state_bytes
             )),
         });
     }
-    Ok(plan.workspace_bytes.unsigned_abs())
+    Ok(Stated {
+        workspace: plan.workspace_bytes.unsigned_abs(),
+        state: plan.state_bytes.unsigned_abs(),
+    })
 }
 
 /// Calls a module's plan `entry` for `call` on `stream` via [`Stream::run_plan`], which holds the
@@ -332,6 +374,7 @@ unsafe fn enter_entry(
         }),
         runs: 0,
         workspace_bytes: 0,
+        state_bytes: 0,
     };
     let has_scratch = scratch.is_some();
     let ((status, plan), elapsed) = stream
@@ -359,6 +402,7 @@ mod tests {
             scratch_bytes,
             runs,
             workspace_bytes: 0,
+            state_bytes: 0,
         }
     }
 

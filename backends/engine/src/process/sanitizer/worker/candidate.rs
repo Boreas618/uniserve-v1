@@ -377,23 +377,30 @@ fn remodel_rank(
 
     // Query exact plan-sized temporary workspaces (such as trtllm multi-CTA attention scratch) now
     // that candidate modules are loaded, without allocating GPU scratch or launching kernels.
-    let (planned_peaks, inputs_bytes) = {
+    let ((planned_peaks, planned_state), inputs_bytes, held_state) = {
         let runner = service::lock(&rank.runner);
-        let peaks = runner
+        let planned = runner
             .size_shadow_workspaces(&opened.model, &kernels, buckets, width)
             .map_err(|error| Failure::clean(format!("sizing candidate workspaces: {error}")))?;
-        (peaks, runner.graphs().inputs_bytes())
+        (
+            planned,
+            runner.graphs().inputs_bytes(),
+            runner.graphs().state_bytes(),
+        )
     };
     let mut profiles = profile.profiles;
-    profiles.plan_peaks(&planned_peaks);
+    profiles.plan_peaks(&planned_peaks, planned_state);
     let planned_region = profiles.region_bytes(inputs_bytes).max(profile.peak);
 
     // Exact activation region allocation (zero headroom): reuse `GoldenRank`'s region when the
-    // candidate's planned peak fits; otherwise book exact VMM-rounded peak in `DeviceStorage`.
+    // candidate's planned peak fits and its calls keep no more device state than the block at
+    // the region's start holds (the candidate computes over that block, `Graphs::over`);
+    // otherwise book exact VMM-rounded peak in `DeviceStorage`.
     let peak = (planned_region as usize).max(1);
     let client = rank.client.as_deref();
     let mut prior_outside: Option<u64> = None;
-    let (range, region) = match peak <= rank.region_bytes {
+    let fits = peak <= rank.region_bytes && profiles.state() <= held_state;
+    let (range, region) = match fits {
         true => (None, None),
         false => {
             let granularity = vmm_granularity(rank.device)
