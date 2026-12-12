@@ -9,11 +9,11 @@
 //! interpreter does exactly that import and call, so the code under test is the base's job
 //! runner, cache and publication; the package's `build.py` is the only actor.
 //!
-//! The environment is a stand-in at the process boundary: a source tree whose
-//! `backends/builder/python/.venv` records the tree's lock (so no `uv sync` runs), whose
-//! `hlse-compile toolchain --json` prints a description with a CUDA toolkit, and whose
-//! `python` imports the request's build module from the workspace and calls `compile(request)`.
-//! No GPU and no real toolchain are needed.
+//! The environment is a stand-in at the process boundary: the shared environment of a source
+//! tree's lock, under the test's environments root, records that lock (so no `uv sync` runs), and
+//! its `python`, run as `python -m hlse_compile`, prints a description with a CUDA toolkit for
+//! `toolchain --json` and, for `compile`, imports the request's build module from the workspace
+//! and calls `compile(request)`. No GPU and no real toolchain are needed.
 
 #![cfg(test)]
 
@@ -26,15 +26,15 @@ use hlse::compute::{Source, Value};
 use proto::config::{BuilderConfig, PeakMemory};
 use sha2::Digest as _;
 
-/// What `hlse-compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
+/// What `python -m hlse_compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
 /// so a CUDA source's job runs.
 const TOOLCHAIN: &str = r#"{"interpreter":"/stand-in/python","driver":"stand-in","kernels":{"missing":"none"},"distributions":{},"triton":{"missing":"none"},"cute_dsl":{"missing":"none"},"cuda":{"available":{"version":"13.0.0","root":"/none","nvcc":"/none/nvcc","include":"/none/include","lib":"/none/lib","stubs":"/none/stubs"}},"cudnn":{"missing":"none"},"host_compiler":{"missing":"none"}}"#;
 
-/// The start of the environment's program: `hlse-compile provision --jobs N --cache=DIR
+/// The provisioning part of the environment's program: `provision --jobs N --cache=DIR
 /// --file=PATH ... PIN` places each named file of the pin in the cache of pins, its content
 /// `provisioned <PIN>/<PATH>`, as the program places a verified file there; any other command
-/// falls through to the description.
-const PROVISION: &str = r#"#!/bin/sh
+/// falls through to what follows it.
+const PROVISION: &str = r#"
 if [ "$1" = provision ]; then
     shift
     cache= pin= files=
@@ -55,9 +55,9 @@ if [ "$1" = provision ]; then
 fi
 "#;
 
-/// The environment's interpreter, run as `python -m hlse_compile compile` in the workspace:
-/// what `hlse_compile.__main__` does for a CUDA source, importing the request's build module
-/// from the workspace and calling its `compile(request)`.
+/// The compile part of the environment's program, run as `python -m hlse_compile compile` in the
+/// workspace: what `hlse_compile.__main__` does for a CUDA source, importing the request's build
+/// module from the workspace and calling its `compile(request)`.
 const INTERPRETER: &str = r#"#!/usr/bin/env python3
 import importlib, json, pathlib, sys
 request = json.load(sys.stdin)
@@ -78,7 +78,7 @@ fn tree(root: &Path) -> PathBuf {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let venv = builder::venv_dir(&project, &digest);
+    let venv = builder::environment::directory(&root.join("environments"), &digest);
     let bin = venv.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(venv.join("hlse-complete-lock"), digest).unwrap();
@@ -88,11 +88,18 @@ fn tree(root: &Path) -> PathBuf {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
+    // `python -m hlse_compile COMMAND ...`: the compile command runs the stand-in driver, the
+    // others are the provisioning or the description.
+    let driver = venv.join("compile.py");
+    std::fs::write(&driver, INTERPRETER).unwrap();
     executable(
-        bin.join("hlse-compile"),
-        &format!("{PROVISION}cat <<'EOF'\n{TOOLCHAIN}\nEOF\n"),
+        bin.join("python"),
+        &format!(
+            "#!/bin/sh\nshift 2\nif [ \"$1\" = compile ]; then exec python3 {driver}; fi\n\
+             {PROVISION}cat <<'EOF'\n{TOOLCHAIN}\nEOF\n",
+            driver = driver.display()
+        ),
     );
-    executable(bin.join("python"), INTERPRETER);
     tree
 }
 
@@ -100,7 +107,13 @@ fn tree(root: &Path) -> PathBuf {
 fn jobs(root: &Path, tree: &Path, modules: &Path, config: &BuilderConfig) -> Jobs {
     Jobs::new(
         Cache::new(Vec::new(), modules.to_path_buf()).unwrap(),
-        builder::Environment::of(Some(tree)),
+        builder::Environment::of_with_config(
+            Some(tree),
+            &BuilderConfig {
+                environments: Some(root.join("environments")),
+                ..config.clone()
+            },
+        ),
         config,
         root.join("slots"),
         root.join("pins"),

@@ -1,7 +1,7 @@
 """The toolchain description: what this environment compiles with.
 
 The compile cache reads this description once per environment, by running
-``hlse-compile toolchain --json``, and hands the part a build needs
+``python -m hlse_compile toolchain --json``, and hands the part a build needs
 back to every compilation in its request (:mod:`hlse_compile.request`),
 so a compile script never looks a compiler up itself.
 
@@ -52,7 +52,6 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import urllib.parse
 from importlib.resources.abc import Traversable
 from typing import Any
 
@@ -75,15 +74,12 @@ CUDNN_LIBRARY = "libcudnn.so"
 #: The program that names the host C++ compiler, as POSIX systems install it.
 HOST_COMPILER = "c++"
 
-#: The kernel packages' shared sources, a library this environment installs.
+#: The kernel packages' shared sources, a library this environment imports
+#: from the sysroot.
 KERNELS = "hlse_kernels"
 
 #: The directory of that library which holds its C ABI headers.
 INCLUDE = "include"
-
-#: The self-digested editable packages whose full source trees are already
-#: hashed directly by ``driver``/``drivers`` and ``kernels``.
-_SELF_DIGESTED_PACKAGES = ("hlse_compile", KERNELS)
 
 #: Per-compiler-kind driver file classifications inside ``hlse_compile``.
 #: Any file not listed here (and not under ``pins/``) is included in every kind
@@ -258,58 +254,6 @@ def distributions() -> dict[str, str]:
     }
 
 
-def _editable_source_roots() -> dict[str, tuple[pathlib.Path, pathlib.Path]]:
-    """Map self-digested editable packages to ``(src_dir, project_dir)``.
-
-    Both ``hlse_compile`` and ``hlse_kernels`` are hashed by their full
-    source contents in ``driver``/``drivers`` and ``kernels``, so their
-    absolute checkout paths in editable ``.pth`` and ``direct_url.json`` files
-    must not change the cache identity when a sysroot moves directories.
-    """
-    roots: dict[str, tuple[pathlib.Path, pathlib.Path]] = {}
-    for pkg in _SELF_DIGESTED_PACKAGES:
-        try:
-            raw_dir = importlib.resources.files(pkg)
-            pkg_dir = pathlib.Path(str(raw_dir)).resolve()
-        except (ModuleNotFoundError, TypeError, OSError):
-            continue
-        src_dir = pkg_dir.parent
-        roots[pkg] = (src_dir, src_dir.parent)
-    return roots
-
-
-def _normalize_pth(
-    path: pathlib.Path,
-    editable_roots: dict[str, tuple[pathlib.Path, pathlib.Path]],
-) -> bytes:
-    """Return canonical bytes for a ``.pth`` file.
-
-    A ``.pth`` file belonging to one of the self-digested editable packages
-    that contains only the single resolved ``src`` path (no ``import`` hook and
-    no extra lines) normalizes to ``editable:<pkg>``; every other ``.pth`` file
-    is hashed verbatim so executable hooks always alter the environment digest.
-    """
-    raw = path.read_bytes()
-    expected = editable_roots.get(path.stem)
-    if expected is None:
-        return raw
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw
-    line = text.rstrip("\r\n")
-    if "\n" in line or "\r" in line or not line:
-        return raw
-    if line.startswith(("import ", "import\t")):
-        return raw
-    try:
-        if pathlib.Path(line).resolve() == expected[0]:
-            return f"editable:{path.stem}\n".encode()
-    except OSError:
-        return raw
-    return raw
-
-
 def _in_venv(candidate: pathlib.Path, venv_prefix: pathlib.Path) -> bool:
     """Whether ``candidate`` lives inside ``venv_prefix``.
 
@@ -375,8 +319,6 @@ def _canonical_entry(rel_path: str, data: bytes) -> str:
 
 def _normalize_record(
     dist: importlib.metadata.Distribution,
-    dist_name: str,
-    editable_roots: dict[str, tuple[pathlib.Path, pathlib.Path]],
     scripts_dir: pathlib.Path,
     venv_prefix: pathlib.Path,
 ) -> str:
@@ -384,8 +326,6 @@ def _normalize_record(
     raw = dist.read_text("RECORD") or ""
     if not raw:
         return ""
-    pkg_key = dist_name.replace("-", "_")
-    expected_editable = editable_roots.get(pkg_key)
     try:
         base_dir = pathlib.Path(str(dist.locate_file(""))).resolve()
     except (OSError, TypeError):
@@ -395,22 +335,17 @@ def _normalize_record(
     for line in raw.splitlines():
         if not line:
             continue
-        # Fast path: only inspect the filesystem for editable metadata entries
-        # of self-digested packages or paths that can land in `scripts_dir`.
+        # Fast path: only inspect the filesystem for paths that can land in
+        # `scripts_dir`.
         rel_path = (
             next(csv.reader([line]))[0]
             if line.startswith('"')
             else line.partition(",")[0]
         )
-        is_editable_entry = expected_editable is not None and (
-            rel_path.endswith(".pth")
-            or rel_path.endswith(".dist-info/direct_url.json")
-            or rel_path.endswith(".dist-info/uv_cache.json")
-        )
         maybe_script = (
             scripts_inside_base or ".." in rel_path or rel_path.startswith("/")
         )
-        if not is_editable_entry and not maybe_script:
+        if not maybe_script:
             out.append(line)
             continue
 
@@ -421,76 +356,8 @@ def _normalize_record(
             out.append(line)
             continue
 
-        # Normalize editable `.pth` files for self-digested sysroot packages.
-        if (
-            is_editable_entry
-            and rel_path.endswith(".pth")
-            and located.is_file()
-        ):
-            normalized_pth = _normalize_pth(located, editable_roots)
-            if normalized_pth != located.read_bytes():
-                out.append(_canonical_entry(rel_path, normalized_pth))
-                continue
-
-        # Normalize editable `direct_url.json` pointing to this sysroot.
-        if (
-            is_editable_entry
-            and rel_path.endswith(".dist-info/direct_url.json")
-            and located.is_file()
-        ):
-            try:
-                meta = json.loads(located.read_text("utf-8"))
-                url = meta.get("url", "")
-                if (
-                    isinstance(meta, dict)
-                    and meta.get("dir_info") == {"editable": True}
-                    and isinstance(url, str)
-                    and url.startswith("file://")
-                    and pathlib.Path(
-                        urllib.parse.unquote(url.removeprefix("file://"))
-                    ).resolve()
-                    == expected_editable[1]
-                ):
-                    out.append(
-                        _canonical_entry(
-                            rel_path,
-                            f"editable-direct-url:{pkg_key}\n".encode(),
-                        )
-                    )
-                    continue
-            except (OSError, ValueError):
-                pass
-
-        # Normalize uv's editable `uv_cache.json`, stripping wall-clock mtimes
-        # while retaining any build-affecting `env` entries.
-        if (
-            is_editable_entry
-            and rel_path.endswith(".dist-info/uv_cache.json")
-            and located.is_file()
-        ):
-            try:
-                meta = json.loads(located.read_text("utf-8"))
-                if isinstance(meta, dict) and set(meta) <= {
-                    "timestamp",
-                    "commit",
-                    "tags",
-                    "env",
-                    "directories",
-                }:
-                    canonical = json.dumps(
-                        {"env": meta.get("env", {})}, sort_keys=True
-                    ).encode()
-                    out.append(_canonical_entry(rel_path, canonical))
-                    continue
-            except (OSError, ValueError):
-                pass
-
         # Normalize console-script shebangs under the environment's bin dir.
-        if (
-            maybe_script
-            and located.is_relative_to(scripts_dir)
-            and located.is_file()
-        ):
+        if located.is_relative_to(scripts_dir) and located.is_file():
             normalized_script = _normalize_script(located, venv_prefix)
             if normalized_script is not None:
                 out.append(_canonical_entry(rel_path, normalized_script))
@@ -508,12 +375,13 @@ def installed() -> str:
     each ``.pth`` file of the environment's site directories, which the
     interpreter executes when it starts.
 
-    Paths that vary solely with where the environment or sysroot lives
-    (console-script venv shebangs and editable pointers/timestamps for the
-    already-digested ``hlse_compile`` and ``hlse_kernels`` packages)
-    are canonicalized so identical environments at different sysroot paths
-    produce identical cache keys. Any wheel rebuild, script-body edit, build
-    env change, or ``.pth`` hook still alters the digest.
+    The console scripts' interpreter lines, which vary solely with where the
+    environment lives (the environments root a host configures), are
+    canonicalized so identical environments at different paths produce
+    identical cache keys. Any wheel rebuild, script-body edit, or ``.pth`` hook
+    still alters the digest. The project's own packages are not installed: the
+    driver and the kernel library are digested from their sources instead
+    (:func:`driver_digests` and the ``kernels`` entry).
     """
     digest = hashlib.sha256()
 
@@ -521,18 +389,15 @@ def installed() -> str:
         digest.update(len(data).to_bytes(8, "little"))
         digest.update(data)
 
-    editable_roots = _editable_source_roots()
     sys_paths = sysconfig.get_paths()
     scripts_dir = pathlib.Path(sys_paths["scripts"]).resolve()
     venv_prefix = pathlib.Path(sys.prefix).resolve()
 
     records = sorted(
         (
-            dist_name := normalized(one.metadata["Name"]),
+            normalized(one.metadata["Name"]),
             one.version,
-            _normalize_record(
-                one, dist_name, editable_roots, scripts_dir, venv_prefix
-            ),
+            _normalize_record(one, scripts_dir, venv_prefix),
         )
         for one in importlib.metadata.distributions()
     )
@@ -543,7 +408,7 @@ def installed() -> str:
     for site in sites:
         for path in sorted(pathlib.Path(site).glob("*.pth")):
             framed(path.name.encode())
-            framed(_normalize_pth(path, editable_roots))
+            framed(path.read_bytes())
     return digest.hexdigest()
 
 

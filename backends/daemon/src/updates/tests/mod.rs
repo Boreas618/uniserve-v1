@@ -1729,7 +1729,7 @@ fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
         HOST,
         FAILED_START,
         "exit status: 1",
-        "the compile environment: hlse-compile toolchain --json ended with exit status: 1",
+        "the compile environment: python -m hlse_compile toolchain --json ended with exit status: 1",
     );
     previous.run();
 

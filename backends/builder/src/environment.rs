@@ -1,22 +1,32 @@
 //! The compile environment: the locked Python project that holds the toolchains a kernel source
 //! compiles with, and its description.
 //!
-//! The environment is the locked project `backends/builder/python` of the executable's sysroot
-//! ([`crate::sysroot`]). uv creates it, or brings it to the project's lock, the first time a
-//! compile job needs it
-//! ([`Environment::sync`]), and the cache runs the environment's program,
-//! `hlse-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
+//! The environment is made from the locked project `backends/builder/python` of the executable's
+//! sysroot ([`crate::sysroot`]), in two parts. The third-party distributions the project's
+//! `uv.lock` fixes (the compilers and the packages a kernel source imports) are installed once per
+//! lock into a directory named by the lock's digest under the environments root
+//! (`builder_config.environments`, [`directory`]), which every sysroot that locks the same
+//! environment shares. The project's own two packages, the compile driver `hlse_compile` and the
+//! kernel sources' shared library `hlse_kernels`, are not installed: every process of the
+//! environment imports them from the sysroot's source tree ([`SOURCES`]), so a build's driver
+//! and library are always its own while the 5.8 GiB of compilers are installed and checked once.
+//!
+//! uv creates the shared part, or brings it to the lock, the first time a compile job of any build
+//! of that lock needs it ([`Environment::sync`]), and the cache runs the environment's program,
+//! `python -m hlse_compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
 //! versions of Triton, the CuTe DSL, the CUDA toolkit, cuDNN and the host C++ compiler, the
 //! environment's distributions, its interpreter and the digest of its compile driver and of the
-//! kernel sources' shared library. Every compile job runs through that interpreter with the
-//! description passed back in its request, and the description's digest is part of every key
-//! ([`crate::Key`]).
+//! kernel sources' shared library. Those two digests are read from the sysroot's sources, so the
+//! identity is the same for one commit wherever its sysroot lies, and another for sources that
+//! differ. Every compile job runs through that interpreter with the description passed back in its
+//! request, and the description's digest is part of every key ([`crate::Key`]).
 //!
 //! A host without a sysroot, or whose environment uv cannot create, compiles nothing: it serves
 //! what the cache's roots hold, and a module they lack is refused with the reason
 //! ([`crate::Error::Toolchain`]).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,14 +43,26 @@ use crate::{Error, Result};
 /// The compile environment's project, relative to a sysroot.
 pub const PROJECT: &str = "backends/builder/python";
 
-/// The program of the compile environment.
-const PROGRAM: &str = "hlse-compile";
+/// The module the environment's interpreter runs as its program (`python -m hlse_compile`): the
+/// compile driver, imported from the sysroot ([`SOURCES`]).
+const MODULE: &str = "hlse_compile";
+
+/// The project's own packages, which the shared environment does not hold: the directories,
+/// relative to the project, that a process of the environment imports them from (its
+/// `PYTHONPATH`), the compile driver's (`src/hlse_compile`) and the kernel sources' shared
+/// library's (`kernels/src/hlse_kernels`).
+const SOURCES: [&str; 2] = ["src", "kernels/src"];
+
+/// The distribution of the kernel sources' shared library, which the project depends on by path
+/// and which uv therefore would install from the sysroot unless told not to.
+const KERNELS_DISTRIBUTION: &str = "hlse-kernels";
 
 /// uv, which creates the environment from its project's lock.
 const UV: &str = "uv";
 
-/// The prefix of each digest-named compile virtual environment directory under the project.
-const DIRECTORY: &str = ".venv";
+/// The directory of the environments root ([`root`]) inside the user's HLSE cache directory, when
+/// `builder_config.environments` states none.
+const ENVIRONMENTS: &str = "environments";
 
 /// The file in the environment's directory that records the lock the environment was last
 /// brought to and found complete at: the SHA-256 of the project's `uv.lock`, in hexadecimal. It
@@ -48,46 +70,79 @@ const DIRECTORY: &str = ".venv";
 /// ([`incomplete`]), so an environment that records the project's lock is whole.
 const COMPLETE_LOCK: &str = "hlse-complete-lock";
 
-/// Prefix length of the hexadecimal `uv.lock` SHA-256 digest used to isolate virtual environments
-/// per lockfile revision (`.venv-<16-hex>`).
-const VENV_DIGEST_PREFIX: usize = 16;
-
-/// Returns the lockfile-digest-named virtual environment directory inside `project`
-/// (`<project>/.venv-<digest[..16]>`), isolating environments for distinct `uv.lock` revisions.
-pub fn venv_dir(project: &Path, lock_digest: &str) -> PathBuf {
-    let prefix = &lock_digest[..lock_digest.len().min(VENV_DIGEST_PREFIX)];
-    project.join(format!("{DIRECTORY}-{prefix}"))
+/// The environments root: the directory `builder_config.environments` names, or `environments` of
+/// the user's HLSE cache directory (`$XDG_CACHE_HOME/hlse/environments`).
+///
+/// # Errors
+///
+/// [`Error::Toolchain`] when the configuration states no root and the cache directory is not
+/// stated either.
+pub fn root(config: &proto::config::BuilderConfig) -> Result<PathBuf> {
+    match &config.environments {
+        Some(root) => Ok(root.clone()),
+        None => service::cache_directory()
+            .map(|cache| cache.join(ENVIRONMENTS))
+            .map_err(|error| Error::Toolchain {
+                kind: None,
+                message: format!(
+                    "no directory holds the compile environments: `builder_config.environments` \
+                     names none and the user's cache directory is not stated ({error})"
+                ),
+            }),
+    }
 }
 
-/// Returns the advisory lock file serializing sync operations for `lock_digest`.
-fn venv_lock_file(project: &Path, lock_digest: &str) -> PathBuf {
-    let prefix = &lock_digest[..lock_digest.len().min(VENV_DIGEST_PREFIX)];
-    project.join(format!("{DIRECTORY}-{prefix}.lock"))
+/// The directory of the environment of the lock whose hexadecimal SHA-256 is `lock_digest`, inside
+/// the environments root `root`: one per lock, whatever sysroot locks it.
+pub fn directory(root: &Path, lock_digest: &str) -> PathBuf {
+    root.join(lock_digest)
 }
 
-/// The compile environment of a sysroot, as uv installs it in the project's own `.venv`.
+/// The advisory lock file serializing the decision and the sync of the environment of
+/// `lock_digest`, beside its directory: every process of every host that shares the root holds it
+/// exclusively while it decides whether the environment is whole and, when not, syncs it.
+fn sync_lock(root: &Path, lock_digest: &str) -> PathBuf {
+    root.join(format!("{lock_digest}.lock"))
+}
+
+/// The compile environment of a sysroot: the interpreter of the shared environment of its
+/// project's lock, and the sysroot's source directories of the project's own packages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Environment {
-    /// The environment's program, [`PROGRAM`] in its `bin`.
-    program: PathBuf,
-    /// The environment's interpreter, which runs every compile job.
+    /// The shared environment's interpreter, which runs the program and every compile job.
     interpreter: PathBuf,
+    /// The `PYTHONPATH` of every process of the environment: the directories the project's own
+    /// packages are imported from ([`SOURCES`] of the sysroot's project), in import order.
+    path: OsString,
 }
 
 impl Environment {
-    /// The environment of the sysroot `sysroot`, created, or brought to its project's lock, by
-    /// `uv sync --locked`. An environment already brought to that lock is left as it is, so the
-    /// processes of one sysroot, on every host that mounts it, share it. The project's directory
-    /// is written: the environment, its record and its lock file lie in it.
+    /// The environment of the sysroot `sysroot` with the environments root of the default
+    /// configuration ([`Self::sync_with_config`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sync_with_config`].
+    pub fn sync(sysroot: &Path) -> Result<Self> {
+        Self::sync_with_config(sysroot, &proto::config::BuilderConfig::default())
+    }
+
+    /// The environment of the sysroot `sysroot`: the shared environment of its project's lock
+    /// under the environments root ([`root`] of `config`), created, or brought to that lock, by
+    /// `uv sync --locked` without the project's own packages, which the environment imports from
+    /// the sysroot instead. An environment already brought to that lock is left as it is, so the
+    /// processes of every sysroot that locks it, on every host that mounts the root, share it and
+    /// it is installed and checked once per lock. The sysroot is only read.
     ///
     /// uv does not leave every environment at its lock as it is: it reinstalls a distribution
     /// whose wheel states a platform tag uv does not count as the host's (NVIDIA's aarch64
     /// cuSPARSELt wheel states `manylinux2014_sbsa`), and a process that lists the environment's
     /// distributions while another's sync reinstalls one finds a distribution with no metadata.
     /// A sync therefore runs only for a lock the environment does not record ([`COMPLETE_LOCK`]),
-    /// and the decision and the sync run under an exclusive lock of [`SYNC_LOCK`], which a
-    /// process holds on every host that shares the sysroot (`flock`, coherent across a cluster
-    /// file system mounted with it).
+    /// and the decision and the sync run under an exclusive lock of the lock's file
+    /// ([`sync_lock`]), which a process holds on every host that shares the root (`flock`,
+    /// coherent across a cluster file system mounted with it). A process that finds another
+    /// one syncing the same lock waits for it and then finds its record.
     ///
     /// A sync that ends before uv does (its process killed with the start that ran it) leaves
     /// distributions whose metadata is in place and whose files are not all there, and uv counts
@@ -97,18 +152,14 @@ impl Environment {
     /// file is installed again (`--reinstall-package`), and the lock is recorded only once none
     /// lacks one.
     ///
+    /// `config` also bounds uv's concurrency (`max_jobs`) and its run (`timeout`).
+    ///
     /// # Errors
     ///
-    /// [`Error::Toolchain`] naming why there is no environment: the project's lock cannot be
-    /// read or held, uv cannot be run, its sync fails, with what uv said, a distribution is
-    /// still incomplete after it is installed again, or the record of the lock cannot be
-    /// written.
-    pub fn sync(sysroot: &Path) -> Result<Self> {
-        Self::sync_with_config(sysroot, &proto::config::BuilderConfig::default())
-    }
-
-    /// [`Self::sync`] governed by the caller's [`proto::config::BuilderConfig`] (concurrency and
-    /// timeout).
+    /// [`Error::Toolchain`] naming why there is no environment: there is no environments root,
+    /// the project's lock cannot be read or held, uv cannot be run, its sync fails, with what uv
+    /// said, a distribution is still incomplete after it is installed again, or the record of the
+    /// lock cannot be written.
     pub fn sync_with_config(sysroot: &Path, config: &proto::config::BuilderConfig) -> Result<Self> {
         Self::sync_with(sysroot, Path::new(UV), config)
     }
@@ -123,7 +174,7 @@ impl Environment {
 
         // The lock the environment is brought to, as the project's `uv.lock` states it; `uv sync
         // --locked` refuses a lock its project does not match, so the lock's bytes stand for
-        // every locked distribution and name the venv directory `.venv-<digest>`.
+        // every locked distribution and name the environment's directory.
         let lock = std::fs::read(project.join("uv.lock")).map_err(|error| {
             missing(format!(
                 "the compile environment has no lock: {} cannot be read ({error})",
@@ -131,11 +182,26 @@ impl Environment {
             ))
         })?;
         let digest = hex(&Sha256::digest(&lock));
-        let directory = venv_dir(&project, &digest);
-        let lock_file = venv_lock_file(&project, &digest);
+        let root = root(config)?;
+        std::fs::create_dir_all(&root).map_err(|error| {
+            missing(format!(
+                "the compile environments' root {} cannot be created ({error})",
+                root.display()
+            ))
+        })?;
+        let directory = directory(&root, &digest);
+        let lock_file = sync_lock(&root, &digest);
+        let path = std::env::join_paths(SOURCES.iter().map(|source| project.join(source)))
+            .map_err(|error| {
+                missing(format!(
+                    "the sources of the compile environment's own packages in {} cannot be \
+                     imported ({error})",
+                    project.display()
+                ))
+            })?;
         let environment = Self {
-            program: directory.join("bin").join(PROGRAM),
             interpreter: directory.join("bin").join("python"),
+            path,
         };
 
         // Held until the function returns, whichever way: a process that finds the record
@@ -160,8 +226,18 @@ impl Environment {
         let sync_timeout = config.timeout;
         let sync = |reinstall: &[String]| -> Result<()> {
             let mut command = Command::new(uv);
+            // The project and the kernel library it depends on by path are the sysroot's own
+            // sources, which every process imports from the sysroot (`SOURCES`): the shared
+            // environment holds the locked third-party distributions alone.
             command
-                .args(["sync", "--locked", "--project"])
+                .args([
+                    "sync",
+                    "--locked",
+                    "--no-install-project",
+                    "--no-install-package",
+                ])
+                .arg(KERNELS_DISTRIBUTION)
+                .arg("--project")
                 .arg(&project)
                 .args(
                     reinstall
@@ -177,7 +253,7 @@ impl Environment {
             // SAFETY: `setpgid` and `lower_child_priority` (`setpriority`, `sched_setscheduler`,
             // `ioprio_set`) are async-signal-safe Linux syscalls in the freshly forked child.
             // Isolating `uv` into its own process group (`pgid == child_pid`) ensures a timeout
-            // terminates `uv` and every descendant process before `.venv-<digest>.lock` is freed.
+            // terminates `uv` and every descendant process before the lock's file is freed.
             unsafe {
                 command.pre_exec(|| {
                     if libc::setpgid(0, 0) != 0 {
@@ -212,7 +288,7 @@ impl Environment {
                 }
                 Err(_) => {
                     // Kill the entire `uv` process group and wait synchronously for the reaper
-                    // thread to collect the child before returning and releasing the venv lock.
+                    // thread to collect the child before returning and releasing the sync lock.
                     // SAFETY: `child_pid` is the process group leader created by `setpgid(0, 0)`
                     // and has not yet been reaped by `reaper`, so its PID cannot be reused.
                     unsafe {
@@ -221,7 +297,7 @@ impl Environment {
                     }
                     let _ = reaper.join();
                     return Err(missing(format!(
-                        "{} sync --locked --project {} timed out after {}s",
+                        "{} sync --locked --no-install-project --project {} timed out after {}s",
                         uv.display(),
                         project.display(),
                         sync_timeout.as_secs()
@@ -230,7 +306,7 @@ impl Environment {
             };
             if !synced.status.success() {
                 return Err(missing(format!(
-                    "{} sync --locked --project {} failed with {}: {}",
+                    "{} sync --locked --no-install-project --project {} failed with {}: {}",
                     uv.display(),
                     project.display(),
                     synced.status,
@@ -343,27 +419,28 @@ impl Environment {
             config.host_reserve,
             1,
         );
-        let described = Child::new(&self.program, config.timeout, memory)
+        let described = self
+            .program(config.timeout, memory)
             .args(["toolchain", "--json"])
             .stdout(Sink::Capture)
             .stderr(Sink::Capture)
             .run()
             .map_err(|error| {
                 missing(format!(
-                    "the compile environment cannot be run ({}: {error})",
-                    self.program.display()
+                    "the compile environment cannot be run ({} -m {MODULE}: {error})",
+                    self.interpreter.display()
                 ))
             })?;
         if !described.success() {
             return Err(missing(format!(
-                "{PROGRAM} toolchain --json ended with {:?}: {}",
+                "python -m {MODULE} toolchain --json ended with {:?}: {}",
                 described.outcome,
                 String::from_utf8_lossy(&described.stderr).trim()
             )));
         }
         Toolchain::from_json(&described.stdout).map_err(|error| {
             missing(format!(
-                "{PROGRAM} printed no toolchain description: {error}"
+                "python -m {MODULE} printed no toolchain description: {error}"
             ))
         })
     }
@@ -386,7 +463,7 @@ impl Environment {
     ) -> Child {
         let mut cache_option = std::ffi::OsString::from("--cache=");
         cache_option.push(cache);
-        Child::new(&self.program, timeout, memory)
+        self.program(timeout, memory)
             .reset_timeout_on_output()
             .args(["provision", "--jobs", &jobs.max(1).to_string()])
             .arg(cache_option)
@@ -398,9 +475,20 @@ impl Environment {
     /// a toolchain child ended once it runs `timeout` or holds `memory` bytes, which may write
     /// nothing until its caller states where.
     pub fn compile(&self, workspace: &Path, timeout: Duration, memory: u64) -> Child {
-        Child::new(&self.interpreter, timeout, memory)
+        self.program(timeout, memory)
             .current_dir(workspace)
-            .args(["-m", "hlse_compile", "compile"])
+            .arg("compile")
+    }
+
+    /// The environment's program (`python -m hlse_compile`) as a toolchain child ended once it
+    /// runs `timeout` or holds `memory` bytes: the shared interpreter with the sysroot's sources
+    /// of the project's own packages on its `PYTHONPATH`, which a toolchain child inherits from no
+    /// host environment ([`crate::child`]), so the driver and the kernel library it imports are
+    /// the sysroot's and no other.
+    fn program(&self, timeout: Duration, memory: u64) -> Child {
+        Child::new(&self.interpreter, timeout, memory)
+            .env("PYTHONPATH", &self.path)
+            .args(["-m", MODULE])
     }
 }
 
@@ -478,7 +566,7 @@ pub struct Kernels {
     pub python_digest: String,
 }
 
-/// The toolchain description `hlse-compile toolchain --json` prints
+/// The toolchain description `python -m hlse_compile toolchain --json` prints
 /// (`hlse_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -903,6 +991,40 @@ mod tests {
         );
     }
 
+    /// The configuration of a test: the environments root `root/environments`, so a test never
+    /// writes the user's cache directory.
+    fn config_in(root: &Path) -> proto::config::BuilderConfig {
+        proto::config::BuilderConfig {
+            environments: Some(root.join("environments")),
+            ..Default::default()
+        }
+    }
+
+    /// A sysroot `name` under `root` whose project locks the stand-in lock, the one every test
+    /// sysroot locks.
+    fn sysroot(root: &Path, name: &str) -> PathBuf {
+        let sysroot = root.join(name);
+        let project = sysroot.join(PROJECT);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("uv.lock"), b"stand-in lock\n").unwrap();
+        sysroot
+    }
+
+    /// The directory of the environment of the stand-in lock under `root`'s environments root.
+    fn stand_in_environment(root: &Path) -> PathBuf {
+        directory(
+            &root.join("environments"),
+            &hex(&Sha256::digest(b"stand-in lock\n")),
+        )
+    }
+
+    /// Writes the executable shell script `text` at `path`.
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// A sysroot whose compile environment holds the distribution `pkg` without all its files:
     /// its metadata is in place, and of the files its `RECORD` states, `pkg/kernels.py` is not
     /// there; its `INSTALLER` is written when `installer` holds (a whole install whose file was
@@ -911,13 +1033,8 @@ mod tests {
     /// place, as uv's does, and a sync that names `pkg` to install again writes its files when
     /// `reinstalls` holds.
     fn partial(root: &Path, installer: bool, reinstalls: bool) -> (PathBuf, PathBuf, PathBuf) {
-        let sysroot = root.join("sysroot");
-        let project = sysroot.join(PROJECT);
-        std::fs::create_dir_all(&project).unwrap();
-        let lock = b"stand-in lock\n";
-        std::fs::write(project.join("uv.lock"), lock).unwrap();
-        let digest = hex(&Sha256::digest(lock));
-        let venv = venv_dir(&project, &digest);
+        let sysroot = sysroot(root, "sysroot");
+        let venv = stand_in_environment(root);
         let site_packages = venv.join("lib/python3.12/site-packages");
         let dist_info = site_packages.join("pkg-1.0.dist-info");
         std::fs::create_dir_all(&dist_info).unwrap();
@@ -948,22 +1065,20 @@ mod tests {
             String::new()
         };
         let uv = root.join("uv");
-        let script = format!(
-            "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = --reinstall-package ]; then\n\
-             {install}        exit 0\n    fi\ndone\nexit 0\n"
+        executable(
+            &uv,
+            &format!(
+                "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = --reinstall-package ]; then\n\
+                 {install}        exit 0\n    fi\ndone\nexit 0\n"
+            ),
         );
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::write(&uv, script).unwrap();
-            std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         (sysroot, uv, venv)
     }
 
     /// Syncs the environment of `sysroot` with the stand-in `uv` and asserts that `pkg` holds
-    /// its files again and that the project's lock is recorded in the digest-named venv.
-    fn assert_made_whole(sysroot: &Path, uv: &Path, venv: &Path) {
-        Environment::sync_with(sysroot, uv, &proto::config::BuilderConfig::default()).unwrap();
+    /// its files again and that the project's lock is recorded in the lock's environment.
+    fn assert_made_whole(root: &Path, sysroot: &Path, uv: &Path, venv: &Path) {
+        Environment::sync_with(sysroot, uv, &config_in(root)).unwrap();
 
         let project = sysroot.join(PROJECT);
         let kernels = venv.join("lib/python3.12/site-packages/pkg/kernels.py");
@@ -977,14 +1092,14 @@ mod tests {
     fn a_distribution_an_interrupted_sync_left_without_its_files_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
         let (sysroot, uv, venv) = partial(root.path(), false, true);
-        assert_made_whole(&sysroot, &uv, &venv);
+        assert_made_whole(root.path(), &sysroot, &uv, &venv);
     }
 
     #[test]
     fn a_distribution_missing_a_path_its_record_lists_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
         let (sysroot, uv, venv) = partial(root.path(), true, true);
-        assert_made_whole(&sysroot, &uv, &venv);
+        assert_made_whole(root.path(), &sysroot, &uv, &venv);
     }
 
     #[test]
@@ -993,14 +1108,55 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (sysroot, uv, venv) = partial(root.path(), installer, false);
 
-            let error =
-                Environment::sync_with(&sysroot, &uv, &proto::config::BuilderConfig::default())
-                    .unwrap_err();
+            let error = Environment::sync_with(&sysroot, &uv, &config_in(root.path())).unwrap_err();
 
             assert!(error.to_string().contains("pkg"), "{error}");
             let record = venv.join(COMPLETE_LOCK);
             assert!(!record.exists());
         }
+    }
+
+    /// Two builds whose sysroots lock the same environment: the second is served by the
+    /// environment the first one's sync made whole, without running uv, and each imports the
+    /// project's own packages from its own sysroot.
+    #[test]
+    fn sysroots_that_lock_the_same_environment_install_it_once() {
+        let root = tempfile::tempdir().unwrap();
+        let first = sysroot(root.path(), "build-1");
+        let second = sysroot(root.path(), "build-2");
+        let calls = root.path().join("uv-calls");
+        let uv = root.path().join("uv");
+        executable(
+            &uv,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> {calls}\nmkdir -p \"$UV_PROJECT_ENVIRONMENT\"\nexit 0\n",
+                calls = calls.display()
+            ),
+        );
+
+        let one = Environment::sync_with(&first, &uv, &config_in(root.path())).unwrap();
+        let other = Environment::sync_with(&second, &uv, &config_in(root.path())).unwrap();
+
+        let syncs = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(syncs.lines().count(), 1, "{syncs}");
+        assert_eq!(one.interpreter, other.interpreter);
+        assert!(
+            one.interpreter
+                .starts_with(stand_in_environment(root.path()))
+        );
+        let sources = |environment: &Environment| {
+            std::env::split_paths(&environment.path).collect::<Vec<_>>()
+        };
+        assert!(
+            sources(&one).iter().all(|path| path.starts_with(&first)),
+            "{:?}",
+            one.path
+        );
+        assert!(
+            sources(&other).iter().all(|path| path.starts_with(&second)),
+            "{:?}",
+            other.path
+        );
     }
 
     #[test]
@@ -1025,7 +1181,7 @@ mod tests {
 
         let cfg = proto::config::BuilderConfig {
             timeout: Duration::from_millis(250),
-            ..Default::default()
+            ..config_in(root.path())
         };
         let err = Environment::sync_with(&sysroot, &uv_hang, &cfg).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
@@ -1054,7 +1210,7 @@ mod tests {
             "grandchild pid {grandchild_pid} survived uv sync timeout"
         );
 
-        // Lock handover: a subsequent healthy sync acquires `.venv-<digest>.lock` cleanly.
+        // Lock handover: a subsequent healthy sync acquires the lock's file cleanly.
         let uv_ok = root.path().join("uv-ok");
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1065,7 +1221,7 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&uv_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let ok_cfg = proto::config::BuilderConfig::default();
+        let ok_cfg = config_in(root.path());
         Environment::sync_with(&sysroot, &uv_ok, &ok_cfg)
             .expect("subsequent sync succeeds after timeout lock handover");
     }
