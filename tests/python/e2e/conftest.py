@@ -115,7 +115,16 @@ def cache(
     """The run's cache directory (``XDG_CACHE_HOME`` of its daemons): where
     the base builds each deployment's module and the compile cache keeps
     its kernels, shared across all pytest-xdist workers of the run.
+
+    ``--cache-dir`` names it when a runner keeps it across runs of one build:
+    a package module is then built by the first run that needs it and found
+    by every later one (the base keys its sealed artifact by the package's
+    source digest).
     """  # noqa: D205
+    stated = request.config.getoption("cache_dir")
+    if stated is not None:
+        stated.mkdir(parents=True, exist_ok=True)
+        return stated
     if hasattr(request.config, "workerinput"):
         # Under pytest-xdist every worker has its own basetemp child directory;
         # place the shared build/kernel cache in the common parent directory so
