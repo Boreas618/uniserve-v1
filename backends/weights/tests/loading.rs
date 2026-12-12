@@ -947,7 +947,7 @@ fn a_builder_names_its_constants_by_its_module_path_and_encodes_their_type() {
     }
 }
 
-// ---- Weight layouts (3x3 Rows x Tiles) --------------------------------------------------------
+// ---- Weight layouts ---------------------------------------------------------------------------
 
 /// Every combination of `Rows` and `Tiles` transforms each matrix according to the layout
 /// specification across 1-, 2-, and 4-byte elements and 2D/3D stacks, zero-padding swizzled
@@ -958,8 +958,31 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
         Rows::Stored,
         Rows::Shuffled { gated: false },
         Rows::Shuffled { gated: true },
+        Rows::Interleaved { block: 8 },
     ];
-    let all_tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+    let all_tiles = [
+        Tiles::RowMajor,
+        Tiles::BlockMajorK,
+        Tiles::Swizzled,
+        Tiles::SwizzledK,
+        Tiles::Blocked {
+            rows: 32,
+            columns: 32,
+            width: 16,
+            column_major: false,
+        },
+        Tiles::Blocked {
+            rows: 32,
+            columns: 32,
+            width: 16,
+            column_major: true,
+        },
+        Tiles::Xor {
+            rows: 32,
+            width: 16,
+            period: 4,
+        },
+    ];
 
     // Expected element index inside one matrix for each (Rows, Tiles) combination.
     let expected_row = |rows_mode: Rows, r: usize, rows: usize| -> usize {
@@ -974,16 +997,22 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                 };
                 (inter / 32) * 32 + (inter % 4) * 8 + (inter % 32) / 4
             }
+            Rows::Interleaved { block } => {
+                let block = block as usize;
+                let index = r % (rows / 2);
+                let group = 2 * (index / block) + usize::from(r < rows / 2);
+                group * block + index % block
+            }
             // A stored row lands on several rows: its own cases follow the swizzle cases.
             Rows::Expanded { .. } => unreachable!("not one of `all_rows`"),
         }
     };
 
     for &element in &[1usize, 2, 4] {
-        for &shape in &[&[64usize, 64][..], &[3usize, 64, 64][..]] {
+        for &shape in &[&[64usize, 64][..], &[3usize, 256, 64][..]] {
             let total_elems: usize = shape.iter().product();
             let src: Vec<u8> = (0..total_elems * element)
-                .map(|i| ((i * 131 + 17) & 0xff) as u8)
+                .map(|i| ((i * 131 + i / 251 + 17) & 0xff) as u8)
                 .collect();
             let (matrices, rows, cols) = match *shape {
                 [r, c] => (1, r, c),
@@ -999,12 +1028,12 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                     let held_elems: usize = held.iter().product();
                     assert_eq!(got.len(), held_elems * element, "{layout} {shape:?}");
 
-                    let padded_rows = if tiles == Tiles::Swizzled {
+                    let padded_rows = if matches!(tiles, Tiles::Swizzled | Tiles::SwizzledK) {
                         rows.div_ceil(128) * 128
                     } else {
                         rows
                     };
-                    let padded_cols = if tiles == Tiles::Swizzled {
+                    let padded_cols = if matches!(tiles, Tiles::Swizzled | Tiles::SwizzledK) {
                         cols.div_ceil(4) * 4
                     } else {
                         cols
@@ -1021,6 +1050,27 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                                     Tiles::RowMajor => dr * cols + c,
                                     Tiles::BlockMajorK => {
                                         (c / 64) * (rows * 64) + dr * 64 + (c % 64)
+                                    }
+                                    Tiles::Blocked { column_major, .. } => {
+                                        // Each 32-by-32 tile consists of two 16-column panels.
+                                        let tile = if column_major {
+                                            (c / 32) * (rows / 32) + dr / 32
+                                        } else {
+                                            (dr / 32) * (cols / 32) + c / 32
+                                        };
+                                        tile * 1024 + ((c / 16) % 2) * 512 + dr % 32 * 16 + c % 16
+                                    }
+                                    Tiles::Xor { .. } => {
+                                        // SW32 swaps adjacent 16-byte vectors every four rows.
+                                        let base = (dr / 32 * (cols / 32) + c / 32) * 1024;
+                                        let offset = dr % 32 * 32 + c % 32;
+                                        base + (offset ^ ((offset & 128) >> 3))
+                                    }
+                                    Tiles::SwizzledK => {
+                                        (c / 4 * padded_rows / 128 + dr / 128) * 512
+                                            + (dr % 32) * 16
+                                            + ((dr % 128) / 32) * 4
+                                            + c % 4
                                     }
                                     Tiles::Swizzled => {
                                         (dr / 128) * (128 * padded_cols)

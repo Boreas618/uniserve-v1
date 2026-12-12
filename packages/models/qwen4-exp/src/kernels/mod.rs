@@ -13,11 +13,13 @@ use hlse::compute::{self, Properties};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
+mod experts;
 mod gdn;
 mod qsa;
 
 /// Registers every kernel of the package.
 pub fn register() {
+    experts::register();
     gdn::register();
     qsa::register();
 }

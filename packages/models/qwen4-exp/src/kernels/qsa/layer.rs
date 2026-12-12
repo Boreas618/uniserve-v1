@@ -194,9 +194,10 @@ struct CacheContext<'a> {
 struct ExpertWeights<'a> {
     gate: &'a Tensor,
     gate_tiles: &'a Tensor,
-    first_tiles: &'a Tensor,
-    first_stream: &'a Tensor,
-    second_tiles: &'a Tensor,
+    up_gate: &'a Tensor,
+    up_gate_scales: &'a Tensor,
+    down: &'a Tensor,
+    down_scales: &'a Tensor,
     first_scales: &'a Tensor,
     second_scales: &'a Tensor,
     shared_down: &'a Tensor,
@@ -720,6 +721,17 @@ fn run_experts_and_combine(
     moe_input: &Tensor,
     experts: &ExpertWeights<'_>,
 ) -> Result<Tensor> {
+    crate::kernels::experts::check_stacks(
+        "sparse_layer",
+        rt.shape.columns,
+        true,
+        [
+            experts.up_gate,
+            experts.up_gate_scales,
+            experts.down,
+            experts.down_scales,
+        ],
+    )?;
     if experts.shared_down.shape() != [SPARSE_HIDDEN, rt.shape.columns] {
         return Err(Error::new(format!(
             "sparse_layer: the shared expert's down projection is {:?}, [{SPARSE_HIDDEN}, {}] \
@@ -772,9 +784,10 @@ fn run_experts_and_combine(
         .write(Field::SharedMid, &mut shared_mid)
         .write(Field::Quantized, &mut quantized)
         .write(Field::QuantizedScales, &mut quantized_scales)
-        .read(Field::FirstTiles, experts.first_tiles)
-        .read(Field::FirstStream, experts.first_stream)
-        .read(Field::SecondTiles, experts.second_tiles)
+        .read(Field::UpGate, experts.up_gate)
+        .read(Field::UpGateScales, experts.up_gate_scales)
+        .read(Field::Down, experts.down)
+        .read(Field::DownScales, experts.down_scales)
         .read(Field::FirstScales, experts.first_scales)
         .read(Field::SecondScales, experts.second_scales)
         .bound_mut(Field::ExpertPartials, &mut expert_partials)
@@ -868,9 +881,10 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             &ExpertWeights {
                 gate: a.gate,
                 gate_tiles: a.gate_tiles,
-                first_tiles: a.first_tiles,
-                first_stream: a.first_stream,
-                second_tiles: a.second_tiles,
+                up_gate: a.up_gate,
+                up_gate_scales: a.up_gate_scales,
+                down: a.down,
+                down_scales: a.down_scales,
                 first_scales: a.first_scales,
                 second_scales: a.second_scales,
                 shared_down: a.shared_down,

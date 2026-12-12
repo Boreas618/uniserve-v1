@@ -91,7 +91,7 @@ impl GatedDeltaMoeLayer {
     /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
     /// `linear_attn`, `mlp_hyper_connection` and `mlp`) on the rank `mesh` places, its weights
     /// packed by [`GatedDeltaMoePack`] from the rank's shards: its heads' rows and columns of the
-    /// gated delta network, its block of every expert's and of the shared expert's intermediate
+    /// gated delta network, its block of the shared expert's intermediate
     /// columns, the replicated hyper-connections and router whole. The routed experts are NVFP4
     /// with block scales, tensor scales and calibrated input scales; the activation scale of each
     /// product is the largest calibrated one of the block, so a token is encoded once whichever
@@ -194,8 +194,7 @@ impl GatedDeltaMoeLayer {
         let (router, shared_down) =
             load_router_and_shared(weights.at("mlp"), experts, hidden, tensor)?;
 
-        // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
-        // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
+        // Decode borrows the routed matrices directly, so prepare only the quantization scales.
         check_nvfp4_columns(tensor, experts.width)?;
 
         let mut packed = Tensor::unbound();
@@ -214,10 +213,6 @@ impl GatedDeltaMoeLayer {
             out_proj: &out_proj,
             router: &router,
             shared_down: &shared_down,
-            up_gate: &routed.up_gate.values,
-            up_gate_scales: &routed.up_gate.scales,
-            down: &routed.down.values,
-            down_scales: &routed.down.scales,
             up_gate_scale: &routed.up_gate.scale,
             down_scale: &routed.down.scale,
             hidden_scale: routed.hidden_scale,
@@ -246,6 +241,7 @@ impl GatedDeltaMoeLayer {
         &self,
         streams: &Tensor,
         pending: Option<(Tensor, Tensor)>,
+        routed: Nvfp4Stacks<'_>,
         context: &mut Context,
         layer: usize,
     ) -> Result<(Tensor, Tensor, Tensor)> {
@@ -270,6 +266,10 @@ impl GatedDeltaMoeLayer {
             output: &output,
             logits: &logits,
             weights: &self.weights,
+            up_gate: &routed.up_gate.values,
+            up_gate_scales: &routed.up_gate.scales,
+            down: &routed.down.values,
+            down_scales: &routed.down.scales,
             present,
             layer,
             axis: Axis::Tensor.code() as usize,

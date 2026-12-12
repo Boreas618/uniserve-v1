@@ -54,8 +54,7 @@ constexpr int DOWN_TILE_BYTES = DOWN_VALUE_BYTES + DOWN_SCALE_BYTES;
 
 // The Lamport exchanges index a peer as `(rank + offset) & (RANKS - 1)`; the 8-column MMAs of the
 // attention hold a rank's heads as columns; the first product interleaves gate and up rows in
-// groups of 16 (`fp4_fused.cu`) and the repack indexes a last segment's rows by a mask
-// (`pack.cuh`).
+// groups of 16 (`fp4_fused.cu`).
 static_assert(RANKS >= 2 && RANKS <= 8 && (RANKS & (RANKS - 1)) == 0,
     "the Lamport exchanges serve a power-of-two count of 2 to 8 ranks");
 static_assert(HEADS >= 1 && HEADS <= 8, "the attention's MMAs hold at most eight heads a rank");

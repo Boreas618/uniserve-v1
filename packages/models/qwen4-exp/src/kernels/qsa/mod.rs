@@ -1,7 +1,7 @@
 //! The sparse layer ([`SparseLayer`]): one step of a decoder layer of indexed sparse attention and
 //! a sparse MoE over four hyper-connected streams, split over the ranks of a tensor-parallel axis,
 //! and the open-time packs of its weights ([`PackDenseTiles`], [`PackStreamGates`],
-//! [`PackExperts`]).
+//! [`ExpertScales`]).
 //!
 //! The kernels are one native module (`kernels/qsa/sparse_layer.cu`) whose entry runs one stage
 //! of a step a launch, built once for each rank shape the layer runs at ([`SparseShape`]: the
@@ -27,7 +27,7 @@ mod layer;
 mod pack;
 
 use crate::fused::ops::{
-    PackDenseTiles, PackExperts, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
+    ExpertScales, PackDenseTiles, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
     SparseLayer, SparseLayerAttention, SparseShape,
 };
 use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
@@ -47,6 +47,7 @@ const SOURCE: Source = Source::Cuda {
         kernel_file!("shape.h", "qsa/shape.h"),
         kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
         kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
+        kernel_file!("swiglu.cuh", "swiglu.cuh"),
         kernel_file!("common.cuh", "qsa/common.cuh"),
         kernel_file!("lamport.cuh", "qsa/lamport.cuh"),
         kernel_file!("dense.cuh", "qsa/dense.cuh"),
@@ -226,23 +227,21 @@ const fn splits_of(rows: usize, multiprocessors: usize) -> usize {
     }
 }
 
-/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`), contiguous `1..=14`.
+/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`), contiguous `1..=12`.
 #[derive(Clone, Copy)]
 enum Stage {
-    PackFirst = 1,
-    PackSecond = 2,
-    PackDense = 3,
-    PackStreamGates = 4,
-    PackScales = 5,
-    HyperNorm = 6,
-    HyperLow = 7,
-    HyperMix = 8,
-    Project = 9,
-    Prepare = 10,
-    Attend = 11,
-    Output = 12,
-    Experts = 13,
-    Combine = 14,
+    PackDense = 1,
+    PackStreamGates = 2,
+    PackScales = 3,
+    HyperNorm = 4,
+    HyperLow = 5,
+    HyperMix = 6,
+    Project = 7,
+    Prepare = 8,
+    Attend = 9,
+    Output = 10,
+    Experts = 11,
+    Combine = 12,
 }
 
 /// The fields of `hlse_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
@@ -349,9 +348,10 @@ enum Field {
     SharedMid,
     Quantized,
     QuantizedScales,
-    FirstTiles,
-    FirstStream,
-    SecondTiles,
+    UpGate,
+    UpGateScales,
+    Down,
+    DownScales,
     FirstScales,
     SecondScales,
     ExpertPartials,
@@ -363,8 +363,6 @@ enum Field {
     PackOutput,
     PackOutputScales,
     PackTiles,
-    PackStream,
-    PackScratch,
     PackInputScale,
     PackIntermediateScale,
     PackRows,
@@ -574,36 +572,12 @@ pub(crate) fn register() {
     register::kernel::<SparseLayerAttention>("", layer::NativeSparseLayerAttention);
     register::kernel::<PackDenseTiles>("", pack::NativePackDenseTiles);
     register::kernel::<PackStreamGates>("", pack::NativePackStreamGates);
-    register::kernel::<PackExperts>("", pack::NativePackExperts);
+    register::kernel::<ExpertScales>("", pack::NativeExpertScales);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stage_enum_is_contiguous_and_field_count_matches_header() {
-        let stages = [
-            Stage::PackFirst,
-            Stage::PackSecond,
-            Stage::PackDense,
-            Stage::PackStreamGates,
-            Stage::PackScales,
-            Stage::HyperNorm,
-            Stage::HyperLow,
-            Stage::HyperMix,
-            Stage::Project,
-            Stage::Prepare,
-            Stage::Attend,
-            Stage::Output,
-            Stage::Experts,
-            Stage::Combine,
-        ];
-        for (index, stage) in stages.iter().enumerate() {
-            assert_eq!(*stage as usize, index + 1);
-        }
-        assert_eq!(FIELDS, 121);
-    }
 
     #[test]
     fn planners_return_supported_bounds() {

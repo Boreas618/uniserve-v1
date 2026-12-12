@@ -8,8 +8,9 @@
 // activation's columns `64 s .. 64 s + 63`, of which `split` are the expert's; the epilogue writes
 // the others as zero FP4 codes with zero scales. The second product's K is the activation's
 // `qsa::DOWN_K` columns, padded past the expert's `qsa::ED`: the packed down weights hold zero codes
-// and zero scales there (`pack.cuh`), so a padded column adds `0 · 0 = 0` to every output.
+// and zero scales there, so a padded column adds `0 · 0 = 0` to every output.
 #include "fp4.h"
+#include "swiglu.cuh"
 #include <cutlass/cutlass.h>
 #include <cutlass/arch/barrier.h>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
@@ -20,6 +21,7 @@
 
 namespace fused_fp4 {
 using namespace cute;
+constexpr bool Prefill = QSA_PREFILL;
 using E = cutlass::float_e2m1_t;
 using SF = cutlass::float_ue4m3_t;
 using Mma = decltype(make_tiled_mma(SM100_MMA_MXF4_SS<E,E,float,SF,128,16,16,
@@ -104,50 +106,16 @@ __device__ __forceinline__ void copy16(void* dst, const void* src, bool valid = 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
         :: "r"(address), "l"(src), "r"(bytes) : "memory");
 }
-__global__ void pack_first_tiles_kernel(const uint8_t* w, const uint8_t* ws, uint8_t* packed) {
-    int e = blockIdx.x, tile = blockIdx.y, m0 = tile / 10 * 128, k0 = tile % 10 * 256;
-    __shared__ Stage stage;
-    auto sa = make_tensor(make_smem_ptr(stage.a.begin()),LA{});
-    auto sa16 = recast<uint128_t>(sa);
-    for (int i = threadIdx.x; i < 128 * 8; i += 128) {
-        int r = i / 8, k = i % 8 * 32;
-        bool valid = m0 + r < 2 * qsa::ED;
-        int split = qsa::expert_split(m0);
-        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
-        copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
-            w + (int64_t(e) * (2 * qsa::ED) + (valid ? m0 + source_row : 0)) * 1280 + (k0 + k) / 2,
-            valid);
-    }
-    #pragma unroll
-    for (int kb = 0; kb < 4; ++kb) {
-        int r = threadIdx.x;
-        bool valid = m0 + r < 2 * qsa::ED;
-        int split = qsa::expert_split(m0);
-        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
-        uint32_t destination = uint32_t(__cvta_generic_to_shared(
-            reinterpret_cast<uint8_t*>(stage.sfa.begin()) + sf_offset(r,kb * 64,256)));
-        const uint8_t* source = ws + int64_t(e) * qsa::EXPERT_ROWS * 160
-            + sf_offset(m0 + source_row,k0 + kb * 64,2560);
-        int bytes = valid ? 4 : 0;
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
-            :: "r"(destination), "l"(source), "r"(bytes) : "memory");
-    }
-    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
-    auto* source = reinterpret_cast<const uint4*>(&stage);
-    auto* destination = reinterpret_cast<uint4*>(
-        packed + (int64_t(e) * (qsa::EXPERT_SEGMENTS * 10) + tile) * WeightBytes);
-    for (int i = threadIdx.x; i < WeightBytes / 16; i += 128) destination[i] = source[i];
-}
 __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
-    const uint8_t* x, const uint8_t* xs, const uint8_t* tiled,
+    const uint8_t* x, const uint8_t* xs, ExpertWeights weights,
     int e, int m0, int chunk_len, int k0, const int* chunk_rows) {
     int producer = threadIdx.x - 64;
     auto sb = make_tensor(make_smem_ptr(stage.b.begin()), LB{});
     auto sb16 = recast<uint128_t>(sb);
     if (producer == 0) {
-        const uint8_t* source = tiled
-            + (int64_t(e) * (qsa::EXPERT_SEGMENTS * 10) + (m0 / 128) * 10 + k0 / 256) * WeightBytes;
+        const int64_t index = (int64_t(e) * (qsa::EXPERT_SEGMENTS * 10) + (m0 / 128) * 10 + k0 / 256);
+        const uint8_t* source = weights.up_gate + index * 16384;
+        const uint8_t* scales = weights.up_gate_scales + index * 2048;
         if (qsa::EXPERT_LAST < 64 && m0 == qsa::EXPERT_LAST_ROW) {
             set_barrier_transaction_bytes(full,LAST_TILE_BYTES);
             auto* destination = reinterpret_cast<uint8_t*>(&stage);
@@ -157,10 +125,11 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
             for (int slab = 0; slab < 4; ++slab)
                 SM90_BULK_COPY_G2S::copy(source + slab * 4096,&full,destination + slab * 4096,
                     LAST_SLAB_BYTES);
-            SM90_BULK_COPY_G2S::copy(source + 16384,&full,destination + 16384,2048);
+            SM90_BULK_COPY_G2S::copy(scales,&full,destination + 16384,2048);
         } else {
             set_barrier_transaction_bytes(full,WeightBytes);
-            SM90_BULK_COPY_G2S::copy(source,&full,&stage,WeightBytes);
+            SM90_BULK_COPY_G2S::copy(source,&full,&stage,16384);
+            SM90_BULK_COPY_G2S::copy(scales,&full,stage.sfa.begin(),2048);
         }
     }
     #pragma unroll
@@ -194,16 +163,19 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
 }
 
 __device__ __forceinline__ void load_down_weight(DownWeight& stage, uint64_t& ready,
-    const uint8_t* tiled, int e, int tile) {
+    ExpertWeights weights, int e, int tile) {
     if (threadIdx.x == 0) {
         set_barrier_transaction_bytes(ready, sizeof(DownWeight));
-        SM90_BULK_COPY_G2S::copy(tiled + (int64_t(e) * 20 + tile) * qsa::DOWN_TILE_BYTES,
-            &ready, &stage, sizeof(DownWeight));
+        const int64_t index = int64_t(e) * 20 + tile;
+        SM90_BULK_COPY_G2S::copy(weights.down + index * qsa::DOWN_VALUE_BYTES,
+            &ready, &stage, qsa::DOWN_VALUE_BYTES);
+        SM90_BULK_COPY_G2S::copy(weights.down_scales + index * qsa::DOWN_SCALE_BYTES,
+            &ready, stage.sfa.begin(), qsa::DOWN_SCALE_BYTES);
     }
 }
 
 __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
-    const uint8_t* first_weights, const uint8_t* down_weights, const int* counts,
+    ExpertWeights weights, const int* counts,
     const int* active, const float* gs, const int* route_rows, const int* route_slots,
     int rows, float* out) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -323,7 +295,9 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     auto values = make_tensor<float>(shape(coordinates));
 
     const float input_scale = gs[e];
-    const float global = gs[EXPERT_COUNT];
+    // Prefill uses the per-expert up multiplier divided by the intermediate scale.
+    const float up_scale = Prefill ? gs[EXPERT_COUNT + e] : input_scale;
+    const float global = Prefill ? 1.f : gs[EXPERT_COUNT];
     const float inv_6g = __frcp_rn(6.f * global);
 
     #pragma unroll 1
@@ -361,7 +335,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
                 const int slot = g % FirstStages;
                 const int cyc = g / FirstStages;
                 if (g >= FirstStages) wait_barrier(st.empty[slot], (cyc - 1) & 1);
-                prefetch(st.f.stages[slot], st.full[slot], x, xs, first_weights,
+                prefetch(st.f.stages[slot], st.full[slot], x, xs, weights,
                     e, (g / 10) * 128, chunk_len, (g % 10) * 256, chunk_rows);
             }
         } else if (tid < 32) {
@@ -435,20 +409,35 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
                 float paired = __shfl_xor_sync(0xffffffff, exchanged, 16);
                 float value = 0.f;
                 if (n < chunk_len && d < split) {
-                    float a = (first_half ? local : paired) * input_scale;
+                    float a = first_half ? local : paired;
                     float b = first_half ? paired : local;
-                    value = (a * __fdividef(1.f, 1.f + __expf(-a))) * b * input_scale;
+                    if constexpr (Prefill) {
+                        value = swiglu::product(a, b, input_scale);
+                    } else {
+                        a *= input_scale;
+                        float gate = a * __fdividef(1.f, 1.f + __expf(-a));
+                        value = gate * b * input_scale;
+                    }
                 }
                 float maximum = fabsf(value);
                 #pragma unroll
                 for (int delta = 8; delta; delta >>= 1)
                     maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta, 16));
-                __nv_fp8_e4m3 scale(fminf(maximum * inv_6g, 448.f));
-                float inv_denom = __frcp_rn(fmaxf(float(scale) * global, 1.e-20f));
-                float magnitude = fminf(fabsf(value) * inv_denom, 6.f);
-                unsigned code = (magnitude > .25f) + (magnitude > .75f) + (magnitude > 1.25f)
-                    + (magnitude > 1.75f) + (magnitude > 2.5f) + (magnitude > 3.5f) + (magnitude > 5.f);
-                code |= value < 0.f ? 8 : 0;
+                float block = Prefill ? swiglu::block_scale(maximum, up_scale) : maximum * inv_6g;
+                __nv_fp8_e4m3 scale(fminf(block, 448.f));
+                unsigned code;
+                if constexpr (Prefill) {
+                    unsigned pair;
+                    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %1; cvt.u32.u8 %0, q; }"
+                        : "=r"(pair) : "f"(swiglu::normalize(value, float(scale), up_scale)));
+                    code = pair & 15u;
+                } else {
+                    float inv_denom = __frcp_rn(fmaxf(float(scale) * global, 1.e-20f));
+                    float magnitude = fminf(fabsf(value) * inv_denom, 6.f);
+                    code = (magnitude > .25f) + (magnitude > .75f) + (magnitude > 1.25f)
+                        + (magnitude > 1.75f) + (magnitude > 2.5f) + (magnitude > 3.5f) + (magnitude > 5.f);
+                    code |= value < 0.f ? 8 : 0;
+                }
                 unsigned next = __shfl_down_sync(0xffffffff, code, 1, 16);
                 if ((d & 1) == 0)
                     activation[n * 32 + d / 2] = code | (next << 4);
@@ -482,7 +471,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
 
     #pragma unroll
     for (int s = 0; s < DownStages; ++s) {
-        load_down_weight(st.d.weights[s], st.w_ready[s], down_weights, e, s);
+        load_down_weight(st.d.weights[s], st.w_ready[s], weights, e, s);
     }
     for (int i = tid; i < sizeof(st.d.sfb) / sizeof(uint4); i += 128)
         reinterpret_cast<uint4*>(st.d.sfb.begin())[i] = make_uint4(0, 0, 0, 0);
@@ -571,7 +560,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
             const int lslot = ltile % DownStages;
             const int e_phase = ((ltile - DownStages) / DownStages) & 1;
             wait_barrier(st.w_empty[lslot], e_phase);
-            load_down_weight(st.d.weights[lslot], st.w_ready[lslot], down_weights, e, ltile);
+            load_down_weight(st.d.weights[lslot], st.w_ready[lslot], weights, e, ltile);
         }
         if (tid < 32) {
             wait_barrier(st.w_ready[slot], w_phase);
@@ -593,13 +582,6 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
 }
 } // namespace fused_fp4
 
-cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
-    cudaStream_t stream) {
-    fused_fp4::pack_first_tiles_kernel<<<dim3(512, qsa::EXPERT_SEGMENTS * 10), 128, 0, stream>>>(
-        w, ws, packed);
-    return cudaGetLastError();
-}
-
 cudaError_t qsa_expert_fused_attributes() {
     cudaFuncAttributes now{};
     cudaError_t status = cudaFuncGetAttributes(&now, fused_fp4::expert_fused_kernel);
@@ -617,8 +599,7 @@ cudaError_t qsa_expert_fused_attributes() {
     return status;
 }
 
-cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t* first_tiled,
-    const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,
+cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, ExpertWeights weights, const int* counts, const int* active, const float* first_scales,
     int groups, const int* route_rows, const int* route_slots, int rows, float* out,
     cudaStream_t stream) {
     // Tight upper bound on total 16-token chunks across all active experts:
@@ -637,6 +618,6 @@ cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t
     config.attrs = &attr;
     config.numAttrs = 1;
     return cudaLaunchKernelEx(&config, fused_fp4::expert_fused_kernel,
-        a, sfa, first_tiled, down_tiled, counts, active, first_scales, route_rows, route_slots,
+        a, sfa, weights, counts, active, first_scales, route_rows, route_slots,
         rows, out);
 }
