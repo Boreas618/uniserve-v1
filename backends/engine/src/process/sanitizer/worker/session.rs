@@ -206,8 +206,7 @@ impl<'a> Session<'a> {
             &mut loaded,
             (&shape, page),
             offloaded,
-            progress,
-            peers,
+            (progress, peers),
         )?;
 
         let local_kernel_entries = golden_kernel_entries(&ranks);
@@ -566,8 +565,7 @@ impl<'a> Session<'a> {
             false => build_remodeled_candidates(
                 background,
                 &mut self.ranks,
-                &self.compiler,
-                &self.plan.full.buckets,
+                (&self.compiler, &self.plan.full.buckets),
                 generation,
                 (&sources, stated),
                 (self.memory_limit, self.offloaded),
@@ -853,8 +851,7 @@ fn size_and_warm_golden(
     loaded: &mut [LoadedRank],
     (shape, page): (&ReplayShape, u32),
     offloaded: bool,
-    progress: &Progress,
-    peers: &Peers,
+    (progress, peers): (&Progress, &Peers),
 ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
     let memory_limit = spec.memory_limit;
     let cancel = peers.cancel_signal();
@@ -942,8 +939,7 @@ fn size_and_warm_golden(
         let memories = open_sanitizer_ranks(
             background,
             loaded,
-            selected_slots,
-            poison_layout.total_bytes,
+            (selected_slots, poison_layout.total_bytes),
             &plan.all_buckets,
             &baselines,
             (memory_limit, offloaded),
@@ -1058,8 +1054,7 @@ fn size_and_warm_golden(
                 remeasure_after_reclaim(
                     background,
                     (memory_limit, offloaded),
-                    &mut baselines,
-                    &mut measured_open_overheads,
+                    (&mut baselines, &mut measured_open_overheads),
                     loaded,
                     &local_measured,
                     &reclaim_snaps,
@@ -1153,8 +1148,7 @@ fn agreed_avail_bytes(
 fn remeasure_after_reclaim(
     background: &Background,
     (memory_limit, offloaded): (u64, bool),
-    baselines: &mut [u64],
-    measured_open_overheads: &mut [u64],
+    (baselines, measured_open_overheads): (&mut [u64], &mut [u64]),
     loaded: &[LoadedRank],
     local_measured: &[(DeviceId, Option<u64>)],
     reclaim_snaps: &[Option<platform::private::DriverSnapshot>],

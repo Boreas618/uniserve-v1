@@ -99,10 +99,8 @@ impl HostPart {
         background: &Background,
         client: &StorageClient,
         device: DeviceId,
-        region: &str,
-        part: u32,
-        bytes: u64,
-        active_units: Option<u32>,
+        (region, part): (&str, u32),
+        (bytes, active_units): (u64, Option<u32>),
         numa_node: Option<u32>,
     ) -> Result<Self> {
         let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
@@ -281,8 +279,7 @@ impl HostParts {
         client: &StorageClient,
         device: DeviceId,
         (region, part): (&str, u32),
-        bytes: u64,
-        active_units: Option<u32>,
+        (bytes, active_units): (u64, Option<u32>),
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
         let key = (
@@ -308,10 +305,8 @@ impl HostParts {
                     background,
                     client,
                     device,
-                    region,
-                    part,
-                    bytes,
-                    active_units,
+                    (region, part),
+                    (bytes, active_units),
                     numa_node,
                 )
             },

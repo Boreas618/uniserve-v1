@@ -880,9 +880,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         let mut cache = KvStorage::open_with_rw(
             background,
             config,
-            Some(4),
-            None,
-            None,
+            (Some(4), None, None),
             (device, &[], 1),
             &storage,
             &stream,
