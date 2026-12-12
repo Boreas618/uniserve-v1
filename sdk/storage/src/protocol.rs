@@ -1050,11 +1050,18 @@ pub enum Request {
     /// yet released and extends them toward the regions' heads, and `complete` states that the
     /// plan covers every object the epoch can release before it retires. The head fences the
     /// objects of the plan, so it allocates nothing new into them and a later plan leaves no more
-    /// holdings in them by requests no command named. Responded with [`Response::ReclaimNoted`].
+    /// holdings in them by requests no command named. `lends` names the requests the epoch lent
+    /// on `gpu` that no object of the plan names as a holder (their pages lie in no planned
+    /// object): their lends keep the epoch from retiring, so before a demand is refused for the
+    /// epoch's retirement the server hands each over through the host ([`Event::Hand`] with
+    /// `host_stage`) and transfers its lend to the importing epoch. Responded with
+    /// [`Response::ReclaimNoted`].
     ReleasePlan {
         gpu: [u8; 16],
         steps: Vec<ReleaseStep>,
         complete: bool,
+        #[serde(default)]
+        lends: Vec<RequestKey>,
     },
     /// From an engine head (version 63): the command `command` on `gpu` ([`Event::Release`],
     /// [`Event::Hand`]) is done. After a release the named objects' storage left the head's

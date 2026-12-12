@@ -615,6 +615,15 @@ impl Pools {
         closed
     }
 
+    /// Transfers to the session of epoch `to` of `deployment` every lend of the session of epoch
+    /// `from` that lies in host memory as a whole and that nothing reads yet
+    /// ([`BufferPool::transfer_lend`]). Returns how many lends were transferred.
+    pub(super) fn transfer_host_lends(&mut self, deployment: &str, from: u64, to: u64) -> usize {
+        self.deployments.get_mut(deployment).map_or(0, |hosted| {
+            hosted.transfer_host_lends(deployment, from, to).len()
+        })
+    }
+
     /// Retires the host region `region` of `deployment`'s pool, which no session names
     /// ([`BufferPool::retire_region`]): returns whether it is retired now, so that its memory may
     /// be released. One whose blocks are still held is reported by

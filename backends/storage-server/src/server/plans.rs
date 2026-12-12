@@ -19,7 +19,7 @@
 //!
 //! [`ReclaimQueue`]: hlse_core::device_storage::ReclaimQueue
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ::storage::protocol::{
     ErrorKind, Event, RELEASE_PLANS, ReleaseStep, RequestKey, Response, StorageTag,
@@ -41,6 +41,12 @@ struct Plan {
     asked: bool,
     /// The bytes of the standing demand the plan answers.
     need: u64,
+    /// The requests the leaving epoch lent on the GPU that no object of its plan names as a
+    /// holder ([`Request::ReleasePlan`](::storage::protocol::Request::ReleasePlan)): their lends
+    /// keep the epoch from retiring until they are handed over through the host.
+    lends: Vec<RequestKey>,
+    /// The requests of `lends` a hand over was commanded for: each is commanded once.
+    lends_handed: BTreeSet<RequestKey>,
 }
 
 /// A command sent to a leaving epoch's head and not yet done.
@@ -49,6 +55,9 @@ struct Command {
     leaving: Leaving,
     /// The request a hand over names, or `None` for a release.
     hand: Option<RequestKey>,
+    /// Whether the hand over is of a lend the plan's objects do not name (`Plan::lends`), which
+    /// the book does not count.
+    lend: bool,
 }
 
 /// The release plans of the leaving epochs whose heads speak version 63.
@@ -95,7 +104,7 @@ impl Server {
             .clients
             .get(&head)
             .is_some_and(|client| client.version >= RELEASE_PLANS)
-            && leaving(&self.store, self.reclaim.given_up(), deployment, epoch)
+            && leaving(&self.store, self.reclaim.departing(), deployment, epoch)
     }
 
     /// Asks the head `head` of a leaving epoch for `bytes` on `gpu` through its release plan: for
@@ -161,7 +170,7 @@ impl Server {
                     let _ = self.note_plan_progress(head, gpu, false);
                     return;
                 }
-                let command = self.command(key, None);
+                let command = self.command(key, None, false);
                 self.connections.push_event(
                     head,
                     Event::Release {
@@ -176,7 +185,7 @@ impl Server {
                 request,
                 host_stage,
             }) => {
-                let command = self.command(key, Some(request));
+                let command = self.command(key, Some(request), false);
                 tracing::info!(
                     deployment = self.store.names.deployment(deployment),
                     epoch,
@@ -200,6 +209,44 @@ impl Server {
                 shortfall,
                 retirement,
             }) => {
+                // Before the demand is refused for the leaving epoch's retirement, nothing of the
+                // demanding epoch may hold that retirement back: a lend to its import that lies in
+                // host memory is transferred to it, and the next lend no object names is handed
+                // over through the host first, after which it is transferred alike.
+                if self.transfer_leaving_lends(key) > 0 {
+                    let _ = self.note_plan_progress(head, gpu, false);
+                    return;
+                }
+                let next_lend = self.reclaim.plans.plans.get(&key).and_then(|plan| {
+                    plan.lends
+                        .iter()
+                        .find(|request| !plan.lends_handed.contains(request))
+                        .copied()
+                });
+                if let Some(request) = next_lend {
+                    if let Some(plan) = self.reclaim.plans.plans.get_mut(&key) {
+                        plan.lends_handed.insert(request);
+                    }
+                    let command = self.command(key, Some(request), true);
+                    tracing::info!(
+                        deployment = self.store.names.deployment(deployment),
+                        epoch,
+                        origin = request.origin,
+                        request = request.request,
+                        "a leaving epoch is told to hand a lent request over through the host"
+                    );
+                    self.connections.push_event(
+                        head,
+                        Event::Hand {
+                            gpu: gpu_uuid,
+                            command,
+                            request,
+                            host_stage: true,
+                        },
+                        Vec::new(),
+                    );
+                    return;
+                }
                 tracing::info!(
                     deployment = self.store.names.deployment(deployment),
                     epoch,
@@ -212,12 +259,46 @@ impl Server {
         }
     }
 
-    fn command(&mut self, leaving: Leaving, hand: Option<RequestKey>) -> u64 {
+    fn command(&mut self, leaving: Leaving, hand: Option<RequestKey>, lend: bool) -> u64 {
         let plans = &mut self.reclaim.plans;
         plans.next_command += 1;
         let command = plans.next_command;
-        plans.commands.insert(command, Command { leaving, hand });
+        plans.commands.insert(
+            command,
+            Command {
+                leaving,
+                hand,
+                lend,
+            },
+        );
         command
+    }
+
+    /// The one epoch of `deployment` other than `epoch` that does not leave: the epoch a leaving
+    /// epoch hands its requests over to.
+    fn staying_epoch(&self, deployment: DeploymentId, epoch: u64) -> Option<u64> {
+        let dep = self.store.ledger().deployment(deployment)?;
+        let mut staying = dep.epochs.iter().copied().filter(|&other| {
+            other != epoch
+                && !dep.discarded.contains(&other)
+                && !leaving(&self.store, self.reclaim.departing(), deployment, other)
+        });
+        let first = staying.next()?;
+        staying.next().is_none().then_some(first)
+    }
+
+    /// Transfers to the staying epoch every lend of the leaving epoch of `key` that lies in host
+    /// memory as a whole and that nothing reads yet ([`BufferPool::transfer_lend`]): the staying
+    /// epoch, which imports those lends, holds their blocks from now on, so the leaving epoch's
+    /// retirement waits for none of them. Returns how many lends were transferred.
+    ///
+    /// [`BufferPool::transfer_lend`]: hlse_core::buffer_pool::BufferPool::transfer_lend
+    fn transfer_leaving_lends(&mut self, (_, deployment, epoch): Leaving) -> usize {
+        let Some(to) = self.staying_epoch(deployment, epoch) else {
+            return 0;
+        };
+        let name = self.store.names.deployment(deployment).to_owned();
+        self.sessions.transfer_host_lends(&name, epoch, to)
     }
 
     /// The bytes the processes of `(deployment, epoch)` reserved on `gpu`: their private storage
@@ -276,6 +357,7 @@ impl Server {
         gpu_uuid: [u8; 16],
         steps: Vec<ReleaseStep>,
         complete: bool,
+        lends: Vec<RequestKey>,
     ) -> Result<Handling, (ErrorKind, String)> {
         let gpu = self
             .store
@@ -293,6 +375,7 @@ impl Server {
             return Ok(Handling::ok(Response::ReclaimNoted));
         };
         plan.asked = false;
+        plan.lends = lends;
         if !plan.book.declare(steps, complete, held) {
             let reason = "the release plan does not extend the plan before it, covers more than \
                           the epoch holds alone, or names an object of no bytes";
@@ -311,7 +394,12 @@ impl Server {
         gpu_uuid: [u8; 16],
         command: u64,
     ) -> Result<Handling, (ErrorKind, String)> {
-        let Some(&Command { leaving, hand }) = self.reclaim.plans.commands.get(&command) else {
+        let Some(&Command {
+            leaving,
+            hand,
+            lend,
+        }) = self.reclaim.plans.commands.get(&command)
+        else {
             // The plan ended while the command was carried out.
             return Ok(Handling::ok(Response::ReclaimNoted));
         };
@@ -323,12 +411,17 @@ impl Server {
         self.reclaim.plans.commands.remove(&command);
         if let Some(plan) = self.reclaim.plans.plans.get_mut(&leaving) {
             match hand {
+                // A lend no object names is no holding of the book.
+                Some(_) if lend => {}
                 Some(request) => {
                     plan.book.handed(request);
                 }
                 None => plan.book.released(),
             }
         }
+        // A request handed over through the host lies there as a whole: its lend is transferred
+        // to the epoch that imports it, and the leaving epoch no longer waits for it to end.
+        self.transfer_leaving_lends(leaving);
         // A command done is a pass that made progress: the waiting requests are judged again,
         // and what still stands is asked of the plan anew.
         self.note_plan_progress(head, leaving.0, false)
