@@ -7821,3 +7821,277 @@ fn a_layout_is_refused_once_every_space_number_holds_a_space() {
     pool.check()
         .expect("the refused layout leaves the pool consistent");
 }
+
+/// Regression for the two-host rollback livelock: when a cross-ledger `Question::Publish`
+/// targeting `kv_ro` is answered with a free offset, but the publish move cannot start (for
+/// instance because a peer session opened during a rolled-back update still names the page set in
+/// `kv_ro`, making the set fixed), the arena returns that unused destination offset via
+/// `Deallocate` and keeps the demand in `unpublished`. Returning an unused allocation answer must
+/// not trigger `Effect::Freed -> retry_unpublished`, or the pool spins forever emitting
+/// `Output::Allocate` on every answer and starving subsequent `SetTarget` requests on `kv_ro`.
+#[test]
+fn dual_arena_unstarted_publish_deallocate_does_not_spin_after_rollback_lease() {
+    const STATE: u8 = 2;
+    const TARGET: u32 = SERVING + 1;
+
+    let make_layout = |epoch: u32| {
+        let mut layout = paged_layout(vec![stated(
+            0,
+            "process a",
+            1,
+            vec![vec![0], vec![3], vec![0]],
+        )]);
+        layout.classes.push(Class {
+            units: 1,
+            host: Some((5, 1)),
+            tensors: [2; 32],
+            encoding: [0; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE, PAGE)],
+        });
+        layout.regions[0].name = format!("kv-rw-{epoch}");
+        layout.regions[0].space = format!("kv-rw-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 16;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 16;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        layout.groups[0].regions[2].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let (layout1, ro_idx) = make_layout(1);
+    let mut pool = BufferPool::new((1000, 1000));
+    let opened1 = pool.admit(SERVING, &layout1).expect("epoch 1 admits");
+    let rw_num = opened1[0].0;
+    let ro_num = opened1[usize::from(ro_idx)].0;
+    let segs: Vec<(Segment, u32)> = (0..6)
+        .map(|ord| {
+            (
+                Segment {
+                    epoch: 1,
+                    ordinal: 200 + ord,
+                },
+                1,
+            )
+        })
+        .collect();
+    pool.grant_segments(ro_num, 0, &segs, None).unwrap();
+
+    let q1 = (SERVING, 0);
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::SetTarget {
+            arena: u32::from(rw_num),
+            bytes: 8 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::SetTarget {
+            arena: u32::from(ro_num),
+            bytes: 4 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 grows both `KV` and `STATE` (2 positions each) in one `Grow` item so all four
+    // blocks share one page set.
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2), (STATE, 2)])],
+        },
+    );
+    let alloc_rw = next_allocate(&mut pool).expect("grow allocates both classes in rw");
+    crate::machine::Machine::take(
+        &mut pool,
+        alloc_rw.answer(vec![Some(0), Some(PAGE), Some(2 * PAGE), Some(3 * PAGE)]),
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Commit `KV` pos 0 and complete its publish move into `kv_ro`, so `kv_ro` holds a live page
+    // of `set`.
+    pool.take(
+        q1,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(211),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let pub_kv = next_allocate(&mut pool).expect("KV publish asks kv_ro");
+    crate::machine::Machine::take(&mut pool, pub_kv.answer(vec![Some(0)]));
+    let mut mv_kv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            mv_kv = Some(m);
+        }
+    }
+    let mv_kv = mv_kv.expect("KV publish starts a move");
+    crate::machine::Machine::take(&mut pool, mv_kv.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Epoch 2 (update target) opens mapping the shared `kv_ro` and takes its lease.
+    let (layout2, _) = make_layout(2);
+    let opened2 = pool.admit(TARGET, &layout2).expect("epoch 2 admits");
+    assert_eq!(opened2[usize::from(ro_idx)].0, ro_num);
+    let q2 = (TARGET, 0);
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(ro_num),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Rollback: Epoch 1 takes the lease of `kv_ro` back while Epoch 2 is still open, fixing the
+    // page set in `kv_ro` (Epoch 2's session still names every block live in `kv_ro`).
+    pool.take(
+        q1,
+        RequestId(6),
+        Request::Lease {
+            arena: u32::from(ro_num),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 commits `STATE` pos 0 first (parks it in `unpublished` because `set` is fixed),
+    // then commits `STATE` pos 1 (same fixed `set`): returning pos 1's unused destination offset
+    // via `Deallocate` MUST NOT trigger `Effect::Freed -> retry_unpublished` to pop pos 0 and
+    // spin forever in a ping-pong Allocate/Deallocate livelock!
+    pool.take(
+        q1,
+        RequestId(7),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: STATE,
+            at: 0,
+            key: key(212),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let alloc0 = next_allocate(&mut pool).expect("STATE pos 0 publish asks kv_ro");
+    crate::machine::Machine::take(&mut pool, alloc0.answer(vec![Some(PAGE)]));
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q1,
+        RequestId(8),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: STATE,
+            at: 1,
+            key: key(213),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let alloc = next_allocate(&mut pool).expect("STATE pos 1 publish asks kv_ro");
+
+    // Answering with a free offset cannot start the move while `set` is fixed by Epoch 2: the
+    // unused destination offset must be returned via `Output::Freed` and MUST NOT immediately
+    // emit another `Output::Allocate` (which would ping-pong pos 0 <-> pos 1 forever!).
+    {
+        crate::machine::Machine::take(&mut pool, alloc.answer(vec![Some(PAGE)]));
+        let mut returned = false;
+        let mut follow_up_allocs = 0usize;
+        while let Some(out) = pool.next_asked() {
+            match out {
+                Output::Freed { queue, pages } if queue == q1 => {
+                    if pages
+                        .iter()
+                        .any(|p| p.arena == u32::from(ro_num) && p.offset == PAGE)
+                    {
+                        returned = true;
+                    }
+                }
+                Output::Allocate(_) => {
+                    follow_up_allocs += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            returned,
+            "the unused destination offset of an unstarted publish must be returned to the allocator"
+        );
+        assert_eq!(
+            follow_up_allocs, 0,
+            "returning an unused publish offset must not self-trigger another Allocate (livelock)"
+        );
+    }
+
+    // Once Epoch 2 closes, the set is no longer fixed and a subsequent resize publishes `STATE`
+    // cleanly into `kv_ro`.
+    pool.end(TARGET);
+    while pool.next_asked().is_some() {}
+    pool.take(
+        q1,
+        RequestId(9),
+        Request::SetTarget {
+            arena: u32::from(ro_num),
+            bytes: 6 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    let pub_after_close = next_allocate(&mut pool)
+        .expect("after peer closes, growing kv_ro retries and publishes STATE");
+    assert_eq!(pub_after_close.demands().len(), 2);
+    crate::machine::Machine::take(
+        &mut pool,
+        pub_after_close.answer(vec![Some(PAGE), Some(2 * PAGE)]),
+    );
+    let mut moves = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moves.push(m);
+        }
+    }
+    assert_eq!(
+        moves.len(),
+        2,
+        "both STATE blocks start publish moves once peer session closed"
+    );
+    for mv in moves {
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+    pool.check()
+        .expect("pool remains consistent after rollback publish");
+}

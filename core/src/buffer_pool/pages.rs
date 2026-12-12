@@ -1783,6 +1783,7 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let may_free_held = !matches!(input, arena::Input::Answered(_));
         let ghost pre_ledgers = self.paging.ledgers.map_view();
         match self.paging.take_ledger_outputs(queue, input) {
             Some((lessee, first_arena, outputs)) => {
@@ -1796,7 +1797,7 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
-                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs, may_free_held)
             }
             None => Vec::new(),
         }
@@ -1841,7 +1842,7 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
-                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs, true)
             }
             None => Vec::new(),
         }
@@ -2024,12 +2025,21 @@ impl BufferPool {
 
     /// Translates `outputs` drained from ledger `queue` into backend [`Output`]s (queued via
     /// [`Self::ask`]) and internal pool [`Effect`]s in original FIFO order in O(N) time.
+    ///
+    /// `may_free_held` is `false` for [`arena::Input::Answered`]: per `emitted_one`, an
+    /// `Answered` step never releases pre-step held bytes (it only returns unused offsets from
+    /// its own allocation answer, such as an unstarted cross-ledger publish whose source set is
+    /// fixed by another open epoch). Forwarding [`Output::Freed`] to the lessee still returns
+    /// those offsets to the backend allocator, but omitting [`Effect::Freed`] prevents returning
+    /// an unused answer from self-triggering `retry_unpublished` in an infinite
+    /// `Allocate`/`Answered`/`Deallocate` livelock.
     fn drain_ledger_outputs(
         &mut self,
         queue: LedgerId,
         lessee: QueueId,
         first_arena: Option<u32>,
         mut outputs: Vec<arena::Output>,
+        may_free_held: bool,
     ) -> (effects: Vec<Effect>)
         requires
             old(self).inv(),
@@ -2084,40 +2094,42 @@ impl BufferPool {
                             }
                         },
                         None => {
-                            let mut freed: Vec<(u8, u64)> = Vec::new();
-                            let mut pi: usize = 0;
-                            while pi < pages.len()
-                                invariant
-                                    0 <= pi <= pages@.len(),
-                                decreases pages@.len() - pi,
-                            {
-                                let a = pages[pi].arena;
-                                let b = pages[pi].bytes;
-                                if a <= 255 {
-                                    let region = a as u8;
-                                    let mut found = false;
-                                    let mut fi: usize = 0;
-                                    while fi < freed.len()
-                                        invariant
-                                            0 <= fi <= freed@.len(),
-                                        decreases freed@.len() - fi,
-                                    {
-                                        if freed[fi].0 == region {
-                                            let next = super::util::sat_add_u64(freed[fi].1, b);
-                                            freed.set(fi, (region, next));
-                                            found = true;
-                                            break;
+                            if may_free_held {
+                                let mut freed: Vec<(u8, u64)> = Vec::new();
+                                let mut pi: usize = 0;
+                                while pi < pages.len()
+                                    invariant
+                                        0 <= pi <= pages@.len(),
+                                    decreases pages@.len() - pi,
+                                {
+                                    let a = pages[pi].arena;
+                                    let b = pages[pi].bytes;
+                                    if a <= 255 {
+                                        let region = a as u8;
+                                        let mut found = false;
+                                        let mut fi: usize = 0;
+                                        while fi < freed.len()
+                                            invariant
+                                                0 <= fi <= freed@.len(),
+                                            decreases freed@.len() - fi,
+                                        {
+                                            if freed[fi].0 == region {
+                                                let next = super::util::sat_add_u64(freed[fi].1, b);
+                                                freed.set(fi, (region, next));
+                                                found = true;
+                                                break;
+                                            }
+                                            fi = fi + 1;
                                         }
-                                        fi = fi + 1;
+                                        if !found {
+                                            freed.push((region, b));
+                                        }
                                     }
-                                    if !found {
-                                        freed.push((region, b));
-                                    }
+                                    pi = pi + 1;
                                 }
-                                pi = pi + 1;
-                            }
-                            if freed.len() > 0 {
-                                effects.push(Effect::Freed { freed });
+                                if freed.len() > 0 {
+                                    effects.push(Effect::Freed { freed });
+                                }
                             }
                             forward.push(Output::Freed { queue: lessee, pages });
                         },
