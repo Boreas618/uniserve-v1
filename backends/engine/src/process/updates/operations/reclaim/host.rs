@@ -55,12 +55,12 @@ pub(super) struct SwitchHostPlan {
 }
 
 /// The reservations of switch-time host region units the stores of one reclaim take, one per
-/// context class whose tail needs host copies (`(class, reservation)`), ended at the Storage
+/// context class whose tail needs host copies (`(class, reservation, units granted)`), ended at the Storage
 /// Server when dropped: once the reclaim's demotions and yielding stores ended, or when it fails
 /// or is cancelled first. A reservation also ends with its session and when its region detaches.
 pub(crate) struct HostReservations<'a> {
     head: &'a StorageClient,
-    by_class: Vec<(u8, u64)>,
+    by_class: Vec<(u8, u64, u32)>,
 }
 
 impl<'a> HostReservations<'a> {
@@ -80,7 +80,7 @@ impl<'a> HostReservations<'a> {
     /// The context classes that hold a reservation.
     #[cfg(test)]
     pub(super) fn classes(&self) -> Vec<u8> {
-        self.by_class.iter().map(|&(class, _)| class).collect()
+        self.by_class.iter().map(|&(class, ..)| class).collect()
     }
 }
 
@@ -95,7 +95,7 @@ impl std::fmt::Debug for HostReservations<'_> {
 
 impl Drop for HostReservations<'_> {
     fn drop(&mut self) {
-        for &(class, reservation) in &self.by_class {
+        for &(class, reservation, _) in &self.by_class {
             // A reservation the server cannot end ends with the session or the region's
             // detachment; what it still holds stays out of other stores' reach until then.
             if let Err(error) = self.head.end_reservation(reservation) {
@@ -380,7 +380,7 @@ pub(super) fn reserve_switch_host<'a>(
             let most = budget_limit(budget, &attached, class, unit_bytes);
             let active = match ctx.head.reserve_host(name.clone(), (plan.units, most))? {
                 Ok((reservation, active)) => {
-                    reserved.by_class.push((class, reservation));
+                    reserved.by_class.push((class, reservation, plan.units));
                     active
                 }
                 Err(lacking) => {

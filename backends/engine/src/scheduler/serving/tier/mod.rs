@@ -134,6 +134,10 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) kept: HashSet<Key>,
     /// The `Message::EvictHost`s waiting for the pool to answer their evictions.
     pub(in crate::scheduler) freeing: Vec<Freeing>,
+    /// The stores queued under each reservation so far, one unit each: an upper bound of the
+    /// units the reservation has given out, since a store that ends without a new host block
+    /// takes none. A yield checks it before any request gives way ([`Scheduler::begin_yield`]).
+    pub(in crate::scheduler) reserved_stores: HashMap<u64, u32>,
     /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
     pub(in crate::scheduler) host_link_bytes_per_second: Option<u64>,
     /// Keys the write policy offered to the host tier, each once.
@@ -189,6 +193,7 @@ impl TierState {
             pending_closes: Vec::new(),
             kept: HashSet::new(),
             freeing: Vec::new(),
+            reserved_stores: HashMap::new(),
             host_link_bytes_per_second: None,
             offered: HashSet::new(),
             unfilled_loaded: HashSet::new(),
