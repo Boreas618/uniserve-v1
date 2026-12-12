@@ -284,6 +284,12 @@ pub struct BuilderConfig {
     /// directory (`deployments/<name>/modules`) when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable_root: Option<PathBuf>,
+    /// The directory the compile environments are kept in, one per lock of the compile
+    /// environment's project (`<environments>/<SHA-256 of its uv.lock>`), which every build whose
+    /// sysroot locks the same environment shares; `environments` of the user's cache directory
+    /// when unset. Hosts that should install each lock once state one directory every host mounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environments: Option<PathBuf>,
     /// The compile jobs the host runs at once, and the compiler processes each job may run.
     pub max_jobs: NonZeroUsize,
     /// The host memory, in bytes, compile jobs leave free.
@@ -301,12 +307,13 @@ pub struct BuilderConfig {
 pub const DEFAULT_BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl Default for BuilderConfig {
-    /// No read-only root, the deployment's writable root, four jobs at once, 8 GiB of the
-    /// host's memory left free, and a five-minute job timeout.
+    /// No read-only root, the deployment's writable root, the user's environments root, four
+    /// jobs at once, 8 GiB of the host's memory left free, and a five-minute job timeout.
     fn default() -> Self {
         Self {
             read_only_roots: Vec::new(),
             writable_root: None,
+            environments: None,
             max_jobs: positive(4),
             host_reserve: 8 << 30,
             peak_memory: PeakMemory::default(),

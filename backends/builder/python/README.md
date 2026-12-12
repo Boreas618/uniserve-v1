@@ -6,13 +6,20 @@ It is **not** the repository's `.venv`, which holds the `hlse` executable with t
 
 ## Creating it
 
+An engine creates the environment itself the first time a compile job of its build needs it (`builder::Environment::sync`), with what amounts to
+
 ```text
-uv sync --locked --project backends/builder/python
+UV_PROJECT_ENVIRONMENT=<environments>/<SHA-256 of uv.lock> \
+  uv sync --locked --no-install-project --no-install-package hlse-kernels --project backends/builder/python
 ```
 
-writes `backends/builder/python/.venv` (git-ignored) from `pyproject.toml` and `uv.lock` with an interpreter that meets `requires-python`, or brings an existing environment to the lock, and installs the environment's program, `hlse-compile`, in its `bin` directory, together with the built-in kernel package's shared library `hlse-kernels` (`backends/builder/python/kernels`, installed editable from the repository).
+which installs the third-party distributions `pyproject.toml` and `uv.lock` fix (the compilers and the packages a kernel source imports, 5.8 GiB in about 34 thousand files) with an interpreter that meets `requires-python`, or brings an existing environment to the lock. The project's own two packages are not installed: the compile driver `hlse_compile` (`src/`) and the built-in kernel package's shared library `hlse_kernels` (`kernels/src/`). Every process of the environment runs the environment's interpreter as `python -m hlse_compile` with the sysroot's `backends/builder/python/src` and `backends/builder/python/kernels/src` on its `PYTHONPATH`, so a build always compiles with its own driver and kernel library, while every build whose sysroot locks the same environment shares one installation of the compilers. The toolchain description digests the driver's and the library's files from those directories, so one commit has one toolchain identity wherever its sysroot lies, and an edit of either is another identity.
 
-An engine finds the environment in its `hlse` executable's sysroot (`builder::sysroot`, [configuration](../../../docs/configuration.md#sysroot)): `backends/builder/python` of the checkout a development build was compiled in, of the installation's `<prefix>/share/hlse`, or of the directory `HLSE_SYSROOT` names (`builder::PROJECT`, `backends/engine/src/modules/kernels.rs`). The engine's start runs the same `uv sync` itself as it makes its compile jobs (`builder::Environment::sync`), so a host with the sysroot, uv and an interpreter creates it unasked. Processes of one sysroot share the environment, on every host that mounts it, and sync it once per lock: a process holds an exclusive lock of `backends/builder/python/.venv.lock` (`flock`) while it decides and syncs, records the SHA-256 of the `uv.lock` it brought the environment to in `.venv/hlse-complete-lock` only once every installed distribution holds every file its `RECORD` states (a distribution an interrupted sync left without some is installed again first), and leaves an environment that records the project's lock as it is. uv itself does not leave every environment at its lock unchanged: it reinstalls NVIDIA's aarch64 cuSPARSELt wheel, whose `WHEEL` file states the platform tag `manylinux2014_sbsa`, on every sync, and a process that lists the environment's distributions during that reinstall would find one without metadata. A `uv sync` run by hand while engines of the sysroot compile changes the environment under them; run it while nothing compiles, or let the next engine start sync it.
+An engine finds the project in its `hlse` executable's sysroot (`builder::sysroot`, [configuration](../../../docs/configuration.md#sysroot)): `backends/builder/python` of the checkout a development build was compiled in, of the installation's `<prefix>/share/hlse`, or of the directory `HLSE_SYSROOT` names (`builder::PROJECT`, `backends/engine/src/modules/kernels.rs`). The sysroot is only read. The environment lies under the environments root, `builder_config.environments` ([configuration](../../../docs/configuration.md#builder_config)), `$XDG_CACHE_HOME/hlse/environments` when unset, in the directory named by the SHA-256 of the project's `uv.lock` (`builder::environment::directory`). Hosts that state one environments root on storage every host mounts at one path install each lock once between them. uv's own download cache (`UV_CACHE_DIR`, or the directory `uv cache dir` prints) is another directory: it holds the wheels uv downloaded and unpacked, which uv links or copies into an environment as it installs it, and a root on the same file system as that cache lets uv link instead of copy.
+
+Processes that share the environments root sync each environment once per lock: a process holds an exclusive lock of `<environments>/<digest>.lock` (`flock`, coherent across a cluster file system mounted with it) while it decides and syncs, so a process that finds another one syncing the same lock waits for it and then finds its record; it records the lock's SHA-256 in `<environments>/<digest>/hlse-complete-lock` only once every installed distribution holds every file its `RECORD` states (a distribution an interrupted sync left without some is installed again first), and leaves an environment that records the lock as it is. uv itself does not leave every environment at its lock unchanged: it reinstalls NVIDIA's aarch64 cuSPARSELt wheel, whose `WHEEL` file states the platform tag `manylinux2014_sbsa`, on every sync, and a process that lists the environment's distributions during that reinstall would find one without metadata. A `uv sync` run by hand into an environment while engines compile with it changes the environment under them; run it while nothing compiles, or let the next engine start sync it.
+
+The package's own tests run in a development environment of the project, which `uv run --locked --project backends/builder/python --group test` creates in the project's `.venv` with the project installed (`just test-python-kernels`); no engine uses that environment.
 
 ## A host without it
 
@@ -21,7 +28,7 @@ A host whose executable locates no sysroot that holds this project, or where uv 
 ## The toolchain description
 
 ```text
-hlse-compile toolchain --json
+python -m hlse_compile toolchain --json
 ```
 
 prints what this environment compiles with, which the compile cache reads once per process (`builder::Environment::describe`) and hands back to every compile job in its request:

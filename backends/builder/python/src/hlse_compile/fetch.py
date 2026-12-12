@@ -47,14 +47,14 @@ its identity and origin per machine (``[machine.<name>]``, by the name
 such pin.
 
 The cache is the compile cache's: a build is passed its root in its request
-(:attr:`hlse_compile.request.Request.cache`), and
-``hlse-compile provision PIN --cache DIR`` fills it. A compile job runs a
-package's code, and the cache is shared by every compile job of the host, so a
-job only reads it (:func:`read_only`): a file it lacks is a miss, which the job
-records and fails with, and the compile cache provisions what the job missed,
-running nothing of the package, and runs the job again. Every file a job uses
-is therefore one ``provision`` verified when it wrote it, and none a job can
-change after another verified it.
+(:attr:`hlse_compile.request.Request.cache`), and ``python -m hlse_compile
+provision PIN --cache DIR`` fills it. A compile job runs a package's code, and
+the cache is shared by every compile job of the host, so a job only reads it
+(:func:`read_only`): a file it lacks is a miss, which the job records and fails
+with, and the compile cache provisions what the job missed, running nothing of
+the package, and runs the job again. Every file a job uses is therefore one
+``provision`` verified when it wrote it, and none a job can change after
+another verified it.
 """
 
 from __future__ import annotations
