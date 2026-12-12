@@ -56,6 +56,7 @@ BASE = {
     "ProgramAskW",
     "SpawnAskW",
     "HoldSanitizerAskW",
+    "RetirementFieldsW",
     "RecordW",
     "SetRecW",
     "RecordOpsW",
