@@ -13,6 +13,9 @@
 (*     predecessor holding only lent owners (`activeOwners = 0 /\          *)
 (*     lentOwners > 0`) as an active writer, deadlocking successor growth  *)
 (*     (violates `DrainedLenderUnblocksSuccessor`).                        *)
+(*   - WaitingForLendReturn makes a short reclaim wait for a drained      *)
+(*     lender's pages. Returning the lend requires the very growth that   *)
+(*     this wait prevents.                                                *)
 (*   - `ReclaimBelowReach`: `SafeReclaimBound` drops below `running_reach` *)
 (*     (violates `TailReclaimSafe`).                                       *)
 (*   - `ReclaimRwBeforeRoUnpinned`: `TailReclaim` selects mutable `rw`     *)
@@ -168,11 +171,23 @@ CloseSession(s) ==
                    roReach, roRunReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
+\* Once only borrowed pages remain, a short reclaim must answer Held so
+\* growth can use another region. Waiting for Freed here depends on
+\* ReturnLent, whose guard in turn requires the importer's growth.
+AwaitReturn(s) ==
+    /\ s = Successor
+    /\ roReach <= roRunReach
+    /\ ~\E t \in 0..MaxUnits :
+           t < rwReach /\ AllowsSwitchReclaimBound(FALSE, RoHasReleasable, rwRunReach, t)
+    /\ \E p \in open : p # s /\ activeOwners[p] = 0 /\ lentOwners[p] > 0
+    /\ On("WaitingForLendReturn")
+
 \* `BufferPool::resize`: clamps `target` to `ActivePeerCap(s)` (unless hazard).
 Resize(s, target) ==
     /\ s \in open
     /\ target \in 1..MaxUnits
     /\ target <= mapped[s]
+    /\ target > ledgerSize => ~AwaitReturn(s)
     /\ LET cap == ActivePeerCap(s)
            eff == IF On("UncappedSharedResizePastPeerMapped")
                   THEN target

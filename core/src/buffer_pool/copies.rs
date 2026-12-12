@@ -2280,6 +2280,89 @@ impl BufferPool {
         copies
     }
 
+    /// Whether a device copy can supply this group's host store. Tail
+    /// selection and the eventual store must apply the same visibility
+    /// rules even after another epoch has published the same key.
+    fn store_visible(
+        &self,
+        client: ClientId,
+        memory: Memories,
+        regions: &[u8],
+        bid: BlockId,
+        maker: Option<u64>,
+    ) -> bool
+        requires
+            self.inv(),
+    {
+        super::util::contains_u8(regions, self.store.region(bid))
+            && self.store.valid(bid).meets(memory)
+            && self.topology.visible(maker, client)
+            && !self.block_in_closed_region(bid)
+    }
+
+    /// Looks up the cache block occupying a physical page of a group.
+    /// The result includes its class and whether the host already has
+    /// every part the group would copy. Private pages, pages still held
+    /// by a reader, and copies not visible to this session are omitted.
+    pub fn cached_page(
+        &self,
+        client: ClientId,
+        group: GroupId,
+        arena: u32,
+        offset: u64,
+    ) -> Option<(Key, u8, bool)>
+        requires
+            self.inv(),
+    {
+        let bid = match self.paging.places.get(&(arena, offset)) {
+            Some(id) => *id as BlockId,
+            None => return None,
+        };
+        if bid >= self.store.blocks.len() {
+            return None;
+        }
+        let key = match &self.store.blocks[bid] {
+            Some(block) if block.refs <= 1 => match block.cached {
+                Some(key) => key,
+                None => return None,
+            },
+            _ => return None,
+        };
+        let entry = match self.store.cache_get(&key) {
+            Some(entry) => entry,
+            None => return None,
+        };
+        let gidx = match self.workload.groups_find(client, group) {
+            Some(idx) => idx,
+            None => return None,
+        };
+        let regions = &self.workload.groups.val_at(gidx).regions;
+        let class = entry.class as usize;
+        if class >= regions.len() {
+            return None;
+        }
+        let memory = self.memory(client, group);
+        let mut i = 0usize;
+        while i < entry.device.len()
+            invariant
+                self.inv(),
+                class < regions@.len(),
+            decreases entry.device@.len() - i,
+        {
+            let (device, maker) = entry.device[i];
+            if device == bid && self.store_visible(client, memory, regions[class].as_slice(), bid, maker) {
+                let hosted = match entry.host {
+                    Some((host, made, _)) => self.topology.visible(made, client)
+                        && self.store.valid(host).meets(self.workload.parts(client, group, entry.class)),
+                    None => false,
+                };
+                return Some((key, entry.class, hosted));
+            }
+            i = i + 1;
+        }
+        None
+    }
+
     /// The cached blocks a store of `keys` copies to the host, in key order: for each key with a
     /// device copy that `group` sees in its own regions, the device block, the host region and
     /// units of the copy, the host block it fills when the entry has one that lacks the group's
@@ -2389,16 +2472,8 @@ impl BufferPool {
                 decreases dev_len - di,
             {
                 let (bid, dev_maker) = self.store.cache.val_at(cidx).device[di];
-                let breg = self.store.region(bid);
-                let in_own = super::util::contains_u8(
-                    self.workload.groups.val_at(gidx).regions[entry_class as usize].as_slice(),
-                    breg,
-                );
-                if in_own
-                    && self.store.valid(bid).meets(memory)
-                    && self.topology.visible(dev_maker, client)
-                    && !self.block_in_closed_region(bid)
-                {
+                let regions = &self.workload.groups.val_at(gidx).regions[entry_class as usize];
+                if self.store_visible(client, memory, regions.as_slice(), bid, dev_maker) {
                     proof {
                         lemma_seq_sum_at(
                             self.store.cache.vals_spec()[cidx as int].device@,

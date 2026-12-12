@@ -3121,7 +3121,7 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
         1,
         512,
         Some(Instant::now() + Duration::from_secs(30)),
-        false,
+        crate::scheduler::BoundMode::Wait,
         bound_tx,
     ));
     let _ = drain_requests(&mut pool);

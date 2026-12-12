@@ -101,6 +101,7 @@
 
 mod actions;
 mod claims;
+mod credit;
 mod derivations;
 mod image;
 mod ledger;
@@ -128,6 +129,7 @@ mod tests;
 mod transfer_spec;
 mod types;
 
+pub use credit::Credit;
 #[cfg(verus_keep_ghost)]
 pub use image::image_state;
 #[cfg(verus_keep_ghost)]

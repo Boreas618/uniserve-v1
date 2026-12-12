@@ -724,6 +724,19 @@ impl InProcessPool {
         self.pool.region_number(name)
     }
 
+    /// Return the cached blocks readable from this session's tail pages.
+    pub fn cached_blocks(
+        &self,
+        epoch: u64,
+        pages: storage::protocol::TailPages,
+    ) -> Result<Vec<storage::protocol::CachedBlock>, String> {
+        let client = self
+            .pool
+            .session(epoch)
+            .ok_or_else(|| format!("epoch {epoch} has no open session"))?;
+        Ok(pages.resolve(&self.pool, client))
+    }
+
     /// Attaches a temporary switch-time host region to open session `epoch`
     /// (`BufferPool::attach_host`).
     pub fn attach_host(

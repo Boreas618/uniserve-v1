@@ -538,6 +538,19 @@ impl Pools {
         hosted.segments(deployment, region, caller, caller_epoch)
     }
 
+    pub(super) fn cached_blocks(
+        &self,
+        deployment: &str,
+        client: ClientId,
+        pages: storage::protocol::TailPages,
+    ) -> Result<Vec<storage::protocol::CachedBlock>, String> {
+        let hosted = self
+            .deployments
+            .get(deployment)
+            .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
+        Ok(hosted.cached_blocks(client, pages))
+    }
+
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
     pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {

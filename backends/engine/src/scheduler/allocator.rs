@@ -518,6 +518,27 @@ impl Allocator {
         self.instances[self.instance_of(arena)].bytes(arena)
     }
 
+    /// Return the starts of pages that would be cut off by the byte
+    /// bound, including a page straddling the segment boundary.
+    pub(super) fn tail_offsets(&self, arena: u32, end: u64) -> Vec<u64> {
+        let mut offsets: Vec<_> = match &self.instances[self.instance_of(arena)].backend {
+            Backend::Native(slabs) => slabs
+                .pages_past(arena, end)
+                .into_iter()
+                .map(|page| page.offset)
+                .collect(),
+            Backend::Custom(wasm) => lock(&wasm.host.0)
+                .held
+                .range((arena, 0)..=(arena, u64::MAX))
+                .filter_map(|(&(_, offset), &bytes)| {
+                    (offset.saturating_add(bytes) > end).then_some(offset)
+                })
+                .collect(),
+        };
+        offsets.sort_unstable_by(|a, b| b.cmp(a));
+        offsets
+    }
+
     #[cfg(test)]
     pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
         self.instances[self.instance_of(arena)].past(arena, end)

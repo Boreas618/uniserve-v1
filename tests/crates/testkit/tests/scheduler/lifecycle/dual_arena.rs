@@ -269,10 +269,10 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
 /// zero refused allocator moves while keeping host-offloaded prefixes loadable afterwards.
 #[test]
 fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_moves() {
-    let mut harness = Deployment::tokens().kv_units(64).host(256).build();
+    let mut harness = Deployment::tokens().kv_units(128).build();
     // Populate cached prompts filling the arena tail, then let all requests complete so tail
     // blocks are unheld (`holder_count == 0`).
-    for id in 1..=3 {
+    for id in 1..=8 {
         let req = harness.submit(token(id, 48, 2));
         harness.settle(200);
         assert!(harness.finished_with(req, FinishReason::MaxTokens));
@@ -290,18 +290,26 @@ fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_mov
     let units = u32::try_from(first_tail_offset / KV_UNIT).unwrap();
     let region = harness.region("kv-0");
 
-    // Offload unheld tail blocks authoritatively selected on the scheduler past `units`.
+    let _host = harness.attach_switch_host("host-tail", 128);
+    let copies_start = harness.responses().len();
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, units, demote_tx));
+    harness.demote_unheld(region, units, demote_tx);
     harness.run_until(80, |_| !demote_rx.is_empty());
-    let _demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
-    assert!(
-        harness
-            .taken()
-            .iter()
-            .any(|req| matches!(req, Request::Store { .. })),
-        "expected host-tier stores before bounding"
-    );
+    let demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
+    assert!(demoted.blocks > 0);
+    let mut copied = 0;
+    for (request, completion) in harness.responses().into_iter().skip(copies_start) {
+        if let (Request::Store { .. }, Completion::Copy { from, .. }) = (request, completion) {
+            for page in from {
+                assert!(
+                    page.offset >= first_tail_offset,
+                    "copied a retained page {page:?}"
+                );
+                copied += 1;
+            }
+        }
+    }
+    assert!(copied > 0 && copied < units);
 
     let responses_before = harness.responses().len();
     let deadline = harness.now() + Duration::from_secs(600);
@@ -373,11 +381,11 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     harness.run_until(40, |_| !inspect_rx.is_empty());
     let tail1 = inspect_rx.try_recv().expect("switch 1 InspectTail replied");
     assert!(
-        tail1.past_unowned > 0 && tail1.tail_by_class.first().copied().unwrap_or(0) > 0,
-        "switch 1 InspectTail must report non-empty tail_by_class: {tail1:?}"
+        tail1.past_unowned > 0,
+        "the first switch must contain unheld pages: {tail1:?}"
     );
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, units, demote_tx));
+    harness.demote_unheld(region, units, demote_tx);
     harness.run_until(80, |_| !demote_rx.is_empty());
     let demoted1 = demote_rx.try_recv().expect("switch 1 DemoteUnheld replied");
     assert!(
@@ -432,7 +440,7 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     let taken_before_switch2 = harness.taken().len();
     let _host2 = harness.attach_switch_host("switch-host-2", 64);
     let (demote2_tx, demote2_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, units2, demote2_tx));
+    harness.demote_unheld(region, units2, demote2_tx);
     harness.run_until(80, |_| !demote2_rx.is_empty());
     let demoted2 = demote2_rx
         .try_recv()
@@ -721,9 +729,24 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     harness.settle(200);
     assert!(harness.finished_with(live_prefix_req, FinishReason::MaxTokens));
 
+    // A completed request may still have outstanding immutable publish
+    // moves. Wait for the tail block addresses before starting the reader.
     let unheld_tail_req = harness.submit(sharing(30, 30, 32, 2));
     harness.settle(200);
     assert!(harness.finished_with(unheld_tail_req, FinishReason::MaxTokens));
+    harness.run_until(200, |harness| {
+        harness
+            .pool
+            .completions()
+            .iter()
+            .filter(|(_, _, completion)| {
+                matches!(completion, Completion::Move {
+                page, to: storage::runtime::Location::Page(dst), ..
+            } if page.arena == u32::from(rw) && dst.arena == u32::from(ro))
+            })
+            .count()
+            == 32
+    });
 
     // Start a long-running decode request pinned to `live_prefix_req`'s published blocks in `kv_ro`
     // so live held pages sit past `kept_units` while it decodes in `kv_rw`. With `32` prompt
@@ -747,13 +770,13 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     harness.run_until(40, |_| !inspect_rx.is_empty());
     let tail = inspect_rx.try_recv().expect("InspectTail replied");
     assert!(
-        tail.past_unowned > 0 && tail.tail_by_class.first().copied().unwrap_or(0) > 0,
+        tail.past_unowned > 0,
         "expected unheld cached blocks in kv_ro tail past {kept_units} units: {tail:?}"
     );
 
     let taken_before_demote = harness.taken().len();
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(ro, kept_units, demote_tx));
+    harness.demote_unheld(ro, kept_units, demote_tx);
     harness.run_until(80, |_| !demote_rx.is_empty());
     let demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
     assert!(
@@ -790,7 +813,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
         ro,
         kept_units,
         Some(harness.now() + Duration::from_secs(600)),
-        false,
+        engine::scheduler::BoundMode::Wait,
         bound_tx,
     ));
     harness.run_until(120, |_| !bound_rx.is_empty());
@@ -1017,7 +1040,7 @@ fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
                 donor,
                 target_bound,
                 Some(harness.now() + Duration::from_secs(60)),
-                false,
+                engine::scheduler::BoundMode::Wait,
                 bound_tx,
             ));
             for _ in 0..400 {
@@ -1368,7 +1391,7 @@ fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
                     ro,
                     new_ro,
                     Some(dst.now() + Duration::from_secs(60)),
-                    false,
+                    engine::scheduler::BoundMode::Wait,
                     btx,
                 ));
                 for _ in 0..100 {

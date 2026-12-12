@@ -24,6 +24,50 @@ const UNITS: u32 = 4;
 /// What the two parts of one host region take on the host.
 const REGION: u64 = 2 * PART * UNITS as u64;
 
+/// Daemons on either side of an update exchange named MessagePack
+/// records. A peer that does not track reservations still needs every
+/// region name and the limits of its backing memory on rollback.
+#[test]
+fn host_attachments_survive_handover_in_both_directions() {
+    use super::{EngineSession, HostRegionRecord};
+    use service::msgpack::{decode_lenient, encode};
+
+    #[derive(serde::Deserialize)]
+    struct Names {
+        host_regions: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Capacity {
+        limit: u32,
+        unit_bytes: u64,
+    }
+
+    let session = serde_json::json!({
+        "pool": 1,
+        "version": null,
+        "lifecycle": "Closing",
+        "host_regions": ["kv"],
+        "remote_parts": [],
+    });
+    let region = serde_json::json!({
+        "limit": UNITS,
+        "unit_bytes": 2 * PART,
+        "part_bytes": PART,
+        "retiring": false,
+        "parts": {},
+    });
+    let head: EngineSession = decode_lenient(&encode(&session).unwrap()).unwrap();
+    let mut host: HostRegionRecord = decode_lenient(&encode(&region).unwrap()).unwrap();
+    assert!(host.reservations.is_empty());
+    host.reservations.insert(head.pool, UNITS);
+
+    let names: Names = decode_lenient(&encode(&head).unwrap()).unwrap();
+    let capacity: Capacity = decode_lenient(&encode(&host).unwrap()).unwrap();
+    assert_eq!(names.host_regions, ["kv"]);
+    assert_eq!((capacity.limit, capacity.unit_bytes), (UNITS, 2 * PART));
+}
+
 /// The layout of epoch `epoch`, whose one group copies its KV pages with the host region `host`:
 /// its arena and slot rows are its own, its host region of [`UNITS`] units in two parts of
 /// [`PART`] bytes is named by its page layout, as an engine names it.
