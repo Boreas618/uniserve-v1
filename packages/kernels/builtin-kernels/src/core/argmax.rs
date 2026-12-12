@@ -225,7 +225,7 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
             None
         };
 
-        let blackwell = compute::properties()?.capability >= (10, 0);
+        let blackwell = crate::triton::capability_at_least(10, 0);
         let fits = blackwell
             && rows <= MAX_FUSED_ROWS
             && a.hidden.dtype() == DType::Bf16
