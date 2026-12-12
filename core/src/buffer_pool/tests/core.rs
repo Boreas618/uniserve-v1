@@ -2005,7 +2005,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 25)
+        crate::storage::Versions::new(21, 26)
     );
     let snap = fixture
         .pool
@@ -2779,4 +2779,86 @@ fn machine_take_budgeted_inputs_and_step_maintenance_preserve_equivalence() {
     );
     segmented.checked();
     sync.checked();
+}
+
+/// A restore refuses block numbers or a free list no pool has: numbers without a free list or
+/// the reverse, two blocks numbered alike or a block numbered past the block table, and a free
+/// list that names a slot holding a block or names a slot twice. An image of a format before
+/// block numbers, given the numbers `0..n` and an empty free list, restores the pool it restores
+/// without them.
+#[test]
+fn a_restore_refuses_block_numbers_or_a_free_list_no_pool_has() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 2), [1, 2]);
+    // An image that numbers the blocks by their place in it, so the numbers `0..n` are its own.
+    let image = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::FORMATS.oldest())
+        .expect("a pool without queued outputs makes an image");
+    assert_eq!(
+        (image.block_numbers.as_ref(), image.free_blocks.as_ref()),
+        (None, None)
+    );
+    let count = image.blocks.len();
+    assert!(count >= 2, "the pool holds a slot block and two KV blocks");
+    let dense: Vec<usize> = (0..count).collect();
+
+    let stated = |numbers: Option<Vec<usize>>, free: Option<Vec<usize>>| {
+        let mut stated = image.clone();
+        stated.block_numbers = numbers;
+        stated.free_blocks = free;
+        BufferPool::from_snapshot(stated)
+    };
+    let refused = |numbers: Option<Vec<usize>>, free: Option<Vec<usize>>, cause: &str| {
+        let error = stated(numbers, free).err();
+        assert!(
+            error.as_ref().is_some_and(|error| error.contains(cause)),
+            "the restore of an image that {cause} gave {error:?}"
+        );
+    };
+
+    let restored =
+        stated(Some(dense.clone()), Some(Vec::new())).expect("a pool's numbering restores");
+    let (plain, _) = BufferPool::resume(image.clone()).expect("the image restores");
+    assert!(restored.check().is_ok());
+    assert_eq!(
+        format!("{:?}", restored.snapshot().unwrap()),
+        format!("{:?}", plain.snapshot().unwrap())
+    );
+
+    refused(
+        Some(dense.clone()),
+        None,
+        "states block numbers without a free list",
+    );
+    refused(
+        None,
+        Some(Vec::new()),
+        "states a free list without block numbers",
+    );
+    let mut alike = dense.clone();
+    alike[1] = alike[0];
+    refused(
+        Some(alike),
+        Some(Vec::new()),
+        "numbers two blocks alike or a block past its block table",
+    );
+    let mut past = dense.clone();
+    past[count - 1] = count;
+    refused(
+        Some(past),
+        Some(Vec::new()),
+        "numbers two blocks alike or a block past its block table",
+    );
+    refused(
+        Some(dense.clone()),
+        Some(vec![0]),
+        "names a slot twice or one that holds a block",
+    );
+    refused(
+        Some(dense),
+        Some(vec![count, count]),
+        "names a slot twice or one that holds a block",
+    );
 }
