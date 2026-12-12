@@ -9,8 +9,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use platform::DeviceId;
 use platform::private::StorageAccounting;
+use platform::{Background, DeviceId};
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::protocol::ErrorKind;
@@ -195,7 +195,12 @@ impl ServingAccounting {
     /// Uses `MeasuredWindow::settle_observed` so live NVML driver bytes are sampled whenever NVML
     /// is available (falling back to `process_bytes(device)` in pure-CPU tests), and clears this
     /// slot if a newer co-resident slot assumed ownership concurrently.
-    pub(super) fn sync_owner(&self, device: DeviceId, ledger: &Mutex<DeltaLedger>) {
+    pub(super) fn sync_owner(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        ledger: &Mutex<DeltaLedger>,
+    ) {
         if !self.is_active() {
             return;
         }
@@ -219,6 +224,7 @@ impl ServingAccounting {
         }
         let process = platform::private::process_bytes(device);
         if let Ok(window) = platform::private::MeasuredWindow::enter(
+            background,
             device,
             platform::private::StorageTag::Process,
             process,
@@ -412,6 +418,7 @@ impl DeviceAccounting {
     /// transfers live bytes onto `backend`. Returns `Ok(None)` if `epoch` is already registered.
     pub(super) fn register_slot(
         self: &Arc<Self>,
+        background: &Background,
         epoch: u64,
         backend: Arc<ServingAccounting>,
     ) -> platform::Result<Option<AccountingGuard>> {
@@ -419,7 +426,7 @@ impl DeviceAccounting {
         let superseded: Vec<Arc<ServingAccounting>> = {
             // Wait for any active in-process `MeasuredWindow` on `self.device` to complete before
             // switching active ownership, then release the local window lock prior to RPCs.
-            let _window = platform::private::lock_device_window(self.device);
+            let _window = platform::private::lock_device_window(background, self.device);
             let mut slots = lock(&self.slots);
             if slots.iter().any(|(_, existing, _)| *existing == epoch) {
                 return Ok(None);
@@ -444,7 +451,8 @@ impl DeviceAccounting {
                 match platform::private::register(self.device, hub_backend) {
                     Ok(guard) => *platform_guard = Some(guard),
                     Err(error) => {
-                        let _window = platform::private::lock_device_window(self.device);
+                        let _window =
+                            platform::private::lock_device_window(background, self.device);
                         let mut slots = lock(&self.slots);
                         slots.retain(|(t, _, _)| *t != token);
                         if let Some((_, _, last)) = slots.last() {
@@ -460,7 +468,7 @@ impl DeviceAccounting {
             for prev in superseded {
                 prev.clear_reservations();
             }
-            backend.sync_owner(self.device, &self.ledger);
+            backend.sync_owner(background, self.device, &self.ledger);
             // Refresh the snapshot with the live NVML process bytes settled by `sync_owner`
             // (still strictly before the new epoch loads NCCL, modules, or private allocations)
             // if an older co-resident epoch is still registered alongside `epoch`.
@@ -535,10 +543,24 @@ impl StorageAccounting for DeviceAccounting {
 
 pub(super) static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// RAII accounting registration for one rank of one epoch or an isolated sanitizer scope.
+/// The accounting registration of one rank of one epoch or of an isolated sanitizer scope, which
+/// its owner retires ([`AccountingGuard::retire`]) once the rank's storage was released.
+///
+/// Retiring waits for the release thread, the private-accounting thread and the device's
+/// measurement window, so it takes the capability of background work, which a drop cannot be
+/// given: a guard dropped unretired leaves its registration in place, still counted, and logs
+/// the omission.
 pub(crate) struct AccountingGuard {
-    sanitizer: Option<(platform::private::AccountingGuard, Arc<SanitizerAccounting>)>,
-    slot: Option<(Arc<DeviceAccounting>, u64)>,
+    /// What retiring undoes; empty once retired, so a second retirement does nothing.
+    registration: Mutex<Option<Registration>>,
+}
+
+/// The registration an [`AccountingGuard`] holds until it is retired.
+enum Registration {
+    /// An isolated sanitizer scope's accounting hook and its backend.
+    Sanitizer(platform::private::AccountingGuard, Arc<SanitizerAccounting>),
+    /// A serving rank's slot of its device's accounting, by its token.
+    Serving(Arc<DeviceAccounting>, u64),
 }
 
 impl AccountingGuard {
@@ -547,45 +569,57 @@ impl AccountingGuard {
         backend: Arc<SanitizerAccounting>,
     ) -> Self {
         Self {
-            sanitizer: Some((guard, backend)),
-            slot: None,
+            registration: Mutex::new(Some(Registration::Sanitizer(guard, backend))),
         }
     }
 
     pub(super) fn serving(hub: Arc<DeviceAccounting>, token: u64) -> Self {
         Self {
-            sanitizer: None,
-            slot: Some((hub, token)),
+            registration: Mutex::new(Some(Registration::Serving(hub, token))),
         }
     }
-}
 
-impl Drop for AccountingGuard {
-    fn drop(&mut self) {
-        if let Some((guard, backend)) = self.sanitizer.take() {
-            // Flush deferred sanitizer VMM unmaps and queued private-accounting releases, detach
-            // the isolated scope's accounting hook, drain any final release queued before detach,
-            // and zero `StorageTag::Sanitizer` on the dedicated connection before disconnecting so
-            // `StorageServer::DisconnectProc` records zero lost bytes.
-            let _ = platform::reclaim::flush();
-            platform::private::flush_releases();
-            drop(guard);
-            platform::private::flush_releases();
-            backend.clear_reservations();
-            return;
-        }
-        let Some((hub, token)) = self.slot.take() else {
+    /// Ends the registration: the scope's or slot's reservations are zeroed at the Storage
+    /// Server, and a surviving slot of the device takes over its ledger. Any holder of the guard
+    /// may retire it, once the rank's storage was released; retiring it again does nothing.
+    pub(crate) fn retire(&self, background: &Background) {
+        let Some(registration) = lock(&self.registration).take() else {
             return;
         };
+        match registration {
+            Registration::Sanitizer(guard, backend) => {
+                Self::retire_sanitizer(background, guard, &backend);
+            }
+            Registration::Serving(hub, token) => Self::retire_serving(background, &hub, token),
+        }
+    }
+
+    fn retire_sanitizer(
+        background: &Background,
+        guard: platform::private::AccountingGuard,
+        backend: &SanitizerAccounting,
+    ) {
+        // Flush deferred sanitizer VMM unmaps and queued private-accounting releases, detach
+        // the isolated scope's accounting hook, drain any final release queued before detach,
+        // and zero `StorageTag::Sanitizer` on the dedicated connection before disconnecting so
+        // `StorageServer::DisconnectProc` records zero lost bytes.
+        let _ = platform::reclaim::flush(background);
+        platform::private::flush_releases(background);
+        drop(guard);
+        platform::private::flush_releases(background);
+        backend.clear_reservations();
+    }
+
+    fn retire_serving(background: &Background, hub: &DeviceAccounting, token: u64) {
         // Flush deferred CUDA unmaps (`GraphPool`, `VirtualRange`, `PhysicalAllocation`) before
         // detaching this slot so its `GraphPool` zeroing, `PrivateReservation` drops, and
         // `created_bytes` decrements complete before we sample `reserved_bytes` for the survivor.
-        let _ = platform::reclaim::flush();
-        platform::private::flush_releases();
+        let _ = platform::reclaim::flush(background);
+        platform::private::flush_releases(background);
         let (removed, survivor) = {
             // Wait for any active in-process `MeasuredWindow` on `hub.device` to complete before
             // detaching the retiring slot, then release the local window lock prior to RPCs.
-            let _window = platform::private::lock_device_window(hub.device);
+            let _window = platform::private::lock_device_window(background, hub.device);
             let mut slots = lock(&hub.slots);
             let removed = slots
                 .iter()
@@ -613,7 +647,7 @@ impl Drop for AccountingGuard {
             // Re-book live `Private` on the surviving slot's main connection and settle live
             // `Process` strictly through its dedicated window connection so later `settle_process`
             // calls can lower `Item::Process` without hitting a stale peak on the main connection.
-            survivor.sync_owner(hub.device, &hub.ledger);
+            survivor.sync_owner(background, hub.device, &hub.ledger);
         } else {
             // Last slot on this device exited: serialize against concurrent `register_slot` under
             // `hub.platform_guard` and re-check `hub.slots` inside the lock so a concurrently
@@ -628,15 +662,30 @@ impl Drop for AccountingGuard {
                     // a clean ledger matching `install_backend`'s fresh sync delta (never
                     // double-counting cross-epoch resident private allocations such as `SlabPool`).
                     drop(platform_guard.take());
-                    platform::private::flush_releases();
+                    platform::private::flush_releases(background);
                     *lock(&hub.ledger) = DeltaLedger::default();
                     *lock(&hub.predecessor) = PredecessorTracking::default();
                 }
                 late
             };
             if let Some(survivor) = late_survivor {
-                survivor.sync_owner(hub.device, &hub.ledger);
+                survivor.sync_owner(background, hub.device, &hub.ledger);
             }
+        }
+    }
+}
+
+impl Drop for AccountingGuard {
+    fn drop(&mut self) {
+        let registration = self
+            .registration
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registration.is_some() {
+            tracing::error!(
+                "an accounting registration was dropped unretired: its reservations stay counted \
+                 at the Storage Server until this process exits"
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 
 use crate::process::topology::ranks::{Loaded, LoadedRank, ModelRunner};
 use crate::runner::buckets::Bucket;
@@ -20,8 +20,8 @@ use crate::storage::pool::CacheLayout;
 pub(super) const SANITIZER_UNIT: u64 = crate::storage::pool::layout::MAX_ALIGN;
 
 /// Queries hardware VMM allocation granularity on `device` from the device driver.
-pub(super) fn vmm_granularity(device: DeviceId) -> Result<usize> {
-    platform::DeviceAllocation::granularity(device)
+pub(super) fn vmm_granularity(background: &Background, device: DeviceId) -> Result<usize> {
+    platform::DeviceAllocation::granularity(background, device)
         .with_context(|| format!("reading device {}'s VMM allocation granularity", device.0))
 }
 
@@ -288,28 +288,34 @@ pub(super) fn settle_nvml_outside(
 /// Propagates `OutsideExceeded` (`Error::Quota`) and measurement-window failures directly to the
 /// caller instead of swallowing them, so callers never issue follow-up reservations after a
 /// failed window settlement.
-pub(super) fn settle_sanitizer_device(device: DeviceId) -> Result<()> {
+pub(super) fn settle_sanitizer_device(background: &Background, device: DeviceId) -> Result<()> {
     if !platform::private::is_registered(device) {
         return Ok(());
     }
-    platform::private::MeasuredWindow::enter(device, platform::private::StorageTag::Sanitizer, 0)
-        .and_then(|window| window.settle_current())
-        .with_context(|| {
-            format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
-        })?;
+    platform::private::MeasuredWindow::enter(
+        background,
+        device,
+        platform::private::StorageTag::Sanitizer,
+        0,
+    )
+    .and_then(|window| window.settle_current())
+    .with_context(|| {
+        format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
+    })?;
     Ok(())
 }
 
 /// Settles driver-attributed NVML bytes for `device` into `StorageTag::Sanitizer` using the exact
 /// conservation delta measured since `before` when an accounting backend is registered on `device`.
 pub(super) fn settle_sanitizer_device_since(
+    background: &Background,
     device: DeviceId,
     before: Option<platform::private::DriverSnapshot>,
 ) -> Result<()> {
     if !platform::private::is_registered(device) {
         return Ok(());
     }
-    platform::private::settle_isolated_since(device, before).with_context(|| {
+    platform::private::settle_isolated_since(background, device, before).with_context(|| {
         format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
     })?;
     Ok(())
@@ -319,10 +325,13 @@ pub(super) fn settle_sanitizer_device_since(
 /// so per-GPU measurement windows do not serialize across ranks, propagating the caller's active
 /// [`crate::process::control::host::EpochContext`] (and isolated `PrivateScope`) to every worker
 /// and returning the first settlement error without swallowing quota or window failures.
-pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
+pub(super) fn settle_sanitizer_devices(
+    background: &Background,
+    devices: &[DeviceId],
+) -> Result<()> {
     if devices.len() <= 1 {
         for &device in devices {
-            settle_sanitizer_device(device)?;
+            settle_sanitizer_device(background, device)?;
         }
         return Ok(());
     }
@@ -331,9 +340,10 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
         let mut first_error: Option<anyhow::Error> = None;
         for &device in devices {
             match super::rank::spawn_scoped_with_scope(
+                background,
                 scope,
                 format!("sanitizer-settle-{}", device.0),
-                move || settle_sanitizer_device(device),
+                move |background| settle_sanitizer_device(background, device),
             ) {
                 Ok(handle) => handles.push((device, handle)),
                 Err(error) => {
@@ -342,7 +352,7 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
                         %error,
                         "spawning sanitizer settle thread failed; settling inline"
                     );
-                    if let Err(err) = settle_sanitizer_device(device)
+                    if let Err(err) = settle_sanitizer_device(background, device)
                         && first_error.is_none()
                     {
                         first_error = Some(err);
@@ -407,6 +417,7 @@ pub(super) fn sanitizer_fixed_bytes(rank: &LoadedRank, selected_slots: u32) -> R
 /// [`super::rank::open_sanitizer_ranks`] on `rank` for `selected_slots` and `selected_buckets`
 /// (excluding unselected `ReplayBuffer` batches). Zero estimation or headroom.
 pub(super) fn sanitizer_region_bytes(
+    background: &Background,
     rank: &LoadedRank,
     selected_slots: u32,
     selected_buckets: &[Bucket],
@@ -415,7 +426,7 @@ pub(super) fn sanitizer_region_bytes(
         .model_runner
         .device()
         .context("a sanitizer rank serves no device")?;
-    let granularity = vmm_granularity(device)?;
+    let granularity = vmm_granularity(background, device)?;
     let Loaded::Text(text) = &rank.loaded;
     let runner = rank.model_runner.with_slots(selected_slots);
     let config = runner.step_config(text.model.as_ref())?;
@@ -427,6 +438,7 @@ pub(super) fn sanitizer_region_bytes(
 /// Exact VMM-rounded offline per-operator diagnostic comparison region bytes required by
 /// [`sanitizer_comparison`] on `rank` for `selected_buckets` (zero floor, zero headroom).
 pub(super) fn sanitizer_diagnostic_bytes(
+    background: &Background,
     rank: &LoadedRank,
     selected_buckets: &[Bucket],
 ) -> Result<u64> {
@@ -439,7 +451,7 @@ pub(super) fn sanitizer_diagnostic_bytes(
         .model_runner
         .device()
         .context("a sanitizer rank serves no device")?;
-    let granularity = vmm_granularity(device)? as u64;
+    let granularity = vmm_granularity(background, device)? as u64;
     Ok(peak.next_multiple_of(granularity))
 }
 
@@ -448,6 +460,7 @@ pub(super) fn sanitizer_diagnostic_bytes(
 /// region (including plan-sized temporary workspaces), and exact VMM-rounded offline per-operator
 /// diagnostic scratch (`shadow_peak`). Zero estimation or headroom.
 pub(super) fn sanitizer_non_arena_bytes(
+    background: &Background,
     loaded: &[LoadedRank],
     selected_slots: u32,
     selected_buckets: &[Bucket],
@@ -456,9 +469,10 @@ pub(super) fn sanitizer_non_arena_bytes(
         .iter()
         .map(|rank| {
             let fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(u64::MAX);
-            let region =
-                sanitizer_region_bytes(rank, selected_slots, selected_buckets).unwrap_or(u64::MAX);
-            let diagnostic = sanitizer_diagnostic_bytes(rank, selected_buckets).unwrap_or(u64::MAX);
+            let region = sanitizer_region_bytes(background, rank, selected_slots, selected_buckets)
+                .unwrap_or(u64::MAX);
+            let diagnostic =
+                sanitizer_diagnostic_bytes(background, rank, selected_buckets).unwrap_or(u64::MAX);
             fixed.saturating_add(region).saturating_add(diagnostic)
         })
         .max()
@@ -485,6 +499,7 @@ pub(in crate::process::sanitizer) fn observed_open_overhead(
 /// `graphs.shadow_peak(buckets) == 0`; otherwise returns `(storage, bytes, prior_outside_bytes)`
 /// so the caller restores `prior_outside_bytes` after releasing the region.
 pub(super) fn sanitizer_comparison(
+    background: &Background,
     device: DeviceId,
     client: Option<&StorageClient>,
     graphs: &Graphs,
@@ -496,7 +511,7 @@ pub(super) fn sanitizer_comparison(
     if peak == 0 {
         return Ok(None);
     }
-    let granularity = vmm_granularity(device)?;
+    let granularity = vmm_granularity(background, device)?;
     let bytes = peak.next_multiple_of(granularity);
     let base = match client {
         Some(client) => client.sanitizer_usage(device)?,
@@ -506,7 +521,7 @@ pub(super) fn sanitizer_comparison(
         .checked_add(bytes as u64)
         .ok_or_else(|| anyhow!("sanitizer diagnostic reservation overflow on {device}"))?;
     reserve_outside(client, device, next, memory_limit)?;
-    let region = Storage::linear(device, bytes).with_context(|| {
+    let region = Storage::linear(background, device, bytes).with_context(|| {
         let _ = reserve_outside(client, device, base, memory_limit);
         format!("allocating the sanitizer rank's offline diagnostic region of {bytes} bytes")
     })?;

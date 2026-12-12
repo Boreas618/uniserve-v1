@@ -20,6 +20,7 @@ use weights::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
 use crate::storage::weights::{WeightStore, refusal};
+use platform::Background;
 
 /// The first address of every table a [`Reload`] states: an address nothing reads, far from zero
 /// so that no argument check takes a weight for a null pointer.
@@ -186,6 +187,9 @@ fn slots_of(serving: &WeightKey, target: &WeightKey) -> Option<Vec<usize>> {
 /// published at, which the rebind unmaps, and its tables have no storage.
 pub struct Reload<'a> {
     store: &'a WeightStore,
+    /// The capability of the thread that runs the load, which the store maps and publishes
+    /// with.
+    background: &'a Background,
     /// The weights that serve, in their load's order, which position the load's requests.
     serving: &'a [(WeightKey, bool)],
     /// How many weights the store had published when the load began.
@@ -204,7 +208,11 @@ impl<'a> Reload<'a> {
     ///
     /// [`Error::State`] when the store has a load in progress: a position of this load would
     /// count that load's weights.
-    pub fn new(store: &'a WeightStore, serving: &'a [(WeightKey, bool)]) -> Result<Self> {
+    pub fn new(
+        background: &'a Background,
+        store: &'a WeightStore,
+        serving: &'a [(WeightKey, bool)],
+    ) -> Result<Self> {
         if store.reached() != 0 {
             return Err(Error::State(
                 "a weight store serves one load at a time, and one is in progress",
@@ -213,6 +221,7 @@ impl<'a> Reload<'a> {
 
         Ok(Self {
             store,
+            background,
             serving,
             published: store.published(),
             rearranged: Cell::new(0),
@@ -227,7 +236,7 @@ impl<'a> Reload<'a> {
     ///
     /// When the Storage Server refuses an allocation.
     pub fn finish(self) -> Result<Vec<(WeightKey, bool)>> {
-        let order = self.store.finish()?;
+        let order = self.store.finish(self.background)?;
 
         tracing::info!(
             device = %self.store.device(),
@@ -254,9 +263,9 @@ impl<'a> Reload<'a> {
             return Ok(None);
         };
 
-        let tensor = self
-            .store
-            .publish_rearranged(key, shape, replaced, &slots)?;
+        let tensor =
+            self.store
+                .publish_rearranged(self.background, key, shape, replaced, &slots)?;
         if tensor.is_some() {
             self.rearranged.set(self.rearranged.get() + 1);
         }
@@ -266,7 +275,7 @@ impl<'a> Reload<'a> {
 
 impl RetainedWeights for Reload<'_> {
     fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
-        if let Some(tensor) = self.store.retained(key, shape)? {
+        if let Some(tensor) = self.store.bound(self.background).retained(key, shape)? {
             return Ok(Some(tensor));
         }
 
@@ -278,9 +287,9 @@ impl RetainedWeights for Reload<'_> {
         match self.replaced() {
             Some(replaced) => self
                 .store
-                .publish_replacing(key, shape, bytes, replaced)
+                .publish_replacing(self.background, key, shape, bytes, replaced)
                 .map_err(|error| refusal(key, error)),
-            None => self.store.publish(key, shape, bytes),
+            None => self.store.bound(self.background).publish(key, shape, bytes),
         }
     }
 
@@ -311,7 +320,8 @@ impl RetainedWeights for Reload<'_> {
         let replaced: Vec<Option<&WeightKey>> = (0..outputs.len())
             .map(|offset| self.serving.get(start + offset).map(|(key, _)| key))
             .collect();
-        self.store.derive_replacing(outputs, &replaced, write)
+        self.store
+            .derive_replacing(self.background, outputs, &replaced, write)
     }
 }
 

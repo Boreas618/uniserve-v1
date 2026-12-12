@@ -12,6 +12,7 @@
 //! - Steady-state per-step updates reuse pre-allocated scratch buffers with zero `cuMemMap`, zero
 //!   `stream.synchronize()`, and zero per-step heap allocations.
 
+use platform::Background;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -92,7 +93,7 @@ struct Staging {
 impl Staging {
     /// A device-mapped pinned host ring of `bytes` bytes on `device`, with the `scatter_u32`
     /// kernel loaded in `device`'s primary context.
-    fn new(device: DeviceId, bytes: usize) -> Result<Self> {
+    fn new(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
         if bytes < std::mem::size_of::<WordWrite>() {
             return Err(Error::Invalid(format!(
                 "a table staging ring needs at least {} bytes, got {bytes}",
@@ -100,10 +101,10 @@ impl Staging {
             )));
         }
         let handle = Device::new(device)?;
-        let library = Library::load(&handle, SCATTER_U32_PTX)?;
+        let library = Library::load(background, &handle, SCATTER_U32_PTX)?;
         let scatter = library.kernel("scatter_u32")?;
         Ok(Self {
-            memory: Arc::new(PinnedBuffer::new(device, bytes)?),
+            memory: Arc::new(PinnedBuffer::new(background, device, bytes)?),
             scatter,
             head: 0,
             held: VecDeque::new(),
@@ -453,13 +454,14 @@ impl DeviceTables {
     /// Opens a single-slot hardware write-protected `[Guard(g), DualReadOnly, Guard(g)]` device
     /// page table initialized on `stream` (synchronized once at startup before serving begins).
     pub(crate) fn open_protected(
+        background: &Background,
         layout: &CacheLayout,
         (slots, width): (u32, u32),
         (device, stream): (DeviceId, &Stream),
         staging_bytes: usize,
     ) -> Result<Self> {
         let tables_bytes = Self::logical_bytes(layout, slots, width) as usize;
-        let g = DualMapping::granularity(device)?;
+        let g = DualMapping::granularity(background, device)?;
         let slot_bytes = tables_bytes.max(4).next_multiple_of(g);
 
         let segments = [
@@ -467,13 +469,13 @@ impl DeviceTables {
             (slot_bytes, SegmentKind::DualReadOnly),
             (g, SegmentKind::Guard),
         ];
-        let mut mapping = DualMapping::reserve(device, &segments, &[])?;
-        mapping.create_segment_local(1)?;
+        let mut mapping = DualMapping::reserve(background, device, &segments, &[])?;
+        mapping.create_segment_local(background, 1)?;
         let mapping = Arc::new(mapping);
 
         // Allocate the page-locked staging ring before serving begins so a host registration never
         // races with live collectives (`runner::step::commit`).
-        let staging = Staging::new(device, staging_bytes)?;
+        let staging = Staging::new(background, device, staging_bytes)?;
         let tables = Self::new_mirror(
             layout,
             slots,
@@ -486,21 +488,22 @@ impl DeviceTables {
         )?;
 
         let rw = mapping.segment_write_lease(1)?;
-        init_table_slot(&rw, &tables, tables_bytes, stream)?;
+        init_table_slot(background, &rw, &tables, tables_bytes, stream)?;
         Ok(tables)
     }
 
     /// Opens an unprotected linear device page table (`write_protection = "off"`) initialized on
     /// `stream`.
     pub(crate) fn open_linear(
+        background: &Background,
         layout: &CacheLayout,
         (slots, width): (u32, u32),
         (device, stream): (DeviceId, &Stream),
         staging_bytes: usize,
     ) -> Result<Self> {
         let tables_bytes = Self::logical_bytes(layout, slots, width) as usize;
-        let storage = Storage::linear(device, tables_bytes.max(4))?;
-        let staging = Staging::new(device, staging_bytes)?;
+        let storage = Storage::linear(background, device, tables_bytes.max(4))?;
+        let staging = Staging::new(background, device, staging_bytes)?;
         let tables = Self::new_mirror(
             layout,
             slots,
@@ -512,7 +515,7 @@ impl DeviceTables {
         )?;
 
         let dst = storage.lease();
-        init_table_slot(&dst, &tables, tables_bytes, stream)?;
+        init_table_slot(background, &dst, &tables, tables_bytes, stream)?;
         Ok(tables)
     }
 
@@ -837,6 +840,7 @@ impl DeviceTables {
 /// Initializes a freshly allocated device page table slot on `stream` (`NO_PAGE` pages, zeroed
 /// writable bits, and field alignments) and waits for completion before serving begins.
 fn init_table_slot<A: Access>(
+    background: &Background,
     dst: &Lease<A>,
     tables: &DeviceTables,
     tables_bytes: usize,
@@ -849,12 +853,12 @@ fn init_table_slot<A: Access>(
         let offset = tables.writable_offset(index);
         let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
         let to = whole.slice(offset as u64, bits.len() as u64)?;
-        issued.join(platform::copy_from_host(&to, bits, stream)?)?;
+        issued.join(platform::copy_from_host(background, &to, bits, stream)?)?;
     }
     if !tables.aligns.is_empty() {
         let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
         let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
-        issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
+        issued.join(platform::copy_from_host(background, &to, aligns, stream)?)?;
     }
     issued.wait()?;
     Ok(())
