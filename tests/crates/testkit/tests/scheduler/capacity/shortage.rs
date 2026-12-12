@@ -1556,3 +1556,38 @@ fn a_request_the_whole_cache_cannot_hold_ends_while_another_is_preempted() {
         );
     }
 }
+
+/// Decoding requests that together outgrow the cache: each fits alone, but their blocks fill
+/// the arena long before they end. A request that gives way stays preempted while the requests
+/// still running grow into the room its pages gave back, rather than resume into that room at
+/// once and give way again at the next block another request starts: every request runs to its
+/// end, and no request is preempted more than a few times.
+#[test]
+fn decoding_requests_that_outgrow_the_cache_do_not_trade_its_room_back_and_forth() {
+    let mut harness = Deployment::tokens().kv_units(40).build();
+    let ids: Vec<_> = (1..=8u64)
+        .map(|id| {
+            let mut request = token(id, 8, 56);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(20000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted <= 2 * ids.len(),
+        "{preempted} preemptions, {} shortages: {}",
+        shortages(&harness),
+        harness.summary()
+    );
+}

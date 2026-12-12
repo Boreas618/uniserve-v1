@@ -2115,9 +2115,12 @@ impl Scheduler {
     /// holds and, for a request that writes the cache, one checkpoint per step in flight. The
     /// group owes the unplaced pages of its reservations in flight, loads and imports
     /// ([`Scheduler::scheduled_grow_places`]); for each running request, the pages of its record
-    /// it has not reserved yet (a request resumed or admitted earlier, still computing its record
-    /// again); and the pages of each running request's step that last found no room and has not
-    /// been placed since (`ExecutionState::lacked`). The answer is the allocator's slot-level room
+    /// and its next position it has not reserved yet (all of them for a request being admitted
+    /// or resumed, a block for a decoding request whose next position starts one); and the pages
+    /// of each running request's step that last found no room and has not been placed since
+    /// (`ExecutionState::lacked`). Counting each running request's next position keeps the room a
+    /// preempted request's own pages gave back from being handed straight back to it while the
+    /// requests that made it give way still grow into that room. The answer is the allocator's slot-level room
     /// ([`Scheduler::room_holds`]), the room a shortage is decided by: a request resumes only
     /// when it can hold, together with the others, what it keeps holding, rather than resume
     /// into room its first step fits, fall short as its steps go on and give way again.
@@ -2143,23 +2146,26 @@ impl Scheduler {
             if home != index || request == id || preempted.contains(&request) {
                 continue;
             }
+            // A request the serving machine no longer records has ended and holds nothing.
+            if self.serving.requests().get(request).is_none() {
+                continue;
+            }
             running = true;
             if let Some(owed) = self.exec.lacked.get(&request) {
                 wanted.add_all(owed, 1);
             }
-            let Some(view) = self.serving.view(request) else {
-                continue;
-            };
-            let reserved = view.computed.saturating_add(view.in_flight);
-            let record = self.record_len(request);
-            if reserved < record {
-                let writes = writes_of(request);
-                let (Some(whole), Some(held)) = (
-                    self.needs_places(index, record, writes),
-                    self.needs_places(index, reserved, writes),
-                ) else {
-                    continue;
-                };
+            // The positions it reserved: none while it is being admitted or resumed (it is not
+            // running yet, so the machine states no view of it).
+            let reserved = self
+                .serving
+                .view(request)
+                .map_or(0, |view| view.computed.saturating_add(view.in_flight));
+            let through = self.record_len(request).max(reserved) + 1;
+            let writes = writes_of(request);
+            if let (Some(whole), Some(held)) = (
+                self.needs_places(index, through, writes),
+                self.needs_places(index, reserved, writes),
+            ) {
                 wanted.add_all(&whole.beyond(&held), 1);
             }
         }
