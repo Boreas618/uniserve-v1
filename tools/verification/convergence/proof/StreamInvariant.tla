@@ -1198,8 +1198,13 @@ LEMMA StepReceive ==
         <4>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
               /\ DOMAIN switching' = Worlds /\ switching'[l] = {} /\ \A v \in Worlds \ {l} : switching'[v] = switching[v]
           BY <1>1, <3>1, <4>2 DEF StreamInv, StreamTypeOK
+        <4>7. /\ DOMAIN e2 = EFields /\ e2.gst \in GStates /\ e2.gen \in Nat \ {0} /\ e2.next \in Nat
+              /\ e2.numbered \in Nat \ {0} /\ e2.whole \in BOOLEAN
+          BY <1>1 DEF EFields, GStates
+        <4>8. UNCHANGED <<pos, graph, installed, released, ran, misrun>>
+          BY <1>2, <4>2
         <4> QED
-          BY <1>1, <1>2, <3>1, <4>2, <4>4, <4>5, <4>6, JobStep DEF EFields, GStates
+          BY <3>1, <4>2, <4>4, <4>5, <4>6, <4>7, <4>8, JobStep
       <3>2. CASE l \notin Worlds
         <4> DEFINE e2 == [e EXCEPT !.gst = "trial"]
         <4>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
