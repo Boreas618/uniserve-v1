@@ -131,6 +131,10 @@ pub(crate) struct MediaRunner {
     /// The bytes of host values one call copies to the device ([`Measured::inputs`]), staged
     /// through a page-locked buffer of the call's.
     staging: usize,
+    /// The most bytes one request's buffers and prompt take ([`Measured::buffers`]): what one
+    /// copy between a request's buffer and the host stages at most, which a step makes one at a
+    /// time through the rank's page-locked reservation ([`MediaRunner::host_staging`]).
+    request: u64,
     cache: Arc<Mutex<KvStorage>>,
     topology: RankTopology,
     slots: RequestSlots,
@@ -153,7 +157,7 @@ impl MediaRunner {
     pub(crate) fn new(
         model: Arc<PackageModel>,
         (functions, captures): (Vec<String>, Captures),
-        (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
+        (graphs, buffers, (staging, request)): (Graphs, Option<ops::Context>, (u64, u64)),
         stream: Option<Stream>,
         cache: Arc<Mutex<KvStorage>>,
         partitionings: BTreeMap<String, Partitioning>,
@@ -174,6 +178,7 @@ impl MediaRunner {
             graphs,
             stream,
             staging: usize::try_from(staging).unwrap_or(usize::MAX),
+            request,
             cache,
             topology: RankTopology::new(partitionings, group, position, placements),
             slots: RequestSlots::new(buffers, contexts),
@@ -690,6 +695,13 @@ impl Runner for MediaRunner {
 
     fn wants_warm(&self) -> bool {
         self.captures.wants_capture(self.graphs.generation())
+    }
+
+    /// A call's eager staging or extra input slot ([`Graphs::host_staging`]), and one copy of a
+    /// request's buffer or prompt to or from the host, which completes before the next starts.
+    fn host_staging(&self) -> u64 {
+        let staging = u64::try_from(self.staging).unwrap_or(u64::MAX);
+        self.graphs.host_staging(staging) + self.request
     }
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
