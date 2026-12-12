@@ -454,6 +454,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             res.2 <= budget,
     {
         let mut batch: Vec<super::arena::Held> = Vec::new();
@@ -485,6 +486,7 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 batch@.len() <= budget,
                 0 <= i <= batch@.len(),
             decreases batch@.len() - i,
@@ -830,6 +832,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
         if (region as usize) >= self.topology.regions.len() {
             return;
@@ -1118,6 +1121,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners == old(self).workload.owners,
             super::reclaim_frame(*old(self), *final(self)),
             res.2 <= budget,
     {
@@ -1136,6 +1140,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners == old(self).workload.owners,
                 super::reclaim_frame(*old(self), *self),
                 consumed <= budget,
             decreases budget - consumed,
@@ -1185,6 +1190,7 @@ impl BufferPool {
                     keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners == old(self).workload.owners,
                     super::reclaim_frame(*old(self), *self),
                     0 <= r <= regions@.len(),
                 decreases regions@.len() - r,

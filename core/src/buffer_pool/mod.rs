@@ -71,7 +71,7 @@ use crate::storage::{GroupId, OwnerId, RequestId};
 pub use crate::storage::Class;
 
 pub use image::{FORMATS, Snapshot};
-pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
+pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked, TRANSFERRED};
 pub use state::{
     TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
 };
@@ -271,6 +271,11 @@ impl BufferPool {
             self.store.blocks@,
             self.topology.regions@,
         )
+        &&& lends::transfers_held(
+            self.handoffs.transfers,
+            self.handoffs.borrows,
+            self.topology.sessions,
+        )
     }
 
     /// No session is part-way through `close` (between the removal of its groups and of its
@@ -402,6 +407,10 @@ impl BufferPool {
             reveal(trial_keys_wf);
             reveal(non_paged_keys_wf);
             reveal(extents_unheld_sound);
+            // No lend is transferred yet.
+            lends::lemma_transfers_wf_empty(res.handoffs.borrows.dom_spec(), res.topology.sessions.dom_spec());
+            lends::lemma_transfers_held(res.handoffs.transfers, res.handoffs.borrows, res.topology.sessions);
+            assert(res.handoffs.transfers@ =~= Seq::empty());
             res.lemma_new_refines_spec_safety();
         }
         res

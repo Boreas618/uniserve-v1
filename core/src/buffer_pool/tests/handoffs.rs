@@ -4974,6 +4974,12 @@ fn a_lend_in_host_memory_moves_to_its_importer_and_its_lender_closes() {
         !fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER),
         "a lend is transferred once"
     );
+    // No connection returns or revokes the importing session's borrow: it ends with its
+    // transfer alone.
+    let holder = crate::buffer_pool::lends::TRANSFERRED | u64::from(IMPORTER);
+    assert!(!fixture.pool.release_borrows(holder, (SERVING, OwnerId(1))));
+    assert!(fixture.pool.borrower_gone(holder).is_empty());
+    fixture.checked();
 
     // The lender's epoch ends: its session closes, and the host blocks stay held for the import.
     fixture.pool.end(SERVING);
@@ -5022,7 +5028,6 @@ fn a_transferred_lend_ends_with_its_importing_session() {
     fixture.checked();
     assert_eq!(fixture.free(HOST), host - 2);
 
-    fixture.pool.end_transfers_to(IMPORTER);
     fixture.pool.end(IMPORTER);
     fixture.checked();
     assert_eq!(
@@ -5077,4 +5082,41 @@ fn a_lend_is_transferred_only_from_host_memory_to_another_open_session() {
         fixture.pool.give_back(SERVING, OwnerId(1)),
         "the lend still stands"
     );
+}
+
+/// A pool with a lend transferred to its importer is stated only by an image of this build's
+/// newest format. An older format, which the build an update may roll back to reads, refuses the snapshot
+/// and leaves it unchanged while the transfer stands; once the transfer ended, the older format
+/// leaves the field out and the image restores.
+#[test]
+fn an_image_of_an_older_format_waits_for_the_transfers_to_end() {
+    let (mut fixture, _) = swapped_lend_and_importer();
+    assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+
+    let mut older = fixture.pool.snapshot().unwrap();
+    assert!(older.express(22).is_err());
+    assert_eq!(
+        older.transfers.as_ref().map(Vec::len),
+        Some(1),
+        "a refused snapshot is unchanged"
+    );
+    let mut newest = fixture.pool.snapshot().unwrap();
+    assert!(newest.express(crate::buffer_pool::FORMATS.newest()).is_ok());
+    let (restored, _) = BufferPool::resume(newest).unwrap();
+    assert!(restored.check().is_ok());
+    assert_eq!(
+        restored.handoffs.transfers.len(),
+        1,
+        "the newest format states the transfer"
+    );
+
+    assert!(fixture.pool.return_lend(SERVING, OwnerId(1)));
+    let mut older = fixture.pool.snapshot().unwrap();
+    assert!(older.express(22).is_ok());
+    assert!(
+        older.transfers.is_none(),
+        "an older format leaves the field out"
+    );
+    let (restored, _) = BufferPool::resume(older).unwrap();
+    assert!(restored.check().is_ok());
 }

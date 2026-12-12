@@ -69,7 +69,11 @@ use super::{
 /// Format 24 states the copies of a lent owner's swap to host memory (`Request::SwapOut`, whose
 /// copies write a [`super::Target::Swap`]), which no older format can state: a pool whose swap
 /// copies run writes no image of an older format until they landed.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 24);
+///
+/// Format 25 states the lends transferred to their importing sessions (`Snapshot::transfers`),
+/// which no older format can state: a pool with a transfer standing writes no image of an older
+/// format until the transfer ends.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 25);
 
 verus! {
 
@@ -108,9 +112,6 @@ pub struct Snapshot {
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     pub(crate) follows: Vec<((QueueId, RequestId), Follow)>,
     pub(crate) peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)>,
-    /// The lends transferred to their importing sessions, by the lender's name.
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
-    pub(crate) transfers: Vec<((ClientId, OwnerId), Transfer)>,
     /// The ledger of every queue pair that owns arenas.
     pub(crate) ledgers: Vec<LedgerSnapshot>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
@@ -126,11 +127,17 @@ pub struct Snapshot {
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
     /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
-    /// The reservations of host region units the pool issued ([`Topology::issued`]). The last of
-    /// the image's fields, left out while none was issued; an image written in a format before
-    /// reservations states none (it can only once no region holds a reservation).
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "crate::buffer_pool::image::is_zero"))]
-    pub(crate) issued: u64,
+    /// The reservations of host region units the pool issued ([`Topology::issued`]). `None` in an
+    /// image of a format before 23, which has no such field: the field is then left out of the
+    /// encoding, and a pool restored from it has issued none ([`Snapshot::express`]).
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) issued: Option<u64>,
+    /// The lends transferred to their importing sessions, by the lender's name. `None` in an
+    /// image of a format before 25, which has no such field: the field is then left out of the
+    /// encoding, and a pool restored from it has no transfer ([`Snapshot::express`]). It is the
+    /// last field, so an image an earlier build wrote reads with it absent.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) transfers: Option<Vec<((ClientId, OwnerId), Transfer)>>,
 }
 
 // -------------------------------------------------------------------------
@@ -345,7 +352,10 @@ impl Snapshot {
             borrows: pairs_map(self.borrows@),
             follows: pairs_map(self.follows@),
             peer_follows: pairs_map(self.peer_follows@),
-            transfers: pairs_map(self.transfers@),
+            transfers: match self.transfers {
+                Some(transfers) => pairs_map(transfers@),
+                None => Map::empty(),
+            },
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
@@ -2196,7 +2206,10 @@ impl BufferPool {
         let borrows = pairs_into_map(raw_borrows);
         let follows = pairs_into_map(raw_follows);
         let peer_follows = pairs_into_map(raw_peer_follows);
-        let transfers = raw_transfers;
+        let transfers = match raw_transfers {
+            Some(transfers) => transfers,
+            None => Vec::new(),
+        };
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
@@ -2339,7 +2352,10 @@ impl BufferPool {
                 classes,
                 sessions,
                 trial,
-                issued: raw_issued,
+                issued: match raw_issued {
+                    Some(issued) => issued,
+                    None => 0,
+                },
             },
             workload: super::workload::Workload {
                 owners,
@@ -2857,7 +2873,6 @@ impl BufferPool {
             borrows,
             follows,
             peer_follows,
-            transfers,
             ledgers,
             placing,
             places,
@@ -2865,7 +2880,8 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
-            issued: self.topology.issued,
+            issued: Some(self.topology.issued),
+            transfers: Some(transfers),
         })
     }
 
@@ -2899,6 +2915,10 @@ pub(crate) const HOST_RESERVATIONS: u32 = 23;
 /// ([`super::Target::Swap`]).
 pub(crate) const SWAP_COPIES: u32 = 24;
 
+/// The first image format that states the lends transferred to their importing sessions
+/// (`Snapshot::transfers`).
+pub(crate) const TRANSFERS: u32 = 25;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -2908,14 +2928,23 @@ impl Snapshot {
     ///
     /// Refuses, changing nothing, a state that `format` cannot state, which the pool leaves by
     /// itself: a ledger whose step-end `migrate` waits for the open question to close
-    /// (`Arenas::pending_migrate`) in a format before 22. The snapshot of the pool once the
-    /// question closed, which asks that `migrate`, can be stated. In a format before 23, a
-    /// region that holds a reservation of its units (`Region::reserved`): a reservation ends with
-    /// the reclaim whose stores take it, or with its session or region, after which the pool can
-    /// be stated, its count of reservations issued left out. In a format before 24, a swap's
-    /// copies to host memory that run ([`super::Target::Swap`]): the snapshot of the pool once
-    /// they landed, whose positions then name their host blocks, can be stated.
+    /// (`Arenas::pending_migrate`) in a format before 22; a region that holds a reservation of
+    /// its units (`Region::reserved`) in a format before 23; a swap's copies to host memory that
+    /// run ([`super::Target::Swap`]) in a format before 24; and a lend transferred to its
+    /// importing session ([`BufferPool::transfer_lend`]) in a format before 25. Every refusal
+    /// returns before anything changes.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < TRANSFERS
+            && self
+                .transfers
+                .as_ref()
+                .is_some_and(|transfers| !transfers.is_empty())
+        {
+            return Err(format!(
+                "a lend is transferred to its importing session, which an image of format \
+                 {format} cannot state"
+            ));
+        }
         if format < SWAP_COPIES
             && self.copies.iter().any(|(_, copies)| {
                 copies
@@ -2928,32 +2957,37 @@ impl Snapshot {
                  cannot state"
             ));
         }
-        if format < HOST_RESERVATIONS {
-            if self
+        if format < HOST_RESERVATIONS
+            && self
                 .regions
                 .iter()
                 .any(|region| !region.reserved.is_empty())
-            {
-                return Err(format!(
-                    "a host region holds a reservation of its units, which an image of format \
-                     {format} cannot state"
-                ));
-            }
-            // With no reservation the regions' reserved units are none, and both fields are
-            // left out of the encoding; the count of reservations issued is left out with them.
-            self.issued = 0;
+        {
+            return Err(format!(
+                "a host region holds a reservation of its units, which an image of format \
+                 {format} cannot state"
+            ));
         }
-        if format < PENDING_MIGRATE {
-            if self
+        if format < PENDING_MIGRATE
+            && self
                 .ledgers
                 .iter()
                 .any(|ledger| ledger.pending_migrate == Some(true))
-            {
-                return Err(format!(
-                    "a ledger's step-end migrate waits for its open question, which an image of \
-                     format {format} cannot state"
-                ));
-            }
+        {
+            return Err(format!(
+                "a ledger's step-end migrate waits for its open question, which an image of \
+                 format {format} cannot state"
+            ));
+        }
+        if format < TRANSFERS {
+            self.transfers = None;
+        }
+        if format < HOST_RESERVATIONS {
+            // With no reservation the regions' reserved units are none, and both fields are
+            // left out of the encoding; the count of reservations issued is left out with them.
+            self.issued = None;
+        }
+        if format < PENDING_MIGRATE {
             for ledger in &mut self.ledgers {
                 ledger.pending_migrate = None;
             }

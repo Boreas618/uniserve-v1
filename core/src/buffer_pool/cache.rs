@@ -1185,6 +1185,7 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
     {
         hide(cache_entries_wf);
@@ -1422,6 +1423,7 @@ impl BufferPool {
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             reclaim_frame(*old(self), *final(self)),
     {
         let cidx = match self.store.cache_find(key) {
