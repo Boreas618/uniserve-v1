@@ -1,5 +1,6 @@
 //! Behavioral tests of the daemon's in-memory observation store (`stats` + `events` backend).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1322,5 +1323,222 @@ fn expire_gauges_nonblocking_linearizes_before_post_switch_writes() {
             .iter()
             .any(|row| row["name"] == "prefill_groups"),
         "gauge must be expired from live exposition when no new sample arrived"
+    );
+}
+
+/// The buckets a hand-over carries, by metric name and bucket start.
+fn handed(
+    metrics: &[proto::request::wire::SeriesMetric],
+) -> BTreeMap<(String, i64), proto::request::wire::series_bucket::Value> {
+    metrics
+        .iter()
+        .flat_map(|metric| {
+            metric.buckets.iter().map(|bucket| {
+                let value = bucket.value.clone().expect("a handed bucket has a value");
+                ((metric.name.clone(), bucket.start_ns), value)
+            })
+        })
+        .collect()
+}
+
+/// What a read of every series of each of `names` over the last `span` combines in each
+/// bucket, by metric name and bucket start: the read visits every row the store holds of them.
+fn combined(
+    store: &Store,
+    names: &[&str],
+    span: Duration,
+) -> BTreeMap<(String, i64), proto::request::wire::series_bucket::Value> {
+    let mut buckets = BTreeMap::new();
+    for name in names {
+        let window = store.stats().series(name).window(span);
+        for (start, value) in window.buckets() {
+            buckets.insert(((*name).to_owned(), *start), value.into());
+        }
+    }
+    buckets
+}
+
+/// The start of the fine bucket of the time `seconds` after the test clock's origin.
+fn bucket_start(seconds: f64) -> i64 {
+    (86_400 + seconds.floor() as i64) * 1_000_000_000
+}
+
+/// Over a sequence of epochs, each writing its own series for a few seconds and then no more,
+/// a hand-over to a receiver carries exactly the buckets written since the receiver's
+/// generation, late writes into earlier buckets included, each with the value a read of every
+/// series of its metric combines there; a hand-over to a new receiver carries every bucket of
+/// the span. The series of the earlier epochs age out of the fine tier by its retention and
+/// keep their totals.
+#[test]
+fn a_hand_over_carries_every_bucket_written_since_and_no_other() {
+    let (store, clock) = store(short());
+    let span = Duration::from_secs(5);
+    let names = ["tokens_total", "running_requests", "latency_seconds"];
+    let deployment = Labels::new();
+
+    let mut generation = 0;
+    let mut tokens = 0.0;
+    for tick in 0..40_u64 {
+        let epoch = tick / 4;
+        let revision = 1 + epoch / 2;
+        let mut written = BTreeSet::new();
+
+        // The epoch's schedulers write at this second and, late, into the bucket two seconds
+        // earlier, which lies before the newest bucket of the same series.
+        let times = [tick as f64 + 0.3, tick as f64 - 1.4];
+        for time in times.into_iter().filter(|time| *time >= 0.0) {
+            at(&clock, time);
+            for name in names {
+                written.insert((name.to_owned(), bucket_start(time)));
+            }
+
+            for scheduler in 0..3_u64 {
+                let scheduler_labels = labels(&[
+                    ("scheduler", &scheduler.to_string()),
+                    ("epoch", &epoch.to_string()),
+                ]);
+                let delta = (tick + scheduler + 1) as f64;
+                tokens += delta;
+                store
+                    .add("tokens_total", &scheduler_labels, revision, delta)
+                    .unwrap();
+                store
+                    .set("running_requests", &scheduler_labels, revision, delta)
+                    .unwrap();
+                store
+                    .observe(
+                        "latency_seconds",
+                        &scheduler_labels,
+                        revision,
+                        0.25 * (scheduler + 1) as f64,
+                    )
+                    .unwrap();
+            }
+
+            // One label set written under two revisions in one bucket: a gauge reads the
+            // later revision there, a counter adds both.
+            for (revision, reading) in [(revision, 100.0), (revision + 1, 7.0)] {
+                tokens += reading;
+                store
+                    .add("tokens_total", &deployment, revision, reading)
+                    .unwrap();
+                store
+                    .set("running_requests", &deployment, revision, reading)
+                    .unwrap();
+            }
+        }
+
+        at(&clock, tick as f64 + 0.9);
+        let read = combined(&store, &names, span);
+
+        let (next, metrics) = store.stats().dirty_since(span, generation);
+        let carried = handed(&metrics);
+        assert_eq!(
+            carried.keys().cloned().collect::<BTreeSet<_>>(),
+            written,
+            "tick {tick}"
+        );
+        for (bucket, value) in &carried {
+            assert_eq!(
+                Some(value),
+                read.get(bucket),
+                "tick {tick} bucket {bucket:?}"
+            );
+        }
+        generation = next;
+
+        let (_, metrics) = store.stats().dirty_since(span, 0);
+        assert_eq!(handed(&metrics), read, "tick {tick}");
+    }
+
+    // Past the fine retention nothing is written any more: no fine bucket is left to hand
+    // over or to export, and the coarse tier still holds every write.
+    at(&clock, 60.0);
+    let (_, metrics) = store.stats().dirty_since(Duration::from_secs(3600), 0);
+    assert!(metrics.is_empty(), "{metrics:?}");
+    assert!(store.points(0, i64::MAX).is_empty());
+    let total: f64 = rows(&store, "stats", &["tokens_total"], usize::MAX)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_f64().unwrap())
+        .sum();
+    assert_eq!(total, tokens);
+}
+
+/// A hand-over costs what its period wrote. Beside the series of many earlier epochs, which
+/// are no longer written and hold some 300 000 fine buckets, a period writes eight series; its
+/// hand-over carries exactly their bucket and takes far less time than one read of the
+/// metric's rows.
+#[test]
+fn a_hand_over_costs_its_period_and_not_the_history() {
+    const EPOCHS: usize = 40;
+    const SERIES: usize = 256;
+    const SECONDS: usize = 30;
+
+    let (store, clock) = store(Retention::default());
+    let name = "expert_tokens_total";
+    let span = Duration::from_secs(5);
+    let target = 7;
+    let experts = |epoch: usize, count: usize, tokens: f64| -> Vec<(Labels, f64)> {
+        (0..count)
+            .map(|expert| {
+                let labels = labels(&[
+                    ("epoch", &epoch.to_string()),
+                    ("expert", &expert.to_string()),
+                ]);
+                (labels, tokens)
+            })
+            .collect()
+    };
+
+    for epoch in 0..EPOCHS {
+        let entries = experts(epoch, SERIES, 1.0);
+        for second in 0..SECONDS {
+            at(&clock, (epoch * SECONDS + second) as f64);
+            store
+                .record_counters_batch_for(target, name, 1, &entries)
+                .unwrap();
+        }
+    }
+    let history = (EPOCHS * SERIES * SECONDS) as f64;
+    let (mut generation, _) = store.stats().dirty_since(span, 0);
+
+    // Each measurement is the least of five periods, so a pause of the test's thread during
+    // one of them does not decide the comparison.
+    let mut hand_over = Duration::MAX;
+    let mut read = Duration::MAX;
+    let live = experts(EPOCHS, 8, 2.0);
+    for period in 0..5 {
+        let time = (EPOCHS * SECONDS + period) as f64 + 0.5;
+        at(&clock, time);
+        store
+            .record_counters_batch_for(target, name, 1, &live)
+            .unwrap();
+
+        let began = std::time::Instant::now();
+        let (next, metrics) = store.stats().dirty_since(span, generation);
+        hand_over = hand_over.min(began.elapsed());
+        generation = next;
+        let carried = handed(&metrics);
+        let expected = proto::request::wire::series_bucket::Value::Number(16.0);
+        assert_eq!(
+            carried.into_iter().collect::<Vec<_>>(),
+            [((name.to_owned(), bucket_start(time)), expected)]
+        );
+
+        let began = std::time::Instant::now();
+        let window = store.stats().series(name).window(Duration::from_secs(3600));
+        read = read.min(began.elapsed());
+        assert_eq!(window.sum(), Some(history + 16.0 * (period + 1) as f64));
+    }
+
+    // The period wrote eight of the roughly 300 000 buckets the read visits. A hand-over that
+    // follows the period's writes therefore takes thousands of times less than the read, and
+    // one that visited every bucket would take a time of the read's order. A hundredth of the
+    // read's time lies between the two with more than an order of magnitude on either side.
+    assert!(
+        hand_over * 100 < read,
+        "a hand-over took {hand_over:?} beside a read of the metric's rows in {read:?}"
     );
 }
