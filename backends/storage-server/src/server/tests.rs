@@ -268,7 +268,7 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
     server.connections.clients.get_mut(&1).unwrap().pid = 4242;
 
     // Pending local copy completion enforces owning head identity and clears quiescence.
-    server.transfers.local_copies.insert(
+    server.transfers.in_flight.local_copies.insert(
         77,
         super::transfers::PendingLocalCopy {
             head: 2,
@@ -277,9 +277,9 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
         },
     );
     assert!(server.local_copy_done(1, 77, true, false).is_err());
-    assert!(server.transfers.local_copies.contains_key(&77));
+    assert!(server.transfers.in_flight.local_copies.contains_key(&77));
     assert!(server.local_copy_done(2, 77, true, false).is_ok());
-    assert!(server.transfers.local_copies.is_empty());
+    assert!(server.transfers.in_flight.local_copies.is_empty());
     assert!(server.local_copy_done(2, 77, true, false).is_err());
 }
 
@@ -1133,7 +1133,7 @@ fn restore_refuses_gpu_without_startup_granularity() {
     let _ = server.take(copies.pop().unwrap().done(64));
 
     // Transfer Server is connected, but `gpu` has no reported startup granularity.
-    server.transfers.client = Some(transfer_id);
+    server.transfers.persistent.client = Some(transfer_id);
     let err = server
         .begin_move((head_id, 99), "model", 1, false)
         .err()
@@ -1145,7 +1145,7 @@ fn restore_refuses_gpu_without_startup_granularity() {
         err.1
     );
     assert!(
-        server.reclaim.is_quiescent(),
+        super::succession::MustBeEmpty::is_empty(&server.reclaim),
         "Restore refused on missing granularity must not enqueue ReclaimQueue waiters"
     );
 }

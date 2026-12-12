@@ -2952,6 +2952,7 @@ mod tests {
             ::storage::settings::Transports::Selected,
             "node".to_owned(),
             None,
+            None,
         );
         let (_, wake) = rustix::pipe::pipe().unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();

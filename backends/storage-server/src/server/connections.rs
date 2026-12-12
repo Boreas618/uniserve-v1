@@ -1,7 +1,7 @@
 //! Transport listeners, connected clients, priority request queues, peer process-identity
 //! tracking (`pidfd`), and outbound event buffering for the storage server.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -13,6 +13,7 @@ use ::storage::protocol::{Child, Event, Request, Response, Role, ServerMessage};
 use hlse_core::device_storage::DeviceStorage;
 use service::{Connection, Endpoint};
 
+use super::succession::MustBeEmpty;
 use super::{StorageId, peers};
 use crate::ClientId;
 
@@ -58,6 +59,9 @@ pub(super) struct Client {
     /// Whether this local engine head explicitly opted into executing same-PID delegated
     /// [`Event::LocalCopy`] spans via [`Request::SetLocalCopy`].
     pub(super) local_copy_enabled: bool,
+    /// A stop confirmation on a second connection can overtake an unacknowledged
+    /// submission. Its original connection can still deliver that frame until it closes.
+    pub(super) cancelled_tokens: BTreeSet<[u8; 16]>,
 }
 
 impl Client {
@@ -79,6 +83,7 @@ impl Client {
             held: false,
             challenge: None,
             local_copy_enabled: false,
+            cancelled_tokens: BTreeSet::new(),
         }
     }
 
@@ -88,10 +93,6 @@ impl Client {
         } else {
             self.low.push_back((id, request, descriptors));
         }
-    }
-
-    pub(super) fn queues_empty(&self) -> bool {
-        self.high.is_empty() && self.low.is_empty()
     }
 
     /// Multiplexed connections (`Transfer`, `Head`, `Worker`) tag every RPC with its own wire
@@ -154,6 +155,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Return { .. }
         | Request::Expose { .. }
         | Request::Unexpose { .. }
+        | Request::ConfirmStopped { .. }
         | Request::Pages { .. }
         | Request::Submit { .. }
         | Request::OpenSession { .. }
@@ -396,16 +398,42 @@ impl Connections {
         self.peers
             .retain(|id, _| clients.contains_key(id) || ledger.proc(*id).is_some());
     }
+}
 
-    /// Whether every client queue, challenge, held request, outbound buffer, and event queue is
-    /// empty so connections can checkpoint cleanly across a switchover boundary.
-    pub(super) fn is_quiescent(&self) -> bool {
-        self.events.is_empty()
-            && self.clients.values().all(|client| {
-                !client.held
-                    && client.queues_empty()
-                    && client.challenge.is_none()
-                    && client.connection.can_checkpoint()
+impl MustBeEmpty for Connections {
+    /// Proves that every client queue, challenge, held request, outbound buffer, and event queue
+    /// is empty so connections can checkpoint cleanly across a switchover boundary.
+    fn is_empty(&self) -> bool {
+        let Self {
+            listener: _,
+            tcp: _,
+            clients,
+            next_client: _,
+            peers: _,
+            events,
+            low_cursor: _,
+        } = self;
+        events.is_empty()
+            && clients.values().all(|client| {
+                let Client {
+                    connection,
+                    pid: _,
+                    pidfd: _,
+                    role: _,
+                    version: _,
+                    child: _,
+                    high,
+                    low,
+                    held,
+                    challenge,
+                    local_copy_enabled: _,
+                    cancelled_tokens: _,
+                } = client;
+                !*held
+                    && high.is_empty()
+                    && low.is_empty()
+                    && challenge.is_none()
+                    && connection.can_checkpoint()
             })
     }
 }

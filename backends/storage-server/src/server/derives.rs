@@ -30,6 +30,7 @@ use ::storage::protocol::{
 use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
 
 use super::ledger::{Answer, Backing, Input, Meta, refused};
+use super::succession::MustBeEmpty;
 use super::{Handling, Server, StorageId, invalid};
 use crate::ClientId;
 
@@ -84,12 +85,18 @@ struct Deriving {
     allocated: Option<std::time::Instant>,
 }
 
-impl Derives {
-    /// Whether no derivation is under way.
-    pub(super) fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.allocating.is_empty()
+impl MustBeEmpty for Derives {
+    fn is_empty(&self) -> bool {
+        let Self {
+            next: _,
+            active,
+            allocating,
+        } = self;
+        active.is_empty() && allocating.is_empty()
     }
+}
 
+impl Derives {
     /// Whether a derivation awaits the Transfer Server's allocation of `storage`.
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
@@ -183,7 +190,7 @@ impl Server {
         if self.transfers.awaiting_measurement() {
             return Ok(Handling::Wait);
         }
-        if self.transfers.client.is_none() {
+        if self.transfers.client().is_none() {
             return Err(super::transfers::unavailable());
         }
 
@@ -360,7 +367,7 @@ impl Server {
                 server.fail_pending_derive(derive);
             }
         };
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             fail_all(self, targets);
             if self.transfers.starting() {
                 return Ok(Handling::Wait);
@@ -661,6 +668,7 @@ impl Server {
         }
         let freeing = self
             .transfers
+            .in_flight
             .freeing
             .as_mut()
             .map(std::mem::take)

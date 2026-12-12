@@ -83,7 +83,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, Span, TaskFailure, TaskStatus,
+    Extent, FabricExport, LinkEnd, PeerReader, PeerSecret, Region, Registration, Span, TaskFailure,
+    TaskStatus,
 };
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
@@ -118,6 +119,10 @@ pub(super) struct Network {
     /// Optional per-peer staging cap in bytes (`ServerSettings::peer_staging_bytes`); `None` means
     /// no fixed cap beyond host/device quota.
     peer_staging_bytes: Option<u64>,
+    /// Monotonic reader identity (`(server_id, generation)`) stamped on outgoing `Expose` /
+    /// `Unexpose` RPCs so lenders can settle revoked fabric exposures across reconnects and
+    /// Transfer Server restarts.
+    reader: Option<PeerReader>,
     /// The NIXL agent once started; transient initialization errors are not cached.
     agent: TryOnce<nixl::Agent>,
     /// The Transfer Engine once started; transient initialization errors are not cached.
@@ -512,10 +517,11 @@ pub(super) struct Inbound {
     pub(super) round: u32,
 }
 
-/// An exposure of another host a task READs, which it ends when it ends: its bytes, which it
-/// reserved of this process's staging there.
+/// An exposure of another host a task READs, which it ends when it ends: its deployment (for
+/// reconnect-on-unexpose), exposure id, and reserved staging bytes.
 pub(super) struct Lease {
     endpoint: String,
+    deployment: String,
     exposure: u64,
     bytes: u64,
 }
@@ -661,20 +667,23 @@ impl Network {
         transports: Transports,
         node: String,
         peer_staging_bytes: Option<u64>,
+        reader: Option<PeerReader>,
     ) -> Self {
-        Self::with_max_hosts(transports, node, peer_staging_bytes, MAX_HOSTS)
+        Self::with_max_hosts(transports, node, peer_staging_bytes, reader, MAX_HOSTS)
     }
 
     fn with_max_hosts(
         transports: Transports,
         node: String,
         peer_staging_bytes: Option<u64>,
+        reader: Option<PeerReader>,
         max_hosts: usize,
     ) -> Self {
         Self {
             transports,
             node,
             peer_staging_bytes,
+            reader,
             agent: TryOnce::new(),
             engine: TryOnce::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
@@ -949,21 +958,53 @@ impl Network {
         Ok(sources)
     }
 
-    /// Ends one peer exposure on `slot`, unreserving its staging bytes and pruning a disconnected
-    /// idle slot afterwards. Shared by [`Self::unexpose`] and [`ExposureGuard::drop`].
-    fn unexpose_lease(&self, slot: Arc<HostSlot>, endpoint: &str, exposure: u64, bytes: u64) {
+    /// Ends one peer exposure on `slot`, reconnecting once if the cached TCP connection closed so
+    /// the lender receives explicit `Request::Unexpose` stop proof even across transient
+    /// disconnects, then unreserves its staging bytes and prunes a disconnected idle slot.
+    fn unexpose_lease(
+        &self,
+        slot: Arc<HostSlot>,
+        endpoint: &str,
+        deployment: &str,
+        exposure: u64,
+        bytes: u64,
+    ) {
         let disconnected = {
             let Ok(mut host) = slot.acquire_unexpose() else {
                 slot.unreserve(bytes);
                 drop(slot);
                 return;
             };
-            let ended = match &mut host.connection {
-                Some((_, client)) => client.unexpose(exposure),
-                None => Err(::storage::Error::Protocol("not connected".into())),
+            let first = match &mut host.connection {
+                Some((proven, client)) if proven == deployment => {
+                    client.unexpose_as(exposure, self.reader)
+                }
+                _ => Err(::storage::Error::Protocol("not connected".into())),
+            };
+            let ended = match first {
+                Ok(()) => Ok(()),
+                Err(error @ ::storage::Error::Server { .. }) => Err(error),
+                Err(_) => {
+                    host.connection = None;
+                    match self.secret(deployment) {
+                        Ok(secret) => match Client::connect_peer(endpoint, deployment, &secret) {
+                            Ok(mut client) => {
+                                let res = client.unexpose_as(exposure, self.reader);
+                                if res.is_ok()
+                                    || matches!(res, Err(::storage::Error::Server { .. }))
+                                {
+                                    host.connection = Some((deployment.to_owned(), client));
+                                }
+                                res
+                            }
+                            Err(error) => Err(error),
+                        },
+                        Err((_, message)) => Err(::storage::Error::Protocol(message)),
+                    }
+                }
             };
             if let Err(error) = ended {
-                tracing::warn!(%error, endpoint, "ending an exposure failed");
+                tracing::warn!(%error, endpoint, exposure, "ending an exposure failed");
                 if !matches!(error, ::storage::Error::Server { .. }) {
                     host.connection = None;
                 }
@@ -977,14 +1018,31 @@ impl Network {
         }
     }
 
-    /// End `leases`, the exposures of other hosts a task READ from. A host that cannot be reached
-    /// ended them already: its server ends a peer's exposures when the peer's connection closes.
+    /// End `leases`, the exposures of other hosts a task READ from. Reconnects once on a closed
+    /// peer connection so revoked fabric exposures on the lender receive explicit `Unexpose`
+    /// proof.
     pub(super) fn unexpose(&self, leases: Vec<Lease>) {
         for lease in leases {
-            let Some(slot) = self.existing_host(&lease.endpoint) else {
-                continue;
-            };
-            self.unexpose_lease(slot, &lease.endpoint, lease.exposure, lease.bytes);
+            if let Some(slot) = self.existing_host(&lease.endpoint) {
+                self.unexpose_lease(
+                    slot,
+                    &lease.endpoint,
+                    &lease.deployment,
+                    lease.exposure,
+                    lease.bytes,
+                );
+            } else if let Ok(secret) = self.secret(&lease.deployment)
+                && let Ok(mut client) =
+                    Client::connect_peer(&lease.endpoint, &lease.deployment, &secret)
+                && let Err(error) = client.unexpose_as(lease.exposure, self.reader)
+            {
+                tracing::warn!(
+                    %error,
+                    endpoint = lease.endpoint,
+                    exposure = lease.exposure,
+                    "ending an exposure after slot eviction failed"
+                );
+            }
         }
     }
 
@@ -1082,7 +1140,7 @@ impl Network {
         // exposure—in an RAII guard declared before `host`. Any error or unwind after `host.expose`
         // drops `host` first (releasing the peer slot lock) and then automatically sends
         // `Unexpose(exposure)` and unreserves `bytes`.
-        let mut guard = ExposureGuard::reserved(self, endpoint, slot, bytes);
+        let mut guard = ExposureGuard::reserved(self, endpoint, deployment, slot, bytes);
         let (exposure, resolved) = {
             let slot_ref = guard
                 .slot_clone()
@@ -1095,7 +1153,13 @@ impl Network {
                 "asking another host to expose ranges"
             );
             let (exposure, metadata, ranges) = host
-                .expose(endpoint, (deployment, &secret), ranges, transport)
+                .expose(
+                    endpoint,
+                    (deployment, &secret),
+                    ranges,
+                    transport,
+                    self.reader,
+                )
                 .map_err(|error| {
                     let failure = match &error {
                         ::storage::Error::Server { kind, .. } => {
@@ -1205,16 +1269,24 @@ impl Network {
 struct ExposureGuard<'a> {
     network: &'a Network,
     endpoint: &'a str,
+    deployment: &'a str,
     slot: Option<Arc<HostSlot>>,
     bytes: u64,
     exposure: Option<u64>,
 }
 
 impl<'a> ExposureGuard<'a> {
-    fn reserved(network: &'a Network, endpoint: &'a str, slot: Arc<HostSlot>, bytes: u64) -> Self {
+    fn reserved(
+        network: &'a Network,
+        endpoint: &'a str,
+        deployment: &'a str,
+        slot: Arc<HostSlot>,
+        bytes: u64,
+    ) -> Self {
         Self {
             network,
             endpoint,
+            deployment,
             slot: Some(slot),
             bytes,
             exposure: None,
@@ -1234,6 +1306,7 @@ impl<'a> ExposureGuard<'a> {
         let _ = self.exposure.take();
         Lease {
             endpoint: self.endpoint.to_owned(),
+            deployment: self.deployment.to_owned(),
             exposure,
             bytes: self.bytes,
         }
@@ -1247,7 +1320,7 @@ impl Drop for ExposureGuard<'_> {
         };
         if let Some(exposure) = self.exposure.take() {
             self.network
-                .unexpose_lease(slot, self.endpoint, exposure, self.bytes);
+                .unexpose_lease(slot, self.endpoint, self.deployment, exposure, self.bytes);
         } else {
             slot.unreserve(self.bytes);
             drop(slot);
@@ -1297,6 +1370,7 @@ impl Host {
         (deployment, secret): (&str, &PeerSecret),
         ranges: Vec<Extent>,
         transport: Transport,
+        reader: Option<PeerReader>,
     ) -> ::storage::Result<(u64, Vec<u8>, Vec<Registration>)> {
         // A server that ended or restarted since the last task closed the
         // connection: reading what it sent shows the end. A connection proves one deployment.
@@ -1312,7 +1386,7 @@ impl Host {
                 &mut self.connection.insert((deployment.to_owned(), client)).1
             }
         };
-        let responded = client.expose(deployment.to_owned(), ranges, transport);
+        let responded = client.expose_as(deployment.to_owned(), ranges, transport, reader);
         // The server's response, an exposure or a refusal, leaves the
         // connection usable; a failed connection is not used again.
         if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
@@ -1480,6 +1554,7 @@ mod tests {
     fn a_lost_task_keeps_its_exposures_and_any_other_end_gives_them_up() {
         let lease = |exposure| Lease {
             endpoint: "peer:1".into(),
+            deployment: "model".into(),
             exposure,
             bytes: 4096,
         };
@@ -1513,7 +1588,7 @@ mod tests {
     /// dialing the remote endpoint.
     #[test]
     fn a_cancelled_exposure_bails_before_contacting_the_peer() {
-        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None, None);
         let cancelled = AtomicBool::new(true);
         let result = network.expose(
             "127.0.0.1:1",
@@ -1530,7 +1605,12 @@ mod tests {
     /// cancellation, even while another task continues holding the peer slot.
     #[test]
     fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), None));
+        let network = Arc::new(Network::new(
+            Transports::Rdma,
+            "node".to_owned(),
+            None,
+            None,
+        ));
         network.admit("test".into(), PeerSecret([1; 32]));
         let slot = network.host("127.0.0.1:1");
         let _busy = slot.acquire(None).unwrap();
@@ -1570,7 +1650,12 @@ mod tests {
     #[test]
     fn exposures_wait_for_room_in_the_peer_staging() {
         const CAP: u64 = 128 << 20;
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), Some(CAP)));
+        let network = Arc::new(Network::new(
+            Transports::Rdma,
+            "node".to_owned(),
+            Some(CAP),
+            None,
+        ));
         let slot = network.host("127.0.0.1:1");
         let running = AtomicBool::new(false);
         // Unbounded (`None`) admits concurrent exposures directly.
@@ -1615,7 +1700,7 @@ mod tests {
         let endpoint = listener.local_addr().unwrap().to_string();
         drop(listener);
 
-        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None, None);
         network.admit("test".into(), PeerSecret([1; 32]));
         let cancelled = AtomicBool::new(false);
         let result = network.expose(
@@ -1635,7 +1720,7 @@ mod tests {
     /// Inserting beyond `max_hosts` evicts idle LRU entries while preserving active busy slots.
     #[test]
     fn hosts_table_evicts_lru_idle_entries_beyond_capacity_while_keeping_busy_slots() {
-        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), None, 2);
+        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), None, None, 2);
 
         let slot_a = network.host("host-a:1");
         drop(slot_a);
@@ -1676,7 +1761,7 @@ mod tests {
     /// disconnected slot resets the cache.
     #[test]
     fn failed_fabric_import_is_cached_per_peer_until_pruned() {
-        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None, None);
         assert!(network.fabric_reachable("peer-a:41001"));
         assert!(network.fabric_reachable("peer-b:41001"));
 
@@ -1694,7 +1779,12 @@ mod tests {
     #[test]
     fn host_slot_reserve_admits_waiters_in_strict_fifo_order_without_starvation() {
         const CAP: u64 = 128 << 20;
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), Some(CAP)));
+        let network = Arc::new(Network::new(
+            Transports::Rdma,
+            "node".to_owned(),
+            Some(CAP),
+            None,
+        ));
         let slot = network.host("127.0.0.1:41007");
         let hold_bytes = CAP - 1;
         let running = AtomicBool::new(false);
@@ -1749,7 +1839,12 @@ mod tests {
     /// releasing remote staging is never blocked behind new incoming exposures.
     #[test]
     fn host_slot_acquire_prioritizes_unexpose_over_queued_expose() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), None));
+        let network = Arc::new(Network::new(
+            Transports::Rdma,
+            "node".to_owned(),
+            None,
+            None,
+        ));
         let slot = network.host("127.0.0.1:41008");
         let initial = slot.acquire(None).unwrap();
 
@@ -1896,7 +1991,7 @@ mod tests {
                     }
                     ClientMessage::Request {
                         id,
-                        request: Request::Unexpose { exposure },
+                        request: Request::Unexpose { exposure, .. },
                     } => {
                         unexposed.push(exposure);
                         conn.send(&ServerMessage::Response {
@@ -1933,7 +2028,7 @@ mod tests {
             }],
         );
 
-        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20));
+        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20), None);
         network.admit("dep".into(), PeerSecret([2; 32]));
         let cancelled = AtomicBool::new(false);
         let result = network.expose(
@@ -1973,7 +2068,7 @@ mod tests {
         let metadata = b"cached-nixl-meta".to_vec();
         let (endpoint, peer) = spawn_fake_peer(EXPOSURE, metadata.clone(), Vec::new());
 
-        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20));
+        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20), None);
         network.admit("dep".into(), PeerSecret([3; 32]));
         {
             let slot = network.host(&endpoint);

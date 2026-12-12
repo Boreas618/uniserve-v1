@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ::storage::Claimant;
-use ::storage::protocol::{Key, Location, Mode, Role, StorageTag};
+use ::storage::protocol::{Key, Location, Mode, PeerSecret, Role, StorageTag};
 use ::storage::runtime::{
     Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request, RequestId,
 };
@@ -1003,6 +1003,68 @@ fn lender_switchover_preserves_peer_follow_borrows_release_safety() {
         (RequestId(0), Completion::Returned { owner: OwnerId(1) })
     );
 
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A delayed pages request can outlive the storage process that confirmed its cancellation.
+#[test]
+fn a_stop_confirmation_fences_an_unacknowledged_submission_across_switchover() {
+    use ::storage::client::Wait;
+    use ::storage::protocol::{ErrorKind, RemoteTaskKind};
+
+    let secret = PeerSecret([0x35; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let mut server = server_on(listener);
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = tcp.local_addr().unwrap().to_string();
+    server.listen_tcp(tcp).unwrap();
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server, Arc::clone(&control), lock);
+    let head = Role::Head {
+        deployment: "model".into(),
+        epoch: 0,
+        generation: 0,
+        claim: None,
+    };
+    let mut daemon = ::storage::Client::connect(&path, head.clone()).unwrap();
+    daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    daemon.admit_peers(secret).unwrap();
+    let mut delayed = ::storage::Client::connect_remote(&address, head.clone(), &secret).unwrap();
+    let mut probe = ::storage::Client::connect_remote(&address, head, &secret).unwrap();
+    let token = [0x2a; 16];
+    assert!(matches!(
+        probe
+            .confirm_stopped(RemoteTaskKind::Pages, None, Some(token), None, None)
+            .unwrap(),
+        Wait::Done(true)
+    ));
+
+    let (thread, control, _) = handed(thread, &control);
+    // Only the cancelled frame is rejected at admission. An unrelated frame reaches
+    // the connector check, which reports the absence of a connector on this server.
+    for (submission, expected) in [
+        (token, ErrorKind::Invalid),
+        ([0x17; 16], ErrorKind::Unavailable),
+    ] {
+        let error = delayed
+            .pages_with_token(
+                "host".into(),
+                0,
+                vec![(Key([1; 32]), 0)],
+                false,
+                Some(submission),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ::storage::Error::Server { kind, .. } if kind == expected),
+            "{error}"
+        );
+    }
     control.stop();
     assert!(!thread.join().unwrap().0);
 }

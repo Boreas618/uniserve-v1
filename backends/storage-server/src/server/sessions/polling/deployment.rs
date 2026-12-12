@@ -57,13 +57,6 @@ pub(in crate::server::sessions) enum Notice {
         number: u64,
         ok: bool,
     },
-    /// `parts` of the pool task `number` that run on another host were lost: their helper's
-    /// connection to that host failed while they may still copy there, so their end is never
-    /// heard here.
-    PartsLost {
-        number: u64,
-        parts: usize,
-    },
     PagesMoved {
         number: u64,
         parts: Vec<(Vec<usize>, Vec<bool>)>,

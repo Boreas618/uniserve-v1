@@ -37,11 +37,22 @@ use super::arena;
 use super::hosts::{self, Here};
 use super::placement::Rank;
 use super::polling::{Notice, Notifier};
-use super::{Calibration, Dispatch, OwnedCalibration, PoolTask, Running, Session, Sessions};
+use super::{CopyCosts, Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
 use crate::Secrets;
 use crate::buffer_pool::{ImportWork, NamedPage};
 use crate::server::{Handling, invalid, resource};
+
+/// Why the main loop tells a `lend-borrow` helper thread to return its remote lend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server::sessions) enum BorrowRelease {
+    /// Every part of the active import finished normally; return the lend and deliver
+    /// `Notice::Returned` so the task completes.
+    Complete,
+    /// Every lost remote part of a quarantined import proved stopped via `ConfirmStopped`;
+    /// return the lend cleanly and exit the helper thread without emitting `Notice::Returned`.
+    Reclaimed,
+}
 
 /// Receiver-side state for one active cross-host streaming follow (`Request::Import { follow: true }`),
 /// opened ONCE by [`Sessions::start_follow_remote`] via `Request::Follow` and held until
@@ -102,7 +113,7 @@ pub(super) struct PlanRegion {
 pub(super) struct PlanInput {
     regions: Vec<PlanRegion>,
     transport: TransportCode,
-    calibration: OwnedCalibration,
+    calibration: CopyCosts,
 }
 
 /// Main-loop metadata for an import that is either waiting for peer calibration measurement or
@@ -129,7 +140,7 @@ impl PendingImportPlan {
 struct WaitingCalibration {
     regions: Vec<PlanRegion>,
     transport: TransportCode,
-    local_calibration: OwnedCalibration,
+    local_calibration: CopyCosts,
     remote_endpoints: BTreeSet<String>,
     remaining_endpoints: BTreeSet<String>,
     error: Option<String>,
@@ -264,10 +275,10 @@ impl Sessions {
         session: Session,
         task: PoolTask,
         work: ImportWork,
-        calibration: Calibration<'_>,
+        calibration: &CopyCosts,
     ) -> Option<Dispatch> {
-        let number = self.next;
-        self.next += 1;
+        let number = self.persistent.next_task;
+        self.persistent.next_task += 1;
         let mut running = Running::new(session.clone(), task, Vec::new());
         running.import = Some(ImportClock::new());
         let lender = work.lender.clone();
@@ -277,7 +288,7 @@ impl Sessions {
         if lender.endpoint.is_none() && work.lent {
             running.lend = Some((lender.session, lender.owner));
         }
-        self.running.insert(number, running);
+        self.in_flight.running.insert(number, running);
 
         match &lender.endpoint {
             None => match self.import_local(&session, number, &work, calibration) {
@@ -361,7 +372,7 @@ impl Sessions {
         number: u64,
         endpoint: &str,
         work: &ImportWork,
-        calibration: Calibration<'_>,
+        calibration: &CopyCosts,
     ) -> Option<Dispatch> {
         if work.pages.is_empty() {
             self.end_pool_task(number, true);
@@ -370,6 +381,7 @@ impl Sessions {
         let key = (session.0.clone(), task);
         let prepared: std::result::Result<(Sources, Vec<ImportPage>), String> = (|| {
             let state = self
+                .in_flight
                 .remote_follows
                 .get(&key)
                 .ok_or_else(|| "the cross-host follow stream is no longer active".to_owned())?;
@@ -429,7 +441,7 @@ impl Sessions {
         session: &Session,
         number: u64,
         work: &ImportWork,
-        calibration: Calibration<'_>,
+        calibration: &CopyCosts,
     ) -> std::result::Result<(), LocalImportError> {
         if work.pages.is_empty() {
             self.end_pool_task(number, true);
@@ -479,6 +491,7 @@ impl Sessions {
             None
         } else {
             let dst_head = self
+                .in_flight
                 .running
                 .get(&number)
                 .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
@@ -486,6 +499,7 @@ impl Sessions {
             dst_head.zip(lender_head)
         };
         let task = self
+            .in_flight
             .running
             .get(&number)
             .map(|running| running.task)
@@ -542,7 +556,7 @@ impl Sessions {
             released,
         )
         .map_err(|error| format!("the borrow of a handoff's lend cannot start: {error}"))?;
-        if let Some(running) = self.running.get_mut(&number) {
+        if let Some(running) = self.in_flight.running.get_mut(&number) {
             running.release = Some(release);
         }
         Ok(())
@@ -557,9 +571,9 @@ impl Sessions {
         endpoint: &str,
         work: &ImportWork,
         lent: std::result::Result<Lent, String>,
-        calibration: Calibration<'_>,
+        calibration: &CopyCosts,
     ) -> Option<Dispatch> {
-        let running = self.running.get_mut(&number)?;
+        let running = self.in_flight.running.get_mut(&number)?;
         let session = running.session.clone();
         let task = running.task;
         if let Some(clock) = running.import.as_mut() {
@@ -692,14 +706,14 @@ impl Sessions {
         number: u64,
         mut plan: PendingImportPlan,
         regions: Vec<PlanRegion>,
-        calibration: Calibration<'_>,
+        calibration: &CopyCosts,
     ) {
         let remote_endpoints: BTreeSet<String> = regions
             .iter()
             .flat_map(|region| region.to_ranks.values())
             .filter_map(|rank| rank.endpoint.clone())
             .collect();
-        let local_calibration = OwnedCalibration::from_local(calibration);
+        let local_calibration = calibration.clone();
         let mut merged = local_calibration.clone();
         for endpoint in &remote_endpoints {
             if let Some(peer) = self.peer_calibrations.get(endpoint) {
@@ -710,7 +724,7 @@ impl Sessions {
         let transport = plan.work.transport;
         if unmeasured.is_empty() {
             plan.waiting = None;
-            self.pending_plans.insert(number, plan);
+            self.in_flight.pending_plans.insert(number, plan);
             let input = PlanInput {
                 regions,
                 transport,
@@ -730,9 +744,9 @@ impl Sessions {
             remaining_endpoints: unmeasured.clone(),
             error: None,
         });
-        self.pending_plans.insert(number, plan);
+        self.in_flight.pending_plans.insert(number, plan);
         for endpoint in unmeasured {
-            if self.measuring_peers.insert(endpoint.clone())
+            if self.in_flight.measuring_peers.insert(endpoint.clone())
                 && let Err(error) = measure_peer_at(
                     (self.thread.notifier(), self.secrets.clone()),
                     deployment.clone(),
@@ -755,7 +769,7 @@ impl Sessions {
         endpoint: String,
         result: std::result::Result<Bandwidths, String>,
     ) {
-        self.measuring_peers.remove(&endpoint);
+        self.in_flight.measuring_peers.remove(&endpoint);
         let err_msg = match result {
             Ok(peer) => {
                 if !peer.links.is_empty() || !peer.reads.is_empty() {
@@ -766,7 +780,7 @@ impl Sessions {
             Err(error) => Some(error),
         };
         let mut ready = Vec::new();
-        for (&number, plan) in &mut self.pending_plans {
+        for (&number, plan) in &mut self.in_flight.pending_plans {
             let Some(waiting) = plan.waiting.as_mut() else {
                 continue;
             };
@@ -782,23 +796,23 @@ impl Sessions {
             }
         }
         for number in ready {
-            let Some(running) = self.running.get(&number) else {
-                self.pending_plans.remove(&number);
+            let Some(running) = self.in_flight.running.get(&number) else {
+                self.in_flight.pending_plans.remove(&number);
                 continue;
             };
             if running.stopped {
-                self.pending_plans.remove(&number);
+                self.in_flight.pending_plans.remove(&number);
                 self.end_pool_task(number, false);
                 continue;
             }
-            let Some(plan) = self.pending_plans.get_mut(&number) else {
+            let Some(plan) = self.in_flight.pending_plans.get_mut(&number) else {
                 continue;
             };
             let Some(mut waiting) = plan.waiting.take() else {
                 continue;
             };
             if let Some(reason) = waiting.error {
-                let Some(plan) = self.pending_plans.remove(&number) else {
+                let Some(plan) = self.in_flight.pending_plans.remove(&number) else {
                     continue;
                 };
                 refused(&plan.session, plan.task, &plan.work, &reason);
@@ -828,8 +842,8 @@ impl Sessions {
         elapsed: Duration,
         result: std::result::Result<(Tasks, Cost), String>,
     ) -> Option<Dispatch> {
-        let plan = self.pending_plans.remove(&number)?;
-        let running = self.running.get_mut(&number)?;
+        let plan = self.in_flight.pending_plans.remove(&number)?;
+        let running = self.in_flight.running.get_mut(&number)?;
         if running.stopped {
             self.end_pool_task(number, false);
             return None;
@@ -894,7 +908,8 @@ impl Sessions {
                 layout: rank.layout.clone(),
             })
             .collect();
-        self.peer_follow_borrows
+        self.persistent
+            .peer_follow_borrows
             .insert((id, deployment.to_owned(), session, owner));
         Ok(Handling::Response(
             storage::protocol::Response::Following {
@@ -936,7 +951,7 @@ impl Sessions {
         });
         match started {
             Ok(stop) => {
-                self.remote_follows.insert(
+                self.in_flight.remote_follows.insert(
                     (deployment, task),
                     RemoteFollowState {
                         endpoint,
@@ -970,7 +985,7 @@ impl Sessions {
         lent: std::result::Result<Lent, String>,
     ) {
         let key = (deployment.clone(), task);
-        let Some(state) = self.remote_follows.get_mut(&key) else {
+        let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
             return;
         };
         let lent = match lent {
@@ -1026,7 +1041,7 @@ impl Sessions {
         pages: Vec<(u8, u32, Vec<NamedPage>)>,
     ) {
         let key = (deployment.clone(), task);
-        let Some(state) = self.remote_follows.get_mut(&key) else {
+        let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
             return;
         };
         let mut positions = Vec::with_capacity(pages.len());
@@ -1050,15 +1065,16 @@ impl Sessions {
     /// is still in flight (deferring release until `end_pool_parts` if a batch is running).
     pub(super) fn stop_follow_remote(&mut self, deployment: String, task: PoolTask) {
         let in_flight = self
+            .in_flight
             .running
             .values()
             .any(|running| running.session.0 == deployment && running.task == task);
         let key = (deployment, task);
         if in_flight {
-            if let Some(state) = self.remote_follows.get_mut(&key) {
+            if let Some(state) = self.in_flight.remote_follows.get_mut(&key) {
                 state.stop_requested = true;
             }
-        } else if let Some(state) = self.remote_follows.remove(&key) {
+        } else if let Some(state) = self.in_flight.remote_follows.remove(&key) {
             state.stop();
         }
     }
@@ -1125,9 +1141,10 @@ impl Sessions {
         (session, owner): (u32, u64),
     ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
-        let is_follow = self
-            .peer_follow_borrows
-            .remove(&(id, named.clone(), session, owner));
+        let is_follow =
+            self.persistent
+                .peer_follow_borrows
+                .remove(&(id, named.clone(), session, owner));
         self.thread.send(move |pools| {
             pools.release_borrows(&named, id, (session, OwnerId(owner)));
             if !is_follow {
@@ -1148,7 +1165,7 @@ pub(super) fn compute_import_tasks(
     templates: &mut arena::TemplateCache,
 ) -> std::result::Result<(Tasks, Cost), String> {
     let transport = storage::runtime::transport_from_code(input.transport);
-    let calibration = input.calibration.as_borrowed();
+    let calibration = &input.calibration;
     let mut placed = Vec::new();
     let mut cost = Cost::default();
     for region in &input.regions {
@@ -1233,7 +1250,7 @@ pub(super) fn compute_import_tasks(
 /// lacking a measured link or cross-host READ rate in `calibration`.
 fn unmeasured_remote_endpoints(
     regions: &[PlanRegion],
-    calibration: &OwnedCalibration,
+    calibration: &CopyCosts,
 ) -> BTreeSet<String> {
     let mut unmeasured = BTreeSet::new();
     for region in regions {
@@ -1379,7 +1396,7 @@ fn borrow_at(
     number: u64,
     (endpoint, deployment): (String, String),
     work: ImportWork,
-    release: mpsc::Receiver<()>,
+    release: mpsc::Receiver<BorrowRelease>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("lend-borrow".into())
@@ -1412,13 +1429,14 @@ fn borrow_at(
                 lent,
             });
 
-            // The task's end, once its parts all ended, sends the word; the lend ends then. A
-            // task quarantined, or gone, drops the sender, and a borrow it held for good is
-            // returned by this process's end alone. The lender's acknowledgment of the return
-            // shows that the borrow stood all along, so what the import read was lent.
-            if release.recv().is_err() {
-                return;
-            }
+            // Wait for either normal task completion (`BorrowRelease::Complete`) or explicit peer
+            // stop proof on a quarantined task (`BorrowRelease::Reclaimed`). Dropping the sender
+            // without sending (process exit / switchover retirement) exits the thread and closes
+            // the TCP socket so the lender revokes safely.
+            let reason = match release.recv() {
+                Ok(reason) => reason,
+                Err(_) => return,
+            };
             let returned = match client {
                 Some(mut client) => match client.give_back(deployment, session, owner) {
                     Ok(()) => true,
@@ -1429,7 +1447,9 @@ fn borrow_at(
                 },
                 None => false,
             };
-            notifier.send(Notice::Returned { number, returned });
+            if reason == BorrowRelease::Complete {
+                notifier.send(Notice::Returned { number, returned });
+            }
         })?;
     Ok(())
 }
@@ -1574,12 +1594,28 @@ fn follow_at(
             }
 
             // If the lender finished committing while the final batch may still be reading over
-            // RDMA, keep the borrow open until `StopFollowRemote` signals `stop`.
+            // RDMA, keep the borrow open until `StopFollowRemote` (or quarantine stop proof)
+            // explicitly writes to `stop`. Dropping `Stop` without writing (e.g. predecessor
+            // switchover retirement while quarantined) delivers EOF (`read == 0`), so this thread
+            // closes its TCP socket WITHOUT sending `Request::Return`, preserving lender-side
+            // A5/R9 revocation safety.
             if lender_ended && !connection_broken {
                 let mut fds = [::service::readable_fd(stop.as_raw_fd())];
                 let _ = ::service::wait_ready(&mut fds, None);
             }
-            if !connection_broken && let Err(error) = client.give_back(deployment, session, owner) {
+            let explicit_stop = if connection_broken {
+                false
+            } else {
+                let mut byte = [0_u8; 1];
+                loop {
+                    match rustix::io::read(&stop, &mut byte) {
+                        Ok(n) => break n > 0,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break false,
+                    }
+                }
+            };
+            if explicit_stop && let Err(error) = client.give_back(deployment, session, owner) {
                 tracing::warn!(endpoint, %error, "returning a cross-host follow borrow failed");
             }
         })?;
@@ -1793,9 +1829,9 @@ mod tests {
             }],
             ..Bandwidths::default()
         };
-        let local_cal = Calibration {
-            bandwidths: &local_bandwidths,
-            task_ns: 0,
+        let local_cal = &CopyCosts {
+            bandwidths: local_bandwidths,
+            task_ns: None,
         };
 
         let dummy_work = ImportWork {
@@ -1815,6 +1851,7 @@ mod tests {
         let task = ((2, 0), RequestId(1));
         let number = 10;
         sessions
+            .in_flight
             .running
             .insert(number, Running::new(session.clone(), task, Vec::new()));
 
@@ -1833,9 +1870,10 @@ mod tests {
             vec![make_region(&peer_endpoint)],
             local_cal,
         );
-        assert!(sessions.measuring_peers.contains(&peer_endpoint));
+        assert!(sessions.in_flight.measuring_peers.contains(&peer_endpoint));
         assert!(
             sessions
+                .in_flight
                 .pending_plans
                 .get(&number)
                 .unwrap()
@@ -1913,7 +1951,7 @@ mod tests {
 
         let number_fail = 11;
         let task_fail = ((2, 0), RequestId(2));
-        sessions.running.insert(
+        sessions.in_flight.running.insert(
             number_fail,
             Running::new(session.clone(), task_fail, Vec::new()),
         );
@@ -1940,7 +1978,7 @@ mod tests {
             }
         }
         assert!(sessions.peer_weights_idle());
-        assert!(!sessions.running.contains_key(&number_fail));
+        assert!(!sessions.in_flight.running.contains_key(&number_fail));
         assert!(!sessions.peer_calibrations.contains_key(&uncal_endpoint));
 
         drop(uncal_head);

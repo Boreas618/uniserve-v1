@@ -308,9 +308,9 @@ impl Server {
         let mut host = BTreeMap::<Retainer, u64>::new();
         let mut counted = BTreeSet::<(StorageId, Retainer)>::new();
         let mut tensors = Vec::new();
-        for ((key, location), tensor) in self.store.ledger.list_tensors() {
+        for ((key, location), tensor) in self.store.ledger().list_tensors() {
             let (Some(storage), Some(location)) = (
-                self.store.ledger.storage(tensor.storage),
+                self.store.ledger().storage(tensor.storage),
                 self.store.names.location(*location),
             ) else {
                 continue;
@@ -393,7 +393,7 @@ impl Server {
             // hello on, and records a claim's head only while it is connected.
             deployments: self
                 .store
-                .ledger
+                .ledger()
                 .list_deployments()
                 .filter(|(_, entry)| entry.claim > 0)
                 .map(|(deployment, entry)| {
