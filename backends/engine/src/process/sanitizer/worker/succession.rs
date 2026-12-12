@@ -441,6 +441,8 @@ impl Session {
                                         scored: step.scored,
                                         futures: step.futures.clone(),
                                         lengths: step.lengths.clone(),
+                                        places: step.places.clone(),
+                                        inputs: step.inputs.clone(),
                                     })
                                     .collect(),
                             };
