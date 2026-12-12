@@ -481,41 +481,10 @@ fn reclaim_gpu_inner(
     if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
         return Ok(());
     }
-    let mut touches_gpu = false;
-    let mut saw_kv_region = false;
-    let mut matching_regions = Vec::new();
-    {
-        let (open, opened) = epoch::session(head)?;
-        for index in epoch::kv_regions(&open) {
-            let (Some(stated), Some(&(number, _))) =
-                (open.regions.get(index), opened.regions.get(index))
-            else {
-                continue;
-            };
-            saw_kv_region = true;
-            let groups = epoch::groups_of(&open, index);
-            let rooms = binding.device_rooms(&groups, number)?;
-            let unit_bytes = if rooms.is_empty() {
-                touches_gpu = true;
-                stated.part_bytes
-            } else {
-                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
-                    continue;
-                };
-                touches_gpu = true;
-                ub
-            };
-            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
-            matching_regions.push((index, number, groups, unit_bytes, touched_gpus));
-        }
-    }
-    if !saw_kv_region {
-        touches_gpu = binding.serves_gpu_or_rankless(gpu);
-    }
-    if !touches_gpu {
+    let Some(matching_regions) = matching_regions(head, binding, gpu)? else {
         lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
         return Ok(());
-    }
+    };
 
     let active_group = if coalesce_shared_regions && !matching_regions.is_empty() {
         let region_numbers: Vec<u8> = matching_regions
@@ -553,6 +522,7 @@ fn reclaim_gpu_inner(
         binding,
         (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
+        false,
         matching_regions,
     );
     finish_pass(
@@ -562,6 +532,90 @@ fn reclaim_gpu_inner(
         (gpu, bytes, start_lift_epoch, active_group),
         outcome,
     )
+}
+
+/// Gives back this epoch's own KV cache tail on `gpu` for `bytes` its own kernel generation is
+/// about to map there (`operations::make_own_room`), as the first stage of a reclaim pass does
+/// for a Storage Server demand: parked storage first, then the tails past every running
+/// request's pages, whose cached blocks no request holds are stored to the host first (the host
+/// tier, or a switch-time host region the epoch attaches) and released with the tail. No
+/// running request gives way: its pages stay with it, so what running requests hold is not
+/// given back, and a pass that frees nothing more ends [`Reclaimed::Exhausted`]. Nothing is
+/// reported to the Storage Server, which asked for nothing; the epoch's regions grow back
+/// once the update ends.
+///
+/// # Errors
+///
+/// A host that cannot keep the unheld blocks of the smallest releasable tail, with the
+/// additional host bytes it needs, or a failed release.
+pub(crate) fn reclaim_own(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
+    gpu: [u8; 16],
+    bytes: u64,
+) -> Result<Reclaimed> {
+    let _worker_guard = lock(switch_host).enter_worker();
+    let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
+    let reclaimed = (|| {
+        let Some(regions) = matching_regions(head, binding, gpu)? else {
+            return Ok(Reclaimed::Exhausted);
+        };
+        let outcome = reclaim_claimed_regions(
+            schedulers,
+            head,
+            binding,
+            (switch_host, config),
+            (gpu, bytes, start_lift_epoch, None),
+            true,
+            regions,
+        )?;
+        Ok(outcome.map_or(Reclaimed::Freed { bytes: 0 }, |(reclaimed, _)| reclaimed))
+    })();
+    lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
+    reclaimed
+}
+
+/// The KV regions of this epoch's session that place pages on `gpu`, with their numbers, groups,
+/// unit bytes on `gpu` and the GPUs they touch; `None` when the epoch serves nothing on `gpu`.
+fn matching_regions(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+) -> Result<Option<Vec<MatchingRegion>>> {
+    let mut touches_gpu = false;
+    let mut saw_kv_region = false;
+    let mut matching_regions = Vec::new();
+    {
+        let (open, opened) = epoch::session(head)?;
+        for index in epoch::kv_regions(&open) {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
+                continue;
+            };
+            saw_kv_region = true;
+            let groups = epoch::groups_of(&open, index);
+            let rooms = binding.device_rooms(&groups, number)?;
+            let unit_bytes = if rooms.is_empty() {
+                touches_gpu = true;
+                stated.part_bytes
+            } else {
+                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
+                    continue;
+                };
+                touches_gpu = true;
+                ub
+            };
+            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
+            matching_regions.push((index, number, groups, unit_bytes, touched_gpus));
+        }
+    }
+    if !saw_kv_region {
+        touches_gpu = binding.serves_gpu_or_rankless(gpu);
+    }
+    Ok(touches_gpu.then_some(matching_regions))
 }
 
 /// Releases region ownership before reporting to storage. The server can issue another
@@ -671,6 +725,7 @@ fn reclaim_claimed_regions(
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
+    own: bool,
     matching_regions: Vec<MatchingRegion>,
 ) -> Result<Option<ReclaimOutcome>> {
     let is_cancelled = || {
@@ -1409,8 +1464,9 @@ fn reclaim_claimed_regions(
 
     // Stage 2 only needs the tails that cover the remaining deficit. A
     // pinned request may generate indefinitely, so preserve it on the host
-    // before giving up the pages that block this switch.
-    if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
+    // before giving up the pages that block this switch. The epoch's own
+    // generation (`own`) never makes its running requests give way.
+    if !own && !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
         /// A yielding bound under way: its candidate, the first segment and units it keeps, the
         /// peer of a dual region, its reply, the reservations its stores take, which end once the
         /// bound replied or was lifted, and the published blocks past it whose holders give way.
@@ -1732,8 +1788,9 @@ fn reclaim_claimed_regions(
         return Ok(None);
     }
     // A pass that freed nothing ends exhausted only when nothing is merely held: no running
-    // request pins an unshared tail, and no tail was left because its peer subregion maps it.
-    let held_now = (held_by_running && any_unshared) || tally.borrowed;
+    // request pins an unshared tail (for the epoch's own generation, whose requests keep their
+    // pages, none does), and no tail was left because its peer subregion maps it.
+    let held_now = (held_by_running && any_unshared && !own) || tally.borrowed;
     if freed_bytes == 0
         && let Some(missing) = tally.host_shortfall
     {

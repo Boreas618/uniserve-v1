@@ -800,7 +800,7 @@ fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() 
         &node.binding,
         None,
         Some(&markers),
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
 
@@ -852,7 +852,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         &node.binding,
         None,
         Some(&markers),
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
     assert!(!reshaped);
@@ -890,7 +890,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         &node.binding,
         None,
         None,
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
     assert!(reshaped);
@@ -1137,7 +1137,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
                 &peer_binding,
                 Some(&peer_modules),
                 Some(&peer_markers),
-                &unused_boundary,
+                (&unused_boundary, &|_| Ok(())),
             )
         });
 
@@ -1172,7 +1172,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
             &leader_binding,
             None,
             Some(&leader_markers),
-            &boundary,
+            (&boundary, &|_| Ok(())),
         )
         .unwrap();
         peer_task.join().unwrap().unwrap();

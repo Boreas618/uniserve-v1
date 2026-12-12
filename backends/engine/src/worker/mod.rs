@@ -255,6 +255,11 @@ pub(super) const COUNT_PERIOD: std::time::Duration = std::time::Duration::from_s
 /// bytes of the input values of one replay of the shape, and the bytes of the planning region
 /// its captured buckets plan in ([`Measured`]). A runner whose
 /// computation no option shapes takes the generation in its graphs.
+///
+/// A worker prepares its shapes at a batch boundary of its scheduler, where it serves nothing
+/// and gives no memory back. Whatever a shape maps there that counts in the device's quota is
+/// therefore booked before, while the worker serves, and handed over here: the regions as
+/// leases, the step pages as reservations.
 pub(crate) struct Reshape {
     pub(crate) options: GraphOptions,
     /// The model the generation loaded for its shapes: the serving checkpoint with its drafter
@@ -265,6 +270,11 @@ pub(crate) struct Reshape {
     /// of a replay's host values, of its planning region and of its native calls' device state
     /// (`crate::runner::PrepareSpec::Shape`).
     pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64, u64)>,
+    /// For each runner, the storage booked on the worker's device for the step pages its shape
+    /// holds of its own (`Measured::pages`), which the runner's preparation takes and maps;
+    /// `None` for a shape that holds none, and once taken. A reservation no preparation took
+    /// is given back when the reshape drops.
+    pub(crate) pages: Vec<Mutex<Option<platform::private::PrivateReservation>>>,
     /// Precomputed bucket profiles from [`Worker::measure`] per runner, adopted onto each
     /// reshaped runner's graphs so capture avoids redundant meta-forward examinations.
     pub(crate) profiles: Vec<Option<crate::runner::graphs::Profiles>>,
@@ -365,6 +375,7 @@ fn measured(measure: Option<(crate::runner::Measure, Held)>) -> Result<Option<Me
         region: held.region,
         region_base: held.region_base,
         held_state: held.state,
+        pages: measure.pages,
     }))
 }
 
@@ -468,6 +479,10 @@ pub(crate) struct Measured {
     /// The base device address of the runner's region now, identifying its entry in the rank's
     /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
     pub(crate) region_base: u64,
+    /// The bytes of the step pages the shape holds of its own (`Measure::pages`), which its
+    /// preparation maps on the worker's device; zero for a shape that steps through the pages
+    /// the runner's arena laid out.
+    pub(crate) pages: u64,
 }
 
 impl Measured {

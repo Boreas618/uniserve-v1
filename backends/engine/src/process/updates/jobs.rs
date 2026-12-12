@@ -138,6 +138,22 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
+    // Gives back the epoch's own KV cache tail that no request holds until each device has
+    // room for what the generation maps there (`generation::kernels`), on the operations
+    // thread, where the epoch's segments change, while the schedulers serve.
+    let room_control = control.clone();
+    let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
+        if alone {
+            return Ok(());
+        }
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        if !room_control.post(move |proc| proc.own_room(devices, reply)) {
+            bail!("the control thread ended before making room for the generation");
+        }
+        replied.recv().map_err(|_| {
+            anyhow::anyhow!("the engine ended before making room for the generation")
+        })?
+    };
     let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
         if alone {
             return service::logging::timed("load", job);
@@ -225,7 +241,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         &binding,
         peer_modules.as_ref(),
         markers.as_deref(),
-        &boundary,
+        (&boundary, &room),
     )
     .and_then(|(sources, reshaped)| {
         // The generation's graph options with the bounds they hold the engine to, and how its

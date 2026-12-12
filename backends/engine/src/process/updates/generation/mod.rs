@@ -70,9 +70,17 @@ use crate::runner::model::Model;
 use crate::runner::{GraphOptions, RunnerId};
 use crate::worker::{Change, Measured, Profiled, Replacement, Reshape, Worker};
 use ops::LaunchRecord;
+use platform::private::{NvmlPresence, PrivateReservation};
 
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
+
+/// Runs a job inside one batch boundary of every scheduler, with no batch in flight.
+pub(crate) type Boundary<'a> = &'a dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>;
+
+/// Gives back the epoch's own KV cache tail until each device (by GPU UUID) has room in its
+/// quota for the bytes there (`EpochLoop::own_room`), or refuses with the exact shortfall.
+pub(crate) type OwnRoom<'a> = &'a dyn Fn(BTreeMap<[u8; 16], u64>) -> Result<()>;
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
 /// ([`Worker::measure`]); empty for a generation of the serving options.
@@ -280,7 +288,9 @@ fn run_local_prepare(
 ///   every worker prepares its runners' shapes, whose every bucket is captured
 ///   ([`Worker::prepare`]). A shape whose region's peak the runner's region does not hold
 ///   computes in a region of its own, which `binding` maps for the generation once the room is
-///   made.
+///   made. Before anything of the shapes is mapped, `room` gives back the epoch's own KV cache
+///   tail that no request holds until each device has room for what the generation maps there
+///   ([`regions`]), on the operations thread while the schedulers serve.
 ///
 /// # Errors
 ///
@@ -294,7 +304,7 @@ pub(crate) fn kernels(
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
     markers: Option<&crate::profiling::markers::Markers>,
-    boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
+    (boundary, room): (Boundary<'_>, OwnRoom<'_>),
 ) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
     let staged = stage_kernels(workers, (generation, options), binding, markers);
@@ -452,7 +462,14 @@ pub(crate) fn kernels(
                     .load_models(workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
                 let shapes = size(workers, &options.runners, (&models, &nexts))?;
-                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                let reshapes = regions(
+                    workers,
+                    binding,
+                    generation,
+                    options,
+                    (&shapes, models),
+                    room,
+                )?;
                 Ok(reshapes
                     .into_iter()
                     .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
@@ -480,7 +497,14 @@ pub(crate) fn kernels(
                     .load_models(workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
                 let shapes = size(workers, &options.runners, (&models, &nexts))?;
-                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                let reshapes = regions(
+                    workers,
+                    binding,
+                    generation,
+                    options,
+                    (&shapes, models),
+                    room,
+                )?;
                 let changes = reshapes
                     .into_iter()
                     .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
@@ -1221,18 +1245,40 @@ fn shaped_keys(
 /// device state. A shape whose peak its runner's region holds, and whose call state the block
 /// at that region's start holds, computes there; any other in a region of its own, which
 /// `binding` maps on the runner's device for `generation` until the generation commits, which
-/// replaces the runner's region with it, or is given back.
+/// replaces the runner's region with it, or is given back. A shape that steps through more step
+/// pages than its runner's arena laid out holds pages of its own, whose storage is booked on
+/// the runner's device here ([`book_pages`]) and mapped by the worker's preparation.
+///
+/// Each region and booking is one exact raise of its device's quota, made before the schedulers
+/// are held for the workers' preparation. The serving epoch's KV cache fills that quota, and no
+/// other epoch of the deployment holds room for what the epoch's own generation takes, so `room`
+/// first gives back the epoch's own KV cache tail that no request holds until each device has
+/// room for the bytes the generation maps there ([`own_bytes`]); when running requests hold the
+/// tail those bytes need, it refuses with the exact shortfall and nothing is raised. The tail
+/// given back returns to the KV cache when the update ends (`EpochLoop::grow_after_update`).
 ///
 /// # Errors
 ///
-/// A region the device or its quota cannot map: the regions mapped before it are given back.
+/// `room`'s refusal, or a region or step pages the device or its quota cannot hold: the regions
+/// mapped and the storage booked before it are given back.
 fn regions(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
     options: &Options,
     (shapes, models): (&Shapes, Vec<Option<crate::runner::model::Model>>),
+    room: OwnRoom<'_>,
 ) -> Result<Vec<Option<Arc<Reshape>>>> {
+    let needed = own_bytes(workers, shapes)?;
+    if needed.values().any(|&bytes| bytes > 0) {
+        tracing::info!(
+            generation,
+            ?needed,
+            "making room in the epoch's own KV cache for what the generation maps"
+        );
+        room(needed).context("making room in the epoch's KV cache for the generation's shapes")?;
+    }
+
     let same_mods = same_modules(&options.stated, &options.serving).unwrap_or(false);
     let speculative_changed = options.stated.num_draft_tokens != options.serving.num_draft_tokens
         || options.stated.rejection_sample_method != options.serving.rejection_sample_method
@@ -1244,10 +1290,12 @@ fn regions(
     let mut reshapes = Vec::with_capacity(workers.len());
     for ((worker, measured), model) in workers.iter().zip(shapes).zip(models) {
         let mut regions = Vec::with_capacity(measured.len());
+        let mut pages = Vec::with_capacity(measured.len());
         let mut profiles = Vec::with_capacity(measured.len());
         for (index, shape) in measured.iter().enumerate() {
             let Some(shape) = shape else {
                 regions.push((None, 0, 0, 0));
+                pages.push(Mutex::new(None));
                 profiles.push(None);
                 continue;
             };
@@ -1281,7 +1329,21 @@ fn regions(
             } else {
                 None
             };
+            let booked = book_pages(worker, shape.pages);
+            if let Err(error) = &booked
+                && let Err(released) = binding.release_regions(generation)
+            {
+                tracing::warn!(%error, %released, generation, "a region was not given back");
+            }
+            let booked = booked.with_context(|| {
+                format!(
+                    "booking {} bytes for the step pages of runner {index}'s shape",
+                    shape.pages
+                )
+            })?;
+
             regions.push((region, shape.values, shape.planning, state));
+            pages.push(Mutex::new(booked));
             profiles.push(Some(shape.profiles.clone()));
         }
         let force_replan = model.is_some() || !same_mods || speculative_changed;
@@ -1289,12 +1351,58 @@ fn regions(
             options: options.runners.clone(),
             model,
             regions,
+            pages,
             profiles,
             force_replan,
             recapture: options.recapture,
         })));
     }
     Ok(reshapes)
+}
+
+/// The bytes each worker's device (by GPU UUID) is asked for by [`regions`] for the shapes of
+/// `shapes`: a region of its own for a shape that needs one ([`Measured::needs_region`]) and the
+/// step pages a shape holds of its own ([`Measured::pages`]), each rounded up to the device's
+/// allocation granularity, which is what the device maps for it. A worker of no device asks
+/// for none.
+///
+/// # Errors
+///
+/// The driver's refusal to name a device or its granularity.
+fn own_bytes(workers: &[Arc<Worker>], shapes: &Shapes) -> Result<BTreeMap<[u8; 16], u64>> {
+    let mut needed = BTreeMap::new();
+    for (worker, measured) in workers.iter().zip(shapes) {
+        let Some(device) = worker.device() else {
+            continue;
+        };
+        let granularity = platform::PhysicalAllocation::granularity(device)? as u64;
+        let bytes: u64 = measured
+            .iter()
+            .flatten()
+            .map(|shape| {
+                let region = if shape.needs_region() { shape.peak } else { 0 };
+                region.next_multiple_of(granularity) + shape.pages.next_multiple_of(granularity)
+            })
+            .sum();
+        *needed.entry(device.uuid()?.0).or_insert(0) += bytes;
+    }
+    Ok(needed)
+}
+
+/// Books `bytes` on `worker`'s device for the step pages a shape of one of its runners holds of
+/// its own (`Measured::pages`): the storage the worker's preparation maps for them at the batch
+/// boundary, which states nothing to the Storage Server there. `None` for a shape that holds no
+/// step pages of its own, and for a worker of no device, whose arena maps none.
+///
+/// # Errors
+///
+/// The quota's refusal of the bytes, once no holder of the device gives more memory back.
+fn book_pages(worker: &Worker, bytes: u64) -> Result<Option<PrivateReservation>> {
+    let Some(device) = worker.device().filter(|_| bytes > 0) else {
+        return Ok(None);
+    };
+    let booked = platform::private::reserve(device, bytes, NvmlPresence::Counted)?;
+    Ok(Some(booked))
 }
 
 /// The launch entries each runner of `workers` serves, as `(operator, entry)`, in the workers'

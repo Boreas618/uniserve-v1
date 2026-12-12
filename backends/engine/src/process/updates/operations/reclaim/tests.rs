@@ -729,6 +729,9 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         }
     };
 
+    // What the epoch's own pass (`reclaim_own`, a case run with `own`) returned.
+    let own_result = Mutex::new(None);
+
     // Helper that runs one reclaim pass against a mock peer + scheduler and returns
     // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs)`. The mock
     // scheduler answers every reclaim bound as the scheduler does when no release the bound
@@ -738,7 +741,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                     rw_running_reach: u32,
                     rw_reach: u32,
                     ro_running_reach: u32,
-                    request_segs: u32| {
+                    request_segs: u32,
+                    own: bool| {
         let server = StorageServer::start();
         let head = StorageClient::connect_head(
             &server.socket,
@@ -902,16 +906,30 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         });
 
         let switch_host = Mutex::new(ReclaimState::default());
-        reclaim_gpu(
-            std::slice::from_ref(&tx),
-            &head,
-            &binding,
-            &switch_host,
-            &config,
-            gpu,
-            u64::from(request_segs * SEG_UNITS) * UNIT_BYTES,
-        )
-        .expect("reclaim succeeds");
+        let bytes = u64::from(request_segs * SEG_UNITS) * UNIT_BYTES;
+        if own {
+            let reclaimed = reclaim_own(
+                std::slice::from_ref(&tx),
+                &head,
+                &binding,
+                (&switch_host, &config),
+                gpu,
+                bytes,
+            )
+            .expect("the epoch's own pass succeeds");
+            *lock(&own_result) = Some(reclaimed);
+        } else {
+            reclaim_gpu(
+                std::slice::from_ref(&tx),
+                &head,
+                &binding,
+                &switch_host,
+                &config,
+                gpu,
+                bytes,
+            )
+            .expect("reclaim succeeds");
+        }
 
         drop(tx);
         sched_thread.join().expect("scheduler thread joined");
@@ -934,7 +952,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
     // report `exhausted = true` without any Pass 2 bound.
     let (flags1, rw_k1, ro_b1, rw_rem1) =
-        run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2);
+        run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2, false);
     assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
     assert!(
         rw_k1.is_empty(),
@@ -948,7 +966,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
     // reports `exhausted = false`.
     let (flags2a, rw_k2a, ro_b2a, rw_rem2a) =
-        run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2);
+        run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2, false);
     assert_eq!(
         flags2a,
         vec![false],
@@ -970,7 +988,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
     // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
     let (flags2b, rw_k2b, ro_b2b, rw_rem2b) =
-        run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2);
+        run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2, false);
     assert_eq!(
         flags2b,
         vec![false],
@@ -998,6 +1016,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         4 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         2,
+        false,
     );
     assert_eq!(
         flags3,
@@ -1026,6 +1045,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         2 * SEG_UNITS - 2,
         2 * SEG_UNITS - 1,
         2,
+        false,
     );
     assert_eq!(
         flags4,
@@ -1060,6 +1080,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         6 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         5,
+        false,
     );
     assert_eq!(
         flags5,
@@ -1075,6 +1096,31 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         rw_rem5, 3,
         "segments [3..6) must be harvested via past_running > 0 unpinned_tail while segment 2 stays intact"
     );
+
+    // Case 6: case 3's tails, given back for the epoch's own generation (`reclaim_own`). Running
+    // requests pin the only releasable `kv_ro` segment, and a generation's storage never makes
+    // them give way: the pass binds no tail they hold, waits for nothing, reports nothing to the
+    // Storage Server and ends exhausted, which the generation refuses with as its shortfall.
+    let (flags6, rw_k6, ro_b6, rw_rem6) = run_case(
+        4,
+        2,
+        4 * SEG_UNITS - 1,
+        4 * SEG_UNITS - 1,
+        2 * SEG_UNITS - 1,
+        2,
+        true,
+    );
+    assert_eq!(*lock(&own_result), Some(Reclaimed::Exhausted));
+    assert!(
+        flags6.is_empty(),
+        "the own pass reports nothing to the Storage Server"
+    );
+    assert!(
+        rw_k6.is_empty(),
+        "no kv_rw bound below its running requests"
+    );
+    assert_eq!(ro_b6, 0, "no running request of kv_ro gives way");
+    assert_eq!(rw_rem6, 4);
 }
 
 /// Regression: if one Stage-2 candidate's scheduler disconnects mid-`Select` (`None =>` error),
