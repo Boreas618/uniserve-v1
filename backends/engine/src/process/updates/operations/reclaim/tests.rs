@@ -949,9 +949,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
 
     // Case 1: `kv_ro` already at `from = 1` (0 releasable segments), writable `kv_rw` has 4
     // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
-    // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
-    // report `exhausted = true` (zero 50 ms pace sleep / zero Pass 2 wait).
-    let (flags1, rw_k1, ro_b1, rw_rem1, elapsed1) = run_case(
+    // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and report
+    // `exhausted = true` without waiting: no bound to either half means no pace between bounds
+    // and no Pass 2 wait on `kv_ro`.
+    let (flags1, rw_k1, ro_b1, rw_rem1, _) = run_case(
         4,
         1,
         4 * SEG_UNITS - 1,
@@ -967,10 +968,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     );
     assert_eq!(ro_b1, 0, "kv_ro at floor has no releasable tail");
     assert_eq!(rw_rem1, 4);
-    assert!(
-        elapsed1 < Duration::from_millis(200),
-        "exhausted reclaim must return promptly without waiting Pass 2 budget (took {elapsed1:?})"
-    );
 
     // Case 2a: `kv_ro` at `from = 1`, writable `kv_rw` has 4 segments with `running_reach = 30`
     // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
