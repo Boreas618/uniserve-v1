@@ -34,7 +34,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hlse_core::Machine as _;
 use hlse_core::connections::{
-    Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
+    Call, ConnId, ConnectionError, Connections, ConnectionsCheckpoint, Delivered, EngineGen, Grant,
     Handover, Input, ListenerId, Output, Write,
 };
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub(crate) struct ConnectionRecord {
 /// Complete connection-layer snapshot crossing an in-place daemon checkpoint/restore boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectionsSnapshot {
-    pub(crate) machine: HandoffSnapshot,
+    pub(crate) machine: ConnectionsCheckpoint,
     pub(crate) connections: Vec<ConnectionRecord>,
     /// Next fresh [`ConnId`] to allocate after `exec`, preventing reuse of IDs already closed in
     /// `machine` when zero live connections cross `exec`.
@@ -454,7 +454,7 @@ fn intake_of(machine: &Connections) -> (bool, u64) {
 }
 
 /// The refusal among `outputs`, if the machine refused the input that gave them.
-fn refusal(outputs: &[Output]) -> Option<&ConnectionFault> {
+fn refusal(outputs: &[Output]) -> Option<&ConnectionError> {
     outputs.iter().find_map(|output| match output {
         Output::Fault(fault) => Some(fault),
         _ => None,
@@ -826,7 +826,7 @@ impl ConnectionManager {
         id: ConnId,
         generation: EngineGen,
         bytes: Vec<u8>,
-    ) -> Result<(), ConnectionFault> {
+    ) -> Result<(), ConnectionError> {
         let mut state = service::lock(&self.state);
         let outputs = state.step(Input::Respond {
             connection: id,

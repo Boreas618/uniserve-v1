@@ -1206,7 +1206,7 @@ impl Updater {
     /// Whether the targets of launches `targets` may keep serving the replica whose previous
     /// engine did not start again: there is one at least, the targets are not draining yet, and
     /// each is a target of the update that has not left, ended, or been lost.
-    fn serve_on(t: &EpochTrial, targets: &[u64]) -> bool {
+    fn serve_on(t: &EpochUpdate, targets: &[u64]) -> bool {
         if targets.len() == 0 || t.targets_draining {
             return false;
         }

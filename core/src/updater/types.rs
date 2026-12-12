@@ -265,7 +265,7 @@ pub enum UpdateForm {
 
 /// Immutable specification supplied when starting a new update.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdateSpec {
+pub struct UpdateConfig {
     pub number: u64,
     pub digest: String,
     pub serving_epoch: u64,
@@ -652,8 +652,8 @@ pub enum Input {
         retire: Vec<u64>,
         held: Vec<(u64, u64)>,
     },
-    /// Start a new update (`UpdateSpec`) at monotonic time `now_ns`.
-    Apply { spec: UpdateSpec, now_ns: u64 },
+    /// Start a new update (`UpdateConfig`) at monotonic time `now_ns`.
+    Apply { spec: UpdateConfig, now_ns: u64 },
     /// Process a wake's batch of engine events at `now_ns`.
     Events {
         events: Vec<EngineEvent>,
@@ -869,7 +869,7 @@ pub enum Output {
 
 /// Epoch-specific state of an active update.
 #[derive(Clone, Debug)]
-pub struct EpochTrial {
+pub struct EpochUpdate {
     pub plan: EpochPlan,
     /// The epochs whose storage the update's claims retire: those earlier updates dropped once
     /// their engines were proven ended, and the target's when the update ends without it.
@@ -909,7 +909,7 @@ pub struct EpochTrial {
 #[derive(Clone, Debug)]
 pub enum ActiveForm {
     Generation,
-    Epoch(Box<EpochTrial>),
+    Epoch(Box<EpochUpdate>),
     Recovery(Box<Recovery>),
 }
 

@@ -1519,7 +1519,7 @@ impl Updater {
     /// arrive through [`Self::advance`].
     pub(crate) fn apply(
         &self,
-        (spec, payload): (core::UpdateSpec, ActivePayload),
+        (spec, payload): (core::UpdateConfig, ActivePayload),
     ) -> Result<UpdateReport, UpdateError> {
         let (report, expire) = {
             let mut state = self.lock();
