@@ -704,6 +704,12 @@ async fn commit_and_promote(
         true,
     )?;
     leader.restore_policy_states(payload.policy_states);
+    if let Some(replay) = payload.replay {
+        checkpoint::place_replay(&leader, replay.batches, move || {
+            service::msgpack::decode(&replay.bytes)
+                .context("decoding the previous leader's replay batches")
+        });
+    }
 
     // Signal the old leader that engines have attached so it may detach and run OldStop -> OldEnd.
     let _ = incoming.leader.deliver(&proto::process::FromMember {
