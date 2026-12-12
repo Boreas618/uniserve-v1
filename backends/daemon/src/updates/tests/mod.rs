@@ -780,6 +780,42 @@ fn an_updates_status_sums_the_model_opens_its_engines_prepared_with() {
     assert_eq!(deployment.status()["opens"], 0);
 }
 
+/// An update's status states the fewest rows (real requests) any of its engines'
+/// sanitizers calibrated the update's bounds on, the weakest calibration among them, and a later
+/// update whose engines calibrated none states none.
+#[test]
+fn an_updates_status_states_the_fewest_rows_its_bounds_were_calibrated_on() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 2, LONG);
+    deployment
+        .engines
+        .engine(PREVIOUS)
+        .state_calibration_rows(Some(4));
+    deployment
+        .engines
+        .engine(SECOND)
+        .state_calibration_rows(Some(2));
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["calibration_rows"], 2);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+    assert_eq!(deployment.status()["calibration_rows"], 2);
+
+    deployment
+        .engines
+        .engine(PREVIOUS)
+        .state_calibration_rows(None);
+    deployment
+        .engines
+        .engine(SECOND)
+        .state_calibration_rows(None);
+    let update = deployment.generation(2, 1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert!(deployment.status().get("calibration_rows").is_none());
+}
+
 /// A fault on trial rolls the update back: the engine that went back by
 /// itself is not commanded again, the record returns to the previous modules
 /// and the target is unavailable with the first failure.

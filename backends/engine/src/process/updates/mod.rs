@@ -55,6 +55,9 @@ pub(in crate::process) struct Prepared {
     /// How many times a model was opened to prepare the generation: by the shadow sandbox to
     /// verify it and by this process's ranks to stage it.
     pub(super) opens: u64,
+    /// The rows (real requests) the shadow sandbox calibrated the bounds it admitted
+    /// the generation under on; `None` when it calibrated none.
+    pub(super) calibration_rows: Option<u64>,
 }
 
 /// Builds and opens a fresh [`controllers::ControllerHost`] over `builtins` and optional
@@ -642,7 +645,7 @@ impl EpochLoop {
                     // A rollback or a drain discarded the update while it was prepared.
                     return self.discard(generation);
                 }
-                let opens = prepared.opens;
+                let (opens, calibration_rows) = (prepared.opens, prepared.calibration_rows);
                 self.generations.prepared = Some(prepared);
                 self.report(lifecycle::report(proto::process::report::Kind::Prepared(
                     proto::process::Prepared {
@@ -653,6 +656,7 @@ impl EpochLoop {
                         module_keys: crate::modules::kernels::loaded_keys(),
                         update,
                         opens,
+                        calibration_rows,
                     },
                 )));
             }

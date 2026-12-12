@@ -1007,6 +1007,12 @@ message Prepared {
   // it, meta opens included. A generation of the serving modules with other
   // kernel sources opens none.
   uint64 opens = 5;
+  // The rows (real requests of the widest real batch) the engine's
+  // shadow sandbox calibrated the bounds it admitted the generation under on
+  // (`proto::replay::calibration_statement`). Unset when it calibrated none:
+  // no sandbox verified the generation, or the candidate matched its reference
+  // exactly.
+  optional uint64 calibration_rows = 6;
 }
 
 message PrepareFailed {
@@ -1074,6 +1080,11 @@ message Parked {
   // with its predecessor's and did not refuse it (a refusal fails the start).
   // Stated by the target's scheduler node; empty from a peer.
   repeated string uncompared = 5;
+  // The rows (real requests of the widest real batch) the shadow
+  // sandbox calibrated the bounds it admitted an epoch update's target under
+  // on (`proto::replay::calibration_statement`). Unset when it calibrated
+  // none, and from a peer.
+  optional uint64 calibration_rows = 6;
 }
 
 // A serving engine's readiness.

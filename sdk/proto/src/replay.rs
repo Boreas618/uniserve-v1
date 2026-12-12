@@ -7,6 +7,38 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The halves a self-calibration splits a replayed batch into (`B/2 + B/2`).
+const CALIBRATION_HALVES: usize = 2;
+
+/// The rows each half of a self-calibration holds in a batch the natural-noise bound is designed
+/// for: with two, the largest divergence between the halves rests on more than one row.
+const MIN_ROWS_PER_HALF: usize = 2;
+
+/// The rows (real requests) of a replayed batch the sanitizer's natural-noise bound is
+/// designed to be calibrated on. The bound is a multiple of the largest divergence between the
+/// halves of a batch, and a batch of fewer rows makes that maximum an under-sampled estimate that
+/// a single row's near-tie position can decide. The daemon's `ReplayBuffer` hands a verification
+/// batches of this many rows first; a verification that could calibrate only on fewer rows still
+/// runs and states so ([`calibration_statement`]).
+pub const TARGET_CALIBRATION_ROWS: usize = CALIBRATION_HALVES * MIN_ROWS_PER_HALF;
+
+/// How a verification's verdict and an update's report state the rows its natural-noise bound was
+/// calibrated on: `rows` is the number of real requests in the widest real batch the
+/// calibration split. Fewer than [`TARGET_CALIBRATION_ROWS`] rows make the bound a few-sample
+/// estimate, which the statement says.
+pub fn calibration_statement(rows: u64) -> String {
+    let noun = if rows == 1 { "row" } else { "rows" };
+    if rows < TARGET_CALIBRATION_ROWS as u64 {
+        format!(
+            "calibration used only {rows} {noun} (real requests), fewer than the \
+             {TARGET_CALIBRATION_ROWS} rows the bound is designed for, so this bound is a \
+             few-sample estimate"
+        )
+    } else {
+        format!("calibration used {rows} {noun} (real requests)")
+    }
+}
+
 /// Whether a captured replay step ran as prompt prefill or autoregressive decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,5 +199,20 @@ mod tests {
             serde_json::from_str(r#"{"max_total_tokens":4096,"max_batches":8}"#).unwrap();
         assert!(filter.exclude_multimodal);
         assert_eq!(filter.max_row_tokens, None);
+    }
+
+    #[test]
+    fn a_calibration_on_fewer_rows_than_the_bound_is_designed_for_states_it() {
+        let few = calibration_statement(1);
+        assert!(few.contains("only 1 row "), "{few}");
+        assert!(few.contains("fewer than the 4 rows"), "{few}");
+
+        let three = calibration_statement(3);
+        assert!(three.contains("only 3 rows"), "{three}");
+        assert!(three.contains("few-sample estimate"), "{three}");
+
+        let enough = calibration_statement(TARGET_CALIBRATION_ROWS as u64);
+        assert!(enough.contains("4 rows"), "{enough}");
+        assert!(!enough.contains("fewer than"), "{enough}");
     }
 }

@@ -281,6 +281,11 @@ struct State {
     /// opened a model to prepare it, summed over their `Prepared` reports
     /// ([`UpdateReport::opens`]).
     opens: (u64, u64),
+    /// The update whose engines' sanitizers stated the rows they calibrated its bounds on, and
+    /// the fewest any of them stated ([`UpdateReport::calibration_rows`]): a generation update's
+    /// engines state them in their `Prepared` reports, an epoch update's targets in their
+    /// `Parked` reports.
+    calibration: (u64, Option<u64>),
     /// Engines that received a committed generation update's `Commit` and have not yet reported
     /// `Committed` or exited: `(update_number, {(host, launch)})`.
     releasing_commit: Option<(u64, std::collections::BTreeSet<(String, u64)>)>,
@@ -306,31 +311,64 @@ struct Driven {
 }
 
 impl State {
-    /// `report` with what the update's trial and transfers read.
+    /// `report` with what the update's trial and transfers read, and what its engines'
+    /// preparations stated.
     fn completed(&self, report: UpdateReport) -> UpdateReport {
         let (opened, opens) = self.opens;
+        let (calibrated, calibration_rows) = self.calibration;
         UpdateReport {
             trial: self.trial.as_ref().map(Trial::report),
             transfers: self.transfers.as_ref().map(|steps| *service::lock(steps)),
             opens: if opened == report.update { opens } else { 0 },
+            calibration_rows: if calibrated == report.update {
+                calibration_rows
+            } else {
+                None
+            },
             ..report
         }
     }
 
-    /// Counts the opens of a model an engine's `Prepared` report among `events` states for the
-    /// update it names ([`Self::opens`]).
-    fn count_opens(&mut self, events: &[Event]) {
+    /// Takes what the engines' reports among `events` state of the preparation of the update
+    /// they belong to: the opens of a model an engine's `Prepared` report states for the update
+    /// it names ([`Self::opens`]), and the rows the sanitizer calibrated the update's bounds on
+    /// that a `Prepared` report, or an epoch update's target's `Parked` report, states
+    /// ([`Self::calibration`]). A `Parked` report belongs to the update in flight, whose target
+    /// the engine is.
+    fn take_preparations(&mut self, events: &[Event]) {
         for event in events {
             let Event::Report { report, .. } = event else {
                 continue;
             };
-            let Some(proto::process::report::Kind::Prepared(prepared)) = &report.kind else {
-                continue;
-            };
-            if self.opens.0 != prepared.update {
-                self.opens = (prepared.update, 0);
+            match &report.kind {
+                Some(proto::process::report::Kind::Prepared(prepared)) => {
+                    if self.opens.0 != prepared.update {
+                        self.opens = (prepared.update, 0);
+                    }
+                    self.opens.1 += prepared.opens;
+                    self.note_calibration(prepared.update, prepared.calibration_rows);
+                }
+                Some(proto::process::report::Kind::Parked(parked)) => {
+                    if let (Some((update, _)), Some(rows)) =
+                        (self.core.in_flight(), parked.calibration_rows)
+                    {
+                        self.note_calibration(update, Some(rows));
+                    }
+                }
+                _ => {}
             }
-            self.opens.1 += prepared.opens;
+        }
+    }
+
+    /// Notes that an engine of `update` stated its sanitizer calibrated the update's bounds on
+    /// `rows` real requests: the update's report states the fewest any engine stated,
+    /// the weakest calibration among them.
+    fn note_calibration(&mut self, update: u64, rows: Option<u64>) {
+        if self.calibration.0 != update {
+            self.calibration = (update, None);
+        }
+        if let Some(rows) = rows {
+            self.calibration.1 = Some(self.calibration.1.map_or(rows, |fewest| fewest.min(rows)));
         }
     }
 
@@ -391,6 +429,7 @@ impl Updater {
                 interfaces: BTreeMap::new(),
                 retained: None,
                 opens: (0, 0),
+                calibration: (0, None),
                 releasing_commit: None,
                 giving_up: (0, BTreeMap::new()),
             }),
@@ -1548,7 +1587,7 @@ impl Updater {
             self.settle(&mut state, &mut driven);
             let events = state.processes.events();
             let module_keys = state.processes.take_module_keys();
-            state.count_opens(&events);
+            state.take_preparations(&events);
             if let Some((update, engines)) = &mut state.releasing_commit {
                 for event in &events {
                     match event {

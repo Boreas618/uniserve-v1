@@ -188,6 +188,11 @@ pub struct Record {
     /// How long it took to converge or to fail, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
+    /// The rows (real requests) the sanitizer calibrated the bounds it admitted the
+    /// change under on, the fewest any engine stated (`proto::replay::calibration_statement`);
+    /// absent for a change no sanitizer calibrated a bound for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_rows: Option<u64>,
     /// The options it changed.
     pub changes: Vec<Diff>,
 }
@@ -469,6 +474,7 @@ impl Revisions {
             result: Status::Converging,
             reason: None,
             seconds: None,
+            calibration_rows: None,
             changes: changes
                 .iter()
                 .map(|change| Diff {
@@ -602,8 +608,10 @@ impl Revisions {
     /// `"builtins"`) took when it was not the [`Effect::Generation`] their options declare, which
     /// their changes are recorded as in the same write: [`Effect::Program`] for a change the
     /// serving engines swapped at a step boundary, their modules differing in host code alone;
-    /// [`Effect::Epoch`] for one whose modules read weights the serving epoch did not hold. The
-    /// revisions beyond the newest few stay until [`Self::prune`].
+    /// [`Effect::Epoch`] for one whose modules read weights the serving epoch did not hold.
+    /// `calibration_rows` is the rows the sanitizer calibrated the bounds it admitted the change
+    /// under on ([`Record::calibration_rows`]). The revisions beyond the newest few stay until
+    /// [`Self::prune`].
     ///
     /// # Errors
     ///
@@ -612,15 +620,15 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        modules: Option<Effect>,
+        (modules, calibration_rows): (Option<Effect>, Option<u64>),
     ) -> anyhow::Result<()> {
-        self.record_converged(number, seconds, modules)?;
+        self.record_converged(number, seconds, (modules, calibration_rows))?;
         self.make_current(number)
     }
 
     /// Records in revision `number`'s record that it converged after `seconds`, by this image,
-    /// its module changes as `modules` when stated ([`Self::converged`]); returns the record
-    /// written.
+    /// its module changes as `modules` when stated and the rows its bounds were calibrated on
+    /// ([`Self::converged`]); returns the record written.
     ///
     /// # Errors
     ///
@@ -629,7 +637,7 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        modules: Option<Effect>,
+        (modules, calibration_rows): (Option<Effect>, Option<u64>),
     ) -> anyhow::Result<Record> {
         let mut record = self.record(number)?;
         if let Some(effect) = modules {
@@ -639,6 +647,7 @@ impl Revisions {
         record.hlse = super::hlse_version();
         record.result = Status::Converged;
         record.seconds = Some(seconds);
+        record.calibration_rows = calibration_rows;
         self.write_record(&record)?;
         Ok(record)
     }
@@ -843,7 +852,7 @@ impl Revisions {
     /// marks `number` converged, records `switchover.toml` as `Taken`, and atomically swaps `current`
     /// to point at `revisions/<number>`.
     pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
-        let record = self.record_converged(number, seconds, None)?;
+        let record = self.record_converged(number, seconds, (None, None))?;
         self.write_switchover_answer(&SwitchoverAnswer {
             revision: number,
             outcome: SwitchoverOutcome::Taken,
@@ -1117,7 +1126,7 @@ mod tests {
             .unwrap();
         assert_eq!(one, 1);
         assert_eq!(revisions.current().unwrap(), None);
-        revisions.converged(one, 0.5, None).unwrap();
+        revisions.converged(one, 0.5, (None, None)).unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
 
         let second = package("model = \"m\"\n[scheduler_config]\nchunked_prefill_size = 4096\n");
@@ -1176,7 +1185,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, None).unwrap();
+        revisions.converged(one, 0.1, (None, None)).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
         assert_eq!(loaded.config.engine.builtins.as_ref(), Some(&recorded));
@@ -1200,7 +1209,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.5, None).unwrap();
+        revisions.converged(one, 0.5, (None, None)).unwrap();
 
         let two = revisions
             .begin(
@@ -1212,7 +1221,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(two, 0.5, None).unwrap();
+        revisions.converged(two, 0.5, (None, None)).unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Daemon));
         assert!(record.changes.is_empty());
@@ -1242,7 +1251,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, None).unwrap();
+        revisions.converged(one, 0.1, (None, None)).unwrap();
 
         let mut second = first.clone();
         second.config.engine.package = Some(proto::config::Package {
@@ -1272,10 +1281,12 @@ mod tests {
         );
 
         revisions
-            .converged(two, 0.05, Some(Effect::Program))
+            .converged(two, 0.05, (Some(Effect::Program), Some(2)))
             .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Program));
+        // The rows the sanitizer calibrated the change's bounds on stay in its record.
+        assert_eq!(record.calibration_rows, Some(2));
         let changed: Vec<(&str, Effect)> = record
             .changes
             .iter()
@@ -1306,7 +1317,7 @@ mod tests {
                     &proto::checkpoint::Locks::default(),
                 )
                 .unwrap();
-            revisions.converged(one, 0.1, None).unwrap();
+            revisions.converged(one, 0.1, (None, None)).unwrap();
             revisions
                 .begin(
                     &package("model = \"n\"\n"),
@@ -1346,7 +1357,7 @@ mod tests {
             )
             .unwrap();
         revisions.add_module_keys(&[key('b'), key('a')]).unwrap();
-        revisions.converged(one, 0.1, None).unwrap();
+        revisions.converged(one, 0.1, (None, None)).unwrap();
         revisions.add_module_keys(&[key('a')]).unwrap();
         assert_eq!(
             revisions.module_keys(one).unwrap(),
@@ -1404,7 +1415,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, None).unwrap();
+        revisions.converged(one, 0.1, (None, None)).unwrap();
         for _ in 0..4 {
             let number = revisions
                 .begin(
@@ -1430,7 +1441,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(last, 0.1, None).unwrap();
+        revisions.converged(last, 0.1, (None, None)).unwrap();
         revisions.prune(2).unwrap();
         assert_eq!(revisions.numbers().unwrap(), [5, 6]);
         assert_eq!(revisions.current().unwrap(), Some(6));
@@ -1456,7 +1467,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        old.converged(r1, 0.2, None).unwrap();
+        old.converged(r1, 0.2, (None, None)).unwrap();
 
         let p2 = package("model = \"m\"\nhosts = [\"b\"]\n");
         let changes = proto::reload::changes(Some(&p1.config), &p2.config);

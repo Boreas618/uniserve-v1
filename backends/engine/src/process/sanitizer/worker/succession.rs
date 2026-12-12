@@ -238,6 +238,7 @@ impl Session {
                 batches = self.calibration.batches,
                 bisections = self.calibration.bisections,
                 rows = self.calibration.rows,
+                requests = self.calibration.requests,
                 batch_seq = self.plan.batch.seq,
                 "sanitizer reused published pinned Gen 0 GoldenRef B/2 self-calibration"
             );
@@ -328,6 +329,7 @@ impl Session {
             batches = calibration.batches,
             bisections = calibration.bisections,
             rows = calibration.rows,
+            requests = calibration.requests,
             session_batches = self.batches.len(),
             elapsed_ms = elapsed.as_millis() as u64,
             "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
@@ -695,6 +697,7 @@ impl Session {
             rows = metrics.rows,
             d_max = metrics.d_max,
             eps_nat_max = metrics.eps_nat_max,
+            calibration_requests = metrics.calibration_requests,
             "sanitizer compared its Gen 0 GoldenRef against its predecessor"
         );
         let verdict = evaluate_gate(&metrics, tolerance);
