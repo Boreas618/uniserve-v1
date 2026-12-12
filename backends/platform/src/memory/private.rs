@@ -325,6 +325,9 @@ pub(crate) struct DeviceEntry {
     serving_driver_delta: AtomicI64,
     /// Default process-wide serving scope for this device (`isolated == false`).
     default_scope: Arc<ScopeEntry>,
+    /// The serving scope that books, in place of the default scope, the private storage of the
+    /// threads that run in no scope ([`set_process_scope`]).
+    process_scope: Mutex<Option<std::sync::Weak<PrivateScopeInner>>>,
     /// Every other live scope that touched this device ([`PrivateScope`]), so the end of any
     /// measurement window tears down the empty segments each scope deferred while a window was
     /// open, whichever scope opened the window.
@@ -363,6 +366,7 @@ impl DeviceEntry {
             process_bytes: AtomicU64::new(0),
             serving_driver_delta: AtomicI64::new(0),
             default_scope: Arc::new(ScopeEntry::new(device, false, None)),
+            process_scope: Mutex::new(None),
             scopes: Mutex::new(Vec::new()),
             window: (Mutex::new(false), std::sync::Condvar::new()),
         }
@@ -374,6 +378,7 @@ impl DeviceEntry {
         self.isolated_driver_bytes.store(0, Ordering::Release);
         self.process_bytes.store(0, Ordering::Release);
         self.serving_driver_delta.store(0, Ordering::Release);
+        *lock(&self.process_scope) = None;
         self.default_scope.reset();
     }
 
@@ -536,10 +541,26 @@ pub fn current_scope() -> Option<PrivateScope> {
 
 fn active_scope_entry(device: DeviceId) -> Arc<ScopeEntry> {
     let scoped = ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned());
-    match scoped {
-        Some(scope) => scope.entry_for(device),
-        None => Arc::clone(&entry_for(device).default_scope),
+    if let Some(scope) = scoped {
+        return scope.entry_for(device);
     }
+    let device_entry = entry_for(device);
+    let process = lock(&device_entry.process_scope)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    match process {
+        Some(scope) => scope.entry_for(device),
+        None => Arc::clone(&device_entry.default_scope),
+    }
+}
+
+/// Makes `scope` book the private storage of the threads that run in no scope on `device`, in
+/// place of the default scope, or ends that with `None`. A serving engine process sets the scope of
+/// its newest epoch, so that a helper thread's storage (a collective's buffers, a copy engine's
+/// staging) is booked under that epoch with the epoch's own private storage, not apart from it. A
+/// reservation stays with the scope it was booked in, whichever scope is set later.
+pub fn set_process_scope(device: DeviceId, scope: Option<&PrivateScope>) {
+    *lock(&entry_for(device).process_scope) = scope.map(|scope| Arc::downgrade(&scope.0));
 }
 
 enum ReleaseCommand {

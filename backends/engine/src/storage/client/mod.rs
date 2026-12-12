@@ -486,6 +486,7 @@ impl StorageClient {
             active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
+            scope: platform::private::current_scope(),
         });
         Ok(hub.register_slot(self.inner.epoch, backend)?)
     }
