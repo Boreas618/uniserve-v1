@@ -2387,12 +2387,15 @@ impl Scheduler {
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
             Completion::Fixed { pages, fixed } => self.allocator.fixed(&pages, fixed),
-            // A lend ended at its importer's return.
+            // A lend ended at its importer's return (or its transfer to the importing session).
+            // The pool freed the lent owner's pages or published them as cached blocks: none is
+            // the owner's any more.
             Completion::Returned { owner } => {
                 // The lent owner's slot row is free at the pool.
                 self.handoff.standing.remove(&owner);
                 self.slot_row_freed();
                 self.lend_ended(owner);
+                self.allocator.forget_owner(owner);
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),

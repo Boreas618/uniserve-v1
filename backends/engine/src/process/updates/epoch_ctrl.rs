@@ -230,8 +230,9 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        // The epoch no longer leaves on `gpu`: its release plan is dropped, and once
-        // no GPU has one its fences are lifted and its handed requests' terminals sent.
+        // The Storage Server ended the release plan of `gpu`: drop it and lift arena fences once
+        // no GPU has a standing plan, keeping handed requests' terminals held until the switch
+        // itself ends (`end_switch`) or this epoch drains.
         operations::handover::lift(&engine.inboxes(), &self.storage.plans, gpu);
         if all_clear {
             for scheduler in &engine.schedulers.threads {
@@ -292,6 +293,9 @@ impl EpochLoop {
             },
             |should_grow, proc| {
                 if should_grow {
+                    if let Some(engine) = proc.engine.as_ref() {
+                        operations::handover::end_switch(&engine.inboxes(), &proc.storage.plans);
+                    }
                     proc.close_switch_hosts();
                     proc.request_grow(GrowTrigger::ReclaimLifted);
                 }
@@ -1491,6 +1495,9 @@ impl EpochLoop {
                         .inbox
                         .send(crate::scheduler::Message::LiftBound(None));
                 }
+            }
+            if let Some(engine) = self.engine.as_ref() {
+                operations::handover::end_switch(&engine.inboxes(), &self.storage.plans);
             }
             self.close_switch_hosts();
         } else if matches!(trigger, GrowTrigger::ReclaimLifted)

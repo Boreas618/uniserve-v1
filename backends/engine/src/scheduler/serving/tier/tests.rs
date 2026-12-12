@@ -264,14 +264,19 @@ fn finish_listing(
     pool: &mut QueuePair,
     keys: Vec<(Key, u8, u16, u8, u64, u64)>,
 ) {
-    sched.step();
-    for (id, req) in drain_requests(pool) {
-        if matches!(req, PoolRequest::List) {
-            push_completion(pool, id, Completion::Listing { keys: keys.clone() });
+    loop {
+        sched.step();
+        let mut answered = false;
+        for (id, req) in drain_requests(pool) {
+            if matches!(req, PoolRequest::List) {
+                push_completion(pool, id, Completion::Listing { keys: keys.clone() });
+                answered = true;
+            }
+        }
+        if !answered {
+            break;
         }
     }
-    sched.step();
-    let _ = drain_requests(pool);
 }
 
 fn gen_request(id: u64, prompt: Vec<u32>) -> Request {
@@ -1520,7 +1525,7 @@ fn demote_unheld_and_tail_demand_filter_superseded_and_partial_blocks() {
     let (tx, rx) = crossbeam_channel::bounded(1);
     let mut blocks = cached(0, 1, [snap_live, snap_superseded]).to_vec();
     blocks.extend_from_slice(&cached(0, 0, [kv_tail]));
-    sched.apply(Message::TailDemand(blocks.into(), tx));
+    sched.apply(Message::TailDemand(blocks.into(), false, tx));
     let demand = rx
         .try_recv()
         .expect("the scheduler classified the selected blocks");

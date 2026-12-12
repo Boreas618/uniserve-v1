@@ -570,7 +570,7 @@ fn save_tail<'a>(
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         ctx.head.cached_blocks(&candidate.name, pages)?.into();
     let demand = ask(std::slice::from_ref(inbox), |reply| {
-        Message::TailDemand(Arc::clone(&blocks), reply)
+        Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?
     .remove(0);
     let reservations = match super::host::reserve_switch_host(ctx, &demand)? {

@@ -2247,7 +2247,7 @@ fn an_older_image_format_waits_for_reservations_to_end() {
     assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(1));
     let mut older = fixture.pool.snapshot().unwrap();
     assert!(older.express(before).is_ok());
-    assert_eq!(older.issued, 0, "the count of reservations is left out");
+    assert_eq!(older.issued, None, "the count of reservations is left out");
     fixture.checked();
 }
 

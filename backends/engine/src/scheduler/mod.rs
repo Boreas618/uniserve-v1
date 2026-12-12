@@ -248,8 +248,14 @@ pub enum Message {
     TailPages(u8, u32, Sender<storage::protocol::TailPages>),
     /// Counts, per context class, the host copies the published blocks past a reclaim bound
     /// need before the bound's pages can be given back ([`Scheduler::tail_host_demand`]).
+    /// The host copies, per context class, that the tail blocks need before their pages can be
+    /// given back: each block [`Scheduler::host_copy_needed`] names, once. When `include_held`
+    /// (`bool`) is `true` (a yielding reclaim bound that may preempt holders and store their
+    /// blocks), held blocks are counted alongside unheld ones; when `false` (an unheld-only
+    /// demotion for a release plan), held blocks are skipped.
     TailDemand(
         std::sync::Arc<[storage::protocol::CachedBlock]>,
+        bool,
         Sender<Vec<u32>>,
     ),
     /// The holders of each tail segment of device region `u8` (by number) whose byte starts are
@@ -274,17 +280,23 @@ pub enum Message {
     /// `u64` on: no page is placed and no cached block mapped there from now on; `None` lifts the
     /// region's fence ([`Scheduler::set_fence`]).
     Fence(u8, Option<u64>),
-    /// The update ended for this epoch: every fence is lifted and the terminals of the requests
-    /// handed over are sent ([`Scheduler::unfence`]).
+    /// No release plan currently stands on any GPU of this epoch: every arena fence is lifted,
+    /// while the terminals of handed requests stay held until the switch ends
+    /// ([`Scheduler::unfence`]).
     Unfence,
+    /// The switch ended while this epoch keeps serving (the update rolled back or finished): any
+    /// remaining fence is lifted and the held terminals of handed requests are sent
+    /// ([`Scheduler::end_handover_switch`]).
+    ReleaseHanded,
     /// Hand the request named by the key over to the deployment's other epoch: the reply is told
     /// once its lend stands and once it holds nothing in this epoch's device memory
     /// ([`Scheduler::hand`]).
     Hand(storage::protocol::RequestKey, Sender<Handed>),
-    /// The switch's host region holds the reserved units the handed request named by the key
-    /// takes: its lent owner's pages are swapped out to the host under those reservations
+    /// Answers a [`Handed::Lent`] report for `key`: with `Ok(reservations)`, the switch's host
+    /// regions hold the reserved units so the lent owner's pages are swapped out to the host;
+    /// with `Err(reason)`, host reservation failed and the hand over fails with `reason`
     /// ([`Scheduler::swap_out`]).
-    SwapOut(storage::protocol::RequestKey, Reservations),
+    SwapOut(storage::protocol::RequestKey, Result<Reservations, String>),
     /// The requests whose lends stand now, by their names across epochs
     /// ([`Scheduler::standing_lends`]).
     Lends(Sender<Vec<storage::protocol::RequestKey>>),
@@ -402,6 +414,7 @@ impl Message {
             Self::SlotHolders(..) => "SlotHolders",
             Self::Fence(..) => "Fence",
             Self::Unfence => "Unfence",
+            Self::ReleaseHanded => "ReleaseHanded",
             Self::Hand(..) => "Hand",
             Self::SwapOut(..) => "SwapOut",
             Self::Lends(..) => "Lends",
@@ -1235,8 +1248,8 @@ impl Scheduler {
                     offsets: self.allocator.tail_offsets(arena, end),
                 });
             }
-            Message::TailDemand(blocks, reply) => {
-                let _ = reply.send(self.tail_host_demand(&blocks));
+            Message::TailDemand(blocks, include_held, reply) => {
+                let _ = reply.send(self.tail_host_demand(&blocks, include_held));
             }
             Message::Holders(region, starts, blocks, reply) => {
                 self.segment_holders(region, &starts, &blocks, reply);
@@ -1248,6 +1261,7 @@ impl Scheduler {
             }
             Message::Fence(region, bytes) => self.set_fence(region, bytes),
             Message::Unfence => self.unfence(),
+            Message::ReleaseHanded => self.end_handover_switch(),
             Message::Hand(key, reply) => self.hand(key, reply),
             Message::SwapOut(key, reservations) => self.swap_out(key, reservations),
             Message::Lends(reply) => {
