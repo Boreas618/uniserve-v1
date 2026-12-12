@@ -62,6 +62,7 @@ pub mod observability;
 pub mod reclaim;
 mod regions;
 pub mod runtime;
+pub mod step_slack;
 mod stream;
 mod sys;
 pub mod trace;

@@ -491,6 +491,9 @@ enum GuardKind {
 pub struct GateGuard {
     kind: GuardKind,
     token: Option<u64>,
+    /// The timing of a driver call that [`crate::step_slack`] admitted, ended when the call
+    /// leaves the gate.
+    admitted: Option<crate::step_slack::Admitted>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -541,6 +544,9 @@ impl Drop for GateGuard {
                 {
                     GATE.exit(Side::B, tok);
                 }
+                if let Some(admitted) = self.admitted.take() {
+                    admitted.left();
+                }
             }
             GuardKind::GraphLaunch => {
                 if let Some(tok) = self.token.take() {
@@ -574,6 +580,7 @@ pub(crate) fn try_enter_device_window<T>(
         GateGuard {
             kind: GuardKind::DeviceWindow,
             token: None,
+            admitted: None,
             _not_send: PhantomData,
         },
     ))
@@ -601,6 +608,7 @@ pub(crate) fn try_enter_graph_driver<T>(
         GateGuard {
             kind: GuardKind::GraphDriver,
             token: None,
+            admitted: None,
             _not_send: PhantomData,
         },
     ))
@@ -635,6 +643,7 @@ pub fn try_enter_capture() -> Result<GateGuard, GateError> {
     Ok(GateGuard {
         kind: GuardKind::Capture,
         token,
+        admitted: None,
         _not_send: PhantomData,
     })
 }
@@ -665,6 +674,7 @@ pub(crate) fn try_enter_plan(tag: &'static str) -> Result<GateGuard, GateError> 
     Ok(GateGuard {
         kind: GuardKind::Plan,
         token,
+        admitted: None,
         _not_send: PhantomData,
     })
 }
@@ -708,18 +718,14 @@ pub fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
 /// Attempts to enter a driver-syncing CUDA call (Tier 2 Side B, re-entrant; yields priority to
 /// collective submission). Immediately returns `Err(GateError::DriverOpWhileSubmit)` if this
 /// thread holds a graph-launch guard or participates in any [`GroupHold`].
+///
+/// On a thread inside a [`crate::step_slack::StepSlack`] scope the outermost entry first waits
+/// for the slack of the online steps in flight, for a time that scope's rule bounds.
 #[track_caller]
 pub fn try_enter_driver_op(tag: &'static str) -> Result<GateGuard, GateError> {
     let caller = Location::caller();
-    let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_driver_op()?;
-    let token = outer.then(|| GATE.enter(Side::B, true, tag, caller, None, u64::MAX));
-    LOCK_STATE.set(ts);
-    Ok(GateGuard {
-        kind: GuardKind::DriverOp,
-        token,
-        _not_send: PhantomData,
-    })
+    let site = await_step_slack_at(caller);
+    try_enter_driver_op_at(tag, caller, site)
 }
 
 /// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
@@ -727,6 +733,54 @@ pub fn try_enter_driver_op(tag: &'static str) -> Result<GateGuard, GateError> {
 pub fn enter_driver_op(tag: &'static str) -> GateGuard {
     try_enter_driver_op(tag)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
+}
+
+/// Waits for the slack of online steps on behalf of the driver call the calling thread makes
+/// next ([`crate::step_slack`]), and returns what [`enter_driver_op_admitted`] times the call by.
+///
+/// A caller that serializes its driver calls under a lock of its own waits here *before* it
+/// takes that lock, so a thread that waits for slack never keeps another thread's call out.
+#[track_caller]
+pub(crate) fn await_step_slack() -> Option<crate::step_slack::Site> {
+    await_step_slack_at(Location::caller())
+}
+
+fn await_step_slack_at(caller: &'static Location<'static>) -> Option<crate::step_slack::Site> {
+    // A call nested in another holds the gate already: only the outermost one is admitted.
+    if LOCK_STATE.get().driver_op_depth > 0 {
+        return None;
+    }
+    crate::step_slack::admit(caller)
+}
+
+/// Enters the driver-syncing CUDA call [`await_step_slack`] returned `site` for.
+#[track_caller]
+pub(crate) fn enter_driver_op_admitted(
+    tag: &'static str,
+    site: Option<crate::step_slack::Site>,
+) -> GateGuard {
+    try_enter_driver_op_at(tag, Location::caller(), site)
+        .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
+}
+
+fn try_enter_driver_op_at(
+    tag: &'static str,
+    caller: &'static Location<'static>,
+    site: Option<crate::step_slack::Site>,
+) -> Result<GateGuard, GateError> {
+    let mut ts = LOCK_STATE.get();
+    let outer = ts.try_enter_driver_op()?;
+    let token = outer.then(|| GATE.enter(Side::B, true, tag, caller, None, u64::MAX));
+    // The call is timed from its entry into the gate: the time a launch may wait for it.
+    let admitted = site.filter(|_| outer).map(crate::step_slack::entered);
+    LOCK_STATE.set(ts);
+
+    Ok(GateGuard {
+        kind: GuardKind::DriverOp,
+        token,
+        admitted,
+        _not_send: PhantomData,
+    })
 }
 
 /// Enters a CUDA graph launch, acquiring Tier 2 Side A only when [`ThreadLockState`] reports that
@@ -751,6 +805,7 @@ pub(crate) fn enter_graph_launch() -> GateGuard {
     GateGuard {
         kind: GuardKind::GraphLaunch,
         token,
+        admitted: None,
         _not_send: PhantomData,
     }
 }
