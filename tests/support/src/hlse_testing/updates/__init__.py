@@ -145,6 +145,24 @@ def reserved_bytes(
     )
 
 
+def sanitizer_samples(server: Server) -> int:
+    """The samples of the deployment's storage history, one a GPU and second,
+    in which storage was reserved for the sanitizer.
+
+    The sanitizer reserves device storage for as long as one of its sessions
+    lives and none between two sessions, so the count says whether a session
+    ran: none while a deployment only serves, and the verification of an
+    update while the update prepares.
+    """  # noqa: D205
+    rows = admin.query(
+        server,
+        "SELECT count(*) AS samples FROM stats"
+        " WHERE name = 'hlse_gpu_reserved_bytes'"
+        " AND labels['item'] = 'sanitizer' AND value > 0",
+    )
+    return int(rows[0]["samples"])
+
+
 def running_engine_pids(server: Server) -> set[int]:
     """The process ids of the deployment's main processes that run, as their
     latest ``process`` events state them.
