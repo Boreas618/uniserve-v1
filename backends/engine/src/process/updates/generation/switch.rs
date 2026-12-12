@@ -174,8 +174,11 @@ pub(crate) fn swap_schedule(
 /// switched serves from it, and its trial begins. The other groups switch during the trial, each
 /// as every rank installed it ([`Switching`]); the kept generation serves them until then.
 ///
-/// A generation of other graph options switches whole ([`switch_whole`]): `limits` are its
-/// schedulers' limits and the serving ones, which a failed switch restores.
+/// A generation whose runners compute it in shapes of their own (`kernels`) switches whole
+/// ([`switch_whole`]): a shape serves every bucket from its own graphs once its runner switched
+/// to it, so no bucket of it is left to switch during the trial. `limits` are its schedulers'
+/// limits and the serving ones, which a failed switch restores; `None` for a generation the
+/// runners compute in the serving shapes.
 ///
 /// `numerics` are what the kept generation's kernels and the generation's compute with. From
 /// the boundary the stamps move at, every scheduler keys the blocks of its batches by the
@@ -288,11 +291,11 @@ pub(crate) fn switch(
     }
 }
 
-/// [`switch`] of a generation of other graph options, whose runners' shapes switch whole: once
-/// every rank installed every bucket of the generation, every scheduler takes the schedule at one
-/// batch boundary, every rank switches to the generation whole, its shapes included, and
-/// the batches formed from there on carry `generation` as their stamps, fit `next`, the
-/// generation's limits ([`Message::SetGraphs`]), and key their blocks by `trial`, the trial's
+/// [`switch`] of a generation whose runners compute it in shapes of their own, which switch
+/// whole: once every rank installed the hottest buckets of the generation, every scheduler takes
+/// the schedule at one batch boundary, every rank switches to the generation whole, its shapes
+/// included, and the batches formed from there on carry `generation` as their stamps, fit `next`,
+/// the generation's limits ([`Message::SetGraphs`]), and key their blocks by `trial`, the trial's
 /// numerics ([`Message::Numerics`]). The trial begins with the boundary's end.
 ///
 /// # Errors
