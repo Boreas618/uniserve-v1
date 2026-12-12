@@ -1339,6 +1339,10 @@ fn load_rank(
                     .register_private_device(device, ::storage::StorageTag::Private)
                     .context("registering the serving rank's private VMM and window hooks")?
                     .map(Arc::new);
+                // The epoch's thread retires the guard once the epoch ended, whichever way.
+                if let Some(guard) = &private {
+                    crate::process::control::host::EpochContext::keep_accounting(guard);
+                }
                 let initial = platform::private::settle_initial_driver_bytes(
                     background,
                     device,

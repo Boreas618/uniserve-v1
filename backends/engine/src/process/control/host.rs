@@ -716,6 +716,11 @@ pub(crate) struct EpochContext {
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
     /// automatically when the epoch exits.
     checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
+    /// The accounting guards of this epoch's ranks ([`crate::storage::client::AccountingGuard`]),
+    /// which the epoch's thread retires with its capability once the epoch ended
+    /// ([`Self::retire_accounting`]): a guard's retirement waits for the release thread and
+    /// settles its device's measurement window, which no `Drop` may do.
+    accounting: Option<Arc<Mutex<Vec<Arc<crate::storage::client::AccountingGuard>>>>>,
 }
 
 /// RAII guard restoring the calling thread's previous [`EpochContext`], [`ops::SourceScope`],
@@ -785,7 +790,32 @@ impl EpochContext {
     /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
     pub(crate) fn with_checkpoint_scope(mut self) -> Self {
         self.checkpoints = Some(Arc::new(Mutex::new(Vec::new())));
+        self.accounting = Some(Arc::new(Mutex::new(Vec::new())));
         self
+    }
+
+    /// Keeps `guard`, the accounting guard of one of this epoch's ranks, for the epoch's thread to
+    /// retire once the epoch ended; outside an epoch context the caller retires it itself.
+    pub(crate) fn keep_accounting(guard: &Arc<crate::storage::client::AccountingGuard>) {
+        CURRENT_CONTEXT.with(|cell| {
+            if let Some(kept) = &cell.borrow().accounting {
+                lock(kept).push(Arc::clone(guard));
+            }
+        });
+    }
+
+    /// Retires the accounting guards this epoch's ranks registered, once everything that books
+    /// device storage under them (the ranks' communicators, weights and pools) was released:
+    /// each retirement waits for the release thread, then settles its device's window.
+    pub(crate) fn retire_accounting(&self, background: &platform::Background) {
+        let kept = self
+            .accounting
+            .as_ref()
+            .map(|kept| std::mem::take(&mut *lock(kept)))
+            .unwrap_or_default();
+        for guard in kept {
+            guard.retire(background);
+        }
     }
 
     /// Retains `checkpoint` for the lifetime of the active epoch (deduplicated by pointer
