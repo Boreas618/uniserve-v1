@@ -329,6 +329,47 @@ pub(crate) struct LoadedRank {
     pub(crate) loaded: Loaded,
 }
 
+impl LoadedRank {
+    /// Records in this sanitizer rank's profiles the exact activation peak of each of its replay
+    /// buckets, the temporary workspaces its native kernels' plan entries state included (such
+    /// as trtllm multi-CTA attention scratch), by walking the buckets under a workspace-sizing
+    /// context that allocates no device memory and launches no kernel
+    /// ([`size_sanitizer_workspaces`]). `open_sanitizer_ranks` sizes the rank's replay
+    /// activation region from these peaks, so the walk must have run by then.
+    ///
+    /// The plan entries are the modules' own, so the rank's `kernels` must hold their modules:
+    /// [`load_ranks`] calls this for a rank whose kernels it resolved, and a caller that loads
+    /// the modules itself calls it once it has bound them. A rank that computes no token step
+    /// has no replay bucket to size.
+    ///
+    /// # Errors
+    ///
+    /// A rank of no device, or what a bucket's sizing walk fails with.
+    pub(crate) fn size_replay_workspaces(&mut self) -> Result<()> {
+        let device = self
+            .model_runner
+            .device()
+            .context("a sanitizer rank serves no device")?;
+        let Loaded::Text(text) = &mut self.loaded;
+        if !super::model::computes_tokens(text.model.as_ref()) {
+            return Ok(());
+        }
+
+        let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
+        let partitionings = self.model_runner.partitionings(&text.block_axes);
+        let reached = size_sanitizer_workspaces(
+            &self.model_runner,
+            (&text.model, &text.config, &text.cache),
+            (device, &self.kernels),
+            (text.group.as_ref(), &text.union),
+            (text.has_content, &partitionings, inputs),
+        )?;
+        text.profiles.plan_peaks(&reached);
+        text.peaks.graph = text.profiles.region_bytes(inputs);
+        Ok(())
+    }
+}
+
 impl Drop for LoadedRank {
     fn drop(&mut self) {
         let Loaded::Text(text) = &mut self.loaded;
@@ -1897,31 +1938,11 @@ fn load_rank(
                 .finish()
                 .context("recording the sanitizer rank's own weights")?;
 
-            // Walk the sanitizer's replay buckets under a zero-GPU-allocation workspace-sizing
-            // context so `profiles` records exact native `hlse_plan` temporary workspaces
-            // (such as trtllm multi-CTA attention scratch) before `open_sanitizer_ranks` sizes the
-            // replay activation region.
-            let mut profiles = profiles;
-            let mut peaks = peaks;
-            if super::model::computes_tokens(model.as_ref()) && compiler.is_some() {
-                let inputs = step::ModelRunner::input_bytes(&meta_config, model.as_ref())?;
-                let partitionings = model_runner.partitionings(&groups_guard.block_axes);
-                let reached = size_sanitizer_workspaces(
-                    &model_runner,
-                    (&model, &meta_config, &meta_cache),
-                    (device, &kernels),
-                    (groups_guard.group.as_ref(), &union),
-                    (has_content, &partitionings, inputs),
-                )?;
-                profiles.plan_peaks(&reached);
-                peaks.graph = profiles.region_bytes(inputs);
-            }
-
             // The arena is sized when the rank opens, from the replay plan it computes
             // (`open_sanitizer_ranks`): until then it states the fewest units of the meta device.
             let units = least;
             let (group, block_axes) = groups_guard.take();
-            return Ok(LoadedRank {
+            let mut rank = LoadedRank {
                 model_runner,
                 client: Some(client),
                 store: Some(store),
@@ -1951,7 +1972,14 @@ fn load_rank(
                     media: None,
                     union,
                 })),
-            });
+            };
+            // A rank whose kernels this load resolved holds their modules now and sizes its
+            // replay workspaces here; a rank loaded with no compiler is given its modules by its
+            // caller, which sizes them once it has (`LoadedRank::size_replay_workspaces`).
+            if compiler.is_some() {
+                rank.size_replay_workspaces()?;
+            }
+            return Ok(rank);
         }
         Backing::Meta { .. } => {
             // The meta device allocates nothing, so each unit is one segment of it: its arena is
