@@ -704,23 +704,22 @@ impl Graphs {
             kernels,
             region,
             (state, inputs),
-            values,
-            slots,
+            (values, slots),
             None,
         )
     }
 
     /// Graphs that capture and replay on `stream` with `kernels`, wired to the slot's range
     /// `markers` (when present) and unregistering `stream` from `markers` when the final owner of
-    /// this serving stream drops.
+    /// this serving stream drops. `(values, slots)` is the input buffer as [`Graphs::new`] takes
+    /// it: the bytes of host values one replay copies and the slots it starts with.
     pub(crate) fn new_with_markers(
         background: &platform::Background,
         stream: Stream,
         kernels: Arc<Generation>,
         region: Lease,
         (state, inputs): (u64, u64),
-        values: u64,
-        slots: usize,
+        (values, slots): (u64, usize),
         markers: Option<Arc<crate::profiling::markers::Markers>>,
     ) -> Result<Self> {
         let device = stream.device();
@@ -2794,8 +2793,10 @@ impl Graphs {
         background: &platform::Background,
         runner: &dyn Forward,
         (bucket, kernels): (&Bucket, Arc<Generation>),
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        prepare_forward: impl FnOnce() -> Result<()>,
+        (fill, prepare_forward): (
+            impl FnOnce(&mut [u8]) -> Result<()>,
+            impl FnOnce() -> Result<()>,
+        ),
         dispatch_launch: impl FnOnce(
             Stream,
             platform::driver_gate::GroupMode,
@@ -2947,7 +2948,7 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         record: bool,
-    ) -> Result<(Vec<LaunchRecord>, Vec<u64>, Copies, (u64, u64))> {
+    ) -> Result<MetaForward> {
         context.reset();
         if record {
             context.record_launches();
@@ -3057,6 +3058,11 @@ impl Graphs {
         )))
     }
 }
+
+/// What a meta forward of a bucket states ([`Graphs::meta_forward`]): its launch table, the
+/// fingerprint of each entry, its input copies, and, of its calls compared one at a time, the
+/// most one carves from a shadow region and the most page-locked bytes one's comparison holds.
+type MetaForward = (Vec<LaunchRecord>, Vec<u64>, Copies, (u64, u64));
 
 /// The bytes a step's readback takes for `outputs`: each output's bytes from an [`ALIGNMENT`]
 /// boundary, as the readback lays them out one after another.
