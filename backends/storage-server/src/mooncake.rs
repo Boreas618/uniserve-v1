@@ -251,6 +251,9 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                 | Event::Session { .. }
                 | Event::Reclaim { .. }
                 | Event::LiftReclaim { .. }
+                | Event::DescribeRelease { .. }
+                | Event::Release { .. }
+                | Event::Hand { .. }
                 | Event::LocalCopy { .. }
                 | Event::FollowBatch { .. }
                 | Event::FollowEnded { .. } => {}
