@@ -34,6 +34,7 @@ use crate::executor::messages::{DataOperation, OperatedReply};
 use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
 use weights::MetaWeights;
+use platform::Background;
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, the
 /// device bytes the weights its load adds to the rank's take
@@ -234,7 +235,7 @@ impl WeightBinding {
     /// Another generation's models held, or a rank's load that failed: what the loads before it
     /// published is released, and the ranks serve as they did.
     pub(crate) fn load_models(
-        &self,
+        &self, background: &Background,
         workers: &[Arc<Worker>],
         generation: u64,
         options: &GraphOptions,
@@ -281,9 +282,9 @@ impl WeightBinding {
                 .map(|entry| {
                     entry.map(|(index, rank_kernels)| {
                         let slot_ctx = slot_ctx.clone();
-                        scope.spawn(move || {
+                        background.spawn_in(scope, move |background| {
                             let _ctx = slot_ctx.enter();
-                            self.load_rank(index, target, rank_kernels)
+                            self.load_rank(background, index, target, rank_kernels)
                         })
                     })
                 })
@@ -317,7 +318,7 @@ impl WeightBinding {
             }
         }
         if let Some(error) = failure {
-            if let Err(released) = self.forget_added(&drafting) {
+            if let Err(released) = self.forget_added(background, &drafting) {
                 tracing::warn!(%released, generation, "a failed load's weights were not released");
             }
             return Err(error);
@@ -329,7 +330,7 @@ impl WeightBinding {
 
     /// One rank's load of `target` through its store ([`Self::load_models`]).
     fn load_rank(
-        &self,
+        &self, background: &Background,
         index: usize,
         target: &Target,
         kernels: Arc<ops::Generation>,
@@ -372,7 +373,7 @@ impl WeightBinding {
         let opened = {
             let _load_guard = load_ctx.enter();
             let result = model
-                .model(target, weights.as_ref())
+                .model(target, &weights.bound(background))
                 .map_err(Error::Invalid);
             // Synchronize `load_stream` unconditionally before `weights.finish()` (which reads
             // tables back for launch-fingerprint equating) or `weights.abandon()` (which drops
@@ -382,7 +383,7 @@ impl WeightBinding {
             });
             result.and_then(|model| synced.map(|()| model))
         };
-        let loaded = opened.and_then(|model| Ok((model, weights.finish()?)));
+        let loaded = opened.and_then(|model| Ok((model, weights.finish(background)?)));
         let (model, order) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -393,7 +394,7 @@ impl WeightBinding {
                     .filter(|(key, writable)| !*writable && !serving.contains(key))
                     .map(|(key, _)| key)
                     .collect();
-                if let Err(released) = weights.forget(&added) {
+                if let Err(released) = weights.forget(background, &added) {
                     tracing::warn!(%released, "a failed load's weights were not released");
                 }
                 return Err(error);
@@ -424,7 +425,7 @@ impl WeightBinding {
     ///
     /// The first rank's store that refused to end a retention; every rank serves its new weights
     /// all the same.
-    pub(crate) fn commit_models(&self, generation: u64) -> Result<()> {
+    pub(crate) fn commit_models(&self, background: &Background, generation: u64) -> Result<()> {
         let drafting = {
             let mut held = lock(&self.models.drafting);
             match held.take() {
@@ -456,7 +457,7 @@ impl WeightBinding {
                 (Arc::clone(&rank.weights), released)
             };
             weights.commit_tables();
-            let result = weights.forget(&released);
+            let result = weights.forget(background, &released);
             if first.is_ok() {
                 first = result;
             }
@@ -471,7 +472,7 @@ impl WeightBinding {
     /// # Errors
     ///
     /// The first rank's store that refused to end a retention.
-    pub(crate) fn release_models(&self, generation: u64) -> Result<()> {
+    pub(crate) fn release_models(&self, background: &Background, generation: u64) -> Result<()> {
         let drafting = {
             let mut held = lock(&self.models.drafting);
             match held.take() {
@@ -482,7 +483,7 @@ impl WeightBinding {
                 }
             }
         };
-        self.forget_added(&drafting)
+        self.forget_added(background, &drafting)
     }
 
     /// Gives back the models a kernel generation before `generation` loaded, which a peer's
@@ -491,13 +492,13 @@ impl WeightBinding {
     /// # Errors
     ///
     /// As [`Self::release_models`].
-    pub(crate) fn release_models_before(&self, generation: u64) -> Result<()> {
+    pub(crate) fn release_models_before(&self, background: &Background, generation: u64) -> Result<()> {
         let earlier = lock(&self.models.drafting)
             .as_ref()
             .map(|drafting| drafting.generation)
             .filter(|held| *held < generation);
         match earlier {
-            Some(held) => self.release_models(held),
+            Some(held) => self.release_models(background, held),
             None => Ok(()),
         }
     }
@@ -659,12 +660,12 @@ impl WeightBinding {
     }
 
     /// Ends the retention of every weight `drafting`'s loads added, rank by rank.
-    fn forget_added(&self, drafting: &Drafting) -> Result<()> {
+    fn forget_added(&self, background: &Background, drafting: &Drafting) -> Result<()> {
         let mut first = Ok(());
         for loaded in &drafting.ranks {
             let weights = Arc::clone(&self.ranks[loaded.rank].weights);
             weights.release_tables();
-            let result = weights.forget(&loaded.added);
+            let result = weights.forget(background, &loaded.added);
             if first.is_ok() {
                 first = result;
             }

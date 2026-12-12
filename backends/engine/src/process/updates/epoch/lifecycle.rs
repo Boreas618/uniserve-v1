@@ -88,7 +88,7 @@ pub(crate) fn drain_for(
 ///
 /// A region the session does not state, or a rank's failure to release what the head withdrew.
 pub(crate) fn release(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     region: u8,
@@ -219,7 +219,7 @@ pub(crate) fn release(
                 .saturating_sub(bounded_mapped)
                 .min(info.borrowed_tail);
             if parkable > 0 && (unsegmented || (bounded_mapped as usize) >= table.len()) {
-                binding.park_dual_segments(&groups, region, parkable)?;
+                binding.park_dual_segments(background, &groups, region, parkable)?;
                 binding.place_peers(head, Some(&groups))?;
                 if !unsegmented && (bounded_mapped as usize) >= table.len() {
                     return Ok((Vec::new(), 0));
@@ -276,7 +276,7 @@ pub(crate) fn release(
         return Ok((Vec::new(), 0));
     }
 
-    let devices = binding.release_segments_bounded(&groups, region, keep_owned, bounded_mapped)?;
+    let devices = binding.release_segments_bounded(background, &groups, region, keep_owned, bounded_mapped)?;
     if let Some((owned_before, seg_units)) = owned_before_dual
         && let Some(after) = binding.dual_layout(&groups, region)?
     {
@@ -751,7 +751,7 @@ fn grow_region_to_target(
 /// capacity falls below `required_bytes[(scheduler, rw_num)]`, then runs `place_peers` and sends
 /// `Message::Resize` to each grown scheduler.
 fn grow_dual_rw_regions(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
@@ -832,7 +832,7 @@ fn grow_dual_rw_regions(
                                 .map_err(anyhow::Error::from)
                         },
                         |next_to| {
-                            binding.create_segments(groups, rw_num, Some(next_to))?;
+                            binding.create_segments(background, groups, rw_num, Some(next_to))?;
                             Ok(binding
                                 .dual_layout(groups, rw_num)?
                                 .map(|updated| (updated.owned, updated.mapped)))
@@ -847,7 +847,7 @@ fn grow_dual_rw_regions(
                                 "rolling back partial kv_rw grow after capacity refusal before bisecting"
                             );
                             binding
-                                .release_segments_bounded(groups, rw_num, cur_owned, cur_mapped)
+                                .release_segments_bounded(background, groups, rw_num, cur_owned, cur_mapped)
                                 .map(|_| ())
                                 .map_err(|rollback_error| {
                                     tracing::error!(
@@ -868,7 +868,7 @@ fn grow_dual_rw_regions(
                             && updated.parked_owned > 0
                         {
                             let _ =
-                                binding.map_free_segments(groups, rw_num, updated.parked_owned)?;
+                                binding.map_free_segments(background, groups, rw_num, updated.parked_owned)?;
                         }
                         return Ok((region, true));
                     }
@@ -1025,7 +1025,7 @@ pub(crate) fn promote(
         opening.reserve_ms = elapsed_ms(began);
 
         binding
-            .grow_step_pages()
+            .grow_step_pages(background)
             .context("pre-mapping the promoted engine's step pages")?;
     }
 

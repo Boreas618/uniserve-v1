@@ -96,6 +96,23 @@ impl Background {
         builder.spawn_scoped(scope, move || work(&Background::new(admission)))
     }
 
+    /// Starts a thread of `scope` that runs `work` with a capability of its own, admitted as this
+    /// one is, as [`std::thread::Scope::spawn`] starts one: the thread is unnamed, and a refusal
+    /// of the operating system panics. [`Self::spawn_scoped`] takes a [`Builder`] and returns the
+    /// refusal.
+    pub fn spawn_in<'scope, 'env, F, T>(
+        &self,
+        scope: &'scope Scope<'scope, 'env>,
+        work: F,
+    ) -> ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce(&Background) -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        let admission = self.admission.clone();
+        scope.spawn(move || work(&Background::new(admission)))
+    }
+
     /// The step slack this thread's driver calls wait for, when they yield to online steps.
     pub(crate) fn slack(&self) -> Option<&StepSlack> {
         match &self.admission {

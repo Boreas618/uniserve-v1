@@ -663,10 +663,10 @@ pub(crate) fn commit(
         )?;
     }
     binding
-        .commit_regions(generation)
+        .commit_regions(background, generation)
         .with_context(|| format!("giving back the regions generation {generation} replaced"))?;
     binding
-        .commit_models(generation)
+        .commit_models(background, generation)
         .with_context(|| format!("releasing the weights generation {generation} replaced"))?;
 
     let commit_schedules = || -> Result<()> {
@@ -748,7 +748,7 @@ pub(crate) fn rollback(
         // A device that did not roll back may still serve the generation: its regions and
         // models stay until the epoch ends.
         let (regions, models) = match &devices {
-            Ok(()) => give_back(binding, generation),
+            Ok(()) => give_back(background, binding, generation),
             Err(_) => (Ok(()), Ok(())),
         };
         if devices.is_ok()
@@ -1088,7 +1088,7 @@ pub(crate) fn reclaim_at_boundary(
 /// A device that did not release the generation, which keeps its regions and models until the
 /// epoch ends, or a region that was not given back.
 pub(crate) fn discard(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
 ) -> Result<()> {
@@ -1102,7 +1102,7 @@ pub(crate) fn discard(
     // A device that did not release the generation may still hold its shapes: its regions and
     // models stay until the epoch ends.
     let (regions, models) = match &released {
-        Ok(()) => give_back(binding, generation),
+        Ok(()) => give_back(background, binding, generation),
         Err(_) => (Ok(()), Ok(())),
     };
     released.and(regions).and(models)
@@ -1110,12 +1110,12 @@ pub(crate) fn discard(
 
 /// Gives back the regions and the models of generation `generation`, which no device serves or
 /// holds any longer: each whatever the other did.
-fn give_back(binding: &WeightBinding, generation: u64) -> (Result<()>, Result<()>) {
+fn give_back(background: &Background, binding: &WeightBinding, generation: u64) -> (Result<()>, Result<()>) {
     let regions = binding
-        .release_regions(generation)
+        .release_regions(background, generation)
         .with_context(|| format!("giving back the regions of generation {generation}"));
     let models = binding
-        .release_models(generation)
+        .release_models(background, generation)
         .with_context(|| format!("giving back the models of generation {generation}"));
     (regions, models)
 }

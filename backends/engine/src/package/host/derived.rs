@@ -28,6 +28,7 @@ use weights::Provenance;
 use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
 use crate::storage::allocation::Storage;
+use platform::Background;
 
 /// A pure view transformation applied to a pending open-time tensor.
 #[derive(Clone, Debug)]
@@ -464,7 +465,7 @@ impl DerivedGraph {
     /// Finalizes `root` (and any unfinalized external live dependency groups first) through
     /// `loader.derive`, leaving dead intermediate temporaries unallocated on a Storage Server hit.
     fn finalize_group(
-        &mut self,
+        &mut self, background: &Background,
         root: usize,
         live: &[bool],
         visiting: &mut BTreeSet<usize>,
@@ -533,7 +534,7 @@ impl DerivedGraph {
         let retained = loader
             .derive(&output_refs, &mut |writable_live| {
                 let outcome =
-                    self.run_group_on_miss(root, &live_members, &dead_members, writable_live);
+                    self.run_group_on_miss(background, root, &live_members, &dead_members, writable_live);
                 match outcome {
                     Ok(()) => Ok(()),
                     Err(reason) => {
@@ -567,7 +568,7 @@ impl DerivedGraph {
     /// scratch storage only for dead intermediate temporaries and freeing it after synchronizing
     /// the active stream.
     fn run_group_on_miss(
-        &self,
+        &self, background: &Background,
         root: usize,
         live_members: &[usize],
         dead_members: &[usize],
@@ -580,7 +581,7 @@ impl DerivedGraph {
         let mut visiting_dead: BTreeSet<usize> = BTreeSet::new();
 
         // Populate dead external dependency groups recursively in topological order.
-        self.materialize_dead_deps(
+        self.materialize_dead_deps(background, 
             root,
             &mut visited_dead,
             &mut visiting_dead,
@@ -591,7 +592,7 @@ impl DerivedGraph {
 
         // Allocate transient scratch for any dead members inside `root` itself.
         for &dead in dead_members {
-            let tensor = self.alloc_ephemeral(dead, &mut ephemeral_storage, &mut pending_fills)?;
+            let tensor = self.alloc_ephemeral(background, dead, &mut ephemeral_storage, &mut pending_fills)?;
             ephemeral_tensors.insert(dead, tensor);
         }
 
@@ -632,7 +633,7 @@ impl DerivedGraph {
     /// Recursively computes any unmaterialized dead external dependency groups into
     /// `ephemeral_tensors`.
     fn materialize_dead_deps(
-        &self,
+        &self, background: &Background,
         group_root: usize,
         visited: &mut BTreeSet<usize>,
         visiting: &mut BTreeSet<usize>,
@@ -658,7 +659,7 @@ impl DerivedGraph {
                 continue;
             }
             visiting.insert(dep_root);
-            self.materialize_dead_deps(
+            self.materialize_dead_deps(background, 
                 dep_root,
                 visited,
                 visiting,
@@ -672,7 +673,7 @@ impl DerivedGraph {
                 .as_ref()
                 .ok_or_else(|| "missing dead dependency group".to_owned())?;
             for &member in &dep_group.members {
-                let tensor = self.alloc_ephemeral(member, ephemeral_storage, pending_fills)?;
+                let tensor = self.alloc_ephemeral(background, member, ephemeral_storage, pending_fills)?;
                 ephemeral_tensors.insert(member, tensor);
             }
             for (_, step) in &dep_group.steps {
@@ -686,7 +687,7 @@ impl DerivedGraph {
     /// a cache-miss replay (`load_model_weights` enters a 0-byte `ops::Context` region, so
     /// temporary scratch allocates directly via `Storage::linear` rather than `ops::empty`).
     fn alloc_ephemeral(
-        &self,
+        &self, background: &Background,
         buf_id: usize,
         storages: &mut Vec<Arc<Storage>>,
         pending_fills: &mut Vec<platform::Event<platform::Recording>>,
@@ -705,7 +706,7 @@ impl DerivedGraph {
                     .elem_count()
                     .checked_mul(elem)
                     .ok_or_else(|| format!("derived temporary {:?} overflows", buf.shape))?;
-                let storage = Storage::linear(device, bytes.max(1))
+                let storage = Storage::linear(background, device, bytes.max(1))
                     .map_err(|error| format!("allocating derived temporary: {error}"))?;
                 if bytes > 0 {
                     // Reuse the active execution stream so zeroing is ordered ahead of the
