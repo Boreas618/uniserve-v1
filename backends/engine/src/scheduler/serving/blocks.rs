@@ -2469,7 +2469,7 @@ impl Scheduler {
             }
         }
         for (rw, deficit) in deficits {
-            self.request_arena_expansion(rw, deficit, false, 0);
+            self.request_arena_expansion(rw, deficit, 0);
         }
         needs.keys().any(|&arena| self.arenas.is_expanding(arena))
     }
