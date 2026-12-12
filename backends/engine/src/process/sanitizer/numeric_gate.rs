@@ -176,9 +176,10 @@ enum StepKind {
     Rows { start: usize, len: usize },
 }
 
-/// Pairs `reference`'s scored steps with `plan`'s in order, for a reference published before
-/// rows stated their places ([`StepOutputs::places`]): the `n`-th scored step of the one with
-/// the `n`-th of the other, row by row. A slot whose committed length differs between the two
+/// Pairs `reference`'s scored steps with `plan`'s in order, for a reference that states no
+/// places of its rows ([`StepOutputs::places`]), as a build before them published, or no
+/// speculative decoding, whose places are dropped as it is read: the `n`-th scored step of the
+/// one with the `n`-th of the other, row by row. A slot whose committed length differs between the two
 /// after a step diverged, and its later rows are not compared. This holds only when both
 /// replayed the same steps: a reference whose scored steps differ in number or rows (another
 /// speculative stride) is refused as such.
@@ -188,8 +189,9 @@ fn by_step_order<'a>(
     tally: &mut GateTally,
     (step_works, row_tasks): (&mut Vec<StepWork>, &mut Vec<RowPair<'a>>),
 ) {
-    let other_steps = "the predecessor's reference predates row places and replayed other steps \
-                       than the target (another speculative configuration)";
+    let other_steps = "the predecessor's reference states no speculative decoding and replayed \
+                       other steps than the target (another speculative configuration): update \
+                       the predecessor to a build that states it first";
     if ref_scored.len() != plan_scored.len() {
         step_works.push(StepWork {
             index: 0,

@@ -21,7 +21,7 @@ use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, GateTally, Ve
 use super::super::poison::{PoisonTampering, build_poison_layout};
 use super::super::progress::Progress;
 use super::super::published::{
-    Identity, Publisher, build_digest_of, checkpoint_of, config_digest_of, format_of,
+    Identity, Publisher, Speculation, build_digest_of, checkpoint_of, config_digest_of, format_of,
     kernel_digest_of, options_digest_of, weights_digest_of,
 };
 use super::super::replay::{
@@ -60,6 +60,9 @@ pub(super) struct Session {
     pub(super) calibrated: bool,
     pub(super) staged: Option<StagedCandidate>,
     pub(super) identity: Identity,
+    /// The pinned Gen 0 `GoldenRef` graph options as the sanitizer judges them ([`judged`]): the
+    /// options the epoch's own model runs under when it replays another epoch's steps.
+    pub(super) golden: GraphOptions,
     pub(super) publisher: Publisher,
     pub(super) golden_full_elapsed: Duration,
     /// `(kernel_digest, options_digest)` pairs already verified in this epoch (Gen 0 plus every
@@ -213,6 +216,7 @@ impl Session {
             build_digest: build_digest_of(compiler.build()),
             kernel_digest,
             options_digest,
+            speculative: Some(Speculation::of(&judged(&spec.golden))),
         };
         let mut verified_fingerprints = BTreeSet::new();
         if kernel_digest != [0; 32] && options_digest != [0; 32] {
@@ -232,6 +236,7 @@ impl Session {
             calibrated: false,
             staged: None,
             identity,
+            golden: judged(&spec.golden),
             publisher,
             golden_full_elapsed,
             verified_fingerprints,
@@ -484,7 +489,7 @@ impl Session {
             false => build_remodeled_candidates(
                 &mut self.ranks,
                 &self.compiler,
-                &self.plan.full.buckets,
+                (&self.plan.full.buckets, None),
                 generation,
                 (&sources, stated),
                 self.offloaded,

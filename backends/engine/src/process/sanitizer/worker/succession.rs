@@ -1,6 +1,7 @@
 //! Pinned Gen 0 `GoldenRef` matched-sample self-calibration over the session's real batches,
 //! `HSB1` reference publishing, and cross-epoch succession verification (`Session::succeed`).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -12,11 +13,13 @@ use super::super::Succession;
 use super::super::group::Peers;
 use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, Verdict, evaluate_gate};
 use super::super::poison::PoisonTampering;
+use super::super::published::Speculation;
 use super::super::replay::{
-    CalibratedPlan, StepOutputs, SuiteOutputs, batch_digest, calibration_batches,
-    is_verbatim_row_prefix,
+    CalibratedPlan, ReplayPlan, ReplayShape, StepOutputs, SuiteOutputs, batch_digest,
+    calibration_batches, is_verbatim_row_prefix,
 };
 use super::Failure;
+use super::candidate::{build_remodeled_candidates, needs_wider_pages, release_candidates};
 use super::memory::settle_nvml_outside;
 use super::replay::{
     ReplayRun, calibrate, merge_calibration_baselines, needs_forced_rerun,
@@ -560,6 +563,30 @@ impl Session {
         let baseline_outputs = published.as_ref().map(|published| &published.outputs);
         let pred_calibration = published.as_ref().map(|published| published.calibration);
 
+        // A predecessor that speculated otherwise replayed other steps (a verification step of
+        // one position more per draft, and so fewer steps), whose reductions run in another
+        // order than the target's own steps. The target then replays the predecessor's steps
+        // with its own model, so the comparison measures the code alone, as a candidate
+        // generation of other speculative options is replayed in its epoch's steps.
+        // A reference that states no speculation (one a build before it published) is aligned
+        // by step order instead, which refuses steps of another speculation as such.
+        let local_speculation = published
+            .as_ref()
+            .and_then(|published| published.identity.speculative.clone())
+            .filter(|theirs| Some(theirs) != self.identity.speculative.as_ref());
+        let predecessor_speculation = peers.agree(local_speculation, |parts| {
+            parts.into_iter().flatten().next()
+        })?;
+        if let Some(speculation) = predecessor_speculation {
+            return self.judge_in_predecessor_steps(
+                predecessor,
+                (speculation, &forced_skeleton),
+                (baseline_outputs.cloned(), pred_calibration, narrowed_note),
+                (tolerance, read_ms),
+                peers,
+            );
+        }
+
         // If every rank's already-computed free-running `golden_full` chose the exact same next
         // inputs as the predecessor on every feeding scored step, a forced re-run would feed the
         // identical inputs at every step and can be skipped without altering any comparison or
@@ -705,5 +732,281 @@ impl Session {
             verdict,
             reordered,
         })
+    }
+}
+
+/// The candidate generation number of the target's model replaying its predecessor's steps
+/// ([`Session::judge_in_predecessor_steps`]): one no update numbers, as an update's
+/// generations count up from the epoch's Gen 0.
+const PREDECESSOR_STEPS: u64 = u64::MAX;
+
+/// Derives the judged [`GraphOptions`] under which the target's own model replays a predecessor
+/// epoch's speculative steps: keeps the target's own package and builtins (`golden`), applies the
+/// predecessor's five speculative options (`speculation`), and normalizes synthetic acceptance as
+/// every sanitizer replay does ([`super::candidate::judged`]).
+pub(super) fn predecessor_replay_options(
+    golden: &proto::config::GraphOptions,
+    speculation: &Speculation,
+) -> proto::config::GraphOptions {
+    let mut replay = golden.clone();
+    replay.num_draft_tokens = speculation.drafts;
+    replay.rejection_sample_method = speculation.rejection;
+    replay.draft_sample_method = speculation.drafting;
+    replay.synthetic_acceptance_length = speculation.acceptance_length;
+    replay.drafter = speculation.drafter.clone();
+    super::candidate::judged(&replay)
+}
+
+/// Core session-layer orchestration of [`Session::judge_in_predecessor_steps`]: plans the pinned
+/// batch under the predecessor's speculative stride, builds the target model under
+/// [`predecessor_replay_options`], runs forced replay, unconditionally releases the temporary
+/// candidates regardless of replay outcome, tallies against `reference`, merges calibration, and
+/// publishes before returning the gate verdict.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_in_steps<S, C, Build, Replay, Release, Calibrate, Publish>(
+    ctx: &mut S,
+    predecessor: u64,
+    (golden, batch, shape, page, own_drafts): (
+        &proto::config::GraphOptions,
+        &super::super::replay::ReplayBatch,
+        &ReplayShape,
+        u32,
+        u32,
+    ),
+    (speculation, reference, pred_calibration, narrowed_note): (
+        &Speculation,
+        Option<&SuiteOutputs>,
+        Option<CalibrationBaseline>,
+        Option<String>,
+    ),
+    (tolerance, read_ms): (f64, u64),
+    peers: &Peers,
+    build: Build,
+    replay: Replay,
+    release: Release,
+    calibrate: Calibrate,
+    publish: Publish,
+) -> std::result::Result<Succession, Failure>
+where
+    Build: FnOnce(
+        &mut S,
+        &ReplayPlan,
+        &proto::config::GraphOptions,
+    ) -> std::result::Result<C, Failure>,
+    Replay: FnOnce(
+        &mut S,
+        &mut C,
+        &ReplayPlan,
+    )
+        -> anyhow::Result<Vec<(bool, Option<SuiteOutputs>, Option<PoisonTampering>)>>,
+    Release: FnOnce(&mut S, C) -> std::result::Result<(), Failure>,
+    Calibrate: FnOnce(&mut S) -> std::result::Result<(Duration, CalibrationBaseline), Failure>,
+    Publish: FnOnce(&mut S) -> std::result::Result<(), Failure>,
+{
+    let cancel = peers.cancel_signal();
+    let step_shape = ReplayShape {
+        drafts: speculation.drafts,
+        // The serving buckets are those of the epoch's own steps; the predecessor's steps take
+        // buckets of their own.
+        serving_buckets: Vec::new(),
+        ..shape.clone()
+    };
+    let plan = CalibratedPlan::build(batch, &step_shape, page).map_err(|error| {
+        Failure::clean(format!(
+            "planning the replay of epoch {predecessor}'s speculative steps: {error:#}"
+        ))
+    })?;
+    let replay_options = predecessor_replay_options(golden, speculation);
+
+    let suite_began = Instant::now();
+    let mut built = build(ctx, &plan.full, &replay_options)?;
+    let replayed = replay(ctx, &mut built, &plan.full);
+    // The target's model in the predecessor's steps is given back whatever the replay did.
+    let released = release(ctx, built);
+    let results = replayed.map_err(|error| {
+        if cancel.is_cancelled() {
+            Failure::cancelled(format!("{error:#}"))
+        } else {
+            Failure::poisoned(format!(
+                "replaying epoch {predecessor}'s speculative steps with the target's model: \
+                 {error:#}"
+            ))
+        }
+    })?;
+    released?;
+    let suite_ms = suite_began.elapsed().as_millis() as u64;
+
+    let tally_began = Instant::now();
+    let candidates: Vec<(bool, Option<&SuiteOutputs>)> = results
+        .iter()
+        .map(|(computes_logits, suite, _)| (*computes_logits, suite.as_ref()))
+        .collect();
+    let mut tally = tally_against_predecessor(&plan.full, reference, &candidates);
+    for (_, _, tampering) in &results {
+        tally.record_poison(tampering.clone());
+    }
+    let stepped = format!(
+        "the target replayed epoch {predecessor}'s speculative steps ({} drafts, against its \
+         own {own_drafts})",
+        speculation.drafts
+    );
+    let note = Some(match narrowed_note {
+        Some(narrowed) => format!("{stepped}; {narrowed}"),
+        None => stepped,
+    });
+    let local_pred_cal = pred_calibration.unwrap_or_default();
+    let (merged_tally, note, pred_cal) = peers.agree((tally, note, local_pred_cal), |parts| {
+        let mut tallies = Vec::with_capacity(parts.len());
+        let mut first_note = None;
+        let mut cals = Vec::with_capacity(parts.len());
+        for (t, n, c) in parts {
+            tallies.push(t);
+            if first_note.is_none() {
+                first_note = n;
+            }
+            cals.push(c);
+        }
+        let mut iter = tallies.into_iter();
+        let mut merged = iter.next().unwrap_or_default();
+        for later in iter {
+            merged.merge(later);
+        }
+        (merged, first_note, merge_calibration_baselines(cals))
+    })?;
+    let tally_ms = tally_began.elapsed().as_millis() as u64;
+
+    // The steps differ from the epoch's own, so no exact match spares the calibration: the epoch
+    // calibrates its own natural noise and takes the larger of the two baselines.
+    let (cal_elapsed, own_cal) = calibrate(ctx)?;
+    let effective_cal = merge_calibration_baselines([pred_cal, own_cal]);
+    let metrics = merged_tally.into_metrics(effective_cal, tolerance);
+    publish(ctx)?;
+    tracing::info!(
+        predecessor,
+        read_ms,
+        suite_ms,
+        tally_ms,
+        calibration_ms = cal_elapsed.as_millis() as u64,
+        drafts = speculation.drafts,
+        own_drafts,
+        rows = metrics.rows,
+        d_max = metrics.d_max,
+        eps_nat_max = metrics.eps_nat_max,
+        "sanitizer compared its model in the predecessor's speculative steps against the \
+         predecessor's reference"
+    );
+    let verdict = evaluate_gate(&metrics, tolerance);
+    Ok(Succession::Judged {
+        metrics: Box::new(metrics),
+        verdict,
+        reordered: note,
+    })
+}
+
+impl Session {
+    /// Judges this epoch against its predecessor's published reference when the predecessor
+    /// speculated otherwise (`speculation`): the target's own model (`Session::golden`) replays
+    /// the pinned batch in the predecessor's steps, a plan of the predecessor's speculation over
+    /// the same rows, built beside the epoch's own ranks as a candidate generation is
+    /// (`build_remodeled_candidates`) within the sanitizer's memory, teacher-forced onto the
+    /// reference's inputs (`forced`), and given back once compared. The tally, the calibration
+    /// (the larger of the predecessor's and the epoch's own) and the bounds are those of every
+    /// other cross-epoch judgement; the judgement states that the target replayed its
+    /// predecessor's speculative steps. The epoch's own Gen 0 reference, under its own options,
+    /// is published as it is otherwise.
+    fn judge_in_predecessor_steps(
+        &mut self,
+        predecessor: u64,
+        (speculation, forced): (Speculation, &SuiteOutputs),
+        (reference, pred_calibration, narrowed_note): (
+            Option<SuiteOutputs>,
+            Option<CalibrationBaseline>,
+            Option<String>,
+        ),
+        (tolerance, read_ms): (f64, u64),
+        peers: &Peers,
+    ) -> std::result::Result<Succession, Failure> {
+        let cancel = peers.cancel_signal();
+        let sources = Arc::new(
+            crate::modules::sources(&self.golden.builtins, self.golden.package.as_deref(), None)
+                .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
+        );
+        let own_drafts = self
+            .identity
+            .speculative
+            .as_ref()
+            .map_or(0, |own| own.drafts);
+        let golden = self.golden.clone();
+        let batch = self.plan.batch.clone();
+        let shape = self.shape.clone();
+        let page = self.page;
+
+        judge_in_steps(
+            self,
+            predecessor,
+            (&golden, &batch, &shape, page, own_drafts),
+            (
+                &speculation,
+                reference.as_ref(),
+                pred_calibration,
+                narrowed_note,
+            ),
+            (tolerance, read_ms),
+            peers,
+            |session, plan, replay_options| {
+                let required_pages = needs_wider_pages(&plan.pages, &session.plan.full.pages)
+                    .then_some(plan.pages.as_slice());
+                build_remodeled_candidates(
+                    &mut session.ranks,
+                    &session.compiler,
+                    (&plan.buckets, required_pages),
+                    PREDECESSOR_STEPS,
+                    (&sources, replay_options),
+                    session.offloaded,
+                    cancel,
+                )
+            },
+            |session, candidates: &mut Vec<super::candidate::Candidate>, plan| {
+                let forced_per_rank: Vec<Option<SuiteOutputs>> = session
+                    .ranks
+                    .iter()
+                    .map(|rank| rank.golden_outputs.is_some().then(|| forced.clone()))
+                    .collect();
+                let results = run_replay_suites_with_forced(
+                    &mut session.ranks,
+                    Some(candidates.as_mut_slice()),
+                    plan,
+                    &forced_per_rank,
+                    ReplayRun {
+                        phase: "succeed_predecessor_steps",
+                        verify_poison: true,
+                    },
+                    peers,
+                )?;
+                Ok(session
+                    .ranks
+                    .iter()
+                    .zip(results)
+                    .map(|(rank, (suite, tampering))| {
+                        (rank.golden_outputs.is_some(), suite, tampering)
+                    })
+                    .collect())
+            },
+            |session, candidates| {
+                release_candidates(
+                    &session.ranks,
+                    &session.compiler,
+                    candidates,
+                    true,
+                    "release_predecessor_steps",
+                    session.offloaded,
+                )
+            },
+            |session| {
+                let elapsed = session.ensure_calibrated(peers)?;
+                Ok((elapsed, session.calibration))
+            },
+            |session| session.publish(peers),
+        )
     }
 }

@@ -1071,17 +1071,36 @@ fn run_replay_suite(
     run: ReplayRun,
     (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
-    let (runner, union_owner, region, kernels) = match candidate {
+    let (runner, union_owner, region, kernels, cache, tables, poison_layout) = match candidate {
         Some(candidate) => {
             let kernels = Arc::clone(&candidate.kernels);
+            let (cache, tables, poison_layout) = match candidate.pool.as_ref() {
+                Some(pool) => (
+                    pool.cache.as_deref().unwrap_or(&rank.cache),
+                    &pool.tables,
+                    &pool.poison_layout,
+                ),
+                None => (&*rank.cache, &rank.tables, &rank.poison_layout),
+            };
             match candidate.replacement.as_ref() {
                 Some((_, runner, region, _)) => (
                     Arc::clone(runner),
                     Some(Arc::clone(&rank.runner)),
                     region.as_ref().map_or(&rank.region, |(region, _)| region),
                     kernels,
+                    cache,
+                    tables,
+                    poison_layout,
                 ),
-                None => (Arc::clone(&rank.runner), None, &rank.region, kernels),
+                None => (
+                    Arc::clone(&rank.runner),
+                    None,
+                    &rank.region,
+                    kernels,
+                    cache,
+                    tables,
+                    poison_layout,
+                ),
             }
         }
         None => (
@@ -1089,16 +1108,19 @@ fn run_replay_suite(
             None,
             &rank.region,
             Arc::clone(&rank.kernels),
+            &*rank.cache,
+            &rank.tables,
+            &rank.poison_layout,
         ),
     };
     let mut side = RankSide {
         runner,
         union_owner,
         device: rank.device,
-        cache: &rank.cache,
-        poison_layout: &rank.poison_layout,
+        cache,
+        poison_layout,
         region,
-        tables: &rank.tables,
+        tables,
         stream: &rank.stream,
         readback: &mut rank.readback,
         kernels,
