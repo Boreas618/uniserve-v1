@@ -29,13 +29,17 @@
 //! that found it. Every module the root holds stays at its place: a publication of a key that
 //! finds its module keeps it ([`Cache::publish`]).
 
-use std::fs::File;
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::child::Cancellation;
 use crate::key::{Key, Toolchains};
 use crate::seal::{self, SealKey, Trust};
 use crate::{Error, Result};
@@ -46,6 +50,10 @@ pub const COMMITTED: &str = ".committed";
 /// The file a root records the toolchain identity its modules were compiled with in, which a
 /// host without a toolchain computes its keys against ([`Cache::toolchain`]).
 pub const TOOLCHAIN: &str = "toolchain";
+
+/// The directory of the writable root that holds immutable per-identity toolchain records so
+/// multiple hosts sharing a writable root with distinct toolchains never overwrite one another.
+const TOOLCHAINS: &str = "toolchains";
 
 /// The prefix of a temporary directory's name in the writable root.
 const TEMPORARY: &str = ".staged-";
@@ -65,8 +73,26 @@ const LOGS: &str = ".logs";
 /// no key is spelled so, so it is never taken for a module.
 const SELECTIONS: &str = "selections";
 
-/// Age after which an orphaned `.staged-*` directory left by a crashed build is swept on startup.
-const STALE_STAGED_AGE: Duration = Duration::from_secs(60 * 60);
+/// Exclusive cross-process lock guard for compiling one module key ([`Cache::hold`]).
+///
+/// Dropping the guard unlinks the lock file while still holding the `flock` (using the inode
+/// re-verification protocol on acquisition so concurrent waiters never lock an unlinked inode),
+/// unlocks it explicitly, and closes its write sentinel so `.locks/` never grows unboundedly and
+/// cross-process `inotify` waiters wake immediately.
+#[derive(Debug)]
+pub struct KeyLock {
+    path: PathBuf,
+    lock_file: File,
+    write_sentinel: File,
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = self.lock_file.unlock();
+        let _ = &self.write_sentinel;
+    }
+}
 
 /// What a committed module's record states: what built it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,7 +133,7 @@ impl Cache {
             std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
         }
         let key = SealKey::in_directory(&writable.join(KEYS))?;
-        sweep_stale_staged(&writable);
+        sweep_orphaned_staged(&writable);
         Ok(Self {
             read_only,
             writable,
@@ -195,7 +221,9 @@ impl Cache {
     ///
     /// [`Error::Io`] when `writable` cannot be created.
     pub fn prepare_selection_root(writable: &Path) -> Result<()> {
-        std::fs::create_dir_all(writable).map_err(|error| Error::io(writable, error))
+        std::fs::create_dir_all(writable).map_err(|error| Error::io(writable, error))?;
+        sweep_orphaned_selections(writable);
+        Ok(())
     }
 
     /// Reads the first recorded kernel selection `(module, name)` from `read_only` roots in order
@@ -246,14 +274,28 @@ impl Cache {
         let directory = writable.join(module);
         std::fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
         let path = directory.join(name);
-        let staged = directory.join(format!("{TEMPORARY}{}", seal::unique_tag()));
+        let tag = seal::unique_tag().map_err(|error| Error::io(&path, error))?;
+        let staged = directory.join(format!("{TEMPORARY}{tag}"));
 
-        let written = File::create(&staged).and_then(|mut file| {
-            file.write_all(proposal)?;
-            file.sync_all()
-        });
+        let staged_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|error| Error::io(&staged, error))?;
+        // Hold an exclusive `flock` on the staged file for its entire lifetime so crash cleanup
+        // can prove via non-blocking `try_lock` that no writer is active before removing orphans.
+        if let Err(error) = staged_file.lock() {
+            let _ = std::fs::remove_file(&staged);
+            return Err(Error::io(&staged, error));
+        }
+        let mut staged_file = staged_file;
+        let written = staged_file
+            .write_all(proposal)
+            .and_then(|()| staged_file.sync_all());
         let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
         let _ = std::fs::remove_file(&staged);
+        let _ = staged_file.unlock();
+        drop(staged_file);
         match linked {
             Ok(()) => {
                 seal::sync_dir(&directory).map_err(|error| Error::io(&directory, error))?;
@@ -269,55 +311,161 @@ impl Cache {
     /// The toolchain identities the first read-only root that records them was compiled with: what
     /// a host without a toolchain computes its keys against, so it finds the modules a release
     /// shipped.
-    pub fn toolchain(&self) -> Option<Toolchains> {
-        self.read_only.iter().find_map(|root| {
-            let text = std::fs::read_to_string(root.join(TOOLCHAIN)).ok()?;
-            serde_json::from_str::<Toolchains>(text.trim()).ok()
-        })
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when an existing `toolchain` record cannot be read; [`Error::Altered`] when
+    /// it does not parse as JSON [`Toolchains`].
+    pub fn toolchain(&self) -> Result<Option<Toolchains>> {
+        for root in &self.read_only {
+            let path = root.join(TOOLCHAIN);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(Error::io(&path, error)),
+            };
+            let parsed = serde_json::from_str::<Toolchains>(text.trim()).map_err(|error| {
+                Error::altered(&path, format!("invalid toolchain record JSON: {error}"))
+            })?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
     }
 
-    /// Records `toolchains` as the toolchain identities the writable root's modules are compiled
-    /// with, for a host that mounts this root read-only.
+    /// Records `toolchains` under an immutable per-identity file (`toolchains/<all>.json`) so
+    /// multiple hosts sharing a writable root never overwrite one another, and publishes the
+    /// root-level `toolchain` file via first-writer-wins hard link when absent for read-only
+    /// release consumers.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when the record cannot be written.
     pub fn record_toolchain(&self, toolchains: &Toolchains) -> Result<()> {
-        let path = self.writable.join(TOOLCHAIN);
         #[expect(
             clippy::expect_used,
             reason = "Toolchains contains only strings and always serializes"
         )]
         let bytes = serde_json::to_vec_pretty(toolchains).expect("toolchains serialize");
-        // Skip rewriting when the on-disk record already matches to avoid unnecessary shared-FS churn.
-        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
-            return Ok(());
-        }
-        let staged = self
-            .writable
-            .join(format!(".{TOOLCHAIN}.{}", seal::unique_tag()));
-        let written = File::create(&staged)
-            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
-            .and_then(|()| std::fs::rename(&staged, &path))
-            .and_then(|()| seal::sync_dir(&self.writable));
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&staged);
-            return Err(Error::io(&path, error));
-        }
-        Ok(())
+        let per_id_dir = self.writable.join(TOOLCHAINS);
+        std::fs::create_dir_all(&per_id_dir).map_err(|error| Error::io(&per_id_dir, error))?;
+        let per_id_name = if crate::cargo::is_safe_name(&toolchains.all) {
+            format!("{}.json", toolchains.all)
+        } else {
+            format!("{}.json", crate::key::digest(toolchains.all.as_bytes()))
+        };
+        let per_id_path = per_id_dir.join(per_id_name);
+        write_once_hard_link(&per_id_path, &bytes)?;
+
+        // Populate root-level `toolchain` via first-writer-wins hard link so single-toolchain
+        // release roots expose it to read-only consumers without multi-host clobbering.
+        let root_path = self.writable.join(TOOLCHAIN);
+        write_once_hard_link(&root_path, &bytes)
     }
 
-    /// Holds the compilation of `key` for this process until the guard drops, waiting for
-    /// another process that holds it, so a key is compiled once whichever process asks first.
+    /// Holds the compilation of `key` for this process until the returned [`KeyLock`] drops,
+    /// waiting for another process that holds it, so a key is compiled once whichever process asks
+    /// first.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when the lock file cannot be created or locked.
-    pub fn hold(&self, key: &Key) -> Result<File> {
-        let path = self.writable.join(LOCKS).join(key.as_str());
-        let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
-        file.lock().map_err(|error| Error::io(&path, error))?;
-        Ok(file)
+    pub fn hold(&self, key: &Key) -> Result<KeyLock> {
+        self.hold_cancellable(key, None)
+    }
+
+    /// As [`Self::hold`], stopping promptly with [`Error::Cancelled`] if `cancel` fires while
+    /// waiting for another process to release `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cancelled`] when `cancel` fires; [`Error::Io`] when the lock file cannot be
+    /// created, watched, or locked.
+    pub fn hold_cancellable(&self, key: &Key, cancel: Option<&Cancellation>) -> Result<KeyLock> {
+        let locks_dir = self.writable.join(LOCKS);
+        let path = locks_dir.join(key.as_str());
+        let inotify = match cancel {
+            Some(_) => {
+                Some(watch_locks_dir(&locks_dir).map_err(|error| Error::io(&locks_dir, error))?)
+            }
+            None => None,
+        };
+
+        loop {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
+            if let Some(ref inotify_fd) = inotify {
+                drain_nonblocking(inotify_fd.as_raw_fd());
+            }
+
+            let file = open_lock_readonly(&path).map_err(|error| Error::io(&path, error))?;
+            let locked = match cancel {
+                None => {
+                    file.lock().map_err(|error| Error::io(&path, error))?;
+                    true
+                }
+                Some(_) => file.try_lock().is_ok(),
+            };
+            if locked {
+                // Re-verify that the locked fd still refers to the current directory entry so
+                // unlinking on release never lets two holders run on different inodes.
+                let fd_meta = file.metadata().map_err(|error| Error::io(&path, error))?;
+                let same_inode = match std::fs::symlink_metadata(&path) {
+                    Ok(path_meta) => {
+                        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(Error::io(&path, error)),
+                };
+                if !same_inode {
+                    let _ = file.unlock();
+                    continue;
+                }
+                let write_sentinel = match OpenOptions::new().write(true).open(&path) {
+                    Ok(sentinel) => sentinel,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = file.unlock();
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = file.unlock();
+                        return Err(Error::io(&path, error));
+                    }
+                };
+                sweep_key_staged(&self.writable, key.as_str());
+                return Ok(KeyLock {
+                    path,
+                    lock_file: file,
+                    write_sentinel,
+                });
+            }
+
+            let Some(cancel_token) = cancel else {
+                continue;
+            };
+            let Some(ref inotify_fd) = inotify else {
+                continue;
+            };
+            let mut fds = [
+                libc::pollfd {
+                    fd: inotify_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                cancel_token.poll_fd(),
+            ];
+            loop {
+                if cancel_token.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                // SAFETY: `fds` holds two valid open descriptors for the duration of `poll`.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
     }
 
     /// A new temporary directory for a module of `key`, in the writable root.
@@ -326,11 +474,10 @@ impl Cache {
     ///
     /// [`Error::Io`] when it cannot be created.
     pub fn stage(&self, key: &Key) -> Result<PathBuf> {
-        let staged = self.writable.join(format!(
-            "{TEMPORARY}{}-{}",
-            key.as_str(),
-            seal::unique_tag()
-        ));
+        let tag = seal::unique_tag().map_err(|error| Error::io(&self.writable, error))?;
+        let staged = self
+            .writable
+            .join(format!("{TEMPORARY}{}-{tag}", key.as_str()));
         seal::remove_tree(&staged).map_err(|error| Error::io(&staged, error))?;
         std::fs::create_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
         Ok(staged)
@@ -378,11 +525,10 @@ impl Cache {
         if std::fs::symlink_metadata(&place).is_ok() {
             // No module, and in the way of one: moved aside in one step under a globally unique
             // name so another host sharing NFS never collides, then removed.
-            let aside = self.writable.join(format!(
-                "{TEMPORARY}{}-{}-replaced",
-                key.as_str(),
-                seal::unique_tag()
-            ));
+            let tag = seal::unique_tag().map_err(|error| Error::io(&place, error))?;
+            let aside = self
+                .writable
+                .join(format!("{TEMPORARY}{}-{tag}-replaced", key.as_str()));
             seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
             match std::fs::rename(&place, &aside) {
                 Ok(()) => {
@@ -434,32 +580,165 @@ fn context(key: &Key) -> String {
     format!("compiled module {}", key.as_str())
 }
 
-/// Best-effort cleanup of orphaned `.staged-*` directories left behind by crashed compile jobs
-/// older than [`STALE_STAGED_AGE`].
-fn sweep_stale_staged(writable: &Path) {
+/// Writes `bytes` to `path` via an fsynced staged file and first-writer-wins `hard_link`.
+fn write_once_hard_link(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record");
+    let tag = seal::unique_tag().map_err(|error| Error::io(path, error))?;
+    let staged = parent.join(format!(".{file_name}.{tag}"));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+    let linked = written.and_then(|()| std::fs::hard_link(&staged, path));
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => seal::sync_dir(parent).map_err(|error| Error::io(parent, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(Error::io(path, error)),
+    }
+}
+
+/// Opens `path` read-only for non-intrusive `flock` probing, creating it once via `create_new`
+/// only when missing so failed probes close an `O_RDONLY` fd and do not emit `IN_CLOSE_WRITE`.
+fn open_lock_readonly(path: &Path) -> std::io::Result<File> {
+    match File::open(path) {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
+            File::open(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Watches `locks_dir` via Linux `inotify` for lock release (`IN_CLOSE_WRITE`) and lock unlink
+/// (`IN_DELETE`).
+fn watch_locks_dir(locks_dir: &Path) -> std::io::Result<OwnedFd> {
+    let c_path = CString::new(locks_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "locks directory path holds a NUL byte",
+        )
+    })?;
+    // SAFETY: `inotify_init1` creates a fresh non-blocking close-on-exec descriptor.
+    let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `fd` is a valid inotify instance.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            fd.as_raw_fd(),
+            c_path.as_ptr(),
+            libc::IN_CLOSE_WRITE | libc::IN_DELETE,
+        )
+    };
+    if wd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn drain_nonblocking(fd: RawFd) {
+    let mut buf = [0_u8; 512];
+    loop {
+        // SAFETY: `fd` is an open non-blocking descriptor; reads into stack buffer.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+/// Removes orphaned `.staged-<key>-*` entries for `key_hex` while the caller exclusively holds
+/// `.locks/<key_hex>`.
+fn sweep_key_staged(writable: &Path, key_hex: &str) {
+    let prefix = format!("{TEMPORARY}{key_hex}-");
     let Ok(entries) = std::fs::read_dir(writable) else {
         return;
     };
-    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(TEMPORARY) {
-            continue;
+        if name.to_str().is_some_and(|text| text.starts_with(&prefix)) {
+            let _ = seal::remove_tree(&entry.path());
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    }
+}
+
+/// Removes orphaned `.staged-*` directories and selection temp files whose owning `flock` is no
+/// longer held by any live process (no mtime heuristic, so long-running builds are never touched).
+fn sweep_orphaned_staged(writable: &Path) {
+    let locks_dir = writable.join(LOCKS);
+    if let Ok(entries) = std::fs::read_dir(&locks_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(key_hex) = name.to_str() else {
+                continue;
+            };
+            if Key::parse(key_hex).is_err() {
+                continue;
+            }
+            let lock_path = entry.path();
+            let Ok(lock_file) = File::open(&lock_path) else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            let same_inode = lock_file
+                .metadata()
+                .ok()
+                .zip(std::fs::symlink_metadata(&lock_path).ok())
+                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+            if same_inode {
+                sweep_key_staged(writable, key_hex);
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            let _ = lock_file.unlock();
+        }
+    }
+    sweep_orphaned_selections(&writable.join(SELECTIONS));
+}
+
+/// Removes orphaned `selections/<module>/.staged-*` files whose `flock` is no longer held.
+fn sweep_orphaned_selections(selections_root: &Path) {
+    let Ok(modules) = std::fs::read_dir(selections_root) else {
+        return;
+    };
+    for module in modules.flatten() {
+        let Ok(entries) = std::fs::read_dir(module.path()) else {
             continue;
         };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= STALE_STAGED_AGE);
-        if stale {
-            let _ = seal::remove_tree(&path);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .is_some_and(|text| text.starts_with(TEMPORARY))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(file) = File::open(&path) else {
+                continue;
+            };
+            if file.try_lock().is_ok() {
+                let _ = std::fs::remove_file(&path);
+                let _ = file.unlock();
+            }
         }
     }
 }
@@ -533,8 +812,85 @@ mod tests {
 
         let cache = Cache::new(vec![shipped.path().to_owned()], local.path().to_owned()).unwrap();
         assert_eq!(cache.find(&key('b')), Some(shipped_place));
-        assert_eq!(cache.toolchain(), Some(recorded));
+        assert_eq!(cache.toolchain().unwrap(), Some(recorded));
         assert_eq!(cache.find(&key('c')), None);
+    }
+
+    #[test]
+    fn toolchain_propagates_malformed_json_instead_of_swallowing() {
+        let shipped = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        std::fs::write(shipped.path().join(TOOLCHAIN), "{not valid json").unwrap();
+
+        let cache = Cache::new(vec![shipped.path().to_owned()], local.path().to_owned()).unwrap();
+        let err = cache.toolchain().unwrap_err();
+        assert!(matches!(err, Error::Altered { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn hold_cancellable_unlinks_lock_on_drop_and_respects_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        let k = key('e');
+
+        let guard = cache.hold(&k).unwrap();
+        let lock_path = root.path().join(LOCKS).join(k.as_str());
+        assert!(lock_path.exists());
+
+        // While held, another caller waiting with cancellation stops promptly when cancelled.
+        let (cancel, token) = crate::child::Cancel::new().unwrap();
+        let waiter_cache = cache.clone();
+        let waiter_key = k.clone();
+        let waiter =
+            std::thread::spawn(move || waiter_cache.hold_cancellable(&waiter_key, Some(&token)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cancel.cancel();
+        let err = waiter.join().unwrap().unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+
+        // Dropping the guard unlinks the lock file so `.locks/` does not grow unboundedly.
+        drop(guard);
+        assert!(!lock_path.exists());
+
+        // A subsequent caller acquires cleanly on a fresh inode.
+        let second = cache.hold(&k).unwrap();
+        drop(second);
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn orphan_sweep_keeps_actively_locked_staged_dirs_and_removes_unlocked_orphans() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        let active_key = key('f');
+        let orphan_key = key('1');
+
+        // Active build holds its key lock while staging.
+        let active_guard = cache.hold(&active_key).unwrap();
+        let active_staged = cache.stage(&active_key).unwrap();
+
+        // Orphaned build left behind an unlocked lock file and staged dir (simulating crash).
+        let orphan_lock = root.path().join(LOCKS).join(orphan_key.as_str());
+        std::fs::write(&orphan_lock, b"").unwrap();
+        let orphan_staged = cache.stage(&orphan_key).unwrap();
+
+        // Opening a fresh Cache instance sweeps only the unlocked orphan, leaving the active build.
+        let _second = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        assert!(
+            active_staged.exists(),
+            "active locked staged dir must survive"
+        );
+        assert!(
+            !orphan_staged.exists(),
+            "unlocked orphan staged dir must be swept"
+        );
+        assert!(
+            !orphan_lock.exists(),
+            "unlocked orphan lock file must be swept"
+        );
+
+        drop(active_guard);
+        let _ = seal::remove_tree(&active_staged);
     }
 
     #[test]

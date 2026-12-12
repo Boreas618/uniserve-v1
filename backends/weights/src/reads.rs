@@ -8,26 +8,13 @@
 
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use service::ReadFile;
 
 use crate::error::{Error, Result};
-
-/// Fallback filesystem block size queried from `/` when a shard's metadata cannot be read.
-fn root_blksize() -> u64 {
-    static ROOT_BLKSIZE: OnceLock<u64> = OnceLock::new();
-    *ROOT_BLKSIZE.get_or_init(|| {
-        std::fs::metadata("/")
-            .map(|meta| meta.blksize())
-            .ok()
-            .filter(|&size| size > 0)
-            .unwrap_or(1)
-    })
-}
 
 /// Process-wide bounded checkpoint I/O worker budget sized once to host CPU parallelism so
 /// concurrent multi-rank weight loads share one global concurrency limit (preventing per-rank
@@ -50,10 +37,7 @@ impl Drop for IoPermits {
         if self.reserved == 0 {
             return;
         }
-        let mut in_use = IO_BUDGET
-            .in_use
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut in_use = service::lock(&IO_BUDGET.in_use);
         *in_use = in_use.saturating_sub(self.reserved);
     }
 }
@@ -81,10 +65,7 @@ impl SharedIoBudget {
                 reserved: 0,
             };
         }
-        let mut in_use = self
-            .in_use
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut in_use = service::lock(&self.in_use);
         let free = self.capacity.saturating_sub(1).saturating_sub(*in_use);
         let helpers = (max_per_gather - 1).min(free);
         *in_use += helpers;
@@ -112,32 +93,38 @@ struct ReadPolicy {
 }
 
 impl ReadPolicy {
-    /// Derives a read policy from `shards`' filesystem `st_blksize`, the gather's `total_bytes`,
+    /// Derives a read policy from `shards`' cached `st_blksize`, the gather's `total_bytes`,
     /// and the exact `readers` budget granted to this gather.
-    fn for_gather(shards: &[Shard<'_>], total_bytes: usize, readers: usize) -> Self {
+    fn for_gather(shards: &[Shard<'_>], total_bytes: usize, readers: usize) -> Result<Self> {
         let blksize = shards
             .iter()
-            .filter_map(|shard| std::fs::metadata(shard.path).ok())
-            .map(|meta| meta.blksize())
+            .map(|shard| shard.blksize)
             .filter(|&size| size > 0)
             .max()
-            .unwrap_or_else(root_blksize);
+            .ok_or_else(|| {
+                Error::weight(
+                    "",
+                    "checkpoint gather has no shard with a positive filesystem block size",
+                )
+            })?;
         let readers = readers.max(1);
         let even_share = (total_bytes as u64).div_ceil(readers as u64);
         let direct_chunk = even_share.max(blksize);
-        Self {
+        Ok(Self {
             gap: blksize,
             direct_chunk,
             coalesced_span: blksize,
             readers,
-        }
+        })
     }
 }
 
-/// A shard a gather reads: the open file, and its path for the errors that name it.
+/// A shard a gather reads: the open file, its path for the errors that name it, and its cached
+/// filesystem block size (`st_blksize`) from open time.
 pub(crate) struct Shard<'f> {
     pub(crate) file: &'f ReadFile,
     pub(crate) path: &'f Path,
+    pub(crate) blksize: u64,
 }
 
 /// One byte range a gather copies: `length` bytes at byte `offset` of shard `shard`, written at
@@ -172,9 +159,12 @@ struct Read {
 /// The first read that fails, naming its shard; a shard shorter than a piece states is a shard
 /// changed after it was opened.
 pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+    if pieces.is_empty() {
+        return Ok(());
+    }
     let total_bytes: usize = pieces.iter().map(|piece| piece.length).sum();
     let permits = IO_BUDGET.acquire();
-    let policy = ReadPolicy::for_gather(shards, total_bytes, permits.workers);
+    let policy = ReadPolicy::for_gather(shards, total_bytes, permits.workers)?;
     let outcome = read_with_policy(shards, pieces, into, policy);
     drop(permits);
     outcome
@@ -269,25 +259,20 @@ fn read_with_policy(
     let slots = vec![(); readers];
     service::fork_join(&slots, |()| {
         while !failed.load(Ordering::Relaxed) {
-            let next = queue.lock().map(|mut queue| queue.next()).ok().flatten();
+            let next = service::lock(&queue).next();
             let Some((read, part, at)) = next else {
                 break;
             };
             if let Err(error) = perform(shards, pieces, read, part, at) {
                 failed.store(true, Ordering::Relaxed);
-                if let Ok(mut slot) = first_error.lock() {
-                    slot.get_or_insert(error);
-                }
+                service::lock(&first_error).get_or_insert(error);
             }
         }
     });
 
-    match first_error.into_inner() {
-        Ok(Some(error)) => Err(error),
-        Ok(None) => Ok(()),
-        Err(_) => Err(Error::Unsupported(
-            "a checkpoint reader panicked while it held the gather's error".to_owned(),
-        )),
+    match service::lock(&first_error).take() {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -426,6 +411,7 @@ mod tests {
     use super::*;
 
     use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     /// A shard of `bytes` bytes whose byte `i` is `i % 251`, so every range reads distinctly.
     fn shard(bytes: usize) -> (tempfile::NamedTempFile, Vec<u8>) {
@@ -433,6 +419,12 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&content).unwrap();
         (file, content)
+    }
+
+    fn open_shard(path: &Path) -> (ReadFile, u64) {
+        let opened = ReadFile::open(path).unwrap();
+        let blksize = opened.metadata().unwrap().blksize();
+        (opened, blksize)
     }
 
     /// The pieces `ranges` of shard 0, concatenated in order.
@@ -456,10 +448,11 @@ mod tests {
     /// Reads `ranges` of a shard of `bytes` bytes and compares them with the shard's bytes.
     fn reads_as_the_file_holds(bytes: usize, ranges: &[Range<usize>], policy: Option<ReadPolicy>) {
         let (file, content) = shard(bytes);
-        let opened = ReadFile::open(file.path()).unwrap();
+        let (opened, blksize) = open_shard(file.path());
         let shards = [Shard {
             file: &opened,
             path: file.path(),
+            blksize,
         }];
 
         let pieces = pieces(ranges);
@@ -521,10 +514,11 @@ mod tests {
     #[test]
     fn a_shard_shorter_than_its_pieces_is_refused_by_name() {
         let (file, _) = shard(1000);
-        let opened = ReadFile::open(file.path()).unwrap();
+        let (opened, blksize) = open_shard(file.path());
         let shards = [Shard {
             file: &opened,
             path: file.path(),
+            blksize,
         }];
 
         let pieces = pieces(std::slice::from_ref(&(900..1100)));
@@ -536,10 +530,11 @@ mod tests {
     #[test]
     fn out_of_order_or_overlapping_pieces_return_error_instead_of_panicking() {
         let (file, _) = shard(64);
-        let opened = ReadFile::open(file.path()).unwrap();
+        let (opened, blksize) = open_shard(file.path());
         let shards = [Shard {
             file: &opened,
             path: file.path(),
+            blksize,
         }];
         let mut into = vec![0_u8; 32];
 

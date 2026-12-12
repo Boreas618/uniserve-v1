@@ -267,6 +267,8 @@ pub struct CheckpointFile {
     /// Filesystem stat identity (`dev:ino:mtime:ctime`) captured when the shard was opened,
     /// used by [`Checkpoint::is_current`] for both local and snapshot checkpoints.
     opened_stat: FileIdentity,
+    /// Optimal filesystem I/O block size (`st_blksize`) captured from the opened file's metadata.
+    blksize: u64,
     /// Bytes of the file before the tensor payload.
     header: u64,
     /// The header's `__metadata__` block: the exporter's free-form statements about the file.
@@ -310,6 +312,7 @@ impl CheckpointFile {
             path: self.path.clone(),
             identity: self.identity.clone(),
             opened_stat: self.opened_stat.clone(),
+            blksize: self.blksize,
             header: self.header,
             metadata: self.metadata.clone(),
             file,
@@ -379,13 +382,6 @@ impl Library {
         format!("{}.safetensors.index.json", self.stem())
     }
 
-    /// The shard files the directory `directory` declares under this library's names, in order
-    /// of first mention in its index.
-    ///
-    /// # Errors
-    ///
-    /// When the directory holds neither the single shard's name nor the index's, or both, or its
-    /// index does not parse or names no file.
     /// Whether `directory` declares a shard set under this library's names: one shard or a
     /// shard index.
     pub(super) fn declares_shards(self, directory: &Path) -> bool {
@@ -393,6 +389,13 @@ impl Library {
             || directory.join(self.shard_index()).is_file()
     }
 
+    /// The shard files the directory `directory` declares under this library's names, in order
+    /// of first mention in its index.
+    ///
+    /// # Errors
+    ///
+    /// When the directory holds neither the single shard's name nor the index's, or both, or its
+    /// index does not parse or names no file.
     pub(super) fn shards(self, directory: &Path) -> Result<Vec<PathBuf>> {
         let single = directory.join(self.single_shard());
         let index = directory.join(self.shard_index());
@@ -473,11 +476,18 @@ impl Shards {
                     path: path.clone(),
                     source,
                 })?;
-                let opened_stat =
-                    FileIdentity::from_metadata(&file.metadata().map_err(|source| Error::Io {
+                let file_meta = file.metadata().map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let blksize = file_meta.blksize();
+                if blksize == 0 {
+                    return Err(Error::Checkpoint {
                         path: path.clone(),
-                        source,
-                    })?);
+                        problem: "filesystem reported zero block size (st_blksize == 0)".to_owned(),
+                    });
+                }
+                let opened_stat = FileIdentity::from_metadata(&file_meta);
                 let identity = match source {
                     Source::Local(_) => opened_stat.clone(),
                     Source::Snapshot(_) => source.identity(path)?,
@@ -503,6 +513,7 @@ impl Shards {
                         path: path.clone(),
                         identity,
                         opened_stat,
+                        blksize,
                         header,
                         metadata,
                         file,
@@ -657,6 +668,7 @@ impl Shards {
             .map(|file| Shard {
                 file: &file.file,
                 path: &file.path,
+                blksize: file.blksize,
             })
             .collect::<Vec<_>>();
         reads::read(&shards, pieces, into)
@@ -709,8 +721,9 @@ struct IndexFile {
     weight_map: BTreeMap<String, String>,
 }
 
-/// Every tensor the header `stated` of shard `file` names, in name order, each with its element
-/// type, its extents and its byte range in a payload of `payload` bytes.
+/// Every tensor the header `stated` of shard `file` names, each with its element type, its extents
+/// and its byte range in a payload of `payload` bytes. The merged [`TensorIndex`] is sorted once
+/// in [`Shards::from_shards`] after all shards are combined.
 ///
 /// The format's own crate parsed the header and checked every tensor's byte range against its
 /// extents and element width. **What stays this crate's is the element type**, because the
@@ -723,11 +736,7 @@ fn header_tensors(
     file: usize,
     payload: u64,
 ) -> Result<Vec<TensorLocation>> {
-    // The crate lists its tensors in a hash map's order; the checkpoint keys them by name and two
-    // loads' readings are compared, so they are taken in name order here.
-    let mut entries = stated.tensors().into_iter().collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-
+    let entries = stated.tensors();
     let mut tensors = Vec::with_capacity(entries.len());
     for (name, info) in entries {
         let dtype = element_type(path, &name, info.dtype)?;
