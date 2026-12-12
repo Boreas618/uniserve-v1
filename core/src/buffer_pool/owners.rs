@@ -25,6 +25,32 @@ use super::util::sat_add_u32;
 
 verus! {
 
+/// The class and position of `owner`'s tables that a copy with the target `to` writes for: a copy
+/// into an entry of the owner's table, and an import's copy into a private block of the owner.
+/// `None` for a copy that writes for no table position of `owner`.
+fn written_position(to: Target, owner: OwnerId) -> Option<(u8, u32)> {
+    match to {
+        Target::Owner {
+            owner: target,
+            class,
+            at,
+            ..
+        }
+        | Target::Import {
+            owner: target,
+            class,
+            at,
+        } => {
+            if target.0 == owner.0 {
+                Some((class, at))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 impl BufferPool {
     /// Disowns an owner's slot and all private table entries, returning all its block ids
     /// (slot first) for retirement or reclamation.
@@ -959,9 +985,10 @@ impl BufferPool {
         res
     }
 
-    /// Whether positions `at .. at + count` of the owner's table of a class
-    /// are free: they hold no entry, and no copy writes for them.
-    pub(crate) fn free_positions(
+    /// Whether positions `at .. at + count` of the owner's table of a class hold no entry. A
+    /// position without an entry is free once no copy in flight writes for it either
+    /// ([`Self::free_positions`], [`Self::writes_in_flight`]).
+    pub(crate) fn unheld_positions(
         &self,
         client: ClientId,
         owner: OwnerId,
@@ -971,7 +998,6 @@ impl BufferPool {
     ) -> (res: bool)
         requires
             self.workload.owners.wf(),
-            self.workload.copies.wf(),
         ensures
             res ==> (
                 count <= u32::MAX - at
@@ -998,9 +1024,42 @@ impl BufferPool {
         if (class as usize) >= tables.len() {
             return false;
         }
-        if table_has_in_range(tables[class as usize].as_slice(), at, end) {
+        !table_has_in_range(tables[class as usize].as_slice(), at, end)
+    }
+
+    /// Whether positions `at .. at + count` of the owner's table of a class
+    /// are free: they hold no entry, and no copy writes for them.
+    ///
+    /// The copies in flight have no index by the owner they write for, so the second half reads
+    /// every copy of the owner's session. A caller that asks about many positions of one owner
+    /// reads them once instead ([`Self::writes_in_flight`]) and asks [`Self::unheld_positions`]
+    /// of each position.
+    pub(crate) fn free_positions(
+        &self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        count: u32,
+    ) -> (res: bool)
+        requires
+            self.workload.owners.wf(),
+            self.workload.copies.wf(),
+        ensures
+            res ==> (
+                count <= u32::MAX - at
+                && self.workload.owners.dom_spec().contains((client, owner))
+                && (class as usize) < self.workload.owners.map_view()[(client, owner)].tables@.len()
+                && forall|i: int|
+                    0 <= i < self.workload.owners.map_view()[(client, owner)].tables@[class as int]@.len()
+                    ==> !(at <= (#[trigger] self.workload.owners.map_view()[(client, owner)].tables@[class as int]@[i]).0
+                        && self.workload.owners.map_view()[(client, owner)].tables@[class as int]@[i].0 < at + count)
+            ),
+    {
+        if !self.unheld_positions(client, owner, class, at, count) {
             return false;
         }
+        let end = at + count;
         let mut ci: usize = 0;
         while ci < self.workload.copies.len()
             invariant
@@ -1016,19 +1075,9 @@ impl BufferPool {
                         0 <= cj <= list@.len(),
                     decreases list@.len() - cj,
                 {
-                    let hits = match list[cj].to {
-                        Target::Owner {
-                            owner: target,
-                            class: of,
-                            at: position,
-                            ..
-                        }
-                        | Target::Import {
-                            owner: target,
-                            class: of,
-                            at: position,
-                        } => target.0 == owner.0 && of == class && position >= at && position < end,
-                        _ => false,
+                    let hits = match written_position(list[cj].to, owner) {
+                        Some((of, position)) => of == class && position >= at && position < end,
+                        None => false,
                     };
                     if hits {
                         return false;
@@ -1039,6 +1088,40 @@ impl BufferPool {
             ci = ci + 1;
         }
         true
+    }
+
+    /// The positions of the owner's tables that copies in flight write for, each with its class:
+    /// one read of every copy of the owner's session. A position of the owner is free when its
+    /// table holds no entry at it ([`Self::unheld_positions`]) and it is none of these.
+    pub(crate) fn writes_in_flight(&self, client: ClientId, owner: OwnerId) -> (writes: Vec<(u8, u32)>)
+        requires
+            self.workload.copies.wf(),
+    {
+        let mut writes: Vec<(u8, u32)> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < self.workload.copies.len()
+            invariant
+                self.workload.copies.wf(),
+                0 <= ci <= self.workload.copies.keys_spec().len(),
+            decreases self.workload.copies.keys_spec().len() - ci,
+        {
+            if self.workload.copies.key_at(ci).0.0 == client {
+                let list = self.workload.copies.val_at(ci);
+                let mut cj: usize = 0;
+                while cj < list.len()
+                    invariant
+                        0 <= cj <= list@.len(),
+                    decreases list@.len() - cj,
+                {
+                    if let Some(written) = written_position(list[cj].to, owner) {
+                        writes.push(written);
+                    }
+                    cj = cj + 1;
+                }
+            }
+            ci = ci + 1;
+        }
+        writes
     }
 
     // -------------------------------------------------------------------------

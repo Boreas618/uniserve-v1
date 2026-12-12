@@ -150,7 +150,7 @@ pub(in crate::server::sessions) enum Notice {
         endpoint: String,
         result: Result<storage::protocol::Bandwidths, String>,
     },
-    /// Buffer-pool thread finished computing a migration import's copy manifest off the main loop.
+    /// The import planner's thread finished computing a migration import's copy manifest.
     ImportPlanned {
         number: u64,
         elapsed: Duration,
@@ -225,6 +225,9 @@ pub(super) struct Deployment {
     maintenance_slice: Duration,
     /// Persistent round-robin cursor across `queues` for `Lane::Cold` maintenance requests.
     cold_cursor: usize,
+    /// Persistent round-robin cursor across `queues` for the `Request::Import` a turn hands the
+    /// pool once no online request waits ([`Phase::Import`]).
+    import_cursor: usize,
     /// Exact block token count declared by each open session's `Open::classes`
     /// (`Context::Appended { positions }`), keyed by `(session, class)`.
     session_class_tokens: BTreeMap<(ClientId, u8), u16>,
@@ -415,12 +418,14 @@ struct Queue {
     active_copies: BTreeMap<u64, u64>,
     /// `Lane::Hot` non-reply requests already popped from `HotSub` (so a subsequent
     /// `Request::Reply` / `Request::Moved` is never head-of-line blocked) and held in strict wire
-    /// FIFO order behind either a leading `Request::SetTarget` whose target arena currently has an
-    /// open allocator upcall in [`Outstanding`] or an admitted shrinking `Request::SetTarget`
-    /// currently converging in [`BufferPool`] maintenance. Each request receives its monotonic
-    /// internal `pool_id` only when admitted into [`BufferPool`], preserving R1 monotonicity,
-    /// `ResizeBeforeUpcall`, and preventing subsequent online requests on the same queue from
-    /// overtaking or starving the pending `SetTarget`.
+    /// FIFO order behind one of three leading requests: a `Request::SetTarget` whose target arena
+    /// currently has an open allocator upcall in [`Outstanding`], an admitted shrinking
+    /// `Request::SetTarget` currently converging in [`BufferPool`] maintenance, or a
+    /// `Request::Import`, which the turn hands the pool only once no queue pair has an online
+    /// request to take ([`Phase::Import`]). Each request receives its monotonic internal
+    /// `pool_id` only when admitted into [`BufferPool`], preserving R1 monotonicity,
+    /// `ResizeBeforeUpcall`, and the queue pair's own wire order: no request of a queue pair
+    /// overtakes the `SetTarget` or the `Import` it was submitted behind.
     deferred_hot: VecDeque<(RequestId, Request)>,
 }
 
@@ -439,19 +444,41 @@ impl Queue {
         self.in_flight.values().any(|entry| entry.set_target)
     }
 
+    /// The front entry of [`Self::deferred_hot`] when nothing blocks its admission into
+    /// [`BufferPool`]: no shrinking `Request::SetTarget` of the queue pair is converging, and a
+    /// `Request::SetTarget` at the front has no open allocator upcall on its arena.
+    fn ready_deferred(&self, id: QueueId, outstanding: &Outstanding) -> Option<&Request> {
+        if self.broken || self.has_pending_set_target() {
+            return None;
+        }
+        match self.deferred_hot.front() {
+            Some((_, Request::SetTarget { arena, .. }))
+                if outstanding.has_open_question_for(id, *arena) =>
+            {
+                None
+            }
+            front => front.map(|(_, request)| request),
+        }
+    }
+
     /// Whether the front entry of [`Self::deferred_hot`] is unblocked and ready to admit into
     /// [`BufferPool`].
     fn has_ready_deferred(&self, id: QueueId, outstanding: &Outstanding) -> bool {
-        if self.broken || self.has_pending_set_target() {
-            return false;
-        }
-        match self.deferred_hot.front() {
-            None => false,
-            Some((_, Request::SetTarget { arena, .. })) => {
-                !outstanding.has_open_question_for(id, *arena)
-            }
-            Some(_) => true,
-        }
+        self.ready_deferred(id, outstanding).is_some()
+    }
+
+    /// Whether the unblocked front entry of [`Self::deferred_hot`] is an online request: any
+    /// request but a `Request::Import`, admitted ahead of further submissions.
+    fn has_ready_online(&self, id: QueueId, outstanding: &Outstanding) -> bool {
+        self.ready_deferred(id, outstanding)
+            .is_some_and(|request| !matches!(request, Request::Import { .. }))
+    }
+
+    /// Whether the unblocked front entry of [`Self::deferred_hot`] is a `Request::Import`, which
+    /// waits for a turn's hot pass that takes no online request ([`Phase::Import`]).
+    fn has_ready_import(&self, id: QueueId, outstanding: &Outstanding) -> bool {
+        self.ready_deferred(id, outstanding)
+            .is_some_and(|request| matches!(request, Request::Import { .. }))
     }
 }
 
@@ -681,6 +708,7 @@ impl Deployment {
             seen: BTreeSet::new(),
             maintenance_slice,
             cold_cursor: 0,
+            import_cursor: 0,
             session_class_tokens: BTreeMap::new(),
             task_tokens: BTreeMap::new(),
         }
@@ -810,10 +838,13 @@ impl Deployment {
         let maint_seen: Vec<Signals> = order.iter().map(|id| self.queues[id].seen).collect();
         let maintenance_slice = self.maintenance_slice;
         let hot_deadline = Instant::now() + maintenance_slice;
-        let cold_cursor = if order.is_empty() {
-            0
+        let (cold_cursor, import_cursor) = if order.is_empty() {
+            (0, 0)
         } else {
-            self.cold_cursor % order.len()
+            (
+                self.cold_cursor % order.len(),
+                self.import_cursor % order.len(),
+            )
         };
         let mut produced = Vec::new();
         let mut turn = Turn {
@@ -834,6 +865,8 @@ impl Deployment {
             hot_deadline,
             cold_cursor,
             next_cold_cursor: cold_cursor,
+            import_cursor,
+            imported: false,
             record: Vec::new(),
             late: None,
             busy: false,
@@ -923,10 +956,12 @@ impl Deployment {
             cap_lifts,
             follow_notices,
             next_cold_cursor,
+            import_cursor,
             ..
         } = turn;
         let busy = busy || self.has_ready_deferred();
         self.cold_cursor = next_cold_cursor;
+        self.import_cursor = import_cursor;
         self.ledger.report(deployment);
 
         let mut notices = Vec::new();
@@ -1162,16 +1197,43 @@ impl Carry<'_> {
 
 /// Where a turn is in giving the pool its inputs:
 /// 1. moved `completed` registers across every queue pair,
-/// 2. round-robin drain of `Lane::Hot` online requests across all queue pairs (bounded by the
-///    configured `maintenance_slice` time budget),
-/// 3. at most one `Lane::Cold` maintenance request round-robin across queue pairs when `Lane::Hot`
-///    drained cleanly,
-/// 4. the monotonic clock tick.
+/// 2. round-robin passes over the `Lane::Hot` replies and online requests of all queue pairs,
+///    repeated while a pass takes any (bounded by the configured `maintenance_slice` time
+///    budget); a `Request::Import` a pass meets waits in its queue pair's
+///    [`Queue::deferred_hot`], with the requests its queue pair submitted behind it,
+/// 3. one waiting `Request::Import`, round-robin across queue pairs, once a pass took no online
+///    request or the time budget ran out, after which the passes resume; a turn takes its first
+///    import whatever the budget and further ones only within it,
+/// 4. at most one `Lane::Cold` maintenance request round-robin across queue pairs when `Lane::Hot`
+///    drained cleanly and no import waits,
+/// 5. the monotonic clock tick.
+///
+/// An import builds the copies of every block it names in one step of the pool, so it is the one
+/// hot request whose cost grows with a request's context. Taken in its queue pair's turn of a
+/// pass, a batch of imports (an update's target following its predecessor's running requests)
+/// would stand between an online step's `Request::Grow` and its completion once per importing
+/// queue pair. Taken only after a pass with no online request, at most the one import the pool
+/// already works on stands before an online request, and the completions of the online requests
+/// before it have left ([`Turn::hand_taken`]). The time budget keeps imports moving under online
+/// requests that never pause: each turn hands the pool at least one waiting import.
 #[derive(Clone, Copy)]
 enum Phase {
-    Registers { queue: usize, group: usize },
-    HotRequests { queue: usize, any_in_pass: bool },
-    ColdRequests { checked: usize },
+    Registers {
+        queue: usize,
+        group: usize,
+    },
+    HotRequests {
+        queue: usize,
+        any_in_pass: bool,
+    },
+    /// `online` is whether the pass before took an online request, which it did only when the
+    /// time budget ended the passes.
+    Import {
+        online: bool,
+    },
+    ColdRequests {
+        checked: usize,
+    },
     Clock,
     Done,
 }
@@ -1191,13 +1253,20 @@ struct Turn<'a> {
     /// allowing `any_hot_signal()` to preempt maintenance immediately on any new hot/register
     /// publication without altering `Queue::seen` used for sleep arming.
     maint_seen: Vec<Signals>,
-    /// Time ceiling for draining `Lane::Hot` sweeps before yielding to flush notices and jobs; a
-    /// zero `maintenance_slice` bounds hot draining to a single round-robin sweep per turn.
+    /// Time ceiling for draining `Lane::Hot` sweeps and waiting imports before yielding to flush
+    /// notices and jobs; a zero `maintenance_slice` bounds hot draining to a single round-robin
+    /// sweep and one waiting import per turn.
     hot_deadline: Instant,
     /// Starting round-robin queue index for `Lane::Cold` in this turn.
     cold_cursor: usize,
     /// Next round-robin cursor persisted back to [`Deployment::cold_cursor`] after this turn.
     next_cold_cursor: usize,
+    /// Round-robin queue index the next `Request::Import` is looked for from ([`Phase::Import`]),
+    /// persisted back to [`Deployment::import_cursor`] after this turn.
+    import_cursor: usize,
+    /// Whether the turn handed the pool an import: its first one is taken whatever the time
+    /// budget, so imports advance under online requests that never pause.
+    imported: bool,
     record: Vec<u8>,
     /// Whether the clock passed a task's deadline, once the pool said.
     late: Option<bool>,
@@ -1313,6 +1382,16 @@ impl Turn<'_> {
                 Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
             )
             .then_some(true);
+
+            // The pool works on an import for as long as its blocks take, and what the turn
+            // carried out so far would otherwise reach the engines only at the turn's end: the
+            // completions and allocator questions of the online requests before the import leave
+            // now, so that no engine waits for the import to read them.
+            if matches!(request, Request::Import { .. }) {
+                for (queue, served) in self.to.queues.iter_mut() {
+                    served.flush(deployment, *queue);
+                }
+            }
         }
         Some(input)
     }
@@ -1470,6 +1549,7 @@ impl Turn<'_> {
                     let defer_hot = lane == Lane::Hot
                         && (!served.deferred_hot.is_empty()
                             || served.has_pending_set_target()
+                            || matches!(request, Request::Import { .. })
                             || matches!(request, Request::SetTarget { arena, .. }
                                 if self.to.outstanding.has_open_question_for(id, arena)));
                     if defer_hot {
@@ -1656,10 +1736,11 @@ impl Turn<'_> {
         self.hand_taken()
     }
 
-    /// Releases the front request of any queue's [`Queue::deferred_hot`] FIFO queue once its
-    /// head is no longer blocked behind an in-flight bounded shrinking `Request::SetTarget` or an
-    /// open allocator upcall in [`Outstanding`], strictly ahead of admitting further online
-    /// submissions.
+    /// Releases the front online request of any queue's [`Queue::deferred_hot`] FIFO queue once
+    /// it is no longer blocked behind an in-flight bounded shrinking `Request::SetTarget`, an open
+    /// allocator upcall in [`Outstanding`], or the `Request::Import` it was submitted behind,
+    /// strictly ahead of admitting further online submissions. A `Request::Import` at the front
+    /// waits for [`Phase::Import`].
     fn next_ready_deferred(&mut self) -> Option<PoolInput> {
         for queue_idx in 0..self.order.len() {
             let id = self.order[queue_idx];
@@ -1667,7 +1748,7 @@ impl Turn<'_> {
                 .to
                 .queues
                 .get(&id)
-                .is_some_and(|served| served.has_ready_deferred(id, self.to.outstanding));
+                .is_some_and(|served| served.has_ready_online(id, self.to.outstanding));
             if ready
                 && let Some((number, request)) = self
                     .to
@@ -1682,8 +1763,48 @@ impl Turn<'_> {
         None
     }
 
-    /// The turn's next input: the `completed` words that moved, the requests on the submission
-    /// queues, each that gave up blocks followed by a word given again, then the clock.
+    /// Whether any live queue pair has an unblocked `Request::Import` waiting at the front of
+    /// [`Queue::deferred_hot`].
+    fn any_ready_import(&self) -> bool {
+        self.order.iter().any(|&id| {
+            self.to
+                .queues
+                .get(&id)
+                .is_some_and(|served| served.has_ready_import(id, self.to.outstanding))
+        })
+    }
+
+    /// Admits the `Request::Import` waiting unblocked at the front of a queue's
+    /// [`Queue::deferred_hot`], looking round-robin from [`Self::import_cursor`] so the importing
+    /// queue pairs take turns; `None` when no import waits.
+    fn next_import(&mut self) -> Option<PoolInput> {
+        let queues = self.order.len();
+        for checked in 0..queues {
+            let queue_idx = (self.import_cursor + checked) % queues;
+            let id = self.order[queue_idx];
+            let waits = self
+                .to
+                .queues
+                .get(&id)
+                .is_some_and(|served| served.has_ready_import(id, self.to.outstanding));
+            if waits
+                && let Some((number, request)) = self
+                    .to
+                    .queues
+                    .get_mut(&id)
+                    .and_then(|served| served.deferred_hot.pop_front())
+            {
+                self.busy = true;
+                self.import_cursor = (queue_idx + 1) % queues;
+                return self.admit_request(queue_idx, id, Lane::Hot, number, request);
+            }
+        }
+        None
+    }
+
+    /// The turn's next input: the `completed` words that moved, the replies and online requests
+    /// on the submission queues, each that gave up blocks followed by a word given again, a
+    /// waiting import once no online request is left, then the clock.
     fn next_input(&mut self) -> Option<PoolInput> {
         self.settle();
         if let Some(held_too) = self.again.take()
@@ -1733,7 +1854,7 @@ impl Turn<'_> {
                                 any_in_pass: false,
                             }
                         } else {
-                            Phase::Clock
+                            Phase::Import { online: true }
                         };
                         return Some(input);
                     }
@@ -1748,7 +1869,30 @@ impl Turn<'_> {
                             queue: 0,
                             any_in_pass: false,
                         }
-                    } else if any_in_pass {
+                    } else {
+                        Phase::Import {
+                            online: any_in_pass,
+                        }
+                    };
+                }
+                Phase::Import { online } => {
+                    let within_budget = Instant::now() < self.hot_deadline;
+                    if (within_budget || !self.imported)
+                        && let Some(input) = self.next_import()
+                    {
+                        // The passes resume after the import, for the online requests that
+                        // arrived while the pool worked on it.
+                        self.imported = true;
+                        self.phase = Phase::HotRequests {
+                            queue: 0,
+                            any_in_pass: false,
+                        };
+                        return Some(input);
+                    }
+
+                    // The cold lane waits for a turn whose hot lane drained: one that took no
+                    // online request in its last pass and leaves no import waiting.
+                    self.phase = if online || self.any_ready_import() {
                         Phase::Clock
                     } else {
                         Phase::ColdRequests { checked: 0 }

@@ -425,6 +425,7 @@ impl Arenas {
                     == arenas@.len() && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
+            arenas@.len() == 0 ==> res.is_some(),
     {
         let mut out: Vec<ArenaState> = Vec::new();
         let mut i: usize = 0;
@@ -498,6 +499,17 @@ impl Arenas {
             reveal(spec_publish_index_wf);
         }
         Some(m)
+    }
+
+    /// A ledger of no arena: what stands in a ledger's place in the pool's table while the ledger
+    /// is taken out to be changed and put back at the same place (`DenseMap::swap_val`). It holds
+    /// no heap memory.
+    pub(crate) fn vacant() -> Arenas {
+        let no_arenas: Vec<(u32, Medium, u64)> = Vec::new();
+        match Self::new_with_tag((0, 0), 0, &no_arenas, 0) {
+            Some(ledger) => ledger,
+            None => vstd::pervasive::unreached(),
+        }
     }
 
     /// Whether one of the arenas is numbered `index` (spec).
