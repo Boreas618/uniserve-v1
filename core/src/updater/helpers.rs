@@ -4,7 +4,7 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::spec::SpecEpochRecord;
+use super::spec::{SpecEpochRecord, spec_holds};
 use super::types::*;
 
 verus! {
@@ -803,6 +803,171 @@ pub(super) fn u64_set_insert_sorted(v: &mut Vec<u64>, item: u64) {
         i = i + 1;
     }
     v.push(item);
+}
+
+/// Adds `x` to the set `v` holds, each value once: `v` gains it only when it does not hold it.
+pub(super) fn u64_set_add(v: &mut Vec<u64>, x: u64)
+    ensures
+        final(v)@.to_set() =~= old(v)@.to_set().insert(x),
+{
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            v@ == old(v)@,
+            forall|k: int| 0 <= k < i ==> v@[k] != x,
+        decreases v@.len() - i,
+    {
+        if v[i] == x {
+            proof {
+                assert(old(v)@[i as int] == x);
+                assert(old(v)@.to_set().contains(x));
+                assert(final(v)@.to_set() =~= old(v)@.to_set().insert(x));
+            }
+            return;
+        }
+        i = i + 1;
+    }
+    v.push(x);
+    proof {
+        assert forall|y: u64| v@.to_set().contains(y) <==> old(v)@.to_set().insert(x).contains(y) by {
+            if v@.to_set().contains(y) {
+                let j = choose|j: int| 0 <= j < v@.len() && v@[j] == y;
+                if j < old(v)@.len() {
+                    assert(old(v)@[j] == y);
+                }
+            }
+            if old(v)@.to_set().insert(x).contains(y) {
+                if y == x {
+                    assert(v@[old(v)@.len() as int] == x);
+                } else {
+                    let j = choose|j: int| 0 <= j < old(v)@.len() && old(v)@[j] == y;
+                    assert(v@[j] == y);
+                }
+            }
+        };
+    }
+}
+
+/// The values of `v` that are not among `drop`, in order.
+pub(super) fn u64_vec_without_all(v: &[u64], drop: &[u64]) -> (res: Vec<u64>)
+    ensures
+        res@.to_set().subset_of(v@.to_set()),
+{
+    let mut out: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            forall|k: int| 0 <= k < out@.len() ==> #[trigger] v@.contains(out@[k]),
+        decreases v@.len() - i,
+    {
+        if !u64_vec_contains(drop, v[i]) {
+            proof { assert(v@[i as int] == v[i as int]); }
+            out.push(v[i]);
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|x: u64| out@.to_set().contains(x) implies v@.to_set().contains(x) by {
+            let k = choose|k: int| 0 <= k < out@.len() && out@[k] == x;
+            assert(v@.contains(out@[k]));
+        };
+    }
+    out
+}
+
+/// Adds the pair `x` to the set `v` holds, each pair once: `v` gains it only when it does not
+/// hold it.
+pub(super) fn pair_set_add(v: &mut Vec<(u64, u64)>, x: (u64, u64))
+    ensures
+        final(v)@.to_set() =~= old(v)@.to_set().insert(x),
+{
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            v@ == old(v)@,
+            forall|k: int| 0 <= k < i ==> v@[k] != x,
+        decreases v@.len() - i,
+    {
+        if v[i].0 == x.0 && v[i].1 == x.1 {
+            proof {
+                assert(old(v)@[i as int] == x);
+                assert(old(v)@.to_set().contains(x));
+                assert(final(v)@.to_set() =~= old(v)@.to_set().insert(x));
+            }
+            return;
+        }
+        i = i + 1;
+    }
+    v.push(x);
+    proof {
+        assert forall|y: (u64, u64)| v@.to_set().contains(y) <==> old(v)@.to_set().insert(x).contains(y) by {
+            if v@.to_set().contains(y) {
+                let j = choose|j: int| 0 <= j < v@.len() && v@[j] == y;
+                if j < old(v)@.len() {
+                    assert(old(v)@[j] == y);
+                }
+            }
+            if old(v)@.to_set().insert(x).contains(y) {
+                if y == x {
+                    assert(v@[old(v)@.len() as int] == x);
+                } else {
+                    let j = choose|j: int| 0 <= j < old(v)@.len() && old(v)@[j] == y;
+                    assert(v@[j] == y);
+                }
+            }
+        };
+    }
+}
+
+/// Adds to `held` each pair of `pairs` whose epoch is among `epochs`: the storage of that epoch
+/// stays held until the engine of the pair's launch is proven ended ([`Retirement::held`]).
+pub(super) fn hold_pairs(held: &mut Vec<(u64, u64)>, pairs: &[(u64, u64)], epochs: &[u64]) {
+    let mut i: usize = 0;
+    while i < pairs.len()
+        invariant
+            0 <= i <= pairs@.len(),
+        decreases pairs@.len() - i,
+    {
+        if u64_vec_contains(epochs, pairs[i].0) {
+            pair_set_add(held, pairs[i]);
+        }
+        i = i + 1;
+    }
+}
+
+/// Whether a pair of `v` names `epoch` (`spec_holds`): some engine of the epoch is not proven
+/// ended.
+pub(super) fn pairs_name_epoch(v: &[(u64, u64)], epoch: u64) -> (res: bool)
+    ensures
+        res == spec_holds(v@.to_set(), epoch),
+{
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            forall|k: int| 0 <= k < i ==> v@[k].0 != epoch,
+        decreases v@.len() - i,
+    {
+        if v[i].0 == epoch {
+            proof {
+                assert(v@[i as int] == (epoch, v@[i as int].1));
+                assert(v@.to_set().contains((epoch, v@[i as int].1)));
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    proof {
+        if spec_holds(v@.to_set(), epoch) {
+            let launch = choose|launch: u64| #[trigger] v@.to_set().contains((epoch, launch));
+            let k = choose|k: int| 0 <= k < v@.len() && v@[k] == (epoch, launch);
+            assert(v@[k].0 == epoch);
+        }
+    }
+    false
 }
 
 /// Well-formed sorted unique index set bounded by `bound`.

@@ -341,6 +341,48 @@ impl Updater {
         epochs
     }
 
+    /// Each `(epoch, launch)` of an engine among `launches` the update `u` has not proven ended,
+    /// with the epoch it executes: the storage held for it (`Updater.tla` `UnprovenPairs`).
+    pub(super) fn unproven_pairs(u: &ActiveUpdate, launches: &[u64]) -> Vec<(u64, u64)> {
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < launches.len()
+            invariant
+                0 <= i <= launches@.len(),
+            decreases launches@.len() - i,
+        {
+            let launch = launches[i];
+            if !Self::proven(u, launch) {
+                let mut n: usize = 0;
+                while n < u.nodes.len()
+                    invariant
+                        0 <= n <= u.nodes@.len(),
+                    decreases u.nodes@.len() - n,
+                {
+                    if u.nodes[n].launch == launch {
+                        pair_set_add(&mut pairs, (u.nodes[n].epoch, launch));
+                    }
+                    n = n + 1;
+                }
+                if let ActiveForm::Epoch(t) = &u.form {
+                    let mut j: usize = 0;
+                    while j < t.targets.len()
+                        invariant
+                            0 <= j <= t.targets@.len(),
+                        decreases t.targets@.len() - j,
+                    {
+                        if t.targets[j].launch == launch {
+                            pair_set_add(&mut pairs, (t.plan.epoch, launch));
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        pairs
+    }
+
     /// Starts the claim sequence `steps`, which reclaims the storage of the engines of
     /// `stopped`, once each of them was proven ended or its stop ended without proof: until then
     /// it awaits them as the update's continuation.
@@ -401,6 +443,12 @@ impl Updater {
             Some(u) => Self::unproven_epochs(u, stopped.as_slice()),
             None => Vec::new(),
         };
+        let pairs = match &self.active {
+            Some(u) => Self::unproven_pairs(u, stopped.as_slice()),
+            None => Vec::new(),
+        };
+        // The epochs a claim would retire but for an engine not proven ended.
+        let mut withheld: Vec<u64> = Vec::new();
         let mut kept: Vec<ClaimStep> = Vec::new();
         let mut i: usize = 0;
         while i < steps.len()
@@ -418,6 +466,8 @@ impl Updater {
             {
                 if !u64_vec_contains(unproven.as_slice(), step.retire[r]) {
                     retire.push(step.retire[r]);
+                } else {
+                    u64_set_add(&mut withheld, step.retire[r]);
                 }
                 r = r + 1;
             }
@@ -453,6 +503,10 @@ impl Updater {
             });
             i = i + 1;
         }
+        // The storage of a withheld epoch stays held past the update until each of its engines
+        // not proven ended is (`Updater.tla` `BeginWith`): the next epoch update's first claim
+        // retires it then.
+        hold_pairs(&mut self.retire.held, pairs.as_slice(), withheld.as_slice());
         if unproven.len() > 0 {
             if let Some(mut u) = self.active.take() {
                 let mut e: usize = 0;
@@ -719,11 +773,20 @@ impl Updater {
                     }
                     // An unclaimed or refused retirement is deferred to the next epoch update's
                     // first claim, as long as the targets are proven ended; unproven, its storage
-                    // stays held.
+                    // stays held until they are.
                     let proven = match &self.active {
                         Some(u) => Self::unproven(u, stopped.as_slice()).len() == 0,
                         None => false,
                     };
+                    if !proven {
+                        let pairs = match &self.active {
+                            Some(u) => Self::unproven_pairs(u, stopped.as_slice()),
+                            None => Vec::new(),
+                        };
+                        let mut target: Vec<u64> = Vec::new();
+                        target.push(epoch);
+                        hold_pairs(&mut self.retire.held, pairs.as_slice(), target.as_slice());
+                    }
                     if let Some(mut u) = self.active.take() {
                         if let ActiveForm::Epoch(mut t) = u.form {
                             if proven {

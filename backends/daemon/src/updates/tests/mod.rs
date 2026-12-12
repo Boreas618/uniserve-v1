@@ -1735,8 +1735,7 @@ fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
 
     // The next image's updater starts from nothing but what the previous image hands over.
     let mut next = Deployment::new(Refusals::default());
-    next.updater
-        .adopt_launches(previous.updater.launch_records());
+    next.updater.take_over(previous.updater.carried());
 
     let closed = next.updater.closed_engines(&[SERVING].into());
     assert_eq!(closed.epochs, [SERVING]);

@@ -1976,6 +1976,64 @@ impl Leader {
             }
         });
     }
+
+    /// Retires the epochs awaiting retirement once nothing is in flight: each time the updater
+    /// notes that epochs joined them outside an update's claims ([`hlse_core::updater::Output::Retirable`]),
+    /// and once at the start for those a previous image left, this waits until the updater is
+    /// idle and states the engines that serve, as an update's start states them
+    /// ([`serving_nodes_of`]), as the layout the retirement claims on
+    /// ([`crate::updates::Updater::retire`]). An update that began between the idle state and
+    /// the statement takes it first: its first claim retires the epochs, and the layout is stated
+    /// again once it ended if any still await retirement.
+    pub(crate) fn spawn_retirer(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
+        let weak = Arc::downgrade(self);
+        let mut retirable = self.updates.watch_retirable();
+        let updates = Arc::clone(&self.updates);
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut noted = true;
+            loop {
+                if !noted {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        changed = retirable.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                noted = false;
+                retirable.borrow_and_update();
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = updates.idle() => {}
+                    }
+                    if updates.retiring().is_empty() {
+                        break;
+                    }
+                    let Some(leader) = weak.upgrade() else {
+                        return;
+                    };
+                    let nodes = match serving_nodes_of(&leader.replicas()) {
+                        Ok(nodes) => nodes,
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                "the serving layout is unknown: the epochs awaiting retirement \
+                                 keep awaiting it"
+                            );
+                            break;
+                        }
+                    };
+                    if updates.retire(nodes) {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]

@@ -70,7 +70,9 @@
 (*   (E4), and takes a role, which only selects what it takes (E1).        *)
 (* - The operator and the leader: apply the plan's updates one after       *)
 (*   another, commit, roll back and cross the trial's thresholds; stop an  *)
-(*   engine that serves no more and retain closed epochs' weights.         *)
+(*   engine that serves no more and retain closed epochs' weights; with   *)
+(*   nothing in flight, state the serving layout on which the epochs no   *)
+(*   update retired are retired.                                           *)
 (*                                                                         *)
 (* Each hazard switches one guard off by name (`Hazards`); `model.toml`   *)
 (* maps each hazard to the configuration and property it violates.         *)
@@ -333,6 +335,35 @@ RetainWeights ==
     /\ issued' = issued \cup {[k |-> "retain", launch |-> 0]}
     /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
 
+\* The engines that serve, each executing the epoch its replica serves, as an update's start states
+\* them (`serving_nodes_of`): every live engine of the epoch its replica routes to, with the scopes
+\* the plan states for its launch, or for the launch it was started again in the place of.
+PlanScopes(l) ==
+    UNION UNION {{Plan[i].nodes[j].scopes : j \in {x \in DOMAIN Plan[i].nodes : Plan[i].nodes[x].launch = l}}
+                 \cup {Plan[i].launches[j].scopes : j \in {x \in DOMAIN Plan[i].launches : Plan[i].launches[x].launch = l}}
+                 : i \in DOMAIN Plan}
+NodeScopes(l) ==
+    IF \E p \in DOMAIN Relaunch : Relaunch[p] = l
+    THEN PlanScopes(CHOOSE p \in DOMAIN Relaunch : Relaunch[p] = l)
+    ELSE PlanScopes(l)
+ServingNodes ==
+    LET serving == {l \in Launches : Alive(l) /\ eng[l].life = "serving" /\ route[Info[l].replica] = Info[l].epoch}
+    IN [i \in 1..Cardinality(serving) |->
+          LET l == Sorted(serving)[i]
+          IN [launch |-> l, host |-> Info[l].host, head |-> Info[l].head, layout |-> Info[l].layout,
+              epoch |-> Info[l].epoch, scopes |-> NodeScopes(l), gen |-> 0, shares |-> "none"]]
+
+\* The leader retires the epochs awaiting retirement once nothing is in flight (`Input::Retire`):
+\* it states the engines that serve and every host to claim on, theirs and those the epochs to
+\* retire ran on (`Updater::retire`).
+RetireKept ==
+    /\ ~d.active /\ d.asked = {} /\ d.cont.k = "none" /\ ~d.retention.on /\ ~d.retirement.on
+    /\ d.retire # {}
+    /\ LET nodes == ServingNodes
+           hosts == {nodes[i].host : i \in DOMAIN nodes} \cup {Info[l].host : l \in {x \in Launches : Info[x].epoch \in d.retire}}
+       IN DaemonActs([k |-> "retire", nodes |-> nodes, hosts |-> Sorted(hosts)], exits)
+    /\ UNCHANGED <<next, hellos, reports, replies, issued>> /\ OutsideDaemon
+
 (***************************************************************************)
 (* Effects carried out: each executor performs the effect at the head of  *)
 (* its queue, and its end queues to the daemon.                           *)
@@ -439,8 +470,15 @@ EndsOf(m, env) ==
                  \cup IfEnd([k |-> "spawn", launch |-> m.launch] \in Refusals, "failed", env)
                  \cup IfEnd(lost, "unknown", env)
                  \cup (IF lost THEN {End(Outcome("unknown"), started)} ELSE {})
+         \* A stop of a process its node reaped already, whose exit the daemon took, ends proven: the
+         \* leader's process table states the reaping (`Processes::stopped`); the node, which runs it
+         \* no more, names it among none it stopped.
          [] m.k = "stop" ->
-              IF ~alive THEN IfEnd(TRUE, "unknown", env)
+              IF ~alive
+              THEN IF env.eng[m.launch].life \in {"stopped", "exited"}
+                      /\ ~\E i \in DOMAIN env.exits : env.exits[i].launch = m.launch
+                   THEN {End(Outcome("done"), env)}
+                   ELSE IfEnd(TRUE, "unknown", env)
               ELSE {End(Outcome("done"), Stopped(env, m.launch))}
                    \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
                    \cup (IF [k |-> "stop", launch |-> m.launch] \in Leases
@@ -1023,6 +1061,7 @@ Next ==
     \/ Wake
     \/ TakeEnd
     \/ RetainWeights
+    \/ RetireKept
     \/ \E x \in Executors : Perform(x)
     \/ \E l \in Launches :
           Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l) \/ Undeliver(l)

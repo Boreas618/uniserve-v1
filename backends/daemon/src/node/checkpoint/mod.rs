@@ -29,7 +29,7 @@ use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
 use crate::supervision::processes::Launch;
 use crate::supervision::{self, Daemon, ServiceSnapshot};
-use crate::updates::{Updater, spawn_advancer};
+use crate::updates::{Carried, Updater, spawn_advancer};
 
 pub(crate) use super::switchover::{
     FORMATS, ReplicaSnapshot, SwitchoverPayload, adopt_switchover_replicas, build_adopted_leader,
@@ -343,10 +343,19 @@ struct ServingState {
     /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
     /// so rolled-back/discarded epoch numbers are never reused.
     highest_epoch: u64,
-    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
+    /// Every launch the leader's updater knows ([`Updater::carried`]), so the successor's
     /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<Launch>,
+    /// The epochs the leader's updater queued for retirement by the next epoch update's first
+    /// claim ([`Updater::carried`]); empty from a predecessor that states none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retire: Vec<u64>,
+    /// Each `(epoch, launch)` whose epoch's storage the leader's updater holds until the engine
+    /// of `launch` is proven ended ([`Updater::carried`]); empty from a predecessor that states
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<(u64, u64)>,
     /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -890,6 +899,13 @@ pub(crate) async fn exec(
             sysroot: prev.sysroot.unwrap_or(own_sysroot),
             build: prev.build,
         });
+        // Taken once the service stopped reaping: every exit it reaped reached the updater's
+        // supervision link, and the updater takes it before its state is carried.
+        let Carried {
+            launches,
+            retire,
+            held,
+        } = leader.updater().carried();
         let checkpoint = LeaderCheckpoint {
             identity: DeploymentIdentity {
                 stated: stated.paths(),
@@ -907,7 +923,9 @@ pub(crate) async fn exec(
                 adapters: leader.adapters_snapshot(),
                 admissions_paused: leader.paused(),
                 highest_epoch: leader.epochs().highest_epoch(),
-                launches: leader.updater().launch_records(),
+                launches,
+                retire,
+                held,
                 policy_states,
                 replay,
             },
@@ -1904,6 +1922,8 @@ async fn restore(
                 admissions_paused,
                 highest_epoch,
                 launches,
+                retire,
+                held,
                 policy_states,
                 replay,
             },
@@ -2029,9 +2049,14 @@ async fn restore(
     if highest_epoch > 0 {
         epoch_records.observe_epoch(highest_epoch);
     }
-    // The launches are taken before the updater's thread reads the first event: the exit of an
-    // engine the supervisor adopted alive finds its launch, and proves its end, here.
-    updates.adopt_launches(launches);
+    // The launches and the storage awaiting retirement are taken before the updater's thread
+    // reads the first event: the exit of an engine the supervisor adopted alive finds its launch,
+    // and proves its end and frees the storage held for it, here.
+    updates.take_over(Carried {
+        launches,
+        retire,
+        held,
+    });
     predecessor.require(
         spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread"),
     );

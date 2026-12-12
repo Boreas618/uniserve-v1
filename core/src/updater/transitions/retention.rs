@@ -62,7 +62,8 @@ impl Updater {
     }
 
     /// Takes a retention ([`Input::Retain`]): every engine of `engines` that is not among
-    /// `ended` is stopped, and the hosts keep the weights once each was proven ended.
+    /// `ended` is stopped, and the hosts keep the weights once each was proven ended. A
+    /// retention while another, or a retirement, is in flight is refused.
     pub(super) fn retain(&mut self, engines: Vec<(String, u64)>, ended: Vec<u64>, epochs: Vec<u64>, hosts: Vec<String>)
         requires
             old(self).wf(),
@@ -70,9 +71,9 @@ impl Updater {
             Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
-        if self.retention.is_some() {
+        if self.retention.is_some() || self.retire.claims.is_some() {
             let mut reason = String::new();
-            reason.push_str("another retention is in flight");
+            reason.push_str("another retention or a retirement is in flight");
             self.emit(Output::Retained {
                 epochs,
                 kept: false,

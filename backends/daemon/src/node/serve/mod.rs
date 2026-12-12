@@ -1002,6 +1002,7 @@ impl Node {
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_sanitizer_holder(&token);
+        leader.spawn_retirer(&token);
         // The last lifecycle event the controllers were lent. They are lent the events after
         // `from`, the last one recorded before the deployment serves, so the `serving` event
         // recorded below reaches them however late their loop's task first runs.
