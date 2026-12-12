@@ -2879,3 +2879,414 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
     drop(head);
     drop(server);
 }
+
+/// A dual arena's read-only half releases no segment while its writable half maps one of its
+/// handles, and the writable half gives its borrowed handles back only by unmapping every slot
+/// from its lowest borrowed one (its floor) on. With a running request's page past the floor, the
+/// release plan lists the read-only half's tail segment held by that request; once the request was
+/// handed over, the release of that segment gives the borrowed handles back, maps the writable
+/// half's own handles again and releases the segment.
+#[test]
+fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_over() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, SlotHandle, Subregion,
+    };
+    use hlse_core::machine::Machine;
+    use storage::protocol::{ReleaseStep, RequestKey};
+
+    use super::handover::{self, Parts, Plans};
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::scheduler::{Bounded, DemotedUnheld, SegmentHolders, TailState};
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    let server = StorageServer::start();
+    let head = head(&server, 1);
+    let mut pairs = head.open(two_region_dual_open(1)).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = head.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let config = testkit::serving::launch().engine_config;
+    let gpu = [0x93_u8; 16];
+    let holder = RequestKey {
+        origin: 1,
+        request: 77,
+    };
+
+    // `rw_slots = [RW(100), RW(101), RO(3), RO(2), RW(102), RW(103)]`, `ro_slots = [RO(0), RO(1)]`:
+    // the writable half borrows two handles of the read-only half, the lower in its slot 2, which is
+    // its floor.
+    let mut pool = DualPool::new(12);
+    let seed = |pool: &mut DualPool, subregion: Subregion, handle_id: u64| {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion,
+            handle: SlotHandle {
+                handle_id,
+                owner: subregion,
+                column: if subregion == Subregion::Immutable {
+                    0
+                } else {
+                    3
+                },
+            },
+        });
+        while pool.next().is_some() {}
+    };
+    for id in 0..4u64 {
+        seed(&mut pool, Subregion::Immutable, id);
+    }
+    for id in 100..102u64 {
+        seed(&mut pool, Subregion::Mutable, id);
+    }
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 2,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+    for id in 102..104u64 {
+        seed(&mut pool, Subregion::Mutable, id);
+    }
+    assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 2);
+    assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 2);
+
+    // The peer rank holds the dual pool and the Storage Server of the GPU: it answers the dual
+    // pool's operations and keeps the plans and the commands done it is told.
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    let stated: Arc<Mutex<Vec<Vec<ReleaseStep>>>> = Arc::default();
+    let stated_bg = Arc::clone(&stated);
+    let done: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let done_bg = Arc::clone(&done);
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            let operation = match request {
+                MainProcessRequest::Data { operation } => operation,
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            };
+            let mut p = peer_pool_bg.lock().unwrap();
+            let subregion = |region: u8| {
+                if region == ro_num {
+                    Subregion::Immutable
+                } else {
+                    Subregion::Mutable
+                }
+            };
+            let units = |p: &DualPool| {
+                Some((
+                    (p.ro_held() as u32) * SEGMENT_UNITS,
+                    (p.rw_held() as u32) * SEGMENT_UNITS,
+                    (p.free_held() as u32) * SEGMENT_UNITS,
+                    SEGMENT_UNITS,
+                ))
+            };
+            let reply = match &operation {
+                DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                    gpu,
+                    crate::process::topology::binding::Room {
+                        quota: 1 << 30,
+                        free: 1 << 30,
+                        elsewhere: 0,
+                        quota_deficit: 0,
+                    },
+                    UNIT_BYTES,
+                )]),
+                DataOperation::SegmentTables { region, .. } => {
+                    let owned = p.owned_count(subregion(*region)) as u32;
+                    let segments = (0..owned)
+                        .map(|ordinal| CacheSegment {
+                            epoch: 1,
+                            ordinal,
+                            units: SEGMENT_UNITS,
+                        })
+                        .collect();
+                    OperatedReply::Tables(vec![Some(CacheTable {
+                        segments,
+                        held: owned,
+                    })])
+                }
+                DataOperation::DualPoolUnits { .. } => OperatedReply::DualPool(units(&p)),
+                DataOperation::DualLayout { region, .. } => {
+                    let sub = subregion(*region);
+                    let peer_sub = subregion(if *region == ro_num { rw_num } else { ro_num });
+                    let (mapped, peer_mapped, peer_region) = if sub == Subregion::Immutable {
+                        (p.ro_held(), p.rw_held(), rw_num)
+                    } else {
+                        (p.rw_held(), p.ro_held(), ro_num)
+                    };
+                    OperatedReply::DualLayout(Some(DualLayout {
+                        peer_region,
+                        mapped: mapped as u32,
+                        peer_mapped: peer_mapped as u32,
+                        peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                        peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                        parked_owned: p.parked_owned(sub) as u32,
+                        peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                        borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                        owned: p.owned_count(sub) as u32,
+                        seg_units: SEGMENT_UNITS,
+                    }))
+                }
+                DataOperation::ParkDualSegments { region, count, .. } => {
+                    let sub = subregion(*region);
+                    p.take(DualPoolInput::BeginRetire {
+                        kind: RetireKind::Park(sub),
+                        count: *count as usize,
+                    });
+                    while p.next().is_some() {}
+                    p.take(DualPoolInput::ObserveLeaseDrain);
+                    if sub == Subregion::Immutable {
+                        p.take(DualPoolInput::ObservePublishDrain);
+                    }
+                    p.take(DualPoolInput::CompleteRetire);
+                    while let Some(out) = p.next() {
+                        assert!(
+                            !matches!(out, DualPoolOutput::Refused { .. }),
+                            "the park was refused: {out:?}"
+                        );
+                    }
+                    OperatedReply::DualPool(units(&p))
+                }
+                DataOperation::MapFreeSegments { region, count, .. } => {
+                    p.take(DualPoolInput::MapFree {
+                        target: subregion(*region),
+                        count: *count as usize,
+                    });
+                    let mapped = match p.next().expect("a map of free handles answers") {
+                        DualPoolOutput::MapFree { count, .. } => count as u32,
+                        other => panic!("the map of free handles was refused: {other:?}"),
+                    };
+                    OperatedReply::MappedFree {
+                        pool: units(&p),
+                        mapped,
+                    }
+                }
+                DataOperation::ReleaseSegments {
+                    region,
+                    from,
+                    bounded_mapped,
+                    ..
+                } => {
+                    p.take(DualPoolInput::Detach {
+                        subregion: subregion(*region),
+                        keep_owned: *from as usize,
+                        bounded_mapped: bounded_mapped.unwrap_or(*from) as usize,
+                        lease_drained: true,
+                        publish_drained: true,
+                    });
+                    let out = p.next().expect("a detach answers");
+                    assert!(
+                        matches!(out, DualPoolOutput::Detached { .. }),
+                        "the dual pool refused the release ({operation:?}): {out:?}"
+                    );
+                    OperatedReply::Devices(vec![0])
+                }
+                DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                DataOperation::ReclaimGpuInfo { .. } => {
+                    OperatedReply::ReclaimGpuInfo(crate::storage::client::ReclaimGpuInfo::default())
+                }
+                DataOperation::ReportReleasePlan { steps, .. } => {
+                    stated_bg.lock().unwrap().push(steps.clone());
+                    OperatedReply::Unit
+                }
+                DataOperation::ReportCommandDone { command, .. } => {
+                    done_bg.lock().unwrap().push(*command);
+                    OperatedReply::Unit
+                }
+                other => panic!("unexpected peer operation: {other:?}"),
+            };
+            drop(p);
+            channel
+                .deliver(&FromPeer {
+                    id,
+                    response: MainProcessResponse::Operated { reply },
+                })
+                .unwrap();
+        }
+    });
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+
+    // The region extents at the Storage Server's pool, which a bound or a resize moves.
+    let resize = |pair: &mut storage::QueuePair, number: &mut u64, region: u8, units: u32| {
+        let mut record = Vec::new();
+        runtime::Request::SetTarget {
+            arena: u32::from(region),
+            bytes: u64::from(units) * UNIT_BYTES,
+        }
+        .encode(runtime::RequestId(*number), &mut record);
+        *number += 1;
+        assert!(pair.submit(&record).unwrap());
+        loop {
+            let seen = pair.signals();
+            record.clear();
+            if pair.next_completion(&mut record).unwrap() {
+                let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                if let runtime::Completion::Resized { bytes } = completion {
+                    break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                }
+            } else {
+                assert!(
+                    pair.wait(
+                        storage::Interest::RECORDS,
+                        seen,
+                        Some(Duration::from_secs(5))
+                    )
+                    .unwrap()
+                );
+            }
+        }
+    };
+    let mut number = 1_u64;
+    let _ = resize(&mut pair, &mut number, ro_num, 2 * SEGMENT_UNITS - 1);
+
+    // The scheduler of both halves. Until the hand over, request `holder` owns a page of the
+    // writable half in its slot 2, past the floor.
+    let floor_units = 2 * SEGMENT_UNITS - 1;
+    let handed = Arc::new(AtomicBool::new(false));
+    let handed_bg = Arc::clone(&handed);
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let scheduler = std::thread::spawn(move || {
+        let held = || !handed_bg.load(Ordering::SeqCst);
+        while let Ok(message) = rx.recv() {
+            match message {
+                Message::InspectTail(region, _, reply) => {
+                    let running_reach = if region == rw_num && held() {
+                        floor_units + 1
+                    } else {
+                        SEGMENT_UNITS - 1
+                    };
+                    let _ = reply.send(TailState {
+                        reach: running_reach,
+                        running_reach,
+                        past_unowned: 0,
+                        past_running: usize::from(region == rw_num && held()),
+                        hosted_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                Message::TailPages(region, _, reply) => {
+                    let offsets = if region == rw_num && held() {
+                        vec![u64::from(floor_units + 1) * UNIT_BYTES]
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: vec![GROUP],
+                        offsets,
+                    });
+                }
+                Message::Holders(region, starts, _, reply) => {
+                    let found = SegmentHolders {
+                        holders: if region == rw_num && held() {
+                            vec![(holder, false)]
+                        } else {
+                            Vec::new()
+                        },
+                        foreign: false,
+                    };
+                    let _ = reply.send(vec![found; starts.len()]);
+                }
+                Message::Lends(reply) => {
+                    let _ = reply.send(Vec::new());
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(DemotedUnheld::default());
+                }
+                Message::Bound(region, units, _, _, reply) => {
+                    let reached = resize(&mut pair, &mut number, region, units);
+                    let _ = reply.send(Bounded::Reached(reached));
+                }
+                Message::Resize(region, units, reply) => {
+                    let _ = reply.send(resize(&mut pair, &mut number, region, units));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+    let plans = Mutex::new(Plans::default());
+    let parts = Parts {
+        schedulers: std::slice::from_ref(&tx),
+        head: &head,
+        binding: &binding,
+        switch_host: &switch_host,
+        config: &config,
+        plans: &plans,
+    };
+
+    // The plan of one segment's bytes lists the read-only half's tail segment, held by the
+    // request whose page lies past the writable half's floor; nothing was given back yet.
+    handover::describe_release(&parts, gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES).unwrap();
+    let steps = stated.lock().unwrap().pop().expect("the plan is stated");
+    let first = steps.first().expect("the plan lists the read-only tail");
+    assert_eq!(first.chain, Some(u64::from(ro_num)));
+    assert_eq!(first.bytes, u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+    assert_eq!(
+        first
+            .holders
+            .iter()
+            .map(|holder| holder.request)
+            .collect::<Vec<_>>(),
+        vec![holder]
+    );
+    assert_eq!(
+        peer_pool
+            .lock()
+            .unwrap()
+            .borrowed_by_peer(Subregion::Immutable),
+        2
+    );
+
+    // Handed over, the request leaves the writable half; the segment the Storage Server then
+    // commands released goes back, after the borrowed handles did.
+    handed.store(true, Ordering::SeqCst);
+    handover::release(&parts, gpu, 7, &[first.object]).unwrap();
+    {
+        let p = peer_pool.lock().unwrap();
+        assert_eq!(p.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(
+            p.owned_count(Subregion::Immutable),
+            3,
+            "one segment released"
+        );
+        assert_eq!(
+            p.rw_held(),
+            4,
+            "the writable half maps its own four handles again"
+        );
+        assert!(p.rw_slots().iter().all(|h| h.owner == Subregion::Mutable));
+    }
+    assert_eq!(head.session().unwrap().1.segments[1].len(), 3);
+    assert_eq!(*done.lock().unwrap(), vec![7]);
+
+    drop(tx);
+    scheduler.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}
