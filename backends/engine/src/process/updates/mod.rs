@@ -1187,11 +1187,18 @@ mod program_occupancy_tests {
         Engine, EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane,
     };
 
+    /// A CPU deployment with no worker group, over the tracked Qwen3-MoE fixture checkpoint.
+    ///
+    /// The control thread loads the chat engine of the checkpoint the deployment's model reads
+    /// before it serves anything (`telemetry::HostServices::load`), and that load fails when the
+    /// checkpoint does not open, so the configuration must name a checkpoint that exists.
     pub(super) fn test_engine_config() -> proto::config::EngineConfig {
         proto::config::EngineConfig {
             executable: proto::BUILD.to_owned(),
             model: proto::config::ModelConfig {
-                model: "test-model".to_owned(),
+                model: testkit::fixtures::qwen3_moe_bf16()
+                    .to_string_lossy()
+                    .into_owned(),
                 root: None,
                 locks: proto::checkpoint::Locks::default(),
                 base: None,
