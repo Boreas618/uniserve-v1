@@ -238,9 +238,14 @@ pub(super) fn start_peer(
         .iter()
         .filter_map(|worker| Some((worker.device()?, worker.group())))
         .collect();
+    let scheduler = launch
+        .world
+        .as_ref()
+        .context("a peer engine process serves an engine of no world")?
+        .scheduler;
     crate::process::control::host::publish_serving_route(
         &route,
-        false,
+        Some(scheduler),
         local_devices,
         std::collections::BTreeSet::new(),
     );
@@ -257,6 +262,9 @@ pub(super) fn start_peer(
             return Err(error.into());
         }
     };
+    // A sanitizer on this host whose session the scheduler node takes no part in asks it, over
+    // this link, for the slots of its steps on the route that drives these ranks.
+    crate::process::control::host::publish_slot_asks(upstream.slot_asks());
 
     let peer_hosts = hosts.clone();
     let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());

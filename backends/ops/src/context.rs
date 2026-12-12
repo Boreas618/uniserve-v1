@@ -952,6 +952,18 @@ impl Context {
         state.meet = meet;
     }
 
+    /// Replaces the meeting of this context's exchange launches ([`Self::set_exchange`]) and
+    /// keeps its transport; returns whether the context holds a transport, the only case in
+    /// which a launch calls the meeting.
+    ///
+    /// Execution gives a meeting to forwards that launch eagerly while some kernel before an
+    /// exchange may still be used for the first time, and withdraws it when they end.
+    pub fn set_exchange_meet(&self, meet: Option<Meet>) -> bool {
+        let mut state = self.state();
+        state.meet = meet;
+        state.exchange.is_some()
+    }
+
     /// What launches the range markers of the modules a forward enters, or `None`.
     pub fn set_profiler(&self, profiler: Option<Arc<dyn Profiler>>) {
         self.state().profiler = profiler;

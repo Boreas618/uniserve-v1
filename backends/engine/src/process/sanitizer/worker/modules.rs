@@ -12,6 +12,7 @@ use crate::process::topology::ranks::{Backing, LoadedRank, Meeting, ModelRunner,
 
 use super::Failure;
 use super::memory::settle_sanitizer_devices;
+use super::rank::spawn_scoped_with_scope;
 
 /// Probes on pure CPU (`MetaWeights`) whether opening any local rank's weights launches GPU
 /// kernels (`open_keys`).
@@ -50,7 +51,9 @@ pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeS
 
 /// Loads every golden module recorded in `loaded`'s exact `rank.keys` (discovered by
 /// `load_ranks(..., Backing::Sanitizer { compiler: None })`), settles NVML storage accounting
-/// across devices, and binds each rank's `rank.kernels`.
+/// across devices, binds each rank's `rank.kernels`, and then sizes each rank's replay
+/// workspaces under those kernels ([`LoadedRank::size_replay_workspaces`]), which a load with no
+/// compiler could not: the session sizes each rank's activation region from the result.
 pub(super) fn load_golden_modules(
     compiler: &crate::modules::kernels::Compiler,
     loaded: &mut [LoadedRank],
@@ -97,6 +100,10 @@ pub(super) fn load_golden_modules(
             Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     }
 
+    // The plan entries that state each kernel's temporary workspace are the modules' own, so the
+    // peaks the activation region is sized from are exact only from here on.
+    size_replay_workspaces(loaded)?;
+
     if gpu_loads > 0 {
         settle_sanitizer_devices(&devices)?;
     }
@@ -109,6 +116,37 @@ pub(super) fn load_golden_modules(
         elapsed_ms = began.elapsed().as_millis() as u64,
         "sanitizer loaded golden modules"
     );
+    Ok(())
+}
+
+/// Sizes every rank's replay workspaces under the kernels it now holds
+/// ([`LoadedRank::size_replay_workspaces`]), each rank on a thread of its own as the ranks load:
+/// a rank of an expert union forms and releases its member of the union with its sibling ranks.
+fn size_replay_workspaces(loaded: &mut [LoadedRank]) -> Result<()> {
+    let outcomes: Vec<Result<()>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = loaded
+            .iter_mut()
+            .enumerate()
+            .map(|(index, rank)| {
+                spawn_scoped_with_scope(scope, format!("sanitizer-size-{index}"), move || {
+                    rank.size_replay_workspaces()
+                })
+            })
+            .collect();
+        spawned
+            .into_iter()
+            .map(|spawn| {
+                let handle = spawn.context("starting a sanitizer rank's workspace sizing")?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a sanitizer rank's workspace sizing panicked"))?
+            })
+            .collect()
+    });
+    outcomes
+        .into_iter()
+        .collect::<Result<Vec<()>>>()
+        .context("sizing the sanitizer ranks' replay workspaces")?;
     Ok(())
 }
 

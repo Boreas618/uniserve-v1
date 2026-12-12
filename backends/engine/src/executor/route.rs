@@ -52,14 +52,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use hlse_core::executor::Sequencer;
 
 use super::messages::MainProcessRequest;
 use crate::batch::ScheduleOutput;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use super::peers::{PrepareCallback, Remote};
+use super::peers::{PeerSlotAsk, PrepareCallback, Remote};
 use crate::worker::capture::{ColdNotify, Key};
 use crate::worker::completion::{ColdAck, ColdInstallAck, ColdInstallAction, Status, Submission};
 use crate::worker::{Error, Result};
@@ -422,11 +422,24 @@ pub struct Route {
     /// Active peer-side prepare gates for incoming `MainProcessRequest::SanitizerSlot` requests,
     /// keyed by sanitizer slot `token`.
     sanitizer_prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+    /// The sanitizer slots this scheduler node enqueued for sanitizers on its peers' hosts
+    /// ([`Self::serve_peer_slot_asks`]), by token, each until the asking sanitizer decides it.
+    /// A slot still held when the route drops aborts.
+    asked_slots: Mutex<BTreeMap<u64, PreparedSanitizerSlot>>,
+    /// Whether the route still serves its peers' sanitizer slot asks. A peer link's thread
+    /// handles each ask under this lock, so once [`Self::stop_peer_slot_asks`] took it, no link
+    /// thread holds the route or its workers: the engine's close finds them unshared.
+    peer_asks_served: Arc<Mutex<bool>>,
     _cold: Option<ColdCoordinator>,
 }
 
 impl Drop for Route {
     fn drop(&mut self) {
+        for group in &self.groups {
+            for link in &group.remotes {
+                link.clear_slot_ask();
+            }
+        }
         // Detach all cold-admission callbacks from workers and remote links before `self._cold`
         // drops so surviving `Worker` or `Remote` handles retain no stale coordinator callbacks.
         for group in &self.groups {
@@ -660,9 +673,9 @@ impl HostPrepare {
 /// spanning one or more overlapping worker groups and remote peer hosts.
 ///
 /// Unlike [`BatchBarrier`] (which settles `Proceed` automatically when `remaining == 0`),
-/// `SanitizerBarrier` signals `phase1_tx` once every local worker and remote peer reports Phase-1
-/// readiness so the sanitizer coordinator can synchronize cluster-wide commit across multiple
-/// routes/hosts before calling [`PreparedSanitizerSlot::proceed`] or
+/// `SanitizerBarrier` tells `on_phase1` once every local worker and remote peer reports Phase-1
+/// readiness, or that Phase 1 aborted, so the sanitizer coordinator can synchronize cluster-wide
+/// commit across multiple routes/hosts before calling [`PreparedSanitizerSlot::proceed`] or
 /// [`PreparedSanitizerSlot::abort`].
 struct SanitizerBarrier {
     token: u64,
@@ -670,17 +683,20 @@ struct SanitizerBarrier {
     state: Mutex<SanitizerBarrierState>,
 }
 
+/// What a [`SanitizerBarrier`] tells of its Phase 1, once: that every party parked at the slot,
+/// or why it aborted first. It is called outside the barrier's lock.
+type Phase1Told = Box<dyn FnOnce(std::result::Result<(), String>) + Send>;
+
 struct SanitizerBarrierState {
     remaining: usize,
     dispatched: Vec<Arc<Remote>>,
     decision: Option<PrepareOutcome>,
-    phase1_tx: Option<Sender<std::result::Result<(), String>>>,
+    on_phase1: Option<Phase1Told>,
 }
 
 impl SanitizerBarrier {
-    fn new(token: u64, parties: usize) -> (Arc<Self>, Receiver<std::result::Result<(), String>>) {
-        let (phase1_tx, phase1_rx) = crossbeam_channel::bounded(1);
-        let barrier = Arc::new_cyclic(|weak: &Weak<Self>| {
+    fn new(token: u64, parties: usize, on_phase1: Phase1Told) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
             let weak_barrier = Weak::clone(weak);
             let gate = PrepareGate::with_on_abort(move |reason| {
                 if let Some(barrier) = weak_barrier.upgrade() {
@@ -694,11 +710,10 @@ impl SanitizerBarrier {
                     remaining: parties,
                     dispatched: Vec::new(),
                     decision: None,
-                    phase1_tx: Some(phase1_tx),
+                    on_phase1: Some(on_phase1),
                 }),
             }
-        });
-        (barrier, phase1_rx)
+        })
     }
 
     fn register_remote(&self, link: Arc<Remote>) {
@@ -726,17 +741,17 @@ impl SanitizerBarrier {
             state.decision = Some(winning.clone());
             let notify_err = match &winning {
                 PrepareOutcome::Abort(reason) => {
-                    state.phase1_tx.take().map(|tx| (tx, reason.clone()))
+                    state.on_phase1.take().map(|told| (told, reason.clone()))
                 }
                 PrepareOutcome::Proceed => {
-                    drop(state.phase1_tx.take());
+                    drop(state.on_phase1.take());
                     None
                 }
             };
             (std::mem::take(&mut state.dispatched), notify_err)
         };
-        if let Some((tx, reason)) = notify_err {
-            let _ = tx.send(Err(reason));
+        if let Some((told, reason)) = notify_err {
+            told(Err(reason));
         }
         for link in release {
             self.send_release(&link, &winning);
@@ -744,20 +759,20 @@ impl SanitizerBarrier {
     }
 
     fn report_ok(&self) {
-        let tx = {
+        let told = {
             let mut state = lock(&self.state);
             if state.decision.is_some() {
                 return;
             }
             state.remaining = state.remaining.saturating_sub(1);
             if state.remaining == 0 {
-                state.phase1_tx.take()
+                state.on_phase1.take()
             } else {
                 None
             }
         };
-        if let Some(tx) = tx {
-            let _ = tx.send(Ok(()));
+        if let Some(told) = told {
+            told(Ok(()));
         }
     }
 
@@ -1040,6 +1055,8 @@ impl Route {
             groups,
             coupled_groups: Vec::new(),
             sanitizer_prepared: Arc::new(Mutex::new(BTreeMap::new())),
+            asked_slots: Mutex::new(BTreeMap::new()),
+            peer_asks_served: Arc::new(Mutex::new(true)),
             _cold: cold,
         };
         if let Some(coordinator) = &route._cold {
@@ -1317,6 +1334,160 @@ impl Route {
         groups: &[GroupId],
         token: u64,
     ) -> Result<PreparedSanitizerSlot> {
+        let (phase1_tx, phase1_rx) = crossbeam_channel::bounded(1);
+        let barrier = self.enqueue_sanitizer_slot(
+            groups,
+            token,
+            Box::new(move |outcome| {
+                let _ = phase1_tx.send(outcome);
+            }),
+        )?;
+        Ok(PreparedSanitizerSlot {
+            resolved: barrier.is_none(),
+            barrier,
+            phase1_rx,
+            token,
+        })
+    }
+
+    /// Serves the sanitizer slot asks of this scheduler node's peers ([`PeerSlotAsk`]).
+    ///
+    /// A sanitizer colocated with a peer's ranks of this route, whose session this node takes no
+    /// part in, cannot order its steps among the route's batches itself: only this node orders a
+    /// job among every rank of a group. It asks over its peer link, and this node enqueues the
+    /// slot across the asked groups (with every group coupled to them, on every host), tells the
+    /// peer how Phase 1 ended, and releases or aborts the slot as the asking sanitizer decides.
+    pub(crate) fn serve_peer_slot_asks(self: &Arc<Self>) {
+        let mut links: Vec<&Arc<Remote>> = Vec::new();
+        for link in self.groups.iter().flat_map(|group| &group.remotes) {
+            if !links.iter().any(|held| Arc::ptr_eq(held, link)) {
+                links.push(link);
+            }
+        }
+
+        // A slot job carries the sanitizer slot registry of the thread that enqueues it, so the
+        // link threads that enqueue for a peer enter this epoch's context.
+        let context = crate::process::control::host::EpochContext::current();
+
+        for link in links {
+            let route = Arc::downgrade(self);
+            let asking = Arc::downgrade(link);
+            let served = Arc::clone(&self.peer_asks_served);
+            let context = context.clone();
+            link.on_slot_ask(move |ask| {
+                let Some(asking) = asking.upgrade() else {
+                    return;
+                };
+                // Declared before the route, so the route is released before the lock is.
+                let served = lock(&served);
+                let route = if *served { route.upgrade() } else { None };
+                match (route, ask) {
+                    (Some(route), ask) => {
+                        let _entered = context.enter();
+                        route.peer_slot_ask(&asking, ask);
+                    }
+                    (None, PeerSlotAsk::Wanted { token, .. }) => {
+                        asking.notify(MainProcessRequest::sanitizer_slot_prepared(
+                            token,
+                            false,
+                            Some("the serving route closed".to_owned()),
+                        ));
+                    }
+                    (None, PeerSlotAsk::Decided { .. }) => {}
+                }
+            });
+        }
+    }
+
+    /// Ends the service of peers' sanitizer slot asks as the route stops serving: aborts every
+    /// slot a peer asked for and did not decide yet, and returns once no peer link's thread
+    /// handles an ask, so none shares the route or its workers past this call.
+    pub(crate) fn stop_peer_slot_asks(&self) {
+        *lock(&self.peer_asks_served) = false;
+        let undecided = std::mem::take(&mut *lock(&self.asked_slots));
+        for prepared in undecided.into_values() {
+            prepared.abort("the serving route closed".to_owned());
+        }
+    }
+
+    /// One ask of the peer behind `asking`, on its link's thread: a peer's `Wanted` is always
+    /// handled before its `Decided` of the same token.
+    fn peer_slot_ask(&self, asking: &Arc<Remote>, ask: PeerSlotAsk) {
+        match ask {
+            PeerSlotAsk::Wanted { groups, token } => {
+                tracing::info!(
+                    rank = asking.rank(),
+                    ?groups,
+                    token,
+                    "a peer host's sanitizer asked this scheduler node for a sanitizer slot"
+                );
+                let answering = Arc::clone(asking);
+                let told: Phase1Told = Box::new(move |outcome| {
+                    let (ok, reason) = match outcome {
+                        Ok(()) => (true, None),
+                        Err(reason) => (false, Some(reason)),
+                    };
+                    answering.notify(MainProcessRequest::sanitizer_slot_prepared(
+                        token, ok, reason,
+                    ));
+                });
+                match self.enqueue_sanitizer_slot(&groups, token, told) {
+                    Ok(barrier) => {
+                        let (_, phase1_rx) = crossbeam_channel::bounded(1);
+                        let prepared = PreparedSanitizerSlot {
+                            resolved: barrier.is_none(),
+                            barrier,
+                            phase1_rx,
+                            token,
+                        };
+                        lock(&self.asked_slots).insert(token, prepared);
+                    }
+                    // A barrier that formed told the peer as it aborted; one that did not form
+                    // told nothing yet.
+                    Err(error) => asking.notify(MainProcessRequest::sanitizer_slot_prepared(
+                        token,
+                        false,
+                        Some(error.to_string()),
+                    )),
+                }
+            }
+            PeerSlotAsk::Decided {
+                token,
+                proceed,
+                reason,
+            } => {
+                let Some(prepared) = lock(&self.asked_slots).remove(&token) else {
+                    return;
+                };
+                // The asking sanitizer proceeds only once this node answered that the slot's
+                // first phase ended on every rank; an abort states why.
+                tracing::info!(
+                    rank = asking.rank(),
+                    token,
+                    proceed,
+                    reason = reason.as_deref().unwrap_or_default(),
+                    "a peer host's sanitizer decided the sanitizer slot it asked for"
+                );
+                match proceed {
+                    true => prepared.proceed(),
+                    false => prepared.abort(reason.unwrap_or_else(|| {
+                        "the asking sanitizer aborted its sanitizer slot".to_owned()
+                    })),
+                }
+            }
+        }
+    }
+
+    /// Enqueues sanitizer slot `token` on every local worker and peer of `groups` and of the
+    /// groups coupled to them, under the groups' order locks, and returns the barrier they park
+    /// at, which tells `on_phase1` how Phase 1 ended; `None`, with Phase 1 told complete, when
+    /// nothing of this route takes part.
+    fn enqueue_sanitizer_slot(
+        &self,
+        groups: &[GroupId],
+        token: u64,
+        on_phase1: Phase1Told,
+    ) -> Result<Option<Arc<SanitizerBarrier>>> {
         let wanted = self.expand_coupled_groups(groups);
         let target_groups: Vec<&Arc<Group>> = self
             .groups
@@ -1324,13 +1495,8 @@ impl Route {
             .filter(|group| wanted.contains(&group.watermark.group()))
             .collect();
         if target_groups.is_empty() {
-            let (_, rx) = crossbeam_channel::bounded(1);
-            return Ok(PreparedSanitizerSlot {
-                barrier: None,
-                phase1_rx: rx,
-                token,
-                resolved: true,
-            });
+            on_phase1(Ok(()));
+            return Ok(None);
         }
 
         // Lock only overlapping groups in `self.groups` order (strict subsequence of
@@ -1364,16 +1530,11 @@ impl Route {
 
         let parties = local_workers.len() + peer_groups.len();
         if parties == 0 {
-            let (_, rx) = crossbeam_channel::bounded(1);
-            return Ok(PreparedSanitizerSlot {
-                barrier: None,
-                phase1_rx: rx,
-                token,
-                resolved: true,
-            });
+            on_phase1(Ok(()));
+            return Ok(None);
         }
 
-        let (barrier, phase1_rx) = SanitizerBarrier::new(token, parties);
+        let barrier = SanitizerBarrier::new(token, parties, on_phase1);
 
         for (link, remote_groups) in peer_groups {
             let barrier_cb = Arc::clone(&barrier);
@@ -1409,12 +1570,7 @@ impl Route {
         }
 
         drop(orders);
-        Ok(PreparedSanitizerSlot {
-            barrier: Some(barrier),
-            phase1_rx,
-            token,
-            resolved: false,
-        })
+        Ok(Some(barrier))
     }
 
     /// Peer-host entry point for `MainProcessRequest::SanitizerSlot`: enqueues

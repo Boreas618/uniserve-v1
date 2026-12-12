@@ -10,9 +10,8 @@ use crate::runner::graphs::Profiles;
 
 use super::super::Succession;
 use super::super::group::Peers;
-use super::super::numeric_gate::{
-    CalibrationBaseline, GateMetrics, GateTally, Verdict, evaluate_gate,
-};
+use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, Verdict, evaluate_gate};
+use super::super::poison::PoisonTampering;
 use super::super::replay::{
     CalibratedPlan, StepOutputs, SuiteOutputs, batch_digest, calibration_batches,
     is_verbatim_row_prefix,
@@ -22,7 +21,7 @@ use super::memory::settle_nvml_outside;
 use super::replay::{
     ReplayRun, calibrate, merge_calibration_baselines, needs_forced_rerun,
     project_published_row_prefix, resolve_publish_baseline, run_replay_suites,
-    run_replay_suites_with_forced,
+    run_replay_suites_with_forced, tally_against_predecessor,
 };
 use super::session::Session;
 
@@ -602,38 +601,33 @@ impl Session {
         let suite_ms = suite_began.elapsed().as_millis() as u64;
 
         let tally_began = Instant::now();
-        let baselines: Vec<Option<&SuiteOutputs>> = self
-            .ranks
-            .iter()
-            .map(|rank| baseline_outputs.filter(|_| rank.golden_outputs.is_some()))
-            .collect();
-        let tally = match forced_results {
-            Some(results) => {
-                let mut outputs = Vec::with_capacity(results.len());
-                let mut local_poison = Vec::with_capacity(results.len());
-                for (suite, tampering) in results {
-                    outputs.push(suite);
-                    local_poison.push(tampering);
-                }
-                let mut tally = GateTally::of(&self.plan.full, &baselines, &outputs);
-                for tampering in local_poison {
-                    tally.record_poison(tampering);
-                }
-                tally
-            }
-            None => {
-                let own: Vec<Option<&SuiteOutputs>> = self
+        // What each local rank produced on the batch: the forced replay's outputs, or the
+        // free-running `golden_full` outputs when they already fed every step alike.
+        let (produced, local_poison): (Vec<Option<&SuiteOutputs>>, Vec<Option<PoisonTampering>>) =
+            match &forced_results {
+                Some(results) => results
+                    .iter()
+                    .map(|(suite, tampering)| (suite.as_ref(), tampering.clone()))
+                    .unzip(),
+                None => self
                     .ranks
                     .iter()
-                    .map(|rank| rank.golden_outputs.as_ref())
-                    .collect();
-                let mut tally = GateTally::of_refs(&self.plan.full, &baselines, &own);
-                for rank in &self.ranks {
-                    tally.record_poison(rank.golden_poison.clone());
-                }
-                tally
-            }
-        };
+                    .map(|rank| (rank.golden_outputs.as_ref(), rank.golden_poison.clone()))
+                    .unzip(),
+            };
+        let candidates: Vec<(bool, Option<&SuiteOutputs>)> = self
+            .ranks
+            .iter()
+            .zip(produced)
+            .map(|(rank, produced)| (rank.golden_outputs.is_some(), produced))
+            .collect();
+
+        // This host compares its ranks with its own copy of the predecessor's reference; a host
+        // the predecessor did not span holds none, and scores nothing.
+        let mut tally = tally_against_predecessor(&self.plan.full, baseline_outputs, &candidates);
+        for tampering in local_poison {
+            tally.record_poison(tampering);
+        }
         let layout_note = published
             .as_ref()
             .and_then(|published| self.identity.reordered(&published.identity, predecessor));
