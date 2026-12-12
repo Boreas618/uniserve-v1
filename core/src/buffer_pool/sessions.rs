@@ -5827,7 +5827,13 @@ impl BufferPool {
         self.lends_remove_client(client);
         let caps_before = self.snapshot_region_caps_for_peer(client);
         self.clear_imported_for_client(client);
+        // The lends transferred to the session end with it: their records and borrows leave in
+        // direct steps before the session does, and their blocks are reclaimed after it.
+        let ghost entry_held = self._ghost_held@;
+        let ghost entry_commit = self._ghost_commit@;
+        let taken = self.take_transfers_to(client);
         self.sessions_remove(client);
+        self.reclaim_taken(&taken, Ghost(entry_held), Ghost(entry_commit));
         self.mapped_remove_client(client);
         self.notify_cap_lifted(&caps_before);
         if sync_evict {
@@ -5862,6 +5868,7 @@ impl BufferPool {
     /// Clears trial maker `Some(epoch)` on cache entry at index `i`, appending promoted device
     /// blocks to `promoted`. Shared by [`Self::commit_update`] and bounded
     /// [`Self::commit_update_slice`].
+    #[verifier::spinoff_prover]
     pub(crate) fn commit_update_entry(
         &mut self,
         i: usize,

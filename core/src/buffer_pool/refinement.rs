@@ -4141,6 +4141,7 @@ pub open spec fn step_loan_budget(h_pre: PoolLedger, post: BufferPool) -> nat {
 /// **Invariant Bridge Theorem**: concrete `BufferPool::safe_inv` together with the ghost ledger
 /// coupling [`pool_track_inv`] implies `ledger::model::inv` and exact unit/quota correspondence
 /// with `topology.regions` and `store.blocks`.
+#[verifier::spinoff_prover]
 pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
     requires
         p.safe_inv(),
@@ -5865,7 +5866,8 @@ proof fn lemma_removed_cross_host_key_dead(
 
 /// **Cross-Host Normal Return Theorem (`Input::ReleaseBorrows`)** — zero post-state hypotheses:
 /// Directly from `<BufferPool as Machine>::spec_step(pre, post, Input::ReleaseBorrows { peer, lend })`
-/// with pure pre-state absence of a revoking `(peer + REVOKING, client, owner)` entry,
+/// for a connection's holder `peer` (no transfer bit) with pure pre-state absence of a revoking
+/// `(peer + REVOKING, client, owner)` entry,
 /// `BufferPool::release_borrows`'s executable frame (`borrow_released_frame`) removes
 /// `(peer, client, owner)` globally, ending the `Term::CrossHost` loan `g` via accepted
 /// `Step::Return { generation: g }` and rendering `g` permanently dead in every future reachable
@@ -5888,6 +5890,7 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
         shares_within_whole(post),
         h_pre.next + step_loan_budget(h_pre, post) <= u64::MAX,
         peer < REVOKING,
+        peer & super::lends::TRANSFERRED == 0,
         pre.handoffs.borrows.dom_spec().contains((peer, client, owner)),
         bid_seq_count(pre.handoffs.borrows.map_view()[(peer, client, owner)]@, bid) > 0,
         !pre.handoffs.borrows.dom_spec().contains(((peer + REVOKING) as u64, client, owner)),

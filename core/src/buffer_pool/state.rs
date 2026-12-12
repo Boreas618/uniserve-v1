@@ -4409,6 +4409,84 @@ impl BufferPool {
         self.validate_fills_visible(&makers)?;
         self.validate_imported_sources()?;
         self.validate_host_isolation()?;
+        self.validate_transfers()?;
+        Ok(())
+    }
+
+    /// Validates the transfer records of a restored pool image (`transfers_wf`): every record
+    /// names a lender no other record names, the borrow that holds its blocks stands, and its
+    /// importing session is open.
+    fn validate_transfers(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            res.is_ok() ==> super::lends::transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            ),
+    {
+        let n = self.handoffs.transfers.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.struct_inv(),
+                n == self.handoffs.transfers@.len(),
+                0 <= i <= n,
+                forall|j: int| 0 <= j < i ==> self.handoffs.borrows.dom_spec().contains(
+                    #[trigger] super::lends::transfer_key(self.handoffs.transfers@[j]),
+                ),
+                forall|j: int| 0 <= j < i
+                    ==> self.topology.sessions.dom_spec().contains((#[trigger] self.handoffs.transfers@[j]).1.to),
+                forall|j: int, k: int| 0 <= j < i && 0 <= k < n && j != k
+                    ==> (#[trigger] self.handoffs.transfers@[j]).0 != (#[trigger] self.handoffs.transfers@[k]).0,
+            decreases n - i,
+        {
+            let lender = self.handoffs.transfers[i].0;
+            let to = self.handoffs.transfers[i].1.to;
+            let key = (super::lends::TRANSFERRED | (to as u64), lender.0, lender.1);
+            if !self.handoffs.borrows.contains_key(&key) || !self.topology.sessions.contains_key(&to) {
+                return Err("a transfer record names no standing borrow or no open session".to_owned());
+            }
+            let mut k: usize = 0;
+            while k < n
+                invariant
+                    self.struct_inv(),
+                    n == self.handoffs.transfers@.len(),
+                    0 <= i < n,
+                    0 <= k <= n,
+                    lender == self.handoffs.transfers@[i as int].0,
+                    forall|m: int| 0 <= m < k && m != i ==> (#[trigger] self.handoffs.transfers@[m]).0 != lender,
+                decreases n - k,
+            {
+                let other = self.handoffs.transfers[k].0;
+                if k != i && other.0 == lender.0 && other.1.0 == lender.1.0 {
+                    return Err("two transfer records name one lender".to_owned());
+                }
+                k = k + 1;
+            }
+            proof {
+                assert(self.handoffs.borrows.dom_spec().contains(
+                    super::lends::transfer_key(self.handoffs.transfers@[i as int]),
+                ));
+                assert forall|j: int, k2: int| 0 <= j < i + 1 && 0 <= k2 < n && j != k2
+                    implies (#[trigger] self.handoffs.transfers@[j]).0 != (#[trigger] self.handoffs.transfers@[k2]).0
+                by {
+                    if j == i as int {
+                        assert(self.handoffs.transfers@[k2].0 != lender);
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        proof {
+            reveal(super::lends::transfers_wf);
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
         Ok(())
     }
 

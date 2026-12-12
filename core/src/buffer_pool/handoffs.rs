@@ -1451,6 +1451,26 @@ impl BufferPool {
                 self._ghost_commit@,
             );
         }
+        proof {
+            // A borrow taken keeps every borrow a transfer record names.
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_frame(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+            );
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
         res
     }
 
@@ -1460,6 +1480,9 @@ impl BufferPool {
     ) -> (res: Option<Vec<BlockId>>)
         requires
             old(self).inv(),
+            // No transfer record names the borrow: a transfer's borrow ends only with its record.
+            forall|i: int| 0 <= i < old(self).handoffs.transfers@.len()
+                ==> #[trigger] super::lends::transfer_key(old(self).handoffs.transfers@[i]) != key,
         ensures
             final(self).inv(),
             match res {
@@ -1486,6 +1509,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).store.holds == old(self).store.holds,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.transfers == old(self).handoffs.transfers,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
@@ -1564,6 +1589,27 @@ impl BufferPool {
                     self._ghost_commit@,
                 );
             }
+        }
+        proof {
+            // The borrow no record names leaves every borrow a record names.
+            assert(self.handoffs.borrows.dom_spec() =~= old(self).handoffs.borrows.dom_spec().remove(key));
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_frame(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+            );
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
         }
         res
     }
@@ -1678,6 +1724,26 @@ impl BufferPool {
                 self._ghost_commit@,
             );
         }
+        proof {
+            // The borrows keep their keys, so every borrow a transfer record names stands.
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_frame(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+            );
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
     }
 
     pub(crate) fn follows_insert(&mut self, task: (QueueId, RequestId), follow: lends::Follow)
@@ -1784,18 +1850,47 @@ impl BufferPool {
     pub(crate) fn transfer_index(&self, lender: (ClientId, OwnerId)) -> (res: Option<usize>)
         ensures
             match res {
-                Some(i) => i < self.handoffs.transfers@.len(),
-                None => true,
+                Some(i) => i < self.handoffs.transfers@.len() && self.handoffs.transfers@[i as int].0 == lender,
+                None => forall|i: int| 0 <= i < self.handoffs.transfers@.len()
+                    ==> (#[trigger] self.handoffs.transfers@[i]).0 != lender,
             },
     {
         let mut i: usize = 0;
         while i < self.handoffs.transfers.len()
             invariant
                 0 <= i <= self.handoffs.transfers@.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.handoffs.transfers@[j]).0 != lender,
             decreases self.handoffs.transfers@.len() - i,
         {
             let key = self.handoffs.transfers[i].0;
             if key.0 == lender.0 && key.1.0 == lender.1.0 {
+                proof {
+                    assert(key == lender);
+                }
+                return Some(i);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// The index in `handoffs.transfers` of a transfer to the session `to`, if one stands.
+    pub(crate) fn transfer_to_index(&self, to: ClientId) -> (res: Option<usize>)
+        ensures
+            match res {
+                Some(i) => i < self.handoffs.transfers@.len() && self.handoffs.transfers@[i as int].1.to == to,
+                None => forall|i: int| 0 <= i < self.handoffs.transfers@.len()
+                    ==> (#[trigger] self.handoffs.transfers@[i]).1.to != to,
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.handoffs.transfers.len()
+            invariant
+                0 <= i <= self.handoffs.transfers@.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.handoffs.transfers@[j]).1.to != to,
+            decreases self.handoffs.transfers@.len() - i,
+        {
+            if self.handoffs.transfers[i].1.to == to {
                 return Some(i);
             }
             i = i + 1;
@@ -1809,8 +1904,13 @@ impl BufferPool {
     pub(crate) fn transfers_insert(&mut self, lender: (ClientId, OwnerId), transfer: lends::Transfer)
         requires
             old(self).inv(),
+            old(self).handoffs.borrows.dom_spec().contains(super::lends::transfer_key((lender, transfer))),
+            old(self).topology.sessions.dom_spec().contains(transfer.to),
+            forall|i: int| 0 <= i < old(self).handoffs.transfers@.len()
+                ==> (#[trigger] old(self).handoffs.transfers@[i]).0 != lender,
         ensures
             final(self).handoffs.transfers@ == old(self).handoffs.transfers@.push((lender, transfer)),
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1831,7 +1931,28 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).paging.placing == old(self).paging.placing,
     {
+        let ghost record = (lender, transfer);
+        proof {
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_push(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                record,
+            );
+        }
         self.handoffs.transfers.push((lender, transfer));
+        proof {
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
     }
 
     /// Removes the record of the transfer at `index` of `handoffs.transfers`.
@@ -1842,6 +1963,9 @@ impl BufferPool {
         ensures
             final(self).handoffs.transfers@ == old(self).handoffs.transfers@.remove(index as int),
             res == old(self).handoffs.transfers@[index as int].1,
+            forall|i: int| 0 <= i < final(self).handoffs.transfers@.len()
+                ==> (#[trigger] final(self).handoffs.transfers@[i]).0 != old(self).handoffs.transfers@[index as int].0,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1862,7 +1986,28 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).paging.placing == old(self).paging.placing,
     {
-        self.handoffs.transfers.remove(index).1
+        proof {
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_remove(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                index as int,
+            );
+        }
+        let removed = self.handoffs.transfers.remove(index);
+        proof {
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
+        removed.1
     }
 
 
