@@ -216,7 +216,7 @@ impl Thread {
                 let pools = Pools {
                     deployments: BTreeMap::new(),
                     stopped: false,
-                    outbox: None,
+                    carrying: None,
                     restoring: BTreeMap::new(),
                     limits,
                     maintenance_slice,
@@ -356,6 +356,18 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     }
 }
 
+/// A handover that carries the pools to a successor: where their images and logs go, the image
+/// format the successor reads, and the pools whose image has not left because that format cannot
+/// state the state they are in ([`Deployment::snapshot`]). Such a pool's image leaves at the
+/// first turn that finds it in a state the format states, and the boundary waits for it.
+struct Carrying {
+    outbox: Outbox,
+    format: u32,
+    waiting: BTreeSet<String>,
+    /// Why an image that waited could not be made, which refuses the boundary.
+    failure: Option<String>,
+}
+
 /// The thread's state: the buffer pool of each deployment with its queue
 /// pairs.
 pub(super) struct Pools {
@@ -363,8 +375,8 @@ pub(super) struct Pools {
     /// The boundary of a handover was placed: the thread turns no more, so it makes no ring
     /// operation the successor does not see.
     stopped: bool,
-    /// Where the pools' snapshots and logs go while a handover carries them to a successor.
-    outbox: Option<Outbox>,
+    /// The handover that carries the pools to a successor, while one does.
+    carrying: Option<Carrying>,
     /// In a handover's successor, each pool restored from the predecessor's snapshot and
     /// replayed up to the last batch of its log, with what the thread holds between its inputs.
     restoring: BTreeMap<String, (BufferPool, Held)>,
@@ -399,11 +411,9 @@ impl Pools {
             self.notify(notice);
         }
         self.report_retired();
+        self.send_waiting_images();
         if let Some(quarantined) = &self.quiet_watch
-            && self
-                .deployments
-                .iter()
-                .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined))
+            && self.quiet(quarantined)
         {
             self.quiet_watch = None;
             self.notifier.wake();
@@ -584,17 +594,9 @@ impl Pools {
         let opened = hosted.open(deployment, open)?;
         // A pool made while a handover carries the pools leaves as a snapshot of its own, from
         // which its log goes on.
-        if created && let Some(outbox) = &self.outbox {
-            let image = hosted
-                .snapshot(deployment)
-                .map_err(|error| error.to_string())?;
-            outbox.send(
-                &Message::Pool {
-                    deployment: deployment.to_owned(),
-                    image,
-                },
-                Vec::new(),
-            );
+        if created && let Some(carrying) = &mut self.carrying {
+            carrying.waiting.insert(deployment.to_owned());
+            self.send_waiting_images();
         }
         Ok(opened)
     }
@@ -826,30 +828,84 @@ impl Pools {
             .collect()
     }
 
-    /// Starts carrying the pools to a handover's successor through `outbox`: each pool's
-    /// snapshot leaves now, and its log in batches from then on ([`Self::send_logs`]).
+    /// Starts carrying the pools to a handover's successor through `outbox`, in image format
+    /// `format`, which the successor reads: each pool's snapshot leaves now, or at the first turn
+    /// that finds the pool in a state `format` states ([`Carrying`]), and its log in batches from
+    /// then on ([`Self::send_logs`]).
     ///
     /// # Errors
     ///
     /// Fails when a pool has no image; no snapshot that left is then followed by a log.
-    pub(super) fn snapshot(&mut self, outbox: Outbox) -> io::Result<()> {
-        for (deployment, hosted) in &mut self.deployments {
-            let image = hosted.snapshot(deployment)?;
-            outbox.send(
-                &Message::Pool {
-                    deployment: deployment.clone(),
-                    image,
-                },
-                Vec::new(),
-            );
+    pub(super) fn snapshot(&mut self, outbox: Outbox, format: u32) -> io::Result<()> {
+        self.carrying = Some(Carrying {
+            outbox,
+            format,
+            waiting: self.deployments.keys().cloned().collect(),
+            failure: None,
+        });
+        self.send_waiting_images();
+        match self
+            .carrying
+            .as_mut()
+            .and_then(|carrying| carrying.failure.take())
+        {
+            Some(failure) => {
+                self.end_precopy();
+                Err(io::Error::other(failure))
+            }
+            None => Ok(()),
         }
-        self.outbox = Some(outbox);
-        Ok(())
+    }
+
+    /// Sends the snapshot of each pool whose image waits, while a handover carries the pools,
+    /// that is in a state the successor's format states ([`Deployment::snapshot`]); a pool
+    /// still in a state it cannot state waits on.
+    fn send_waiting_images(&mut self) {
+        let Some(carrying) = &mut self.carrying else {
+            return;
+        };
+        if carrying.failure.is_some() {
+            return;
+        }
+        let waiting = std::mem::take(&mut carrying.waiting);
+        for deployment in waiting {
+            let Some(hosted) = self.deployments.get_mut(&deployment) else {
+                continue;
+            };
+            match hosted.snapshot(&deployment, carrying.format) {
+                Ok(Some(image)) => {
+                    carrying
+                        .outbox
+                        .send(&Message::Pool { deployment, image }, Vec::new());
+                }
+                Ok(None) => {
+                    carrying.waiting.insert(deployment);
+                }
+                Err(error) => {
+                    carrying.failure = Some(format!(
+                        "snapshotting the buffer pool of {deployment}: {error}"
+                    ));
+                    carrying.waiting.insert(deployment);
+                }
+            }
+        }
+    }
+
+    /// Whether every pool is quiet but for the tasks of `quarantined` and, while a handover
+    /// carries the pools, every pool's image left: the boundary may be placed.
+    fn quiet(&self, quarantined: &BTreeSet<(String, (QueueId, RequestId))>) -> bool {
+        self.carrying
+            .as_ref()
+            .is_none_or(|carrying| carrying.waiting.is_empty())
+            && self
+                .deployments
+                .iter()
+                .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined))
     }
 
     /// Sends each pool's inputs logged since its last batch, while a handover carries the pools.
     fn send_logs(&mut self) {
-        let Some(outbox) = &self.outbox else {
+        let Some(Carrying { outbox, .. }) = &self.carrying else {
             return;
         };
         for (deployment, hosted) in &mut self.deployments {
@@ -880,11 +936,14 @@ impl Pools {
         &mut self,
         quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
     ) -> io::Result<Option<Boundaries>> {
-        let quiet = self
-            .deployments
-            .iter()
-            .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined));
-        if !quiet {
+        if let Some(failure) = self
+            .carrying
+            .as_ref()
+            .and_then(|carrying| carrying.failure.clone())
+        {
+            return Err(io::Error::other(failure));
+        }
+        if !self.quiet(quarantined) {
             self.quiet_watch = Some(quarantined.clone());
             return Ok(None);
         }
@@ -892,7 +951,7 @@ impl Pools {
         // The last batches leave before the boundary, which carries only what the thread
         // logged since.
         self.send_logs();
-        self.outbox = None;
+        self.carrying = None;
         let mut descriptors = Vec::new();
         let mut boundaries = Vec::with_capacity(self.deployments.len());
         for (deployment, hosted) in &mut self.deployments {
@@ -913,7 +972,7 @@ impl Pools {
 
     /// The handover that carries the pools ended: their snapshots and logs leave no more.
     pub(super) fn end_precopy(&mut self) {
-        self.outbox = None;
+        self.carrying = None;
         self.quiet_watch = None;
         for hosted in self.deployments.values_mut() {
             hosted.drop_log();
