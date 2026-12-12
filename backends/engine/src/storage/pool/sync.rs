@@ -1,7 +1,6 @@
 //! KV page-table synchronization, per-page state resets/raises, and arena poison/readback.
 
-use platform::Background;
-use platform::{Event, Recording, Stream};
+use platform::{Background, Event, Recording, Stream};
 use storage::runtime::Page;
 
 use super::KvStorage;

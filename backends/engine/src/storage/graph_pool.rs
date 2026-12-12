@@ -33,12 +33,13 @@
 //! [`GraphPool::restore`] maps storage at the same addresses again. Each graph's executable is then
 //! instantiated again before its next replay (`Executable::refresh` in `runner::graphs`).
 
-use platform::Background;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind, Quiet};
+use platform::{
+    Allocator, Background, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind, Quiet,
+};
 use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::StorageTag;
 

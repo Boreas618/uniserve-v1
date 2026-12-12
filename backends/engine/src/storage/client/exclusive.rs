@@ -1,13 +1,12 @@
 //! [`ExclusiveStorage`] implementation over [`StorageClient`] for cache planes and segmented
 //! VMM-backed buffer pool regions.
 
-use platform::Background;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Weak};
 
 use platform::reclaim::Completion;
-use platform::{DeviceId, Protection};
+use platform::{Background, DeviceId, Protection};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, Scope, StorageRecord};

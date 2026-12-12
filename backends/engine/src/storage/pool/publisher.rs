@@ -12,8 +12,7 @@
 //! Trial isolation is enforced in the core context state machine (`Contexts::publishing = false`
 //! during an uncommitted trial), so every block scheduled for publication is already trusted.
 
-use platform::Background;
-use platform::{DeviceId, SmCopier};
+use platform::{Background, DeviceId, SmCopier};
 
 use crate::error::Result;
 

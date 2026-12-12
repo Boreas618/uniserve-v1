@@ -21,12 +21,11 @@
 //! The pool's accounting, not memory protection, keeps a published unit unwritten
 //! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
-use platform::Background;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use platform::runtime::DeviceRuntime;
-use platform::{DeviceAllocation, DeviceAttribute, DeviceId};
+use platform::{Background, DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;

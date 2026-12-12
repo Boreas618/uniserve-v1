@@ -50,16 +50,15 @@ mod session;
 mod tests;
 mod transport;
 
-use platform::Background;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
-use platform::DeviceId;
 use platform::private::StorageAccounting;
 use platform::runtime::DeviceRuntime;
+use platform::{Background, DeviceId};
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;

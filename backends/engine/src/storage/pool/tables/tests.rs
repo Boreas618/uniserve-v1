@@ -1317,164 +1317,186 @@ fn scatter_u32_ptx_declares_expected_entry() {
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring() {
-    let field = |name: &str, dims: &[usize]| StateField {
-        name: name.to_owned(),
-        dtype: DType::BF16,
-        dims: dims.to_vec(),
-    };
-    let keys = vec![field("keys", &[1, 64]), field("values", &[1, 64])];
-    let contexts = [
-        ContextLayout::appended_planes("kv", (0, 0), 4, keys),
-        ContextLayout::overwritten(
-            "conv",
-            0,
-            vec![vec![field("window", &[2, 128]), field("matrix", &[4, 128])]; 6],
-        ),
-    ];
-    let layout = CacheLayout::new(&contexts, 16, DType::BF16).unwrap();
-    let (slots, width) = (32_u32, 16_u32);
-    let device = DeviceId(0);
-    let stream = Stream::with_least_priority(device).unwrap();
-    let mut tables =
-        DeviceTables::open_protected(&layout, (slots, width), (device, &stream), 512).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let field = |name: &str, dims: &[usize]| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: dims.to_vec(),
+        };
+        let keys = vec![field("keys", &[1, 64]), field("values", &[1, 64])];
+        let contexts = [
+            ContextLayout::appended_planes("kv", (0, 0), 4, keys),
+            ContextLayout::overwritten(
+                "conv",
+                0,
+                vec![vec![field("window", &[2, 128]), field("matrix", &[4, 128])]; 6],
+            ),
+        ];
+        let layout = CacheLayout::new(&contexts, 16, DType::BF16).unwrap();
+        let (slots, width) = (32_u32, 16_u32);
+        let device = DeviceId(0);
+        let stream = Stream::with_least_priority(device).unwrap();
+        let mut tables = DeviceTables::open_protected(
+            background,
+            &layout,
+            (slots, width),
+            (device, &stream),
+            512,
+        )
+        .unwrap();
 
-    let (Class::Appended(kv), Class::Overwritten(state)) = (&layout.classes[0], &layout.classes[1])
-    else {
-        panic!("an appended and an overwritten class");
-    };
-    let (kv_bytes, state_bytes) = (kv.block_bytes(), state.bytes);
-    let mut next = 64_u64 << 20;
-    let mut place = |bytes: u64| {
-        let at = next;
-        next += bytes.next_multiple_of(4 << 20);
-        page(at, bytes)
-    };
-    let entry = |slot, class, position, block: Page| TableEntry {
-        slot,
-        class,
-        position,
-        page: Some(block),
-        writable: true,
-    };
-    let opening: Vec<TableEntry> = (1..=slots)
-        .flat_map(|slot| {
-            [
-                entry(slot, 0, 0, place(kv_bytes)),
-                entry(slot, 1, 0, place(state_bytes)),
-            ]
-        })
-        .collect();
-    let crossing: Vec<TableEntry> = (1..=slots)
-        .flat_map(|slot| {
-            [
-                entry(slot, 0, 1, place(kv_bytes)),
-                entry(slot, 1, 1, place(state_bytes)),
-            ]
-        })
-        .collect();
-    for entries in [opening, crossing] {
-        tables.apply_entries(&entries, Some(&stream)).unwrap();
-    }
-    stream.synchronize().unwrap();
+        let (Class::Appended(kv), Class::Overwritten(state)) =
+            (&layout.classes[0], &layout.classes[1])
+        else {
+            panic!("an appended and an overwritten class");
+        };
+        let (kv_bytes, state_bytes) = (kv.block_bytes(), state.bytes);
+        let mut next = 64_u64 << 20;
+        let mut place = |bytes: u64| {
+            let at = next;
+            next += bytes.next_multiple_of(4 << 20);
+            page(at, bytes)
+        };
+        let entry = |slot, class, position, block: Page| TableEntry {
+            slot,
+            class,
+            position,
+            page: Some(block),
+            writable: true,
+        };
+        let opening: Vec<TableEntry> = (1..=slots)
+            .flat_map(|slot| {
+                [
+                    entry(slot, 0, 0, place(kv_bytes)),
+                    entry(slot, 1, 0, place(state_bytes)),
+                ]
+            })
+            .collect();
+        let crossing: Vec<TableEntry> = (1..=slots)
+            .flat_map(|slot| {
+                [
+                    entry(slot, 0, 1, place(kv_bytes)),
+                    entry(slot, 1, 1, place(state_bytes)),
+                ]
+            })
+            .collect();
+        for entries in [opening, crossing] {
+            tables.apply_entries(&entries, Some(&stream)).unwrap();
+        }
+        stream.synchronize().unwrap();
 
-    let words = DeviceTables::logical_bytes(&layout, slots, width) as usize / 4;
-    let mut device_words = vec![0_u32; words];
-    let ro = tables.ro_lease().unwrap();
-    platform::copy_to_host(
-        bytemuck::cast_slice_mut(&mut device_words),
-        &ro.slice(0, (words * 4) as u64).unwrap(),
-        &stream,
-    )
-    .unwrap();
+        let words = DeviceTables::logical_bytes(&layout, slots, width) as usize / 4;
+        let mut device_words = vec![0_u32; words];
+        let ro = tables.ro_lease().unwrap();
+        platform::copy_to_host(
+            background,
+            bytemuck::cast_slice_mut(&mut device_words),
+            &ro.slice(0, (words * 4) as u64).unwrap(),
+            &stream,
+        )
+        .unwrap();
 
-    let pages = &tables.appended[0].pages;
-    let writable = &tables.appended[0].writable;
-    let state_at = tables.state_offset() / 4;
-    assert_eq!(&device_words[..pages.len()], &pages[..]);
-    assert_eq!(
-        &device_words[pages.len()..pages.len() + writable.len()],
-        &writable[..]
-    );
-    assert_eq!(
-        &device_words[state_at..state_at + tables.state.len()],
-        &tables.state[..]
-    );
-    let fields = tables.aligns.len();
-    let row = (slots as usize - 1) * tables.columns * fields;
-    assert!(
-        tables.state[row + fields..row + 2 * fields]
-            .iter()
-            .all(|&entry| entry != NO_PAGE)
-    );
+        let pages = &tables.appended[0].pages;
+        let writable = &tables.appended[0].writable;
+        let state_at = tables.state_offset() / 4;
+        assert_eq!(&device_words[..pages.len()], &pages[..]);
+        assert_eq!(
+            &device_words[pages.len()..pages.len() + writable.len()],
+            &writable[..]
+        );
+        assert_eq!(
+            &device_words[state_at..state_at + tables.state.len()],
+            &tables.state[..]
+        );
+        let fields = tables.aligns.len();
+        let row = (slots as usize - 1) * tables.columns * fields;
+        assert!(
+            tables.state[row + fields..row + 2 * fields]
+                .iter()
+                .all(|&entry| entry != NO_PAGE)
+        );
 
-    let pages_len = tables.appended[0].pages.len();
-    let final_kv = place(kv_bytes);
-    let final_state = place(state_bytes);
-    let duplicate = vec![
-        entry(1, 0, 1, place(kv_bytes)),
-        entry(1, 1, 1, place(state_bytes)),
-        entry(1, 0, 1, final_kv),
-        entry(1, 1, 1, final_state),
-    ];
-    tables.apply_entries(&duplicate, Some(&stream)).unwrap();
-    stream.synchronize().unwrap();
+        let pages_len = tables.appended[0].pages.len();
+        let final_kv = place(kv_bytes);
+        let final_state = place(state_bytes);
+        let duplicate = vec![
+            entry(1, 0, 1, place(kv_bytes)),
+            entry(1, 1, 1, place(state_bytes)),
+            entry(1, 0, 1, final_kv),
+            entry(1, 1, 1, final_state),
+        ];
+        tables.apply_entries(&duplicate, Some(&stream)).unwrap();
+        stream.synchronize().unwrap();
 
-    let mut after_dup = vec![0_u32; words];
-    let ro = tables.ro_lease().unwrap();
-    platform::copy_to_host(
-        bytemuck::cast_slice_mut(&mut after_dup),
-        &ro.slice(0, (words * 4) as u64).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(&after_dup[..pages_len], &tables.appended[0].pages[..]);
-    assert_eq!(
-        &after_dup[state_at..state_at + tables.state.len()],
-        &tables.state[..]
-    );
+        let mut after_dup = vec![0_u32; words];
+        let ro = tables.ro_lease().unwrap();
+        platform::copy_to_host(
+            background,
+            bytemuck::cast_slice_mut(&mut after_dup),
+            &ro.slice(0, (words * 4) as u64).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(&after_dup[..pages_len], &tables.appended[0].pages[..]);
+        assert_eq!(
+            &after_dup[state_at..state_at + tables.state.len()],
+            &tables.state[..]
+        );
+    });
 }
 
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn protected_table_hardware_fault_isolation() {
-    use crate::storage::pool::fault_probe;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::storage::pool::fault_probe;
 
-    const MODE_ENV: &str = "HLSE_PROTECTED_TABLE_FAULT_MODE";
-    const TEST_NAME: &str =
-        "storage::pool::tables::tests::protected_table_hardware_fault_isolation";
-    if let Ok(mode) = std::env::var(MODE_ENV) {
-        let layout = layout();
-        let device = DeviceId(0);
-        let stream = Stream::with_least_priority(device).unwrap();
-        let tables =
-            DeviceTables::open_protected(&layout, (2, 3), (device, &stream), 64 << 10).unwrap();
-        let ro = tables.ro_lease().unwrap();
-        let err = match mode.as_str() {
-            "write_table_ro" => fault_probe::write_u32(device, &stream, ro.address(), 0xDEAD_BEEF)
-                .expect_err("write to table_ro must fault"),
-            "write_guard_before" => {
-                fault_probe::write_u32(device, &stream, tables.guard_before_address(), 0x1234)
-                    .expect_err("write to leading GuardPage must fault")
-            }
-            "read_guard_after" => {
-                let scratch = platform::DeviceAllocation::linear(device, 64).unwrap();
-                fault_probe::read_u32(
-                    device,
-                    &stream,
-                    tables.guard_after_address(),
-                    scratch.address(),
-                )
-                .expect_err("read from trailing GuardPage must fault")
-            }
-            other => panic!("unexpected mode {other}"),
-        };
-        fault_probe::assert_illegal_address(err, &mode);
-        return;
-    }
+        const MODE_ENV: &str = "HLSE_PROTECTED_TABLE_FAULT_MODE";
+        const TEST_NAME: &str =
+            "storage::pool::tables::tests::protected_table_hardware_fault_isolation";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let layout = layout();
+            let device = DeviceId(0);
+            let stream = Stream::with_least_priority(device).unwrap();
+            let tables = DeviceTables::open_protected(
+                background,
+                &layout,
+                (2, 3),
+                (device, &stream),
+                64 << 10,
+            )
+            .unwrap();
+            let ro = tables.ro_lease().unwrap();
+            let err = match mode.as_str() {
+                "write_table_ro" => {
+                    fault_probe::write_u32(device, &stream, ro.address(), 0xDEAD_BEEF)
+                        .expect_err("write to table_ro must fault")
+                }
+                "write_guard_before" => {
+                    fault_probe::write_u32(device, &stream, tables.guard_before_address(), 0x1234)
+                        .expect_err("write to leading GuardPage must fault")
+                }
+                "read_guard_after" => {
+                    let scratch =
+                        platform::DeviceAllocation::linear(background, device, 64).unwrap();
+                    fault_probe::read_u32(
+                        device,
+                        &stream,
+                        tables.guard_after_address(),
+                        scratch.address(),
+                    )
+                    .expect_err("read from trailing GuardPage must fault")
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            fault_probe::assert_illegal_address(err, &mode);
+            return;
+        }
 
-    for mode in ["write_table_ro", "write_guard_before", "read_guard_after"] {
-        fault_probe::run_child(TEST_NAME, MODE_ENV, mode);
-    }
+        for mode in ["write_table_ro", "write_guard_before", "read_guard_after"] {
+            fault_probe::run_child(TEST_NAME, MODE_ENV, mode);
+        }
+    });
 }
 
 #[test]

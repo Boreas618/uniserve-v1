@@ -4,7 +4,6 @@
 //! outside it so in-flight GPU work drains and VMM unmap/remap chunks interleave cleanly with live
 //! serving steps.
 
-use platform::Background;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -12,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
 use platform::reclaim::Completion;
-use platform::{DeviceId, Event, SegmentKind, Stream};
+use platform::{Background, DeviceId, Event, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use service::lock;
 
