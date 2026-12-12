@@ -32,8 +32,10 @@ use super::topology::shapes;
 use crate::batch::Numerics;
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
-/// bounds they hold the engine to ([`shapes::Bounds`]), and whether they shape the runners
-/// otherwise (`generation::Options::reshapes`): only such options switch the schedulers' limits.
+/// bounds they hold the engine to ([`shapes::Bounds`]), and whether its runners compute it in
+/// shapes of their own (`generation::kernels`): its options shape them otherwise, or its model
+/// does not compute in the serving shapes. Only such a generation switches whole, with the
+/// schedulers' limits.
 pub(in crate::process) struct Shaped {
     pub(super) options: proto::config::GraphOptions,
     pub(super) bounds: shapes::Bounds,
@@ -731,7 +733,8 @@ impl EpochLoop {
         let route = engine.execution.groups.clone();
         let served = Arc::clone(&engine.schedulers.served);
         let workers = engine.execution.workers.clone();
-        // Only options that shape the runners otherwise hold the schedulers to other limits.
+        // Only a generation whose runners compute it in shapes of their own switches whole, the
+        // schedulers taking its limits at the boundary its ranks switch at.
         let limits = shaped
             .as_ref()
             .filter(|shaped| shaped.reshapes)
@@ -1046,7 +1049,8 @@ impl EpochLoop {
         let workers = engine.execution.workers.clone();
         let binding = Arc::clone(&engine.execution.binding);
         let served = Arc::clone(&engine.schedulers.served);
-        // Only options that shaped the runners otherwise held the schedulers to other limits.
+        // Only a generation whose runners compute it in shapes of their own gave the schedulers
+        // other limits.
         let limits = self
             .generations
             .kept_options

@@ -161,6 +161,10 @@ struct LoggingRunner {
     /// When `true`, `missing_buckets` reports uncaptured cold buckets and `execute` appends
     /// `(graph)` or `(eager)` to its log line based on whether the chosen bucket is installed.
     report_cold: bool,
+    /// The shape a `Change::Shapes` update prepares, when the test set one: graphs of the
+    /// generation's own, which the runner serves from once it switched to the shape, the graphs
+    /// it replaced kept for the trial.
+    shapes: Option<crate::runner::Staged<Graphs>>,
 }
 
 impl Drop for LoggingRunner {
@@ -204,6 +208,7 @@ impl LoggingRunner {
             kept_model: None,
             cold_gate: None,
             report_cold: false,
+            shapes: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -285,7 +290,21 @@ impl Runner for LoggingRunner {
             kept_model: None,
             cold_gate: self.cold_gate.clone(),
             report_cold: self.report_cold,
+            shapes: None,
         }))
+    }
+
+    fn reshaped(&self) -> Option<(u64, &Graphs)> {
+        self.shapes.as_ref()?.prepared()
+    }
+
+    fn trial_shape(&self) -> Option<u64> {
+        self.shapes.as_ref()?.kept().map(|(number, _)| number)
+    }
+
+    /// The same runner over `graphs`, as [`Runner::capturer`] makes it.
+    fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        self.capturer(graphs)
     }
 
     fn missing_buckets(&self, batch: &ScheduleOutput) -> Vec<(Bucket, u64)> {
@@ -488,28 +507,83 @@ impl Runner for LoggingRunner {
 
     fn prepare_resource(
         &mut self,
-        _number: u64,
+        number: u64,
         spec: crate::runner::PrepareSpec<'_>,
     ) -> Result<bool> {
-        Ok(matches!(spec, crate::runner::PrepareSpec::Model(_)) && self.accept_model)
+        match spec {
+            crate::runner::PrepareSpec::Model(_) => Ok(self.accept_model),
+            crate::runner::PrepareSpec::Shape { kernels, .. } => match self.shapes.as_mut() {
+                Some(shapes) => {
+                    shapes.prepare(number, Graphs::meta(kernels, INPUTS))?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+        }
     }
 
-    fn switch_resource(&mut self, resource: crate::runner::Resource, _number: u64) -> Result<bool> {
-        Ok(resource == crate::runner::Resource::Model && self.accept_model)
+    fn switch_resource(&mut self, resource: crate::runner::Resource, number: u64) -> Result<bool> {
+        match resource {
+            crate::runner::Resource::Model => Ok(self.accept_model),
+            crate::runner::Resource::Shape => {
+                let Some(shapes) = self.shapes.as_mut() else {
+                    return Ok(false);
+                };
+                if shapes.prepared().is_none() {
+                    return Ok(false);
+                }
+
+                // The serving graphs give the generation back, and the shape's take their place.
+                self.graphs.rollback(number)?;
+                let graphs = &mut self.graphs;
+                shapes.switch(number, |kept| {
+                    std::mem::swap(graphs, kept);
+                    Ok(())
+                })
+            }
+        }
     }
 
     fn commit_resource(
         &mut self,
         resource: crate::runner::Resource,
-        _number: u64,
+        number: u64,
     ) -> Result<crate::runner::Committed> {
-        if resource == crate::runner::Resource::Model {
-            Ok(crate::runner::Committed::new(
+        match resource {
+            crate::runner::Resource::Model => Ok(crate::runner::Committed::new(
                 self.accept_model,
                 self.kept_model.take(),
-            ))
-        } else {
-            Ok(crate::runner::Committed::NONE)
+            )),
+            crate::runner::Resource::Shape => {
+                let committed = self
+                    .shapes
+                    .as_mut()
+                    .and_then(|shapes| shapes.commit(number))
+                    .is_some();
+                Ok(crate::runner::Committed::new(committed, None))
+            }
+        }
+    }
+
+    fn rollback_resource(
+        &mut self,
+        resource: crate::runner::Resource,
+        number: u64,
+    ) -> Result<bool> {
+        match (resource, self.shapes.as_mut()) {
+            (crate::runner::Resource::Shape, Some(shapes)) => {
+                let graphs = &mut self.graphs;
+                shapes.rollback(
+                    number,
+                    |_| Ok(()),
+                    || Ok(()),
+                    |mut kept| {
+                        std::mem::swap(graphs, &mut kept);
+                        Ok(())
+                    },
+                )
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -1146,6 +1220,105 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
     // A generation the worker holds nothing of is rolled back by doing nothing.
     output_of(&worker.rollback(9).unwrap());
     assert_eq!(generations(&worker), [1, 1]);
+}
+
+/// A generation a runner computes in a shape of its own that is rolled back on trial ends on the
+/// capture thread with it: the runner serves the generation it kept again, and no bucket of the
+/// shape is captured after the rollback.
+#[test]
+fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
+    let log = Log::default();
+    let kernels = serving();
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
+    runner.buckets = [16, 8, 4, 2, 1]
+        .into_iter()
+        .map(|rows| Bucket::decode(rows, true))
+        .collect();
+    runner.shapes = Some(crate::runner::Staged::new("shape"));
+
+    // One bucket was replayed: it is the shape's first group, and the others follow it.
+    let replayed = Bucket::decode(2, true);
+    let graph = runner.graphs.capture(&runner, &replayed, &kernels).unwrap();
+    runner
+        .graphs
+        .install_on_demand(&replayed, 1, graph)
+        .unwrap();
+    runner.graphs.record_replay(&replayed);
+
+    // Every capture of the runner waits for the test's release from here on.
+    let (entered, captures) = crossbeam_channel::unbounded::<Bucket>();
+    let (release, released) = crossbeam_channel::unbounded::<Result<()>>();
+    runner.cold_gate = Some(Arc::new(ColdCaptureGate {
+        entered,
+        release: Mutex::new(released),
+    }));
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+    // The gate's ends go before the worker does, so a capture that waits for its release ends
+    // with the test however it ends.
+    let (captures, release) = (captures, release);
+
+    // The generation's options shape the runner otherwise: it prepares a shape of its own, whose
+    // every bucket is handed to the capture thread.
+    let stated = testkit::serving::launch().engine_config.graph_options();
+    let options = crate::runner::GraphOptions {
+        buckets: crate::runner::buckets::Buckets::new(Vec::new()),
+        candidates: stated.max_logprobs,
+        drafts: stated.num_draft_tokens,
+        rejection_sampling: (
+            stated.rejection_sample_method,
+            stated.draft_sample_method,
+            stated.synthetic_acceptance_length,
+        ),
+        drafter: None,
+        package: stated.package.clone(),
+        builtins: stated.builtins.clone(),
+    };
+    let reshape = Arc::new(super::Reshape {
+        options,
+        model: None,
+        regions: vec![(None, 0, 0)],
+        profiles: vec![None],
+        force_replan: false,
+        recapture: false,
+    });
+    output_of(
+        &worker
+            .prepare(
+                replacing(&kernels, 2, "elementwise_binary"),
+                Change::Shapes(reshape),
+            )
+            .unwrap(),
+    );
+    let (order, foreground) = worker.foreground(2).unwrap();
+    assert!(
+        order.len() >= foreground + 2,
+        "the shape captures buckets beyond its first group: {order:?}, {foreground} first"
+    );
+
+    // The first group is captured, and the worker switches to the shape: the trial begins while
+    // the capture thread holds the next bucket.
+    for _ in 0..foreground {
+        captures.recv_timeout(LONG).unwrap();
+        release.send(Ok(())).unwrap();
+    }
+    output_of(&worker.ready(2, Some(order[..foreground].to_vec())));
+    output_of(&worker.switch(2).unwrap());
+    assert_eq!(generations(&worker), [2]);
+    captures.recv_timeout(LONG).unwrap();
+
+    // The rollback ends the generation's captures: the one in flight ends, and none follows.
+    let rolled = worker.rollback(2).unwrap();
+    release.send(Ok(())).unwrap();
+    output_of(&rolled);
+    assert_eq!(generations(&worker), [1]);
+    assert!(captures.recv_timeout(Duration::from_millis(200)).is_err());
 }
 
 /// A switch taken before the capture thread gave back any bucket serves the generation on every

@@ -88,7 +88,8 @@ pub(crate) struct Options {
     /// Whether the options shape the runners otherwise than the serving ones: other buckets
     /// (`cuda_graph`), candidates (`max_logprobs`), drafts (`num_draft_tokens`) or acceptance
     /// rule (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads
-    /// when it opens. Options that differ only in their modules keep every runner's shape.
+    /// when it opens. Options that differ only in their modules keep every runner's shape while
+    /// the generation's model computes in it ([`kernels`]).
     pub(crate) reshapes: bool,
     /// Whether CUPTI samples the graphs' program counters otherwise than for the serving ones,
     /// so every bucket of every runner is captured again.
@@ -244,9 +245,14 @@ fn run_local_prepare(
 }
 
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
-/// (`Prepare`, the architecture documentation), and returns, for a generation of other graph
-/// options, the kernel sources of its packages, which every generation made once it committed
-/// starts from (`crate::modules::kernels::set_slot_sources`).
+/// (`Prepare`, the architecture documentation), and returns:
+///
+/// - for a generation of other graph options, the kernel sources of its packages, which every
+///   generation made once it committed starts from (`crate::modules::kernels::set_slot_sources`);
+/// - whether the workers' runners compute the generation in shapes of their own, as its staging
+///   found ([`Plan::Shapes`]): its options shape them otherwise, or its model does not compute in
+///   the serving shapes. Such a generation holds no bucket for its trial, so its switch moves the
+///   schedulers and every rank at one boundary ([`switch`]).
 ///
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
 /// those a device's serving generation lacks are compiled through the compile cache and loaded on
@@ -289,7 +295,7 @@ pub(crate) fn kernels(
     peer_modules: Option<&Arc<PeerModules>>,
     markers: Option<&crate::profiling::markers::Markers>,
     boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
-) -> Result<Option<Arc<ops::compute::Sources>>> {
+) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
     let staged = stage_kernels(workers, (generation, options), binding, markers);
     let staged_at = began.elapsed();
@@ -315,7 +321,7 @@ pub(crate) fn kernels(
     else {
         if let Some(peer_modules) = peer_modules {
             peer_modules.finish_early(generation, Ok(()));
-            return Ok(None);
+            return Ok((None, false));
         }
         // Even when the scheduler node's own ranks lack no modules or kernel changes, a peer
         // (e.g. another pipeline stage) may need to load new modules or prepare workers inside
@@ -344,8 +350,9 @@ pub(crate) fn kernels(
                 }
             }
         }
-        return Ok(None);
+        return Ok((None, false));
     };
+    let reshaped = matches!(plan, Plan::Shapes(_));
     // What the staging loaded for the generation is given back with it when anything after
     // fails, so a model held for it never outlives its preparation, and any waiting peers are
     // cancelled out-of-band immediately on leader failure.
@@ -610,7 +617,7 @@ pub(crate) fn kernels(
         prepared_ms = total_elapsed.saturating_sub(loaded_elapsed).as_millis() as u64,
         "a generation's kernels were staged, loaded and prepared on every worker"
     );
-    Ok(sources)
+    Ok((sources, reshaped))
 }
 
 /// What the host-side staging of a generation made ready for [`kernels`]: each device's serving
