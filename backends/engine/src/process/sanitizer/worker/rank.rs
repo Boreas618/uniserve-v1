@@ -193,8 +193,7 @@ pub(super) struct SanitizerRankMemory {
 pub(super) fn open_sanitizer_ranks(
     background: &Background,
     ranks: &mut [LoadedRank],
-    selected_slots: u32,
-    arena_placed_bytes: u64,
+    (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baselines: &[u64],
     (memory_limit, offloaded): (u64, bool),
@@ -217,8 +216,7 @@ pub(super) fn open_sanitizer_ranks(
                         open_sanitizer_rank(
                             background,
                             rank,
-                            selected_slots,
-                            arena_placed_bytes,
+                            (selected_slots, arena_placed_bytes),
                             selected_buckets,
                             baseline,
                             (memory_limit, offloaded),
@@ -282,8 +280,7 @@ pub(super) fn open_sanitizer_ranks(
 fn open_sanitizer_rank(
     background: &Background,
     rank: &mut LoadedRank,
-    selected_slots: u32,
-    arena_placed_bytes: u64,
+    (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baseline: u64,
     (memory_limit, offloaded): (u64, bool),
