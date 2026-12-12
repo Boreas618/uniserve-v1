@@ -1140,7 +1140,7 @@ impl BufferPool {
     /// told so ([`Completion::Returned`], under request number 0). What still reads its blocks
     /// keeps them (R9). Returns whether such a lend stood; when it did, the lent owner no longer
     /// stands: nothing after its release (sweeping, settling, completing) attaches an owner.
-    pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
+    pub(crate) fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
         ensures
@@ -2280,7 +2280,7 @@ impl BufferPool {
     /// handler releases a borrow of a session ([`TRANSFERRED`]), whose holder no connection is.
     /// The lender no longer holds the blocks: its lent owner no longer stands (the postcondition),
     /// for holding the blocks leaves the lend standing and ending the lend releases its owner.
-    pub fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
+    pub(crate) fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
         requires
             old(self).inv(),
         ensures
@@ -2617,7 +2617,7 @@ impl BufferPool {
     /// it returns the lend unread. A standing lend ends ([`Self::give_back`]); a lend transferred
     /// to the importer ([`Self::transfer_lend`]) releases its blocks. Returns whether either
     /// stood.
-    pub fn return_lend(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
+    pub(crate) fn return_lend(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
         ensures
