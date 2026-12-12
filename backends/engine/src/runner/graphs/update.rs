@@ -1250,7 +1250,7 @@ impl Graphs {
                     .record_stream_drain_point(drain_point);
                 platform::reclaim::park(vec![reclaim_point], graphs);
             } else {
-                crate::reaper::run(move || {
+                crate::reaper::run(move |_| {
                     drop(graphs);
                     crate::heap::release();
                 });
@@ -1955,7 +1955,7 @@ impl Graphs {
             // Evicted unused graphs were never launched (`!rec.launched`), so deferring their
             // `cuGraphExecDestroy` / capture-arena teardown to the low-priority reaper thread
             // prevents `hlse.worker.prepare` from burning tens of milliseconds on the worker loop.
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 drop(dropped);
                 crate::heap::release();
             });
