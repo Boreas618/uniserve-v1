@@ -1799,6 +1799,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).handoffs.transfers@ == old(self).handoffs.transfers@.push((lender, transfer)),
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1828,6 +1829,8 @@ impl BufferPool {
             old(self).inv(),
             index < old(self).handoffs.transfers@.len(),
         ensures
+            final(self).handoffs.transfers@ == old(self).handoffs.transfers@.remove(index as int),
+            res == old(self).handoffs.transfers@[index as int].1,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
