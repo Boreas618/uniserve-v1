@@ -73,10 +73,12 @@ fn next_event(head: &mut Client) -> Event {
     }
 }
 
+/// A tail segment of one KV region: the region's segments form one chain.
 fn object(object: u64, bytes: u64, holders: &[u64]) -> ReleaseStep {
     ReleaseStep {
         object,
         bytes,
+        chain: Some(1),
         holders: holders
             .iter()
             .map(|&request| Holder {
@@ -84,6 +86,16 @@ fn object(object: u64, bytes: u64, holders: &[u64]) -> ReleaseStep {
                 import: false,
             })
             .collect(),
+    }
+}
+
+/// A step-page chunk: it is mapped and unmapped on its own, so it is of no chain.
+fn chunk(object: u64, bytes: u64) -> ReleaseStep {
+    ReleaseStep {
+        object,
+        bytes,
+        chain: None,
+        holders: Vec::new(),
     }
 }
 
@@ -116,6 +128,38 @@ fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release
     };
 
     // The predecessor releases the object's 200 bytes and reports the command done.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(successor.join().unwrap().unwrap(), 300);
+}
+
+#[test]
+fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) =
+        leaving_predecessor(&server, VERSIONS_62);
+    let successor = successor_allocates(&server, claim);
+
+    assert!(matches!(
+        next_event(&mut pred_head),
+        Event::DescribeRelease { .. }
+    ));
+    // Request 41 holds the region's tail segment, which comes first in the plan; the step-page
+    // chunk behind it releases without waiting for the request to be handed over.
+    pred_head
+        .release_plan(GPU, vec![object(7, 200, &[41]), chunk(9, 200)], true)
+        .unwrap();
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            command, objects, ..
+        } => {
+            assert_eq!(objects, vec![9]);
+            command
+        }
+        other => panic!("expected the release of the chunk no request holds, got {other:?}"),
+    };
     pred_worker
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
         .unwrap();

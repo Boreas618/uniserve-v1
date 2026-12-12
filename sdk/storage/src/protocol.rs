@@ -1044,11 +1044,13 @@ pub enum Request {
     ReclaimFailed { gpu: [u8; 16], reason: String },
     /// From an engine head (version 63): the release plan of its epoch on `gpu`, answering
     /// [`Event::DescribeRelease`]: the objects its regions and step pages give back for its epoch
-    /// alone, tail first in the only order they can be released, each with its exact bytes and the
-    /// requests that hold pages in it; what releases only when the epoch retires is not listed.
-    /// A plan may cover only the tail the demand needs; a later plan begins with the objects not
-    /// yet released and extends them toward the regions' heads, and `complete` states that the
-    /// plan covers every object the epoch can release before it retires. The head fences the
+    /// alone, in the order the head prefers, each with its exact bytes, the requests that hold
+    /// pages in it, and its chain: a region's tail segments form one chain, tail first, and
+    /// release in that order, while a step-page chunk is of no chain and releases as soon as no
+    /// request holds it. What releases only when the epoch retires is not listed. A plan may cover
+    /// only the part the demand needs; a later plan begins with the objects not yet released, in
+    /// their order, and extends them, and `complete` states that the plan covers every object the
+    /// epoch can release before it retires. The head fences the
     /// objects of the plan, so it allocates nothing new into them and a later plan leaves no more
     /// holdings in them by requests no command named. Responded with [`Response::ReclaimNoted`].
     ReleasePlan {

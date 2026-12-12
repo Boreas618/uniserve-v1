@@ -81,6 +81,7 @@ hazards = [
   { module = "MC_ClaimMove", hazards = "EarlyEnd", expected = "Delivered", only = "Delivered" },
   { module = "MC_ClaimMove", hazards = "EarlySwitch", expected = "Delivered", only = "Delivered" },
   { module = "MC_Handover", hazards = "WaitForImport", expected = "DemandFinality|Temporal", only = "DemandFinality" },
+  { module = "MC_Handover", hazards = "InOrder", expected = "ChunksReleaseNow", only = "ChunksReleaseNow" },
 ]
 
 [suite.parts.witnesses]
