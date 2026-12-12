@@ -1105,11 +1105,12 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
     };
     returned_by(
         &worker
-            .map(u32::MAX, runtime::RequestId(0), None, moved)
+            .map(1, u32::MAX, runtime::RequestId(0), None, moved)
             .unwrap(),
     );
     arena.hold();
-    let submission = worker.submit(1, batch).unwrap();
+    // The batch reads the tables behind the move's job, the group's first table job.
+    let submission = worker.submit_prepared((1, 1), batch, None, None).unwrap();
 
     // The device runs nothing of the move until the release: `completed` may not reach its batch
     // meanwhile. Once it does, the source is the buffer pool's to give out again.

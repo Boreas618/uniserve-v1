@@ -34,5 +34,18 @@ Isolated ==
 (* The word only rises.                                                    *)
 Rising == [][word' >= word]_vars
 
+(* X5: a running batch reads every entry the scheduler handed it: the      *)
+(* entry of each map among the table jobs it reads the tables behind,      *)
+(* unless a request to stamp that entry was handed before the batch. A     *)
+(* rank that interleaves its table jobs and its batches as it finds time   *)
+(* still shows every batch the entries of its own rows.                    *)
+Visible ==
+    \A r \in Ranks : \A b \in running[r] :
+        \A i \in 1 .. needs[b.n] :
+            tables[i].k = "map" =>
+                LET later == {j \in (i + 1) .. Len(tables) : tables[j].p = tables[i].p}
+                IN  \/ <<tables[i].p, tables[i].u>> \in b.reads
+                    \/ \E j \in later : tables[j].k = "stamp" /\ tables[j].after < b.n
+
 Safety == Mapped /\ Stamped /\ Completed /\ Isolated
 =============================================================================

@@ -14,7 +14,7 @@ use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
-use super::queue::{Entry, ParkKey, Queue};
+use super::queue::{Entry, ParkKey, Progress, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
@@ -273,13 +273,19 @@ impl Thread {
         };
         service::span::label(label);
 
+        // The worker states how far it came in each lane with every job it takes: a batch waits
+        // for the table job it reads the tables behind, and requests to stamp for the batch they
+        // are stamped behind ([`Queue`], "Two lanes").
         while let Some(Entry {
             job,
             submission,
             submitted,
             number,
-        }) = self.queue.next()
-        {
+            behind,
+        }) = self.queue.next(Progress {
+            applied: self.tables.position(),
+            launched: self.numbered.launched(),
+        }) {
             if let Some(sticky) = &self.sticky {
                 // Nothing is issued to an unusable context, and the job fails with the sticky
                 // error instead of a launch error that would hide it.
@@ -354,6 +360,7 @@ impl Thread {
                         submission,
                         submitted,
                         number,
+                        behind,
                     };
 
                     match waits {
@@ -636,9 +643,10 @@ impl Thread {
             Job::Execute {
                 batch,
                 sequence,
+                tables,
                 guard,
                 prepare,
-            } => self.execute(batch, sequence, queued, guard, prepare),
+            } => self.execute(batch, (sequence, tables), queued, guard, prepare),
             Job::Resume {
                 batch,
                 sequence,
@@ -675,15 +683,22 @@ impl Thread {
                 }))
             }
             Job::Map {
+                position,
                 slot,
                 id,
                 request,
                 completion,
             } => {
+                self.tables.advance(position);
                 self.tables.map(slot, id, request.as_ref(), &completion)?;
                 Ok(done)
             }
-            Job::Stamp(requests) => self.stamp(requests),
+            Job::Stamp {
+                position, requests, ..
+            } => {
+                self.tables.advance(position);
+                self.stamp(requests)
+            }
             Job::FinishStamp {
                 id: _,
                 requests,
@@ -938,7 +953,10 @@ impl Thread {
 
     /// Executes `batch`, numbered `sequence` unless it is an expert join, through the runner that
     /// serves its phase: the tables' changes go to every runner first, and the queued copies the
-    /// copy budget admits start with a numbered batch every rank of the group runs. Returns the
+    /// copy budget admits start with a numbered batch every rank of the group runs. The batch
+    /// reads the tables behind the group's table job numbered `tables`, which the rank applied:
+    /// it carries the moves and starts the copies queued up to that job, the same on every rank
+    /// whatever later table job a rank applied already. Returns the
     /// output and the stamped `Finish` of each copy that ran, or, when the runner started the
     /// batch's host work ([`Runner::start`]), the batch's remainder, which waits for that work.
     /// A batch with no rows and a host batch mark no step: their runner runs no forward.
@@ -950,7 +968,7 @@ impl Thread {
     fn execute(
         &mut self,
         batch: Arc<ScheduleOutput>,
-        sequence: Option<u64>,
+        (sequence, tables): (Option<u64>, u64),
         queued: Duration,
         guard: Option<PassGuard>,
         mut prepare: Option<super::PrepareTicket>,
@@ -989,7 +1007,7 @@ impl Thread {
         if let Some(sequence) = sequence
             && !is_alone
         {
-            self.carry_moves((sequence, batch.copy_budget));
+            self.carry_moves((sequence, batch.copy_budget), tables);
         }
         let writing = service::span::now();
         // The table writes and resets every runner issued on its stream end with the batch,
@@ -1047,7 +1065,7 @@ impl Thread {
         }
 
         let mut copies = if sequence.is_some() && !is_alone {
-            self.start_copies(index, batch.copy_budget, written)
+            self.start_copies(index, (batch.copy_budget, tables), written)
         } else {
             Started::written(written)
         };
@@ -1351,7 +1369,8 @@ impl Thread {
     }
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
-    /// moves of pages the buffer pool asked for that the batch's copy budget `budget` admits
+    /// moves of pages the buffer pool asked for that the group's table jobs up to `through`
+    /// queued and the batch's copy budget `budget` admits
     /// ([`PageTable::start_moves`]): the one runner whose memory holds both places
     /// ([`Thread::mover`]) copies each page on its stream, behind every batch launched before and
     /// ahead of this one, and the tables repoint every entry that names the page, which the table
@@ -1359,12 +1378,12 @@ impl Thread {
     /// it, and the batch ends only once the device ran the copies ([`Carried`]), whatever device
     /// work the batch itself runs. A move whose copy no runner issues, or whose places the rank
     /// holds one of alone, is reported not carried out, and its entries keep the page they name.
-    fn carry_moves(&mut self, (sequence, budget): (u64, u64)) {
-        if !self.tables.has_moves() {
+    fn carry_moves(&mut self, (sequence, budget): (u64, u64), through: u64) {
+        if !self.tables.has_moves(through) {
             return;
         }
         let group = self.tables.group();
-        let moves = self.tables.start_moves(budget);
+        let moves = self.tables.start_moves(budget, through);
 
         // The copies of the moves whose places the rank's memory holds, on the runner that maps
         // the arena they lie in.
@@ -1420,15 +1439,23 @@ impl Thread {
     }
 
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
-    /// that the batch's copy budget `budget` admits, each on the runner whose memory holds it
+    /// that the group's table jobs up to `through` queued and the batch's copy budget `budget`
+    /// admits, each on the runner whose memory holds it
     /// ([`Thread::copier`]). Returns the copies with whether each was issued and the pending work
     /// of those issued, with `written`, the table writes before the batch: a copy its runner
     /// cannot issue, or that no runner maps, is reported failed, and the batch still runs.
-    fn start_copies(&mut self, index: usize, budget: u64, written: Event<Pending>) -> Started {
-        // The queue's order and each copy's bytes over the group are the same on every rank, so
-        // every rank starts the same copies with this batch.
-        let admitted = admitted(self.tables.queued_copies().map(|(_, bytes)| bytes), budget);
-        let copies: Vec<BlockCopy> = std::iter::from_fn(|| self.tables.start_copy())
+    fn start_copies(
+        &mut self,
+        index: usize,
+        (budget, through): (u64, u64),
+        written: Event<Pending>,
+    ) -> Started {
+        // The queue's order, each copy's bytes over the group and the table job the batch reads
+        // the tables behind are the same on every rank, so every rank starts the same copies
+        // with this batch.
+        let queued = self.tables.queued_copies(through).map(|(_, bytes)| bytes);
+        let admitted = admitted(queued, budget);
+        let copies: Vec<BlockCopy> = std::iter::from_fn(|| self.tables.start_copy(through))
             .take(admitted)
             .collect();
 
