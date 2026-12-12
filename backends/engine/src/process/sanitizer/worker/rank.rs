@@ -133,7 +133,7 @@ pub(super) struct GoldenRank {
     /// reservation ([`crate::runner::Runner::host_staging`]), reserved for as long as the rank
     /// lives: a replay or diagnostic step may run on a serving worker's thread, which carves and
     /// allocates none, so the room it carves is held here beside the serving batches' own.
-    pub(super) staging: Option<PinnedReservation>,
+    pub(super) _staging: Option<PinnedReservation>,
     /// Cached `GoldenRef` full-batch outputs on the active `CalibratedPlan`; `None` on ranks that
     /// compute no logits (non-final pipeline stages or dedicated expert ranks).
     pub(super) golden_outputs: Option<SuiteOutputs>,
@@ -505,7 +505,7 @@ pub(super) fn init_golden_ranks(
                         differences: false,
                         watch,
                         readback: PinnedReadback::new(device),
-                        staging: memory.staging,
+                        _staging: memory.staging,
                         golden_outputs: None,
                         golden_poison: None,
                     })

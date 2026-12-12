@@ -634,52 +634,68 @@ mod tests {
     /// `runtime` is `None`.
     #[test]
     fn host_registration_segment_target_uses_explicit_runtime_and_ignores_tls() {
-        use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
 
-        use crate::process::control::host::EpochContext;
+            use crate::process::control::host::EpochContext;
 
-        let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
-            Arc::new(
-                MockRuntime::open_with_capacity(
-                    DeviceKind::Cpu,
-                    &RuntimeConfig {
-                        devices: vec![DeviceId(0)],
-                        slab_bytes: Some(slab_bytes),
-                        preallocate_bytes: Vec::new(),
-                    },
-                    1 << 30,
-                    2 << 20,
+            let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+                Arc::new(
+                    MockRuntime::open_with_capacity(
+                        background,
+                        DeviceKind::Cpu,
+                        &RuntimeConfig {
+                            devices: vec![DeviceId(0)],
+                            slab_bytes: Some(slab_bytes),
+                            preallocate_bytes: Vec::new(),
+                        },
+                        1 << 30,
+                        2 << 20,
+                    )
+                    .expect("open mock runtime"),
                 )
-                .expect("open mock runtime"),
+            };
+
+            let explicit_rt = make_runtime(16 << 20);
+            let tls_rt = make_runtime(64 << 20);
+            let mut tls_ctx = EpochContext::default();
+            tls_ctx.runtime = Some(tls_rt);
+
+            {
+                let _guard = tls_ctx.enter();
+                assert_eq!(
+                    host_registration_segment_target(
+                        background,
+                        DeviceId(0),
+                        Some(explicit_rt.as_ref())
+                    ),
+                    16 << 20,
+                    "explicit runtime must take precedence over any TLS runtime"
+                );
+                assert_ne!(
+                    host_registration_segment_target(background, DeviceId(0), None),
+                    64 << 20,
+                    "None runtime must not fall back to thread-local EpochContext runtime"
+                );
+            }
+
+            // Fresh thread with no TLS still resolves the explicit runtime's slab size.
+            let explicit_bg = Arc::clone(&explicit_rt);
+            let target = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    host_registration_segment_target(
+                        background,
+                        DeviceId(0),
+                        Some(explicit_bg.as_ref()),
+                    )
+                },
             )
-        };
-
-        let explicit_rt = make_runtime(16 << 20);
-        let tls_rt = make_runtime(64 << 20);
-        let mut tls_ctx = EpochContext::default();
-        tls_ctx.runtime = Some(tls_rt);
-
-        {
-            let _guard = tls_ctx.enter();
-            assert_eq!(
-                host_registration_segment_target(DeviceId(0), Some(explicit_rt.as_ref())),
-                16 << 20,
-                "explicit runtime must take precedence over any TLS runtime"
-            );
-            assert_ne!(
-                host_registration_segment_target(DeviceId(0), None),
-                64 << 20,
-                "None runtime must not fall back to thread-local EpochContext runtime"
-            );
-        }
-
-        // Fresh thread with no TLS still resolves the explicit runtime's slab size.
-        let explicit_bg = Arc::clone(&explicit_rt);
-        let target = std::thread::spawn(move || {
-            host_registration_segment_target(DeviceId(0), Some(explicit_bg.as_ref()))
-        })
-        .join()
-        .expect("fresh thread succeeds");
-        assert_eq!(target, 16 << 20);
+            .expect("the operating system starts a thread")
+            .join()
+            .expect("fresh thread succeeds");
+            assert_eq!(target, 16 << 20);
+        });
     }
 }
