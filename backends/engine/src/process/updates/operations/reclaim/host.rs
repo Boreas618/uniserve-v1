@@ -1,13 +1,18 @@
 //! Event-driven on-demand switch-time host DRAM offload for `kv_cache.host_tier = false`.
 //!
 //! When a serving epoch with `host_tier = false` receives a switch-time `Event::Reclaim` and its
-//! KV tail holds unheld cached blocks, [`ensure_switch_host_attached`] attaches canonical host
-//! regions via `Request::AttachHost`, maps rank host parts outside `Mutex<KvStorage>`, and enables
-//! `TierState::switch_hosted` via `Message::AttachHost` so `Message::DemoteUnheld` offloads those
-//! blocks to host DRAM rather than discarding them. The regions together take at most the host
-//! memory the deployment states its KV may take on a host (`kv_cache_config.host_gib`,
-//! [`host_budget`]), which a deployment package without a host tier must state; a tail that
-//! needs more host copies than it allows is refused with the bytes it lacks.
+//! KV tail holds cached blocks that need host copies, [`reserve_switch_host`] attaches canonical
+//! host regions via `Request::AttachHost` (which binds the classes and grows nothing), reserves in
+//! each the exact units the class's tail takes via `Request::ReserveHost` (which alone grows a
+//! region, by the units it lacks), maps the regions' new active prefix on every rank outside
+//! `Mutex<KvStorage>`, and enables `TierState::switch_hosted` via `Message::AttachHost`. The
+//! reclaim's stores name the reservations ([`HostReservations`]), so the units they take are
+//! theirs whatever else stores into the regions meanwhile (an eviction's demotion, the write
+//! policy), and nothing is demoted or preempted before every reservation stands. The regions
+//! together take at most the host memory the deployment states its KV may take on a host
+//! (`kv_cache_config.host_gib`, [`host_budget`]), which a deployment package without a host tier
+//! must state; a tail that needs more host copies than it allows is refused with the bytes it
+//! lacks.
 //! [`detach_switch_hosts`] cleanly drains in-flight host copies via `Message::DetachHost`,
 //! unregisters rank host parts, and detaches the regions on the Storage Server when the epoch
 //! exits.
@@ -33,17 +38,76 @@ use super::ReleaseContext;
 use super::state::{AttachedSwitchHost, ReclaimState};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask};
-use crate::scheduler::{Message, TailState};
+use crate::scheduler::{Message, Reservations};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::CacheLayout;
 use crate::storage::pool::layout::{Class as ArenaClass, Part};
 
-/// One planned canonical switch-time host region attachment or extension for a context class.
+/// One planned reservation of switch-time host region units for a context class: the attachment
+/// that binds the class to its canonical region, and the units the class's tail takes there, one
+/// a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SwitchHostPlan {
     pub(super) class: u8,
     pub(super) is_new: bool,
     pub(super) attachment: HostAttachment,
+    pub(super) units: u32,
+}
+
+/// The reservations of switch-time host region units the stores of one reclaim take, one per
+/// context class whose tail needs host copies (`(class, reservation)`), ended at the Storage
+/// Server when dropped: once the reclaim's demotions and yielding stores ended, or when it fails
+/// or is cancelled first. A reservation also ends with its session and when its region detaches.
+pub(crate) struct HostReservations<'a> {
+    head: &'a StorageClient,
+    by_class: Vec<(u8, u64)>,
+}
+
+impl<'a> HostReservations<'a> {
+    /// No reservation: a reclaim whose tail needs no host copy.
+    pub(super) fn none(head: &'a StorageClient) -> Self {
+        Self {
+            head,
+            by_class: Vec::new(),
+        }
+    }
+
+    /// The reservations as the scheduler's stores name them.
+    pub(crate) fn reservations(&self) -> Reservations {
+        Reservations::new(self.by_class.clone())
+    }
+
+    /// The context classes that hold a reservation.
+    #[cfg(test)]
+    pub(super) fn classes(&self) -> Vec<u8> {
+        self.by_class.iter().map(|&(class, _)| class).collect()
+    }
+}
+
+impl std::fmt::Debug for HostReservations<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostReservations")
+            .field("by_class", &self.by_class)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for HostReservations<'_> {
+    fn drop(&mut self) {
+        for &(class, reservation) in &self.by_class {
+            // A reservation the server cannot end ends with the session or the region's
+            // detachment; what it still holds stays out of other stores' reach until then.
+            if let Err(error) = self.head.end_reservation(reservation) {
+                tracing::warn!(
+                    class,
+                    reservation,
+                    %error,
+                    "ending a reservation of switch-time host region units failed"
+                );
+            }
+        }
+    }
 }
 
 /// Canonical host-KV region name matching `ranks::layout::host_kv` bit-for-bit so same-layout
@@ -130,37 +194,28 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
     (tensor, parts)
 }
 
-/// Computes exact per-class temporary switch-time host attachments for every eligible context
-/// class that needs to keep blocks on the host (`tail_by_class[c] > 0`) and lacks a permanent
-/// `host_tier = true` host region, within `budget` host bytes for every switch-time region
-/// together, the attached regions' held units counted ([`host_budget`]). A tail is indivisible
-/// once bounded: when the classes' tails do not fit, nothing is planned and the error is the
-/// exact extra bytes needed, every byte of them under a zero budget.
+/// Plans, for every eligible context class whose tail needs host copies (`tail_by_class[c] > 0`)
+/// and that lacks a permanent `host_tier = true` host region, the reservation of its tail's units
+/// in the class's canonical switch-time host region.
 ///
-/// Each region's address range (`limit`) is the whole budget in the region's units, reserved
-/// once when the region is first attached; its active units (`units`) are the host pages it
-/// holds, attached as the tails need them. A region's address range cannot change once its
-/// parts exist, so a range sized by the first tail would cap every later attachment of the same
-/// region below what the budget allows.
+/// The attachment binds the class to the region and grows nothing (its `units` are none): the
+/// units the reclaim's stores take are those the reservation states, and the Storage Server grows
+/// the region by exactly the units it lacks for them. Each region's address range (`limit`) is
+/// the whole budget in the region's units, reserved once when the region is first attached, as a
+/// region's address range cannot change once its parts exist.
 pub(super) fn build_switch_host_plans(
     config: &EngineConfig,
     cache_layout: Option<&CacheLayout>,
     open: &Open,
-    (tail_by_class, hosted_by_class): (&[u32], &[u32]),
+    tail_by_class: &[u32],
     attached: &[AttachedSwitchHost],
     budget: u64,
-) -> Result<Vec<SwitchHostPlan>, u64> {
+) -> Vec<SwitchHostPlan> {
     if config.kv_cache.host_tier || !config.kv_cache.prefix_caching {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
-    // What the budget leaves past the attached regions' held units.
-    let room = attached.iter().fold(budget, |room, entry| {
-        room.saturating_sub(u64::from(entry.active_units).saturating_mul(entry.unit_bytes))
-    });
-
     let mut plans = Vec::new();
-    let mut required = 0u64;
     for (idx, class_decl) in open.classes.iter().enumerate() {
         let Ok(class) = u8::try_from(idx) else {
             break;
@@ -172,8 +227,8 @@ pub(super) fn build_switch_host_plans(
         if !class_supports_host_copy(cache_layout, idx) {
             continue;
         }
-        let tail = tail_by_class.get(idx).copied().unwrap_or(0);
-        if tail == 0 {
+        let units = tail_by_class.get(idx).copied().unwrap_or(0);
+        if units == 0 {
             continue;
         }
 
@@ -186,29 +241,13 @@ pub(super) fn build_switch_host_plans(
         let (tensor, parts) = group_host_parts(config, open, class);
         let unit_bytes = part_bytes.saturating_mul(tensor).max(1);
 
-        let local_hosted = hosted_by_class.get(idx).copied().unwrap_or(0);
         let existing = attached.iter().find(|entry| entry.class == class);
         let cur_active = existing.map_or(0, |entry| entry.active_units);
         let cur_limit = existing.map_or(0, |entry| entry.limit_units);
-
-        let desired_units = local_hosted.saturating_add(tail);
-        if desired_units <= cur_active {
-            continue;
-        }
-
-        let delta_units = desired_units.saturating_sub(cur_active);
-        let needed = u64::from(delta_units).saturating_mul(unit_bytes);
-        required = required.saturating_add(needed);
-        if required > room {
-            continue;
-        }
-        let target_units = desired_units;
         // The address range the budget allows this region, which every replica of a shared
-        // region names alike; only the active prefix the pool grants is registered. The
-        // Storage Server refuses an attachment whose units the range (or the host's memory)
-        // cannot grant, with the exact units it lacks.
+        // region names alike.
         let budget_units = u32::try_from(budget / unit_bytes).unwrap_or(u32::MAX);
-        let target_limit = budget_units.max(cur_limit).max(target_units);
+        let limit = budget_units.max(cur_limit).max(cur_active);
 
         let name = canonical_host_kv_name(class, &class_decl.encoding, &class_decl.pages, tensor);
         plans.push(SwitchHostPlan {
@@ -222,59 +261,80 @@ pub(super) fn build_switch_host_plans(
                     unit_bytes,
                     part_bytes,
                     reserved: 0,
-                    units: target_units,
-                    limit: target_limit,
+                    units: 0,
+                    limit,
                     segments: Vec::new(),
                     memory: String::new(),
                 },
                 bindings: vec![(class, 1)],
                 parts,
             },
+            units,
         });
     }
-
-    let missing = required.saturating_sub(room);
-    if missing > 0 { Err(missing) } else { Ok(plans) }
+    plans
 }
 
-/// Lazily attaches or grows temporary switch-time host regions when `kv_cache.host_tier = false`
-/// and `tail` reports missing host copies (`tail.tail_by_class`), enabling
-/// `Message::DemoteUnheld` to offload them to host DRAM. Returns the
-/// byte shortfall if this tail cannot fit, or zero when it fits.
-pub(super) fn ensure_switch_host_attached(
-    ctx: &ReleaseContext<'_>,
-    tail: &TailState,
+/// The most active units the region of `class` may hold within the deployment's host `budget`:
+/// what the budget leaves past the active units of the other switch-time regions `attached`
+/// holds, in the region's units of `unit_bytes`.
+pub(super) fn budget_limit(
+    budget: u64,
+    attached: &[AttachedSwitchHost],
+    class: u8,
+    unit_bytes: u64,
+) -> u32 {
+    let others = attached
+        .iter()
+        .filter(|entry| entry.class != class)
+        .fold(0u64, |held, entry| {
+            held.saturating_add(u64::from(entry.active_units).saturating_mul(entry.unit_bytes))
+        });
+    u32::try_from(budget.saturating_sub(others) / unit_bytes.max(1)).unwrap_or(u32::MAX)
+}
+
+/// Reserves, in the switch-time host region of every class whose tail needs host copies
+/// (`tail_by_class`, from `Message::TailDemand`), the exact units the class's tail takes, when
+/// `kv_cache.host_tier = false`: attaches a region not yet attached (binding its class, growing
+/// nothing), asks the Storage Server for the reservation, which grows the region by exactly the
+/// units it lacks within the deployment's host budget ([`host_budget`]) and the host's memory,
+/// maps the regions' new active prefix on every rank and on the hosts of the other ranks, and
+/// opens the classes to stores at the schedulers.
+///
+/// Returns the reservations, which the reclaim's stores name and which end when dropped, or the
+/// host bytes the tail lacks when some class's reservation cannot be held, having reserved
+/// nothing then: the reclaim demotes and preempts nothing for a tail it cannot keep.
+pub(super) fn reserve_switch_host<'a>(
+    ctx: &ReleaseContext<'a>,
     tail_by_class: &[u32],
-) -> Result<u64> {
+) -> Result<std::result::Result<HostReservations<'a>, u64>> {
+    let mut reserved = HostReservations::none(ctx.head);
     if ctx.config.kv_cache.host_tier
         || !ctx.config.kv_cache.prefix_caching
         || tail_by_class.iter().all(|&count| count == 0)
         || ctx.is_cancelled()
     {
-        return Ok(0);
+        return Ok(Ok(reserved));
     }
 
     let host_op = lock(ctx.switch_host).host_op_lock();
     let _host_guard = lock(&host_op);
     if ctx.is_cancelled() {
-        return Ok(0);
+        return Ok(Ok(reserved));
     }
 
     let (open, _) = epoch::session(ctx.head)?;
-    let attached = lock(ctx.switch_host).attached_hosts();
+    let mut attached = lock(ctx.switch_host).attached_hosts();
     let cache_layout = ctx.binding.cache_layout();
     let budget = host_budget(ctx.config);
-    let plans = match build_switch_host_plans(
+    let plans = build_switch_host_plans(
         ctx.config,
         cache_layout.as_deref(),
         &open,
-        (tail_by_class, &tail.hosted_by_class),
+        tail_by_class,
         &attached,
         budget,
-    ) {
-        Ok(plans) => plans,
-        Err(missing) => return Ok(missing),
-    };
+    );
     let reopened = lock(ctx.switch_host).reopen_hosts();
     if !reopened.is_empty() {
         let _ = ask(ctx.schedulers, |reply| {
@@ -282,16 +342,17 @@ pub(super) fn ensure_switch_host_attached(
         })?;
     }
     if plans.is_empty() {
-        return Ok(0);
+        return Ok(Ok(reserved));
     }
 
     let mut newly_server_attached: Vec<String> = Vec::new();
-    let mut attached_specs: Vec<HostAttachment> = Vec::new();
+    let mut grown_specs: Vec<HostAttachment> = Vec::new();
     let mut mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
     let mut committed_records: Vec<AttachedSwitchHost> = Vec::new();
     let mut new_classes: Vec<u8> = Vec::new();
     let mut parts_attached = false;
     let mut scheduler_attempted = false;
+    let mut missing = 0u64;
 
     let attach_result: Result<()> = (|| {
         for plan in plans {
@@ -299,51 +360,83 @@ pub(super) fn ensure_switch_host_attached(
             let name = plan.attachment.region.name.clone();
             let part_bytes = plan.attachment.region.part_bytes;
             let unit_bytes = plan.attachment.region.unit_bytes;
-            let req_limit = plan.attachment.region.limit;
-            let requested = plan.attachment.region.units;
             let mut spec = plan.attachment.clone();
-            let (region_number, actual_units, actual_limit) =
-                ctx.head.attach_host_with_limit(plan.attachment)?;
-            if plan.is_new {
-                newly_server_attached.push(name.clone());
-                new_classes.push(class);
-            }
-            let effective_limit = if actual_limit > 0 {
-                actual_limit.max(actual_units)
-            } else {
-                actual_units.max(req_limit)
+            let known = attached.iter().find(|entry| entry.class == class).cloned();
+            let (region_number, attached_units, limit_units) = match &known {
+                Some(entry) => (entry.region_number, entry.active_units, entry.limit_units),
+                None => {
+                    let (number, units, limit) =
+                        ctx.head.attach_host_with_limit(plan.attachment.clone())?;
+                    newly_server_attached.push(name.clone());
+                    new_classes.push(class);
+                    let limit = if limit > 0 {
+                        limit.max(units)
+                    } else {
+                        units.max(spec.region.limit)
+                    };
+                    (number, units, limit)
+                }
             };
-            spec.region.units = actual_units;
-            spec.region.limit = effective_limit;
-            attached_specs.push(spec);
-            mapped_entries.push((class, name.clone(), part_bytes, region_number));
-            committed_records.push(AttachedSwitchHost {
+            let most = budget_limit(budget, &attached, class, unit_bytes);
+            let active = match ctx.head.reserve_host(name.clone(), (plan.units, most))? {
+                Ok((reservation, active)) => {
+                    reserved.by_class.push((class, reservation));
+                    active
+                }
+                Err(lacking) => {
+                    missing = u64::from(lacking).saturating_mul(unit_bytes);
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(ctx.gpu),
+                        class,
+                        region = %name,
+                        units = plan.units,
+                        lacking,
+                        missing,
+                        budget_units = most,
+                        "the host cannot hold the reservation a reclaim tail needs"
+                    );
+                    attached_units
+                }
+            };
+            let record = AttachedSwitchHost {
                 class,
                 name: name.clone(),
                 region_number,
-                // Other sessions' reservations extend this mapping but
-                // cannot satisfy this scheduler's next storage demand.
-                active_units: requested.min(actual_units),
-                limit_units: effective_limit,
+                active_units: active,
+                limit_units: limit_units.max(active),
                 unit_bytes,
-            });
+            };
+            match attached.iter_mut().find(|entry| entry.class == class) {
+                Some(entry) => *entry = record.clone(),
+                None => attached.push(record.clone()),
+            }
+            committed_records.push(record);
+            if known.is_none() || active > attached_units {
+                spec.region.units = active;
+                spec.region.limit = limit_units.max(active);
+                grown_specs.push(spec);
+                mapped_entries.push((class, name.clone(), part_bytes, region_number));
+            }
             tracing::info!(
                 gpu = %platform::DeviceUuid(ctx.gpu),
                 class,
                 region = %name,
                 region_number,
-                requested,
-                active_units = actual_units,
-                limit_units = effective_limit,
+                units = plan.units,
+                active_units = active,
+                limit_units,
                 part_bytes,
-                "attached switch-time host region for KV reclaim offload"
+                "reserved switch-time host region units for KV reclaim offload"
             );
+            if missing > 0 {
+                return Ok(());
+            }
         }
 
         ctx.binding
             .attach_temporary_host_parts(
                 ctx.head,
-                &attached_specs,
+                &grown_specs,
                 &mapped_entries,
                 &newly_server_attached,
             )
@@ -359,7 +452,11 @@ pub(super) fn ensure_switch_host_attached(
         Ok(())
     })();
 
-    if let Err(error) = attach_result {
+    let failed = attach_result.is_err() || missing > 0;
+    if failed {
+        // Nothing of this reservation round stays: the reservations end on drop, and the
+        // regions this round attached are detached again.
+        drop(reserved);
         if scheduler_attempted && !new_classes.is_empty() {
             let _ = ask(ctx.schedulers, |reply| {
                 Message::DetachHost(new_classes.clone(), reply)
@@ -369,17 +466,18 @@ pub(super) fn ensure_switch_host_attached(
             ctx.binding
                 .detach_temporary_host_parts(&newly_server_attached);
         }
-        for name in newly_server_attached {
-            let _ = ctx.head.detach_host(name);
+        for name in &newly_server_attached {
+            let _ = ctx.head.detach_host(name.clone());
         }
-        return Err(error);
+        attach_result?;
+        return Ok(Err(missing));
     }
 
     let mut state = lock(ctx.switch_host);
     for record in committed_records {
         state.upsert_attached_host(record);
     }
-    Ok(0)
+    Ok(Ok(reserved))
 }
 
 /// The host bytes the switch-time host regions of a deployment of `config` may take together on
@@ -390,7 +488,7 @@ pub(super) fn ensure_switch_host_attached(
 /// a switch: the host's Storage Server admits each region part whole against the memory it
 /// measures then (less its reserve) and refuses one it cannot hold, so the budget only bounds
 /// what the deployment may ask for. A tail the budget cannot hold is refused with the bytes it
-/// lacks ([`build_switch_host_plans`]), which the reclaim reports.
+/// lacks ([`reserve_switch_host`]), which the reclaim reports.
 fn host_budget(config: &EngineConfig) -> u64 {
     config
         .kv_cache

@@ -566,6 +566,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
             group: PREFILL,
             keys: vec![key(7), key(9)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     let Some(Completion::Copy { keys, from, to, .. }) = fixture.response(store) else {
@@ -660,6 +661,7 @@ fn a_store_reads_no_block_of_another_layout_s_region() {
         group,
         keys: vec![key(7)],
         tier: Medium::Host,
+        reservation: None,
     };
     let across = fixture.submit((2, 0), store(GroupId(0)));
     assert_eq!(
@@ -757,6 +759,7 @@ fn a_key_that_gained_a_copy_before_the_finish_keeps_it() {
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     let second = fixture.submit(
@@ -765,6 +768,7 @@ fn a_key_that_gained_a_copy_before_the_finish_keeps_it() {
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     assert_eq!(fixture.free(HOST), 0);
@@ -999,6 +1003,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
                 group,
                 keys: vec![key(name)],
                 tier: Medium::Host,
+                reservation: None,
             },
         );
         fixture.response(store);
@@ -1360,6 +1365,7 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
             group: PREFILL,
             keys: vec![key(1)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     let _ = fixture.response(store);
@@ -1572,6 +1578,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
             group: PREFILL,
             keys: host_keys,
             tier: Medium::Host,
+            reservation: None,
         },
     );
     assert!(matches!(
@@ -1998,7 +2005,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 22)
+        crate::storage::Versions::new(21, 23)
     );
     let snap = fixture
         .pool

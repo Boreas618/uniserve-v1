@@ -375,6 +375,7 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
         group: GROUP,
         keys: vec![storage::Key([4; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -472,6 +473,7 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
         group: GROUP,
         keys: vec![key],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
