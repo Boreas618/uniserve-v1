@@ -736,7 +736,10 @@ message Rollback {
 // The engine stops at its next step boundary: it admits nothing more, and a
 // token request it runs ends as migratable with its blocks committed under
 // their keys, the partial last one too, and a video request at its next
-// denoising step boundary with its trajectory saved.
+// denoising step boundary with its trajectory saved. The request slots' step
+// pages are the engine's own and go with the requests: once the engine runs
+// nothing it releases them, while any lend of the drain still stands, and
+// reports the release (`Shrunk`).
 message Drain {
   reserved 2;
   reserved "deadline_ms";
@@ -758,10 +761,7 @@ message Drain {
   // Its continuation finds the full blocks by their keys where it shares this
   // engine's regions and imports the rest, the partial last block and the
   // recurrent state, from the lend. The engine's `Drained` waits for each such
-  // lend's return, at most one lease. The request slots' step pages are the
-  // engine's own and go with the requests: once the engine runs nothing it
-  // releases them, while its lends still stand, and reports the release
-  // (`Shrunk`).
+  // lend's return, at most one lease.
   bool lend = 5;
 }
 
@@ -1144,9 +1144,9 @@ message GpusReport {
 }
 
 // A draining engine released device memory on a host: regions it gave back
-// (`Drain.shrink`), or its request slots' step pages, which a drain that
-// lends or shrinks releases once the engine runs nothing. The engines of the
-// update's other side on that host are sent `Grow` for it.
+// (`Drain.shrink`), or its request slots' step pages, which every drain
+// releases once the engine runs nothing. The engines of the update's other
+// side on that host are sent `Grow` for it.
 message Shrunk {
   // The CUDA ordinals of the devices whose quota the release freed, on
   // `host`.
