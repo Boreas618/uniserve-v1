@@ -234,7 +234,7 @@ pub(super) fn write(
     let dtype = key.dtype();
     match (keys.blocks.dtype(), values.blocks.dtype()) {
         (DType::Fp8, DType::Fp8) => {
-            let (capability, _) = compute::properties()?.capability;
+            let capability = crate::triton::capability_major();
             if trtllm_unit_fp8(tactic, capability, dtype, DType::Fp8, head_dim, page) {
                 return write_direct(
                     operator,
@@ -485,7 +485,7 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
                 return Ok(false);
             }
 
-            let (capability, _) = compute::properties()?.capability;
+            let capability = crate::triton::capability_major();
             let unit = trtllm_unit_fp8(self.tactic, capability, a.rows, a.cache, head_dim, a.page);
             Ok(!unit)
         })

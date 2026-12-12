@@ -71,6 +71,14 @@ impl Handle {
         self.control.rebind(predecessor);
     }
 
+    /// Tells the server that the update that started this process committed: the deployment
+    /// never goes back to the build before it, so the server writes the buffer pools' images in
+    /// this build's newest format from then on. Until then it writes them in the format its
+    /// predecessor wrote, which that build reads, should the update roll back to it.
+    pub fn commit(&self) {
+        self.control.commit();
+    }
+
     /// Prevents the server from restarting exited children (such as the Transfer Server) while
     /// the owning daemon is shutting down.
     pub fn suppress_child_restarts(&self) {

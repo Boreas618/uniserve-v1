@@ -1470,3 +1470,77 @@ fn measured_gpu_overrun_survives_handover_and_blocks_allocations_until_absorbed(
     control.stop();
     assert!(!thread.join().unwrap().0);
 }
+
+/// The format of the pools' images the server `control` runs states to a successor at the
+/// versions; the successor refuses there, and the server serves on.
+fn stated_format(control: &Control) -> u32 {
+    let (theirs, told) = switch_over(control);
+    let mut successor = Connection::new(theirs).unwrap();
+    let (message, _) = successor.recv_next_with::<Message>().unwrap();
+    let Message::Versions { format, .. } = message else {
+        panic!("the switchover began with another message than the versions");
+    };
+    successor
+        .deliver(&SuccessionReply::Refused {
+            reason: "the successor stops at the versions".into(),
+        })
+        .unwrap();
+    assert!(told.recv().unwrap().is_err());
+    format
+}
+
+/// A server taken over from a predecessor that writes an older image format writes that format
+/// at its own handovers, which the predecessor's build reads should the update roll back to it,
+/// until its owner tells it that the update committed; from then on it writes this build's
+/// newest format.
+#[test]
+fn a_successor_writes_its_predecessors_image_format_until_the_update_commits() {
+    let older = FORMATS.oldest();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let mut predecessor = server_on(listener);
+    predecessor.image_format = older;
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(predecessor, Arc::clone(&control), lock);
+    let Session {
+        _daemon,
+        engine: _engine,
+        mut pair,
+        ..
+    } = session(&path);
+    submit(
+        &mut pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+
+    // The successor restores the pool from the older format's image and serves it.
+    let (thread, control, _) = handed(thread, &control);
+    submit(&mut pair, 2, Request::List);
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(2), Completion::Listing { keys: Vec::new() })
+    );
+    assert_eq!(stated_format(&control), older);
+
+    control.commit();
+    assert_eq!(stated_format(&control), FORMATS.newest());
+
+    // A successor of the committed server takes the pool over in the newest format.
+    let (thread, control, _) = handed(thread, &control);
+    submit(&mut pair, 3, Request::List);
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(3), Completion::Listing { keys: Vec::new() })
+    );
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}

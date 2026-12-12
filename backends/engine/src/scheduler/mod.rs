@@ -98,8 +98,8 @@ use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
     BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
-    ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, ModelCheckpoint, Output,
-    Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
+    ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, Mapping, ModelCheckpoint,
+    Output, Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.

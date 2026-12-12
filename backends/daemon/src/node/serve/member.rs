@@ -677,9 +677,14 @@ async fn commit_and_promote(
     if payload.highest_epoch > 0 {
         epoch_records.observe_epoch(payload.highest_epoch);
     }
-    // The old leader's launches are taken before the updater's thread reads the first event, so
-    // the closed epochs whose engines it saw end stay retainable here.
-    updates.adopt_launches(payload.launches);
+    // The old leader's launches and storage awaiting retirement are taken before the updater's
+    // thread reads the first event, so the closed epochs whose engines it saw end stay
+    // retainable here and the storage it held is freed once its engines' exits reach this image.
+    updates.take_over(crate::updates::Carried {
+        launches: payload.launches,
+        retire: payload.retire,
+        held: payload.held,
+    });
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
 
     let adopted = checkpoint::adopt_switchover_replicas(

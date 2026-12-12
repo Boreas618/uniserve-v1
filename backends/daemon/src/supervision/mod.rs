@@ -125,6 +125,7 @@ pub fn daemon_options(
         deployment: deployment.to_owned(),
         runtime,
         gpus: gpus::node(),
+        devices: gpus::Devices::of_environment(),
         nnodes: identity.nodes,
         node_rank: identity.rank,
         host: identity.host.clone(),
@@ -250,6 +251,9 @@ pub struct DaemonOptions {
     /// (`Config::storage_settings`). The leader gives them to every claim of the
     /// deployment, so the Storage Server a node starts for it serves with them.
     pub storage: storage::Settings,
+    /// The GPUs of the node the daemon places engines on, by the ordinals launches state: the
+    /// devices its environment narrows it to at its start ([`gpus::Devices::of_environment`]).
+    pub devices: gpus::Devices,
     /// The executable image the node's engines run, as its `engine` command
     /// (`proto::ENGINE_COMMAND`): the running `hlse`'s own ([`RUNNING_IMAGE`]), so every engine
     /// a daemon starts runs the build the daemon runs.
@@ -603,6 +607,9 @@ pub(crate) struct AdoptedService {
     pub(crate) storage: Option<storage_server::Storage>,
     pub(crate) previous: Option<PreviousImage>,
     pub(crate) window: VersionWindow,
+    /// Whose the restored listeners' socket files are: the predecessor's until this process
+    /// serves in its place.
+    pub(crate) inheritance: ::service::Inheritance,
 }
 
 impl Daemon {
@@ -813,6 +820,8 @@ impl Daemon {
                         storage,
                         previous: None,
                         window: VersionWindow::new(),
+                        // This process resumes the service it checkpointed itself.
+                        inheritance: ::service::Inheritance::owned(),
                     },
                     updater,
                     None,
@@ -1275,12 +1284,13 @@ fn local(
     Ok(Local::new(
         Supervisor::new(
             options.host.clone(),
-            gpus::Gpus::open(&options.gpus, &options.deployment).with_context(|| {
-                format!(
-                    "opening the GPU registration file {}",
-                    options.gpus.display()
-                )
-            })?,
+            gpus::Gpus::open(&options.gpus, &options.deployment, options.devices.clone())
+                .with_context(|| {
+                    format!(
+                        "opening the GPU registration file {}",
+                        options.gpus.display()
+                    )
+                })?,
             options.image.clone(),
         ),
         ClaimHolder::new(

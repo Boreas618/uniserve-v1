@@ -15,6 +15,7 @@ impl Updater {
         requires
             old(self).wf(),
             old(self).active.is_none(),
+            old(self).retire.claims.is_none(),
             spec.form is Recovery,
         ensures
             Self::step_wf(*old(self), *final(self)),

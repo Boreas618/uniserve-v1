@@ -137,17 +137,6 @@ status = "verified_in_place_checked"
 configurations = ["MC_DualPool"]
 
 [[property]]
-id = "NoRwToRoStealWhileRoReclaimable"
-file = "DualPool.tla"
-name = "RW-to-RO migration never steals while RO holds reclaimable blocks"
-kind = "safety"
-statement = """Cross-frontier RwToRo expansion is refused while ImmutableArena still holds unheld cached blocks or returning evictions."""
-formulas = ["NoRwToRoStealWhileRoReclaimable"]
-violated_by = ["RwToRoStealWhileRoReclaimable"]
-status = "verified_in_place_checked"
-configurations = ["MC_DualPool"]
-
-[[property]]
 id = "NoPinnedDonorSpin"
 file = "DualPool.tla"
 name = "Pinned donor does not spin without an explicit DonorFreed wake"

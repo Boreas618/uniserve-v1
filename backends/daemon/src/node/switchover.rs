@@ -57,10 +57,19 @@ pub(crate) struct SwitchoverPayload {
     /// Monotonic high-water mark of every epoch number issued or observed by this deployment.
     #[serde(default)]
     pub(crate) highest_epoch: u64,
-    /// Every launch the old leader's updater knows (`Updater::launch_records`), so the new
-    /// leader's retention of a closed epoch still proves the engines the old leader saw end.
+    /// Every launch the old leader's updater knows (`Updater::carried`), so the new leader's
+    /// retention of a closed epoch still proves the engines the old leader saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) launches: Vec<crate::supervision::processes::Launch>,
+    /// The epochs awaiting retirement in the old leader's updater (`Updater::carried`); empty
+    /// from an old leader that states none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) retire: Vec<u64>,
+    /// Each `(epoch, launch)` whose epoch's storage the old leader's updater holds until the
+    /// engine of `launch` is proven ended (`Updater::carried`); empty from an old leader that
+    /// states none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) held: Vec<(u64, u64)>,
     /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

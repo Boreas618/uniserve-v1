@@ -5,14 +5,16 @@
 //! The leader keeps a copy of what the package's module is built from (the root package, the path
 //! packages it depends on, their workspaces' manifests, the lockfile, and the toolchain and cargo
 //! configuration of its directory: `builder::package::source`) under its digest
-//! ([`builder::seal::source_copy`]), and sends it to every other node before an engine there builds
-//! the module: before each engine's launch on a node, and before each generation's preparation or
-//! program swap (`proto::process::CopySource`, which the updater asks of every host of the update's
-//! engines first). Every process of a node builds the module of a digest from that node's copy
-//! ([`builder::package::copy::read`]), so a node builds what the leader read whatever its own copy
-//! of the package holds, an update that changes the module's code reaches every node, and a
-//! rollback or a relaunch builds the source its launch names however the leader's directory changed
-//! since.
+//! ([`builder::seal::source_copy`]), and sends it, with every kernel source the packages name, to
+//! every other node before an engine there builds the module or reads those kernel sources: before
+//! each engine's launch on a node, before the leader asks a serving engine which weights the model
+//! of the target's modules reads (to every host of that engine's world), and before each
+//! generation's preparation or program swap (`proto::process::CopySource`, which the updater asks
+//! of every host of the update's engines first). Every process of a node builds the module of a
+//! digest from that node's copy ([`builder::package::copy::read`]), so a node builds what the
+//! leader read whatever its own copy of the package holds, an update that changes the module's
+//! code reaches every node, and a rollback or a relaunch builds the source its launch names however
+//! the leader's directory changed since.
 //!
 //! The copy itself, written whole and sealed, is this host's store of module sources
 //! (`builder::package::copy`), which the built-in packages' copy is kept in too: the daemon

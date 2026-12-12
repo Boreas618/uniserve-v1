@@ -793,6 +793,30 @@ impl Allocator {
         out.into_iter().collect()
     }
 
+    /// Whether the arenas `reach` names (`(arena, bytes)`), each holding no page and of those
+    /// bytes, place together every page of `pages` ([`Allocator::holds`]), asked of the
+    /// allocator instance of each arena for the pages of its arenas. An arena of `pages` that
+    /// `reach` does not name holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a deployment's allocator.
+    pub(super) fn holds(&mut self, reach: &[(u32, u64)], pages: &[Room]) -> Result<bool, Fault> {
+        let mut grouped: Vec<Vec<Room>> = vec![Vec::new(); self.instances.len()];
+        for &page in pages {
+            grouped[self.instance_of(page.arena)].push(page);
+        }
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            if !self.instances[idx].holds(reach, &group)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Confirms a started move: marks its destination started (removing it from `unstarted`),
     /// adopts it into the destination ledger if needed, and carries source owner attribution.
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
@@ -1652,6 +1676,39 @@ impl LedgerAllocator {
             .zip(sizes)
             .any(|(fit, size)| fit.now < size.enough && fit.after_moves > fit.now);
         Ok((Some(counted), answers))
+    }
+
+    /// [`Allocator::holds`] of this instance's arenas, each described as it is laid out at the
+    /// bytes `reach` states for it.
+    fn holds(&mut self, reach: &[(u32, u64)], pages: &[Room]) -> Result<bool, Fault> {
+        let arenas: Vec<Arena> = reach
+            .iter()
+            .filter_map(|&(index, bytes)| {
+                let known = self.arenas.iter().find(|known| known.index == index)?;
+                Some(Arena {
+                    bytes,
+                    ..known.clone()
+                })
+            })
+            .collect();
+        match &mut self.backend {
+            Backend::Native(slabs) => {
+                Ok(hlse::allocator::Allocator::holds(&*slabs, &arenas, pages))
+            }
+            Backend::Custom(wasm) => {
+                let items = pages.len();
+                let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
+                wasm.call::<_, bool>(
+                    hlse::abi::allocator::HOLDS,
+                    &(arenas, pages.to_vec()),
+                    items,
+                    (&named, false),
+                )
+                .inspect_err(|fault| {
+                    tracing::error!(%fault, method = "holds", items, "the deployment's custom allocator faulted");
+                })
+            }
+        }
     }
 
     fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {

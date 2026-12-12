@@ -932,11 +932,21 @@ impl HostResponses {
 
     /// Formats a `503 Service Unavailable` wire response once a complete request head is present,
     /// returning `Some((consumed, wire_bytes))` or `None` when more inbound bytes are required.
-    pub fn format_unavailable(&self, bytes: &[u8], is_admin: bool) -> Option<(usize, Vec<u8>)> {
+    ///
+    /// `closed` is why no engine will serve until the deployment's next package, when the node
+    /// knows it: each closed replica and the reason it closed, such as the GPU that requires a
+    /// reset. An admin answer states it after its declared message, so an operator reads why the
+    /// deployment stopped; a client answer keeps its declared message alone.
+    pub fn format_unavailable(
+        &self,
+        bytes: &[u8],
+        is_admin: bool,
+        closed: Option<&str>,
+    ) -> Option<(usize, Vec<u8>)> {
         let consumed = self.find_head_end(bytes)?;
         let (code, message) = if is_admin {
             let path = self.extract_path(bytes);
-            let message = match path {
+            let declared = match path {
                 Some(path) => self
                     .unavailable_routes
                     .iter()
@@ -946,6 +956,10 @@ impl HostResponses {
                         self.admin_unavailable_path_template.replace("{path}", path)
                     }),
                 None => self.admin_unavailable_fallback.clone(),
+            };
+            let message = match closed {
+                Some(closed) => format!("{declared}: {closed}"),
+                None => declared,
             };
             (self.admin_unavailable_code.as_str(), message)
         } else {

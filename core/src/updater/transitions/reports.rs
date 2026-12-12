@@ -13,19 +13,46 @@ impl Updater {
         ensures
             Self::step_wf(*old(self), *final(self)),
             spec_updater_events(old(self).spec_view(), final(self).spec_view()),
-            old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
+            old(self).spec_recovering() ==> spec_held_proven(old(self).spec_view(), final(self).spec_view()),
     {
-        // With no update, or a recovery, in flight, no event moves anything. A recovery's engines
-        // are its replicas' own, which supervise them.
+        let ghost pre = self.spec_view();
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            lemma_held_proven_refl(pre);
+        }
+        // Every exit proves its engine ended before anything else moves, whatever update is in
+        // flight or none: the storage an ended update left held for that engine is held no
+        // more, and an epoch no engine not proven ended holds awaits retirement.
+        let mut e: usize = 0;
+        while e < events.len()
+            invariant
+                0 <= e <= events@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                spec_held_proven(pre, self.spec_view()),
+            decreases events@.len() - e,
+        {
+            if let EngineEvent::Exit { launch, .. } = &events[e] {
+                let ghost before = self.spec_view();
+                self.prove_held(*launch);
+                proof { lemma_held_proven_trans(pre, before, self.spec_view()); }
+            }
+            e = e + 1;
+        }
+        let ghost mid = self.spec_view();
+
+        // With no update, or a recovery, in flight, no other event moves anything. A recovery's
+        // engines are its replicas' own, which supervise them.
         if self.active.is_none() || self.recovering() {
             proof {
                 self.lemma_wf_implies_spec_inv();
-                lemma_same_or_settled_refl(self.spec_view());
+                assert(spec_with_retirement_of(mid, pre) == pre);
+                lemma_same_or_settled_refl(pre);
             }
             return;
         }
 
-        let ghost pre_view = self.spec_view();
+        let ghost pre_view = mid;
         proof {
             self.lemma_wf_implies_spec_inv();
             lemma_same_or_settled_refl(pre_view);
@@ -81,7 +108,11 @@ impl Updater {
         self.resolve_stops(None, true, now_ns);
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
-        proof { self.lemma_wf_implies_spec_inv(); }
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            assert(spec_updater_same_or_settled(mid, self.spec_view()));
+            lemma_events_after_held(pre, mid, self.spec_view());
+        }
     }
 
     pub(super) fn handle_hello(&mut self, host: &str, launch: u64, build: String, now_ns: u64)

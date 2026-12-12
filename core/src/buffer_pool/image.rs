@@ -43,7 +43,13 @@ use super::{
     LedgerId, Memories, Owner, QueueId,
 };
 
-/// The snapshot formats this build reads, of which it writes the newest.
+/// The snapshot formats this build reads and writes ([`Snapshot::express`]).
+///
+/// A Storage Server writes its handover's images in the format its predecessor wrote until the
+/// update that started it commits, and in the newest format from then on: an update that rolls
+/// back before it commits hands the pools back to the previous build in a format that build
+/// reads. A new format therefore keeps the previous build's format in the window, and every
+/// field it adds is left out of an older format's encoding.
 ///
 /// Format 21 pairs segmented maintenance log/trace records (`StepMaintenance` kind 35 and budgeted
 /// record kinds `36..=40`, retiring legacy unbudgeted kinds `2/3/11/29/31`) with the snapshot
@@ -2859,7 +2865,40 @@ impl BufferPool {
     }
 }
 
+/// The first image format that states a ledger's pending step-end `migrate`
+/// (`LedgerSnapshot::pending_migrate`).
+const PENDING_MIGRATE: u32 = 22;
+
 impl Snapshot {
+    /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
+    /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
+    /// of its encoding, and a build that reads only that format reads its image.
+    ///
+    /// # Errors
+    ///
+    /// Refuses, changing nothing, a state that `format` cannot state, which the pool leaves by
+    /// itself: a ledger whose step-end `migrate` waits for the open question to close
+    /// (`Arenas::pending_migrate`) in a format before 22. The snapshot of the pool once the
+    /// question closed, which asks that `migrate`, can be stated.
+    pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < PENDING_MIGRATE {
+            if self
+                .ledgers
+                .iter()
+                .any(|ledger| ledger.pending_migrate == Some(true))
+            {
+                return Err(format!(
+                    "a ledger's step-end migrate waits for its open question, which an image of \
+                     format {format} cannot state"
+                ));
+            }
+            for ledger in &mut self.ledgers {
+                ledger.pending_migrate = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Gives every space number of the snapshot an entry in each of its three space tables: a
     /// number past a table's end has no name, no free quota and no segment. A pool's own
     /// snapshot has three equally long tables; an image a predecessor build made may end its

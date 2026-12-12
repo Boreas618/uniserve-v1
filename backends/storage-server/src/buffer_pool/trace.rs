@@ -151,8 +151,8 @@ pub(crate) enum Input {
     /// The revocation of a connection's borrow of a session's owner's lend is answered.
     Revoked(u64, (ClientId, OwnerId)),
     /// The host region of this name, which no session names, is retired with inline eviction
-    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): the host tiers outgrew their
-    /// share of the host's memory.
+    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): new host storage did not fit
+    /// what the host admits.
     RetireRegion(String, usize),
     /// A temporary switch-time host region attached to open session `client`
     /// ([`BufferPool::attach_host`]).
@@ -686,7 +686,7 @@ impl Trace {
             position,
             clock: (pool.now(), pool.now()),
         };
-        let image = super::serde_image::to_vec(pool).map_err(io::Error::other)?;
+        let image = super::serde_image::to_newest(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
         // A pool told no time yet (a new one) states no clock to pair with the real time.
         if pool.now() > 0 {

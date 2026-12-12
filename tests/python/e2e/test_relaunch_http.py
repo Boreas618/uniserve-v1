@@ -50,6 +50,7 @@ no serving epoch is left to give room back.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import signal
@@ -64,6 +65,7 @@ from hlse_testing import admin, chat, client
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments
 from hlse_testing.packages import LOCK, Config, merged, package_dir
+from hlse_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -561,28 +563,45 @@ nvmlReturn_t nvmlDeviceGetFieldValues(
 
 
 def _find_real_nvml() -> str | None:
-    """Locate the host NVIDIA driver's ``libnvidia-ml.so.1``."""
-    ldconfig = shutil.which("ldconfig")
-    if ldconfig is not None:
-        result = subprocess.run(
-            [ldconfig, "-p"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in result.stdout.splitlines():
-            if "libnvidia-ml.so.1" in line and "=>" in line:
-                candidate = line.split("=>", 1)[1].strip()
-                if Path(candidate).is_file():
-                    return candidate
-    for fallback in (
-        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
-        "/usr/lib64/libnvidia-ml.so.1",
-        "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
-    ):
-        if Path(fallback).is_file():
-            return fallback
+    """Locate the host NVIDIA driver's ``libnvidia-ml.so.1``: the file the
+    dynamic loader maps for that name, as ``/proc/self/maps`` names it.
+
+    The engine resolves the library by the same name through the same loader,
+    so the interposer forwards to the very file the engine would otherwise
+    load, on every architecture and whatever directories ``PATH`` lists.
+    Returns None when the loader finds no such library on this host.
+    """  # noqa: D205
+    try:
+        # Loading the library runs no NVML call: nvmlInit is never invoked here.
+        ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        return None
+
+    # Each line is `address perms offset device inode path`; the path is the
+    # mapped file with its symbolic links resolved.
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6:
+            continue
+        if Path(fields[5]).name.startswith("libnvidia-ml.so"):
+            return fields[5]
     return None
+
+
+def _closed_reason(server: Server) -> str | None:
+    """Why the deployment's replicas are closed, as the admin API states it
+    while no engine serves: the daemon answers ``503`` itself and names each
+    closed replica and the reason it closed (``docs/admin.md``, Endpoints).
+    ``None`` while an engine answers, or while no replica is closed, as
+    while a lost engine is replaced.
+    """  # noqa: D205
+    response = admin.request(
+        server, "POST", admin.QUERY, data={"q": "SELECT 1"}, timeout_s=10
+    )
+    if response.status_code != httpx.codes.SERVICE_UNAVAILABLE:
+        return None
+    message = str(response.json()["error"]["message"])
+    return message if "is closed" in message else None
 
 
 def _build_nvml_recovery_shim(directory: Path) -> Path:
@@ -727,9 +746,12 @@ def test_unrecoverable_gpu_without_free_gpu_closes_and_recovers_after_reset(
     deployments: Deployments, tmp_path: Path
 ):
     """When NVML reports GPU 0 requires reset and no free healthy GPU exists,
-    the replica stays closed naming the GPU; once NVML reports ``NONE`` again
-    after reset, re-applying the package recovers immediately with no
-    persisted quarantine state.
+    the replica stays closed naming the GPU: no engine serves the admin API
+    then, so the daemon's own ``503`` states the closed replica and the GPU
+    (``docs/admin.md``, Endpoints), and the store keeps the transition to
+    ``closed`` with its reason. Once NVML reports ``NONE`` again after reset,
+    re-applying the package recovers immediately with no persisted quarantine
+    state.
     """  # noqa: D205
     shim_dir = _build_nvml_recovery_shim(tmp_path)
     recovery_file = tmp_path / "nvml-recovery.txt"
@@ -749,15 +771,21 @@ def test_unrecoverable_gpu_without_free_gpu_closes_and_recovers_after_reset(
         variables=_shim_variables(shim_dir, recovery_file),
     ) as server:
         engine = admin.serving_engine(server)["pid"]
+        killed = admin.now(server)
         # Mark GPU 0 as requiring GPU reset (action 1) and kill the engine.
         recovery_file.write_text(f"{gpu0_pci} 1\n")
         os.kill(engine, signal.SIGKILL)
 
         server.wait_until(
-            lambda: admin.replica(server).state == "closed",
+            lambda: _closed_reason(server) is not None,
             120.0,
             "the replica did not close when no healthy free GPU existed",
         )
+        closed = _closed_reason(server)
+        assert closed is not None
+        assert "replica 0 is closed" in closed, closed
+        assert "GPU 0" in closed and "reset" in closed, closed
+
         # Clear NVML recovery action (simulating hardware reset) and re-apply
         # the package: zero persisted quarantine means GPU 0 claims immediately.
         recovery_file.unlink()
@@ -769,6 +797,12 @@ def test_unrecoverable_gpu_without_free_gpu_closes_and_recovers_after_reset(
             KILL_GAP_S,
             "the replica did not recover after NVML recovery action cleared",
         )
+        transitions = admin.logs(server, "engine", after=killed, replica="0")
+        assert any(
+            event.fields.get("to") == "closed"
+            and "GPU 0" in str(event.fields.get("reason", ""))
+            for event in transitions
+        ), transitions
         reply = chat.complete(
             server.base_url, short_count, server.scaled(chat.COMPLETION_S)
         )

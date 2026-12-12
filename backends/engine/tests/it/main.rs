@@ -10,6 +10,10 @@ mod graphs_device;
 mod http_handler_wasm;
 mod memory;
 mod meta_forward;
+// Every case replays thousands of interleavings, which a build without optimization takes tens of
+// minutes over: the scheduler model's suite runs them with optimization and the crate's
+// `verification` feature (`tools/verification/scheduler/model.toml`, `just verify-obligations`).
+#[cfg(feature = "verification")]
 mod obligations;
 mod pixels_device;
 mod routed_device;

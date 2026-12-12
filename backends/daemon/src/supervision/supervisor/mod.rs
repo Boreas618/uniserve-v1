@@ -368,6 +368,11 @@ fn default_stop_deadline() -> Instant {
 }
 
 impl Supervisor {
+    /// The GPUs of the node this supervisor places engines on.
+    pub(crate) fn devices(&self) -> &super::gpus::Devices {
+        self.gpus.devices()
+    }
+
     /// Creates a supervisor for `host`, claiming GPUs in `gpus` and starting engines from `image`.
     pub(crate) fn new(host: String, gpus: super::gpus::Gpus, image: PathBuf) -> Self {
         Self {
@@ -566,7 +571,7 @@ impl Supervisor {
             })?;
         let use_previous =
             self.select_previous(spawn.generation, &launch.engine_config.executable)?;
-        let placement = Placement::of(&launch)
+        let placement = Placement::of(&launch, self.gpus.devices())
             .map_err(|error| format!("placing engine {}: {error}", spawn.generation))?;
         let shared = !use_previous && !is_standby(&launch);
         // CUPTI is subscribed or kept unloaded once per OS process, as its first epoch starts:
@@ -1954,7 +1959,7 @@ impl Supervisor {
                 Ok(()) => {
                     match serde_json::from_slice::<proto::config::EngineArgs>(&queued.spawn.launch)
                     {
-                        Ok(launch) => match Placement::of(&launch) {
+                        Ok(launch) => match Placement::of(&launch, self.gpus.devices()) {
                             Ok(placement) => self.dispatch_spawn_epoch(
                                 process_id,
                                 queued.key.clone(),
@@ -2568,11 +2573,16 @@ struct Placement {
 }
 
 impl Placement {
-    fn of(launch: &proto::config::EngineArgs) -> Result<Self, String> {
+    /// Where `launch` places its engine on the node's GPUs, whose ordinals the launch states by
+    /// the daemon's `devices`.
+    fn of(
+        launch: &proto::config::EngineArgs,
+        devices: &super::gpus::Devices,
+    ) -> Result<Self, String> {
         let gpus = launch
             .devices
             .iter()
-            .map(|&ordinal| super::gpus::physical(ordinal))
+            .map(|&ordinal| devices.physical(ordinal))
             .collect::<Result<Vec<_>, _>>()?;
         let mut ranks = Vec::new();
         for (scope, ordinal) in
@@ -2583,7 +2593,7 @@ impl Placement {
             };
             ranks.push((
                 super::processes::scope_to_core(&scope),
-                super::gpus::physical(ordinal)?,
+                devices.physical(ordinal)?,
             ));
         }
         Ok(Self {

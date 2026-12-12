@@ -186,7 +186,7 @@ pub(super) fn answer(
             Ok(kept) => keep.kept(kept.moved_bytes, kept.refused, now_ns),
             Err(reason) => keep.failed(reason, now_ns),
         },
-        Awaited::Stop(stop) => match Processes::stopped(&stop, reply) {
+        Awaited::Stop(stop) => match processes.stopped(&stop, reply) {
             Ok(()) => stop.exited(now_ns),
             Err(reason) => stop.unknown(reason, now_ns),
         },
