@@ -102,6 +102,14 @@ pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) by_class: Vec<u32>,
 }
 
+/// A `Message::EvictHost` under way: the keys whose host copies the pool was asked to drop
+/// and has not answered for yet, and how many of the answered ones it dropped.
+pub(in crate::scheduler) struct Freeing {
+    reply: Sender<u32>,
+    asked: HashSet<Key>,
+    evicted: u32,
+}
+
 /// Owns host-tier attachment, catalogue listing queues, host-tier store pacing, and host-tier
 /// loads.
 pub(in crate::scheduler) struct TierState {
@@ -120,6 +128,12 @@ pub(in crate::scheduler) struct TierState {
     /// The `Message::CloseHost` replies not yet sent: `true` once the closed regions hold no
     /// block of this scheduler, `false` when the regions are stored to again or detached first.
     pub(in crate::scheduler) pending_closes: Vec<Sender<bool>>,
+    /// The keys of the blocks the switch under way stored to its switch-time host regions. A
+    /// close ends the switch, after which every block the regions hold is an earlier switch's;
+    /// a reservation short of units frees those first ([`Scheduler::evict_host`]).
+    pub(in crate::scheduler) kept: HashSet<Key>,
+    /// The `Message::EvictHost`s waiting for the pool to answer their evictions.
+    pub(in crate::scheduler) freeing: Vec<Freeing>,
     /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
     pub(in crate::scheduler) host_link_bytes_per_second: Option<u64>,
     /// Keys the write policy offered to the host tier, each once.
@@ -173,6 +187,8 @@ impl TierState {
             closed: Vec::new(),
             closed_keys: HashSet::new(),
             pending_closes: Vec::new(),
+            kept: HashSet::new(),
+            freeing: Vec::new(),
             host_link_bytes_per_second: None,
             offered: HashSet::new(),
             unfilled_loaded: HashSet::new(),
@@ -483,6 +499,7 @@ impl Scheduler {
     /// caller may detach them, or `false` when they are opened again or detached first.
     pub(in crate::scheduler) fn close_host(&mut self, reply: Sender<bool>) {
         self.tier.closed = self.tier.switch_hosted.clone();
+        self.tier.kept.clear();
         if self.tier.closed.is_empty() {
             // Nothing is attached: there is no region for the caller to detach on this reply.
             let _ = reply.send(false);
@@ -558,8 +575,113 @@ impl Scheduler {
             return;
         }
         let keys: Vec<Key> = digests.iter().map(|digest| Key(digest.0)).collect();
+        for key in &keys {
+            self.tier.kept.remove(key);
+        }
         self.take(Input::ForgetTier { digests });
         self.pair.submit_host_evicts(keys);
+    }
+
+    /// `Message::EvictHost`: frees up to `units` units of the switch-time host region of class
+    /// `class`, whose free units a reclaim's reservation found short. A host-tier block of the
+    /// class that no group's device holds a copy of and no load under way reads is occupancy
+    /// that can be released now: no request holds it, and forgetting it loses only a cache
+    /// entry. Those an earlier switch left in the region (no request hit them since) go before
+    /// those the switch under way kept there ([`TierState::kept`]); at most `units` of them are
+    /// forgotten and their host copies evicted ([`Self::forget_tier`]). `reply` is answered,
+    /// once the pool answered every eviction, with the copies it dropped
+    /// ([`Self::host_evicted`]); at once with 0 when no block qualifies.
+    pub(in crate::scheduler) fn evict_host(&mut self, class: u8, units: u32, reply: Sender<u32>) {
+        let reading: HashSet<Key> = self
+            .tier
+            .loading
+            .iter()
+            .flat_map(|loading| loading.blocks.iter())
+            .filter(|block| block.3.is_none())
+            .map(|block| block.2)
+            .collect();
+        let contexts = self.serving.contexts();
+        let (mut earlier, mut kept) = (Vec::new(), Vec::new());
+        for (digest, shared) in contexts.tier_blocks() {
+            let key = Key(digest.0);
+            let on_device = (0..self.groups.len()).any(|group| {
+                contexts
+                    .shared_entry(group, &digest)
+                    .is_some_and(|entry| entry.id.is_some())
+            });
+            if self.arenas.contexts.get(shared.ctx) != Some(&class)
+                || on_device
+                || reading.contains(&key)
+            {
+                continue;
+            }
+            if self.tier.kept.contains(&key) {
+                kept.push(digest);
+            } else {
+                earlier.push(digest);
+            }
+        }
+        let digests: Vec<hlse_core::key::Key> = earlier
+            .into_iter()
+            .chain(kept)
+            .take(usize::try_from(units).unwrap_or(usize::MAX))
+            .collect();
+        if digests.is_empty() {
+            let _ = reply.send(0);
+            return;
+        }
+
+        let asked: HashSet<Key> = digests.iter().map(|digest| Key(digest.0)).collect();
+        for key in &asked {
+            self.tier.offered.remove(key);
+            self.tier.unfilled_loaded.remove(key);
+            self.tier.closed_keys.remove(key);
+        }
+        tracing::info!(
+            scheduler = self.policy.index,
+            class,
+            units,
+            forgotten = asked.len(),
+            "a reclaim's host reservation is short: the scheduler forgets the host-tier blocks \
+             no device holds and no load reads, and the pool drops their copies"
+        );
+        self.tier.freeing.push(Freeing {
+            reply,
+            asked,
+            evicted: 0,
+        });
+        self.forget_tier(digests);
+        self.perform();
+        self.try_finish_close_host();
+    }
+
+    /// The pool answered the `Request::EvictHost` of `asked` with `completion`: each
+    /// `Message::EvictHost` waiting on these keys counts the copies the pool dropped
+    /// (`Completion::Evicted`; a refusal dropped none) and is answered once none of its keys is
+    /// unanswered.
+    pub(in crate::scheduler) fn host_evicted(&mut self, asked: &[Key], completion: &Completion) {
+        if self.tier.freeing.is_empty() {
+            return;
+        }
+        let dropped: HashSet<Key> = match completion {
+            Completion::Evicted { keys } => keys.iter().copied().collect(),
+            _ => HashSet::new(),
+        };
+        for freeing in &mut self.tier.freeing {
+            for key in asked {
+                if freeing.asked.remove(key) && dropped.contains(key) {
+                    freeing.evicted = freeing.evicted.saturating_add(1);
+                }
+            }
+        }
+        let (answered, waiting): (Vec<Freeing>, Vec<Freeing>) =
+            std::mem::take(&mut self.tier.freeing)
+                .into_iter()
+                .partition(|freeing| freeing.asked.is_empty());
+        self.tier.freeing = waiting;
+        for freeing in answered {
+            let _ = freeing.reply.send(freeing.evicted);
+        }
     }
 
     /// Answers the pending closes with `true` once the closed host regions hold no block of
