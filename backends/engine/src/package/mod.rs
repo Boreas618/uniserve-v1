@@ -2285,7 +2285,7 @@ mod tests {
 
         let scope = ops::SourceScope::new();
         let _scope = scope.enter();
-        let serving = super::load_with_format(
+        let serving = super::load_with_format(background, 
             (builtins, Some(&deployment)),
             "TestkitPlannedMedia",
             (

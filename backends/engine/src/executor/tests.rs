@@ -179,7 +179,7 @@ pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>
 
 /// As [`node`], injecting a per-test `hold` hook into every stub runner.
 fn node_with_hold(
-    ranks: usize,
+    background: &Background, ranks: usize,
     hold: Option<(u64, HeldWakers)>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
@@ -192,7 +192,7 @@ fn node_with_hold(
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
                 hold: hold.as_ref().map(|(id, w)| (*id, Arc::clone(w))),
             };
-            let worker = crate::worker::Worker::spawn(
+            let worker = crate::worker::Worker::spawn(background, 
                 None,
                 vec![Box::new(runner)],
                 Arc::clone(&kernels),
@@ -840,7 +840,7 @@ struct ProbeCounters {
 }
 
 fn spawn_probe_worker_with_global_rank(
-    watermark: Arc<Watermark>,
+    background: &Background, watermark: Arc<Watermark>,
     rank: usize,
     global_rank: u32,
     counters: &ProbeCounters,
@@ -858,7 +858,7 @@ fn spawn_probe_worker_with_global_rank(
         on_abort_hook: counters.on_abort_hook.clone(),
     };
     Arc::new(
-        crate::worker::Worker::spawn(
+        crate::worker::Worker::spawn(background, 
             None,
             vec![Box::new(runner)],
             Arc::clone(&kernels),
@@ -1665,7 +1665,7 @@ fn cross_host_peer_multi_rank_begin_close_after_rank0_prepared_aborts_head_never
 }
 
 fn spawn_probe_worker_in_group(
-    group: GroupId,
+    background: &Background, group: GroupId,
     watermark: Arc<Watermark>,
     rank: usize,
     counters: &ProbeCounters,
@@ -1683,7 +1683,7 @@ fn spawn_probe_worker_in_group(
         on_abort_hook: counters.on_abort_hook.clone(),
     };
     Arc::new(
-        crate::worker::Worker::spawn(
+        crate::worker::Worker::spawn(background, 
             None,
             vec![Box::new(runner)],
             Arc::clone(&kernels),
@@ -2568,7 +2568,7 @@ struct Dep4UnionFixture {
 /// Spawns 4 independent DP groups (`GroupId(0..4)`) coupled via one real 4-rank `HostGroup`
 /// expert union (`Member` + `worker.join` hook).
 fn spawn_dep4_union_route(
-    mut enter_gates: Vec<Option<UnionGate>>,
+    background: &Background, mut enter_gates: Vec<Option<UnionGate>>,
     mut quiesce_signals: Vec<Option<crossbeam_channel::Sender<()>>>,
     base_device: i32,
 ) -> Dep4UnionFixture {
@@ -2637,7 +2637,7 @@ fn spawn_dep4_union_route(
             quiesce_joins: Arc::clone(&joins),
         };
         let worker = Arc::new(
-            crate::worker::Worker::spawn(
+            crate::worker::Worker::spawn(background, 
                 None,
                 vec![Box::new(runner)],
                 kernels,

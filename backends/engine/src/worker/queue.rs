@@ -1038,9 +1038,9 @@ mod tests {
     platform::background::run(platform::Admission::Immediate, |background| {
             let queue = Queue::new(vec!["decode".to_owned()]);
             let _ = queue.submit(batch_job(1, 0)).unwrap();
-            let (failed, background) = queue.next(background, progress(0, 0)).expect("the batch is taken");
+            let (failed, lent) = queue.next(background, progress(0, 0)).expect("the batch is taken");
             assert!(
-                background.is_none(),
+                lent.is_none(),
                 "a batch's turn holds no background capability"
             );
 
@@ -1058,10 +1058,10 @@ mod tests {
             let _ = queue.submit(map_job(1)).unwrap();
             let _ = queue.submit(control_job()).unwrap();
 
-            let (settle, background) = queue.next(background, progress(0, 1)).expect("the settlement is taken");
+            let (settle, lent) = queue.next(background, progress(0, 1)).expect("the settlement is taken");
             assert!(matches!(settle.job, Job::Settle { .. }));
             assert!(
-                background.is_some(),
+                lent.is_some(),
                 "a settlement holds the background capability"
             );
             assert_eq!(taken(&queue, progress(0, 1)), "M1");
@@ -1090,10 +1090,15 @@ mod tests {
 
             let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
             let q = Arc::clone(&queue);
-            let worker = std::thread::spawn(move || {
-                let next = q.next(background, Progress::default()).map(|(entry, _)| entry);
-                let _ = exited_tx.send(next.is_none());
-            });
+            let worker = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    let next = q.next(background, Progress::default()).map(|(entry, _)| entry);
+                    let _ = exited_tx.send(next.is_none());
+                },
+            )
+            .unwrap();
 
             // While only `begin_close` has run (`closed == false`), `next()` must not return `None`.
             assert!(exited_rx.try_recv().is_err());
