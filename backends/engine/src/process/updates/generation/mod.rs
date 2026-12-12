@@ -1443,7 +1443,7 @@ fn generation_sources(
     Ok(Some(Arc::new(
         crate::modules::sources(
             &stated.builtins,
-            stated.package.as_ref(),
+            stated.package.as_deref(),
             Some(serving.sources()),
         )
         .context("reading the kernel sources of the generation's packages")?,

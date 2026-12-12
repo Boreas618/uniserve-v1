@@ -5,6 +5,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hlse::progress::{Drafting, Rule};
@@ -388,12 +389,17 @@ pub struct GraphOptions {
     /// ([`EngineConfig::package`](crate::config::EngineConfig::package)): another source builds
     /// another module, which computes another forward and whose probes may attach to other kernels,
     /// so every graph is captured again.
+    ///
+    /// A generation's packages never change while it serves, and every request an engine handles
+    /// reads them (its handler and processor modules are named by them), so they are shared rather
+    /// than copied: a package states every kernel source of its closure by digest, thousands of
+    /// strings a copy per request would allocate and free again.
     #[serde(default)]
-    pub package: Option<Package>,
+    pub package: Option<Arc<Package>>,
     /// The built-in packages the model computes with
-    /// ([`EngineConfig::builtins`](crate::config::EngineConfig::builtins)).
+    /// ([`EngineConfig::builtins`](crate::config::EngineConfig::builtins)), shared as `package` is.
     #[serde(default)]
-    pub builtins: Package,
+    pub builtins: Arc<Package>,
 }
 
 impl GraphOptions {
@@ -472,7 +478,7 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             package_kernels: options
                 .package
                 .as_ref()
-                .map(Package::wire_kernels)
+                .map(|package| package.wire_kernels())
                 .unwrap_or_default(),
             builtins_kernels: options.builtins.wire_kernels(),
         }
@@ -509,16 +515,18 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             },
             synthetic_acceptance_length: wire.synthetic_acceptance_length,
             drafter: wire.drafter,
-            package: wire.package.map(|directory| Package {
-                directory,
-                digest: wire.package_digest,
-                kernels: Package::kernels_of(wire.package_kernels),
+            package: wire.package.map(|directory| {
+                Arc::new(Package {
+                    directory,
+                    digest: wire.package_digest,
+                    kernels: Package::kernels_of(wire.package_kernels),
+                })
             }),
-            builtins: Package {
+            builtins: Arc::new(Package {
                 directory: wire.builtins,
                 digest: wire.builtins_digest,
                 kernels: Package::kernels_of(wire.builtins_kernels),
-            },
+            }),
         })
     }
 }

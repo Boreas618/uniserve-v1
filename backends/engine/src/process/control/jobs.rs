@@ -110,6 +110,11 @@ pub(crate) trait Job: Send + 'static {
 /// Type-erased completion applied on the control thread (`EpochLoop::serve`).
 pub(crate) trait Finished: Send {
     fn apply(self: Box<Self>, proc: &mut EpochLoop);
+
+    /// The type of the job or callback the completion comes from, which names the function that
+    /// dispatched it: the kind the control thread's account states the completion under
+    /// (`account::Work::completion`).
+    fn kind(&self) -> &'static str;
 }
 
 /// Boxed completion sent from a worker lane back to the control thread.
@@ -121,6 +126,10 @@ impl<J: Job> Finished for FinishedJob<J> {
     fn apply(self: Box<Self>, proc: &mut EpochLoop) {
         J::finish(self.0, proc);
     }
+
+    fn kind(&self) -> &'static str {
+        std::any::type_name::<J>()
+    }
 }
 
 struct Callback<F>(F);
@@ -128,6 +137,10 @@ struct Callback<F>(F);
 impl<F: FnOnce(&mut EpochLoop) + Send + 'static> Finished for Callback<F> {
     fn apply(self: Box<Self>, proc: &mut EpochLoop) {
         (self.0)(proc);
+    }
+
+    fn kind(&self) -> &'static str {
+        std::any::type_name::<F>()
     }
 }
 

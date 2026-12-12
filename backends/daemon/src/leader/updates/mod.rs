@@ -129,7 +129,7 @@ fn modules_alone(
     let graphs = |config: &EngineConfig| {
         let mut options = config.graph_options();
         options.package = None;
-        options.builtins = proto::config::Package::default();
+        options.builtins = Default::default();
         options
     };
     changes

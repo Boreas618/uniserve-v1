@@ -210,7 +210,7 @@ mod widest_unit {
             &cuda_graph,
             drafts,
             &options.builtins,
-            options.package.as_ref(),
+            options.package.as_deref(),
         )
         .unwrap()
     }
@@ -232,7 +232,7 @@ mod widest_unit {
                 &serving,
                 drafts,
                 &options.builtins,
-                options.package.as_ref(),
+                options.package.as_deref(),
                 None,
             )
             .unwrap();
