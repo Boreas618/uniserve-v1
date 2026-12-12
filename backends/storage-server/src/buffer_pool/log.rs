@@ -168,8 +168,8 @@ fn act(
             return Ok(Some(pool.admit(*client, open).map(|_| ())));
         }
         Input::Close(client, budget) => {
-            // The lends transferred to the session end with it, as `Sessions::close` ends them.
-            pool.end_transfers_to(*client);
+            // The machine's close ends the lends transferred to the session first, as
+            // `Sessions::close` ends them.
             Machine::take(
                 pool,
                 PoolInput::Close {
