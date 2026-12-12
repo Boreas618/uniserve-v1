@@ -351,7 +351,7 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 21 through 23.
+/// The versions of the buffer-pool runtime interface this build speaks: 21 through 24.
 /// 21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
 /// streaming block-by-block follow transfers. 22 adds the swap of a lent owner's blocks to host
 /// memory (`Request::SwapOut`, record 29). 23 adds a host store that names the reservation it
@@ -359,17 +359,23 @@ impl Versions {
 /// the scheduler forgot (`Request::EvictHost`, record 31) and a swap that names the reservation
 /// of each class it stores (`Request::SwapOut::reservations`, record 32). A session of an older
 /// version sends none of a newer version's records, and its records read alike in every version.
+/// 24 adds a session's admission (`Request::Admission`, record 33, [`ADMISSION`]): an engine
+/// closes it when it drains, before it lends any owner; a session of an earlier version never
+/// closes it, so it bounds the growth of a newer session sharing its regions until it closes.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 23,
+        VERSIONS.spec_newest() == 24,
 {
     Versions {
         oldest: 21,
-        newest: 23,
+        newest: 24,
     }
 }
+
+/// The version of the buffer-pool runtime interface that adds `Request::Admission`.
+pub const ADMISSION: u32 = 24;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1126,6 +1132,15 @@ pub enum Request {
     SwapOut {
         owner: OwnerId,
         reservations: Vec<(u8, u64)>,
+    },
+    /// Whether the session attaches owners from now on (`Completion::Done`). An engine closes
+    /// its admission when its drain begins, before it lends any owner, and opens it again when it
+    /// admits again (a rollback's `Resume`). While its admission is closed, its `Attach` is
+    /// refused with `Cause::Request`, and once it also holds no owner it has not lent it runs no
+    /// step, so it no longer bounds how far a newer session that shares its regions grows them
+    /// (`Completion::Resized`, `Output::RegionCapLifted`).
+    Admission {
+        open: bool,
     },
 }
 

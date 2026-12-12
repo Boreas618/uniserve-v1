@@ -1927,7 +1927,8 @@ impl Pair {
             | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
-            | runtime::Request::Lease { .. } => Some(wire::max_status_payload()),
+            | runtime::Request::Lease { .. }
+            | runtime::Request::Admission { .. } => Some(wire::max_status_payload()),
             runtime::Request::Finish { .. } => Some(wire::max_finish_payload()),
             runtime::Request::Attach { .. } => Some(wire::max_attached_payload()),
             runtime::Request::SetTarget { .. } => Some(wire::max_resized_payload()),

@@ -857,7 +857,8 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
         | Request::Lease { .. }
         | Request::Owners
         | Request::Take { .. }
-        | Request::SwapOut { .. } => lhs == rhs,
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => lhs == rhs,
     }
 }
 

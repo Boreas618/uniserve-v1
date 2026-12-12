@@ -8,9 +8,9 @@
 use crate::{Error, Result};
 
 pub use hlse_core::storage::{
-    Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups, HostAttachment,
-    Lender, Location, Medium, Open, Opened, OwnerId, Page, Region, Registers, Request, RequestId,
-    Segments, Stamps, TransportCode, VERSIONS, Versions, WireError, number,
+    ADMISSION, Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups,
+    HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, Region, Registers,
+    Request, RequestId, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError, number,
 };
 
 impl From<WireError> for Error {
@@ -306,6 +306,8 @@ mod tests {
             },
             Request::Instance,
             Request::Owners,
+            Request::Admission { open: false },
+            Request::Admission { open: true },
             Request::Take {
                 owner: OwnerId(1),
                 session: 3,

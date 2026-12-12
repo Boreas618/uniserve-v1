@@ -3052,12 +3052,103 @@ fn a_move_carried_across_lease_sends_freed_to_open_mover_before_lessee() {
     fixture2.checked();
 }
 
+/// A predecessor that drains holding no owner (it ran no request, or its requests ended before
+/// its drain, or a drain that recomputes ended them) runs no step once its admission is closed:
+/// the successor's cap lifts at once (`Output::RegionCapLifted`) and its region grows to its own
+/// units without waiting for the predecessor to close (`DrainedLenderUnblocksSuccessor`). While
+/// its admission is open, the same idle predecessor caps the successor, as it may attach an owner
+/// whose steps the successor's allocator would place past its mapped units.
+#[test]
+fn an_idle_predecessor_uncaps_its_successor_once_its_admission_is_closed() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut layout1 = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout1.regions[0].units = 0;
+    layout1.regions[0].limit = 8;
+    layout1.regions[1].units = 4;
+    layout1.regions[1].limit = 5;
+    pool.admit(1, &layout1).unwrap();
+    let units_reg = pool.region_number("units").unwrap();
+    let seg1_0 = Segment {
+        epoch: 1,
+        ordinal: 0,
+    };
+    let seg2_1 = Segment {
+        epoch: 2,
+        ordinal: 1,
+    };
+    pool.grant_segments(units_reg, 0, &[(seg1_0, 4)], Some(1))
+        .unwrap();
+
+    let mut layout2 = layout1.clone();
+    layout2.epoch = 2;
+    pool.admit(2, &layout2).unwrap();
+    pool.grant_segments(units_reg, 4, &[(seg2_1, 4)], Some(2))
+        .unwrap();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 holds no owner, but its admission is open: it caps epoch 2 at its 4 mapped units.
+    let (q1, q2) = ((1, 0), (2, 0));
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(units_reg),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(1), Completion::Done))
+    );
+    while pool.next_asked().is_some() {}
+    let resize = |pool: &mut BufferPool, id| {
+        pool.take(
+            q2,
+            RequestId(id),
+            Request::SetTarget {
+                arena: u32::from(units_reg),
+                bytes: 8 * PAGE,
+            },
+        );
+        pool.next_completion()
+    };
+    assert_eq!(
+        resize(&mut pool, 2),
+        Some((q2, RequestId(2), Completion::Resized { bytes: 4 * PAGE }))
+    );
+
+    // Epoch 1 drains: closing its admission makes it passive at once.
+    pool.take(q1, RequestId(1), Request::Admission { open: false });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(1), Completion::Done))
+    );
+    let lifted = std::iter::from_fn(|| pool.next_asked()).any(|out| {
+        out == Output::RegionCapLifted {
+            client: 2,
+            region: units_reg,
+            cap_units: None,
+        }
+    });
+    assert!(
+        lifted,
+        "closing an idle predecessor's admission lifts its successor's cap"
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), None);
+    assert_eq!(
+        resize(&mut pool, 3),
+        Some((q2, RequestId(3), Completion::Resized { bytes: 8 * PAGE }))
+    );
+    pool.check().unwrap();
+}
+
 /// Authoritative session-mapped cap (`ActiveWriterCapExact` + `NoAllocPastPeerMapped` +
 /// `DrainedLenderUnblocksSuccessor`):
 /// - An active-writer peer caps a segmented device region's `Resize` growth to its mapped units.
-/// - Once an older predecessor (`epoch 1 < epoch 2`) finishes lending all live owners, it becomes
-///   a passive read-only lender, `Output::RegionCapLifted` fires immediately, and epoch 2 grows
-///   uncapped without waiting for epoch 1 to close.
+/// - An older predecessor (`epoch 1 < epoch 2`) whose admission is closed caps epoch 2 while it
+///   holds an owner it has not lent; once it lends its last one it runs no step,
+///   `Output::RegionCapLifted` fires immediately, and epoch 2 grows uncapped without waiting for
+///   epoch 1 to close.
 /// - Epoch 1 cannot `Pin` a block placed past its mapped virtual range.
 /// - In the rollback/canary direction (`epoch 1 <= epoch 2`), epoch 2 remains an active writer
 ///   even after lending.
@@ -3150,11 +3241,20 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         Some((q2, RequestId(2), Completion::Resized { bytes: 4 * PAGE }))
     );
 
-    // Epoch 1 lends its only live owner -> transitions to passive read-only lender ->
+    // Epoch 1 drains: it closes its admission before it lends anything. Its owner is not lent
+    // yet, so it may still step and epoch 2 stays capped.
+    pool.take(q1, RequestId(2), Request::Admission { open: false });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Done))
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    // Epoch 1 lends its only live owner -> it runs no step any more ->
     // `Output::RegionCapLifted { client: 2, region: units_reg, cap_units: None }` fires immediately!
     pool.take(
         q1,
-        RequestId(2),
+        RequestId(3),
         Request::Lend {
             owner: OwnerId(1),
             lease: 100,
@@ -3163,7 +3263,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     );
     assert_eq!(
         pool.next_completion(),
-        Some((q1, RequestId(2), Completion::Done))
+        Some((q1, RequestId(3), Completion::Done))
     );
     let mut saw_lift = false;
     while let Some(out) = pool.next_asked() {
@@ -3242,9 +3342,36 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         Some((q2, RequestId(6), Completion::Committed))
     );
 
+    // While its admission is closed, epoch 1 attaches no owner.
     pool.take(
         q1,
-        RequestId(3),
+        RequestId(4),
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            RequestId(4),
+            Completion::Refused {
+                cause: Cause::Request
+            }
+        ))
+    );
+
+    // Epoch 1 admits again, as a rollback's promotion resumes it: it attaches an owner, which
+    // pins no block past its mapped range.
+    pool.take(q1, RequestId(5), Request::Admission { open: true });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(5), Completion::Done))
+    );
+    pool.take(
+        q1,
+        RequestId(6),
         Request::Attach {
             owner: OwnerId(3),
             group: GroupId(0),
@@ -3252,11 +3379,11 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     );
     assert!(matches!(
         pool.next_completion(),
-        Some((q, RequestId(3), Completion::Attached { .. })) if q == q1
+        Some((q, RequestId(6), Completion::Attached { .. })) if q == q1
     ));
     pool.take(
         q1,
-        RequestId(4),
+        RequestId(7),
         Request::Pin {
             owner: OwnerId(3),
             class: KV,
@@ -3268,7 +3395,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         pool.next_completion(),
         Some((
             q1,
-            RequestId(4),
+            RequestId(7),
             Completion::Pinned {
                 blocks: Vec::new(),
                 host: 0,
@@ -6602,8 +6729,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 26),
-        "snapshot formats must be v21 through v26 (the pool's own block numbers and free block list)"
+        crate::storage::Versions::new(21, 27),
+        "snapshot formats must be v21 through v27 (closed admissions)"
     );
 
     let mut layout = paged_layout(vec![stated(

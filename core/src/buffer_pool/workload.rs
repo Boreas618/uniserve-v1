@@ -1975,6 +1975,7 @@ impl BufferPool {
             Request::Reply { .. } | Request::Moved { .. } => Err(Cause::Request),
             Request::Instance => self.instance(queue),
             Request::Lease { arena } => self.lease(queue, arena),
+            Request::Admission { open } => self.admission(queue, open),
             Request::Owners => Ok(Some(self.owners_of(queue.0))),
             Request::Take {
                 owner,

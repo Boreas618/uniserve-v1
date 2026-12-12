@@ -191,6 +191,9 @@ impl InProcessPool {
                 layout.schedulers.len()
             ));
         }
+        // The version of the buffer pool's interface the session speaks, agreed as the Storage
+        // Server agrees it and stated in the response.
+        let version = layout.agree(runtime::VERSIONS)?;
         let client = self.next_client;
         let regions = self.pool.admit(client, layout)?;
         self.next_client += 1;
@@ -220,7 +223,7 @@ impl InProcessPool {
                 limits,
                 registers,
                 session: client,
-                version: None,
+                version: Some(version),
                 // A Storage Server's default `storage_config.handoff_transports`.
                 transports: ServerSettings::default()
                     .handoff_transports

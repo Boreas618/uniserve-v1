@@ -7,7 +7,7 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use hlse_core::serving::Input;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
-use storage::runtime::OwnerId;
+use storage::runtime::{self, OwnerId};
 
 use super::Scheduler;
 use super::types::{self, Error, Output};
@@ -113,6 +113,12 @@ pub(super) struct LifecycleState {
     pub(super) boundary: Vec<Sender<()>>,
     /// The drain under way, from its `Drain` to its reply.
     pub(super) draining: Option<Drain>,
+    /// Whether the version of the buffer pool's interface the session agreed on states a
+    /// session's admission (`storage::runtime::ADMISSION`): only then does a drain close it.
+    pub(super) states_admission: bool,
+    /// Whether this scheduler closed its session's admission (`Request::Admission`): from its
+    /// drain until the `Resume` that opens it again.
+    pub(super) admission_closed: bool,
 }
 
 impl Scheduler {
@@ -167,6 +173,14 @@ impl Scheduler {
         }
         self.lifecycle.paused = false;
         self.lifecycle.halt = Halt::None;
+        // The session attaches owners again: the pool takes the requests of one lane in order, so
+        // it opens the admission before any `Attach` this resume submits. A promotion took the
+        // leases of the arenas before its `Resume`, so the steps it runs are placed by its own
+        // allocator, within the units its ranks map.
+        if self.lifecycle.admission_closed {
+            self.pair.submit(runtime::Request::Admission { open: true });
+            self.lifecycle.admission_closed = false;
+        }
         if let Some(drain) = self.lifecycle.draining.take() {
             for lend in drain.deferred_lends {
                 self.take(lend.refused());
@@ -217,6 +231,19 @@ impl Scheduler {
             reply,
         ));
         self.expand_set_draining(true);
+        // The session closes its admission before the drain lends any owner: the pool learns it
+        // attaches no owner from now on, so once every owner it holds is lent it runs no step and
+        // no longer bounds how far a newer session grows the regions they share. The request is
+        // posted at once, so the pool knows it before the drain replies.
+        if self.lifecycle.states_admission && !self.lifecycle.admission_closed {
+            self.pair
+                .submit(runtime::Request::Admission { open: false });
+            self.lifecycle.admission_closed = true;
+            if let Err(error) = self.pair.post() {
+                self.fail(error);
+                return;
+            }
+        }
         self.end_waiting(cause);
         self.end_bounds(None);
         self.abort_precopy();

@@ -719,9 +719,10 @@ impl BufferPool {
         sat_sub_u32(max_end, reserved)
     }
 
-    /// Whether session `client` holds at least one standing lend in `self.handoffs.lends`.
-    pub open(crate) spec fn session_has_lend_spec(&self, client: ClientId) -> bool {
-        exists|o: OwnerId| #[trigger] self.handoffs.lends.dom_spec().contains((client, o))
+    /// Whether session `client` closed its admission (`Request::Admission`): it attaches no owner
+    /// until it opens it again.
+    pub open(crate) spec fn admission_closed_spec(&self, client: ClientId) -> bool {
+        self.topology.admission_closed@.contains(client)
     }
 
     /// Whether session `client` holds at least one live owner in `self.workload.owners` that is not lent.
@@ -731,20 +732,28 @@ impl BufferPool {
             && !self.handoffs.lends.dom_spec().contains((client, o))
     }
 
-    /// Whether open peer session `peer` is an active writer relative to `caller`:
-    /// an older predecessor (`epoch(peer) < epoch(caller)`) that has started lending
-    /// (`session_has_lend_spec`) and has zero remaining unlent owners
-    /// (`!session_has_unlent_owner_spec`) is a passive read-only lender and does not cap `caller`;
-    /// every other open peer (same epoch, canary, rollback, or still-writing predecessor) is an
-    /// active writer (`ActiveWriterCapExact`).
+    /// Whether session `peer` runs no step: its admission is closed (`admission_closed_spec`), so
+    /// it attaches no owner, and every owner it holds is lent (`!session_has_unlent_owner_spec`),
+    /// so none of its owners grows. A session's steps are placed by the lessee's allocator, which
+    /// knows only the lessee's mapped units, so a session that may still step must not see the
+    /// region grow past its own mapped units.
+    pub open(crate) spec fn session_passive_spec(&self, peer: ClientId) -> bool {
+        &&& self.admission_closed_spec(peer)
+        &&& !self.session_has_unlent_owner_spec(peer)
+    }
+
+    /// Whether open peer session `peer` is an active writer relative to `caller`: an older
+    /// predecessor (`epoch(peer) < epoch(caller)`) that runs no step (`session_passive_spec`)
+    /// does not cap `caller`; every other open peer (same epoch, a newer epoch, or a predecessor
+    /// that may still step: one whose admission is open, or that holds an owner it has not lent)
+    /// is an active writer (`ActiveWriterCapExact`).
     pub open(crate) spec fn peer_active_writer_spec(&self, caller: ClientId, peer: ClientId) -> bool {
         &&& peer != caller
         &&& self.topology.sessions.dom_spec().contains(caller)
         &&& self.topology.sessions.dom_spec().contains(peer)
         &&& !(
             self.topology.sessions.map_view()[peer] < self.topology.sessions.map_view()[caller]
-            && self.session_has_lend_spec(peer)
-            && !self.session_has_unlent_owner_spec(peer)
+            && self.session_passive_spec(peer)
         )
     }
 
@@ -785,41 +794,14 @@ impl BufferPool {
         }
     }
 
-    /// Whether session `client` holds at least one standing lend.
-    pub(crate) fn session_has_lend(&self, client: ClientId) -> (res: bool)
+    /// Whether session `client` runs no step ([`Self::session_passive_spec`]).
+    pub(crate) fn session_passive(&self, client: ClientId) -> (res: bool)
         requires
             self.inv(),
         ensures
-            res == self.session_has_lend_spec(client),
+            res == self.session_passive_spec(client),
     {
-        let mut i: usize = 0;
-        while i < self.handoffs.lends.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.handoffs.lends.keys_spec().len(),
-                forall|j: int| 0 <= j < i ==> (#[trigger] self.handoffs.lends.keys_spec()[j]).0 != client,
-            decreases self.handoffs.lends.keys_spec().len() - i,
-        {
-            let key = *self.handoffs.lends.key_at(i);
-            if key.0 == client {
-                proof {
-                    assert(self.handoffs.lends.dom_spec().contains((client, key.1)));
-                }
-                return true;
-            }
-            i = i + 1;
-        }
-        proof {
-            assert forall|o: OwnerId| !#[trigger] self.handoffs.lends.dom_spec().contains((client, o)) by {
-                if self.handoffs.lends.dom_spec().contains((client, o)) {
-                    let j = choose|j: int|
-                        0 <= j < self.handoffs.lends.keys_spec().len()
-                            && self.handoffs.lends.keys_spec()[j] == (client, o);
-                    assert(self.handoffs.lends.keys_spec()[j].0 == client);
-                }
-            };
-        }
-        false
+        self.topology.admission_closed_contains(client) && !self.session_has_unlent_owner(client)
     }
 
     /// Whether session `client` holds at least one live owner that is not lent.
@@ -886,10 +868,7 @@ impl BufferPool {
         }
         let caller_epoch = *self.topology.sessions.val_at(caller_idx);
         let peer_epoch = *self.topology.sessions.val_at(peer_idx);
-        if peer_epoch < caller_epoch
-            && self.session_has_lend(peer)
-            && !self.session_has_unlent_owner(peer)
-        {
+        if peer_epoch < caller_epoch && self.session_passive(peer) {
             return false;
         }
         true
@@ -1497,8 +1476,7 @@ impl BufferPool {
                                     let peer_epoch = *self.topology.sessions.val_at(sidx);
                                     let active = peer_epoch != caller_epoch
                                         && !(peer_epoch < caller_epoch
-                                            && self.session_has_lend(peer)
-                                            && !self.session_has_unlent_owner(peer));
+                                            && self.session_passive(peer));
                                     if active {
                                         let eff = if raw_units < table_mapped {
                                             raw_units
@@ -6172,6 +6150,7 @@ impl BufferPool {
         self.clear_imported_for_client(client);
         self.sessions_remove(client);
         self.mapped_remove_client(client);
+        self.topology.open_admission(client);
         self.notify_cap_lifted(&caps_before);
         if sync_evict {
             self.evict_dual_mutable_for_client(client);
