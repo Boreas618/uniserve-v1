@@ -19,7 +19,7 @@ use super::exclusive::untaken_device_bytes;
 use super::transport::{decode_tensors, unexpected_response};
 use super::{StorageClient, byte_tensor, quota_limit, segment_name, storage_error, storage_of};
 use crate::error::{Error, Result};
-use crate::storage::allocation::Storage;
+use crate::storage::allocation::{Storage, await_returned};
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::exclusive::{ExclusiveConfig, SegmentPart, SegmentedConfig};
 
@@ -1005,28 +1005,52 @@ impl<'a> SegmentAllocationTxn<'a> {
     fn rollback(mut self, cause: Error) -> Error {
         self.committed = true;
         let mut combined: Option<Error> = None;
+        self.undo(|indices, undo| {
+            let err = crate::error::rollback_error(
+                cause.is_partial_unmap() || undo.is_partial_unmap(),
+                format!(
+                    "creating a cache plane's segments failed ({cause}), and unmapping the {indices} \
+                     part(s) it created failed too ({undo})",
+                ),
+            );
+            crate::error::merge_error(&mut combined, err);
+        });
+        combined.unwrap_or(cause)
+    }
+
+    /// Unmaps every segment the transaction mapped, then frees every storage ID it allocated
+    /// (`put_raw(storages, [])`). `unmap_failed` receives the part count and error of each
+    /// plane whose unmap failed.
+    ///
+    /// The storage IDs are freed only once this process's handles of the unmapped segments are
+    /// back at the driver, because the Storage Server grants the freed bytes to waiting requests
+    /// at once. When a handle's release fails the IDs are freed all the same, because the
+    /// unpublished storages have no other owner that could free them later; the failure is
+    /// logged.
+    fn undo(&mut self, mut unmap_failed: impl FnMut(usize, Error)) {
+        let mut returned = Vec::with_capacity(self.mapped_by_plane.len());
         for (plane_idx, undo_indices) in self.mapped_by_plane.iter_mut().enumerate() {
             if undo_indices.is_empty() {
                 continue;
             }
             let indices = std::mem::take(undo_indices);
-            if let Err(undo) = self.planes[plane_idx].1.release_segments(&indices) {
-                let err = crate::error::rollback_error(
-                    cause.is_partial_unmap() || undo.is_partial_unmap(),
-                    format!(
-                        "creating a cache plane's segments failed ({cause}), and unmapping the {} \
-                         part(s) it created failed too ({undo})",
-                        indices.len()
-                    ),
-                );
-                crate::error::merge_error(&mut combined, err);
+            match self.planes[plane_idx].1.release_segments(&indices) {
+                Ok(completion) => returned.push(completion),
+                Err(undo) => unmap_failed(indices.len(), undo),
             }
         }
+
+        if let Err(error) = await_returned(returned) {
+            tracing::warn!(
+                %error,
+                "the handles of a cache plane's unpublished segments were not released"
+            );
+        }
+
         let unput = std::mem::take(&mut self.storages);
         if !unput.is_empty() {
             let _ = self.client.put_raw(unput, Vec::new());
         }
-        combined.unwrap_or(cause)
     }
 }
 
@@ -1035,17 +1059,7 @@ impl Drop for SegmentAllocationTxn<'_> {
         if self.committed {
             return;
         }
-        for (plane_idx, undo_indices) in self.mapped_by_plane.iter_mut().enumerate() {
-            if undo_indices.is_empty() {
-                continue;
-            }
-            let indices = std::mem::take(undo_indices);
-            let _ = self.planes[plane_idx].1.release_segments(&indices);
-        }
-        let unput = std::mem::take(&mut self.storages);
-        if !unput.is_empty() {
-            let _ = self.client.put_raw(unput, Vec::new());
-        }
+        self.undo(|_, _| {});
     }
 }
 

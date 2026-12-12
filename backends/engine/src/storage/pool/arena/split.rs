@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
+use platform::reclaim::Completion;
 use platform::{DeviceId, Event, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use service::lock;
@@ -18,7 +19,7 @@ use super::dual::DualShell;
 use super::extent::Extent;
 use super::{ARENA, ArenaProtection, SPARES, Segments};
 use crate::error::{Error, Result};
-use crate::storage::allocation::Storage;
+use crate::storage::allocation::{Storage, await_returned};
 use crate::storage::exclusive::{
     CachePlaneRun, CacheSegment, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
@@ -268,6 +269,7 @@ fn execute_single_release(
     owner: &dyn ExclusiveStorage,
     began: std::time::Instant,
 ) -> Result<()> {
+    let mut parked_returned = Completion::done();
     let (parked_count, parked_back) = match &op.mode {
         ReleaseMode::Single => (0usize, 0usize),
         ReleaseMode::Dual {
@@ -276,7 +278,8 @@ fn execute_single_release(
         } => {
             // Step 1 (matching `DualPool::detach`): release subregion-owned parked handles first.
             if !release_parked_indices.is_empty() {
-                op.target
+                (_, parked_returned) = op
+                    .target
                     .storage
                     .release_parked_indices(release_parked_indices)?;
             }
@@ -292,6 +295,10 @@ fn execute_single_release(
             (release_parked_indices.len(), parked_back)
         }
     };
+    // The parked handles are back at the driver before their keys leave the Storage Server in
+    // Step 3 and before the caller reports this give-back.
+    await_returned([parked_returned])?;
+
     // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
     // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
     if !op.mapped_segments.is_empty() || !op.parked_key_parts.is_empty() {
@@ -412,7 +419,11 @@ impl SplitRestore {
                 let mut undo_errors = Vec::new();
                 let mut fatal = error.is_partial_unmap();
                 if parked > 0
-                    && let Err(undo) = self.target.storage.release_parked(parked, park_front)
+                    && let Err(undo) = self
+                        .target
+                        .storage
+                        .release_parked(parked, park_front)
+                        .and_then(|(_, returned)| await_returned([returned]))
                 {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_parked({parked}): {undo}"));
@@ -492,9 +503,13 @@ impl SplitRestore {
     pub(crate) fn rollback(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let config = self.target.segmented_config();
         if let Some(park_front) = self.parked() {
-            self.target
+            // The handles created for the restore are back at the driver before their keys
+            // leave the Storage Server below.
+            let (_, returned) = self
+                .target
                 .storage
                 .release_parked(self.indices.len(), park_front)?;
+            await_returned([returned])?;
         }
         owner.release_segments(&config, &self.target.storage, &self.indices)
     }
@@ -767,27 +782,37 @@ impl StepGrowHandle {
             }
             self.state.mapped.store(0, Ordering::SeqCst);
 
+            let mut returned = Completion::done();
             if let Some(storage) = &self.storage {
                 let indices: Vec<usize> = chunks_to_release
                     .iter()
                     .map(|&i| self.part_start + i)
                     .collect();
-                if let Err(error) = storage.release_segments(&indices) {
-                    // Expose only the contiguous leading mapped prefix to `Extent::step_end` so
-                    // kernels can never fault on an unmapped lower chunk; any non-prefix residual
-                    // chunk past a hole is picked up cleanly by a retry `release_all` or reused
-                    // and zeroed by `map_to`.
-                    let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
-                        storage.segment_mapped(self.part_start + i).unwrap_or(false)
-                    });
-                    let surviving_bytes: u64 =
-                        self.chunk_lengths[..surviving].iter().copied().sum();
-                    self.state.mapped.store(surviving, Ordering::Release);
-                    self.extent
-                        .set_step_end(self.step_va_start + surviving_bytes);
-                    return Err(error);
+                match storage.release_segments(&indices) {
+                    Ok(completion) => returned = completion,
+                    Err(error) => {
+                        // Expose only the contiguous leading mapped prefix to `Extent::step_end`
+                        // so kernels can never fault on an unmapped lower chunk; any non-prefix
+                        // residual chunk past a hole is picked up cleanly by a retry
+                        // `release_all` or reused and zeroed by `map_to`.
+                        let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
+                            storage.segment_mapped(self.part_start + i).unwrap_or(false)
+                        });
+                        let surviving_bytes: u64 =
+                            self.chunk_lengths[..surviving].iter().copied().sum();
+                        self.state.mapped.store(surviving, Ordering::Release);
+                        self.extent
+                            .set_step_end(self.step_va_start + surviving_bytes);
+                        return Err(error);
+                    }
                 }
             }
+
+            // The caller reports these bytes as released (a shrink another epoch grows into):
+            // the driver has the chunks back and the ledger has lowered their reservations
+            // before this returns. The wait runs outside `state.gate`.
+            drop(guard);
+            await_returned([returned])?;
 
             let released_chunks = chunks_to_release.len();
             tracing::info!(
