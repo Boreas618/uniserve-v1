@@ -129,7 +129,10 @@ mod tests;
 mod transfer_spec;
 mod types;
 
-pub use credit::Credit;
+pub use credit::{
+    Credit, CreditBook, CreditImage, CreditInput, CreditOutput, DeploymentEpochs, EpochDelta,
+    GivenUp, Handover, HandoverEndReason,
+};
 #[cfg(verus_keep_ghost)]
 pub use image::image_state;
 #[cfg(verus_keep_ghost)]
