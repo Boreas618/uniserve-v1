@@ -277,7 +277,17 @@ use crate::runtime::{Open, Opened};
 /// In version 61 a head's connection takes the deployment's claim over from the connection that
 /// holds it ([`Request::TakeClaim`]), so that the daemon's claim speaks the newest version both
 /// images speak once either of them changed image.
-pub const VERSIONS: service::Versions = service::Versions::new(59, 61);
+/// In version 62 ([`TAIL_PAGES`]) a head's segment query may name the pages of a device arena's
+/// tail ([`Request::Segments`] with [`TailPages`]), which the server resolves to the cached blocks
+/// they hold ([`Response::Cached`]). A connection of version 62 is one a server that ignores the
+/// tail of a segment query does not speak, so such a server refuses to succeed one that serves it
+/// (`storage_server::server::succession`) instead of answering its reclaim with the whole segment
+/// table; no request of an older version is answered differently.
+pub const VERSIONS: service::Versions = service::Versions::new(59, TAIL_PAGES);
+
+/// The protocol version from which a head's segment query resolves the cached blocks in the pages
+/// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
+pub const TAIL_PAGES: u32 = 62;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -1021,10 +1031,11 @@ pub enum Request {
     ExpirePending { deployment: String, epoch: u64 },
     /// From the connection that opened its engine's session, on the host (version 53): read the
     /// authoritative segment table currently held by the buffer pool for the memory space of
-    /// device region `region`. A head may instead resolve the pages it
-    /// needs to release, in which case it requires [`Response::Cached`].
-    /// A server unaware of the optional field returns [`Response::Segments`],
-    /// which cannot establish that the tail is safe to release.
+    /// device region `region`. From version 62 ([`TAIL_PAGES`]) a head may instead name the pages
+    /// of the tail it needs to release (`tail`), which the server answers with
+    /// [`Response::Cached`]. A server before version 62 ignores the field and answers
+    /// [`Response::Segments`], which cannot establish that the tail is safe to release; such a
+    /// server never serves a connection of version 62.
     Segments {
         region: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1340,14 +1351,17 @@ pub enum Response {
 
 impl Response {
     /// Reads the reply to a segment query carrying [`TailPages`].
-    /// A peer that ignored the optional query has not identified any
-    /// block, so the engine must refuse the reclaim before releasing pages.
+    /// A server that answers with its segment table ignored the tail, as only a server before
+    /// version [`TAIL_PAGES`] does: it has not identified any block, so the engine must refuse the
+    /// reclaim before releasing pages.
     pub fn into_cached_blocks(self) -> crate::Result<Vec<CachedBlock>> {
         match self {
             Self::Cached { blocks } => Ok(blocks),
-            Self::Segments { .. } => Err(crate::Error::Protocol(
-                "the storage server cannot resolve cached blocks in a segment tail".into(),
-            )),
+            Self::Segments { .. } => Err(crate::Error::Protocol(format!(
+                "the storage server answered a segment tail's pages with its segment table, as a \
+                 server before protocol version {TAIL_PAGES} does, so no cached block of the tail \
+                 is known"
+            ))),
             _ => Err(crate::Error::Protocol(
                 "expected a cache block listing".into(),
             )),

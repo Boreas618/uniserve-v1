@@ -539,6 +539,102 @@ pub(crate) fn serve_a_session(server: &Running) {
     );
 }
 
+/// A head that resolves the cached blocks of its arena's tail by page address is served in a
+/// protocol version that no server ignoring the tail speaks, so across a handover of the server
+/// its query is still answered with the blocks and never with the segment table: a successor of a
+/// build before [`TAIL_PAGES`] refuses to take the connection over (a successor refuses a version
+/// its window does not hold), and one that takes it over resolves the tail. Only the pages that
+/// hold a cached block no request holds are named in the answer, each block once.
+///
+/// [`TAIL_PAGES`]: ::storage::protocol::TAIL_PAGES
+#[test]
+fn a_head_resolves_its_arena_tail_in_a_version_a_server_ignoring_the_tail_does_not_speak() {
+    use ::storage::protocol::{CachedBlock, Request as Query, TAIL_PAGES, TailPages};
+
+    let mut server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut engine = engine_head(&server.socket, 0, claim);
+    assert!(
+        engine.version() >= TAIL_PAGES,
+        "a head agreed on version {}, which a server that ignores a segment tail speaks",
+        engine.version()
+    );
+    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+    let number = u32::from(opened.regions[UNITS].0);
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+    let prefill = &mut schedulers[0];
+
+    // Owner 1 places two pages of the prefill arena, commits the first under key 7 once batch 5
+    // completes, releases the second at once and detaches: the cache alone holds the first
+    // page's block, and the second page holds no block.
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: PREFILL,
+    };
+    assert_eq!(prefill.ask(attach), Completion::Attached { slot: 1 });
+    let page = |offset| Page {
+        arena: number,
+        offset,
+        bytes: PART,
+    };
+    let placed = vec![(KV, 0, vec![page(0)]), (KV, 1, vec![page(PART)])];
+    assert_eq!(prefill.grow(1, PREFILL, 1, 128), Some(placed));
+    let commit = prefill.submit(Request::Commit {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        key: key(7),
+        tokens: 64,
+        after: vec![(PREFILL, 5)],
+    });
+    prefill.complete_batches(0, 4);
+    prefill.answer();
+    let release = Request::Release {
+        owner: OwnerId(1),
+        class: KV,
+        at: 1,
+        count: 1,
+        after: Vec::new(),
+    };
+    assert_eq!(prefill.ask(release), Completion::Done);
+    prefill.complete_batches(0, 5);
+    assert_eq!(prefill.next(), (commit, Completion::Committed));
+    let detach = Request::Detach {
+        owner: OwnerId(1),
+        after: Vec::new(),
+    };
+    assert_eq!(prefill.ask(detach), Completion::Done);
+
+    // The tail from the first page on, last page first, as a scheduler names it: the decode group
+    // reads no block of the prefill arena, so the prefill group is the block's source.
+    let tail = Query::Segments {
+        region: arena("prefill", 0),
+        tail: Some(TailPages {
+            arena: number,
+            groups: vec![DECODE, PREFILL],
+            offsets: vec![PART, 0, 0],
+        }),
+    };
+    let cached = vec![CachedBlock {
+        group: PREFILL,
+        class: KV,
+        key: key(7),
+        hosted: false,
+    }];
+    let resolved = |engine: &mut Client| {
+        let (response, _) = engine.call(&tail, &[]).unwrap();
+        response.into_cached_blocks().unwrap()
+    };
+    assert_eq!(resolved(&mut engine), cached);
+
+    // The successor serves the head's connection in the version it agreed on and resolves its
+    // tail as its predecessor did.
+    server.hand_over(Some(stand_in_program()));
+    assert_eq!(resolved(&mut engine), cached);
+
+    engine.close_pool().unwrap();
+}
+
 /// Bytes a detached owner gave up return before the next step is placed though no batch completes
 /// after the detach: a group that one request's step fills, whose last batch completed, places
 /// the next request's step in the same bytes.
