@@ -939,6 +939,7 @@ impl Runner for ModelRunner {
     /// As [`ModelRunner::shape`].
     fn measure(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
@@ -952,7 +953,7 @@ impl Runner for ModelRunner {
         // `self.active.model` so `Worker::measure`'s `profile_run` never contends on serving
         // Wasm locks or mutates `Runtime::axes` concurrently with live batches.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, None, |inputs| {
+        let shape = self.shape(options, &isolated, (background, false), |inputs| {
             self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
@@ -965,6 +966,7 @@ impl Runner for ModelRunner {
 
     fn size(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
@@ -977,7 +979,7 @@ impl Runner for ModelRunner {
         // As `measure`, on an instance of its own, over graphs whose profile run asks each
         // native call's plan entry for its workspace and its device state.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, None, |inputs| {
+        let shape = self.shape(options, &isolated, (background, false), |inputs| {
             self.active
                 .graphs
                 .measuring_workspaces(Arc::clone(kernels), inputs)
@@ -1100,7 +1102,7 @@ impl Runner for ModelRunner {
                     return Ok(false);
                 };
                 let model = Arc::clone(model);
-                let shape = self.shape(options, &model, Some(background), |inputs| {
+                let shape = self.shape(options, &model, (background, true), |inputs| {
                     self.active.graphs.over(
                         background,
                         kernels,
@@ -1818,7 +1820,10 @@ impl ModelRunner {
         let mut profiled = self.remodeled(model, graphs)?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
-            true => profiled.active.slots.with_future(width, distributed)?,
+            true => profiled
+                .active
+                .slots
+                .with_future(background, width, distributed)?,
             false => profiled.active.slots.keeping(distributed),
         };
         let graphs = Forward::graphs(profiled.as_ref());
@@ -1846,6 +1851,7 @@ impl ModelRunner {
     /// calls keep (`Profiles::state`), without allocating GPU memory or launching kernels.
     pub(crate) fn size_shadow_workspaces(
         &self,
+        background: &platform::Background,
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
@@ -1858,7 +1864,10 @@ impl ModelRunner {
         let mut profiled = self.remodeled(model, graphs)?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
-            true => profiled.active.slots.with_future(width, distributed)?,
+            true => profiled
+                .active
+                .slots
+                .with_future(background, width, distributed)?,
             false => profiled.active.slots.keeping(distributed),
         };
         let graphs = Forward::graphs(profiled.as_ref());
@@ -1907,10 +1916,13 @@ impl ModelRunner {
         // A remodeled instance reads the slot state and writes none of it from the host; the
         // candidate starts its own probe slots, so it holds the means to. When the candidate
         // speculates over more drafts than the serving slots hold, widen its future/parents tables.
-        let slots = self.active.slots.with_rows(self.active.slots.rows())?;
+        let slots = self
+            .active
+            .slots
+            .with_rows(background, self.active.slots.rows())?;
         let distributed = model.keeps_distributions();
         runner.active.slots = match slots.holds_less(width, distributed) {
-            true => slots.with_future(width, distributed)?,
+            true => slots.with_future(background, width, distributed)?,
             false => slots.keeping(distributed),
         };
         runner.stream = self.stream.clone();

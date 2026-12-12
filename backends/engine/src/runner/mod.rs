@@ -545,11 +545,12 @@ pub trait Runner: Forward {
     /// Options the runner cannot serve in place. The default measures nothing.
     fn measure(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&model::Model>,
         kernels: &std::sync::Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let _ = (options, model, kernels);
+        let _ = (background, options, model, kernels);
         Ok(None)
     }
 
@@ -566,11 +567,12 @@ pub trait Runner: Forward {
     /// Options the runner cannot serve in place. The default sizes nothing.
     fn size(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&model::Model>,
         kernels: &std::sync::Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let _ = (options, model, kernels);
+        let _ = (background, options, model, kernels);
         Ok(None)
     }
 
