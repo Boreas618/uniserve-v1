@@ -47,8 +47,8 @@ pub(super) enum PeerReturn {
     /// Either not a dual-arena region (`None`), or all peer-borrowed handles have been parked
     /// (`peer_borrowed == 0`).
     Ready(Option<DualLayout>),
-    /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles past
-    /// the wait deadline; callers may defer into Pass 2 (where `kv_ro` compacts via
+    /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles, and
+    /// no release the peer's bound issued can return them; callers may defer into Pass 2 (where `kv_ro` compacts via
     /// `evacuate_tail`), but must NOT detach while `peer_borrowed > 0`.
     Held,
     /// Writable peer subregion (`kv_rw`) holds borrowed handles at or below its live
@@ -72,7 +72,6 @@ pub(super) enum PeerReturn {
 pub(super) fn return_peer_borrowed_segments(
     ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
-    deadline: Option<Instant>,
 ) -> Result<PeerReturn> {
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
@@ -96,14 +95,15 @@ pub(super) fn return_peer_borrowed_segments(
                      peer_scheduler: usize,
                      peer_region: u8,
                      target_units: u32,
-                     bound_deadline: Option<Instant>,
+                     _deadline: Option<Instant>,
                      _yields: bool| {
-        // A peer's return of its tail stores nothing on the host.
+        // A peer's return of its tail stores nothing on the host. Its bound is a reclaim bound,
+        // which has no deadline ([`ReleaseContext::ask_bound`]).
         ctx.ask_bound(
             peer_inbox,
             peer_scheduler,
             peer_region,
-            (target_units, bound_deadline),
+            target_units,
             Reservations::default(),
         )
     };
@@ -124,7 +124,7 @@ pub(super) fn return_peer_borrowed_segments(
         allow_partial_park: true,
         is_cancelled: &is_cancelled,
         wait: TailWait::Bound {
-            deadline,
+            deadline: None,
             yields: false,
             demote: false,
             ask_bound: &ask_bound,

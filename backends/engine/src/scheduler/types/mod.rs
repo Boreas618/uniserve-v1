@@ -315,7 +315,9 @@ pub enum BoundMode {
     /// the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
     /// store the bound issues to keep a block of the tail takes its units from them, both the
     /// yield's and, in a pass that does not yield, the store of a block that lost its last
-    /// holder while the bound waited.
+    /// holder while the bound waited. A reclaim bound is sent with no deadline: the scheduler
+    /// answers it once its region is within it, or as held as soon as no release it issued can
+    /// move the region further (`serving::bounds`).
     Reclaim {
         yields: Option<Arc<[Key]>>,
         reservations: Reservations,
@@ -446,7 +448,8 @@ impl fmt::Display for KeepFailure {
 pub enum Bounded {
     /// A `Resized` stated that the region holds no more than the bound: the units it holds.
     Reached(u32),
-    /// The deadline passed or reclaim needs an external release. The reply states the units held,
+    /// The deadline passed, or no release a reclaim bound issued can move its region further and
+    /// what remains needs a release from outside it. The reply states the units held,
     /// the units its pages reach, and how many running requests hold pages past the bound (the
     /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
     Held {

@@ -1217,6 +1217,51 @@ fn a_yielding_bound_without_a_host_tier_keeps_its_requests_and_is_unkept() {
     assert_eq!(harness.tokens(running).len(), 24);
 }
 
+/// Sends a reclaim `Bound` (`BoundMode::Reclaim`, which carries no deadline) of the region `kv-0`
+/// to `units` and returns the receiver of its reply.
+fn bound_reclaim(harness: &mut Harness, units: u32) -> Receiver<Bounded> {
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    harness.apply(Message::Bound(
+        kv,
+        units,
+        None,
+        BoundMode::Reclaim {
+            yields: None,
+            reservations: Reservations::default(),
+        },
+        reply,
+    ));
+    replied
+}
+
+/// A reclaim bound waits for no request to end by itself. Below the pages a running request
+/// owns, with no release of its own under way, it is answered as it begins: held, with the
+/// request that keeps the region past it, the region left at its quota and the request running
+/// on to its end. Once the request ended, a reclaim bound to the same units is reached as soon as
+/// the pool answers the shrink it asks.
+#[test]
+fn a_reclaim_bound_is_held_at_once_past_a_running_request_and_reached_once_it_ended() {
+    let (mut harness, running, units) = running_past(Deployment::tokens());
+
+    let replied = bound_reclaim(&mut harness, units);
+    match replied.try_recv() {
+        Ok(Bounded::Held { requests, .. }) => assert_eq!(requests, 1),
+        other => panic!("a reclaim bound nothing it issued can advance is held at once: {other:?}"),
+    }
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
+
+    let replied = bound_reclaim(&mut harness, units);
+    harness.run_until(5, |_| !replied.is_empty());
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A drain ends every bound: a bound still owed is responded to with the units its region holds.
 #[test]
 fn a_drain_responds_to_the_bounds_it_ends() {

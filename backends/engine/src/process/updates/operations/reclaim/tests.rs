@@ -3,6 +3,7 @@ use super::watch::{execute_local_copy_with, run_local_copy_pipeline};
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// A scheduler's answer to `Message::TailPages` when no page past the bound holds a published
 /// block (the pages are running requests' own, or none lie there).
@@ -401,7 +402,6 @@ fn clear_all_pending_aborts_in_flight_reclaim_and_cancels_queued() {
 #[test]
 fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     use super::ReclaimState;
     use crate::scheduler::{Bounded, Message};
@@ -411,8 +411,9 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
     let (tx, rx) = crossbeam_channel::unbounded();
 
-    // Simulate a scheduler that receives `Message::Bound` with a 30 s deadline and never replies
-    // until `Message::LiftBound` arrives (reproducing the `LiftBound`-before-`Bound` race).
+    // Simulate a scheduler that receives a reclaim `Message::Bound`, which carries no deadline,
+    // and never replies until `Message::LiftBound` arrives (reproducing the
+    // `LiftBound`-before-`Bound` race): the cancellation is the only event that ends the wait.
     let switch_host_cancel = Arc::clone(&switch_host);
     let watcher = std::thread::spawn(move || {
         let first = rx
@@ -420,33 +421,23 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
             .expect("expected Message::Bound");
         assert!(matches!(
             first,
-            Message::Bound(1, 200, _, BoundMode::Reclaim { yields: None, .. }, _)
+            Message::Bound(1, 200, None, BoundMode::Reclaim { yields: None, .. }, _)
         ));
         // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
         assert!(lock(&switch_host_cancel).clear_all_pending());
-        // `ask_bound` must promptly send `Message::LiftBound(Some(1))` instead of waiting 30 s.
+        // The cancellation alone ends the wait: `ask_bound` lifts the bound.
         let second = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("expected follow-up Message::LiftBound");
         assert!(matches!(second, Message::LiftBound(Some(1))));
     });
 
-    let started = Instant::now();
-    let outcome = super::ask_bound_with_state(
-        &tx,
-        (0, 1, 200, Some(Instant::now() + Duration::from_secs(30))),
-        &switch_host,
-        (gpu, start_lift_epoch),
-    )
-    .expect("ask_bound should return Cancelled without error");
+    let outcome =
+        super::ask_bound_with_state(&tx, (0, 1, 200), &switch_host, (gpu, start_lift_epoch))
+            .expect("ask_bound should return Cancelled without error");
     watcher.join().expect("watcher thread panicked");
 
     assert!(matches!(outcome, Some(Bounded::Ended(0))));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "ask_bound must abort promptly on cancellation, took {:?}",
-        started.elapsed()
-    );
 }
 
 #[test]
@@ -629,7 +620,7 @@ fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains
 /// End-to-end behavioral regression (Task 2): once retained `kv_ro` is drained to its minimum
 /// floor (`from = 1`, zero releasable segments) and writable `kv_rw` has active decode requests
 /// covering its entire tail (`NoStarveWriteArena` forbids bounding `kv_rw` below `running_reach`),
-/// `reclaim_gpu_with_deadline` MUST:
+/// `reclaim_gpu` MUST:
 /// 1. harvest any empty tail strictly above `running_reach` first (`freed_bytes > 0`, `exhausted = false`),
 /// 2. on the follow-up reclaim with zero empty tail left above `running_reach`, issue zero
 ///    `Message::Bound` to `kv_rw` and immediately report `ReportReclaimed { gpu, exhausted: true }`
@@ -639,7 +630,6 @@ fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains
 #[test]
 fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_releasable() {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
     use storage::runtime::{self, Class, Medium, Open, Region};
     use testkit::LONG;
@@ -740,14 +730,15 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     };
 
     // Helper that runs one reclaim pass against a mock peer + scheduler and returns
-    // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs, elapsed)`.
+    // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs)`. The mock
+    // scheduler answers every reclaim bound as the scheduler does when no release the bound
+    // issued can move its region: at once, held, with the running requests that keep it.
     let run_case = |rw_segs: u32,
                     ro_segs: u32,
                     rw_running_reach: u32,
                     rw_reach: u32,
                     ro_running_reach: u32,
-                    request_segs: u32,
-                    wait_budget: Duration| {
+                    request_segs: u32| {
         let server = StorageServer::start();
         let head = StorageClient::connect_head(
             &server.socket,
@@ -882,6 +873,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                         let _ = reply.send(no_tail_blocks(region));
                     }
                     Message::Bound(region, kept, deadline, _, reply) => {
+                        assert_eq!(deadline, None, "a reclaim bound carries no deadline");
                         if region == rw_num {
                             lock(&rw_bound_kepts_bg).push(kept);
                             // Empty/unpinned-tail bound strictly above `running_reach` succeeds
@@ -897,12 +889,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             }
                         } else {
                             ro_bounds_bg.fetch_add(1, Ordering::AcqRel);
-                            if let Some(wait) =
-                                deadline.map(|d| d.saturating_duration_since(Instant::now()))
-                                && !wait.is_zero()
-                            {
-                                let _ = rx.recv_timeout(wait);
-                            }
                             let _ = reply.send(crate::scheduler::Bounded::Held {
                                 units: ro_running_reach,
                                 reach: ro_running_reach,
@@ -916,18 +902,16 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         });
 
         let switch_host = Mutex::new(ReclaimState::default());
-        let started = Instant::now();
-        reclaim_gpu_with_deadline(
+        reclaim_gpu(
             std::slice::from_ref(&tx),
             &head,
             &binding,
             &switch_host,
+            &config,
             gpu,
             u64::from(request_segs * SEG_UNITS) * UNIT_BYTES,
-            Some(wait_budget),
         )
         .expect("reclaim succeeds");
-        let elapsed = started.elapsed();
 
         drop(tx);
         sched_thread.join().expect("scheduler thread joined");
@@ -942,24 +926,15 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             rw_kepts,
             ro_bounds.load(Ordering::Acquire),
             rw_owned.load(Ordering::Acquire),
-            elapsed,
         )
     };
 
     // Case 1: `kv_ro` already at `from = 1` (0 releasable segments), writable `kv_rw` has 4
     // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
-    // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and report
-    // `exhausted = true` without waiting: no bound to either half means no pace between bounds
-    // and no Pass 2 wait on `kv_ro`.
-    let (flags1, rw_k1, ro_b1, rw_rem1, _) = run_case(
-        4,
-        1,
-        4 * SEG_UNITS - 1,
-        4 * SEG_UNITS - 1,
-        0,
-        2,
-        Duration::from_millis(400),
-    );
+    // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
+    // report `exhausted = true` without any Pass 2 bound.
+    let (flags1, rw_k1, ro_b1, rw_rem1) =
+        run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2);
     assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
     assert!(
         rw_k1.is_empty(),
@@ -972,15 +947,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
     // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
     // reports `exhausted = false`.
-    let (flags2a, rw_k2a, ro_b2a, rw_rem2a, _) = run_case(
-        4,
-        1,
-        2 * SEG_UNITS - 2,
-        2 * SEG_UNITS - 2,
-        0,
-        2,
-        Duration::from_millis(400),
-    );
+    let (flags2a, rw_k2a, ro_b2a, rw_rem2a) =
+        run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2);
     assert_eq!(
         flags2a,
         vec![false],
@@ -1001,15 +969,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (landing right on segment 2's addressable start `kept = 31`), leaving segment 3 (addressable
     // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
     // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
-    let (flags2b, rw_k2b, ro_b2b, rw_rem2b, _) = run_case(
-        4,
-        1,
-        2 * SEG_UNITS - 1,
-        2 * SEG_UNITS - 1,
-        0,
-        2,
-        Duration::from_millis(400),
-    );
+    let (flags2b, rw_k2b, ro_b2b, rw_rem2b) =
+        run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2);
     assert_eq!(
         flags2b,
         vec![false],
@@ -1027,16 +988,16 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     );
 
     // Case 3: `kv_ro` STILL has 2 segments (`from = 2`, 1 releasable segment) pinned by running
-    // requests (`ro_running_reach = 31`). Pass 2 MUST run on `kv_ro` (never `kv_rw`) and report
-    // `exhausted = false` so Storage Server keeps waiting for Pass 2 compaction.
-    let (flags3, rw_k3, ro_b3, _, elapsed3) = run_case(
+    // requests (`ro_running_reach = 31`). Pass 2 MUST run on `kv_ro` (never `kv_rw`); its bound
+    // is answered held at once, so the pass reports `exhausted = false` with the running requests
+    // as the gap instead of waiting out a budget.
+    let (flags3, rw_k3, ro_b3, _) = run_case(
         4,
         2,
         4 * SEG_UNITS - 1,
         4 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         2,
-        Duration::from_millis(200),
     );
     assert_eq!(
         flags3,
@@ -1051,10 +1012,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         ro_b3 >= 1,
         "Pass 2 must issue Message::Bound on retained kv_ro"
     );
-    assert!(
-        elapsed3 >= Duration::from_millis(150),
-        "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
-    );
 
     // Case 4 (W3/W5/W8 DEP4 regression): retained `kv_ro` still has pinned segments (`ro_segs = 2`,
     // `ro_running_reach = 31` — zero unpinned tail left in `kv_ro`), while writable `kv_rw` holds
@@ -1062,14 +1019,13 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // leaving 8 empty segments above `running_reach`). Stage 1 MUST immediately harvest the
     // requested 2 idle `kv_rw` segments strictly above `running_reach` (`rw_rem == 8`,
     // `flags == [false]`) without starving `kv_rw` and without stalling 30s on pinned `kv_ro`.
-    let (flags4, rw_k4, ro_b4, rw_rem4, _) = run_case(
+    let (flags4, rw_k4, ro_b4, rw_rem4) = run_case(
         10,
         2,
         2 * SEG_UNITS - 2,
         2 * SEG_UNITS - 2,
         2 * SEG_UNITS - 1,
         2,
-        Duration::from_millis(400),
     );
     assert_eq!(
         flags4,
@@ -1097,14 +1053,13 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // `kept = 15 < 31` (`past_running > 0`), so Step 1b `unpinned_tail` must harvest `[3..6)`
     // with `unpinned_kept = 47 > 31` while preserving segment 2 as boundary headroom
     // (`NoStarveWriteArena`: `rw_rem == 3`, NOT `2`).
-    let (flags5, rw_k5, _ro_b5, rw_rem5, _) = run_case(
+    let (flags5, rw_k5, _ro_b5, rw_rem5) = run_case(
         6,
         2,
         2 * SEG_UNITS - 1,
         6 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         5,
-        Duration::from_millis(100),
     );
     assert_eq!(
         flags5,
@@ -1128,8 +1083,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
 /// and no cancel waiter leaks.
 #[test]
 fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_waiter() {
-    use std::time::Duration;
-
     use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
     use testkit::LONG;
     use testkit::serving::{DEPLOYMENT, StorageServer};
@@ -1366,15 +1319,15 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
     });
 
     let switch_host = Mutex::new(ReclaimState::default());
-    let result = reclaim_gpu_with_deadline(
+    let result = reclaim_gpu(
         &[tx0.clone(), tx1.clone()],
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         // Both regions are required. Each has one releasable segment above its floor.
         u64::from(2 * SEG_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(5)),
     );
     let err = result.expect_err("disconnected Stage-2 scheduler must error");
     assert!(
@@ -1443,7 +1396,7 @@ fn unshared_tail_start_and_tail_plan_bound_contiguous_unshared_suffix() {
 
 /// When `kv_rw` is at its 1-segment floor and `kv_ro` holds a shared prefix `[0..3]` followed by
 /// an unshared tail `[3..6]` with running requests pinned ONLY inside the shared prefix `[0..3]`,
-/// `reclaim_gpu_with_deadline` harvests the unshared `kv_ro` tail immediately without stalling on
+/// `reclaim_gpu` harvests the unshared `kv_ro` tail immediately without stalling on
 /// the shared prefix and reports `exhausted = false`.
 #[test]
 fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
@@ -1710,14 +1663,14 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
     let switch_host = Mutex::new(ReclaimState::default());
     // Request 10 segments (> all 3 unshared tail segments): must reclaim `[3..6)` without
     // stalling on the pinned shared prefix `[0..3)` or falsely reporting `exhausted = true`.
-    reclaim_gpu_with_deadline(
+    reclaim_gpu(
         std::slice::from_ref(&sched_tx),
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         10 * SEG_BYTES,
-        Some(Duration::from_secs(5)),
     )
     .unwrap();
 
