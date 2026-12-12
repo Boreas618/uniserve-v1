@@ -2963,7 +2963,8 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
     // pool's operations and keeps the plans and the commands done it is told.
     let peer_pool = Arc::new(Mutex::new(pool));
     let peer_pool_bg = Arc::clone(&peer_pool);
-    let stated: Arc<Mutex<Vec<(Vec<ReleaseStep>, Vec<RequestKey>)>>> = Arc::default();
+    type StatedPlan = (Vec<ReleaseStep>, Vec<RequestKey>);
+    let stated: Arc<Mutex<Vec<StatedPlan>>> = Arc::default();
     let stated_bg = Arc::clone(&stated);
     let done: Arc<Mutex<Vec<u64>>> = Arc::default();
     let done_bg = Arc::clone(&done);

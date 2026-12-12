@@ -393,11 +393,9 @@ pub struct ChunkHolders {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handed {
     /// The request's lend stands; its swap-out takes `units[class]` host units of each context
-    /// class, which the head adds to the switch's host region before it asks for the swap-out
-    /// (`Message::SwapOut`). `occupied[class]` are the units the private pages of earlier
-    /// swap-outs whose lends still stand take in the region, beside the blocks its host tier
-    /// counts.
-    Lent { units: Vec<u32>, occupied: Vec<u32> },
+    /// class, which the head reserves in the switch's host regions before it asks for the
+    /// swap-out (`Message::SwapOut`).
+    Lent { units: Vec<u32> },
     /// The request holds nothing in this epoch's device memory: its pages are on the host and
     /// its lend stands, or its import returned the lend.
     Done,

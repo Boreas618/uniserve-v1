@@ -78,6 +78,7 @@ impl<'a> HostReservations<'a> {
 
     /// Takes over the reservations of `renewed`: each replaces this one's reservation of its
     /// class, which ends with the others when this one is dropped.
+    #[cfg(test)]
     fn adopt(&mut self, mut renewed: HostReservations<'a>) {
         for entry in std::mem::take(&mut renewed.by_class) {
             match self.by_class.iter_mut().find(|held| held.0 == entry.0) {
@@ -562,8 +563,9 @@ pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
 /// ones are ([`reserve_switch_host`]); each replaces its class's in `reservations`, the replaced
 /// one ending with the others. Returns the host bytes lacking when the host cannot hold some
 /// class's units, having renewed nothing then.
+#[cfg(test)]
 pub(super) fn renew_switch_host<'a>(
-    ctx: &ReleaseContext<'a>,
+    ctx: &super::ReleaseContext<'a>,
     reservations: &mut HostReservations<'a>,
     needs: &[(u8, u32)],
 ) -> Result<std::result::Result<(), u64>> {

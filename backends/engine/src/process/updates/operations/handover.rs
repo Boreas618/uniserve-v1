@@ -72,6 +72,10 @@ use crate::storage::pool::info::DualLayout;
 /// a later one.
 const SWAP_OUT: u32 = 22;
 
+/// The buffer pool runtime interface version that adds `Request::SwapOut::reservations` (queue-pair
+/// record 32): a swap-out that names host reservations requires this version or a later one.
+const RESERVED_SWAP_OUT: u32 = 23;
+
 /// The engine's parts a hand over command reads.
 pub(crate) struct Parts<'a> {
     pub(crate) schedulers: &'a [Sender<Message>],
@@ -90,8 +94,6 @@ pub(crate) struct Plans {
     /// ranks, and a release of its tail bounds, withdraws and releases it on all of them, so two
     /// releases of one region from two GPUs' commands would end each other's bound.
     releasing: Arc<Mutex<()>>,
-    /// One swap-out at a time: each sizes the switch's host region by what it holds then.
-    swapping: Arc<Mutex<()>>,
     /// The requests handed over while the epoch leaves: none holds anything in a plan's objects
     /// any more, so no plan names them, including one stated while the hand over ended.
     handed: BTreeSet<RequestKey>,
@@ -1265,7 +1267,7 @@ fn demote_unheld(
         return Ok(());
     }
     let demand = ask_one(inbox, scheduler, |reply| {
-        Message::TailDemand(Arc::clone(&blocks), reply)
+        Message::TailDemand(Arc::clone(&blocks), false, reply)
     })?;
     let reservations = reserve_host(parts, gpu, &demand)?;
     let demoted = ask_one(inbox, scheduler, |reply| {
@@ -1360,22 +1362,37 @@ pub(crate) fn hand(
         inbox
             .send(Message::Hand(request, reply))
             .map_err(|_| stopped(scheduler))?;
-        // One swap-out at a time per epoch: each grows the switch's host region by exactly the
-        // units it takes beside what the region holds when it starts.
-        let swapping = Arc::clone(&lock(parts.plans).swapping);
-        let _swapping = lock(&swapping);
-        let (units, _occupied) = match receive(replies.clone())?.ok_or_else(|| stopped(scheduler))? {
+        let units = match receive(replies.clone())?.ok_or_else(|| stopped(scheduler))? {
             Handed::Absent => continue,
             Handed::Done => {
                 forget_handed(parts.plans, request);
                 return command_done(parts, gpu, command);
             }
             Handed::Failed(reason) => return Err(anyhow!(reason)),
-            Handed::Lent { units, occupied } => (units, occupied),
+            Handed::Lent { units } => units,
         };
-        let reservations = reserve_host(parts, gpu, &units)?;
+        let reservations = match reserve_host(parts, gpu, &units) {
+            Ok(reservations) => reservations,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                let _ = inbox.send(Message::SwapOut(request, Err(reason)));
+                return Err(error);
+            }
+        };
+        let swap_reservations = reservations.reservations();
+        if !swap_reservations.pairs().is_empty()
+            && agreed.is_none_or(|version| version < RESERVED_SWAP_OUT)
+        {
+            let reason = format!(
+                "the epoch's buffer pool session speaks version {agreed:?} of its interface, \
+                 which cannot pass host reservations to a swap-out (from version \
+                 {RESERVED_SWAP_OUT})"
+            );
+            let _ = inbox.send(Message::SwapOut(request, Err(reason.clone())));
+            bail!(reason);
+        }
         inbox
-            .send(Message::SwapOut(request, reservations.reservations()))
+            .send(Message::SwapOut(request, Ok(swap_reservations)))
             .map_err(|_| stopped(scheduler))?;
         let outcome = receive(replies)?.ok_or_else(|| stopped(scheduler))?;
         drop(reservations);
@@ -1462,17 +1479,29 @@ pub(crate) fn report_failed(parts: &Parts<'_>, gpu: [u8; 16], error: &anyhow::Er
     }
 }
 
-/// Answers `Event::LiftReclaim { gpu }` for the plans: the epoch is no longer leaving on `gpu`.
-/// Its plan is forgotten, and once no GPU has one, every fence is lifted and the terminals of the
-/// requests handed over are sent (`Message::Unfence`).
+/// Answers `Event::LiftReclaim { gpu }` for the plans: the Storage Server ended the release
+/// plan of `gpu`. Once no GPU has a standing plan, arena fences are lifted (`Message::Unfence`),
+/// while handed requests' terminals stay held until the switch itself ends ([`end_switch`]) or
+/// this epoch drains.
 pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) {
     let mut plans = lock(plans);
     plans.gpus.remove(&gpu);
     if plans.gpus.is_empty() {
-        plans.handed.clear();
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
+    }
+}
+
+/// Ends the switch for the plans of an epoch that keeps serving (after rollback or once no other
+/// epoch shares the GPU): clears every plan and handed record, lifts any remaining fence, and
+/// releases the held terminals of handed requests (`Message::ReleaseHanded`).
+pub(crate) fn end_switch(schedulers: &[Sender<Message>], plans: &Mutex<Plans>) {
+    let mut plans = lock(plans);
+    plans.gpus.clear();
+    plans.handed.clear();
+    for inbox in schedulers {
+        let _ = inbox.send(Message::ReleaseHanded);
     }
 }
 

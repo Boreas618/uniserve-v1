@@ -9877,23 +9877,279 @@ fn a_handed_request_lends_at_its_step_boundary_swaps_out_and_leaves_when_the_upd
         "the terminal waits for the end of the update"
     );
 
-    sched.apply(Message::SwapOut(key, Reservations::default()));
+    sched.apply(Message::SwapOut(
+        key,
+        Ok(Reservations::new(vec![(0, 77, 1)])),
+    ));
     sched.step();
     let swap = drain_requests(&mut pool)
         .into_iter()
         .find_map(|(number, request)| {
-            matches!(request, Request::SwapOut { owner, .. } if owner == lent[0]).then_some(number)
+            matches!(
+                request,
+                Request::SwapOut { owner, ref reservations }
+                    if owner == lent[0] && reservations == &[(0, 77)]
+            )
+            .then_some(number)
         })
-        .expect("the lent owner is swapped out");
+        .expect("the lent owner is swapped out under its host reservation");
     push_completion(&mut pool, swap, Completion::Done);
     sched.step();
     assert_eq!(replies.try_recv(), Ok(Handed::Done));
 
+    // Lifting fences between allocation waves keeps the handed request's terminal held while the
+    // update is still in progress; ending the switch releases it.
     sched.apply(Message::Unfence);
+    assert!(
+        migratable_terminals(&outputs, id).is_empty(),
+        "Message::Unfence must not release handed terminals mid-update"
+    );
+
+    sched.apply(Message::ReleaseHanded);
     assert_eq!(
         migratable_terminals(&outputs, id),
         vec![(MigrationCause::Drain, true)],
         "the request leaves as a drain's, naming its lend"
+    );
+}
+
+/// Concurrent `Message::Hand` commands for the same request (for instance from two GPUs of a
+/// tensor-parallel group) coalesce onto one lend and one swap-out, answering all callers `Done`
+/// once the swap-out lands; a further `Message::Hand` after the swap-out completed answers `Done`
+/// at once without submitting a second `SwapOut`.
+#[test]
+fn concurrent_and_repeated_hand_commands_coalesce_without_error() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(202);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    sched.apply(complete_batch_with_token(prefill, 16, 42));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let decode = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("decode batch in flight");
+    let key = sched
+        .request_key(id)
+        .expect("every admitted request has a key");
+
+    let (reply1, replies1) = crossbeam_channel::bounded(2);
+    let (reply2, replies2) = crossbeam_channel::bounded(2);
+    sched.apply(Message::Hand(key, reply1));
+    sched.apply(Message::Hand(key, reply2));
+    assert!(
+        replies2.try_recv().is_err(),
+        "a coalesced Hand command must wait rather than failing immediately"
+    );
+
+    sched.apply(complete_batch_with_token(decode, 1, 43));
+    let lent = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(lent.len(), 1);
+    assert!(matches!(replies1.try_recv(), Ok(Handed::Lent { .. })));
+    assert!(
+        replies2.try_recv().is_err(),
+        "only the driving command receives Handed::Lent"
+    );
+
+    sched.apply(Message::SwapOut(key, Ok(Reservations::default())));
+    sched.step();
+    let swaps: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(number, request)| {
+            matches!(request, Request::SwapOut { owner, .. } if owner == lent[0]).then_some(number)
+        })
+        .collect();
+    assert_eq!(swaps.len(), 1, "exactly one SwapOut is submitted");
+    push_completion(&mut pool, swaps[0], Completion::Done);
+    sched.step();
+    assert_eq!(replies1.try_recv(), Ok(Handed::Done));
+    assert_eq!(replies2.try_recv(), Ok(Handed::Done));
+
+    // A later Hand for the already-swapped lent request completes immediately with no second swap.
+    let (reply3, replies3) = crossbeam_channel::bounded(2);
+    sched.apply(Message::Hand(key, reply3));
+    assert_eq!(replies3.try_recv(), Ok(Handed::Done));
+    assert!(
+        drain_requests(&mut pool)
+            .into_iter()
+            .all(|(_, request)| !matches!(request, Request::SwapOut { .. })),
+        "no second SwapOut is submitted for an already-swapped lend"
+    );
+}
+
+/// If a lent owner returns (`Completion::Returned`) while its hand over waits for host
+/// reservation, the hand over finishes `Done`, a late `Message::SwapOut` submits no pool request,
+/// and the allocator forgets the returned owner's page attributions so no later release plan
+/// sees it as a foreign owner.
+#[test]
+fn returned_lend_completes_waiting_hand_and_forgets_owner_pages() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(203);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let owner = sched
+        .requests
+        .get(&id)
+        .and_then(|entry| entry.owner)
+        .map(|(owner, _)| owner)
+        .expect("a running request has an owner");
+    let arena = sched.arena(sched.groups[0].regions(0)[0]);
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(arena),
+            demands: vec![storage::runtime::Demand {
+                owner,
+                context: 0,
+                position: 16,
+                arena,
+                bytes: PAGE,
+                align: PAGE,
+                optional: false,
+                copy_of: None,
+            }],
+            held: None,
+        },
+    );
+    sched.step();
+    let owned = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(_, request)| match request {
+            Request::Reply {
+                question: 1,
+                offsets,
+                ..
+            } => offsets.first().copied().flatten(),
+            _ => None,
+        })
+        .expect("the allocator places the request's page");
+
+    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    sched.apply(complete_batch_with_token(prefill, 16, 42));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let decode = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("decode batch in flight");
+    let key = sched
+        .request_key(id)
+        .expect("every admitted request has a key");
+
+    let (reply, replies) = crossbeam_channel::bounded(2);
+    sched.apply(Message::Hand(key, reply));
+    sched.apply(complete_batch_with_token(decode, 1, 43));
+    let lent = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(lent, vec![owner]);
+    assert!(matches!(replies.try_recv(), Ok(Handed::Lent { .. })));
+
+    // The lend ends by return before `Message::SwapOut` arrives.
+    push_completion(&mut pool, RequestId(0), Completion::Returned { owner });
+    sched.step();
+    assert_eq!(replies.try_recv(), Ok(Handed::Done));
+
+    // A late SwapOut is a no-op and submits no `Request::SwapOut` to the pool.
+    sched.apply(Message::SwapOut(key, Ok(Reservations::default())));
+    sched.step();
+    assert!(
+        drain_requests(&mut pool)
+            .into_iter()
+            .all(|(_, request)| !matches!(request, Request::SwapOut { .. }))
+    );
+
+    // The returned owner holds no page attribution in the allocator.
+    let (h_tx, h_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(
+        u8::try_from(arena).unwrap(),
+        vec![owned],
+        Arc::from([]),
+        h_tx,
+    ));
+    let holders = h_rx.try_recv().expect("answered at once");
+    assert!(holders[0].holders.is_empty());
+    assert!(
+        !holders[0].foreign,
+        "a returned lend owner must not linger as a foreign page owner"
+    );
+}
+
+/// If host reservation fails after `Handed::Lent`, `Message::SwapOut(_, Err(reason))` fails both
+/// the driving command and any coalesced waiter cleanly with `reason`.
+#[test]
+fn failed_host_reservation_wakes_driver_and_coalesced_hand_waiter() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(204);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    sched.apply(complete_batch_with_token(prefill, 16, 42));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let decode = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("decode batch in flight");
+    let key = sched
+        .request_key(id)
+        .expect("every admitted request has a key");
+
+    let (reply1, replies1) = crossbeam_channel::bounded(2);
+    let (reply2, replies2) = crossbeam_channel::bounded(2);
+    sched.apply(Message::Hand(key, reply1));
+    sched.apply(Message::Hand(key, reply2));
+    sched.apply(complete_batch_with_token(decode, 1, 43));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert!(matches!(replies1.try_recv(), Ok(Handed::Lent { .. })));
+
+    sched.apply(Message::SwapOut(key, Err("host short".to_owned())));
+    assert_eq!(
+        replies1.try_recv(),
+        Ok(Handed::Failed("host short".to_owned()))
+    );
+    assert_eq!(
+        replies2.try_recv(),
+        Ok(Handed::Failed("host short".to_owned()))
     );
 }
 
@@ -9904,6 +10160,7 @@ fn segment_holders_name_the_owner_of_each_segment() {
     let DualSchedulerFixture {
         mut sched,
         mut pool,
+        submitted,
         stamped,
         ..
     } = make_transfer_scheduler();
@@ -9982,6 +10239,10 @@ fn segment_holders_name_the_owner_of_each_segment() {
     // Once the request ended and its owner detached, the page the pool keeps is a cached
     // block's: the segment has no holder, and no foreign owner holds it either.
     sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+    let batches: Vec<_> = submitted.lock().unwrap().drain(..).collect();
+    for batch in batches {
+        sched.apply(complete_batch_with_token(batch, 16, 42));
+    }
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
     let (reply, replies) = crossbeam_channel::bounded(1);
     sched.apply(Message::Holders(

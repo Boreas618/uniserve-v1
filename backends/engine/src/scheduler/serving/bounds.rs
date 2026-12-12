@@ -181,13 +181,17 @@ impl Scheduler {
     /// `Message::TailDemand`: the host copies, per context class, that the tail past a reclaim
     /// bound needs before its pages can be given back, from its published blocks as the pool
     /// resolved them by address: each block [`Self::host_copy_needed`] states, once. An unheld
-    /// one is demoted, a held one is stored before its holders give way. A block the pool
-    /// states a usable host copy of (`hosted`) takes no unit, since a store of it writes no new
-    /// host block, and nothing below the bound is counted.
+    /// one is demoted; when `include_held` is `true`, a held one is also counted because a
+    /// yielding bound stores it before its holders give way (when `false`, held blocks are
+    /// skipped for an unheld-only demotion). A block the pool states a usable host copy of
+    /// (`hosted`) takes no unit, since a store of it writes no new host block, and nothing below
+    /// the bound is counted.
     pub(in crate::scheduler) fn tail_host_demand(
         &self,
         blocks: &[storage::protocol::CachedBlock],
+        include_held: bool,
     ) -> Vec<u32> {
+        let contexts = self.serving.contexts();
         let mut counts = Vec::new();
         let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
         for cached in blocks {
@@ -201,6 +205,11 @@ impl Scheduler {
             else {
                 continue;
             };
+            if !include_held
+                && contexts.holder_count(group, &hlse_core::key::Key(cached.key.0)) != 0
+            {
+                continue;
+            }
             let Some((_, class)) = self.host_copy_needed(group, cached.key) else {
                 continue;
             };
@@ -1770,7 +1779,7 @@ mod tests {
         };
         let demand = |sched: &mut Scheduler, keys: &[Key]| -> u32 {
             let (reply, replied) = crossbeam_channel::bounded(1);
-            sched.apply(Message::TailDemand(tail(keys), reply));
+            sched.apply(Message::TailDemand(tail(keys), false, reply));
             replied
                 .try_recv()
                 .expect("TailDemand is answered at once")
@@ -1827,12 +1836,13 @@ mod tests {
             group: GroupId(0),
             class,
             key: held,
+            offset: 0,
             hosted: false,
         }]
         .into();
 
         let (reply, replied) = crossbeam_channel::bounded(1);
-        sched.apply(Message::TailDemand(Arc::clone(&tail), reply));
+        sched.apply(Message::TailDemand(Arc::clone(&tail), true, reply));
         let demand = replied.try_recv().expect("TailDemand is answered at once");
 
         // The engine reserves each class's demand under reservation `100 + class`.

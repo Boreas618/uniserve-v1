@@ -2380,7 +2380,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
                         offsets: vec![16 * UNIT_BYTES],
                     });
                 }
-                Message::TailDemand(_, reply) => {
+                Message::TailDemand(_, _, reply) => {
                     let _ = reply.send(vec![TAIL_BLOCKS]);
                 }
                 Message::DemoteUnheld(_, _, _, _) => lock(&sent_bg).push("demote".to_owned()),
