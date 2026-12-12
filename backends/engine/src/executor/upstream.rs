@@ -417,6 +417,27 @@ impl Upstream {
             let response = match signal {
                 PeerReclaim::Reclaim { gpu, bytes } => MainProcessResponse::Reclaim { gpu, bytes },
                 PeerReclaim::LiftReclaim { gpu } => MainProcessResponse::LiftReclaim { gpu },
+                PeerReclaim::DescribeRelease { gpu, need } => {
+                    MainProcessResponse::DescribeRelease { gpu, need }
+                }
+                PeerReclaim::Release {
+                    gpu,
+                    command,
+                    objects,
+                } => MainProcessResponse::Release {
+                    gpu,
+                    command,
+                    objects,
+                },
+                PeerReclaim::Hand {
+                    gpu,
+                    command,
+                    request,
+                } => MainProcessResponse::Hand {
+                    gpu,
+                    command,
+                    request,
+                },
             };
             if responses.send(FromPeer { id: 0, response }).is_ok() {
                 wake.wake();

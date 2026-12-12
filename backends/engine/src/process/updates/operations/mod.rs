@@ -22,6 +22,7 @@
 //! its own binding ([`operator`]), and the scheduler node's pause orders a boundary operation
 //! against the batches of every rank, a peer's included.
 
+pub(crate) mod handover;
 pub(crate) mod reclaim;
 
 use std::collections::BTreeMap;
@@ -747,6 +748,18 @@ fn operate(
         }
         Operation::ReportReclaimFailed { gpu, reason } => {
             hosts.reclaim_failed(gpu, &reason)?;
+            OperatedReply::Unit
+        }
+        Operation::ReportReleasePlan {
+            gpu,
+            steps,
+            complete,
+        } => {
+            hosts.release_plan(gpu, steps, complete)?;
+            OperatedReply::Unit
+        }
+        Operation::ReportCommandDone { gpu, command } => {
+            hosts.command_done(gpu, command)?;
             OperatedReply::Unit
         }
         Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),

@@ -539,6 +539,22 @@ impl Allocator {
         offsets
     }
 
+    /// The pages of arena `arena` the allocator attributes to `owner`.
+    pub(super) fn owned_pages(&self, arena: u32, owner: OwnerId) -> usize {
+        self.instances[self.instance_of(arena)]
+            .owners
+            .by_owner
+            .get(&(arena, owner))
+            .map_or(0, BTreeSet::len)
+    }
+
+    /// Every page held in arena `arena` that ends past byte `end`, as `(offset, bytes, owner)`:
+    /// the owner the allocator attributes the page to, or `None` for a page no owner holds (a
+    /// cached block's). A release plan reads it to name the holders of each tail segment.
+    pub(super) fn held_past(&self, arena: u32, end: u64) -> Vec<(u64, u64, Option<OwnerId>)> {
+        self.instances[self.instance_of(arena)].held_past(arena, end)
+    }
+
     #[cfg(test)]
     pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
         self.instances[self.instance_of(arena)].past(arena, end)
@@ -1036,6 +1052,28 @@ impl LedgerAllocator {
             .iter()
             .find(|known| known.index == arena)
             .map_or(0, |known| known.bytes)
+    }
+
+    fn held_past(&self, arena: u32, end: u64) -> Vec<(u64, u64, Option<OwnerId>)> {
+        match &self.backend {
+            Backend::Native(slabs) => slabs
+                .pages_past(arena, end)
+                .into_iter()
+                .map(|page| {
+                    (
+                        page.offset,
+                        page.bytes,
+                        self.owners.owner_of(arena, page.offset),
+                    )
+                })
+                .collect(),
+            Backend::Custom(wasm) => lock(&wasm.host.0)
+                .held
+                .range((arena, 0)..=(arena, u64::MAX))
+                .filter(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > end)
+                .map(|(&(_, offset), &bytes)| (offset, bytes, self.owners.owner_of(arena, offset)))
+                .collect(),
+        }
     }
 
     #[cfg(test)]

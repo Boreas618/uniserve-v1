@@ -47,6 +47,7 @@ mod adoption;
 mod blocks;
 mod bounds;
 mod events;
+mod handover;
 #[cfg(test)]
 mod migration_tests;
 mod precopy;
@@ -71,6 +72,7 @@ use crate::package::Waiting;
 
 pub(super) use admit::{computation_root, isolation_salt};
 pub(super) use bounds::Bound;
+pub(super) use handover::{Handing, LentRequest};
 pub(super) use precopy::Precopy;
 pub(super) use tier::{Listing, TierState};
 
@@ -332,7 +334,11 @@ impl Scheduler {
         // A request whose positions are being copied to another group forms no step until the
         // copy ends; one a shortage named to give way forms none until it is preempted; one
         // whose map was a miss forms none over the positions the pool did not pin.
-        if entry.handoff.moving || entry.binding.admission.is_blocking() || self.is_yielding(id) {
+        if entry.handoff.moving
+            || entry.binding.admission.is_blocking()
+            || self.is_yielding(id)
+            || self.is_handing(id)
+        {
             return true;
         }
         if let Some(holds) = self.media_holds(id, view) {
@@ -860,7 +866,8 @@ impl Scheduler {
                         entry.handoff.moving || entry.binding.admission.is_blocking()
                     }
                     None => continue,
-                } || self.is_yielding(id);
+                } || self.is_yielding(id)
+                    || self.is_handing(id);
                 if !blocked
                     && idle.contains(&id)
                     && !self.serving.unanswered(id)
@@ -1931,6 +1938,7 @@ impl Scheduler {
                             owner = owner.0,
                             "a lend of a request that ended is not kept"
                         );
+                        self.hand_lent(id, None);
                         self.take(lend.refused());
                         self.perform();
                         if self.handoff.lending.is_empty() && self.serving.drained() {
@@ -1943,7 +1951,7 @@ impl Scheduler {
                     let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
                     // A drain's lend migrates the request for the drain's cause, so the daemon
                     // routes its continuation as a drain's; a P/D lend hands it off.
-                    let cause = if lend.drains() {
+                    let cause = if lend.drains() || self.lends_for_hand(id) {
                         self.lifecycle
                             .draining
                             .as_ref()
@@ -1977,6 +1985,7 @@ impl Scheduler {
                             self.handoff.standing.insert(*owner, home);
                         }
                     }
+                    self.note_lent(id, *owner);
                     tracing::info!(
                         request = id.0,
                         owner = owner.0,
@@ -2002,6 +2011,7 @@ impl Scheduler {
                     if cancelled_drain_lend {
                         self.end_own_lend(*owner);
                     }
+                    self.hand_lent(id, Some(*owner));
                     self.take(lend.taken());
                     self.perform();
                     if self.handoff.lending.is_empty() && self.serving.drained() {
@@ -2022,6 +2032,7 @@ impl Scheduler {
                     if let Some(entry) = self.requests.get_mut(&id) {
                         entry.handoff.keeps = true;
                     }
+                    self.hand_lent(id, None);
                     self.take(lend.refused());
                     self.perform();
                     if self.handoff.lending.is_empty() && self.serving.drained() {

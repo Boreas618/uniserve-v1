@@ -494,15 +494,24 @@ impl Scheduler {
                     Some((lend, cause)) => (Some(lend.clone()), *cause),
                     None => (None, proto::request::MigrationCause::Handoff),
                 };
-                terminals.push(Event::Migratable {
+                let terminal = Event::Migratable {
                     cause,
                     denoised_steps: 0,
                     stored_layout: Vec::new(),
                     lend,
-                });
+                };
+                terminals.push(terminal);
             }
         }
         entry.delivery.ended = true;
+        // A request handed over during an update leaves once the leaving epoch's drain begins or
+        // the update ends: until then the daemon would route its continuation back here.
+        if end == End::Handed
+            && let Some(terminal) = terminals.pop()
+            && let Some(terminal) = self.hold_handed(id, terminal)
+        {
+            terminals.push(terminal);
+        }
         unit.extend(terminals);
         self.send_events(id, unit);
         // A refused arrival was never held: a request's arrival is stated once, as its admission

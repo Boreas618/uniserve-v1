@@ -50,10 +50,32 @@ use crate::worker::completion::{ColdInstallAck, ColdInstallAction};
 
 /// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to
 /// the scheduler node over the peer link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PeerReclaim {
-    Reclaim { gpu: [u8; 16], bytes: u64 },
-    LiftReclaim { gpu: [u8; 16] },
+    Reclaim {
+        gpu: [u8; 16],
+        bytes: u64,
+    },
+    LiftReclaim {
+        gpu: [u8; 16],
+    },
+    /// `Event::DescribeRelease` of a peer's GPU: the scheduler node states the plan.
+    DescribeRelease {
+        gpu: [u8; 16],
+        need: u64,
+    },
+    /// `Event::Release` of a peer's GPU.
+    Release {
+        gpu: [u8; 16],
+        command: u64,
+        objects: Vec<u64>,
+    },
+    /// `Event::Hand` of a peer's GPU.
+    Hand {
+        gpu: [u8; 16],
+        command: u64,
+        request: storage::protocol::RequestKey,
+    },
 }
 
 /// Engine-to-worker request envelope.
@@ -555,6 +577,16 @@ pub(crate) enum DataOperation {
     /// Reports that the switch reclaim pass for `gpu` failed with `reason` to the peer's local
     /// Storage Server head connection (`Request::ReclaimFailed`).
     ReportReclaimFailed { gpu: [u8; 16], reason: String },
+    /// States the epoch's release plan of `gpu` to the peer's local Storage Server head connection
+    /// (`Request::ReleasePlan`).
+    ReportReleasePlan {
+        gpu: [u8; 16],
+        steps: Vec<storage::protocol::ReleaseStep>,
+        complete: bool,
+    },
+    /// Reports the Storage Server's command `command` on `gpu` done to the peer's local Storage
+    /// Server head connection (`Request::CommandDone`).
+    ReportCommandDone { gpu: [u8; 16], command: u64 },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -750,6 +782,12 @@ pub(crate) enum ResponseKind {
     Reclaim,
     /// Unsolicited Storage Server `Event::LiftReclaim` relayed from a peer host.
     LiftReclaim,
+    /// Unsolicited Storage Server `Event::DescribeRelease` relayed from a peer host.
+    DescribeRelease,
+    /// Unsolicited Storage Server `Event::Release` relayed from a peer host.
+    Release,
+    /// Unsolicited Storage Server `Event::Hand` relayed from a peer host.
+    Hand,
     /// Unsolicited cold-capture admission notification relayed from a peer host.
     ColdAdmitted,
     /// Unsolicited request of a sanitizer on a peer host for a sanitizer slot on this route.
@@ -929,6 +967,23 @@ pub(crate) enum MainProcessResponse {
     /// Unsolicited Storage Server `Event::LiftReclaim { gpu }` relayed from a peer host's local
     /// head connection (`FromPeer::id == 0`).
     LiftReclaim { gpu: [u8; 16] },
+    /// Unsolicited Storage Server `Event::DescribeRelease` relayed from a peer host's local head
+    /// connection (`FromPeer::id == 0`).
+    DescribeRelease { gpu: [u8; 16], need: u64 },
+    /// Unsolicited Storage Server `Event::Release` relayed from a peer host's local head
+    /// connection (`FromPeer::id == 0`).
+    Release {
+        gpu: [u8; 16],
+        command: u64,
+        objects: Vec<u64>,
+    },
+    /// Unsolicited Storage Server `Event::Hand` relayed from a peer host's local head connection
+    /// (`FromPeer::id == 0`).
+    Hand {
+        gpu: [u8; 16],
+        command: u64,
+        request: storage::protocol::RequestKey,
+    },
     /// Unsolicited cold-capture admission notification relayed from a peer host participating in a
     /// multi-node group (`FromPeer::id == 0`) so the scheduler node coordinates
     /// [`MainProcessRequest::ColdReady`] and ordered [`MainProcessRequest::InstallCold`] by exact
@@ -994,6 +1049,9 @@ impl MainProcessResponse {
             Self::Operated { .. } => ResponseKind::Operated,
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
+            Self::DescribeRelease { .. } => ResponseKind::DescribeRelease,
+            Self::Release { .. } => ResponseKind::Release,
+            Self::Hand { .. } => ResponseKind::Hand,
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
             Self::SanitizerSlotWanted { .. } => ResponseKind::SanitizerSlotWanted,
             Self::SanitizerSlotDecided { .. } => ResponseKind::SanitizerSlotDecided,
@@ -1504,6 +1562,25 @@ mod link_tests {
                 gpu: [7; 16],
                 reason: "the scheduler stopped".to_owned(),
             },
+            DataOperation::ReportReleasePlan {
+                gpu: [7; 16],
+                steps: vec![storage::protocol::ReleaseStep {
+                    object: (1 << 32) | 5,
+                    bytes: 1 << 28,
+                    holders: vec![storage::protocol::Holder {
+                        request: storage::protocol::RequestKey {
+                            origin: 3,
+                            request: 9,
+                        },
+                        import: false,
+                    }],
+                }],
+                complete: false,
+            },
+            DataOperation::ReportCommandDone {
+                gpu: [7; 16],
+                command: 4,
+            },
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,
                 path: "/adapters/a".into(),
@@ -1701,6 +1778,23 @@ mod link_tests {
                 bytes: 1 << 30,
             },
             MainProcessResponse::LiftReclaim { gpu: [7; 16] },
+            MainProcessResponse::DescribeRelease {
+                gpu: [7; 16],
+                need: 1 << 30,
+            },
+            MainProcessResponse::Release {
+                gpu: [7; 16],
+                command: 2,
+                objects: vec![(1 << 32) | 5],
+            },
+            MainProcessResponse::Hand {
+                gpu: [7; 16],
+                command: 3,
+                request: storage::protocol::RequestKey {
+                    origin: 3,
+                    request: 9,
+                },
+            },
             MainProcessResponse::ColdAdmitted {
                 group: storage::runtime::GroupId(2),
                 generation: 2,
@@ -1775,6 +1869,9 @@ mod link_tests {
             ResponseKind::Operated,
             ResponseKind::Reclaim,
             ResponseKind::LiftReclaim,
+            ResponseKind::DescribeRelease,
+            ResponseKind::Release,
+            ResponseKind::Hand,
             ResponseKind::ColdAdmitted,
             ResponseKind::ColdInstalled,
             ResponseKind::Cancelled,
