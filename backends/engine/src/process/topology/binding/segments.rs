@@ -939,6 +939,27 @@ impl WeightBinding {
         }
     }
 
+    /// Reports a failed switch reclaim pass (`Request::ReclaimFailed`) for `gpu` to its owning
+    /// peer's local Storage Server; returns `Ok(false)` when `gpu` belongs to this process's
+    /// local Storage Server.
+    pub(crate) fn report_peer_reclaim_failed(&self, gpu: [u8; 16], reason: &str) -> Result<bool> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(false);
+        };
+        let pending = remote.operate(DataOperation::ReportReclaimFailed {
+            gpu,
+            reason: reason.to_owned(),
+        })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::Unit => Ok(true),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to report_reclaim_failed with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
     /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to its owning peer's local
     /// Storage Server; returns `Ok(false)` when `gpu` belongs to this process's local Storage
     /// Server.

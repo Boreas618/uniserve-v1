@@ -82,6 +82,13 @@ pub(crate) struct ReclaimState {
     host_op: Arc<Mutex<()>>,
     /// Temporary switch-time host regions currently attached to this epoch's session.
     attached_hosts: Vec<AttachedSwitchHost>,
+    /// The number of the close under way: the attached regions take no more stores, and a job
+    /// waits for their blocks to leave before it detaches them (`host::close_switch_hosts`).
+    /// `None` while the regions are open to stores or none is attached.
+    closing: Option<u64>,
+    /// The number the next close takes, which tells one close from a later one of the same
+    /// regions after a switch reclaim opened them again.
+    next_close: u64,
 }
 
 impl Default for ReclaimState {
@@ -100,6 +107,8 @@ impl Default for ReclaimState {
             next_waiter: 1,
             host_op: Arc::new(Mutex::new(())),
             attached_hosts: Vec::new(),
+            closing: None,
+            next_close: 0,
         }
     }
 }
@@ -159,9 +168,45 @@ impl ReclaimState {
         }
     }
 
-    /// Takes all currently attached temporary switch-time host regions for clean teardown.
+    /// Takes all currently attached temporary switch-time host regions for clean teardown,
+    /// which ends a close of them.
     pub(super) fn take_attached_hosts(&mut self) -> Vec<AttachedSwitchHost> {
+        self.closing = None;
         std::mem::take(&mut self.attached_hosts)
+    }
+
+    /// Begins closing the attached host regions to stores and returns the close's number;
+    /// `None` when nothing is attached or a close is already under way, whose job detaches them.
+    pub(super) fn begin_close(&mut self) -> Option<u64> {
+        if self.attached_hosts.is_empty() || self.closing.is_some() {
+            return None;
+        }
+        let number = self.next_close;
+        self.next_close += 1;
+        self.closing = Some(number);
+        Some(number)
+    }
+
+    /// Whether close `number` is still the one under way: no switch reclaim opened the regions
+    /// again and nothing detached them since it began.
+    pub(super) fn is_closing(&self, number: u64) -> bool {
+        self.closing == Some(number)
+    }
+
+    /// Ends close `number` without a detach, when it is still the one under way.
+    pub(super) fn end_close(&mut self, number: u64) {
+        if self.closing == Some(number) {
+            self.closing = None;
+        }
+    }
+
+    /// Opens the attached host regions to stores again for a switch reclaim; returns the classes
+    /// to open at the schedulers, none when no close was under way.
+    pub(super) fn reopen_hosts(&mut self) -> Vec<u8> {
+        if self.closing.take().is_none() {
+            return Vec::new();
+        }
+        self.attached_hosts.iter().map(|host| host.class).collect()
     }
 
     /// Whether any temporary switch-time host regions are currently attached.

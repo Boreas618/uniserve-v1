@@ -243,6 +243,11 @@ pub enum Message {
     /// Disables switch-time temporary host offload/load for the given context classes once a
     /// switch completes.
     DetachHost(Vec<u8>, Sender<()>),
+    /// Closes every switch-time host region to stores once the switch that attached it ended,
+    /// while its blocks stay loadable. Answered `true` once the regions hold no block of the
+    /// scheduler, so they may be detached, or `false` when they are stored to again or detached
+    /// first.
+    CloseHost(Sender<bool>),
     /// Cancels an active `Message::Bound` on the named region (or every region for `None`).
     LiftBound(Option<u8>),
     /// Extracts deduplicated hot shared prefixes from active running requests on this predecessor
@@ -324,6 +329,7 @@ impl Message {
             Self::DemoteUnheld(..) => "DemoteUnheld",
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
+            Self::CloseHost(..) => "CloseHost",
             Self::LiftBound(..) => "LiftBound",
             Self::PinSharedPrefixes(..) => "PinSharedPrefixes",
             Self::UnpinSharedPrefixes(..) => "UnpinSharedPrefixes",
@@ -1132,6 +1138,7 @@ impl Scheduler {
                 let _ = reply.send(());
             }
             Message::DetachHost(classes, reply) => self.detach_host(classes, reply),
+            Message::CloseHost(reply) => self.close_host(reply),
             Message::LiftBound(region) => self.end_bounds(region.map(u32::from)),
             Message::SetTransfer {
                 handoff,

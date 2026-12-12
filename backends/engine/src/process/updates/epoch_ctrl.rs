@@ -74,13 +74,24 @@ impl EpochLoop {
                 if let Err(error) = &result
                     && !crate::error::has_partial_unmap(error)
                 {
-                    tracing::warn!(
+                    // A failed pass says nothing about what the epoch could still give back, so
+                    // it is reported as a failure with its cause, never as an exhausted epoch.
+                    let reason = format!("{error:#}");
+                    tracing::error!(
                         gpu = %platform::DeviceUuid(gpu),
                         bytes,
-                        %error,
+                        %reason,
                         "handling Storage Server GPU reclaim failed"
                     );
-                    let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
+                    if let Err(report) =
+                        operations::reclaim::report_reclaim_failed(&head, &binding, gpu, &reason)
+                    {
+                        tracing::warn!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            error = %report,
+                            "reporting the failed GPU reclaim to the Storage Server failed"
+                        );
+                    }
                 }
                 result
             },
@@ -96,6 +107,42 @@ impl EpochLoop {
                     proc.fail(
                         reason.clone(),
                         lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+            },
+        ));
+    }
+
+    /// Ends the switch for the switch-time host regions this epoch attached, while it keeps
+    /// serving: they take no more stores and are detached once the requests that hit their
+    /// blocks loaded them back (`operations::reclaim::close_switch_hosts`). The close waits for
+    /// the schedulers' answers, so it runs on a detached worker.
+    fn close_switch_hosts(&mut self) {
+        if !lock(&self.storage.switch_host).has_attached_hosts() {
+            return;
+        }
+        let Ok((schedulers, head, binding)) = self.segment_parts() else {
+            return;
+        };
+        let switch_host = Arc::clone(&self.storage.switch_host);
+        let config = self.launch.engine_config.clone();
+
+        self.dispatch(FnJob::new(
+            Lane::Detached("close-host"),
+            move || {
+                operations::reclaim::close_switch_hosts(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                    &config,
+                )
+            },
+            |result, _proc: &mut EpochLoop| {
+                if let Err(error) = result {
+                    tracing::warn!(
+                        %error,
+                        "closing switch-time host regions after the switch failed"
                     );
                 }
             },
@@ -161,6 +208,7 @@ impl EpochLoop {
             },
             |should_grow, proc| {
                 if should_grow {
+                    proc.close_switch_hosts();
                     proc.request_grow(GrowTrigger::ReclaimLifted);
                 }
             },
@@ -1278,24 +1326,7 @@ impl EpochLoop {
                         .send(crate::scheduler::Message::LiftBound(None));
                 }
             }
-            if lock(&self.storage.switch_host).has_attached_hosts()
-                && let Ok((schedulers, head, binding)) = self.segment_parts()
-            {
-                let switch_host = Arc::clone(&self.storage.switch_host);
-                self.dispatch(SilentJob::serial(move || {
-                    if let Err(error) = operations::reclaim::detach_switch_hosts(
-                        &schedulers,
-                        &head,
-                        &binding,
-                        &switch_host,
-                    ) {
-                        tracing::warn!(
-                            %error,
-                            "detaching switch-time host regions on Command::Grow failed"
-                        );
-                    }
-                }));
-            }
+            self.close_switch_hosts();
         } else if matches!(trigger, GrowTrigger::ReclaimLifted)
             && lock(&self.storage.switch_host).has_active_reclaim()
         {

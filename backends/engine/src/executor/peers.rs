@@ -1150,7 +1150,8 @@ impl Drop for Remote {
 }
 
 /// Decodes one settled peer response to a data plane operation into its typed [`OperatedReply`],
-/// preserving typed `fatal` ([`Error::Fatal`]) and `quota` ([`Error::Quota`]) discriminants.
+/// preserving typed `fatal` ([`Error::Fatal`]), `quota` ([`Error::Quota`]) and `peer_borrowed`
+/// ([`Error::PeerBorrowed`]) discriminants.
 pub(crate) fn decode_operated(
     rank: u32,
     responded: std::result::Result<MainProcessResponse, MainProcessResponseError>,
@@ -1166,6 +1167,9 @@ pub(crate) fn decode_operated(
         ))),
         Err(error) if error.quota => Err(Error::Quota(format!(
             "rank {rank}'s engine process hit GPU quota: {error}"
+        ))),
+        Err(error) if error.peer_borrowed => Err(Error::PeerBorrowed(format!(
+            "rank {rank}'s engine process keeps segments its peer subregion maps: {error}"
         ))),
         Err(error) => Err(Error::transport(format!(
             "rank {rank}'s engine process failed the operation: {error}"

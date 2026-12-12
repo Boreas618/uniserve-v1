@@ -29,6 +29,12 @@
 //! [`flush`] drains parked work first and then waits for every release queued
 //! so far (including releases deferred by parked drops) and reports failures;
 //! the worker calls it last during shutdown.
+//!
+//! A caller that states a release to another party (a give-back of storage the
+//! Storage Server then grants to someone else) queues it with
+//! [`defer_observed`] and waits on the returned [`Completion`]: the release
+//! thread signals it once that one release ran, so the statement follows the
+//! driver's own free and waits for nothing else the process queued.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -72,10 +78,75 @@ enum ParkMessage {
     Shutdown,
 }
 
+/// One release queued on the release thread and, when its end is observed, the channel on which
+/// the release thread delivers its outcome.
+struct QueuedRelease {
+    release: Release,
+    done: Option<SyncSender<Result<()>>>,
+}
+
+impl QueuedRelease {
+    fn unobserved(release: Release) -> Self {
+        Self {
+            release,
+            done: None,
+        }
+    }
+
+    /// Runs the release and delivers its outcome to the [`Completion`] that observes it. The
+    /// failure of a release nobody observes (none was asked for, or the observer dropped its
+    /// completion) goes to `record`, so [`flush`] still reports it.
+    fn run(self, record: &(impl Fn(Error) + ?Sized)) {
+        let outcome = (self.release)();
+
+        let unobserved = match self.done {
+            Some(done) => match done.send(outcome) {
+                Ok(()) => return,
+                Err(mpsc::SendError(outcome)) => outcome,
+            },
+            None => outcome,
+        };
+
+        if let Err(error) = unobserved {
+            record(error);
+        }
+    }
+}
+
 enum ReleaseMessage {
-    Release(Release),
+    Release(QueuedRelease),
     Flush(SyncSender<()>),
     Shutdown,
+}
+
+/// The end of one release queued by [`defer_observed`].
+///
+/// The release thread signals the completion right after it ran the release, so [`Self::wait`]
+/// returns exactly when the storage the release frees is back at the driver. Dropping a
+/// completion without waiting leaves the release queued; its failure is then recorded for
+/// [`flush`] as that of a plain [`defer`].
+#[must_use = "a release's end is observed only by waiting on its completion"]
+pub struct Completion(Option<mpsc::Receiver<Result<()>>>);
+
+impl Completion {
+    /// The completion of no release: nothing was queued, and [`Self::wait`] returns at once.
+    pub fn done() -> Self {
+        Self(None)
+    }
+
+    /// Blocks until the release thread ran the release and returns the release's own outcome.
+    ///
+    /// # Errors
+    ///
+    /// The release's failure (what it was to free stays allocated until the process exits), or
+    /// [`Error::ReclaimThreadExited`] when the release will never run: the release thread could
+    /// not be reached, or the process is discarding its releases to exit.
+    pub fn wait(self) -> Result<()> {
+        match self.0 {
+            Some(ended) => ended.recv().map_err(|_| Error::ReclaimThreadExited)?,
+            None => Ok(()),
+        }
+    }
 }
 
 /// Set once the process enters [`crate::PrimaryContext::reset_all`]: no further
@@ -112,12 +183,6 @@ fn take_failures(failures: &Mutex<(usize, Option<Error>)>) -> Result<()> {
             first: Box::new(first),
         }),
         None => Ok(()),
-    }
-}
-
-fn run_in(failures: &Mutex<(usize, Option<Error>)>, release: Release) {
-    if let Err(error) = release() {
-        record_in(failures, error);
     }
 }
 
@@ -259,11 +324,11 @@ impl ReclaimerWorker {
                 rel_init();
                 while let Ok(message) = release_receiver.recv() {
                     match message {
-                        ReleaseMessage::Release(release) => {
-                            if !rel_discarding()
-                                && let Err(error) = release()
-                            {
-                                rel_record(error);
+                        ReleaseMessage::Release(queued) => {
+                            // A release skipped at process exit is dropped unrun, which ends
+                            // its completion with `ReclaimThreadExited`.
+                            if !rel_discarding() {
+                                queued.run(&*rel_record);
                             }
                         }
                         ReleaseMessage::Flush(done) => {
@@ -287,16 +352,21 @@ impl ReclaimerWorker {
         })
     }
 
-    /// Enqueues `release` onto the background `cuda-reclaim` thread without executing any CUDA
-    /// driver call on the calling thread. If the worker has exited, quarantines `release` (so
+    /// Enqueues `queued` onto the background `cuda-reclaim` thread without executing any CUDA
+    /// driver call on the calling thread. If the worker has exited, quarantines its release (so
     /// dropping captured handles never runs CUDA synchronously on an inference thread) and
     /// records [`Error::ReclaimThreadExited`] explicitly.
-    fn enqueue_release(&self, release: Release) {
-        if let Err(mpsc::SendError(ReleaseMessage::Release(release))) =
-            self.release_sender.send(ReleaseMessage::Release(release))
+    ///
+    /// The completion channel of a quarantined release is dropped, so an observer's wait ends
+    /// with [`Error::ReclaimThreadExited`] instead of never ending.
+    fn enqueue(&self, queued: QueuedRelease) {
+        if let Err(mpsc::SendError(ReleaseMessage::Release(queued))) =
+            self.release_sender.send(ReleaseMessage::Release(queued))
             && !(self.discarding_flag)()
         {
+            let QueuedRelease { release, done } = queued;
             quarantine(release);
+            drop(done);
             (self.record_failure)(Error::ReclaimThreadExited);
         }
     }
@@ -566,19 +636,44 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 /// A release frees what no lease is held of any more: the last share of its
 /// owner dropped, and each use returned its lease only once observed ended.
 pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
+    queue(QueuedRelease::unobserved(Box::new(release)));
+}
+
+/// Queues `release` as [`defer`] does and returns the [`Completion`] the release thread signals
+/// once it ran this release, with the release's outcome.
+///
+/// The caller waits on the completion before it states the release to another party, off any
+/// thread that serves inference steps: the wait lasts until the driver took the storage back,
+/// behind every release queued earlier. An observed release's failure is the observer's to
+/// handle and is not recorded for [`flush`].
+pub fn defer_observed(release: impl FnOnce() -> Result<()> + Send + 'static) -> Completion {
+    let (done, ended) = mpsc::sync_channel(1);
+
+    queue(QueuedRelease {
+        release: Box::new(release),
+        done: Some(done),
+    });
+
+    Completion(Some(ended))
+}
+
+/// Hands `queued` to the release thread, or runs it at once on the release thread itself.
+/// A release that can never run (process exit, no release thread) drops its completion channel.
+fn queue(queued: QueuedRelease) {
     if discarding() {
         return;
     }
-    let release: Release = Box::new(release);
     if ON_RECLAIMER.get() {
-        run_in(&FAILURES, release);
+        queued.run(&|error| record_in(&FAILURES, error));
         return;
     }
     match worker_for_enqueue() {
-        Some(worker) => worker.enqueue_release(release),
+        Some(worker) => worker.enqueue(queued),
         None => {
             if !discarding() {
+                let QueuedRelease { release, done } = queued;
                 quarantine(release);
+                drop(done);
                 record_in(&FAILURES, Error::ReclaimThreadExited);
             }
         }
@@ -703,6 +798,112 @@ mod tests {
         assert_eq!(ran.load(Ordering::Acquire), 1);
     }
 
+    /// Queues `release` on `worker` as a release nobody observes.
+    fn enqueue_release(worker: &ReclaimerWorker, release: Release) {
+        worker.enqueue(QueuedRelease::unobserved(release));
+    }
+
+    /// Queues `release` on `worker` as an observed release and returns its completion.
+    fn observe(
+        worker: &ReclaimerWorker,
+        release: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Completion {
+        let (done, ended) = mpsc::sync_channel(1);
+        worker.enqueue(QueuedRelease {
+            release: Box::new(release),
+            done: Some(done),
+        });
+        Completion(Some(ended))
+    }
+
+    #[test]
+    fn a_completion_ends_once_its_release_ran_and_carries_its_outcome() {
+        let failures = Arc::new(Mutex::new((0usize, None)));
+        let failures_cb = Arc::clone(&failures);
+        let worker = ReclaimerWorker::spawn(
+            "test-reclaim-observed",
+            || false,
+            move |err| record_in(&failures_cb, err),
+            || {},
+        )
+        .unwrap();
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_cb = Arc::clone(&ran);
+        let completion = observe(&worker, move || {
+            ran_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+        completion.wait().unwrap();
+        assert_eq!(
+            ran.load(Ordering::Acquire),
+            1,
+            "the wait must not return before the release ran"
+        );
+
+        // The observer receives its release's failure; a flush does not report it again.
+        let failed = observe(&worker, || Err(Error::invalid("boom")));
+        assert!(failed.wait().is_err());
+        worker.flush_barrier().unwrap();
+        assert!(take_failures(&failures).is_ok());
+
+        assert!(Completion::done().wait().is_ok());
+        worker.shutdown_and_join().unwrap();
+    }
+
+    #[test]
+    fn a_dropped_completion_leaves_its_release_failure_to_the_flush() {
+        let failures = Arc::new(Mutex::new((0usize, None)));
+        let failures_cb = Arc::clone(&failures);
+        let worker = ReclaimerWorker::spawn(
+            "test-reclaim-unobserved",
+            || false,
+            move |err| record_in(&failures_cb, err),
+            || {},
+        )
+        .unwrap();
+
+        // Hold the release thread so the completion is dropped before its release runs.
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = unblock_rx.recv();
+                Ok(())
+            }),
+        );
+        entered_rx.recv().unwrap();
+
+        drop(observe(&worker, || Err(Error::invalid("boom"))));
+        unblock_tx.send(()).unwrap();
+        worker.flush_barrier().unwrap();
+
+        assert!(matches!(
+            take_failures(&failures),
+            Err(Error::Reclaim { failed: 1, .. })
+        ));
+        worker.shutdown_and_join().unwrap();
+    }
+
+    #[test]
+    fn a_completion_of_a_release_that_cannot_run_ends_with_an_error() {
+        let worker =
+            ReclaimerWorker::spawn("test-reclaim-observed-dead", || false, |_| {}, || {}).unwrap();
+        worker.shutdown_and_join().unwrap();
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_cb = Arc::clone(&ran);
+        let completion = observe(&worker, move || {
+            ran_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+
+        assert!(matches!(completion.wait(), Err(Error::ReclaimThreadExited)));
+        assert_eq!(ran.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn flush_succeeds_and_reports_release_failures_on_live_worker() {
         let failures = Arc::new(Mutex::new((0usize, None)));
@@ -717,15 +918,18 @@ mod tests {
         .unwrap();
 
         let ran_cb = Arc::clone(&ran);
-        worker.enqueue_release(Box::new(move || {
-            ran_cb.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }));
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
         worker.flush_barrier().unwrap();
         assert_eq!(ran.load(Ordering::Acquire), 1);
         assert!(take_failures(&failures).is_ok());
 
-        worker.enqueue_release(Box::new(|| Err(Error::invalid("boom"))));
+        enqueue_release(&worker, Box::new(|| Err(Error::invalid("boom"))));
         worker.flush_barrier().unwrap();
         assert!(matches!(
             take_failures(&failures),
@@ -842,11 +1046,14 @@ mod tests {
 
         let (release_entered_tx, release_entered_rx) = mpsc::sync_channel(1);
         let (unblock_release_tx, unblock_release_rx) = mpsc::sync_channel(1);
-        worker.enqueue_release(Box::new(move || {
-            let _ = release_entered_tx.send(());
-            let _ = unblock_release_rx.recv();
-            Ok(())
-        }));
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                let _ = release_entered_tx.send(());
+                let _ = unblock_release_rx.recv();
+                Ok(())
+            }),
+        );
         // Confirm the release thread is actively blocked inside a heavy release.
         release_entered_rx.recv().unwrap();
 
@@ -891,8 +1098,8 @@ mod tests {
             ON_RECLAIMER.set(true);
             while let Ok(msg) = release_receiver.recv() {
                 match msg {
-                    ReleaseMessage::Release(release) => {
-                        let _ = release();
+                    ReleaseMessage::Release(queued) => {
+                        queued.run(&|_| {});
                     }
                     ReleaseMessage::Flush(done) => {
                         let _ = done.send(());
@@ -935,10 +1142,13 @@ mod tests {
         // head-of-line blocking behind the parked device wait.
         for _ in 0..4 {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
-            worker.enqueue_release(Box::new(move || {
-                let _ = done_tx.send(());
-                Ok(())
-            }));
+            enqueue_release(
+                &worker,
+                Box::new(move || {
+                    let _ = done_tx.send(());
+                    Ok(())
+                }),
+            );
             done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("release sentinel must not head-of-line block behind parked device wait");
@@ -1011,18 +1221,24 @@ mod tests {
         let skipped = Arc::new(AtomicUsize::new(0));
         let skipped_cb = Arc::clone(&skipped);
 
-        worker.enqueue_release(Box::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-            Ok(())
-        }));
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            }),
+        );
         // Wait until the first release is actively in flight.
         entered_rx.recv().unwrap();
 
-        worker.enqueue_release(Box::new(move || {
-            skipped_cb.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }));
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                skipped_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
 
         flag.store(true, Ordering::Release);
         release_tx.send(()).unwrap();
@@ -1046,10 +1262,13 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_cb = Arc::clone(&ran);
-        worker.enqueue_release(Box::new(move || {
-            ran_cb.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }));
+        enqueue_release(
+            &worker,
+            Box::new(move || {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
 
         assert_eq!(
             ran.load(Ordering::Acquire),

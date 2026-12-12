@@ -522,6 +522,9 @@ pub(crate) enum DataOperation {
     /// Reports switch reclaim progress or exhaustion for `gpu` to the peer's local Storage Server
     /// head connection (`Request::Reclaimed`).
     ReportReclaimed { gpu: [u8; 16], exhausted: bool },
+    /// Reports that the switch reclaim pass for `gpu` failed with `reason` to the peer's local
+    /// Storage Server head connection (`Request::ReclaimFailed`).
+    ReportReclaimFailed { gpu: [u8; 16], reason: String },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -624,7 +627,7 @@ pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
     /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`,
     /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
-    /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`).
+    /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`, `ReportReclaimFailed`).
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
@@ -750,6 +753,12 @@ pub(crate) struct MainProcessResponseError {
     /// Whether this failure is a secondary Phase-1 prepare-barrier abort before execution.
     #[serde(default)]
     pub aborted_before_execute: bool,
+    /// Whether the failure is a give-back the rank's dual pool refused because the peer
+    /// subregion still maps the handles asked back (`Error::PeerBorrowed`): nothing was
+    /// unmapped, and the segments are in use now. Preserved across the peer wire so the head
+    /// tells it apart from a failed give-back without message parsing.
+    #[serde(default)]
+    pub peer_borrowed: bool,
     /// Optional worker phase that failed.
     pub phase: Option<String>,
     /// Call kind of the failed batch (for example `prefill`), or the forward
@@ -769,8 +778,19 @@ impl MainProcessResponseError {
             quota: false,
             rank: None,
             aborted_before_execute: false,
+            peer_borrowed: false,
             phase: None,
             route: None,
+        }
+    }
+
+    /// Constructs the refusal of a give-back whose handles the rank's peer subregion still
+    /// maps, carrying `peer_borrowed = true` so the receiving head leaves the region for a
+    /// later pass instead of failing the operation.
+    pub(crate) fn peer_borrowed(message: impl Into<String>) -> Self {
+        Self {
+            peer_borrowed: true,
+            ..Self::non_fatal(message)
         }
     }
 
@@ -784,6 +804,7 @@ impl MainProcessResponseError {
             quota: true,
             rank: None,
             aborted_before_execute: false,
+            peer_borrowed: false,
             phase: None,
             route: None,
         }
@@ -799,6 +820,7 @@ impl MainProcessResponseError {
             quota: false,
             rank: None,
             aborted_before_execute: false,
+            peer_borrowed: false,
             phase: None,
             route: None,
         }
@@ -976,6 +998,7 @@ impl MainProcessResponse {
                 quota: error.is_quota(),
                 rank: error.source_rank(),
                 aborted_before_execute: error.is_prepare_aborted(),
+                peer_borrowed: error.is_peer_borrowed(),
                 phase: None,
                 route: None,
             },
@@ -998,6 +1021,7 @@ impl MainProcessResponse {
                 quota: false,
                 rank: None,
                 aborted_before_execute: false,
+                peer_borrowed: false,
                 phase: None,
                 route: None,
             },
@@ -1016,6 +1040,7 @@ impl MainProcessResponse {
                 quota: false,
                 rank: None,
                 aborted_before_execute: false,
+                peer_borrowed: false,
                 phase: None,
                 route: None,
             },
@@ -1405,6 +1430,10 @@ mod link_tests {
                 gpu: [7; 16],
                 exhausted: false,
             },
+            DataOperation::ReportReclaimFailed {
+                gpu: [7; 16],
+                reason: "the scheduler stopped".to_owned(),
+            },
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,
                 path: "/adapters/a".into(),
@@ -1624,6 +1653,7 @@ mod link_tests {
                     quota: false,
                     rank: Some(2),
                     aborted_before_execute: false,
+                    peer_borrowed: false,
                     phase: Some("execute".into()),
                     route: Some("und.decode".into()),
                 },
@@ -1632,6 +1662,11 @@ mod link_tests {
             },
             MainProcessResponse::failed_error(
                 MainProcessResponseError::quota("GPU room temporarily held by reclaim"),
+                &[],
+                0,
+            ),
+            MainProcessResponse::failed_error(
+                MainProcessResponseError::peer_borrowed("the peer subregion maps the tail"),
                 &[],
                 0,
             ),

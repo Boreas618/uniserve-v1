@@ -1117,7 +1117,7 @@ impl Scheduler {
     pub(super) fn can_demote_on_evict(&self, block: usize) -> Option<Key> {
         let key = self.blocks.catalogue.key_of(block)?;
         let class = self.blocks.catalogue.class_of(block)?;
-        let hosted = self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
+        let hosted = self.tier.stores_class(class);
         if !hosted
             || self.blocks.catalogue.is_superseded(block)
             || self.blocks.catalogue.is_tail(block)

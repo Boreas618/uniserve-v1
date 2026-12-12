@@ -6,7 +6,14 @@
 //! `TierState::switch_hosted` via `Message::AttachHost` so `Message::DemoteUnheld` offloads those
 //! blocks to host DRAM rather than discarding them. [`detach_switch_hosts`] cleanly drains in-flight
 //! host copies via `Message::DetachHost`, unregisters rank host parts, and detaches the regions on
-//! the Storage Server when reclaim lifts (once solo) or when the epoch exits.
+//! the Storage Server when the epoch exits.
+//!
+//! When the switch ends while the epoch keeps serving (its reclaim lifts once solo, or a
+//! `Command::Grow` follows a rollback or a predecessor's retirement), the regions are closed
+//! instead ([`close_switch_hosts`]): they take no more stores, so the cache the epoch serves from
+//! is the steady state's, and the blocks they hold are loaded back by the requests that hit
+//! them. The regions are detached once they hold no block, or at once when the host's memory
+//! cannot keep them.
 
 use std::sync::Mutex;
 
@@ -241,17 +248,19 @@ pub(super) fn ensure_switch_host_attached(
         return Ok(());
     }
 
+    // A reclaim that offloads again stores to the regions an earlier switch left closed.
+    let reopened = lock(ctx.switch_host).reopen_hosts();
+    if !reopened.is_empty() {
+        let _ = ask(ctx.schedulers, |reply| {
+            Message::AttachHost(reopened.clone(), ctx.host_link_bps, reply)
+        })?;
+    }
+
     let (open, _) = epoch::session(ctx.head)?;
     let attached = lock(ctx.switch_host).attached_hosts();
     let cache_layout = ctx.binding.cache_layout();
     let available = platform::host::available_memory().unwrap_or(0);
-    // Use the same measured-memory budget helper as `ranks::layout::layout` when `host_gib` is
-    // unset so two overlapping epochs stay within half of host DRAM, or honor an explicit
-    // `kv_cache.host_gib` ceiling bounded by `available`.
-    let budget = match ctx.config.kv_cache.host_gib {
-        Some(gib) => gib.get().saturating_mul(1 << 30).min(available),
-        None => crate::process::topology::ranks::auto_host_budget(available),
-    };
+    let budget = host_budget(ctx.config, available);
     let plans = build_switch_host_plans(
         ctx.config,
         cache_layout.as_deref(),
@@ -361,6 +370,93 @@ pub(super) fn ensure_switch_host_attached(
     Ok(())
 }
 
+/// The host memory switch-time host regions may take when `available` bytes of host memory
+/// are free: the measured-memory budget of `ranks::layout::layout` when `host_gib` is unset, so
+/// two overlapping epochs stay within half of host DRAM, or the explicit `kv_cache.host_gib`
+/// ceiling bounded by `available`.
+fn host_budget(config: &EngineConfig, available: u64) -> u64 {
+    match config.kv_cache.host_gib {
+        Some(gib) => gib.get().saturating_mul(1 << 30).min(available),
+        None => crate::process::topology::ranks::auto_host_budget(available),
+    }
+}
+
+/// Ends the switch for the attached switch-time host regions of an epoch that keeps serving.
+///
+/// The regions are closed to stores at every scheduler (`Message::CloseHost`) and stay attached
+/// while they hold blocks, which the requests that hit them load back. The call returns once
+/// every scheduler answered: when all report their blocks gone, the regions are detached and
+/// their host memory returns; when a switch reclaim opened the regions again meanwhile, they
+/// stay attached for it. The wait is the schedulers' reply, so the caller runs this off the
+/// control and serial operations threads.
+///
+/// When the host's memory cannot keep the regions (their bytes exceed the budget an attach is
+/// granted from, counted with the bytes they hold now), they are detached at once and the
+/// blocks only they held are dropped, which the log states with the bytes and the budget.
+pub(crate) fn close_switch_hosts(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<ReclaimState>,
+    config: &EngineConfig,
+) -> Result<()> {
+    let number = {
+        let host_op = lock(switch_host).host_op_lock();
+        let _host_guard = lock(&host_op);
+
+        let attached = lock(switch_host).attached_hosts();
+        if attached.is_empty() {
+            return Ok(());
+        }
+        let held_bytes: u64 = attached
+            .iter()
+            .map(|host| u64::from(host.active_units).saturating_mul(host.unit_bytes))
+            .fold(0, u64::saturating_add);
+        // The regions' own bytes are no longer free, so the budget is taken over what would be
+        // free without them, as it was when they were attached.
+        let available = platform::host::available_memory().unwrap_or(0);
+        let budget = host_budget(config, available.saturating_add(held_bytes));
+
+        if held_bytes > budget {
+            tracing::warn!(
+                held_bytes,
+                budget,
+                regions = attached.len(),
+                "the host's memory cannot keep the switch-time host regions after the switch: \
+                 detaching them drops the blocks only they hold"
+            );
+            None
+        } else {
+            match lock(switch_host).begin_close() {
+                Some(number) => Some(number),
+                // A close of these regions already waits for their blocks.
+                None => return Ok(()),
+            }
+        }
+    };
+
+    let Some(number) = number else {
+        return detach_switch_hosts(schedulers, head, binding, switch_host);
+    };
+
+    let emptied = match ask(schedulers, Message::CloseHost) {
+        Ok(answers) => answers.into_iter().all(|emptied| emptied),
+        Err(error) => {
+            lock(switch_host).end_close(number);
+            return Err(error);
+        }
+    };
+    if !emptied {
+        // A switch reclaim stores to the regions again, or they were detached: nothing to do.
+        lock(switch_host).end_close(number);
+        return Ok(());
+    }
+
+    detach_hosts_while(schedulers, head, binding, switch_host, |state| {
+        state.is_closing(number)
+    })
+}
+
 /// Drains all in-flight host copies via `Message::DetachHost`, unregisters local rank host parts,
 /// and detaches every temporary switch-time host region from the Storage Server (idempotent).
 pub(crate) fn detach_switch_hosts(
@@ -369,9 +465,24 @@ pub(crate) fn detach_switch_hosts(
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
 ) -> Result<()> {
+    detach_hosts_while(schedulers, head, binding, switch_host, |_| true)
+}
+
+/// [`detach_switch_hosts`] when `still` holds of the state once this call owns the host
+/// operations: a close detaches only the regions no switch reclaim opened again meanwhile.
+fn detach_hosts_while(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<ReclaimState>,
+    still: impl Fn(&ReclaimState) -> bool,
+) -> Result<()> {
     let host_op = lock(switch_host).host_op_lock();
     let _host_guard = lock(&host_op);
 
+    if !still(&lock(switch_host)) {
+        return Ok(());
+    }
     let attached = lock(switch_host).take_attached_hosts();
     if attached.is_empty() {
         return Ok(());

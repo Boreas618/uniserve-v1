@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
+use platform::reclaim::Completion;
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
@@ -200,6 +201,33 @@ unsafe fn register_host_slice(
         }
     }?;
     Ok(registration)
+}
+
+/// Waits until the storage behind every completion of `released` is back at the driver and the
+/// Storage Server's ledger no longer counts the private reservations those releases ended.
+///
+/// A give-back is stated to the Storage Server (a retention ended, a storage freed, a reclaim
+/// reported) only after this returns: the Storage Server grants the bytes a statement frees to
+/// whoever waits for them, and that process's `cuMemCreate` fails while this process still holds
+/// a handle of the same storage. The release thread signals each completion, and the
+/// private-accounting thread acknowledges the lowered reservations, so nothing here polls.
+/// Callers run off the threads that serve inference steps.
+///
+/// # Errors
+///
+/// A release's own failure, or that the release thread is gone: the storage is still allocated,
+/// and the caller does not state it as given back.
+pub(crate) fn await_returned(released: impl IntoIterator<Item = Completion>) -> Result<()> {
+    let mut outcome = Ok(());
+    for completion in released {
+        // Every completion is awaited even after a failure, so no release of this give-back is
+        // still running when the caller handles the error.
+        outcome = outcome.and(completion.wait());
+    }
+    outcome?;
+
+    private::flush_releases();
+    Ok(())
 }
 
 pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -1035,7 +1063,11 @@ impl Storage {
     /// First detaches every matching `DeviceBufferRegistry` registration and drains all in-flight
     /// in-process `LocalCopy` leases OUTSIDE all locks so no concurrent copy can access unmapping
     /// virtual addresses.
-    pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
+    ///
+    /// The handles are released on the release thread. The returned [`Completion`] ends once the
+    /// driver has them back: a caller that goes on to state the give-back to the Storage Server
+    /// passes it to [`await_returned`] first.
+    pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<Completion> {
         self.prepare_unmap_segments(indices, true)?;
         let (released, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
@@ -1213,8 +1245,8 @@ impl Storage {
 
     /// Releases up to `count` parked physical handles from the [`DualMapping`] shared free pool
     /// (`front = false` pops from the back first) outside the mapping mutex and returns how many
-    /// handles were released.
-    pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
+    /// handles were released, with the [`Completion`] of their return to the driver.
+    pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<(usize, Completion)> {
         let (released, batch, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 lock(mapping).take_release_parked_with_payloads(count, front)
@@ -1227,13 +1259,13 @@ impl Storage {
         };
         let res = batch.release();
         drop(payloads);
-        res?;
-        Ok(released)
+        Ok((released, res?))
     }
 
     /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
-    /// pool outside the mapping mutex and returns how many handles were released.
-    pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
+    /// pool outside the mapping mutex and returns how many handles were released, with the
+    /// [`Completion`] of their return to the driver.
+    pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<(usize, Completion)> {
         let (released, batch, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 lock(mapping).take_release_parked_indices_with_payloads(indices)
@@ -1246,8 +1278,7 @@ impl Storage {
         };
         let res = batch.release();
         drop(payloads);
-        res?;
-        Ok(released)
+        Ok((released, res?))
     }
 
     /// Base-private `Lease<ReadWrite>` corresponding to kernel-range span
