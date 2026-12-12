@@ -337,11 +337,12 @@ RetainWeights ==
 
 \* The engines that serve, each executing the epoch its replica serves, as an update's start states
 \* them (`serving_nodes_of`): every live engine of the epoch its replica routes to, with the scopes
-\* the plan states for its launch, or for the launch it was started again in the place of.
+\* the plan states for its launch (as a serving engine, a bystander or a target), or for the launch
+\* it was started again in the place of.
+PlanScopesIn(engines, l) == UNION {engines[j].scopes : j \in {x \in DOMAIN engines : engines[x].launch = l}}
 PlanScopes(l) ==
-    UNION UNION {{Plan[i].nodes[j].scopes : j \in {x \in DOMAIN Plan[i].nodes : Plan[i].nodes[x].launch = l}}
-                 \cup {Plan[i].launches[j].scopes : j \in {x \in DOMAIN Plan[i].launches : Plan[i].launches[x].launch = l}}
-                 : i \in DOMAIN Plan}
+    UNION {PlanScopesIn(Plan[i].nodes, l) \cup PlanScopesIn(Plan[i].bystanders, l) \cup PlanScopesIn(Plan[i].launches, l)
+           : i \in DOMAIN Plan}
 NodeScopes(l) ==
     IF \E p \in DOMAIN Relaunch : Relaunch[p] = l
     THEN PlanScopes(CHOOSE p \in DOMAIN Relaunch : Relaunch[p] = l)

@@ -999,7 +999,7 @@ pub enum ClaimFinish {
         epoch: u64,
         hosts: Vec<String>,
         /// Whether the target epoch was claimed: an unclaimed one has no claim to retire it now,
-        /// and its storage is retired by the next epoch update's first claim instead.
+        /// and its epoch awaits retirement instead ([`Retirement`]).
         claimed: bool,
     },
     Commit {

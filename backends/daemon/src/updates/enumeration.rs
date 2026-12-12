@@ -88,7 +88,9 @@ struct Configuration {
     depth: usize,
     /// Whether the nodes' refusal of claims changes between inputs.
     toggles_claims: bool,
-    /// Whether the nodes' failure to reap a stopped process in time changes between inputs.
+    /// Whether the nodes' failure to reap a stopped process in time changes between inputs; an
+    /// epoch update's storage held for an engine whose stop proved nothing is then retired by
+    /// the layout the leader states (`Input::Retire`).
     toggles_stops: bool,
     /// Whether `HoldSanitizer` (`held == true`) is driven as explicit alphabet inputs (`true`)
     /// rather than settled automatically with the nodes' synchronous effects (`false`).
@@ -149,6 +151,9 @@ enum Input {
     RestartFailed(u64),
     /// The leader retains the serving epoch's weights; with `true` its node reaped the engine.
     Retain(bool),
+    /// The leader states the serving engines as the layout on which the epochs awaiting
+    /// retirement are retired, which the updater takes only with nothing in flight.
+    Retire,
     /// The nodes refuse every claim from now on, or none: no input of the updater.
     RefuseClaims(bool),
     /// The nodes reap no stopped process in time from now on, or reap each: no input either.
@@ -247,6 +252,14 @@ fn configurations() -> Vec<Configuration> {
             depth: 8,
             ..epoch("epoch-claims")
         },
+        // The nodes may reap no stopped engine in time: the storage held for an engine whose
+        // stop proved nothing is retired once its exit arrives, by the epoch update in flight or
+        // by the layout the leader states with nothing in flight.
+        Configuration {
+            toggles_stops: true,
+            depth: 8,
+            ..epoch("epoch-unproven")
+        },
         Configuration {
             refusals: Refusals {
                 spawn: Some("no such engine package".to_owned()),
@@ -294,6 +307,8 @@ struct Deployment {
     restarts: Vec<hlse_core::updater::Restart>,
     /// The sanitizer holds (`held == true`) taken that no input reported yet.
     sanitizer_holds: Vec<hlse_core::updater::HoldSanitizer>,
+    /// The serving engines the leader states as the layout of a retirement.
+    serving: Vec<Node>,
 }
 
 fn scopes(rank: u32) -> Vec<process::Scope> {
@@ -356,6 +371,7 @@ impl Deployment {
             )
         };
         let nodes: Vec<Node> = configuration.serving.iter().map(node).collect();
+        let serving = nodes.clone();
         let update = match configuration.form {
             Form::Retention => None,
             Form::Program => Some(update::program(
@@ -474,6 +490,7 @@ impl Deployment {
             trace,
             restarts: Vec::new(),
             sanitizer_holds: Vec::new(),
+            serving,
         };
         deployment.updater.trace_to(Arc::clone(&deployment.trace));
         if let Some(update) = update {
@@ -680,6 +697,10 @@ impl Deployment {
                     vec![HOST.to_owned()],
                 ));
             }
+            Input::Retire => {
+                // Taken or not, the enumeration reads the updater's state after the input.
+                let _ = self.updater.retire(self.serving.clone());
+            }
         }
         // The nodes reply to what the input made the updater ask of them before the next input;
         // sanitizer holds/releases settle alongside them unless driven manually in the alphabet.
@@ -860,6 +881,9 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
     if configuration.toggles_stops {
         inputs.push(Input::RefuseStops(true));
         inputs.push(Input::RefuseStops(false));
+        if configuration.form == Form::Epoch {
+            inputs.push(Input::Retire);
+        }
     }
     inputs
 }
@@ -1148,5 +1172,10 @@ mod exhaustive {
     #[test]
     fn epoch_claims() {
         enumerate_named("epoch-claims");
+    }
+
+    #[test]
+    fn epoch_unproven() {
+        enumerate_named("epoch-unproven");
     }
 }

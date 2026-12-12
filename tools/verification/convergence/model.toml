@@ -106,6 +106,7 @@ witnesses = [
   { module = "MC_Program", names = ["NoCommit", "NoRollback", "NoAbandon", "NoDeclinedCommit"] },
   { module = "MC_Recovery", names = ["NoCommit", "NoAbandon", "NoPartialRecovery", "NoRecoveredRequest", "NoRetained", "NoHeldStorage"] },
   { module = "MC_Unproven", names = ["NoCommit", "NoHeldStorage"] },
+  { module = "MC_KeptRetired", names = ["NoIdleRetirement"] },
   { module = "MC_Steer", names = ["NoCommit", "NoRollback", "NoPartTrial", "NoRelaunchedTarget", "NoCommitAfterLoss", "NoSplitRequest"] },
   { module = "MC_UnprovenTarget", names = ["NoRollback", "NoRevokedRollback"] },
   { module = "MC_GenerationTwice", names = ["NoRollback"] },

@@ -87,12 +87,12 @@ pub(crate) enum LeaderRequest {
 /// What the leader's next image takes over from this updater ([`Updater::carried`],
 /// [`Updater::take_over`]): every launch it knows, so a retention of a closed epoch still proves
 /// the engines this image saw end, and the storage awaiting retirement past the updates that
-/// left it, so the next epoch update's first claim retires what this image queued and the
-/// exits of the engines it held storage for still free that storage there.
+/// left it, so the next image retires the epochs this one left awaiting retirement and the exits
+/// of the engines it held storage for still free that storage there.
 #[derive(Debug, Default)]
 pub(crate) struct Carried {
     pub(crate) launches: Vec<Launch>,
-    /// The epochs the next epoch update's first claim retires ([`core::Updater::retiring`]).
+    /// The epochs awaiting retirement ([`core::Updater::retiring`]).
     pub(crate) retire: Vec<u64>,
     /// Each `(epoch, launch)` whose epoch's storage stays held until the engine of `launch` is
     /// proven ended ([`core::Updater::held`]).
@@ -1386,9 +1386,8 @@ impl Updater {
     /// Takes over what the leader's previous image carried ([`Self::carried`]), before this
     /// image's updater reads any event: a closed epoch whose engines that image saw end stays
     /// retainable here, and its storage returns at the next retention instead of staying held for
-    /// good; the epochs it queued for retirement are retired by this image's next epoch update's
-    /// first claim, and the storage it held for engines not proven ended is freed once their
-    /// exits reach this image.
+    /// good; the epochs it left awaiting retirement are retired here, and the storage it held for
+    /// engines not proven ended is freed once their exits reach this image.
     pub(crate) fn take_over(&self, carried: Carried) {
         let Carried {
             launches,

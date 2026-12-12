@@ -298,8 +298,8 @@ def members(value: Any) -> list[Any]:
 def retire_input(pre: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
     """The serving layout the leader states for a retirement (`Convergence.tla` `RetireKept`):
     every live engine of the epoch its replica routes to, with the scopes the plan states for its
-    launch or for the launch it was started again in the place of, and the hosts of those engines
-    and of the engines of the epochs to retire."""
+    launch (as a serving engine, a bystander or a target) or for the launch it was started again in
+    the place of, and the hosts of those engines and of the engines of the epochs to retire."""
     info = function(constants["info"])
     relaunch = function(constants["relaunch"])
     eng = function(pre["eng"])
@@ -308,7 +308,12 @@ def retire_input(pre: dict[str, Any], constants: dict[str, Any]) -> dict[str, An
     def plan_scopes(launch: int) -> list[Any]:
         scopes: set[Any] = set()
         for update in constants["plan"]:
-            for node in members(update.get("nodes", [])) + members(update.get("launches", [])):
+            engines = (
+                members(update.get("nodes", []))
+                + members(update.get("bystanders", []))
+                + members(update.get("launches", []))
+            )
+            for node in engines:
                 if node["launch"] == launch:
                     scopes.update(members(node["scopes"]))
         return sorted(scopes)
