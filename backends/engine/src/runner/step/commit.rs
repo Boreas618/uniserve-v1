@@ -538,10 +538,12 @@ pub(crate) mod readback {
 
         /// Issues the copy of `outputs`, device tensors in contiguous memory, to a free turn on
         /// `stream`, behind everything the stream holds, and records the turn's event behind it.
+        /// A turn that holds less than the outputs takes memory of `most()` bytes, the most a step
+        /// of the runner reads back, or of the outputs when they are more, carved from the rank's
+        /// page-locked reservation.
         ///
-        /// Both `PinnedBuffer::new` (which may enter `driver_gate` for `cuMemHostAlloc`) and
-        /// `CopyBatch::submit` / `Event::record` run **strictly outside `readback`'s mutex**, so
-        /// lander-thread `Release::drop` calls never contend behind CUDA driver operations.
+        /// Both the carve and `CopyBatch::submit` / `Event::record` run **strictly outside
+        /// `readback`'s mutex**, so lander-thread `Release::drop` calls never contend behind them.
         ///
         /// # Errors
         ///
@@ -553,6 +555,7 @@ pub(crate) mod readback {
             readback: &Mutex<Self>,
             outputs: &[Tensor],
             stream: &Stream,
+            most: impl FnOnce() -> u64,
         ) -> Result<Pending> {
             // Where each output lies in the turn (computed completely outside the mutex).
             let mut layout = Vec::with_capacity(outputs.len());
@@ -593,8 +596,12 @@ pub(crate) mod readback {
                     release: Self::release,
                 },
                 // Carved from the rank's page-locked reservation, which calls no driver, strictly
-                // outside `readback`'s mutex.
-                |alloc_bytes| Ok(PinnedBuffer::carve(device, alloc_bytes)?),
+                // outside `readback`'s mutex: the most a step reads back (`most`), so a turn is
+                // carved once and replaced only when a later shape reads back more.
+                |alloc_bytes| {
+                    let most = usize::try_from(most()).unwrap_or(usize::MAX);
+                    Ok(PinnedBuffer::carve(device, alloc_bytes.max(most))?)
+                },
                 |memory| {
                     // The destinations are disjoint ranges of the claimed turn, which no copy in
                     // flight writes (`taken == true`). Each source is read in stream order behind

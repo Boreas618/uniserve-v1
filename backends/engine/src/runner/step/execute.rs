@@ -232,7 +232,9 @@ impl ModelRunner {
         });
 
         span::begin(Stage::CopyOut, id);
-        let pending = Readback::issue(readback, &outputs, stream)?;
+        let pending = Readback::issue(readback, &outputs, stream, || {
+            self.active.graphs.outputs_bytes()
+        })?;
 
         Ok(Flight {
             bucket,
