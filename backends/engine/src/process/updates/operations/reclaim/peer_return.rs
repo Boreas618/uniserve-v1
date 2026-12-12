@@ -336,7 +336,7 @@ pub(super) fn release_region_tail(
         } else {
             from_u32
         };
-        match ctx.binding.release_segments_bounded(
+        match ctx.binding.release_segments_bounded(background, 
             &candidate.groups,
             candidate.number,
             keep_owned,

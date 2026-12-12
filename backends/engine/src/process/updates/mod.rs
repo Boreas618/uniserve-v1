@@ -883,10 +883,10 @@ impl EpochLoop {
         if engine.peers.upstream.is_some() {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| {
+                move |background| {
                     binding
-                        .commit_regions(generation)
-                        .and_then(|()| binding.commit_models(generation))
+                        .commit_regions(background, generation)
+                        .and_then(|()| binding.commit_models(background, generation))
                         .map_err(anyhow::Error::from)
                 },
                 move |result, proc: &mut EpochLoop, background| {

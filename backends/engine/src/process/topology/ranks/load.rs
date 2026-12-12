@@ -1336,7 +1336,7 @@ fn load_rank(
                     .state_quota(device, fraction)
                     .context("stating this rank's quota of its device")?;
                 let private = client
-                    .register_private_device(device, ::storage::StorageTag::Private)
+                    .register_private_device(background, device, ::storage::StorageTag::Private)
                     .context("registering the serving rank's private VMM and window hooks")?
                     .map(Arc::new);
                 // The epoch's thread retires the guard once the epoch ended, whichever way.
@@ -1965,11 +1965,16 @@ fn load_rank(
                 platform::current_stream_scope(),
             )?);
             let (model, _) =
-                load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
+                load_model_weights(
+            &model_runner,
+            &store.bound(background),
+            &experts,
+            (device, &kernels),
+        )?;
             // The order is what the sanitizer gives back once a candidate of another model replaces
             // this one (`process::sanitizer`).
             let weights = store
-                .finish()
+                .finish(background)
                 .context("recording the sanitizer rank's own weights")?;
 
             // The arena is sized when the rank opens, from the replay plan it computes
@@ -2074,7 +2079,7 @@ fn load_rank(
         let mut converter_error: Option<anyhow::Error> = None;
         let (converter, _converter_bytes) =
             platform::private::measure_process(background, device, || {
-                match Converter::new(global_compiler, &sources, device).map(Arc::new) {
+                match Converter::new(background, global_compiler, &sources, device).map(Arc::new) {
                     Ok(converter) => Ok(converter),
                     Err(error) => {
                         converter_error = Some(anyhow::Error::from(error));
@@ -2117,7 +2122,7 @@ fn load_rank(
         let loads = planned.into_loads();
         if let Some(scope) = model_runner.offloaded()? {
             store
-                .offload(&loads, &scope)
+                .offload(background, &loads, &scope)
                 .context("placing the layer stack's weights in host storage")?;
         }
         // The device's and the ledger's statement of the GPU before derivation: what the load
@@ -2127,7 +2132,7 @@ fn load_rank(
         // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
         // manifest the host's ranks compute together, before the load maps them; the rest it
         // reads.
-        let derived = crate::storage::derive::derive(
+        let derived = crate::storage::derive::derive(background, 
             store.as_ref(),
             &loads,
             &model_runner.launch.weight_peers,
@@ -2265,7 +2270,12 @@ fn load_rank(
     check_slot_alive()?;
 
     let (model, _) =
-        load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
+        load_model_weights(
+            &model_runner,
+            &store.bound(background),
+            &experts,
+            (device, &kernels),
+        )?;
     let (free, ledger, outside) = device_memory(&client, device)?;
     tracing::info!(
         rank = model_runner.rank(),
@@ -2276,7 +2286,7 @@ fn load_rank(
         outside,
         "the rank's load published the weights it read from the checkpoint"
     );
-    let weights = store.finish().context(
+    let weights = store.finish(background).context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
     // Publish this serving rank's `WeightStore` (as a weak reference in `ActiveEpochs`) so

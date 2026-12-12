@@ -300,7 +300,7 @@ pub(crate) fn kernels(
     boundary: &dyn Fn(Box<dyn FnOnce(&Background) -> Result<()> + Send>) -> Result<()>,
 ) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
-    let staged = stage_kernels(workers, (generation, options), binding, markers);
+    let staged = stage_kernels(background, workers, (generation, options), binding, markers);
     let staged_at = began.elapsed();
     let staged = match staged {
         Ok(staged) => staged,
@@ -363,7 +363,7 @@ pub(crate) fn kernels(
         if peer_modules.is_none() {
             binding.cancel_peer_prepare(generation, &format!("{error:#}"));
         }
-        if let Err(released) = binding.release_models(generation) {
+        if let Err(released) = binding.release_models(background, generation) {
             tracing::warn!(%released, generation, "a generation's models were not given back");
         }
         error
@@ -452,10 +452,10 @@ pub(crate) fn kernels(
             // Off-boundary weight/region loading for the reshaped generation.
             let changes = (|| -> Result<Vec<Change>> {
                 let models = binding
-                    .load_models(workers, generation, &options.runners, &nexts)
+                    .load_models(background, workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
                 let shapes = size(workers, &options.runners, (&models, &nexts))?;
-                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                let reshapes = regions(background, workers, binding, generation, options, (&shapes, models))?;
                 Ok(reshapes
                     .into_iter()
                     .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
@@ -480,10 +480,10 @@ pub(crate) fn kernels(
                 let nexts =
                     build_nexts(&held, installed, &superseded, generation, sources.as_ref());
                 let models = binding
-                    .load_models(workers, generation, &options.runners, &nexts)
+                    .load_models(background, workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
                 let shapes = size(workers, &options.runners, (&models, &nexts))?;
-                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                let reshapes = regions(background, workers, binding, generation, options, (&shapes, models))?;
                 let changes = reshapes
                     .into_iter()
                     .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
@@ -516,7 +516,7 @@ pub(crate) fn kernels(
                     });
                 if let Err(error) = peer_load {
                     drop((nexts, changes));
-                    if let Err(released) = binding.release_regions(generation) {
+                    if let Err(released) = binding.release_regions(background, generation) {
                         tracing::warn!(
                             %released,
                             generation,
@@ -655,7 +655,7 @@ struct Staged {
 /// kernel preparation on this process. A model this loaded is held by `binding` for the
 /// generation, which gives it back with the generation.
 fn stage_kernels(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
     markers: Option<&crate::profiling::markers::Markers>,
@@ -663,7 +663,7 @@ fn stage_kernels(
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
     binding
-        .release_regions_before(generation)
+        .release_regions_before(background, generation)
         .context("giving back the regions of earlier generations")?;
     binding
         .release_models_before(generation)
@@ -729,7 +729,7 @@ fn stage_kernels(
             .transpose()
     });
     if staged.is_err()
-        && let Err(released) = binding.release_models(generation)
+        && let Err(released) = binding.release_models(background, generation)
     {
         tracing::warn!(%released, generation, "a generation's models were not given back");
     }
@@ -836,7 +836,7 @@ fn sourced(
 ///
 /// A model the ranks cannot load, or a forward of it that fails: the model is given back.
 fn remodel(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     binding: &WeightBinding,
     held: &[Arc<ops::Generation>],
     (generation, options): (u64, &Options),
@@ -856,7 +856,7 @@ fn remodel(
             None => Arc::clone(serving),
         })
         .collect();
-    let models = match binding.load_models(workers, generation, &options.runners, &keyed) {
+    let models = match binding.load_models(background, workers, generation, &options.runners, &keyed) {
         Ok(models) => models,
         Err(error) if crate::modules::kernels::missing_module(&error) => {
             tracing::info!(
@@ -876,7 +876,7 @@ fn remodel(
     if models.iter().flatten().any(|model| model.text().is_none()) {
         drop(models);
         binding
-            .release_models(generation)
+            .release_models(background, generation)
             .context("giving back the model the shapes load again")?;
         return Ok(None);
     }
@@ -886,7 +886,7 @@ fn remodel(
     let profiles = match profile(workers, &models, every, sources.as_ref()) {
         Ok(profiles) => profiles,
         Err(error) => {
-            if let Err(released) = binding.release_models(generation) {
+            if let Err(released) = binding.release_models(background, generation) {
                 tracing::warn!(%released, generation, "a generation's models were not given back");
             }
             return Err(error);
@@ -908,7 +908,7 @@ fn remodel(
     );
     drop(profiles);
     binding
-        .release_models(generation)
+        .release_models(background, generation)
         .context("giving back the model the shapes load again")?;
     Ok(None)
 }
@@ -1271,7 +1271,7 @@ fn shaped_keys(
 ///
 /// A region the device or its quota cannot map: the regions mapped before it are given back.
 fn regions(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
     options: &Options,
@@ -1310,9 +1310,9 @@ fn regions(
                 let runner = binding
                     .runner_of(worker, shape.region_base)
                     .unwrap_or_else(|| RunnerId(u32::try_from(index).unwrap_or(u32::MAX)));
-                let opened = binding.open_region(worker, runner, generation, shape.peak);
+                let opened = binding.open_region(background, worker, runner, generation, shape.peak);
                 if let Err(error) = &opened
-                    && let Err(released) = binding.release_regions(generation)
+                    && let Err(released) = binding.release_regions(background, generation)
                 {
                     tracing::warn!(%error, %released, generation, "a region was not given back");
                 }

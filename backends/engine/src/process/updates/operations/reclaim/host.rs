@@ -36,6 +36,7 @@ use crate::scheduler::{Message, TailState};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::CacheLayout;
 use crate::storage::pool::layout::{Class as ArenaClass, Part};
+use platform::Background;
 
 /// One planned canonical switch-time host region attachment or extension for a context class.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,7 +242,7 @@ pub(super) fn build_switch_host_plans(
 /// `Message::DemoteUnheld` to offload them to host DRAM. Returns the
 /// byte shortfall if this tail cannot fit, or zero when it fits.
 pub(super) fn ensure_switch_host_attached(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     tail: &TailState,
     tail_by_class: &[u32],
 ) -> Result<u64> {
@@ -340,7 +341,7 @@ pub(super) fn ensure_switch_host_attached(
         }
 
         ctx.binding
-            .attach_temporary_host_parts(
+            .attach_temporary_host_parts(background, 
                 ctx.head,
                 &attached_specs,
                 &mapped_entries,

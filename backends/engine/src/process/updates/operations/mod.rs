@@ -59,7 +59,7 @@ use platform::Background;
 /// A scheduler that stopped, the Storage Server's refusal of a withdrawal, or a rank's failure;
 /// [`wake`] undoes what was done.
 pub(crate) fn sleep(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
@@ -80,7 +80,7 @@ pub(crate) fn sleep(
         let (_, withdrawn) = epoch::withdraw_from(head, index, 0);
         withdrawn.context("withdrawing the KV cache's segments for the sleep")?;
     }
-    binding.sleep()?;
+    binding.sleep(background)?;
     binding.place_peers(head, None)?;
     Ok(())
 }
@@ -132,7 +132,7 @@ pub(crate) fn wake(
 /// the host tier cannot keep; a scheduler that stopped, the Storage Server's refusal, or a rank's
 /// failure.
 pub(crate) fn shrink_for_limits(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     devices: &BTreeMap<[u8; 16], u64>,
@@ -426,7 +426,7 @@ pub(crate) fn shrink_for_limits(
             epoch::withdraw_from(head, index, first)
         };
         // What the head withdrew is released whatever stopped the withdrawals.
-        binding.release_segments_bounded(
+        binding.release_segments_bounded(background, 
             &groups,
             number,
             u32::try_from(from).unwrap_or(u32::MAX),
@@ -539,24 +539,24 @@ pub(crate) fn on_ranks(
 /// # Errors
 ///
 /// The operation's failure.
-fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankReports> {
+fn here(background: &Background, binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankReports> {
     Ok(match operation {
         RankOperation::PrepareExperts { orders } => {
-            RankReports::ExpertAllocations(binding.prepare_experts(orders)?)
+            RankReports::ExpertAllocations(binding.prepare_experts(background, orders)?)
         }
         RankOperation::StartExperts => {
-            binding.start_experts()?;
+            binding.start_experts(background)?;
             RankReports::None
         }
         RankOperation::AbortExperts => {
-            binding.abort_experts()?;
+            binding.abort_experts(background)?;
             RankReports::None
         }
         RankOperation::LoadAdapter { slot, path } => {
-            RankReports::Adapters(binding.load_adapter(*slot, path)?)
+            RankReports::Adapters(binding.load_adapter(background, *slot, path)?)
         }
         RankOperation::UnloadAdapter { slot } => {
-            RankReports::Adapters(binding.unload_adapter(*slot))
+            RankReports::Adapters(binding.unload_adapter(background, *slot))
         }
         // The step values and host probes are no rank's: each process takes them directly
         // ([`operate`]).
@@ -723,7 +723,7 @@ fn operate(
                 }
                 peer_attached.push(attach.region.name.clone());
             }
-            match binding.attach_temporary_host_parts_here(&attachments, &entries, &rollback_names)
+            match binding.attach_temporary_host_parts_here(background, &attachments, &entries, &rollback_names)
             {
                 Ok(places) => OperatedReply::Places(places),
                 Err(error) => {

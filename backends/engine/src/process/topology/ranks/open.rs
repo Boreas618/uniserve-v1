@@ -733,7 +733,7 @@ fn open_rank(
     let peers = model_runner.peers(device)?;
     let kv_peers = model_runner.kv_peers(device)?;
     check_open_alive()?;
-    let pool = GraphPool::open(
+    let pool = GraphPool::open(background, 
         Arc::clone(&client),
         (device, &peers),
         fraction,
@@ -752,7 +752,7 @@ fn open_rank(
     // replacement, and standby opens reserve full step-page VA while mapping only the first chunk
     // up front, freeing tens of GiB per GPU for open and pre-cutover KV growth.
     let initial_steps = initial_step_chunks(standing_by, rank.replaces, coexisting);
-    let cache = KvStorage::open_with_rw(
+    let cache = KvStorage::open_with_rw(background, 
         cache_config,
         initial_rw_segments,
         defer_shared_prefix,
@@ -949,7 +949,7 @@ pub(crate) enum Placing<'a> {
 /// one page-locked mapping per `(region, part)`. Under [`Placing::Here`] each rank places where
 /// its units lie at its Storage Server.
 pub(crate) fn bind(
-    ranks: &mut [LoadedRank],
+    background: &Background, ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
     placing: Placing<'_>,
@@ -1006,7 +1006,7 @@ pub(crate) fn bind(
             .into_iter()
             .map(|task| {
                 let host_ctx = host_ctx.clone();
-                scope.spawn(move || -> Result<Vec<Place>> {
+                background.spawn_in(scope, move |background| -> Result<Vec<Place>> {
                     let _ctx = host_ctx.enter();
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
@@ -1027,7 +1027,7 @@ pub(crate) fn bind(
                     let stream = Stream::with_transfer_priority(device)
                         .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
-                        .map_host_parts((mapped, &client), (&name_refs, part), stream)
+                        .map_host_parts(background, (mapped, &client), (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
                     let mut placed: Vec<Place> = Vec::new();
                     for (name, _, _) in names.into_iter().flatten() {

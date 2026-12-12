@@ -101,7 +101,7 @@ pub(super) fn start_peer(
         // The scheduler node states where the ranks keep their units at its own host's buffer
         // pool, naming this host's Storage Server.
         let endpoint = storage.tcp.clone().unwrap_or_default();
-        let places = bind(
+        let places = bind(background, 
             &mut ranks,
             &open,
             &opened,
