@@ -552,15 +552,9 @@ fn launch_attend(
         ),
         false => (Tensor::unbound(), Tensor::unbound()),
     };
-    // The radix selector's exchange (`radix::row_words` in `select.cuh`): for each of a token's
-    // `parts` blocks, two 4096-bin histograms (its passes alternate between them) and two counts.
     let parts = match select_mode == SELECT_RADIX {
         true => radix_parts(columns, select_chunk, at.multiprocessors),
         false => 0,
-    };
-    let mut select_scratch = match select_mode == SELECT_RADIX {
-        true => Tensor::temporary(&[select_chunk * parts * (2 * 4096 + 2)], DType::U32),
-        false => Tensor::unbound(),
     };
     let mut chosen = Tensor::temporary(&[at.rows, SELECTION], DType::I32);
     let splits = splits_of(at.rows, at.multiprocessors);
@@ -589,7 +583,6 @@ fn launch_attend(
         .bound_mut(Field::TopIndices, &mut top_indices)
         .integer(Field::TopWidth, top_width)
         .write(Field::Chosen, &mut chosen)
-        .bound_mut(Field::SelectScratch, &mut select_scratch)
         .integer(Field::SelectMode, select_mode)
         .integer(Field::ShardAttend, usize::from(shard_attend))
         .integer(Field::RadixParts, parts)

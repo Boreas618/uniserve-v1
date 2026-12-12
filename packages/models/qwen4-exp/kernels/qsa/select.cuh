@@ -419,9 +419,11 @@ __global__ void partition_top512_kernel(const float* scores, const int* indices,
 // The radix selector of a token over many groups: one cluster of P blocks a row, each block a
 // contiguous range of the row's groups held as full 32-bit order-preserving keys in registers
 // (1024 threads, NV vectors of four each). It finds the key of the 512th best exactly, by passes
-// on the key's bits 31..20, 19..8 and 7..0 over the keys still tied with the best 512 (a pass is
-// a 4096-bin histogram of the cluster's blocks, exchanged through global memory `scratch`), and
-// stops early once the keys of its bin all fit. Keys above it are selected; keys equal to it
+// on the key's bits 31..20, 19..8 and 7..0 over the keys still tied with the best 512, and stops
+// early once the keys of its bin all fit. A pass is a 4096-bin histogram of the cluster's blocks,
+// summed through distributed shared memory: each block counts its keys into its own histogram, then
+// sums one 4096 / P bin slice of every block's histogram (a reduce-scatter, one 16-byte read a
+// thread), and every block finds the digit from the P slice totals and the slice that holds it. Keys above it are selected; keys equal to it
 // fill the remaining places from the lowest group up. Every block then writes its selected
 // groups in ascending order from its place in the row: the counts of the blocks before it (each
 // block's range lies above theirs), then its own vectors in group order (vector index, then
@@ -432,10 +434,6 @@ constexpr int kBins = 4096;   // the histogram of a 12-bit pass (the 8-bit pass 
 constexpr int kTop = 512;
 constexpr int kBlock = 1024;  // threads per block
 constexpr int kMaxParts = 16;
-
-/// A row's words of `scratch`: two histogram buffers of `parts` blocks, which the passes use in
-/// turn, then each block's two counts (keys above the 512th, keys equal to it).
-__host__ __device__ constexpr int64_t row_words(int parts) { return int64_t(parts) * (2 * kBins + 2); }
 
 __device__ __forceinline__ uint32_t key_of(float x) {
     uint32_t b;
@@ -458,11 +456,11 @@ __device__ __forceinline__ void load4(const float* p, int n, uint32_t* key) {
     }
 }
 
+// Every thread of the cluster: the shared-memory writes before it are visible to every block's
+// reads after it (release on arrival, acquire on wait).
 __device__ __forceinline__ void cluster_barrier() {
-    __threadfence();
-    asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
-    asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
-    __threadfence();
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
 // One value per thread over the block: the exclusive prefix of each thread, and the block total.
@@ -490,6 +488,23 @@ __device__ __forceinline__ T block_scan(T value, T* warptot, T* warpbase, T* tot
     return warpbase[warp] + (incl - value);
 }
 
+// The sum of `value` over the warp, in every lane.
+__device__ __forceinline__ uint32_t warp_sum_u32(uint32_t value) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) value += __shfl_xor_sync(0xffffffffu, value, o);
+    return value;
+}
+
+// The inclusive prefix sum of `value` over the warp's lanes up to `lane`.
+__device__ __forceinline__ uint32_t warp_inclusive_u32(uint32_t value, int lane) {
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t v = __shfl_up_sync(0xffffffffu, value, o);
+        if (lane >= o) value += v;
+    }
+    return value;
+}
+
 template<bool GroupOnly>
 __device__ __forceinline__ void write_group(int* out, uint32_t slot, int g) {
     if constexpr (GroupOnly) out[slot] = g;
@@ -507,12 +522,18 @@ __device__ __forceinline__ uint32_t field(uint64_t packed, int i) {
 template<int NV, bool GROUP_ONLY>
 __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
     const int* position, const uint8_t* live, int tokens,
-    int* chosen, uint32_t* scratch, int64_t stride, int parts, int row_offset) {
+    int* chosen, int64_t stride, int parts, int row_offset) {
     static_assert(NV <= 4, "a vector index's count is a 16-bit field of a 64-bit scan");
+    // `hist`: this block's histogram of a pass; `slice`: the cluster's sums of this block's bin
+    // slice of it, and `slice_total` their sum; `own_counts`: this block's keys above the 512th
+    // and equal to it. Other blocks of the cluster read all four.
     __shared__ __align__(16) uint32_t hist[kBins];
+    __shared__ __align__(16) uint32_t slice[kBins / 2];
+    __shared__ uint32_t slice_total, own_counts[2];
     __shared__ uint32_t warptot[32], warpbase[32], s_total, s_digit, s_above, s_count;
     __shared__ uint64_t warptot64[32], warpbase64[32], s_total64;
     __shared__ uint32_t s_counts[2 * kMaxParts];
+    cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
 
     const int local_row = blockIdx.y;
     const int row = row_offset + local_row;
@@ -557,12 +578,13 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
 
     // The 512th best key: `prefix` under `mask` is the range holding it, `need` the places its
     // keys still fill, `count` the row's keys in it.
-    uint32_t* exchange = scratch + local_row * row_words(P);
+    const int width = kBins / P;            // the bins of a block's slice
     uint32_t prefix = 0, mask = 0, need = kTop, count = 0;
     #pragma unroll 1
     for (int pass = 0; pass < 3; ++pass) {
         const int shift = pass == 0 ? 20 : (pass == 1 ? 8 : 0);
         const uint32_t digits = pass == 2 ? 0xffu : 0xfffu;
+        // `hist` is free: every block read it before the last pass's second barrier.
         *reinterpret_cast<uint4*>(hist + 4 * tid) = make_uint4(0, 0, 0, 0);
         __syncthreads();
         #pragma unroll
@@ -571,33 +593,65 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
             for (int j = 0; j < 4; ++j)
                 if (((valid >> (4 * i + j)) & 1u) && (key[i][j] & mask) == prefix)
                     atomicAdd(&hist[(key[i][j] >> shift) & digits], 1u);
+        cluster_barrier();
+        // `slice` and `slice_total` are free: every block read them before arriving at the barrier
+        // above.
+        if (tid < width / 4) *reinterpret_cast<uint4*>(slice + 4 * tid) = make_uint4(0, 0, 0, 0);
+        if (tid == 0) slice_total = 0;
         __syncthreads();
 
-        // The row's histogram: every block publishes its own, then sums the cluster's. The two
-        // buffers alternate, so a block writing pass p + 2 has every block past pass p + 1's
-        // barrier, and done reading pass p.
-        uint32_t* buffer = exchange + int64_t(pass & 1) * P * kBins;
-        *reinterpret_cast<uint4*>(buffer + int64_t(rank) * kBins + 4 * tid) =
-            *reinterpret_cast<const uint4*>(hist + 4 * tid);
-        cluster_barrier();
-        uint4 h4 = make_uint4(0, 0, 0, 0);
-        for (int q = 0; q < P; ++q) {
-            uint4 v = *reinterpret_cast<const uint4*>(buffer + int64_t(q) * kBins + 4 * tid);
-            h4.x += v.x; h4.y += v.y; h4.z += v.z; h4.w += v.w;
+        // This block's slice of the row's histogram: thread `tid` reads four bins of block
+        // `tid / (width / 4)` (the P blocks' slices make 1024 vectors of four for every P).
+        {
+            const int source = tid / (width / 4), at = 4 * (tid % (width / 4));
+            const uint32_t* remote = cluster.map_shared_rank(hist, source);
+            const uint4 v = *reinterpret_cast<const uint4*>(remote + rank * width + at);
+            atomicAdd(&slice[at], v.x);
+            atomicAdd(&slice[at + 1], v.y);
+            atomicAdd(&slice[at + 2], v.z);
+            atomicAdd(&slice[at + 3], v.w);
         }
+        __syncthreads();
+        {
+            uint32_t part = 0;
+            for (int b = tid; b < width; b += kBlock) part += slice[b];
+            part = warp_sum_u32(part);
+            if (lane == 0 && part != 0) atomicAdd(&slice_total, part);
+        }
+        cluster_barrier();
 
-        // The digit holding the need-th best of the keys in range: the count above the digit is
-        // below `need`, and the count at or above it reaches it.
-        const uint32_t sum = (h4.x + h4.y) + (h4.z + h4.w);
-        const uint32_t below = block_scan<uint32_t>(sum, warptot, warpbase, &s_total, lane, warp);
-        const uint32_t skip = s_total - need;     // keys in range below the need-th best
-        if (below <= skip && skip < below + sum) {
-            uint32_t acc = below + h4.x;
-            if (skip < acc) { s_digit = 4 * tid; s_count = h4.x; }
-            else if (skip < (acc += h4.y)) { s_digit = 4 * tid + 1; s_count = h4.y; }
-            else if (skip < (acc += h4.z)) { s_digit = 4 * tid + 2; s_count = h4.z; }
-            else { acc += h4.w; s_digit = 4 * tid + 3; s_count = h4.w; }
-            s_above = s_total - acc;
+        // One warp finds the digit: the slice totals in bin order, the slice holding the need-th
+        // best of the keys in range, and within it the digit whose count above is below `need` and
+        // whose count at or above reaches it. Lane `l` holds the run of `width / 32` bins from
+        // `l * width / 32` of that slice.
+        if (warp == 0) {
+            const uint32_t own = lane < P ? *cluster.map_shared_rank(&slice_total, lane) : 0u;
+            const uint32_t through = warp_inclusive_u32(own, lane);
+            const uint32_t total = __shfl_sync(0xffffffffu, through, 31);
+            const uint32_t skip = total - need;     // keys in range below the need-th best
+            const int holder = __ffs(__ballot_sync(0xffffffffu, lane < P && through > skip)) - 1;
+            const uint32_t holder_below = __shfl_sync(0xffffffffu, through - own, holder);
+            const int run = width / 32;
+            const uint32_t* bins = cluster.map_shared_rank(slice, holder) + lane * run;
+            uint32_t sum = 0;
+            for (int v = 0; v < run; v += 4) {
+                const uint4 h4 = *reinterpret_cast<const uint4*>(bins + v);
+                sum += (h4.x + h4.y) + (h4.z + h4.w);
+            }
+            const uint32_t below = holder_below + warp_inclusive_u32(sum, lane) - sum;
+            if (below <= skip && skip < below + sum) {
+                uint32_t acc = below;
+                for (int v = 0; v < run; ++v) {
+                    const uint32_t c = bins[v];
+                    if (skip < acc + c) {
+                        s_digit = uint32_t(holder * width + lane * run + v);
+                        s_count = c;
+                        s_above = total - (acc + c);
+                        break;
+                    }
+                    acc += c;
+                }
+            }
         }
         __syncthreads();
         need -= s_above;
@@ -621,17 +675,19 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
             else if (k == prefix) boundary |= bit;
         }
 
-    // The blocks' counts, through `scratch` after the histograms: a block's first place in the
+    // The blocks' counts, through shared memory: a block's first place in the
     // row, and its first boundary key's place among the row's boundary keys.
     const uint32_t packed = __popc(above) | (__popc(boundary) << 16);
     block_scan<uint32_t>(packed, warptot, warpbase, &s_total, lane, warp);
-    uint32_t* counts = exchange + int64_t(2) * P * kBins;
     if (tid == 0) {
-        counts[2 * rank] = s_total & 0xffffu;
-        counts[2 * rank + 1] = s_total >> 16;
+        own_counts[0] = s_total & 0xffffu;
+        own_counts[1] = s_total >> 16;
     }
     cluster_barrier();
-    if (tid < 2 * P) s_counts[tid] = counts[tid];
+    if (tid < 2 * P) s_counts[tid] = cluster.map_shared_rank(own_counts, tid >> 1)[tid & 1];
+    // No block may leave while another still reads its shared memory: every block arrives once
+    // its reads are done and waits for the others before it returns.
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     __syncthreads();
     uint32_t base = 0, tie_base = 0;
     for (int q = 0; q < rank; ++q) {
@@ -683,11 +739,12 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
     if constexpr (!GROUP_ONLY) {
         if (rank == 0) finish_selection(out, s, tid, kBlock);
     }
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
 template<int NV, bool GROUP_ONLY>
 inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* position,
-    const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride,
+    const uint8_t* live, int tokens, int* chosen, int64_t stride,
     int row_offset, int chunk, int parts) {
     auto kernel = select_kernel<NV, GROUP_ONLY>;
     cudaLaunchConfig_t config{};
@@ -703,30 +760,30 @@ inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* p
     attributes[1].val.programmaticStreamSerializationAllowed = 1;
     config.attrs = attributes;
     config.numAttrs = 2;
-    return cudaLaunchKernelEx(&config, kernel, scores, position, live, tokens, chosen, scratch,
+    return cudaLaunchKernelEx(&config, kernel, scores, position, live, tokens, chosen,
         stride, parts, row_offset);
 }
 
 /// The radix selection of rows `row_offset ..< row_offset + chunk` of a step `stride` groups
 /// wide using the caller-planned cluster block count `parts` (2, 4, 8 or 16), picking the smallest
 /// `NV` in `{1, 2, 4}` vectors of four groups per thread so that `NV · 4096 · parts >= stride`.
-/// `scratch` holds `chunk · row_words(parts)` words; invalid `parts` or widths are refused.
+/// Invalid `parts` or widths are refused.
 template<bool GROUP_ONLY>
 inline cudaError_t launch_select_range(cudaStream_t stream, const float* scores,
-    const int* position, const uint8_t* live, int tokens, int* chosen, uint32_t* scratch,
+    const int* position, const uint8_t* live, int tokens, int* chosen,
     int64_t stride, int row_offset, int chunk, int parts) {
     if (parts != 2 && parts != 4 && parts != 8 && parts != 16) return cudaErrorInvalidValue;
     const int64_t capacity_1 = int64_t(1) * kBins * parts;
     const int64_t capacity_2 = int64_t(2) * kBins * parts;
     const int64_t capacity_4 = int64_t(4) * kBins * parts;
     if (stride <= capacity_1)
-        return launch<1, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+        return launch<1, GROUP_ONLY>(stream, scores, position, live, tokens, chosen,
             stride, row_offset, chunk, parts);
     if (stride <= capacity_2)
-        return launch<2, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+        return launch<2, GROUP_ONLY>(stream, scores, position, live, tokens, chosen,
             stride, row_offset, chunk, parts);
     if (stride <= capacity_4)
-        return launch<4, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+        return launch<4, GROUP_ONLY>(stream, scores, position, live, tokens, chosen,
             stride, row_offset, chunk, parts);
     return cudaErrorInvalidValue;
 }
