@@ -1044,6 +1044,15 @@ fn driver_context_bytes(nvml_bytes: u64, created_bytes: u64, private_bytes: u64)
 mod tests {
     use super::*;
 
+    /// Starts a thread that retains as a copy thread does: with a capability of its own, admitted
+    /// at once, since the Transfer Server serves no online steps.
+    fn spawn_copy_thread<T: Send + 'static>(
+        work: impl FnOnce(&Background) -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        platform::background::spawn(std::thread::Builder::new(), Admission::Immediate, work)
+            .expect("the operating system starts a thread")
+    }
+
     #[test]
     fn driver_context_bytes_deducts_created_and_private_storage_across_reretains() {
         // Cold retain with no created handles reports the pure CUDA primary context.
@@ -1271,40 +1280,44 @@ mod tests {
         });
 
         let slot = Arc::clone(&contexts.slots[0]);
-        let attempts = AtomicUsize::new(0);
-        // Attempt 1 hits OOM -> reclaim frees `calibrated_bytes` -> attempt 2 succeeds.
-        let session = slot
-            .retain_with(|device, read_only_registration| {
-                if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
-                    return Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true));
-                }
-                Ok((
-                    Arc::new(Session {
-                        device,
-                        read_only_registration,
-                        live: Mutex::new(None),
-                    }),
-                    calibrated_bytes,
-                    0,
-                    calibrated_bytes,
-                ))
-            })
-            .expect("second attempt after positive reclaim must succeed");
-        assert_eq!(session.device, DeviceId(0));
-        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        // The test thread is no thread `background::spawn` started: the retains run on one that
+        // `background::run` starts, as the copy threads' retains run on theirs.
+        platform::background::run(Admission::Immediate, |background| {
+            let attempts = AtomicUsize::new(0);
+            // Attempt 1 hits OOM -> reclaim frees `calibrated_bytes` -> attempt 2 succeeds.
+            let session = slot
+                .retain_with(background, |device, read_only_registration| {
+                    if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                        return Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true));
+                    }
+                    Ok((
+                        Arc::new(Session {
+                            device,
+                            read_only_registration,
+                            live: Mutex::new(None),
+                        }),
+                        calibrated_bytes,
+                        0,
+                        calibrated_bytes,
+                    ))
+                })
+                .expect("second attempt after positive reclaim must succeed");
+            assert_eq!(session.device, DeviceId(0));
+            assert_eq!(attempts.load(Ordering::Acquire), 2);
 
-        // When reclaim returns `freed == 0` (exhausted), `retain_with` stops immediately instead of
-        // spinning or repeating arbitrary retries.
-        let exhausted_attempts = AtomicUsize::new(0);
-        let err = slot
-            .retain_with(|_, _| {
-                exhausted_attempts.fetch_add(1, Ordering::AcqRel);
-                Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true))
-            })
-            .err()
-            .expect("OOM after exhausted reclaim must fail");
-        assert!(err.contains("CUDA_ERROR_OUT_OF_MEMORY"));
-        assert_eq!(exhausted_attempts.load(Ordering::Acquire), 1);
+            // When reclaim returns `freed == 0` (exhausted), `retain_with` stops immediately instead of
+            // spinning or repeating arbitrary retries.
+            let exhausted_attempts = AtomicUsize::new(0);
+            let err = slot
+                .retain_with(background, |_, _| {
+                    exhausted_attempts.fetch_add(1, Ordering::AcqRel);
+                    Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true))
+                })
+                .err()
+                .expect("OOM after exhausted reclaim must fail");
+            assert!(err.contains("CUDA_ERROR_OUT_OF_MEMORY"));
+            assert_eq!(exhausted_attempts.load(Ordering::Acquire), 1);
+        });
 
         contexts.begin_shutdown();
         drop(slot);
@@ -1413,9 +1426,9 @@ mod tests {
         // second must wait on GPU 0's per-slot `changing` condvar and reuse the first's session.
         let slot0_a = Arc::clone(&contexts.slots[0]);
         let retains_a = Arc::clone(&gpu0_retains);
-        let t0a = std::thread::spawn(move || {
+        let t0a = spawn_copy_thread(move |background| {
             slot0_a.session_with(|| {
-                slot0_a.retain_with(|dev, ro| {
+                slot0_a.retain_with(background, |dev, ro| {
                     retains_a.fetch_add(1, Ordering::AcqRel);
                     make_dummy_session(dev, ro)
                 })
@@ -1428,9 +1441,9 @@ mod tests {
 
         let slot0_b = Arc::clone(&contexts.slots[0]);
         let retains_b = Arc::clone(&gpu0_retains);
-        let t0b = std::thread::spawn(move || {
+        let t0b = spawn_copy_thread(move |background| {
             slot0_b.session_with(|| {
-                slot0_b.retain_with(|dev, ro| {
+                slot0_b.retain_with(background, |dev, ro| {
                     retains_b.fetch_add(1, Ordering::AcqRel);
                     make_dummy_session(dev, ro)
                 })
@@ -1441,8 +1454,8 @@ mod tests {
         // immediately without blocking on GPU 0.
         let slot1 = Arc::clone(&contexts.slots[1]);
         let (gpu1_done_tx, gpu1_done_rx) = mpsc::sync_channel(1);
-        let t1 = std::thread::spawn(move || {
-            let res = slot1.session_with(|| slot1.retain_with(make_dummy_session));
+        let t1 = spawn_copy_thread(move |background| {
+            let res = slot1.session_with(|| slot1.retain_with(background, make_dummy_session));
             let _ = gpu1_done_tx.send(res);
         });
 
@@ -1524,8 +1537,8 @@ mod tests {
         // First hold retains the context (representing either a Fabric or non-Fabric GPU).
         let first_hold = contexts.hold(DeviceId(0)).unwrap();
         let slot_for_retain = Arc::clone(&slot);
-        let retain_thread = std::thread::spawn(move || {
-            slot_for_retain.session_with(|| slot_for_retain.retain_with(make_session))
+        let retain_thread = spawn_copy_thread(move |background| {
+            slot_for_retain.session_with(|| slot_for_retain.retain_with(background, make_session))
         });
 
         match receiver
