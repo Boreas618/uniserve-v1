@@ -109,7 +109,10 @@ pub(super) struct PrepareInputs {
 }
 
 /// Builds, verifies, compiles, and stages a candidate generation beside live serving.
-pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs) -> Result<(Prepared, Vec<String>)> {
+pub(super) fn prepare_generation(
+    background: &Background,
+    inputs: PrepareInputs,
+) -> Result<(Prepared, Vec<String>)> {
     let PrepareInputs {
         generation,
         stated_graphs,
@@ -217,7 +220,8 @@ pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs)
     // The models this process opens for the generation: its binding counts every open of a
     // rank's model, and the preparation is the only one that opens any while it runs.
     let opened_before = binding.opens();
-    generation::kernels(background, 
+    generation::kernels(
+        background,
         &workers,
         (generation, options.as_ref()),
         &binding,
@@ -370,7 +374,8 @@ pub(super) enum CommitOutcome {
 /// `Item::Process` reservation across local and peer ranks (releasing any co-resident same-PID
 /// over-charge before KV growth), and refreshes the unaccounted-memory baseline.
 pub(in crate::process) fn settle_retired_predecessor(
-    background: &Background, schedulers: &[Sender<crate::scheduler::Message>],
+    background: &Background,
+    schedulers: &[Sender<crate::scheduler::Message>],
     binding: &binding::WeightBinding,
     predecessor: u64,
 ) -> bool {
@@ -432,7 +437,7 @@ struct GrowStep {
 /// All growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) converge here so rounds never interleave and every waiting admin
 /// `ResizeCache { Grow }` caller receives its `Operated` reply when the chain settles.
-pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop, mut state: GrowState) {
+pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
         move |background| -> Result<GrowStep> {
@@ -535,7 +540,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                     && update_steady
                     && !lock(&proc.storage.switch_host).has_active_reclaim()
                 {
-                    dispatch_grow_round(background, proc, *next);
+                    dispatch_grow_round(proc, *next);
                     return;
                 }
                 let schedulers = next.schedulers;
@@ -573,7 +578,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                 let queued = std::mem::take(&mut proc.storage.growth.next_waiters);
                 if retrigger {
                     proc.storage.growth.waiters = queued;
-                    proc.request_grow(background, super::GrowTrigger::ReclaimLifted);
+                    proc.request_grow(super::GrowTrigger::ReclaimLifted);
                     if !proc.storage.growth.in_flight {
                         for (front, id) in proc.storage.growth.take_all_waiters() {
                             proc.operated(front, id, Ok(None));

@@ -61,7 +61,8 @@ use platform::Background;
 /// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified reclaim pass
 /// while allowing disjoint GPU/region groups to reclaim in parallel.
 pub(crate) fn reclaim_queued_gpu(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
@@ -72,7 +73,8 @@ pub(crate) fn reclaim_queued_gpu(
     let Some((bytes, start_lift_epoch)) = lock(switch_host).take_queued(gpu) else {
         return Ok(());
     };
-    reclaim_gpu_inner(background, 
+    reclaim_gpu_inner(
+        background,
         schedulers,
         head,
         binding,
@@ -480,7 +482,8 @@ pub(super) fn reclaim_gpu_with_deadline(
 }
 
 fn reclaim_gpu_inner(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
@@ -557,7 +560,8 @@ fn reclaim_gpu_inner(
         None
     };
 
-    let outcome = reclaim_claimed_regions(background, 
+    let outcome = reclaim_claimed_regions(
+        background,
         schedulers,
         head,
         binding,
@@ -677,7 +681,8 @@ type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 /// candidates for an already-claimed region group, returning `Some((reclaimed,
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
@@ -976,7 +981,8 @@ fn reclaim_claimed_regions(
         };
         let dual_peer = dual_info.map(|info| info.peer_region);
         if let Some(info) = dual_info {
-            let parked_released = release_parked_owned_tail(background, 
+            let parked_released = release_parked_owned_tail(
+                background,
                 &release_ctx,
                 inbox,
                 &mut candidate,
@@ -1057,7 +1063,8 @@ fn reclaim_claimed_regions(
                             );
                             let release_from = pos.max(bounded as usize);
                             if release_from < candidate.table.len() {
-                                let released = release_region_tail(background, 
+                                let released = release_region_tail(
+                                    background,
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
@@ -1072,7 +1079,8 @@ fn reclaim_claimed_regions(
                         }
                         None => {
                             let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
-                            let released = release_region_tail(background, 
+                            let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
@@ -1209,7 +1217,8 @@ fn reclaim_claimed_regions(
                                 );
                                 let release_from = pos.max(bounded as usize);
                                 if release_from < candidate.table.len() {
-                                    let released = release_region_tail(background, 
+                                    let released = release_region_tail(
+                                        background,
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
@@ -1223,7 +1232,8 @@ fn reclaim_claimed_regions(
                             }
                             None => {
                                 let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
-                                let released = release_region_tail(background, 
+                                let released = release_region_tail(
+                                    background,
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
@@ -1242,7 +1252,8 @@ fn reclaim_claimed_regions(
                                     units,
                                     reach,
                                 )? {
-                                    let released = release_region_tail(background, 
+                                    let released = release_region_tail(
+                                        background,
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
@@ -1344,7 +1355,8 @@ fn reclaim_claimed_regions(
                 if let Some((pos, bounded)) =
                     partial_release_from(inbox, &candidate, kept, units, reach)?
                 {
-                    let released = release_region_tail(background, 
+                    let released = release_region_tail(
+                        background,
                         &release_ctx,
                         inbox,
                         &mut candidate,
@@ -1384,7 +1396,8 @@ fn reclaim_claimed_regions(
             Some(Bounded::Unkept { .. }) => None,
         };
         if let Some((pos, bounded)) = release_plan {
-            let released = release_region_tail(background, 
+            let released = release_region_tail(
+                background,
                 &release_ctx,
                 inbox,
                 &mut candidate,
@@ -1477,7 +1490,8 @@ fn reclaim_claimed_regions(
                 };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
-                let parked_released = release_parked_owned_tail(background, 
+                let parked_released = release_parked_owned_tail(
+                    background,
                     &release_ctx,
                     inbox,
                     &mut candidate,
@@ -1603,7 +1617,8 @@ fn reclaim_claimed_regions(
                         );
                         let release_from = first.max(bounded as usize);
                         if release_from < candidate.table.len() {
-                            let released = release_region_tail(background, 
+                            let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
@@ -1627,7 +1642,8 @@ fn reclaim_claimed_regions(
                         if let Some((pos, bounded)) =
                             partial_release_from(inbox, &candidate, kept, units, reach)?
                         {
-                            let released = release_region_tail(background, 
+                            let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,

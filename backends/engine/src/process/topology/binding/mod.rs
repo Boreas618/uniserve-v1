@@ -757,11 +757,13 @@ impl WeightBinding {
             let submission = rank.worker().and_then(|worker| {
                 worker.control(
                     format!("{label} on rank {}", rank.rank),
-                    Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                        // A weight binding that stopped waiting has nothing to be told.
-                        let _ = value.send(work(background, runners)?);
-                        Ok(())
-                    }),
+                    Box::new(
+                        move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                            // A weight binding that stopped waiting has nothing to be told.
+                            let _ = value.send(work(background, runners)?);
+                            Ok(())
+                        },
+                    ),
                 )
             });
             submitted.push((submission, produced));
@@ -1002,7 +1004,9 @@ impl WeightBinding {
     fn reserve_here(&self, background: &Background) -> Result<()> {
         let _ = self
             .ledger
-            .reserve_here(background, &self.ranks, |label, work| self.each(label, work))?;
+            .reserve_here(background, &self.ranks, |label, work| {
+                self.each(label, work)
+            })?;
         Ok(())
     }
 
@@ -1241,21 +1245,23 @@ impl WeightBinding {
     fn restore_local_ranks(&self, stale: bool) -> Result<()> {
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
-            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                {
-                    let mut graphs = lock(&graphs);
-                    let quiet = platform::quiesce(background, graphs.device())?;
-                    graphs.restore(&quiet)?;
-                }
-                crate::profiling::storage_remapped();
-
-                if stale {
-                    for runner in runners.iter_mut() {
-                        runner.weights_changed()?;
+            Box::new(
+                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                    {
+                        let mut graphs = lock(&graphs);
+                        let quiet = platform::quiesce(background, graphs.device())?;
+                        graphs.restore(&quiet)?;
                     }
-                }
-                Ok(())
-            })
+                    crate::profiling::storage_remapped();
+
+                    if stale {
+                        for runner in runners.iter_mut() {
+                            runner.weights_changed()?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
         })
         .map(drop)
     }
@@ -1376,16 +1382,18 @@ impl WeightBinding {
         // without calling CUDA, NVML, or Storage Server RPCs.
         let planned = self.each("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
-            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                let mut per_runner = Vec::new();
-                for (runner_index, runner) in runners.iter().enumerate() {
-                    let items = runner.graphs().plan_instantiate()?;
-                    if !items.is_empty() {
-                        per_runner.push((runner_index, items));
+            Box::new(
+                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                    let mut per_runner = Vec::new();
+                    for (runner_index, runner) in runners.iter().enumerate() {
+                        let items = runner.graphs().plan_instantiate()?;
+                        if !items.is_empty() {
+                            per_runner.push((runner_index, items));
+                        }
                     }
-                }
-                Ok((number, device, per_runner))
-            })
+                    Ok((number, device, per_runner))
+                },
+            )
         })?;
 
         if planned
@@ -1429,14 +1437,16 @@ impl WeightBinding {
         let ready: Vec<Mutex<Option<_>>> = ready.into_iter().map(|v| Mutex::new(Some(v))).collect();
         self.each("installing instantiated warm-up graphs", |index, _| {
             let done = lock(&ready[index]).take().unwrap_or_default();
-            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                for (runner_index, items) in done {
-                    if let Some(runner) = runners.get(runner_index) {
-                        runner.graphs().install_instantiated(items);
+            Box::new(
+                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                    for (runner_index, items) in done {
+                        if let Some(runner) = runners.get(runner_index) {
+                            runner.graphs().install_instantiated(items);
+                        }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
         })?;
         Ok(())
     }
@@ -1531,7 +1541,8 @@ impl WeightBinding {
     /// [`OperatedReply`], or returns `Err(operation)` when the operation belongs to another
     /// subsystem.
     pub(crate) fn run_data_operation(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         operation: DataOperation,
     ) -> anyhow::Result<std::result::Result<OperatedReply, DataOperation>> {
         use DataOperation as Op;

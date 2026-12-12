@@ -345,7 +345,7 @@ impl LoadedRank {
     /// # Errors
     ///
     /// A rank of no device, or what a bucket's sizing walk fails with.
-    pub(crate) fn size_replay_workspaces(&mut self) -> Result<()> {
+    pub(crate) fn size_replay_workspaces(&mut self, background: &Background) -> Result<()> {
         let device = self
             .model_runner
             .device()
@@ -357,7 +357,8 @@ impl LoadedRank {
 
         let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
         let partitionings = self.model_runner.partitionings(&text.block_axes);
-        let (reached, state) = size_sanitizer_workspaces(background, 
+        let (reached, state) = size_sanitizer_workspaces(
+            background,
             &self.model_runner,
             (&text.model, &text.config, &text.cache),
             (device, &self.kernels),
@@ -697,7 +698,8 @@ impl WeightsLoadedHook {
 }
 
 pub(crate) fn load_ranks(
-    background: &Background, model_runners: Vec<ModelRunner>,
+    background: &Background,
+    model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
     meeting: Meeting,
@@ -817,17 +819,18 @@ pub(crate) fn load_ranks_with_hook(
                     std::thread::Builder::new().name(format!("rank-load-{index}")),
                     scope,
                     move |background| {
-                    let _ctx = slot_ctx.enter();
-                    load_rank(background,
-                        model_runner,
-                        host,
-                        union,
-                        meets,
-                        (backing, profilers, profile_role),
-                        (index, host_share),
-                        weights_loaded,
-                    )
-                },
+                        let _ctx = slot_ctx.enter();
+                        load_rank(
+                            background,
+                            model_runner,
+                            host,
+                            union,
+                            meets,
+                            (backing, profilers, profile_role),
+                            (index, host_share),
+                            weights_loaded,
+                        )
+                    },
                 )
                 .context("starting a rank's load")?;
             handles.push((rank, handle));
@@ -1437,7 +1440,8 @@ fn load_rank(
                 Some(collective) => {
                     let idx = collective.member.map(|(index, _)| index);
                     let members = idx.and_then(|i| collective.groups.get(i).cloned());
-                    groups_guard.group = group_over(background, 
+                    groups_guard.group = group_over(
+                        background,
                         &host,
                         device,
                         runtime,
@@ -1465,7 +1469,8 @@ fn load_rank(
             for kind in model_runner.block_collectives()? {
                 let idx = kind.collective.member.map(|(index, _)| index);
                 let members = idx.and_then(|i| kind.collective.groups.get(i).cloned());
-                let formed = group_over(background, 
+                let formed = group_over(
+                    background,
                     &host,
                     device,
                     runtime,
@@ -1643,7 +1648,8 @@ fn load_rank(
         let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));
-        let mut profiled = model_runner.runner(background, 
+        let mut profiled = model_runner.runner(
+            background,
             Arc::clone(&meta),
             meta_config.clone(),
             Graphs::meta(Arc::clone(&unserved), inputs),
@@ -1689,7 +1695,8 @@ fn load_rank(
                 // its one member.
                 let beside = match &union {
                     Some(_) => Vec::new(),
-                    None => profile_instances(background, 
+                    None => profile_instances(
+                        background,
                         &model_runner,
                         profilers.saturating_sub(1),
                         (&layout, &experts),
@@ -1724,7 +1731,8 @@ fn load_rank(
         // serving. A shadow rank computes its own probe steps alone.
         let widest = match backing {
             Backing::Sanitizer { .. } => None,
-            Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(background, 
+            Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(
+                background,
                 &model_runner,
                 (&meta, &layout),
                 &unserved,
@@ -1999,7 +2007,7 @@ fn load_rank(
             // replay workspaces here; a rank loaded with no compiler is given its modules by its
             // caller, which sizes them once it has (`LoadedRank::size_replay_workspaces`).
             if compiler.is_some() {
-                rank.size_replay_workspaces()?;
+                rank.size_replay_workspaces(background)?;
             }
             return Ok(rank);
         }
@@ -2292,7 +2300,8 @@ fn load_rank(
     let partitionings = model_runner.partitionings(&groups_guard.block_axes);
     let planning = if computes_tokens {
         let profiled = peaks.graph;
-        let pass = plan_load(background, 
+        let pass = plan_load(
+            background,
             &model_runner,
             (&model, &meta_config, &meta_cache),
             (device, &kernels),
@@ -2358,7 +2367,8 @@ fn load_rank(
             .context("stating the media calls the rank captures")?;
         let stream = Stream::with_least_priority(device)
             .with_context(|| format!("creating device {}'s stream", device.0))?;
-        let plan = MediaRunner::plan_load(background, 
+        let plan = MediaRunner::plan_load(
+            background,
             &model,
             (&computes, &captures),
             &partitionings,
@@ -2407,8 +2417,15 @@ fn load_rank(
     };
     regions.push(("expert transport", transport));
     check_slot_alive()?;
-    let (slots, (units, first)) =
-        model_runner.divide(background, &client, device, &host, model.as_ref(), &layout, &regions)?;
+    let (slots, (units, first)) = model_runner.divide(
+        background,
+        &client,
+        device,
+        &host,
+        model.as_ref(),
+        &layout,
+        &regions,
+    )?;
     let replaces = host
         .all_reduce_min(&[i64::from(!replaces_local)])
         .context("agreeing whether the ranks replace processes of their epoch")?[0]
@@ -2430,7 +2447,8 @@ fn load_rank(
     // refuses rather than growing the process beside what the division counted.
     let planning = match planning {
         Some(held) if reslotted => {
-            let pass = plan_load(background, 
+            let pass = plan_load(
+                background,
                 &model_runner,
                 (&model, &meta_config, &meta_cache),
                 (device, &kernels),
@@ -2456,7 +2474,11 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
-    let unit = model_runner.segment_granularity(background, device, client.runtime().map(|r| r.as_ref()))?;
+    let unit = model_runner.segment_granularity(
+        background,
+        device,
+        client.runtime().map(|r| r.as_ref()),
+    )?;
     let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,
@@ -2541,7 +2563,14 @@ fn plan_load(
     let stream = Stream::with_least_priority(device)
         .with_context(|| format!("creating device {}'s stream", device.0))?;
     let growing_region = region.is_none();
-    let graphs = Graphs::load_planning(background, stream, Arc::clone(kernels), inputs, profiles, region)?;
+    let graphs = Graphs::load_planning(
+        background,
+        stream,
+        Arc::clone(kernels),
+        inputs,
+        profiles,
+        region,
+    )?;
 
     let member = match union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -2552,7 +2581,8 @@ fn plan_load(
         )?,
         None => None,
     };
-    let mut runner = model_runner.runner(background, 
+    let mut runner = model_runner.runner(
+        background,
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2678,7 +2708,8 @@ fn plan_load(
 /// launching kernels, and the device state the calls keep (`Profiles::state`), which the
 /// sanitizer runner's region holds at its start.
 fn size_sanitizer_workspaces(
-    background: &Background, model_runner: &ModelRunner,
+    background: &Background,
+    model_runner: &ModelRunner,
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
         &StepConfig,
@@ -2707,7 +2738,8 @@ fn size_sanitizer_workspaces(
         )?,
         None => None,
     };
-    let mut runner = model_runner.runner(background, 
+    let mut runner = model_runner.runner(
+        background,
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2923,7 +2955,8 @@ pub(super) fn widest_runner(model_runner: &ModelRunner) -> Option<ModelRunner> {
 ///
 /// What the runner or a forward refuses.
 fn widest_peaks(
-    background: &Background, model_runner: &ModelRunner,
+    background: &Background,
+    model_runner: &ModelRunner,
     (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
     unserved: &Arc<Generation>,
     (device, group, union): (DeviceId, Option<&Arc<ops::Group>>, Option<&UnionMember>),
@@ -2945,7 +2978,8 @@ fn widest_peaks(
     };
     let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
     let inputs = step::ModelRunner::input_bytes(&config, meta.as_ref())?;
-    let mut runner = widest.runner(background, 
+    let mut runner = widest.runner(
+        background,
         Arc::clone(meta),
         config,
         Graphs::meta(Arc::clone(unserved), inputs),
@@ -2980,7 +3014,8 @@ fn widest_peaks(
 }
 
 fn profile_instances(
-    background: &Background, model_runner: &ModelRunner,
+    background: &Background,
+    model_runner: &ModelRunner,
     count: usize,
     (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
     (unserved, inputs): (&Arc<Generation>, u64),
@@ -2992,7 +3027,8 @@ fn profile_instances(
             .load_text(&weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
         let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
-        let mut runner = model_runner.runner(background, 
+        let mut runner = model_runner.runner(
+            background,
             model,
             config,
             Graphs::meta(Arc::clone(unserved), inputs),
@@ -3097,7 +3133,8 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 /// `meet` is where the group's ranks in this process meet before each collective launch outside
 /// a capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
 pub(crate) fn group_over(
-    background: &Background, host: &HostGroup,
+    background: &Background,
+    host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
@@ -3105,7 +3142,8 @@ pub(crate) fn group_over(
     meet: Option<Arc<ops::collective::Meeting>>,
     least_priority: bool,
 ) -> Result<Option<Arc<ops::Group>>> {
-    let communicator = communicator_over(background, host, device, runtime, collective, communicates)?;
+    let communicator =
+        communicator_over(background, host, device, runtime, collective, communicates)?;
 
     communicator
         .map(|communicator| {

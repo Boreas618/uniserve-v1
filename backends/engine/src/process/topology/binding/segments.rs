@@ -267,31 +267,35 @@ impl WeightBinding {
                     // thread's driver calls enter in the slack of the online steps in flight.
                     let admission =
                         platform::Admission::Slack(platform::step_slack::StepSlack::new());
-                    let handle = slot_ctx.spawn_background_scoped(scope, admission, move |background| -> Result<Option<CacheTable>> {
-                        let result = platform::reclaim::relaxed(|| work.run(&cache, &*client));
-                        // Always drop `work` before locking `cache` so uncommitted RAII rollback
-                        // never re-enters `cache`.
-                        drop(work);
-                        if let Err(error) = result {
-                            if !error.is_partial_unmap() {
+                    let handle = slot_ctx.spawn_background_scoped(
+                        scope,
+                        admission,
+                        move |background| -> Result<Option<CacheTable>> {
+                            let result = platform::reclaim::relaxed(|| work.run(&cache, &*client));
+                            // Always drop `work` before locking `cache` so uncommitted RAII rollback
+                            // never re-enters `cache`.
+                            drop(work);
+                            if let Err(error) = result {
+                                if !error.is_partial_unmap() {
+                                    let cache_guard = lock(&cache);
+                                    publish(gauge.as_deref(), &cache_guard);
+                                    drop(cache_guard);
+                                    // The runs placed stay those of the segments the arena maps.
+                                    let _ = place_units(&client, &cache);
+                                }
+                                return Err(error);
+                            }
+                            let table = {
                                 let cache_guard = lock(&cache);
                                 publish(gauge.as_deref(), &cache_guard);
-                                drop(cache_guard);
-                                // The runs placed stay those of the segments the arena maps.
-                                let _ = place_units(&client, &cache);
-                            }
-                            return Err(error);
-                        }
-                        let table = {
-                            let cache_guard = lock(&cache);
-                            publish(gauge.as_deref(), &cache_guard);
-                            segment_table(&cache_guard, reported_region)
-                        };
-                        // The segments given back hold no unit a handoff can read: their runs
-                        // leave the rank's statement at its Storage Server.
-                        place_units(&client, &cache)?;
-                        Ok(table)
-                    });
+                                segment_table(&cache_guard, reported_region)
+                            };
+                            // The segments given back hold no unit a handoff can read: their runs
+                            // leave the rank's statement at its Storage Server.
+                            place_units(&client, &cache)?;
+                            Ok(table)
+                        },
+                    );
                     (slot, handle)
                 })
                 .collect();
@@ -2843,7 +2847,12 @@ impl WeightBinding {
     /// local GPU matching `gpu` back to the CUDA driver (`cuMemRelease`) up to `target_bytes`
     /// (`u64::MAX` releases all free slabs on `gpu`), flushing deferred reclaim entries and
     /// settling `Item::Process` when bytes were freed.
-    pub(crate) fn release_free_slabs_for_gpu(&self, background: &Background, gpu: [u8; 16], target_bytes: u64) -> u64 {
+    pub(crate) fn release_free_slabs_for_gpu(
+        &self,
+        background: &Background,
+        gpu: [u8; 16],
+        target_bytes: u64,
+    ) -> u64 {
         if target_bytes == 0 {
             return 0;
         }
@@ -2859,7 +2868,12 @@ impl WeightBinding {
     /// Returns parked free physical slabs held in this process's resident [`SlabPool`] across
     /// local CUDA ordinals `devices` up to `target_bytes` (`u64::MAX` releases all free slabs),
     /// flushing deferred reclaim entries and settling `Item::Process` when bytes were freed.
-    pub(super) fn release_free_slabs_for_devices(&self, background: &Background, devices: &[u32], target_bytes: u64) -> u64 {
+    pub(super) fn release_free_slabs_for_devices(
+        &self,
+        background: &Background,
+        devices: &[u32],
+        target_bytes: u64,
+    ) -> u64 {
         let device_ids: Vec<DeviceId> = devices
             .iter()
             .copied()

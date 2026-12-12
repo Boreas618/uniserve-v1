@@ -433,7 +433,8 @@ fn elapsed_ms(began: Instant) -> f64 {
 /// A quota that refuses the reservation, a rank's failure to read its room, or a scheduler that
 /// stopped; the start fails then.
 pub(crate) fn ready_promotion(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
@@ -994,7 +995,8 @@ fn precopy_beside(
 /// A device or quota that refuses the graph pools or the reservation, or a scheduler that
 /// stopped; nothing admits then, unless the scheduler stopped after its `Resume`.
 pub(crate) fn promote(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: Option<&StorageClient>,
     binding: &WeightBinding,
     readied: bool,

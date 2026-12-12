@@ -233,7 +233,8 @@ pub(super) fn return_peer_borrowed_segments(
 /// `DualPool::free_slots` (`peer_borrowed == 0 && parked_owned > 0`), without issuing
 /// `Message::Bound`, evicting cached prefix blocks, or unmapping any live VA slot.
 pub(super) fn release_parked_owned_tail(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     info: DualLayout,
@@ -262,7 +263,8 @@ pub(super) fn release_parked_owned_tail(
     if release_from >= candidate.table.len() {
         return Ok(0);
     }
-    release_region_tail(background, 
+    release_region_tail(
+        background,
         ctx,
         inbox,
         candidate,
@@ -284,7 +286,8 @@ pub(super) fn release_parked_owned_tail(
 /// reclaimable now: the refusal is recorded in `tally`, the pass leaves the region alone
 /// ([`ReclaimCandidate::leave`]) and goes on with the other regions, and `Ok(0)` is returned.
 pub(super) fn release_region_tail(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     (release_from, bounded_mapped): (usize, u32),
@@ -359,7 +362,9 @@ pub(super) fn release_region_tail(
         }
         // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
         // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
-        let _ = ctx.binding.release_free_slabs_for_gpu(background, ctx.gpu, u64::MAX);
+        let _ = ctx
+            .binding
+            .release_free_slabs_for_gpu(background, ctx.gpu, u64::MAX);
         for &touched_gpu in &candidate.touched_gpus {
             if touched_gpu != ctx.gpu {
                 let _ = ctx
