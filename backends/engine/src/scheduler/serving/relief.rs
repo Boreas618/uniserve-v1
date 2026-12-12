@@ -502,6 +502,7 @@ impl Scheduler {
             .loading
             .iter()
             .find(|loading| loading.load.request() == id);
+        let growing_step = loading.is_none();
         let step = match loading {
             Some(loading) => {
                 let lacking = self.load_lacks(loading).max(1) as u64;
@@ -612,6 +613,25 @@ impl Scheduler {
                     self.request_arena_expansion(rw, bytes, false, 0);
                 }
             }
+        }
+
+        // An expansion's completion or cancellation wakes shortage waiters.
+        // Let the allocator report its new room before reclaiming any holders
+        // that the incoming continuations can use in place.
+        if growing_step && !lack.is_empty() {
+            if lack
+                .bytes()
+                .into_iter()
+                .any(|(arena, _)| self.arenas.is_expanding(arena))
+                && self.handoff.imports.values().any(|entry| {
+                    entry.home == index && entry.is_precopy() && !entry.held.is_empty()
+                })
+            {
+                self.take(Input::DeferShortage { request: id });
+                self.perform();
+                return;
+            }
+            self.abandon_followers_on_group(index);
         }
 
         // The group's loads under way: each request loading there, the places its placed pages
