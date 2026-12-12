@@ -145,6 +145,17 @@ pub enum Input {
     },
     /// Return a lend of `(client, owner)`.
     GiveBack { client: ClientId, owner: OwnerId },
+    /// Transfer the lend of `(client, owner)`, which lies in host memory as a whole, to the
+    /// session `to` that imports it ([`BufferPool::transfer_lend`]).
+    TransferLend {
+        client: ClientId,
+        owner: OwnerId,
+        to: ClientId,
+    },
+    /// The importer returns the lend of `(client, owner)` transferred to it: the transfer ends and
+    /// its blocks are released ([`BufferPool::end_transfer`]). A trace's give-back of a lend that
+    /// no longer stands is this step ([`BufferPool::return_lend`]).
+    ReturnTransfer { client: ClientId, owner: OwnerId },
     /// Peer `peer` returned its borrow of one lend on the connection that holds it.
     ReleaseBorrows {
         peer: u64,
@@ -369,6 +380,8 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         Input::Tick(_)
         | Input::ReleaseHolds(_)
         | Input::GiveBack { .. }
+        | Input::TransferLend { .. }
+        | Input::ReturnTransfer { .. }
         | Input::ReleaseBorrows { .. }
         | Input::Revoked(_)
         | Input::RetireRegion { .. } => spec_responds(pre, post, |o: Output| o is Changed),
@@ -542,9 +555,9 @@ pub open(crate) spec fn spec_step_frame(
                 ==> super::borrows_unchanged_frame(pre, post)
         }
         Input::ReleaseBorrows { peer, lend } => {
-            &&& peer < super::lends::REVOKING
+            &&& peer < super::lends::REVOKING && peer & super::lends::TRANSFERRED == 0
                 ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
-            &&& peer >= super::lends::REVOKING
+            &&& peer >= super::lends::REVOKING || peer & super::lends::TRANSFERRED != 0
                 ==> super::borrows_unchanged_frame(pre, post)
         }
         Input::Tick(_)
@@ -614,9 +627,9 @@ proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input:
                     ==> super::borrows_unchanged_frame(pre, post)
             }
             Input::ReleaseBorrows { peer, lend } => {
-                &&& peer < super::lends::REVOKING
+                &&& peer < super::lends::REVOKING && peer & super::lends::TRANSFERRED == 0
                     ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
-                &&& peer >= super::lends::REVOKING
+                &&& peer >= super::lends::REVOKING || peer & super::lends::TRANSFERRED != 0
                     ==> super::borrows_unchanged_frame(pre, post)
             }
             Input::Tick(_)
@@ -662,6 +675,7 @@ impl Machine for BufferPool {
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Close { client, budget } => {
+                // The lends transferred to the session end with it ([`BufferPool::end`]).
                 self.end_budgeted(client, budget);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
@@ -782,6 +796,16 @@ impl Machine for BufferPool {
                 proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.respond(Output::Changed(changed));
                 proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
+            }
+            Input::TransferLend { client, owner, to } => {
+                let changed = self.transfer_lend(client, owner, to);
+                self.respond(Output::Changed(changed));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::ReturnTransfer { client, owner } => {
+                let changed = self.end_transfer(client, owner);
+                self.respond(Output::Changed(changed));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::ReleaseBorrows { peer, lend } => {
                 let changed = self.release_borrows(peer, lend);

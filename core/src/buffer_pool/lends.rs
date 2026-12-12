@@ -223,8 +223,238 @@ pub const REVOKING: u64 = 0x8000_0000_0000_0000;
 /// borrow `(TRANSFERRED | to, client, owner)` holds the blocks of a lend transferred to session
 /// `to` ([`BufferPool::transfer_lend`]). A connection's number never reaches this bit: a borrow
 /// by a peer that does is refused, a disconnection of one ends nothing, and only the transfer's
-/// own end ([`BufferPool::return_lend`], [`BufferPool::end_transfers_to`]) returns such a borrow.
-pub(crate) const TRANSFERRED: u64 = 0x4000_0000_0000_0000;
+/// own end ([`BufferPool::return_lend`], or the close of the importing session) returns such a
+/// borrow.
+pub const TRANSFERRED: u64 = 0x4000_0000_0000_0000;
+
+/// The borrow that holds the blocks of the transfer `record`: the importing session's holder and
+/// the lender's name.
+pub(crate) open spec fn transfer_key(record: ((ClientId, OwnerId), Transfer)) -> (u64, ClientId, OwnerId) {
+    ((TRANSFERRED | (record.1.to as u64)) as u64, record.0.0, record.0.1)
+}
+
+/// The invariant of the transfer records ([`BufferPool::transfer_lend`]): every record names a
+/// lender no other record names, the borrow that holds its blocks stands, and its importing
+/// session is open. So the borrow of a transfer ends only with its record
+/// ([`BufferPool::end_transfer`]), and a session closes only once the transfers to it ended.
+#[verifier::opaque]
+pub(crate) open spec fn transfers_wf(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+) -> bool {
+    &&& forall|i: int| 0 <= i < transfers.len() ==> borrows.contains(#[trigger] transfer_key(transfers[i]))
+    &&& forall|i: int| 0 <= i < transfers.len() ==> sessions.contains((#[trigger] transfers[i]).1.to)
+    &&& forall|i: int, j: int|
+        0 <= i < transfers.len() && 0 <= j < transfers.len() && i != j
+            ==> (#[trigger] transfers[i]).0 != (#[trigger] transfers[j]).0
+}
+
+/// [`transfers_wf`] of the pool's transfer list, borrow table and open sessions, as the pool's
+/// representation invariant states it (`roles_inv`): it reads the two tables whole, so a handler
+/// that changes neither of them, nor the list, keeps it without unfolding it.
+#[verifier::opaque]
+pub(crate) open spec fn transfers_held(
+    transfers: Vec<((ClientId, OwnerId), Transfer)>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    sessions: DenseMap<ClientId, u64>,
+) -> bool {
+    transfers_wf(transfers@, borrows.dom_spec(), sessions.dom_spec())
+}
+
+/// [`transfers_held`] is [`transfers_wf`] of the tables' keys.
+pub(crate) proof fn lemma_transfers_held(
+    transfers: Vec<((ClientId, OwnerId), Transfer)>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    sessions: DenseMap<ClientId, u64>,
+)
+    ensures
+        transfers_held(transfers, borrows, sessions)
+            == transfers_wf(transfers@, borrows.dom_spec(), sessions.dom_spec()),
+{
+    reveal(transfers_held);
+}
+
+/// A holder with the transfer bit lies below the revocation bit and has the transfer bit.
+pub(crate) proof fn lemma_transfer_holder(to: ClientId)
+    ensures
+        (TRANSFERRED | (to as u64)) & TRANSFERRED != 0,
+        (TRANSFERRED | (to as u64)) < REVOKING,
+{
+    let t = to as u64;
+    assert(t < 0x1_0000_0000u64);
+    assert((0x4000_0000_0000_0000u64 | t) & 0x4000_0000_0000_0000u64 != 0) by (bit_vector);
+    assert(t < 0x1_0000_0000u64 ==> (0x4000_0000_0000_0000u64 | t) < 0x8000_0000_0000_0000u64)
+        by (bit_vector);
+}
+
+/// A borrow whose holder has no transfer bit, or the revocation bit, holds no transfer's blocks.
+pub(crate) proof fn lemma_not_transfer_key(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    key: (u64, ClientId, OwnerId),
+)
+    requires
+        key.0 & TRANSFERRED == 0 || key.0 >= REVOKING,
+    ensures
+        forall|i: int| 0 <= i < transfers.len() ==> #[trigger] transfer_key(transfers[i]) != key,
+{
+    assert forall|i: int| 0 <= i < transfers.len() implies #[trigger] transfer_key(transfers[i]) != key by {
+        lemma_transfer_holder(transfers[i].1.to);
+    };
+}
+
+/// No transfer record of `transfers` names the borrow of session `to` for the lend of `lender`,
+/// whose lender none of them names.
+pub(crate) proof fn lemma_other_lender_key(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    lender: (ClientId, OwnerId),
+    to: ClientId,
+)
+    requires
+        forall|i: int| 0 <= i < transfers.len() ==> (#[trigger] transfers[i]).0 != lender,
+    ensures
+        forall|i: int| 0 <= i < transfers.len()
+            ==> #[trigger] transfer_key(transfers[i]) != ((TRANSFERRED | (to as u64)) as u64, lender.0, lender.1),
+{
+    assert forall|i: int| 0 <= i < transfers.len()
+        implies #[trigger] transfer_key(transfers[i]) != ((TRANSFERRED | (to as u64)) as u64, lender.0, lender.1)
+    by {
+        assert(transfers[i].0 != lender);
+    };
+}
+
+/// [`transfers_wf`] of no transfer.
+pub(crate) proof fn lemma_transfers_wf_empty(
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+)
+    ensures
+        transfers_wf(Seq::empty(), borrows, sessions),
+{
+    reveal(transfers_wf);
+}
+
+/// [`transfers_wf`] carries over a change that keeps every borrow and session a record names and
+/// every record.
+pub(crate) proof fn lemma_transfers_wf_frame(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+    borrows2: Set<(u64, ClientId, OwnerId)>,
+    sessions2: Set<ClientId>,
+)
+    requires
+        transfers_wf(transfers, borrows, sessions),
+        forall|i: int| 0 <= i < transfers.len() && borrows.contains(#[trigger] transfer_key(transfers[i]))
+            ==> borrows2.contains(transfer_key(transfers[i])),
+        forall|i: int| 0 <= i < transfers.len() && sessions.contains((#[trigger] transfers[i]).1.to)
+            ==> sessions2.contains(transfers[i].1.to),
+    ensures
+        transfers_wf(transfers, borrows2, sessions2),
+{
+    reveal(transfers_wf);
+}
+
+/// [`transfers_wf`] after a record is appended whose lender no record names, whose borrow stands
+/// and whose importing session is open.
+pub(crate) proof fn lemma_transfers_wf_push(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+    record: ((ClientId, OwnerId), Transfer),
+)
+    requires
+        transfers_wf(transfers, borrows, sessions),
+        borrows.contains(transfer_key(record)),
+        sessions.contains(record.1.to),
+        forall|i: int| 0 <= i < transfers.len() ==> (#[trigger] transfers[i]).0 != record.0,
+    ensures
+        transfers_wf(transfers.push(record), borrows, sessions),
+{
+    reveal(transfers_wf);
+    let after = transfers.push(record);
+    assert forall|i: int| 0 <= i < after.len() implies borrows.contains(#[trigger] transfer_key(after[i])) by {
+        if i < transfers.len() {
+            assert(after[i] == transfers[i]);
+        }
+    };
+    assert forall|i: int| 0 <= i < after.len() implies sessions.contains((#[trigger] after[i]).1.to) by {
+        if i < transfers.len() {
+            assert(after[i] == transfers[i]);
+        }
+    };
+    assert forall|i: int, j: int|
+        0 <= i < after.len() && 0 <= j < after.len() && i != j
+        implies (#[trigger] after[i]).0 != (#[trigger] after[j]).0
+    by {
+        if i < transfers.len() && j < transfers.len() {
+            assert(after[i] == transfers[i] && after[j] == transfers[j]);
+        } else if i < transfers.len() {
+            assert(after[i] == transfers[i] && after[j] == record);
+        } else {
+            assert(after[i] == record && after[j] == transfers[j]);
+        }
+    };
+}
+
+/// [`transfers_wf`] after the record at `index` is removed; no remaining record names its lender.
+pub(crate) proof fn lemma_transfers_wf_remove(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+    index: int,
+)
+    requires
+        transfers_wf(transfers, borrows, sessions),
+        0 <= index < transfers.len(),
+    ensures
+        transfers_wf(transfers.remove(index), borrows, sessions),
+        forall|i: int| 0 <= i < transfers.remove(index).len()
+            ==> (#[trigger] transfers.remove(index)[i]).0 != transfers[index].0,
+{
+    reveal(transfers_wf);
+    let after = transfers.remove(index);
+    assert forall|i: int| 0 <= i < after.len() implies (#[trigger] after[i]).0 != transfers[index].0 by {
+        let k = if i < index { i } else { i + 1 };
+        assert(after[i] == transfers[k]);
+        assert(k != index);
+    };
+    assert forall|i: int| 0 <= i < after.len() implies borrows.contains(#[trigger] transfer_key(after[i])) by {
+        let k = if i < index { i } else { i + 1 };
+        assert(after[i] == transfers[k]);
+    };
+    assert forall|i: int| 0 <= i < after.len() implies sessions.contains((#[trigger] after[i]).1.to) by {
+        let k = if i < index { i } else { i + 1 };
+        assert(after[i] == transfers[k]);
+    };
+    assert forall|i: int, j: int|
+        0 <= i < after.len() && 0 <= j < after.len() && i != j
+        implies (#[trigger] after[i]).0 != (#[trigger] after[j]).0
+    by {
+        let ki = if i < index { i } else { i + 1 };
+        let kj = if j < index { j } else { j + 1 };
+        assert(after[i] == transfers[ki] && after[j] == transfers[kj]);
+        assert(ki != kj);
+    };
+}
+
+/// The facts [`transfers_wf`] states of one record.
+pub(crate) proof fn lemma_transfers_wf_at(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    borrows: Set<(u64, ClientId, OwnerId)>,
+    sessions: Set<ClientId>,
+    index: int,
+)
+    requires
+        transfers_wf(transfers, borrows, sessions),
+        0 <= index < transfers.len(),
+    ensures
+        borrows.contains(transfer_key(transfers[index])),
+        sessions.contains(transfers[index].1.to),
+        forall|i: int| 0 <= i < transfers.len() && i != index ==> (#[trigger] transfers[i]).0 != transfers[index].0,
+{
+    reveal(transfers_wf);
+}
 
 /// A borrow whose connection closed, which the pool asks its backend to revoke: whatever may
 /// still read the lent blocks (another host's reads through exposures of this host, this host's
@@ -835,6 +1065,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let client = queue.0;
@@ -851,7 +1082,8 @@ impl BufferPool {
     /// The lend of the owner `owner` of `client` ends: the owner is released as a `Detach`
     /// releases it, every stamp it waited for being reached, and the queue pair that lent it is
     /// told so ([`Completion::Returned`], under request number 0). What still reads its blocks
-    /// keeps them (R9). Returns whether such a lend stood.
+    /// keeps them (R9). Returns whether such a lend stood; when it did, the lent owner no longer
+    /// stands: nothing after its release (sweeping, settling, completing) attaches an owner.
     pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
@@ -863,6 +1095,8 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            changed == old(self).lend_stands(client, owner),
+            changed ==> !final(self).owner_stands(client, owner),
     {
         // The lend ends with its owner: the owner goes first, so that no owner outlives its lend
         // holding a host block ([`super::host_blocks_lent_wf`]).
@@ -951,6 +1185,7 @@ impl BufferPool {
             }
         }
         let _ = self.lends_remove(client, owner);
+        let ghost released_owners = self.workload.owners.dom_spec();
         self.sweep();
         let ghost after_sweep = *self;
         proof {
@@ -965,6 +1200,10 @@ impl BufferPool {
             super::lemma_reclaim_frame_preserves(after_settle, *self);
             super::lemma_borrows_preserved_trans(*old(self), after_settle, *self);
             super::lemma_live_copies_preserved_trans(*old(self), after_settle, *self);
+            // Sweeping, settling and completing name the owners the release left: the lent owner
+            // does not come back.
+            assert(!released_owners.contains((client, owner)));
+            assert(self.workload.owners.dom_spec() == released_owners);
         }
         true
     }
@@ -1658,6 +1897,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             res.is_some() ==> final(self).handoffs.borrows.dom_spec().contains((peer, client, owner)),
     {
         if peer >= REVOKING {
@@ -1709,6 +1949,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.handoffs.lends == old(self).handoffs.lends,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
@@ -1791,6 +2032,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.handoffs.lends == old(self).handoffs.lends,
                     self._ghost_priv@ == old(self)._ghost_priv@,
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     self.handoffs.borrows.dom_spec().contains((peer, client, owner)),
@@ -1882,17 +2124,23 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
-            peer < REVOKING ==> super::borrow_released_frame(
+            peer < REVOKING && peer & TRANSFERRED == 0 ==> super::borrow_released_frame(
                 *old(self),
                 *final(self),
                 (peer, client, owner),
             ),
-            peer >= REVOKING ==> super::borrows_unchanged_frame(*old(self), *final(self)),
+            peer >= REVOKING || peer & TRANSFERRED != 0
+                ==> super::borrows_unchanged_frame(*old(self), *final(self)),
     {
-        if peer >= REVOKING {
+        // A holder with the transfer bit is a session of this pool, whose borrow ends with its
+        // transfer alone ([`Self::end_transfer`]).
+        if peer >= REVOKING || peer & TRANSFERRED != 0 {
             return false;
         }
         let _ = self.peer_follows_remove((peer, client, owner));
+        proof {
+            lemma_not_transfer_key(self.handoffs.transfers@, (peer, client, owner));
+        }
         self.release_borrow((peer, client, owner))
     }
 
@@ -1918,6 +2166,16 @@ impl BufferPool {
         owners
     }
 
+    /// Whether the lend of `client`'s `owner` stands: an import may read the owner's blocks.
+    pub open(crate) spec fn lend_stands(&self, client: ClientId, owner: OwnerId) -> bool {
+        self.handoffs.lends.dom_spec().contains((client, owner))
+    }
+
+    /// Whether `client`'s owner `owner` stands: its session holds the blocks its tables name.
+    pub open(crate) spec fn owner_stands(&self, client: ClientId, owner: OwnerId) -> bool {
+        self.workload.owners.dom_spec().contains((client, owner))
+    }
+
     /// Whether the lend of `client`'s `owner` stands transferred to the session `to`: the newest
     /// transfer record names the lender and `to`, and the borrow of `to` that the record names
     /// holds the lend's blocks.
@@ -1940,7 +2198,7 @@ impl BufferPool {
     /// gives the device memory the import waits for. The blocks are still released when this
     /// import of the lend completes: the importer keeps naming the lend by its lender, and an
     /// import of it reads the transferred blocks ([`Self::import`]), and its return
-    /// ([`Self::return_lend`]) or the end of the importing session ([`Self::end_transfers_to`])
+    /// ([`Self::return_lend`]) or the end of the importing session ([`Self::take_transfers_to`])
     /// releases them.
     ///
     /// Returns whether the lend was transferred. Nothing changes unless the lend stands, nothing
@@ -1952,6 +2210,8 @@ impl BufferPool {
     /// the importing session, and the borrow it names holds the blocks (the postcondition);
     /// [`Self::end_transfer`] removes the record and releases that borrow together, and no other
     /// handler releases a borrow of a session ([`TRANSFERRED`]), whose holder no connection is.
+    /// The lender no longer holds the blocks: its lent owner no longer stands (the postcondition),
+    /// for holding the blocks leaves the lend standing and ending the lend releases its owner.
     pub fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
         requires
             old(self).inv(),
@@ -1962,6 +2222,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             moved ==> final(self).transfer_stands(client, owner, to),
+            moved ==> !final(self).owner_stands(client, owner),
     {
         if to == client || !self.topology.sessions.contains_key(&to) {
             return false;
@@ -1994,12 +2255,27 @@ impl BufferPool {
         // The borrow holds the blocks in the order `lent_blocks` states them, the order of
         // `positions`: the pool is unchanged between the two readings. The lend ends once the
         // borrow holds its blocks, so that none of them is released between the two.
-        if self.hold_lend(TRANSFERRED | (to as u64), client, owner).is_none() {
+        let holder = TRANSFERRED | (to as u64);
+        if self.hold_lend(holder, client, owner).is_none() {
             return false;
         }
         let _ = self.give_back(client, owner);
-        self.transfers_insert((client, owner), Transfer { to, positions });
-        true
+        // The record names the borrow that holds the lend's blocks, which the lend's end kept, a
+        // lender no record names and an open importing session ([`transfers_wf`]); the last two
+        // are read again now that the lend ended.
+        if self.topology.sessions.contains_key(&to) && self.transfer_index((client, owner)).is_none() {
+            self.transfers_insert((client, owner), Transfer { to, positions });
+            return true;
+        }
+        // No record can name the borrow of a lender no record names: it is released, and the
+        // lend's blocks with it, as the lend's end released the lender's hold on them.
+        if self.transfer_index((client, owner)).is_none() {
+            proof {
+                lemma_other_lender_key(self.handoffs.transfers@, (client, owner), to);
+            }
+            let _ = self.release_borrow((holder, client, owner));
+        }
+        false
     }
 
     /// The blocks of the lend of `client`'s `owner` transferred to the session `to`, by class and
@@ -2056,7 +2332,7 @@ impl BufferPool {
     /// Ends the transfer of the lend of `client`'s `owner`: the importing session's borrow of
     /// its blocks is released, and what nothing else holds is reclaimed. Returns whether such a
     /// transfer stood.
-    fn end_transfer(&mut self, client: ClientId, owner: OwnerId) -> (ended: bool)
+    pub(crate) fn end_transfer(&mut self, client: ClientId, owner: OwnerId) -> (ended: bool)
         requires
             old(self).inv(),
         ensures
@@ -2070,8 +2346,16 @@ impl BufferPool {
             Some(index) => index,
             None => return false,
         };
+        let ghost record = self.handoffs.transfers@[index as int];
         let transfer = self.transfers_remove(index);
-        let _ = self.release_borrows(TRANSFERRED | (transfer.to as u64), (client, owner));
+        let key = (TRANSFERRED | (transfer.to as u64), client, owner);
+        proof {
+            // The record goes first, and no other record names its lender, so no record names
+            // its borrow when the borrow ends.
+            lemma_other_lender_key(self.handoffs.transfers@, record.0, record.1.to);
+            assert(record.0 == (client, owner));
+        }
+        let _ = self.release_borrow(key);
         true
     }
 
@@ -2095,45 +2379,232 @@ impl BufferPool {
         self.end_transfer(client, owner)
     }
 
-    /// Ends every transfer to the session `to`, which closes: the lends it was to import release
-    /// their blocks with it.
-    pub fn end_transfers_to(&mut self, to: ClientId)
+    /// Takes every transfer to the closing session `client` out of the pool in direct steps: each
+    /// record, and then the borrow it names, so that no other change comes between them and the
+    /// session's removal ([`Self::close_inner`]). Returns the blocks the borrows held, which the
+    /// caller reclaims ([`Self::reclaim_taken`]) once the session is gone.
+    // The loop states, as its `ensures`, what holds when it breaks: that no transfer to `client`
+    // is left, which a `while let` loop would not carry past its end.
+    #[allow(clippy::while_let_loop)]
+    pub(crate) fn take_transfers_to(&mut self, client: ClientId) -> (taken: Vec<BlockId>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            super::keeps_held(*old(self), *final(self)),
+            forall|i: int| 0 <= i < final(self).handoffs.transfers@.len()
+                ==> (#[trigger] final(self).handoffs.transfers@[i]).1.to != client,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
             super::keeps_outputs(*old(self), *final(self)),
-            final(self).now_spec() == old(self).now_spec(),
-            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
-        let mut lenders: Vec<(ClientId, OwnerId)> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.handoffs.transfers.len()
+        let mut taken: Vec<BlockId> = Vec::new();
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
+                && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
+                    && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b));
+            };
+        }
+        loop
             invariant
                 self.inv(),
-                0 <= i <= self.handoffs.transfers@.len(),
-            decreases self.handoffs.transfers@.len() - i,
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self._ghost_closing@ == old(self)._ghost_closing@,
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.topology.sessions == old(self).topology.sessions,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.store.blocks@ == old(self).store.blocks@,
+                self.store.cache == old(self).store.cache,
+                self.store.holds == old(self).store.holds,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+            ensures
+                forall|i: int| 0 <= i < self.handoffs.transfers@.len()
+                    ==> (#[trigger] self.handoffs.transfers@[i]).1.to != client,
+            decreases self.handoffs.transfers@.len()
         {
-            if self.handoffs.transfers[i].1.to == to {
-                lenders.push(self.handoffs.transfers[i].0);
+            let index = match self.transfer_to_index(client) {
+                Some(index) => index,
+                None => break,
+            };
+            let lender = self.handoffs.transfers[index].0;
+            let transfer = self.transfers_remove(index);
+            let key = (TRANSFERRED | (transfer.to as u64), lender.0, lender.1);
+            proof {
+                // The record went first, and no other record names its lender.
+                lemma_other_lender_key(self.handoffs.transfers@, lender, transfer.to);
             }
-            i = i + 1;
+            let ghost before = taken@;
+            if let Some(blocks) = self.borrows_remove(key) {
+                let mut k: usize = 0;
+                while k < blocks.len()
+                    invariant
+                        0 <= k <= blocks@.len(),
+                        taken@ == before + blocks@.subrange(0, k as int),
+                    decreases blocks@.len() - k,
+                {
+                    taken.push(blocks[k]);
+                    proof {
+                        assert(blocks@.subrange(0, k + 1) =~= blocks@.subrange(0, k as int).push(blocks@[k as int]));
+                    }
+                    k = k + 1;
+                }
+                proof {
+                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                        == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b)
+                    by {
+                        lemma_seq_sum_concat(before, blocks@, f_bid_count(b));
+                    };
+                }
+            }
+        }
+        taken
+    }
+
+    /// Reclaims the blocks [`Self::take_transfers_to`] took, whose references the pool counts as
+    /// released and not yet reclaimed (`_ghost_held`): `entry_held` and `entry_commit` are the
+    /// counts before they were taken.
+    pub(crate) fn reclaim_taken(
+        &mut self,
+        taken: &Vec<BlockId>,
+        Ghost(entry_held): Ghost<spec_fn(BlockId) -> nat>,
+        Ghost(entry_commit): Ghost<spec_fn(BlockId) -> nat>,
+    )
+        requires
+            old(self).inv(),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b)
+                == held_at(entry_held, b) + bid_seq_count(taken@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(entry_held, b),
+            forall|b: BlockId| #[trigger] held_at(entry_commit, b) <= held_at(entry_held, b),
+            old(self)._ghost_commit@ == entry_commit,
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, entry_held),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources.dom_spec().subset_of(old(self).handoffs.imported_sources.dom_spec()),
+    {
+        let ghost after_rm = self._ghost_held@;
+        proof {
+            assert(taken@.subrange(0, 0) =~= Seq::<BlockId>::empty());
         }
         let mut k: usize = 0;
-        while k < lenders.len()
+        while k < taken.len()
             invariant
                 self.inv(),
-                super::keeps_held(*old(self), *self),
                 super::keeps_outputs(*old(self), *self),
-                self.now_spec() == old(self).now_spec(),
-                self.num_regions_spec() == old(self).num_regions_spec(),
-                0 <= k <= lenders@.len(),
-            decreases lenders@.len() - k,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources.dom_spec().subset_of(old(self).handoffs.imported_sources.dom_spec()),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self._ghost_closing@ == old(self)._ghost_closing@,
+                after_rm == old(self)._ghost_held@,
+                entry_commit == old(self)._ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(entry_held, b),
+                forall|b: BlockId| #[trigger] held_at(entry_commit, b) <= held_at(entry_held, b),
+                0 <= k <= taken@.len(),
+                forall|b: BlockId| #[trigger] held_at(after_rm, b)
+                    == held_at(entry_held, b) + bid_seq_count(taken@, b),
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    + bid_seq_count(taken@.subrange(0, k as int), b)
+                    == held_at(after_rm, b),
+            decreases taken@.len() - k,
         {
-            let (client, owner) = lenders[k];
-            let _ = self.end_transfer(client, owner);
+            proof {
+                assert(taken@ =~= taken@.subrange(0, k as int) + taken@.subrange(k as int, taken@.len() as int));
+                lemma_seq_sum_concat(
+                    taken@.subrange(0, k as int),
+                    taken@.subrange(k as int, taken@.len() as int),
+                    f_bid_count(taken@[k as int]),
+                );
+                lemma_bid_seq_count_suffix_step(taken@, k as int);
+                assert(held_at(self._ghost_held@, taken@[k as int]) >= 1);
+                lemma_released_above_commit(
+                    self._ghost_held@,
+                    after_rm,
+                    entry_held,
+                    entry_commit,
+                    taken@,
+                    k as int,
+                );
+            }
+            self.reclaim(taken[k]);
+            proof {
+                assert(taken@.subrange(0, k + 1).drop_last() =~= taken@.subrange(0, k as int));
+                assert(taken@.subrange(0, k + 1).last() == taken@[k as int]);
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    + bid_seq_count(taken@.subrange(0, k + 1), b)
+                    == held_at(after_rm, b)
+                by {
+                    lemma_seq_sum_push(taken@.subrange(0, k as int), taken@[k as int], f_bid_count(b));
+                };
+            }
             k = k + 1;
+        }
+        proof {
+            assert(taken@.subrange(0, taken@.len() as int) =~= taken@);
         }
     }
 
@@ -2277,11 +2748,16 @@ impl BufferPool {
                 super::borrows_modulo_peer_eq(old(self).handoffs.borrows, self.handoffs.borrows),
                 forall|k: int| 0 <= k < gone@.len() ==> (#[trigger] gone@[k]).0 == peer,
                 peer < REVOKING,
+                peer & TRANSFERRED == 0,
                 0 <= j <= gone@.len(),
             decreases gone@.len() - j,
         {
             let ghost pre_iter_borrows = self.handoffs.borrows;
             let (_, client, owner) = gone[j];
+            proof {
+                // The closed connection's holder has no transfer bit ([`TRANSFERRED`]).
+                lemma_not_transfer_key(self.handoffs.transfers@, gone[j as int]);
+            }
             if let Some(blocks) = self.borrows_remove(gone[j]) {
                 let ghost after_rm1 = self.handoffs.borrows;
                 // The same borrow taken again on another connection of the same number cannot
@@ -2316,6 +2792,10 @@ impl BufferPool {
                     if pre_iter_borrows.dom_spec().contains(held_by) {
                         assert(after_rm1.map_view()[held_by] == pre_iter_borrows.map_view()[held_by]);
                     }
+                }
+                proof {
+                    // The revocation's holder has the revocation bit, which no transfer's has.
+                    lemma_not_transfer_key(self.handoffs.transfers@, held_by);
                 }
                 if let Some(prior) = self.borrows_remove(held_by) {
                     let ghost base_held = held@;
@@ -2463,6 +2943,13 @@ impl BufferPool {
         if answer.peer >= REVOKING {
             return false;
         }
+        proof {
+            // A revoked borrow's holder has the revocation bit, which no transfer's has.
+            lemma_not_transfer_key(
+                self.handoffs.transfers@,
+                ((answer.peer + REVOKING) as u64, answer.client, answer.owner),
+            );
+        }
         self.release_borrow((answer.peer + REVOKING, answer.client, answer.owner))
     }
 
@@ -2471,6 +2958,8 @@ impl BufferPool {
     fn release_borrow(&mut self, key: (u64, ClientId, OwnerId)) -> (changed: bool)
         requires
             old(self).inv(),
+            forall|i: int| 0 <= i < old(self).handoffs.transfers@.len()
+                ==> #[trigger] transfer_key(old(self).handoffs.transfers@[i]) != key,
         ensures
             final(self).inv(),
             held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
@@ -2753,6 +3242,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::reclaim_frame(*old(self), *final(self)),
     {
         let mut blocks: Vec<(u8, u32)> = Vec::new();
@@ -2766,6 +3256,7 @@ impl BufferPool {
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= slots@.len(),
@@ -3248,6 +3739,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -3311,6 +3803,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 wanted@.len() > 0 ==> memory.0 != 0,
                 miss_runs@.len() > 0 ==> memory.0 != 0,
                 0 <= swi <= wanted@.len(),
@@ -3354,6 +3847,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     swi < wanted@.len(),
                     wanted@.len() > 0 ==> memory.0 != 0,
                     miss_runs@.len() > 0 ==> memory.0 != 0,
@@ -3463,6 +3957,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 0 <= wi <= miss_runs@.len(),
                 taken@.len() == wi,
                 forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3560,6 +4055,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 taken@.len() == miss_runs@.len(),
                 0 <= wp <= miss_runs@.len(),
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3653,6 +4149,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 taken@.len() == miss_runs@.len(),
                 0 <= wi2 <= miss_runs@.len(),
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3703,6 +4200,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     taken@.len() == miss_runs@.len(),
                     wi2 < miss_runs@.len(),
                     blk_list_len == taken@[wi2 as int]@.len(),
@@ -5405,6 +5903,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -5538,6 +6037,7 @@ impl BufferPool {
                 held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 !self.workload.copies.dom_spec().contains(task),
@@ -5683,6 +6183,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -5720,6 +6221,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
                 0 <= ti <= tasks@.len(),
@@ -5756,6 +6258,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
                 0 <= pj <= peers@.len(),
@@ -6574,6 +7077,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners == old(self).workload.owners,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -6688,6 +7192,7 @@ impl BufferPool {
                 self.handoffs.borrows.dom_spec().contains(key),
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
                 super::keeps_outputs(*old(self), *self),

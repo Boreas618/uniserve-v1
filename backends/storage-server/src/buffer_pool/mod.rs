@@ -336,6 +336,24 @@ mod image_tests {
         assert!(serde_image::to_newest(&pool).is_ok());
     }
 
+    /// An image of format 22, which an earlier build writes and which ends before the transferred
+    /// lends this build's newest format states, restores in this build, and so does the
+    /// newest format's image of the same pool.
+    #[test]
+    fn an_image_without_the_transferred_lends_restores() {
+        let pool = roundtrip_pool();
+        let older = serde_image::to_vec(&pool, 22).unwrap().unwrap();
+        let newest = serde_image::to_newest(&pool).unwrap();
+        assert!(
+            older.len() < newest.len(),
+            "the older format leaves the transferred lends out"
+        );
+        for image in [&older, &newest] {
+            let (restored, _) = serde_image::from_slice(image).unwrap();
+            restored.check().unwrap();
+        }
+    }
+
     /// `restore_format` accepts the current snapshot format and rejects older formats (such as
     /// format 16) at the format check before touching MessagePack decoding.
     #[test]

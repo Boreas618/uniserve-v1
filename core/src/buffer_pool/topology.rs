@@ -540,6 +540,7 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -572,6 +573,7 @@ impl BufferPool {
                 self.store.cache == old(self).store.cache,
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
                 self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 borrowed_returned <= total_left,
@@ -640,6 +642,7 @@ impl BufferPool {
                 self.store.cache == old(self).store.cache,
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
                 self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 (space as usize) < self.topology.quota@.len(),
@@ -673,6 +676,7 @@ impl BufferPool {
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
@@ -774,6 +778,7 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -1034,11 +1039,36 @@ impl BufferPool {
                 assert(pre_sessions.dom().contains(ik.client));
             };
         }
+        proof {
+            // An open session stays open.
+            assert(self.topology.sessions.map_view().dom() =~= self.topology.sessions.dom_spec());
+            assert(old(self).topology.sessions.map_view().dom() =~= old(self).topology.sessions.dom_spec());
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_frame(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+            );
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
+        }
     }
 
     pub(crate) fn sessions_remove(&mut self, client: ClientId)
         requires
             old(self).inv(),
+            // No lend is transferred to the session: its transfers ended before it closes.
+            forall|i: int| 0 <= i < old(self).handoffs.transfers@.len()
+                ==> (#[trigger] old(self).handoffs.transfers@[i]).1.to != client,
             forall|g: GroupId| !old(self).workload.groups.dom_spec().contains((client, g)),
             forall|o: OwnerId| !old(self).workload.owners.dom_spec().contains((client, o)),
             forall|k: ImportSourceKey| old(self).handoffs.imported_sources.dom_spec().contains(k) ==> k.client != client,
@@ -1164,6 +1194,35 @@ impl BufferPool {
                 self.handoffs.imports.dom_spec(),
                 self._ghost_closing@,
             ));
+        }
+        proof {
+            // Every session a transfer record names is another session, which stays open.
+            assert(self.topology.sessions.map_view().dom() =~= self.topology.sessions.dom_spec());
+            assert(old(self).topology.sessions.map_view().dom() =~= old(self).topology.sessions.dom_spec());
+            assert forall|i: int|
+                0 <= i < old(self).handoffs.transfers@.len()
+                    && old(self).topology.sessions.dom_spec().contains((#[trigger] old(self).handoffs.transfers@[i]).1.to)
+                implies self.topology.sessions.dom_spec().contains(old(self).handoffs.transfers@[i].1.to)
+            by {
+                assert(old(self).handoffs.transfers@[i].1.to != client);
+            };
+            super::lends::lemma_transfers_held(
+                old(self).handoffs.transfers,
+                old(self).handoffs.borrows,
+                old(self).topology.sessions,
+            );
+            super::lends::lemma_transfers_wf_frame(
+                old(self).handoffs.transfers@,
+                old(self).handoffs.borrows.dom_spec(),
+                old(self).topology.sessions.dom_spec(),
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+            );
+            super::lends::lemma_transfers_held(
+                self.handoffs.transfers,
+                self.handoffs.borrows,
+                self.topology.sessions,
+            );
         }
     }
 

@@ -6602,8 +6602,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 24),
-        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v24 (swap copies)"
+        crate::storage::Versions::new(21, 25),
+        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v25 (transferred lends)"
     );
 
     let mut layout = paged_layout(vec![stated(
