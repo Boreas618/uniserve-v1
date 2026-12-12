@@ -394,7 +394,7 @@ pub(crate) async fn run_with_admin(
             let connections = Arc::downgrade(&node.connections);
             node.connections
                 .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
-                    service_unavailable(&connections, conn_id, bytes)
+                    service_unavailable(&connections, conn_id, bytes, None)
                 })));
         }
         First::Serving(_) => {
@@ -1143,7 +1143,7 @@ impl Node {
         let connections = Arc::downgrade(&self.connections);
         self.connections
             .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
-                service_unavailable(&connections, conn_id, bytes)
+                service_unavailable(&connections, conn_id, bytes, None)
             })));
         status::node(&self.recorder, NodeState::Stopping, &name, None);
         // The `stopping` event is the last the store appended, or before it.
