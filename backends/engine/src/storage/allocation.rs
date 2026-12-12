@@ -58,8 +58,27 @@ type PendingReregister = (usize, Arc<DeviceBufferRegistry>, Key, [u8; 16], u64);
 /// can never drift out of sync with the VMM slot table.
 #[derive(Default)]
 struct SegmentPayload {
-    _slab: Option<(SlabLease, PrivateReservation)>,
+    slab: Option<(SlabLease, PrivateReservation)>,
     buffer: Option<SegmentBufferBinding>,
+}
+
+impl SegmentPayload {
+    fn retire(&mut self, released: &mut platform::ReleasedSegments) {
+        if let Some((lease, reservation)) = self.slab.take() {
+            released.retire_private(lease, reservation);
+        }
+    }
+}
+
+impl Drop for SegmentPayload {
+    fn drop(&mut self) {
+        // Failed mappings and full arena teardown have no caller waiting
+        // for the release. Dropping the batch still orders the driver
+        // release before returning the corresponding private quota.
+        if self.slab.is_some() {
+            self.retire(&mut platform::ReleasedSegments::empty());
+        }
+    }
 }
 
 /// Collects re-registration entries for every slot in `indices` that currently carries an
@@ -971,8 +990,8 @@ impl Storage {
 
     /// Maps process-local physical slabs from the resident host's [`platform::runtime::SlabPool`]
     /// into segment `index` at `offset = 0` when a `DeviceRuntime` with physical VMM slabs is
-    /// active, eliminating `cuMemCreate` / `cuMemRelease` churn across epoch handoffs; falls back
-    /// to [`Self::create_segment_local`] otherwise.
+    /// active. The private reservation covers the entire physical lease,
+    /// including acquisition and teardown.
     ///
     /// Executes slab acquisition and `private::reserve` outside `mapping` mutex and attaches the
     /// `(SlabLease, PrivateReservation)` directly to the physical segment's [`SegmentPayload`].
@@ -997,6 +1016,11 @@ impl Storage {
             && let Some(runtime) = runtime
         {
             let pool = runtime.slab_pool();
+            // Slab creation contributes to created_bytes, so subtracting
+            // this reservation from an NVML sample would count it twice.
+            let reservation =
+                private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)
+                    .map_err(map_private_reserve_error)?;
             let lease = match pool.slab_bytes(*device) {
                 Ok(slab_bytes) if slab_bytes > 0 && bytes.is_multiple_of(slab_bytes) => {
                     pool.acquire_slabs(EpochId(epoch), *device, bytes / slab_bytes)?
@@ -1009,15 +1033,8 @@ impl Storage {
                 .map(|slab| slab.physical_allocation())
                 .collect();
             if let Some(allocs) = allocs {
-                // Pre-book exact `Item::Private` bytes OUTSIDE `mapping` mutex because accounting
-                // re-enters `StorageClient`. `CudaSlabAllocator` uses `PhysicalAllocation::create`
-                // (counted in `platform::created_bytes`), so `NvmlPresence::Excluded` prevents
-                // double-counting against NVML diffs.
-                let reservation =
-                    private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)
-                        .map_err(map_private_reserve_error)?;
                 let payload = SegmentPayload {
-                    _slab: Some((lease, reservation)),
+                    slab: Some((lease, reservation)),
                     buffer: None,
                 };
                 return match lock(mapping).map_allocation_segments_with(vec![(
@@ -1069,18 +1086,16 @@ impl Storage {
     /// passes it to [`await_returned`] first.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<Completion> {
         self.prepare_unmap_segments(indices, true)?;
-        let (released, payloads) = match &self.kind {
+        let (mut released, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 lock(mapping).take_release_segments_with_payloads(indices)?
             }
             _ => return Err(Error::Invariant("the storage is not segmented".into())),
         };
-        // Release `DualMapping`'s `Arc<PhysicalAllocation>` clones BEFORE dropping `payloads`
-        // so slab-backed segments stay refcount >= 1 in `SlabPool` (0 `cuMemRelease`), then drop
-        // `SlabLease`, `PrivateReservation`, and any `SegmentBufferBinding` outside `mapping`.
-        let result = released.release();
-        drop(payloads);
-        Ok(result?)
+        for mut payload in payloads {
+            payload.retire(&mut released);
+        }
+        Ok(released.release()?)
     }
 
     /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput`] VMM remap (`MapFree`,

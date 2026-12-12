@@ -172,7 +172,7 @@ pub struct SlabDeviceStats {
     pub leased_bytes: u64,
     /// Cumulative number of backend `allocate_slab` (`cuMemCreate`) calls made on this device.
     pub driver_allocs: u64,
-    /// Cumulative number of backend slab releases (`cuMemRelease`) performed on shutdown.
+    /// Slabs retired by private owners, pool trimming, or shutdown.
     pub driver_releases: u64,
     /// Cumulative number of slab acquisitions served from the free list with zero driver calls.
     pub reuse_hits: u64,
@@ -266,6 +266,7 @@ impl Pool {
         device: DeviceId,
         generation: u64,
         slabs: Vec<PhysicalSlab>,
+        recycle: bool,
     ) {
         if slabs.is_empty() {
             return;
@@ -280,11 +281,10 @@ impl Pool {
                     state.epoch_bytes.remove(&(epoch, device));
                 }
             }
-            let stale = generation != state.generation;
             if state.device_params.contains_key(&device) {
-                if stale {
-                    // Lease predates `clear()`: release physical handles outside the lock and
-                    // account releases so the cleared pool stays monotonically empty.
+                if !recycle || generation != state.generation {
+                    // A private reservation ends with its backing. Neither it
+                    // nor a lease predating clear can supply a new lease.
                     let released = slabs.len() as u64;
                     for slab in slabs {
                         let size = slab.bytes();
@@ -357,6 +357,27 @@ impl SlabLease {
     pub fn release(self) {
         drop(self);
     }
+
+    /// Transfer the backing to the release batch that owns the private
+    /// reservation. No other lease can reuse these handles.
+    pub(crate) fn retire(mut self) -> Vec<Arc<PhysicalAllocation>> {
+        let handles = self
+            .slabs
+            .iter()
+            .filter_map(PhysicalSlab::physical_allocation)
+            .collect();
+        if let Some(pool) = self.pool.upgrade() {
+            Pool::return_slabs(
+                &pool,
+                self.epoch,
+                self.device,
+                self.generation,
+                std::mem::take(&mut self.slabs),
+                false,
+            );
+        }
+        handles
+    }
 }
 
 impl Drop for SlabLease {
@@ -366,7 +387,7 @@ impl Drop for SlabLease {
             return;
         }
         if let Some(pool) = self.pool.upgrade() {
-            Pool::return_slabs(&pool, self.epoch, self.device, self.generation, slabs);
+            Pool::return_slabs(&pool, self.epoch, self.device, self.generation, slabs, true);
         }
     }
 }
@@ -782,6 +803,31 @@ mod tests {
     const GRAN: usize = 2 << 20;
     const DEV0: DeviceId = DeviceId(0);
     const DEV1: DeviceId = DeviceId(1);
+
+    #[test]
+    fn retiring_private_slabs_returns_their_bytes_without_refilling_the_free_list() {
+        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+        let scope = crate::private::PrivateScope::new();
+        let _entered = scope.enter();
+        let bytes = (2 * GRAN) as u64;
+        let reservation =
+            crate::private::reserve(DEV0, bytes, crate::private::NvmlPresence::Excluded).unwrap();
+        let private = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
+        let resident = pool.acquire_sized(EpochId(2), DEV0, GRAN, 1).unwrap();
+        let mut batch = crate::ReleasedSegments::empty();
+        batch.retire_private(private, reservation);
+        assert_eq!(scope.reserved_bytes(DEV0), bytes);
+        batch.release().unwrap().wait().unwrap();
+        assert_eq!(scope.reserved_bytes(DEV0), 0);
+        assert_eq!(pool.epoch_bytes(EpochId(1), DEV0), 0);
+        assert_eq!(
+            pool.stats(DEV0).total_physical_bytes,
+            resident.total_bytes()
+        );
+        assert_eq!(pool.stats(DEV0).free_bytes, 0);
+        drop(resident);
+        assert_eq!(pool.stats(DEV0).free_bytes, GRAN as u64);
+    }
 
     #[test]
     fn release_free_reclaims_largest_buckets_first_and_preserves_live_leases() {
