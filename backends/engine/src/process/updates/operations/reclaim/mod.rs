@@ -1659,7 +1659,8 @@ fn reclaim_claimed_regions(
         && let Some(missing) = tally.host_shortfall
     {
         anyhow::bail!(
-            "preserving the smallest releasable cache tail requires {missing} additional host bytes"
+            "preserving the smallest releasable cache tail requires {missing} additional host \
+             bytes beyond the deployment's host KV budget (`kv_cache_config.host_gib`)"
         );
     }
     let reclaimed = if freed_bytes == 0 && !held_now {

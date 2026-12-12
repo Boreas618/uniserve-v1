@@ -125,42 +125,18 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         false => 0,
     };
 
-    // The host tier's parts are sized from actual measured available host memory (or explicit
-    // `host_gib`), without guessed per-graph host-memory subtractions.
-    let kv = &launch.engine_config.kv_cache;
-    let host = if kv.host_tier && kv.prefix_caching {
-        let available = platform::host::available_memory()
-            .context("reading the host's available memory, which bounds the host tier")?;
-        auto_host_budget(available)
-    } else {
-        0
-    };
     text_layout(
         launch,
         (&cache, text.units, text.unit),
         tensor,
         (slots, slot_bytes),
-        host,
     )
-}
-
-/// The share of available host memory that a host tier sized by `host_ratio` takes at the most,
-/// as its inverse: a quarter. A target epoch of another layout states host regions of its own
-/// ([`host_kv`]) beside the serving epoch's, so through an update to another layout the host
-/// holds two tiers, together at most half of currently available host memory.
-const HOST_SHARE: u64 = 4;
-
-/// Maximum host-tier byte budget derived from measured `available` host memory when explicit
-/// `kv_cache.host_gib` is unset.
-pub(crate) const fn auto_host_budget(available: u64) -> u64 {
-    available / HOST_SHARE
 }
 
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit
 /// included, whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
-/// request slots, each taking `slot_bytes` of one rank's device memory, on a host whose host tier
-/// may take `host` bytes when `host_ratio` sizes it:
+/// request slots, each taking `slot_bytes` of one rank's device memory:
 ///
 /// - **Regions.** Per scheduler, the device region of its arena, the same on every rank and group
 ///   of it, named by the layout alone (`units_region`) and numbered `units`: every page of its
@@ -200,7 +176,6 @@ pub fn text_layout(
     (cache, units, unit): (&CacheLayout, u32, u64),
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
-    host: u64,
 ) -> Result<Open> {
     let config = &launch.engine_config;
     let groups = &config.parallel.worker_groups;
@@ -216,7 +191,7 @@ pub fn text_layout(
     let kv = &config.kv_cache;
     let host_regions: Vec<Option<u8>> = if kv.host_tier && kv.prefix_caching {
         let arenas = schedulers.len() as u64;
-        let sized = host_blocks(cache, u64::from(units) * unit, tensor, (arenas, host), kv);
+        let sized = host_blocks(cache, u64::from(units) * unit, tensor, arenas, kv);
         let mut stated = Vec::with_capacity(sized.len());
         for (class, blocks) in sized.into_iter().enumerate() {
             let Some(blocks) = blocks else {
@@ -407,24 +382,25 @@ fn block_bytes(class: &ArenaClass) -> u64 {
 
 /// The units of each class's host region for a cache laid out as `cache`, whose arena takes
 /// `arena_bytes` on one rank, split over `tensor` ranks, served by `arenas` schedulers each of an
-/// arena of its own, on a host whose host tier may take `host` bytes, by the deployment's
-/// `kv` options; `None` for a class whose blocks have no host copy ([`host_copied`]). The classes
-/// with host copies share the host tier evenly, each in its own blocks:
+/// arena of its own, by the deployment's `kv` options; `None` for a class whose blocks have no
+/// host copy ([`host_copied`]). The classes with host copies share the host tier evenly, each in
+/// its own blocks:
 ///
 /// - `host_gib` states the tier's bytes on the host: a class takes its share of them over the
 ///   bytes its block takes on every rank of a group;
 /// - otherwise `host_ratio` times the deployment's device cache: a class takes its share of the
-///   blocks of it every scheduler's arena would hold if it held that class's blocks alone. When
-///   the classes' blocks would take more than `host`, every class keeps the same share of its
-///   blocks that `host` holds of them all.
+///   blocks of it every scheduler's arena would hold if it held that class's blocks alone.
 ///
-/// Every class takes at least one block. An explicit `host_gib` is kept as stated, so the host's
-/// Storage Server refuses a region its available storage cannot hold.
+/// Every class takes at least one block. The size is kept as the options state it: the host's
+/// Storage Server admits each part of a region whole as a rank takes it, against the host memory
+/// it measures available then less its reserve, and refuses a part that does not fit with the
+/// bytes it lacks, so an epoch whose host tier the host cannot hold fails to open instead of
+/// serving with a smaller tier than its deployment states.
 fn host_blocks(
     cache: &CacheLayout,
     arena_bytes: u64,
     tensor: u64,
-    (arenas, host): (u64, u64),
+    arenas: u64,
     kv: &KvCacheConfig,
 ) -> Vec<Option<u32>> {
     let copied: Vec<Option<u64>> = cache
@@ -434,8 +410,7 @@ fn host_blocks(
         .collect();
     let shares = copied.iter().flatten().count().max(1) as u64;
 
-    // Each class's blocks as the options state them, before the host bounds them.
-    let wanted: Vec<Option<(u64, u64)>> = copied
+    copied
         .iter()
         .map(|bytes| {
             bytes.map(|bytes| {
@@ -448,26 +423,6 @@ fn host_blocks(
                         let device = (arena_bytes / bytes).saturating_mul(arenas);
                         (device as f64 * kv.host_ratio / shares as f64) as u64
                     }
-                };
-                (blocks, bytes)
-            })
-        })
-        .collect();
-
-    // The bytes the classes' blocks take on the host, over every part of a unit.
-    let total: u128 = wanted
-        .iter()
-        .flatten()
-        .map(|&(blocks, bytes)| u128::from(blocks) * u128::from(bytes) * u128::from(tensor))
-        .sum();
-    let bounded = kv.host_gib.is_none() && total > u128::from(host);
-    wanted
-        .into_iter()
-        .map(|sized| {
-            sized.map(|(blocks, _)| {
-                let blocks = match bounded {
-                    true => (u128::from(blocks) * u128::from(host) / total) as u64,
-                    false => blocks,
                 };
                 u32::try_from(blocks.max(1)).unwrap_or(u32::MAX)
             })

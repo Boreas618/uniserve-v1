@@ -1342,7 +1342,8 @@ fn an_epoch_that_states_a_held_host_region_at_another_size_resizes_it() {
 
 /// A host region whose ranks lie on several hosts holds on each host only
 /// that host's parts: a session's `Open` admits nothing of it, and each part
-/// is admitted, whole, as a rank of this host takes it.
+/// is admitted, whole, as a rank of this host takes it. A part the host
+/// cannot hold is refused with the bytes the host lacks for it.
 #[test]
 fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
     for refused in [true, false] {
@@ -1358,7 +1359,15 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
         let mut part = rank(&server.socket, "prefill", 0, claim);
         let taken = part.host_part("host".into(), 0, 16, None);
         if refused {
-            assert_eq!(server_error(taken), ErrorKind::Resource);
+            // The region numbers 4 units of 16 bytes a part, and the host
+            // can hold none of them.
+            match taken {
+                Err(::storage::Error::Server {
+                    kind: ErrorKind::Resource,
+                    message,
+                }) => assert!(message.contains("hold by 64 bytes"), "{message}"),
+                other => panic!("expected a refusal of the part, got {other:?}"),
+            }
         } else {
             let (units, _descriptor) = taken.unwrap();
             assert_eq!(units, 4);

@@ -4,16 +4,18 @@
 //! KV tail holds unheld cached blocks, [`ensure_switch_host_attached`] attaches canonical host
 //! regions via `Request::AttachHost`, maps rank host parts outside `Mutex<KvStorage>`, and enables
 //! `TierState::switch_hosted` via `Message::AttachHost` so `Message::DemoteUnheld` offloads those
-//! blocks to host DRAM rather than discarding them. [`detach_switch_hosts`] cleanly drains in-flight
-//! host copies via `Message::DetachHost`, unregisters rank host parts, and detaches the regions on
-//! the Storage Server when the epoch exits.
+//! blocks to host DRAM rather than discarding them. The regions together take at most the host
+//! memory the deployment states its KV may take on a host (`kv_cache_config.host_gib`,
+//! [`host_budget`]); a deployment that states none keeps nothing on the host, and its reclaim
+//! refuses a tail that needs host copies with the bytes it lacks. [`detach_switch_hosts`] cleanly
+//! drains in-flight host copies via `Message::DetachHost`, unregisters rank host parts, and
+//! detaches the regions on the Storage Server when the epoch exits.
 //!
 //! When the switch ends while the epoch keeps serving (its reclaim lifts once solo, or a
 //! `Command::Grow` follows a rollback or a predecessor's retirement), the regions are closed
 //! instead ([`close_switch_hosts`]): they take no more stores, so the cache the epoch serves from
 //! is the steady state's, and the blocks they hold are loaded back by the requests that hit
-//! them. The regions are detached once they hold no block, or at once when the host's memory
-//! cannot keep them.
+//! them. The regions are detached once they hold no block.
 
 use std::sync::Mutex;
 
@@ -129,21 +131,23 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
 
 /// Computes exact per-class temporary switch-time host attachments for every eligible context
 /// class that needs to keep blocks on the host (`tail_by_class[c] > 0`) and lacks a permanent
-/// `host_tier = true` host region. A tail is indivisible once bounded.
-/// Report the exact extra bytes needed before attaching any class.
+/// `host_tier = true` host region, within `budget` host bytes for every switch-time region
+/// together, the attached regions' held units counted ([`host_budget`]). A tail is indivisible
+/// once bounded: when the classes' tails do not fit, nothing is planned and the error is the
+/// exact extra bytes needed, every byte of them under a zero budget.
 pub(super) fn build_switch_host_plans(
     config: &EngineConfig,
     cache_layout: Option<&CacheLayout>,
     open: &Open,
     (tail_by_class, hosted_by_class, resident_by_class): (&[u32], &[u32], &[u32]),
     attached: &[AttachedSwitchHost],
-    available_host_bytes: u64,
+    budget: u64,
 ) -> Result<Vec<SwitchHostPlan>, u64> {
     if config.kv_cache.host_tier || !config.kv_cache.prefix_caching {
         return Ok(Vec::new());
     }
 
-    let mut remaining_host_bytes = available_host_bytes;
+    let mut remaining_host_bytes = budget;
     for entry in attached {
         let used = u64::from(entry.active_units).saturating_mul(entry.unit_bytes);
         remaining_host_bytes = remaining_host_bytes.saturating_sub(used);
@@ -151,7 +155,8 @@ pub(super) fn build_switch_host_plans(
 
     let mut plans = Vec::new();
     let mut required = 0u64;
-    let budget = remaining_host_bytes;
+    // What the budget leaves past the attached regions' held units.
+    let room = remaining_host_bytes;
     let mut outside_mapping = 0u64;
     for (idx, class_decl) in open.classes.iter().enumerate() {
         let Ok(class) = u8::try_from(idx) else {
@@ -197,7 +202,7 @@ pub(super) fn build_switch_host_plans(
             let extra = u64::from(desired_units - cur_limit).saturating_mul(unit_bytes);
             outside_mapping = outside_mapping.saturating_add(extra);
         }
-        if required > budget || outside_mapping > 0 {
+        if required > room || outside_mapping > 0 {
             continue;
         }
         let target_units = desired_units;
@@ -242,7 +247,7 @@ pub(super) fn build_switch_host_plans(
         });
     }
 
-    let missing = required.saturating_sub(budget).max(outside_mapping);
+    let missing = required.saturating_sub(room).max(outside_mapping);
     if missing > 0 { Err(missing) } else { Ok(plans) }
 }
 
@@ -272,7 +277,7 @@ pub(super) fn ensure_switch_host_attached(
     let (open, _) = epoch::session(ctx.head)?;
     let attached = lock(ctx.switch_host).attached_hosts();
     let cache_layout = ctx.binding.cache_layout();
-    let budget = switch_host_budget(ctx.config, &attached);
+    let budget = host_budget(ctx.config);
     let plans = match build_switch_host_plans(
         ctx.config,
         cache_layout.as_deref(),
@@ -395,38 +400,19 @@ pub(super) fn ensure_switch_host_attached(
     Ok(0)
 }
 
-/// The host memory switch-time host regions may take together when `available` bytes of host
-/// memory are free: the measured-memory budget of `ranks::layout::layout` when `host_gib` is
-/// unset, so two overlapping epochs stay within half of host DRAM, or the explicit
-/// `kv_cache.host_gib` ceiling bounded by `available`.
-fn host_budget(config: &EngineConfig, available: u64) -> u64 {
-    match config.kv_cache.host_gib {
-        Some(gib) => gib.get().saturating_mul(1 << 30).min(available),
-        None => crate::process::topology::ranks::auto_host_budget(available),
-    }
-}
-
-/// The host bytes the attached switch-time host regions hold: the units each was granted for
-/// this scheduler's stores, at the region's unit size.
-fn attached_host_bytes(attached: &[AttachedSwitchHost]) -> u64 {
-    attached
-        .iter()
-        .map(|host| u64::from(host.active_units).saturating_mul(host.unit_bytes))
-        .fold(0, u64::saturating_add)
-}
-
-/// The budget the attached regions and every later attachment of the same switch share
-/// ([`host_budget`]), taken over the host memory that would be free without the attached
-/// regions' own bytes. The regions' stored blocks are no longer free host memory, and the
-/// planner charges their bytes against the budget once again ([`build_switch_host_plans`]);
-/// a budget taken over the memory available now would count them twice, and every attachment
-/// after the first would find the budget spent before a block of its own was stored.
-fn switch_host_budget(config: &EngineConfig, attached: &[AttachedSwitchHost]) -> u64 {
-    let available = platform::host::available_memory().unwrap_or(0);
-    host_budget(
-        config,
-        available.saturating_add(attached_host_bytes(attached)),
-    )
+/// The host bytes the switch-time host regions of a deployment of `config` may take together on
+/// a host: the deployment's typed statement of the host memory its KV may take there,
+/// `kv_cache_config.host_gib`, and none when it states none. The budget is the deployment's
+/// configuration, not a share of the memory the host has available at the moment of a switch:
+/// the host's Storage Server admits each region part whole against the memory it measures then
+/// (less its reserve) and refuses one it cannot hold, so the budget only bounds what the
+/// deployment may ask for. A tail the budget cannot hold is refused with the bytes it lacks
+/// ([`build_switch_host_plans`]), which the reclaim reports.
+fn host_budget(config: &EngineConfig) -> u64 {
+    config
+        .kv_cache
+        .host_gib
+        .map_or(0, |gib| gib.get().saturating_mul(1 << 30))
 }
 
 /// Ends the switch for the attached switch-time host regions of an epoch that keeps serving.
@@ -438,47 +424,24 @@ fn switch_host_budget(config: &EngineConfig, attached: &[AttachedSwitchHost]) ->
 /// stay attached for it. The wait is the schedulers' reply, so the caller runs this off the
 /// control and serial operations threads.
 ///
-/// When the host's memory cannot keep the regions (their bytes exceed the budget an attach is
-/// granted from, counted with the bytes they hold now), they are detached at once and the
-/// blocks only they held are dropped, which the log states with the bytes and the budget.
+/// The regions may stay attached as long as they hold blocks: an attachment is planned within
+/// the deployment's host budget ([`host_budget`]) and admitted whole by the host's Storage
+/// Server, so what they hold never exceeds what the deployment states it may take.
 pub(crate) fn close_switch_hosts(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
-    config: &EngineConfig,
 ) -> Result<()> {
     let number = {
         let host_op = lock(switch_host).host_op_lock();
         let _host_guard = lock(&host_op);
 
-        let attached = lock(switch_host).attached_hosts();
-        if attached.is_empty() {
-            return Ok(());
+        match lock(switch_host).begin_close() {
+            Some(number) => number,
+            // No region is attached, or a close of them already waits for their blocks.
+            None => return Ok(()),
         }
-        let held_bytes = attached_host_bytes(&attached);
-        let budget = switch_host_budget(config, &attached);
-
-        if held_bytes > budget {
-            tracing::warn!(
-                held_bytes,
-                budget,
-                regions = attached.len(),
-                "the host's memory cannot keep the switch-time host regions after the switch: \
-                 detaching them drops the blocks only they hold"
-            );
-            None
-        } else {
-            match lock(switch_host).begin_close() {
-                Some(number) => Some(number),
-                // A close of these regions already waits for their blocks.
-                None => return Ok(()),
-            }
-        }
-    };
-
-    let Some(number) = number else {
-        return detach_switch_hosts(schedulers, head, binding, switch_host);
     };
 
     let emptied = match ask(schedulers, Message::CloseHost) {

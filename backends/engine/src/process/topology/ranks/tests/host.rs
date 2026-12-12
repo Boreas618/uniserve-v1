@@ -69,9 +69,9 @@ fn rank_cache_of(kv_heads: usize, tensor: usize, stored: DType) -> CacheLayout {
 }
 
 /// The layout of the session of `launch`'s groups of `tensor` ranks, each rank laying its cache
-/// out as `cache`, on a host whose host tier may take every byte it asks for.
+/// out as `cache`.
 fn session(launch: &EngineArgs, cache: &CacheLayout, tensor: u32) -> Open {
-    text_layout(launch, (cache, UNITS, UNIT), tensor, (4, 1 << 20), u64::MAX).unwrap()
+    text_layout(launch, (cache, UNITS, UNIT), tensor, (4, 1 << 20)).unwrap()
 }
 
 /// The bytes one block of each class of `cache` takes on one rank: its pages, back to back.
@@ -304,9 +304,9 @@ fn a_class_stored_in_e4m3_has_no_host_region() {
 }
 
 /// The host tier's size: `host_ratio` times the deployment's device cache, every scheduler's
-/// arena counted, shared evenly by the classes; bounded together by the host memory the layout is
-/// given, every class keeping the same share; `host_gib` the tier's bytes over a block's on every
-/// rank, which the host memory does not bound.
+/// arena counted, shared evenly by the classes; `host_gib` the tier's bytes over a block's on every
+/// rank. Either size is stated as the options give it: the layout never lowers it to a share of
+/// the host's memory, whose Storage Server admits or refuses the region's parts whole.
 #[test]
 fn host_ratio_and_host_gib_size_the_host_regions() {
     let units = |open: &Open| -> Vec<u32> {
@@ -330,20 +330,16 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
         .collect();
     assert_eq!(units(&open), expected);
 
-    // Bounded to a quarter of what the classes ask for, each keeps a quarter of its blocks.
-    let asked: u64 = expected
+    // One GiB over the classes: each class takes its half over a block's bytes on both ranks.
+    launch.engine_config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
+    let stated = session(&launch, &cache, 2);
+    let expected: Vec<u32> = bytes
         .iter()
-        .zip(&bytes)
-        .map(|(units, bytes)| u64::from(*units) * bytes * 2)
-        .sum();
-    let bounded = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), asked / 4).unwrap();
-    let quarter: Vec<u32> = expected
-        .iter()
-        .map(|units| (u128::from(*units) * u128::from(asked / 4) / u128::from(asked)) as u32)
+        .map(|bytes| ((1u64 << 30) / (bytes * 2 * 2)) as u32)
         .collect();
-    assert_eq!(units(&bounded), quarter);
+    assert_eq!(units(&stated), expected);
     assert_eq!(
-        host_regions(&bounded, 2)
+        host_regions(&stated, 2)
             .iter()
             .map(|region| &region.name)
             .collect::<Vec<_>>(),
@@ -353,16 +349,6 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
             .collect::<Vec<_>>(),
         "a region's name is no part of its size"
     );
-
-    // One GiB over the classes: each class takes its half over a block's bytes on both ranks,
-    // however little host memory the layout is given.
-    launch.engine_config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
-    let stated = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), 0).unwrap();
-    let expected: Vec<u32> = bytes
-        .iter()
-        .map(|bytes| ((1u64 << 30) / (bytes * 2 * 2)) as u32)
-        .collect();
-    assert_eq!(units(&stated), expected);
 }
 
 /// A deployment without a host tier, or without prefix caching, states no host KV region.
@@ -408,7 +394,7 @@ fn overwritten_only_media_layout_omits_dual_ro_region_under_write_protection_alw
         }]],
     );
     let media_cache = CacheLayout::new(&[video, audio], 1, DType::F32).unwrap();
-    let media_open = text_layout(&launch, (&media_cache, 20, UNIT), 2, (1, 0), 0).unwrap();
+    let media_open = text_layout(&launch, (&media_cache, 20, UNIT), 2, (1, 0)).unwrap();
 
     // Every overwritten class maps to a single writable KV region (no unused `ro` region).
     assert!(
@@ -424,8 +410,7 @@ fn overwritten_only_media_layout_omits_dual_ro_region_under_write_protection_alw
 
     // Hybrid (appended + overwritten) layouts still retain `[kv_rw, kv_ro]` under Always.
     let hybrid_cache = rank_cache(2, DType::BF16);
-    let hybrid_open =
-        text_layout(&launch, (&hybrid_cache, UNITS, UNIT), 2, (4, 1 << 20), 0).unwrap();
+    let hybrid_open = text_layout(&launch, (&hybrid_cache, UNITS, UNIT), 2, (4, 1 << 20)).unwrap();
     assert_eq!(hybrid_open.groups[0].regions[0].len(), 2);
     assert_eq!(hybrid_open.groups[0].regions[1].len(), 2);
     let kv_ro = usize::from(hybrid_open.groups[0].regions[0][1]);
