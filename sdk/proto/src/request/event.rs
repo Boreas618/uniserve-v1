@@ -183,7 +183,8 @@ pub struct Elapsed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrationCause {
-    /// The engine parks for an epoch change or a rollback.
+    /// The engine parks for an epoch change or a rollback, or it was sent the request after its
+    /// drain began and hands it back unadmitted, having stored nothing of it.
     Drain,
     /// The workers that held the request were lost.
     Loss,
