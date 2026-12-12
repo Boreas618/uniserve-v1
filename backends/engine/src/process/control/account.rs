@@ -114,6 +114,8 @@ impl Work {
             Output::Shrunk(..) => "shrunk",
             Output::ExpandArena { .. } => "expand_arena",
             Output::Demand { .. } => "demand",
+            Output::VacantStepChunks { .. } => "vacant_step_chunks",
+            Output::MapStepChunks { .. } => "map_step_chunks",
             Output::CacheDelta(_) => "cache_delta",
             Output::Idle(_) => "idle",
             Output::DrainFailed(_) => "drain_failed",
