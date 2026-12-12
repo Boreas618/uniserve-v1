@@ -14,6 +14,13 @@
 //!
 //! With `CONVERGENCE_TRANSITIONS` naming a directory, each configuration's transitions are
 //! written there, one JSON line `{"pre", "input", "out", "post"}` each, as `<configuration>.jsonl`.
+//!
+//! Every configuration is a case of this module. The ones a build without optimization
+//! enumerates within the time of a unit test are cases of every build; the others
+//! ([`exhaustive`]) are cases only of a build with the crate's `verification` feature, which
+//! the `trace` part of the convergence model's suite makes with optimization, so that it
+//! enumerates every configuration and checks every transition written
+//! (`tools/verification/convergence/model.toml`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1070,41 +1077,6 @@ fn generation() {
 }
 
 #[test]
-fn epoch_weights() {
-    enumerate_named("epoch-weights");
-}
-
-#[test]
-fn epoch_hosts() {
-    enumerate_named("epoch-hosts");
-}
-
-#[test]
-fn epoch_replicas() {
-    enumerate_named("epoch-replicas");
-}
-
-#[test]
-fn epoch_across() {
-    enumerate_named("epoch-across");
-}
-
-#[test]
-fn epoch_across_recompute() {
-    enumerate_named("epoch-across-recompute");
-}
-
-#[test]
-fn epoch_share() {
-    enumerate_named("epoch-share");
-}
-
-#[test]
-fn epoch_claims() {
-    enumerate_named("epoch-claims");
-}
-
-#[test]
 fn epoch_refused_spawn() {
     enumerate_named("epoch-refused-spawn");
 }
@@ -1127,4 +1099,48 @@ fn recovery() {
 #[test]
 fn retention() {
     enumerate_named("retention");
+}
+
+/// The configurations whose enumeration takes a build without optimization from tens of
+/// minutes to hours: the epoch updates of depth seven and more, whose every state is reached
+/// by replaying its inputs on a new deployment. They are cases of a build with the
+/// `verification` feature only, which the convergence model's suite makes with optimization.
+#[cfg(feature = "verification")]
+mod exhaustive {
+    use super::enumerate_named;
+
+    #[test]
+    fn epoch_weights() {
+        enumerate_named("epoch-weights");
+    }
+
+    #[test]
+    fn epoch_hosts() {
+        enumerate_named("epoch-hosts");
+    }
+
+    #[test]
+    fn epoch_replicas() {
+        enumerate_named("epoch-replicas");
+    }
+
+    #[test]
+    fn epoch_across() {
+        enumerate_named("epoch-across");
+    }
+
+    #[test]
+    fn epoch_across_recompute() {
+        enumerate_named("epoch-across-recompute");
+    }
+
+    #[test]
+    fn epoch_share() {
+        enumerate_named("epoch-share");
+    }
+
+    #[test]
+    fn epoch_claims() {
+        enumerate_named("epoch-claims");
+    }
 }

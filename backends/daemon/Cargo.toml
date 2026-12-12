@@ -57,6 +57,13 @@ testkit = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 hlse-core = { workspace = true, features = ["verification"] }
 
+[features]
+# The enumerations of the updater that take a build without optimization from tens of minutes to
+# hours (`updates::enumeration::exhaustive`) become cases of the unit tests: the convergence
+# model's suite builds them with optimization (`tools/verification/convergence`), a serving build
+# and the workspace's unit tests never do.
+verification = []
+
 # Helper binaries of the integration tests (`tests/it`), which reach them through
 # `CARGO_BIN_EXE_<name>`.
 [[bin]]

@@ -163,6 +163,18 @@ prove-tla *models:
 verify-suites *models:
     python3 tools/verification/scripts/runner.py suite-all "$@"
 
+# The updater driven through every input sequence of its small deployments
+# (`backends/daemon/src/updates/enumeration.rs`), each transition checked to be a step of
+# `Updater.tla`: the `trace` part of the convergence model's suite, from an empty directory, so
+# the transitions checked are those of this checkout. The suite builds the enumeration with
+# optimization and the daemon's `verification` feature, which adds the configurations that take
+# a build without optimization hours; `just test-rust` enumerates only the others.
+[doc("Enumerate every updater configuration (optimized) and check each transition against Updater.tla")]
+verify-enumeration:
+    rm -rf "{{ justfile_directory() }}/artifacts/verification/convergence/enumeration"
+    CONVERGENCE_TRANSITIONS="{{ justfile_directory() }}/artifacts/verification/convergence/enumeration" \
+        python3 tools/verification/scripts/runner.py suite convergence trace
+
 [doc("Render or check formal verification summaries from real Verus/SANY/TLAPS/TLC logs")]
 verification-report *args:
     python3 tools/verification/scripts/report.py "$@"

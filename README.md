@@ -167,6 +167,7 @@ Routes are served by the built-in WebAssembly protocol handlers (`packages/proto
 ```bash
 just lint                                               # cargo fmt, clippy -D warnings, ruff
 just test-rust                                          # Rust unit and integration tests
+just verify-enumeration                                 # Exhaustive updater enumeration against Updater.tla (optimized build)
 just test-python-fast                                   # CPU-only Python unit tests
 just test-python-kernels                                # GPU checks of the built-in kernel package
 just test-python-gpu                                    # GPU e2e suite (1 xdist worker per GPU)
