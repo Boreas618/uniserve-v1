@@ -206,7 +206,7 @@ enum Activity {
     Execute(Arc<ScheduleOutput>),
     Resume(Arc<ScheduleOutput>),
     Pass(u64),
-    Map(RequestId),
+    Map(RequestId, usize),
     Stamp(usize),
     FinishStamp(usize),
     AttachHostRegions(usize),
@@ -232,7 +232,10 @@ impl Activity {
             Job::Execute { batch, .. } => Self::Execute(Arc::clone(batch)),
             Job::Resume { batch, .. } => Self::Resume(Arc::clone(batch)),
             Job::Pass { sequence, .. } => Self::Pass(*sequence),
-            Job::Map { id, .. } => Self::Map(*id),
+            Job::Map { mappings, .. } => Self::Map(
+                mappings.first().map_or(RequestId(0), |mapping| mapping.id),
+                mappings.len(),
+            ),
             Job::Stamp { requests, .. } => Self::Stamp(requests.len()),
             Job::FinishStamp { requests, .. } => Self::FinishStamp(requests.len()),
             Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
@@ -271,8 +274,8 @@ impl Activity {
             Self::Pass(sequence) => {
                 format!("passing job {sequence}, which another rank runs alone")
             }
-            Self::Map(id) => format!(
-                "mapping the completion of request {} into the block tables",
+            Self::Map(id, count) => format!(
+                "mapping {count} completions, the first of request {}, into the block tables",
                 id.0
             ),
             Self::Stamp(count) => format!("applying and stamping {count} requests"),
@@ -929,11 +932,13 @@ mod tests {
     /// The map of freed pages as the group's table job `position`.
     fn map_job(position: u64) -> Job {
         Job::Map {
-            position,
-            slot: u32::MAX,
-            id: RequestId(0),
-            request: None,
-            completion: storage::runtime::Completion::Freed { pages: Vec::new() },
+            first: position,
+            mappings: vec![crate::scheduler::Mapping {
+                slot: u32::MAX,
+                id: RequestId(0),
+                request: None,
+                completion: storage::runtime::Completion::Freed { pages: Vec::new() },
+            }],
         }
     }
 
@@ -960,7 +965,7 @@ mod tests {
         let entry = lock(&queue.state).take(progress);
         match entry.map(|entry| entry.job) {
             Some(Job::Execute { sequence, .. }) => format!("B{}", sequence.unwrap_or(0)),
-            Some(Job::Map { position, .. }) => format!("M{position}"),
+            Some(Job::Map { first, .. }) => format!("M{first}"),
             Some(Job::Stamp { position, .. }) => format!("S{position}"),
             Some(Job::Control { .. }) => "C".to_owned(),
             Some(_) => "?".to_owned(),

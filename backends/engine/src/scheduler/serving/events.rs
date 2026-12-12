@@ -607,8 +607,8 @@ mod tests {
     use proto::request::{GenerationFeatures, GenerationLimits, MigrationCause};
     use storage::QueuePair;
     use storage::runtime::{
-        Class, Completion, Context, Group, GroupId, Medium, Open, Opened, Region, Registers,
-        Request as PoolRequest, RequestId as PoolRequestId, Segments,
+        Class, Context, Group, GroupId, Medium, Open, Opened, Region, Registers,
+        Request as PoolRequest, Segments,
     };
 
     use crate::batch::capacity::CapturedShapes;
@@ -632,8 +632,7 @@ mod tests {
             self.submitted.lock().unwrap().push(batch);
         }
 
-        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
-        }
+        fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
         fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
     }
@@ -911,15 +910,7 @@ mod tests {
                     .push((batch.id, output_already_emitted));
             }
 
-            fn map(
-                &self,
-                _: GroupId,
-                _: u32,
-                _: PoolRequestId,
-                _: Option<PoolRequest>,
-                _: Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
             fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
         }
@@ -988,15 +979,7 @@ mod tests {
                     .push((batch.id, output_already_emitted));
             }
 
-            fn map(
-                &self,
-                _: GroupId,
-                _: u32,
-                _: PoolRequestId,
-                _: Option<PoolRequest>,
-                _: Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
             fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
         }
