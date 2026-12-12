@@ -1835,20 +1835,22 @@ impl Pair {
 
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
     /// per group in this step (`worker_config.copy_budget`) for groups where `may_start` allows
-    /// starting a new slice: a move larger than the budget starts alone, and a group whose budget
-    /// the next move exceeds starts no later one this step. Returns the groups it passed moves to,
-    /// whose workers carry them out with the next batch each runs.
+    /// starting a new slice: a move larger than the budget starts alone, a zero-copy alias move
+    /// (`is_zero_copy`) charges 0 bytes against the budget so every alias move starts together,
+    /// and a group whose budget the next move exceeds starts no later one this step. Returns each
+    /// group it passed moves to with whether any zero-copy alias move was started on it.
     pub(super) fn start_moves(
         &mut self,
         executor: &dyn Executor,
         budget: u64,
         mut may_start: impl FnMut(GroupId) -> bool,
-    ) -> Vec<GroupId> {
+        is_zero_copy: impl Fn(&Completion) -> bool,
+    ) -> Vec<(GroupId, bool)> {
         if self.moves.is_empty() {
             return Vec::new();
         }
         self.flush(executor);
-        let mut started: HashMap<GroupId, u64> = HashMap::new();
+        let mut started: HashMap<GroupId, (u64, bool)> = HashMap::new();
         // Each group's moves of this step, in the pool's order: one hand-off per group, whose
         // workers apply them as consecutive table jobs before the group's next batch.
         let mut passed: Vec<(GroupId, Vec<Mapping>)> = Vec::new();
@@ -1858,8 +1860,11 @@ impl Pair {
             if !closed.contains(&group) && !started.contains_key(&group) && !may_start(group) {
                 closed.push(group);
             }
-            let moved = started.get(&group).copied().unwrap_or(0);
-            let fits = budget == 0 || moved == 0 || moved.saturating_add(bytes) <= budget;
+            let zero_copy = is_zero_copy(&completion);
+            let charge = if zero_copy { 0 } else { bytes };
+            let (moved, has_zero) = started.get(&group).copied().unwrap_or((0, false));
+            let fits =
+                budget == 0 || charge == 0 || moved == 0 || moved.saturating_add(charge) <= budget;
             if closed.contains(&group) || !fits {
                 if !closed.contains(&group) {
                     closed.push(group);
@@ -1867,7 +1872,7 @@ impl Pair {
                 waiting.push_back((group, bytes, completion));
                 continue;
             }
-            started.insert(group, moved.saturating_add(bytes));
+            started.insert(group, (moved.saturating_add(charge), has_zero || zero_copy));
             let mapping = Mapping {
                 slot: NO_SLOT,
                 id: runtime::RequestId(0),
@@ -1883,7 +1888,10 @@ impl Pair {
             executor.map(group, mappings);
         }
         self.moves = waiting;
-        started.into_keys().collect()
+        started
+            .into_iter()
+            .map(|(group, (_, urgent))| (group, urgent))
+            .collect()
     }
 
     /// Passes the queued stamps and then the freed pages to the executor: both go before any

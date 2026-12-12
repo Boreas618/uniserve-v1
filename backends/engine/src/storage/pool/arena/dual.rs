@@ -529,6 +529,56 @@ impl DualShell {
         }
     }
 
+    /// Previews `DualPoolInput::Relocate { subregion, drained: true }` on a cloned [`DualPool`]
+    /// without mutating live `self.pool` while physical VMM unmap/park + alias mapping runs
+    /// outside `Mutex<KvStorage>`.
+    pub(super) fn plan_relocate(&mut self, subregion: Subregion) -> Result<DualPoolOutput> {
+        let mut preview = self.pool.clone();
+        preview.take(DualPoolInput::Relocate {
+            subregion,
+            drained: true,
+        });
+        match preview.next() {
+            Some(op @ DualPoolOutput::Relocated { .. }) => Ok(op),
+            Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
+                "DualPool refused Relocate({subregion:?}): {rule:?}"
+            ))),
+            other => Err(Error::Invariant(format!(
+                "unexpected DualPool output for Relocate: {other:?}"
+            ))),
+        }
+    }
+
+    /// Commits a completed `Relocate` VMM remap onto live `self.pool`. Returns whether aliases
+    /// remain mapped (requiring phase 2 repointing and phase 3 unaliasing).
+    pub(super) fn commit_relocate(
+        &mut self,
+        subregion: Subregion,
+        planned: &DualPoolOutput,
+    ) -> Result<bool> {
+        self.pool.take(DualPoolInput::Relocate {
+            subregion,
+            drained: true,
+        });
+        match self.pool.next() {
+            Some(actual @ DualPoolOutput::Relocated { .. }) => {
+                if actual != *planned {
+                    return Err(Error::Invariant(format!(
+                        "DualPool Relocate commit diverged from prepared plan: expected \
+                         {planned:?}, got {actual:?}"
+                    )));
+                }
+                Ok(!self.pool.aliases().is_empty())
+            }
+            Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
+                "DualPool refused Relocate commit ({subregion:?}): {rule:?}"
+            ))),
+            other => Err(Error::Invariant(format!(
+                "unexpected DualPool output for Relocate commit: {other:?}"
+            ))),
+        }
+    }
+
     /// Previews `DualPoolInput::CompleteRetire` on a cloned [`DualPool`] without advancing live
     /// `self.pool` (keeping `pending().is_some()` and pre-remap extents intact while physical VMM
     /// unmap/remap runs under `Arena::vmm_gate` outside `Mutex<KvStorage>`).
@@ -536,9 +586,11 @@ impl DualShell {
         let mut preview = self.pool.clone();
         preview.take(DualPoolInput::CompleteRetire);
         match preview.next() {
-            Some(op @ (DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. })) => {
-                Ok(op)
-            }
+            Some(
+                op @ (DualPoolOutput::MoveRange { .. }
+                | DualPoolOutput::ParkRange { .. }
+                | DualPoolOutput::Unaliased { .. }),
+            ) => Ok(op),
             Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
                 "DualPool refused CompleteRetire: {rule:?}"
             ))),
@@ -549,11 +601,15 @@ impl DualShell {
     }
 
     /// Commits `DualPoolInput::CompleteRetire` onto live `self.pool` after the physical VMM range
-    /// move/park succeeded outside `Mutex<KvStorage>`.
+    /// move/park/unalias succeeded outside `Mutex<KvStorage>`.
     pub(super) fn commit_complete_retire(&mut self) -> Result<(u32, u32)> {
         self.pool.take(DualPoolInput::CompleteRetire);
         match self.pool.next() {
-            Some(DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. }) => {}
+            Some(
+                DualPoolOutput::MoveRange { .. }
+                | DualPoolOutput::ParkRange { .. }
+                | DualPoolOutput::Unaliased { .. },
+            ) => {}
             Some(DualPoolOutput::Refused { rule }) => {
                 return Err(Error::Invalid(format!(
                     "DualPool refused CompleteRetire commit: {rule:?}"
@@ -566,6 +622,26 @@ impl DualShell {
             }
         }
         Ok((self.pool.ro_held() as u32, self.pool.rw_held() as u32))
+    }
+
+    /// Highest mapped slot count of `sub` including active relocation aliases.
+    pub(super) fn mapped_slots_including_aliases(&self, sub: Subregion) -> usize {
+        let held = match sub {
+            Subregion::Immutable => self.pool.ro_held(),
+            Subregion::Mutable => self.pool.rw_held(),
+        };
+        let Some(retire) = self.pool.pending() else {
+            return held;
+        };
+        if retire.kind != RetireKind::Relocate(sub) {
+            return held;
+        }
+        self.pool
+            .aliases()
+            .iter()
+            .map(|&(src, _)| src + 1)
+            .max()
+            .map_or(held, |max_alias| held.max(max_alias))
     }
 }
 
@@ -604,12 +680,21 @@ impl Arena {
                 Subregion::Immutable,
             ),
         };
+        let (borrowed_slots, aliases) = dual.pool.relocation_plan(peer_sub);
+        let peer_borrowed_slots: Vec<u32> =
+            borrowed_slots.into_iter().map(|slot| slot as u32).collect();
+        let peer_relocation_aliases: Vec<(u32, u32)> = aliases
+            .into_iter()
+            .map(|(src, dst)| (src as u32, dst as u32))
+            .collect();
         Some(super::super::info::DualLayout {
             peer_region,
             mapped,
             peer_mapped,
             peer_borrowed: dual.pool.borrowed_by_peer(sub) as u32,
             peer_borrowed_floor: dual.pool.peer_borrowed_floor(sub) as u32,
+            peer_borrowed_slots,
+            peer_relocation_aliases,
             parked_owned: dual.pool.parked_owned(sub) as u32,
             peer_parked_owned: dual.pool.parked_owned(peer_sub) as u32,
             borrowed_tail: dual.pool.borrowed_tail_count(sub) as u32,
@@ -1045,15 +1130,165 @@ impl Arena {
         self.commit_dual_retire()
     }
 
+    /// Phase 1a (under brief `Mutex<KvStorage>`): previews `DualPoolInput::Relocate` for
+    /// `subregion` and returns `(storage, DualPoolOutput::Relocated)` for out-of-lock VMM
+    /// execution.
+    pub(crate) fn prepare_relocate(
+        &mut self,
+        subregion: Subregion,
+    ) -> Result<(Arc<Storage>, DualPoolOutput)> {
+        let device = self.device.as_mut().ok_or(Error::State(
+            "the arena holds no device for dual relocation",
+        ))?;
+        let segments = device
+            .segments
+            .as_mut()
+            .ok_or(Error::State("dual arena must be segmented to relocate"))?;
+        let dual = segments
+            .dual
+            .as_mut()
+            .ok_or(Error::State("dual pool missing"))?;
+        let op = dual.plan_relocate(subregion)?;
+        Ok((Arc::clone(&device.storage), op))
+    }
+
+    /// Phase 1b (under brief `Mutex<KvStorage>`): commits a completed `Relocated` VMM operation
+    /// into [`DualPool`]. Returns `true` when aliases remain mapped (phase 2 + phase 3 required)
+    /// and refreshes extents (keeping alias addresses covered until phase 3 shrinks them).
+    pub(crate) fn commit_relocate(
+        &mut self,
+        subregion: Subregion,
+        planned: &DualPoolOutput,
+    ) -> Result<bool> {
+        let has_aliases = {
+            let device = self.device.as_mut().ok_or(Error::State(
+                "the arena holds no device for dual relocation commit",
+            ))?;
+            let segments = device
+                .segments
+                .as_mut()
+                .ok_or(Error::State("dual arena must be segmented to relocate"))?;
+            let dual = segments
+                .dual
+                .as_mut()
+                .ok_or(Error::State("dual pool missing"))?;
+            dual.commit_relocate(subregion, planned)?
+        };
+        if has_aliases {
+            match subregion {
+                Subregion::Immutable => self.extent.set_ro(self.immutable_mapped_bytes()),
+                Subregion::Mutable => {
+                    let rw = self.mutable_mapped_bytes();
+                    if rw > 0 {
+                        self.extent.set(self.mut_va_start() + rw);
+                    }
+                }
+            }
+        } else {
+            self.sync_extents();
+        }
+        Ok(has_aliases)
+    }
+
+    /// Phase 3a (under brief `Mutex<KvStorage>`): shrinks the relocating subregion's live
+    /// [`Extent`] down to `new_extent_units` AFTER phase 2 drained every page above `L'`, so
+    /// subsequent `Extent::is_returned` checks observe that every launch addressing the old alias
+    /// slots has returned before `Unaliased` unmaps them.
+    pub(crate) fn shrink_relocate_extent(&mut self) -> Result<()> {
+        let unit_bytes = self.unit_bytes;
+        let device = self.device.as_mut().ok_or(Error::State(
+            "the arena holds no device for dual relocation shrink",
+        ))?;
+        let segments = device
+            .segments
+            .as_mut()
+            .ok_or(Error::State("dual arena must be segmented"))?;
+        let seg_list = &segments.segments;
+        let dual = segments
+            .dual
+            .as_mut()
+            .ok_or(Error::State("dual pool missing"))?;
+        let retire = dual
+            .pool
+            .pending()
+            .ok_or(Error::State("no dual-arena relocation is active"))?;
+        let RetireKind::Relocate(sub) = retire.kind else {
+            return Err(Error::State("active dual-arena retire is not a relocation"));
+        };
+        let bytes = u64::from(first_unit_of(seg_list, retire.new_extent_units as u32)) * unit_bytes;
+        match sub {
+            Subregion::Immutable => self.extent.set_ro(bytes),
+            Subregion::Mutable => self.extent.set(dual.mut_va_start + bytes),
+        }
+        Ok(())
+    }
+
+    /// Whether a page move `(from, to)` moves between two active VMM aliases of the same physical
+    /// segment handle at the identical intra-segment offset (zero-copy repoint).
+    pub(crate) fn is_alias_move(
+        &self,
+        from: &storage::runtime::Page,
+        to: &storage::runtime::Page,
+        arena_rw: Option<u32>,
+        arena_ro: Option<u32>,
+    ) -> bool {
+        if !self.is_dual() || from.arena != to.arena || from.bytes != to.bytes || from.bytes == 0 {
+            return false;
+        }
+        let sub = if arena_ro == Some(from.arena) {
+            Subregion::Immutable
+        } else if arena_rw.is_none() || arena_rw == Some(from.arena) {
+            Subregion::Mutable
+        } else {
+            return false;
+        };
+        let Some(segments) = self.device.as_ref().and_then(|d| d.segments.as_ref()) else {
+            return false;
+        };
+        let Some(dual) = segments.dual.as_ref() else {
+            return false;
+        };
+        if !matches!(
+            dual.pool.pending().map(|r| r.kind),
+            Some(RetireKind::Relocate(active)) if active == sub
+        ) {
+            return false;
+        }
+        let unit_bytes = self.unit_bytes;
+        let Some(from_end) = from.offset.checked_add(from.bytes) else {
+            return false;
+        };
+        for &(src_slot, dst_slot) in dual.pool.aliases() {
+            let src_start = u64::from(first_unit_of(&segments.segments, src_slot as u32))
+                .saturating_mul(unit_bytes);
+            let src_end = u64::from(first_unit_of(&segments.segments, (src_slot + 1) as u32))
+                .saturating_mul(unit_bytes);
+            let dst_start = u64::from(first_unit_of(&segments.segments, dst_slot as u32))
+                .saturating_mul(unit_bytes);
+            let shift = src_start.saturating_sub(dst_start);
+            if from.offset >= src_start
+                && from_end <= src_end
+                && to.offset.saturating_add(shift) == from.offset
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Cancels an active two-phase [`DualPool`] retire before VMM commit and restores extents.
+    /// A pending `RetireKind::Relocate` is never cancelled (aliases only complete via `Unaliased`).
     pub(crate) fn cancel_dual_retire(&mut self) {
         if let Some(dual) = self
             .device
             .as_mut()
             .and_then(|d| d.segments.as_mut())
             .and_then(|s| s.dual.as_mut())
-            && dual.pool.pending().is_some()
+            && let Some(retire) = dual.pool.pending()
         {
+            if matches!(retire.kind, RetireKind::Relocate(_)) {
+                return;
+            }
             dual.pool.take(DualPoolInput::CancelRetire);
             let _ = dual.pool.next();
         }
@@ -1097,6 +1332,46 @@ impl Arena {
         {
             Some((segments, dual)) => {
                 u64::from(segments.first_unit(dual.pool.rw_held() as u32)) * self.unit_bytes
+            }
+            None => self.region_bytes(),
+        }
+    }
+
+    /// Bytes mapped in `ImmutableArena` including any active relocation aliases (`0` outside
+    /// `"always"` mode).
+    pub(crate) fn immutable_mapped_bytes(&self) -> u64 {
+        if !self.is_dual() {
+            return 0;
+        }
+        match self
+            .device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.dual.as_ref().map(|dual| (s, dual)))
+        {
+            Some((segments, dual)) => {
+                let slots = dual.mapped_slots_including_aliases(Subregion::Immutable) as u32;
+                u64::from(segments.first_unit(slots)) * self.unit_bytes
+            }
+            None => self.region_bytes(),
+        }
+    }
+
+    /// Bytes mapped in `MutableArena` including any active relocation aliases (`0` outside
+    /// `"always"` mode).
+    pub(crate) fn mutable_mapped_bytes(&self) -> u64 {
+        if !self.is_dual() {
+            return 0;
+        }
+        match self
+            .device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.dual.as_ref().map(|dual| (s, dual)))
+        {
+            Some((segments, dual)) => {
+                let slots = dual.mapped_slots_including_aliases(Subregion::Mutable) as u32;
+                u64::from(segments.first_unit(slots)) * self.unit_bytes
             }
             None => self.region_bytes(),
         }

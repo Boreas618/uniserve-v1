@@ -74,6 +74,7 @@ fn replayed(seed: u32, allocator: &mut dyn Allocator) -> Measures {
         bytes: ARENA,
         pages: Vec::new(),
         granularity: 2 << 20,
+        fenced: Vec::new(),
     });
 
     base.run(|| replay(&trace::shifting(seed), &Model::qwen36(), ARENA, allocator))

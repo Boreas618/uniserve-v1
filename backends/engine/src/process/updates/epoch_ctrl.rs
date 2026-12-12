@@ -2202,6 +2202,8 @@ mod tests {
                             peer_mapped: 2,
                             peer_borrowed: 0,
                             peer_borrowed_floor: 2,
+                            peer_borrowed_slots: Vec::new(),
+                            peer_relocation_aliases: Vec::new(),
                             parked_owned: u32::from(region == 0),
                             peer_parked_owned: 0,
                             borrowed_tail: 0,

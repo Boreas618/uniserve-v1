@@ -22,6 +22,7 @@ impl Scheduler for Host {
             bytes: ARENA,
             pages: Vec::new(),
             granularity: 2 << 20,
+            fenced: Vec::new(),
         }]
     }
 
@@ -122,6 +123,7 @@ impl Scheduler for Sized {
             // own span and the windows of the 28-slab page cross the two-slab runs.
             pages: Vec::new(),
             granularity: 2 << 20,
+            fenced: Vec::new(),
         }]
     }
 

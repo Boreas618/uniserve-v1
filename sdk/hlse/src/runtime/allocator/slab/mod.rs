@@ -96,7 +96,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use hlse::allocator::{Allocator, Arena, Demand, Fit, Move, Page, Room, Vacancy};
+use hlse::allocator::{Allocator, Arena, Demand, Fit, Location, Move, Page, Room, Vacancy};
 use hlse::request::RequestId;
 
 pub mod index;
@@ -107,6 +107,89 @@ use index::{
 };
 
 use super::arena::{ArenaState, ArenaTable, aligned_size};
+
+/// Normalizes half-open byte intervals `[start, end)`: drops empty intervals (`start >= end`),
+/// sorts ascending, and merges overlapping or adjacent intervals.
+pub fn normalize_fenced(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start < end)
+        .collect();
+    out.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(out.len());
+    for (start, end) in out {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Whether the byte span `[offset, offset + bytes)` overlaps any half-open interval in `fenced`.
+pub fn overlaps_fenced(offset: u64, bytes: u64, fenced: &[(u64, u64)]) -> bool {
+    if bytes == 0 || fenced.is_empty() {
+        return false;
+    }
+    let end = offset.saturating_add(bytes);
+    fenced
+        .iter()
+        .any(|&(f_start, f_end)| offset < f_end && end > f_start)
+}
+
+/// Converts normalized byte intervals `[start, end)` into merged half-open cell ranges for `unit`.
+fn fenced_cell_ranges(fenced: &[(u64, u64)], unit: u64) -> Vec<Range<usize>> {
+    if fenced.is_empty() || unit == 0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(fenced.len());
+    for &(start, end) in fenced {
+        if start >= end {
+            continue;
+        }
+        let c_start = usize::try_from(start / unit).unwrap_or(usize::MAX);
+        let c_end = usize::try_from(end.div_ceil(unit)).unwrap_or(usize::MAX);
+        if c_start >= c_end {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && c_start <= last.end
+        {
+            last.end = last.end.max(c_end);
+        } else {
+            ranges.push(c_start..c_end);
+        }
+    }
+    ranges
+}
+
+/// Counts non-overlapping `span`-cell windows across `[0, total_cells)` that avoid `fenced_cells`.
+fn unfenced_windows(total_cells: u64, span: u64, fenced_cells: &[Range<usize>]) -> u64 {
+    if span == 0 || total_cells < span {
+        return 0;
+    }
+    let mut cursor = 0u64;
+    let mut windows = 0u64;
+    for range in fenced_cells {
+        let f_start = (range.start as u64).min(total_cells);
+        let f_end = (range.end as u64).min(total_cells);
+        if f_start > cursor {
+            windows = windows.saturating_add((f_start - cursor) / span);
+        }
+        cursor = cursor.max(f_end);
+        if cursor >= total_cells {
+            break;
+        }
+    }
+    if total_cells > cursor {
+        windows = windows.saturating_add((total_cells - cursor) / span);
+    }
+    windows
+}
 
 /// One arena as the allocator records it.
 #[derive(Debug)]
@@ -149,6 +232,15 @@ struct Mirror {
     unit_settled: bool,
     /// The cells of the closed runs ([`Run::closing`]), free once their moves ended.
     closing: usize,
+    /// Normalized half-open byte intervals `[start, end)` where no new page may be placed
+    /// (hole fences).
+    fenced_bytes: Vec<(u64, u64)>,
+    /// Cell ranges overlapping [`Self::fenced_bytes`]: free cells and runs overlapping these
+    /// ranges are excluded from `free`/`unused`/`open`/`vacant`/`movable`/`closing`.
+    fenced_cells: Vec<Range<usize>>,
+    /// In-flight move endpoints whose page is held in [`Self::pinned`] rather than a [`Run`]:
+    /// `offset -> (partner_offset, is_source)`. Empty in steady state.
+    pinned_moves: BTreeMap<u64, (u64, bool)>,
 }
 
 impl Mirror {
@@ -186,6 +278,9 @@ impl Mirror {
             unit,
             unit_settled,
             closing: 0,
+            fenced_bytes: Vec::new(),
+            fenced_cells: Vec::new(),
+            pinned_moves: BTreeMap::new(),
         };
         for page in held {
             mirror.adopt(page, pages);
@@ -195,6 +290,76 @@ impl Mirror {
         }
 
         mirror
+    }
+
+    /// Whether cell `index` overlaps any active hole fence.
+    pub(super) fn is_fenced_cell(&self, index: usize) -> bool {
+        self.fenced_cells
+            .iter()
+            .any(|range| index >= range.start && index < range.end)
+    }
+
+    /// Whether the cell span `[head, head + span)` overlaps any active hole fence.
+    pub(super) fn overlaps_fence(&self, head: usize, span: usize) -> bool {
+        let end = head.saturating_add(span);
+        self.fenced_cells
+            .iter()
+            .any(|range| head < range.end && end > range.start)
+    }
+
+    /// Whether the cell span `[head, head + span)` lies strictly inside `[0, self.end)` and
+    /// overlaps no active hole fence.
+    pub(super) fn cell_inside(&self, head: usize, span: usize) -> bool {
+        head + span <= self.end && !self.overlaps_fence(head, span)
+    }
+
+    /// Updates the arena's hole fences (`[start, end)` byte intervals where no new page may be
+    /// placed), updating free-cell bitsets and open/closing run accounting in place.
+    fn set_fenced(&mut self, fenced: &[(u64, u64)]) {
+        let normalized = normalize_fenced(fenced);
+        if normalized == self.fenced_bytes {
+            return;
+        }
+        let new_cells = fenced_cell_ranges(&normalized, self.unit);
+        let old_cells = std::mem::replace(&mut self.fenced_cells, new_cells);
+        self.fenced_bytes = normalized;
+
+        let was_fenced = |head: usize, span: usize| {
+            let end = head.saturating_add(span);
+            old_cells
+                .iter()
+                .any(|range| head < range.end && end > range.start)
+        };
+
+        for index in 0..self.end.min(self.cells.len()) {
+            if matches!(self.cells[index], Cell::Free) {
+                self.set_free(index, true);
+            }
+        }
+        for head in 0..self.cells.len() {
+            let Some((span, closing, closing_counted)) = (match &self.cells[head] {
+                Cell::Head(run) => Some((run.span, run.closing, run.closing_counted)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let was = head + span <= self.end && !was_fenced(head, span);
+            let now = self.cell_inside(head, span);
+            if closing == 0 {
+                if now != was {
+                    self.count(head, now);
+                }
+            } else if now != closing_counted {
+                if now {
+                    self.closing += span;
+                } else {
+                    self.closing -= span;
+                }
+                if let Cell::Head(run) = &mut self.cells[head] {
+                    run.closing_counted = now;
+                }
+            }
+        }
     }
 
     /// The arena now holds `bytes`: a grown arena's new cells join it free, and a shrunk one
@@ -225,7 +390,11 @@ impl Mirror {
             }) else {
                 continue;
             };
-            let (inside, was) = (head + span <= count, head + span <= before);
+            let unfenced = !self.overlaps_fence(head, span);
+            let (inside, was) = (
+                head + span <= count && unfenced,
+                head + span <= before && unfenced,
+            );
             if closing == 0 {
                 if inside != was {
                     self.count(head, inside);
@@ -270,9 +439,10 @@ impl Mirror {
         self.free.truncate(self.cells.len().div_ceil(64));
     }
 
-    /// Marks cell `index` free or not; a cell past the end is never free, so no run starts there.
+    /// Marks cell `index` free or not; a cell past the end or inside a hole fence is never free,
+    /// so no run starts there.
     fn set_free(&mut self, index: usize, free: bool) {
-        let free = free && index < self.end;
+        let free = free && index < self.end && !self.is_fenced_cell(index);
         let bit = 1u64 << (index % 64);
         let word = &mut self.free[index / 64];
         if (*word & bit != 0) == free {
@@ -495,7 +665,7 @@ impl Mirror {
             }
         };
         let run = Run::new(size, bytes, span, class, self.unit);
-        if head + span <= self.end {
+        if self.cell_inside(head, span) {
             self.classes[class].vacant += u64::from(run.slots);
             self.classes[class].movable += 1;
         }
@@ -957,6 +1127,7 @@ impl Mirror {
     /// move in flight ends with either of its pages: its source when the base carried it out,
     /// its destination when it did not.
     fn release(&mut self, page: &Page) {
+        self.end_move(page.offset);
         if let Some(bytes) = self.pinned.remove(&page.offset) {
             self.fixed_pinned.remove(&page.offset);
             self.held_bytes = self.held_bytes.saturating_sub(bytes);
@@ -964,7 +1135,6 @@ impl Mirror {
             self.trim();
             return;
         }
-        self.end_move(page.offset);
 
         // A page of no run is none this allocator placed or adopted, and holds nothing of it.
         let Some(run) = self.run((page.offset / self.unit) as usize) else {
@@ -1150,6 +1320,116 @@ impl Mirror {
         count
     }
 
+    /// Whether `page` is currently held in this mirror (in a run or in `pinned`).
+    fn holds_page(&self, page: Page) -> bool {
+        if self.pinned.get(&page.offset) == Some(&page.bytes) {
+            return true;
+        }
+        let Some((head, slot)) = self.slot_at(page.offset) else {
+            return false;
+        };
+        let run = self.run_at(head);
+        let at = head as u64 * self.unit + u64::from(slot) * run.size;
+        at == page.offset && run.bytes == page.bytes && run.taken(slot)
+    }
+
+    /// Atomically lifts hole fences, lowers the bound to `new_bytes`, adopts each movable page
+    /// wholly inside a relocating window `(src_start, src_end, shift)` at `offset - shift`, and
+    /// records all resulting alias moves as in flight.
+    ///
+    /// Uses [`Self::adopt`] for every destination rather than assuming whole-cell translation,
+    /// because reserved leading units may place segment boundaries off the slab cell grid.
+    fn relocate(
+        &mut self,
+        new_bytes: u64,
+        windows: &[(u64, u64, u64)],
+        declared_pages: &[(u64, u64)],
+    ) -> Vec<Move> {
+        self.set_fenced(&[]);
+        self.resize(new_bytes);
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let shift_of = |page: Page| -> Option<u64> {
+            let end = page.end();
+            windows.iter().find_map(|&(win_start, win_end, shift)| {
+                (page.offset >= win_start && end <= win_end && page.offset >= shift)
+                    .then_some(shift)
+            })
+        };
+
+        let mut pairs: Vec<(Page, Page)> = Vec::new();
+        for head in 0..self.cells.len() {
+            if let Cell::Head(run) = &self.cells[head] {
+                for slot in run.pages() {
+                    if run.is_fixed(slot) || run.is_moving(slot) {
+                        continue;
+                    }
+                    let src = Page {
+                        arena: self.arena,
+                        offset: head as u64 * self.unit + u64::from(slot) * run.size,
+                        bytes: run.bytes,
+                    };
+                    if let Some(shift) = shift_of(src) {
+                        pairs.push((
+                            src,
+                            Page {
+                                offset: src.offset - shift,
+                                ..src
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (&offset, &bytes) in &self.pinned {
+            if self.fixed_pinned.contains(&offset) || self.pinned_moves.contains_key(&offset) {
+                continue;
+            }
+            let src = Page {
+                arena: self.arena,
+                offset,
+                bytes,
+            };
+            if let Some(shift) = shift_of(src) {
+                pairs.push((
+                    src,
+                    Page {
+                        offset: src.offset - shift,
+                        ..src
+                    },
+                ));
+            }
+        }
+        pairs.sort_unstable_by_key(|(src, _)| src.offset);
+
+        let mut moves = Vec::with_capacity(pairs.len());
+        for (src, dst) in pairs {
+            self.adopt(dst, declared_pages);
+            moves.push(Move {
+                page: src,
+                to: Location::Page(dst),
+            });
+        }
+        self.close(&moves);
+        moves
+    }
+
+    /// Re-adopts `dst` and re-marks `(src -> dst)` in flight after the buffer pool refused or
+    /// dropped a relocation move, provided `src` is still held.
+    fn requeue_relocation(&mut self, src: Page, dst: Page, declared_pages: &[(u64, u64)]) -> bool {
+        if !self.holds_page(src) {
+            return false;
+        }
+        self.adopt(dst, declared_pages);
+        let mv = Move {
+            page: src,
+            to: Location::Page(dst),
+        };
+        self.close(std::slice::from_ref(&mv));
+        true
+    }
+
     /// Collects all held pages with `page.end() > bound`.
     fn pages_past(&self, bound: u64) -> Vec<Page> {
         let mut out = Vec::new();
@@ -1180,11 +1460,20 @@ impl ArenaState for Mirror {
         if !self.unit_settled && (has_descriptor || bytes > 0) {
             self.unit = cell_of(pages, granularity, bytes);
             self.unit_settled = true;
+            if !self.fenced_bytes.is_empty() {
+                let saved = std::mem::take(&mut self.fenced_bytes);
+                self.fenced_cells.clear();
+                self.set_fenced(&saved);
+            }
         }
         let target_end = usize::try_from(bytes / self.unit).unwrap_or(usize::MAX);
         if self.limit_bytes != bytes || self.end != target_end {
             self.resize(bytes);
         }
+    }
+
+    fn set_fenced(&mut self, fenced: &[(u64, u64)]) {
+        Mirror::set_fenced(self, fenced);
     }
 }
 
@@ -1251,6 +1540,46 @@ impl Slabs {
     /// Updates `arena`'s effective placement byte ceiling directly (native mode).
     pub fn set_arena_quota(&mut self, arena: u32, bytes: u64) {
         self.arenas.update_arena_bytes(arena, bytes);
+    }
+
+    /// Updates `arena`'s byte-range hole fences directly (native mode).
+    pub fn set_arena_fenced(&mut self, arena: u32, fenced: Vec<(u64, u64)>) {
+        self.arenas
+            .update_arena_fenced(arena, normalize_fenced(&fenced));
+    }
+
+    /// Atomically lifts hole fences on `arena`, lowers its bound to `new_bytes`, adopts every
+    /// movable page wholly inside `windows` (`(src_start, src_end, shift)`) at its alias
+    /// destination `offset - shift`, and returns every resulting relocation move.
+    pub fn relocate_native(
+        &mut self,
+        arena: u32,
+        new_bytes: u64,
+        windows: &[(u64, u64, u64)],
+    ) -> Vec<Move> {
+        self.short.retain(|(a, ..)| *a != arena);
+        self.arenas.update_arena_fenced(arena, Vec::new());
+        self.arenas.update_arena_bytes(arena, new_bytes);
+        let declared: Vec<(u64, u64)> = self.arenas.pages_of(arena).to_vec();
+        self.arenas
+            .get_native_mut(arena)
+            .relocate(new_bytes, windows, &declared)
+    }
+
+    /// Re-adopts `dst` and re-records `(src -> dst)` in flight after the buffer pool rejected or
+    /// dropped a relocation move, if `src` is still held in `src.arena`.
+    pub fn requeue_relocation_native(&mut self, src: Page, dst: Page) -> bool {
+        let declared: Vec<(u64, u64)> = self.arenas.pages_of(src.arena).to_vec();
+        self.arenas
+            .get_native_mut(src.arena)
+            .requeue_relocation(src, dst, &declared)
+    }
+
+    /// Whether `page` is currently held in `page.arena`'s mirror.
+    pub fn holds_page(&self, page: Page) -> bool {
+        self.arenas
+            .get(page.arena)
+            .is_some_and(|mirror| mirror.holds_page(page))
     }
 
     /// Replaces `arena`'s authoritative mirror from a pool `held` snapshot directly (native mode).
@@ -1445,10 +1774,16 @@ impl Slabs {
                     continue;
                 }
                 let span_u64 = span as u64;
-                let unused = known.bytes / unit;
+                let total_cells = known.bytes / unit;
+                let fenced_cells = fenced_cell_ranges(&known.fenced, unit);
+                let avail_runs = if fenced_cells.is_empty() {
+                    total_cells.saturating_sub(promised[at].1.free) / span_u64
+                } else {
+                    let windows = unfenced_windows(total_cells, span_u64, &fenced_cells);
+                    windows.saturating_sub(promised[at].1.free / span_u64)
+                };
                 let slots = (span_u64.saturating_mul(unit) / size).max(1);
-                let free = unused.saturating_sub(promised[at].1.free);
-                let runs = asked.enough.div_ceil(slots).min(free / span_u64);
+                let runs = asked.enough.div_ceil(slots).min(avail_runs);
                 let now = runs.saturating_mul(slots).min(asked.enough);
                 promised[at].1.free = promised[at]
                     .1

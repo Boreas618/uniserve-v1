@@ -30,19 +30,23 @@ impl KvStorage {
                     from.bytes, from.offset, to.bytes, to.offset
                 )));
             }
+            let alias = self.arena.is_alias_move(from, to, arena_rw, arena_ro);
             let dst_is_ro = self.arena.is_dual() && arena_ro == Some(to.arena);
             let from_off = self.arena.translate_page(from, arena_rw, arena_ro)?;
             let to_off = self.arena.translate_page(to, arena_rw, arena_ro)?;
-            translated.push((from_off, to_off, from.bytes, dst_is_ro));
+            translated.push((from_off, to_off, from.bytes, dst_is_ro, alias));
         }
         let Some(stream) = stream else {
             return Ok(None);
         };
         self.reclaim_work()?;
 
-        // The memory trace states each move as a read of its source and a write of its target
-        // on the batch's stream.
-        for (from, to) in moves {
+        // The memory trace states each non-alias move as a read of its source and a write of its
+        // target on the batch's stream.
+        for ((from, to), &(_, _, _, _, alias)) in moves.iter().zip(&translated) {
+            if alias {
+                continue;
+            }
             platform::trace::try_issue(
                 stream.raw(),
                 self.traced_arena(from),
@@ -55,12 +59,14 @@ impl KvStorage {
 
         if self.publisher.copier_mut().is_some() {
             let mut batch = SmCopyBatch::new();
-            for &(from_off, to_off, bytes, dst_is_ro) in &translated {
-                let src = self.arena.range(from_off, bytes)?;
-                if dst_is_ro {
-                    batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
-                } else {
-                    batch.push(self.arena.range(to_off, bytes)?, src)?;
+            for &(from_off, to_off, bytes, dst_is_ro, alias) in &translated {
+                if !alias {
+                    let src = self.arena.range(from_off, bytes)?;
+                    if dst_is_ro {
+                        batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
+                    } else {
+                        batch.push(self.arena.range(to_off, bytes)?, src)?;
+                    }
                 }
                 push_matching_moves(
                     &self.config.layout,
@@ -72,18 +78,23 @@ impl KvStorage {
                     },
                 )?;
             }
+            if batch.is_empty() {
+                return Ok(None);
+            }
             if let Some(copier) = self.publisher.copier_mut() {
                 return Ok(Some(copier.submit(&batch, stream)?.record()?));
             }
         }
 
         let mut batch = CopyBatch::new();
-        for &(from_off, to_off, bytes, dst_is_ro) in &translated {
-            let src = self.arena.range(from_off, bytes)?;
-            if dst_is_ro {
-                batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
-            } else {
-                batch.push(self.arena.range(to_off, bytes)?, src)?;
+        for &(from_off, to_off, bytes, dst_is_ro, alias) in &translated {
+            if !alias {
+                let src = self.arena.range(from_off, bytes)?;
+                if dst_is_ro {
+                    batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
+                } else {
+                    batch.push(self.arena.range(to_off, bytes)?, src)?;
+                }
             }
             push_matching_moves(
                 &self.config.layout,
@@ -94,6 +105,9 @@ impl KvStorage {
                     meta.push_move_range(&mut batch, target, source, count)
                 },
             )?;
+        }
+        if batch.is_empty() {
+            return Ok(None);
         }
         Ok(Some(batch.submit(stream)?.record()?))
     }

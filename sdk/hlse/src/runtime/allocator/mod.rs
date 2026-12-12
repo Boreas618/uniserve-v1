@@ -442,6 +442,7 @@ mod tests {
                     bytes: 1 << 20,
                     pages: vec![(4096, 256)],
                     granularity: 0,
+                    fenced: Vec::new(),
                 }],
                 vec![room],
             ))
