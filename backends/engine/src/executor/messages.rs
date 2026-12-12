@@ -531,17 +531,29 @@ pub(crate) enum DataOperation {
         region: u8,
         demand_segments: u32,
     },
-    /// Maps trailing unmapped chunked VMM step-page chunks (`column = 1`) into available GPU room
-    /// off worker threads (`WeightBinding::grow_step_pages`). Returns total chunks newly mapped.
+    /// Maps the lowest unmapped step-page chunks (`column = 1`) that fit in the live GPU room on
+    /// the peer's ranks, off the worker threads (`WeightBinding::grow_step_pages`). Responds with
+    /// the chunks newly mapped ([`OperatedReply::Count`]).
     GrowStepPages,
-    /// Unmaps and releases all mapped chunked VMM step-page chunks (`column = 1`) across every
-    /// rank once the draining epoch will execute no further forward step (`running == 0 &&
-    /// in_flight == 0`), settling Storage Server private/process accounting immediately.
-    ReleaseStepPages,
-    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
-    /// currently pre-mapped across this peer's ranks of `groups` (`u32::MAX` when none of those
-    /// ranks uses chunked step pages). Responds with [`OperatedReply::Count`].
-    MappedStepSlots { groups: Vec<GroupId> },
+    /// Maps step-page chunks `chunks` (indices of a group's chunks of request slots) on the
+    /// peer's ranks of `groups`, off the worker threads, each chunk an exact private reservation
+    /// of its bytes (`WeightBinding::map_step_chunks_here`). Responds with
+    /// [`OperatedReply::Unit`] once every chunk is mapped and zeroed.
+    MapStepChunks {
+        groups: Vec<GroupId>,
+        chunks: Vec<u32>,
+    },
+    /// Unmaps and releases step-page chunks `chunks` on the peer's ranks of `groups`, which no
+    /// request of the epoch holds a slot row in any more
+    /// (`WeightBinding::release_step_chunks_here`). Responds with the devices freed and the most
+    /// bytes freed on one of them ([`OperatedReply::StepReleased`]).
+    ReleaseStepChunks {
+        groups: Vec<GroupId>,
+        chunks: Vec<u32>,
+    },
+    /// The step-page chunks every one of the peer's ranks of `groups` maps
+    /// (`WeightBinding::step_chunks_here`). Responds with [`OperatedReply::StepChunks`].
+    StepChunks { groups: Vec<GroupId> },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -638,6 +650,16 @@ pub(crate) enum DataOperation {
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
+}
+
+impl DataOperation {
+    /// Whether a peer runs the operation on a thread of its own rather than in arrival order on
+    /// its operations thread: a mapping of step-page chunks waits for the Storage Server's
+    /// answer to an exact demand, which may come only once the deployment's leaving epoch gave
+    /// the bytes back, and no other operation of the data plane waits behind it.
+    pub(crate) fn runs_apart(&self) -> bool {
+        matches!(self, Self::MapStepChunks { .. })
+    }
 }
 
 /// An operation the daemon commands on every rank of the engine beside the batches (the request
@@ -741,10 +763,12 @@ pub(crate) enum OperatedReply {
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
-    /// Unsigned count reply (`GrowStepPages`, `MappedStepSlots`).
+    /// Unsigned count reply (`GrowStepPages`).
     Count(u32),
-    /// Freed CUDA device ordinals and bytes per device (`ReleaseStepPages`).
+    /// Freed CUDA device ordinals and the most bytes freed on one of them (`ReleaseStepChunks`).
     StepReleased { devices: Vec<u32>, bytes: u64 },
+    /// The step-page chunks every one of the peer's ranks of the groups asked maps (`StepChunks`).
+    StepChunks(crate::storage::pool::StepChunks),
     /// CUDA device ordinals freed by segment release (`ReleaseSegments`).
     Devices(Vec<u32>),
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
@@ -795,6 +819,7 @@ impl OperatedReply {
             Self::Bool(_) => "bool",
             Self::Count(_) => "count",
             Self::StepReleased { .. } => "step_released",
+            Self::StepChunks(_) => "step_chunks",
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
             Self::Places(_) => "places",
@@ -1566,8 +1591,15 @@ mod link_tests {
                 demand_segments: 4096,
             },
             DataOperation::GrowStepPages,
-            DataOperation::ReleaseStepPages,
-            DataOperation::MappedStepSlots {
+            DataOperation::MapStepChunks {
+                groups: vec![GroupId(0)],
+                chunks: vec![0, 3],
+            },
+            DataOperation::ReleaseStepChunks {
+                groups: vec![GroupId(1)],
+                chunks: vec![2],
+            },
+            DataOperation::StepChunks {
                 groups: vec![GroupId(0)],
             },
             DataOperation::Sleep,
@@ -1798,6 +1830,14 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Unit,
+            },
+            // The mapped chunks of a group form any set, not only a leading run.
+            MainProcessResponse::Operated {
+                reply: OperatedReply::StepChunks(crate::storage::pool::StepChunks {
+                    slots_per_chunk: 8,
+                    total: 6,
+                    mapped: std::collections::BTreeSet::from([1, 4]),
+                }),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Bool(true),

@@ -91,7 +91,6 @@ impl KvStorage {
         let clears = self.config.layout.clears_placed_pages();
         let trace_issues = platform::trace::wants("issue");
         let trace_places = platform::trace::wants("place");
-        let mut max_overwritten_slot: u32 = 0;
 
         // Validate every page against its sub-arena's held extent and translate `page.offset`
         // into arena VA offsets before touching per-page state or device `PageTable` so any
@@ -175,7 +174,12 @@ impl KvStorage {
                     layout::Class::Overwritten(_)
                 )
             {
-                max_overwritten_slot = max_overwritten_slot.max(entry.slot);
+                // The step-page chunk the slot keeps its spare pages in must be mapped before any
+                // per-page state or device page table changes: the worker thread never maps
+                // memory, asks for quota, or allocates. Chunks map on their own, so each slot's
+                // own chunk is checked (one atomic load). Pre-copy only places appended KV blocks,
+                // so it names no such slot.
+                self.require_step_slot_mapped(entry.slot)?;
             }
 
             scratch.entries.push(TableEntry {
@@ -185,14 +189,6 @@ impl KvStorage {
                 page,
                 writable: entry.writable,
             });
-        }
-
-        // Verify every active overwritten request slot is already covered by pre-mapped step-page
-        // chunks BEFORE mutating per-page state or device page tables: the worker hot path NEVER
-        // performs VMM mapping, quota RPCs, or allocation. Pre-copy only places appended KV blocks
-        // (`max_overwritten_slot == 0`), so it never touches step chunks.
-        if max_overwritten_slot > 0 {
-            self.require_step_slots_mapped(max_overwritten_slot)?;
         }
 
         if let Some(stream) = stream {

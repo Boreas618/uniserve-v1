@@ -23,6 +23,7 @@
 //! against the batches of every rank, a peer's included.
 
 pub(crate) mod handover;
+mod handover_steps;
 pub(crate) mod reclaim;
 
 use std::collections::BTreeMap;
@@ -589,7 +590,7 @@ pub(crate) fn operator(
         Option<Arc<crate::probes::Probing>>,
     ),
 ) -> Operate {
-    Box::new(move |operation| {
+    Arc::new(move |operation| {
         operate(
             (&binding, &workers),
             (&peer_modules, &sanitizer, &hosts, &*tuning),

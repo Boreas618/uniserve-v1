@@ -5,7 +5,7 @@
 //! serving steps.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
@@ -560,57 +560,41 @@ pub(crate) struct StepLayout {
     pub initial_chunks: Option<usize>,
 }
 
-/// Shared atomic + mutex state for off-hotpath `column = 1` step-page chunk mapping on one rank.
+/// Which `column = 1` step-page chunks of one rank are mapped and zeroed.
 ///
-/// Lock hierarchy invariant: `StepGrowHandle::map_to` and `StepGrowHandle::release_all` execute
-/// completely off the inference worker hot path and outside `Mutex<KvStorage>`, and `release_all`
-/// NEVER holds `gate` while waiting on [`Extent::wait_all_returned`] so lease draining never
-/// self-deadlocks on `gate`.
+/// Each chunk maps and releases on its own, so the mapped chunks form any set. Staging reads a
+/// chunk's flag lock-free on the worker thread ([`StepGrowHandle::is_mapped`]). Mapping and
+/// releasing run off the worker threads and hold the lock of the chunk they change alone, for
+/// all their waits (the Storage Server's answer to a chunk's reservation, the launches before a
+/// release): an operation on one chunk never waits for another chunk. `bound` is held only while
+/// a flag changes and [`Extent::step_end`] follows it, so the bound always matches the flags.
 pub(crate) struct StepChunkState {
-    gate: Mutex<()>,
-    mapped: AtomicUsize,
-    /// Number of active `release_all` invocations draining step-page leases; off-hotpath growth
-    /// yields cleanly rather than racing a drain release.
-    releasing: AtomicUsize,
-    /// Number of active `release_all` invocations currently awaiting `Extent::wait_all_returned`
-    /// outside `gate`.
-    waiting_leases: AtomicUsize,
+    chunks: Box<[Mutex<()>]>,
+    bound: Mutex<()>,
+    mapped: Box<[AtomicBool]>,
 }
 
 impl StepChunkState {
-    pub(crate) fn new(mapped: usize) -> Self {
+    /// The state of `total` chunks of which those `mapped` names are mapped.
+    pub(crate) fn new(total: usize, mapped: impl Fn(usize) -> bool) -> Self {
         Self {
-            gate: Mutex::new(()),
-            mapped: AtomicUsize::new(mapped),
-            releasing: AtomicUsize::new(0),
-            waiting_leases: AtomicUsize::new(0),
+            chunks: (0..total).map(|_| Mutex::new(())).collect(),
+            bound: Mutex::new(()),
+            mapped: (0..total)
+                .map(|chunk| AtomicBool::new(mapped(chunk)))
+                .collect(),
         }
     }
 
-    pub(crate) fn mapped(&self) -> usize {
-        self.mapped.load(Ordering::Acquire)
+    fn is_mapped(&self, chunk: usize) -> bool {
+        self.mapped
+            .get(chunk)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
-/// RAII counter decrementing an [`AtomicUsize`] on every exit path (normal return, `?`, or panic).
-struct AtomicCounterGuard<'a>(&'a AtomicUsize);
-
-impl<'a> AtomicCounterGuard<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
-    }
-}
-
-impl Drop for AtomicCounterGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Lock-free handle for mapping unmapped trailing `column = 1` step-page chunks into an arena's
-/// reserved virtual address space strictly off inference worker threads (during `epoch::settle_warm`,
-/// `epoch::grow_round`, or pre-admission resize).
+/// Lock-free handle that maps and releases the `column = 1` step-page chunks of an arena's
+/// reserved virtual address space, strictly off the inference worker threads.
 #[derive(Clone)]
 pub(crate) struct StepGrowHandle {
     storage: Option<Arc<Storage>>,
@@ -645,69 +629,92 @@ impl StepGrowHandle {
         self.chunk_lengths.len()
     }
 
-    /// Number of leading step-page chunks currently mapped and zeroed.
-    pub(crate) fn mapped_chunks(&self) -> usize {
-        self.state.mapped()
+    /// Whether chunk `chunk` is mapped and zeroed; read on the worker thread before a row of the
+    /// chunk is staged.
+    pub(crate) fn is_mapped(&self, chunk: usize) -> bool {
+        self.state.is_mapped(chunk)
     }
 
-    /// Per-chunk byte lengths in VA order.
+    /// The chunks mapped and zeroed, by index.
+    pub(crate) fn mapped(&self) -> Vec<usize> {
+        (0..self.chunk_lengths.len())
+            .filter(|&chunk| self.state.is_mapped(chunk))
+            .collect()
+    }
+
+    /// Per-chunk byte lengths in VA order; chunk `0`'s includes the alignment pad before it.
     pub(crate) fn chunk_lengths(&self) -> &[u64] {
         &self.chunk_lengths
     }
 
-    /// Total physical bytes currently mapped across leading step-page chunks.
+    /// Total physical bytes the mapped chunks hold.
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        let mapped = self.mapped_chunks().min(self.chunk_lengths.len());
-        self.chunk_lengths[..mapped].iter().sum()
+        self.mapped()
+            .into_iter()
+            .map(|chunk| self.chunk_lengths[chunk])
+            .sum()
     }
 
-    /// Whether a `release_all` call is currently parked in `Extent::wait_all_returned` outside
-    /// `StepChunkState::gate`.
-    #[cfg(test)]
-    pub(crate) fn is_waiting_for_leases(&self) -> bool {
-        self.state.waiting_leases.load(Ordering::Acquire) > 0
+    /// The arena byte offset chunk `chunk` starts at.
+    fn chunk_start(&self, chunk: usize) -> u64 {
+        self.step_va_start + self.chunk_lengths[..chunk].iter().sum::<u64>()
     }
 
-    /// Maps and synchronously zeroes any unmapped leading step-page chunks up to `target_chunks`
-    /// strictly off the inference worker hot path.
-    ///
-    /// Awaits each chunk's zeroing `Event` on `stream` before publishing `state.mapped` and
-    /// `extent.step_end`, so subsequent kernels on worker streams observe completely zeroed memory
-    /// across streams with zero hot-path synchronization. Yields cleanly between chunks whenever a
-    /// drain `release_all` is active (`releasing > 0`).
-    pub(crate) fn map_to(&self, target_chunks: usize, stream: Option<&Stream>) -> Result<usize> {
-        let target = target_chunks.min(self.chunk_lengths.len());
-        if self.state.mapped() >= target {
-            return Ok(0);
+    /// The exclusive end of the highest mapped chunk, or the start of the step pages when none
+    /// is: the bound every step is staged with ([`Extent::step_end`]).
+    fn mapped_end(&self) -> u64 {
+        (0..self.chunk_lengths.len())
+            .rev()
+            .find(|&chunk| self.state.is_mapped(chunk))
+            .map_or(self.step_va_start, |chunk| {
+                self.chunk_start(chunk) + self.chunk_lengths[chunk]
+            })
+    }
+
+    /// Whether `[offset, offset + bytes)` of the arena lies inside one mapped chunk.
+    pub(crate) fn covers(&self, offset: u64, bytes: u64) -> bool {
+        let Some(last) = offset.checked_add(bytes) else {
+            return false;
+        };
+        let mut start = self.step_va_start;
+        for (chunk, &length) in self.chunk_lengths.iter().enumerate() {
+            let end = start + length;
+            if offset >= start && last <= end {
+                return self.state.is_mapped(chunk);
+            }
+            start = end;
         }
+        false
+    }
 
+    /// Maps and zeroes the chunks of `chunks` that are not mapped, in any order and wherever
+    /// they lie, strictly off the inference worker threads; returns how many it mapped.
+    ///
+    /// Each chunk's physical memory is an exact private reservation of its bytes, which the
+    /// Storage Server answers as it answers any demand of the epoch: from the free quota, or,
+    /// during an update, from what the leaving epoch releases. The chunk is zeroed on `stream`
+    /// and the zeroing awaited before its flag is published, so a step that reads the flag sees
+    /// zeroed memory without a wait of its own.
+    pub(crate) fn map(&self, chunks: &[usize], stream: Option<&Stream>) -> Result<usize> {
         let mut mapped_now = 0usize;
-
-        // Acquire `state.gate` one chunk at a time so off-hotpath pre-mapping yields cleanly
-        // between chunks whenever a drain `release_all` arrives.
-        loop {
-            if self.state.mapped() >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
-                break;
+        for &chunk in chunks {
+            if chunk >= self.chunk_lengths.len() || self.state.is_mapped(chunk) {
+                continue;
             }
-
-            let _guard = lock(&self.state.gate);
-            let current = self.state.mapped();
-            if current >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
-                break;
+            let _chunk = lock(&self.state.chunks[chunk]);
+            if self.state.is_mapped(chunk) {
+                continue;
             }
-
-            let offset =
-                self.step_va_start + self.chunk_lengths[..current].iter().copied().sum::<u64>();
-            let length = self.chunk_lengths[current];
+            let offset = self.chunk_start(chunk);
+            let length = self.chunk_lengths[chunk];
             if let Some(storage) = &self.storage {
-                let part_idx = self.part_start + current;
-                // A chunk may already be physically mapped if a prior `release_all` failed
-                // partway through leaving a non-prefix residual chunk mapped; reuse its physical
-                // backing and still zero it on `stream` before publishing `extent.step_end`.
-                if !storage.segment_mapped(part_idx)? {
-                    let length_usize = usize::try_from(length)
+                let part = self.part_start + chunk;
+                // A chunk whose release failed after the driver kept its segment is reused as
+                // it is, and zeroed again below.
+                if !storage.segment_mapped(part)? {
+                    let bytes = usize::try_from(length)
                         .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
-                    storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)?;
+                    storage.create_segment_local_pooled(part, self.own_epoch, bytes)?;
                 }
                 if let Some(stream) = stream {
                     let range = storage.lease().slice(offset, length)?;
@@ -717,131 +724,94 @@ impl StepGrowHandle {
                     event.wait()?;
                 }
             }
-
-            let next = current + 1;
+            self.set_mapped(chunk, true);
             mapped_now += 1;
-            self.state.mapped.store(next, Ordering::Release);
-            self.extent.set_step_end(offset + length);
         }
-
         if mapped_now > 0 {
             tracing::info!(
                 mapped_now,
-                mapped_chunks = self.state.mapped(),
+                mapped_chunks = self.mapped().len(),
                 total_chunks = self.chunk_lengths.len(),
                 mapped_bytes = self.mapped_bytes(),
-                "pre-mapped chunked VMM step pages off hot path"
+                "mapped step-page chunks off the inference threads"
             );
         }
         Ok(mapped_now)
     }
 
-    /// Unmaps and releases all currently mapped `column = 1` step-page chunks (`0..mapped`),
-    /// resetting `state.mapped` to `0` and `extent.step_end` to `step_va_start` while preserving
-    /// the virtual address reservation for off-hotpath pre-mapping if the epoch is resumed
-    /// (`WeightBinding::grow_step_pages`).
+    /// Unmaps and releases the chunks of `chunks` that are mapped; returns how many it released
+    /// and their bytes. The virtual address span stays reserved, so the chunks map again at the
+    /// same addresses ([`Self::map`]).
     ///
-    /// Callers must ensure no forward batch or GPU kernel on this rank is accessing step pages
-    /// (`running == 0 && in_flight == 0` and worker stream drained) before calling. Any blocking
-    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` and aborts
-    /// immediately if the current epoch cancels.
-    pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
-        let _releasing = AtomicCounterGuard::enter(&self.state.releasing);
-
-        loop {
-            let guard = lock(&self.state.gate);
-            let current = self.state.mapped();
-            let chunks_to_release = match &self.storage {
-                Some(storage) => {
-                    collect_step_release_chunks(current, self.chunk_lengths.len(), |i| {
-                        storage.segment_mapped(self.part_start + i).unwrap_or(false)
+    /// Callers ensure that no step issued from now on addresses a row of the chunks: no request
+    /// holds a slot row in them. The flags drop first, so a row of them that is staged anyway is
+    /// refused on the host; the release then waits for the launches issued before it, and for
+    /// them alone, before the driver unmaps the memory, and aborts if the epoch is cancelled.
+    pub(crate) fn release(&self, chunks: &[usize]) -> Result<(usize, u64)> {
+        // The chunks' locks are taken in ascending order, and a mapping holds one lock at a time,
+        // so two operations never wait for each other's locks.
+        let mut named: Vec<usize> = chunks
+            .iter()
+            .copied()
+            .filter(|&chunk| chunk < self.chunk_lengths.len())
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        let _held: Vec<_> = named
+            .iter()
+            .map(|&chunk| lock(&self.state.chunks[chunk]))
+            .collect();
+        let hidden: Vec<usize> = named
+            .into_iter()
+            .filter(|&chunk| {
+                self.state.is_mapped(chunk)
+                    || self.storage.as_ref().is_some_and(|storage| {
+                        storage
+                            .segment_mapped(self.part_start + chunk)
+                            .unwrap_or(false)
                     })
-                }
-                None => (0..current).collect(),
-            };
-            if chunks_to_release.is_empty() {
-                return Ok((0, 0));
-            }
-
-            let released_bytes: u64 = chunks_to_release
-                .iter()
-                .map(|&i| self.chunk_lengths[i])
-                .sum();
-
-            // Atomically check for zero live leases and hide `extent.step_end` under `Extent`'s
-            // `ledger` mutex (the same mutex held by `Extent::lease`) before zeroing `state.mapped`.
-            // When any launch lease is still live, neither `extent.step_end` nor `state.mapped` is
-            // modified; drop `state.gate` immediately and await `wait_all_returned` completely
-            // outside the mutex so concurrent steps and `map_to` never see a transient zero bound.
-            if !self.extent.try_clear_step_end_if_idle(self.step_va_start) {
-                let _waiting = AtomicCounterGuard::enter(&self.state.waiting_leases);
-                drop(guard);
-
-                self.extent.wait_all_returned()?;
-                continue;
-            }
-            self.state.mapped.store(0, Ordering::SeqCst);
-
-            let mut returned = Completion::done();
-            if let Some(storage) = &self.storage {
-                let indices: Vec<usize> = chunks_to_release
-                    .iter()
-                    .map(|&i| self.part_start + i)
-                    .collect();
-                match storage.release_segments(&indices) {
-                    Ok(completion) => returned = completion,
-                    Err(error) => {
-                        // Expose only the contiguous leading mapped prefix to `Extent::step_end`
-                        // so kernels can never fault on an unmapped lower chunk; any non-prefix
-                        // residual chunk past a hole is picked up cleanly by a retry
-                        // `release_all` or reused and zeroed by `map_to`.
-                        let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
-                            storage.segment_mapped(self.part_start + i).unwrap_or(false)
-                        });
-                        let surviving_bytes: u64 =
-                            self.chunk_lengths[..surviving].iter().copied().sum();
-                        self.state.mapped.store(surviving, Ordering::Release);
-                        self.extent
-                            .set_step_end(self.step_va_start + surviving_bytes);
-                        return Err(error);
-                    }
-                }
-            }
-
-            // The caller reports these bytes as released (a shrink another epoch grows into):
-            // the driver has the chunks back and the ledger has lowered their reservations
-            // before this returns. The wait runs outside `state.gate`.
-            drop(guard);
-            await_returned([returned])?;
-
-            let released_chunks = chunks_to_release.len();
-            tracing::info!(
-                released_chunks,
-                total_chunks = self.chunk_lengths.len(),
-                released_bytes,
-                "released idle chunked VMM step pages"
-            );
-            return Ok((released_chunks, released_bytes));
+            })
+            .collect();
+        if hidden.is_empty() {
+            return Ok((0, 0));
         }
+        for &chunk in &hidden {
+            self.set_mapped(chunk, false);
+        }
+
+        // Every launch leased from here on was staged with the flags down, so the rows of these
+        // chunks it names are refused on the host; the launches leased before are waited for.
+        let mark = self.extent.launch_mark();
+        self.extent.wait_launched_before(mark)?;
+
+        let bytes: u64 = hidden.iter().map(|&chunk| self.chunk_lengths[chunk]).sum();
+        if let Some(storage) = &self.storage {
+            let parts: Vec<usize> = hidden
+                .iter()
+                .map(|&chunk| self.part_start + chunk)
+                .filter(|&part| storage.segment_mapped(part).unwrap_or(false))
+                .collect();
+            // The ledger lowers each chunk's reservation once the driver has its memory back;
+            // the caller reports the bytes as released only after that.
+            let returned = storage.release_segments(&parts)?;
+            await_returned([returned])?;
+        }
+        tracing::info!(
+            released_chunks = hidden.len(),
+            total_chunks = self.chunk_lengths.len(),
+            released_bytes = bytes,
+            "released step-page chunks"
+        );
+        Ok((hidden.len(), bytes))
     }
-}
 
-/// Returns every step-page chunk index in `0..total` that is either within the published prefix
-/// `0..current` or still physically mapped (e.g. a non-prefix residual chunk left behind by an
-/// earlier partial `release_all` failure).
-pub(super) fn collect_step_release_chunks(
-    current: usize,
-    total: usize,
-    is_mapped: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    (0..total)
-        .filter(|&i| i < current || is_mapped(i))
-        .collect()
-}
-
-/// Returns the length of the longest contiguous mapped leading prefix `0..k` across `0..total`.
-pub(super) fn contiguous_mapped_prefix(total: usize, is_mapped: impl Fn(usize) -> bool) -> usize {
-    (0..total).take_while(|&i| is_mapped(i)).count()
+    /// Sets chunk `chunk`'s flag and moves [`Extent::step_end`] with it, under `bound`, so
+    /// concurrent changes of other chunks leave the bound matching every flag.
+    fn set_mapped(&self, chunk: usize, mapped: bool) {
+        let _bound = lock(&self.state.bound);
+        self.state.mapped[chunk].store(mapped, Ordering::Release);
+        self.extent.set_step_end(self.mapped_end());
+    }
 }
 
 /// Computes the exact newly created bytes `Arena::open` must pre-reclaim across `column == 0`
@@ -868,14 +838,14 @@ pub(super) fn pre_reclaim_created_bytes(
 
 /// What [`split`] takes: the storage, its segments, the primary/immutable runs, the mutable runs
 /// (in `"always"` mode), the byte ranges created for this rank (`(offset, bytes, is_dual_ro)`),
-/// and `(step_part_start, initial_mapped_step_chunks)`.
+/// and `(step_part_start, mapped_step_chunks)`: the first step-page part and the chunks mapped.
 pub(super) type Split = (
     Arc<Storage>,
     Option<Segments>,
     Vec<CachePlaneRun>,
     Vec<CachePlaneRun>,
     Vec<(u64, u64, bool)>,
-    (usize, usize),
+    (usize, Vec<usize>),
 );
 
 /// Maximum physical segments allocatable to `MutableArena` (`kv_rw`) within `total` dual-arena
@@ -1317,18 +1287,12 @@ pub(super) fn split(
         released_from
     };
 
-    let mut mapped_step_chunks = 0usize;
+    // Chunks map and release on their own, so the arena reopens with whichever of them the
+    // storage still maps.
+    let mut mapped_step_chunks = Vec::new();
     for chunk_idx in 0..step_chunk_count {
-        if !storage.segment_mapped(step_part_start + chunk_idx)? {
-            break;
-        }
-        mapped_step_chunks = chunk_idx + 1;
-    }
-    for chunk_idx in mapped_step_chunks..step_chunk_count {
         if storage.segment_mapped(step_part_start + chunk_idx)? {
-            return Err(Error::Invalid(format!(
-                "step-page chunk {chunk_idx} is mapped past mapped prefix {mapped_step_chunks}"
-            )));
+            mapped_step_chunks.push(chunk_idx);
         }
     }
 
