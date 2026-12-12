@@ -725,7 +725,7 @@ impl Scheduler {
     /// can adopt on a valid home group without acquiring a new slot, or `None` if `id` must
     /// acquire a free slot on admission (including when no matching holder exists or the holder
     /// sits on a group outside `self.homes(id)`).
-    fn adoptable_holder_home(&self, id: RequestId) -> Result<Option<usize>, Error> {
+    fn adoptable_holder_home(&mut self, id: RequestId) -> Result<Option<usize>, Error> {
         let Some(holder) = self
             .requests
             .get(&id)
@@ -758,7 +758,7 @@ impl Scheduler {
     /// whenever the slots bind. With no slot free nothing can enter, and the waiting requests are
     /// not lent; with a slot for every one, each enters at once and computes in the step it
     /// arrived for.
-    fn contended(&self) -> Result<Vec<RequestId>, Error> {
+    fn contended(&mut self) -> Result<Vec<RequestId>, Error> {
         let free: usize = (0..self.groups.len())
             .map(|index| {
                 let held = self.group_slot_demand(index);
@@ -769,7 +769,8 @@ impl Scheduler {
             return Ok(Vec::new());
         }
         let mut arrivals = Vec::new();
-        for &id in &self.requests.waiting {
+        let waiting: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
+        for id in waiting {
             if self.adoptable_holder_home(id)?.is_none() {
                 arrivals.push(id);
             }
@@ -829,7 +830,7 @@ impl Scheduler {
     /// arena does once it grew into its predecessor's memory, though it holds its first segments
     /// alone now. `None` for a prompt no serving group can ever hold; an empty list for a
     /// request no group serves (yet) or one the scheduler no longer holds.
-    fn homes(&self, id: RequestId) -> Result<Option<Vec<usize>>, super::super::Error> {
+    fn homes(&mut self, id: RequestId) -> Result<Option<Vec<usize>>, super::super::Error> {
         let caching = self.policy.budget.prefix_caching;
         let Some((prompt, writes)) = self
             .requests
@@ -844,10 +845,10 @@ impl Scheduler {
         let mut holding = Vec::new();
         let mut numbered = Vec::new();
         for &index in &serving {
-            if self.shortfall(index, prompt, writes)?.is_none() {
+            if self.holds_alone(index, prompt, writes, super::relief::Extent::Reach)? {
                 holding.push(index);
             }
-            if self.numbered_holds(index, prompt, writes)? {
+            if self.holds_alone(index, prompt, writes, super::relief::Extent::Numbered)? {
                 numbered.push(index);
             }
         }
@@ -1439,14 +1440,18 @@ impl Scheduler {
                     }
                 };
                 if below {
-                    let fits_now =
-                        match self.fits_now(home, entry.prompt.len(), entry.binding.writes) {
-                            Ok(v) => v,
-                            Err(error) => {
-                                self.fail(error);
-                                return false;
-                            }
-                        };
+                    let fits_now = match self.holds_alone(
+                        home,
+                        entry.prompt.len(),
+                        entry.binding.writes,
+                        super::relief::Extent::Now,
+                    ) {
+                        Ok(v) => v,
+                        Err(error) => {
+                            self.fail(error);
+                            return false;
+                        }
+                    };
                     if !fits_now {
                         continue;
                     }
