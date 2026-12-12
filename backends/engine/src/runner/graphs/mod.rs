@@ -159,6 +159,10 @@ pub struct Profiles {
     /// runner holds zeroed at its region's start for as long as it lives
     /// ([`ops::compute::state`]). A meta profile run consults no plan entry and states none.
     pub(super) state: u64,
+    /// The most bytes of outputs a profiled forward of a bucket returned, each output from an
+    /// [`ALIGNMENT`] boundary as a step's readback lays them out: what one step of the runner
+    /// reads back at most, captured or eager ([`Graphs::outputs_bytes`]).
+    pub(super) outputs: u64,
 }
 
 impl Profiles {
@@ -339,6 +343,7 @@ impl Profiles {
 
     pub(super) fn adopt(&mut self, other: &Self) {
         self.peak = self.peak.max(other.peak);
+        self.outputs = self.outputs.max(other.outputs);
         self.input_peak = self.input_peak.max(other.input_peak);
         self.state = self.state.max(other.state);
         self.written_layouts
@@ -1526,9 +1531,14 @@ impl Graphs {
     /// it writes ([`Graphs::written_layouts`]), whose differences a per-operator comparison
     /// computes.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<LaunchRecord>> {
-        self.profile_with(bucket, runner.packages(), || {
-            runner.forward(bucket).map(|_| ())
-        })
+        let table = self.profile_with(bucket, runner.packages(), || {
+            let outputs = runner.forward(bucket)?;
+            let bytes = outputs_bytes(&outputs);
+            let mut state = self.state.borrow_mut();
+            state.profiles.outputs = state.profiles.outputs.max(bytes);
+            Ok(())
+        })?;
+        Ok(table)
     }
 
     /// Profiles `bucket` by running `run` under the meta profile context, which the generation
@@ -2987,6 +2997,21 @@ impl Graphs {
             profiled.len()
         )))
     }
+}
+
+/// The bytes a step's readback takes for `outputs`: each output's bytes from an [`ALIGNMENT`]
+/// boundary, as the readback lays them out one after another.
+pub(super) fn outputs_bytes(outputs: &[Tensor]) -> u64 {
+    outputs
+        .iter()
+        .map(|output| {
+            output
+                .dtype()
+                .storage_bytes(output.elem_count())
+                .and_then(|bytes| (bytes as u64).checked_next_multiple_of(ALIGNMENT))
+                .unwrap_or(u64::MAX)
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// Fails with the sticky error of `stream`'s device when one was raised: a kernel that faulted

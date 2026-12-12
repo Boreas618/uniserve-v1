@@ -2050,29 +2050,19 @@ impl Graphs {
         bound.max(held).max(self.profile.input_peak()).max(adopted)
     }
 
-    /// The most bytes of outputs one step of these graphs reads back to the host: the largest sum
-    /// of a held graph's output tensors, each from an [`ALIGNMENT`] boundary as the runner's
-    /// readback lays them out. An eager step of a bucket computes the outputs its graph does.
+    /// The most bytes of outputs one step of these graphs reads back to the host: what the
+    /// profile runs of its buckets, captured and eager, returned at most ([`Profiles`]), and the
+    /// outputs of every held graph, each output from an [`ALIGNMENT`] boundary as the runner's
+    /// readback lays them out.
     pub(crate) fn outputs_bytes(&self) -> u64 {
         let state = self.state.borrow();
-        state
+        let captured = state
             .graphs
             .values()
-            .map(|graph| {
-                graph
-                    .outputs
-                    .iter()
-                    .map(|output| {
-                        let bytes = output
-                            .dtype()
-                            .storage_bytes(output.elem_count())
-                            .unwrap_or(usize::MAX);
-                        (bytes as u64).next_multiple_of(ALIGNMENT)
-                    })
-                    .sum::<u64>()
-            })
+            .map(|graph| super::outputs_bytes(&graph.outputs))
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        captured.max(state.profiles.outputs)
     }
 
     /// The page-locked bytes one step of these graphs carves at most from the memory the rank
