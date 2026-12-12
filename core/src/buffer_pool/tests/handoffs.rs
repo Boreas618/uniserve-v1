@@ -42,6 +42,34 @@ fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
     );
 }
 
+/// The lender ends its own lend by detaching the lent owner: the owner's blocks and its slot
+/// row are released, no lend of it stands (its lease never ends it a second time), and the
+/// lender is told nothing but the answer to its `Detach`.
+#[test]
+fn a_lender_s_detach_of_a_lent_owner_ends_the_lend() {
+    let mut fixture = Fixture::new();
+    let before = fixture.free(UNITS);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: u64::MAX,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    assert_eq!(fixture.free(UNITS), before - 2, "the lent blocks stay");
+
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    fixture.checked();
+    assert_eq!(fixture.free(UNITS), before);
+    assert!(fixture.drain_completions().is_empty());
+    assert!(
+        !fixture.pool.give_back(SERVING, OwnerId(1)),
+        "the lend ended with its owner"
+    );
+    assert_eq!(fixture.pool.next_deadline(), None);
+}
+
 #[test]
 fn a_lend_whose_lease_passes_releases_its_owner() {
     let mut fixture = Fixture::new();

@@ -1816,6 +1816,9 @@ impl BufferPool {
         } else {
             Vec::new()
         };
+        // A lent owner's `Detach` is its lender ending the lend: the lend, which holds nothing
+        // of its own, ends with the owner. What still reads the owner's blocks keeps them (R9).
+        let _ = self.lends_remove(queue.0, owner);
         let found = match self.owners_remove(queue.0, owner) {
             Some(f) => f,
             None => return Err(Cause::Owner),

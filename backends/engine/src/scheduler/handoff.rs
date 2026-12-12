@@ -259,6 +259,33 @@ pub(in crate::scheduler) enum FollowOrigin {
     Precopy,
 }
 
+/// What follows the pool's answer to the zero-page import that returns a standing lend
+/// ([`ImportPhase::Returning`]).
+pub(in crate::scheduler) enum AfterReturn {
+    /// The request's import was given up before it was submitted (cancelled, expired, or it can
+    /// never fit): it fails in `Serving`, and the request computes its positions here on the
+    /// owner it keeps.
+    Fail(hlse_core::serving::Import),
+    /// The request imports none of the positions its lend holds (`Output::Return`): `Serving`
+    /// asks the model for its next step, on the owner it keeps.
+    Resume(hlse_core::serving::Return),
+    /// The import's owner was attached for the return alone, on behalf of a request that holds
+    /// no owner: it is detached, which frees its slot row. The lend is kept until the pool
+    /// answered: a return whose owner the pool did not attach is owed still.
+    Detach(proto::request::Lend),
+}
+
+impl AfterReturn {
+    /// The request whose owner submitted the return, when one did.
+    pub(in crate::scheduler) fn request(&self) -> Option<RequestId> {
+        match self {
+            Self::Fail(token) => Some(token.request()),
+            Self::Resume(token) => Some(token.request()),
+            Self::Detach(_) => None,
+        }
+    }
+}
+
 /// Role-specific lifecycle phase of a [`PendingImport`] entry in `HandoffState::imports`.
 pub(in crate::scheduler) enum ImportPhase {
     /// Streaming follower holder copying (and optionally zero-copy pinning for seeded config-switch
@@ -306,14 +333,8 @@ pub(in crate::scheduler) enum ImportPhase {
         transfer: ImportTransfer,
     },
     /// Zero-page `Request::Import { tables: Vec::new(), follow: false }` in flight solely to
-    /// return a lender's standing lend:
-    /// - `token: Some(...)`: unsubmitted `Handoff` import cancelled/expired/unfit (borrower owner
-    ///   stays owned by `Serving` until `token.failed()` detaches it);
-    /// - `token: None`: transient zero-page owner attached by `return_unattached_lend` /
-    ///   `return_own_lend` (detached automatically upon completion to release its slot).
-    Returning {
-        token: Option<hlse_core::serving::Import>,
-    },
+    /// return a lender's standing lend; `then` is what the pool's answer is followed by.
+    Returning { then: AfterReturn },
     /// Intra-engine group migration (`Output::Migrate`) moving a request from `from_home` to
     /// `home`.
     Moving {
@@ -460,6 +481,12 @@ pub(super) struct HandoffState {
     /// cross-layout prefix seeding, in-place adoption, cross-replica handoffs, and intra-engine
     /// group moves.
     pub(super) imports: HashMap<OwnerId, PendingImport>,
+    /// The owners this scheduler lent whose lends still stand (a drain's lends and P/D lends),
+    /// each with the index of the group whose slot row the pool keeps for it until the lend ends:
+    /// its importer returns it, its lease passes, or this scheduler detaches the owner. These
+    /// rows count in [`Scheduler::group_slot_demand`], so no owner is attached to a row the pool
+    /// has not freed.
+    pub(super) standing: HashMap<OwnerId, usize>,
     /// Standing lends from pre-attach rejected/cancelled requests waiting for a free worker-group
     /// slot so a transient zero-page `Attach` + `Import { tables: [] }` + `Detach` can return them
     /// without ever overbooking `group.slots`.
@@ -493,6 +520,7 @@ impl HandoffState {
             migrations: HashMap::new(),
             lending: HashMap::new(),
             imports: HashMap::new(),
+            standing: HashMap::new(),
             pending_returns: std::collections::VecDeque::new(),
             holders_until: None,
             adopted: HashMap::new(),
@@ -574,7 +602,7 @@ impl HandoffState {
     }
 
     /// Finds the active import entry in `imports` belonging to `request` across all
-    /// request-owned phases (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving`).
+    /// request-owned phases (`Adopting`, `Handoff`, a request's `Returning`, and `Moving`).
     pub(super) fn request_import_owner(&self, request: RequestId) -> Option<OwnerId> {
         self.imports.values().find_map(|entry| match &entry.phase {
             ImportPhase::Adopting { token, .. } | ImportPhase::Handoff { token, .. }
@@ -582,9 +610,7 @@ impl HandoffState {
             {
                 Some(entry.owner)
             }
-            ImportPhase::Returning { token: Some(token) } if token.request() == request => {
-                Some(entry.owner)
-            }
+            ImportPhase::Returning { then } if then.request() == Some(request) => Some(entry.owner),
             ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
                 Some(entry.owner)
             }
@@ -594,13 +620,28 @@ impl HandoffState {
 }
 
 impl Scheduler {
-    /// Total slot rows currently held (`groups[index].held`) plus any in-flight intra-engine
+    /// The slot rows of group `index` the pool keeps for owners this scheduler lent, until
+    /// their lends end ([`HandoffState::standing`]).
+    pub(in crate::scheduler) fn lent_rows(&self, index: usize) -> u32 {
+        let rows = self
+            .handoff
+            .standing
+            .values()
+            .filter(|&&home| home == index)
+            .count();
+        u32::try_from(rows).unwrap_or(u32::MAX)
+    }
+
+    /// Total slot rows currently held (`groups[index].held`), the rows the pool keeps for this
+    /// scheduler's standing lends ([`Scheduler::lent_rows`]), plus any in-flight intra-engine
     /// migrations (`MoveStage::Lending` or `MoveStage::WaitingSlot`) committed to attach onto
     /// `index` once their `Request::Lend` completes and a slot opens (excluding `Lending`
     /// migrations that already have an attached intra-group follower holder on `index` counted in
     /// `groups[index].held`).
     pub(in crate::scheduler) fn group_slot_demand(&self, index: usize) -> u32 {
-        let held = self.groups[index].held;
+        let held = self.groups[index]
+            .held
+            .saturating_add(self.lent_rows(index));
         let pending_unfollowed = self
             .handoff
             .imports

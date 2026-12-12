@@ -257,9 +257,9 @@ impl Scheduler {
             "a lent request's committed blocks are taken in place"
         );
         // A request that ended or was cancelled while `Request::Take` was in flight must NOT
-        // proceed to `Request::Import` or leak `adoptions_done`; fail the import token so
-        // `Serving` can immediately emit `Output::Forget` and detach `owner` (releasing any
-        // blocks taken in place).
+        // proceed to `Request::Import` or leak `adoptions_done`. Its import is given up: the
+        // lend it names is returned, and the import token fails so `Serving` emits
+        // `Output::Forget` and `owner` is detached (releasing any blocks taken in place).
         let id = token.request();
         let active = self.serving.view(id).is_some()
             && self
@@ -267,8 +267,7 @@ impl Scheduler {
                 .get(&id)
                 .is_some_and(|req| req.owner.is_some_and(|(held, _)| held == owner));
         if !active {
-            self.release_adopted(owner);
-            self.take(token.failed());
+            self.give_up_import(owner, token);
             return;
         }
         self.handoff.adoptions_done.insert(owner);
