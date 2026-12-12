@@ -951,6 +951,7 @@ pub(crate) fn start(
             workers,
             coupled_groups,
         } = spawn_workers(
+            background,
             &mut ranks,
             (&open, &opened),
             &registers,

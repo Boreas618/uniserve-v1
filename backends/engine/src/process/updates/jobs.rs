@@ -432,7 +432,7 @@ struct GrowStep {
 /// All growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) converge here so rounds never interleave and every waiting admin
 /// `ResizeCache { Grow }` caller receives its `Operated` reply when the chain settles.
-pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop, mut state: GrowState) {
+pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
         move |background| -> Result<GrowStep> {
@@ -535,7 +535,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                     && update_steady
                     && !lock(&proc.storage.switch_host).has_active_reclaim()
                 {
-                    dispatch_grow_round(background, proc, *next);
+                    dispatch_grow_round(proc, *next);
                     return;
                 }
                 let schedulers = next.schedulers;
@@ -573,7 +573,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                 let queued = std::mem::take(&mut proc.storage.growth.next_waiters);
                 if retrigger {
                     proc.storage.growth.waiters = queued;
-                    proc.request_grow(background, super::GrowTrigger::ReclaimLifted);
+                    proc.request_grow(super::GrowTrigger::ReclaimLifted);
                     if !proc.storage.growth.in_flight {
                         for (front, id) in proc.storage.growth.take_all_waiters() {
                             proc.operated(front, id, Ok(None));

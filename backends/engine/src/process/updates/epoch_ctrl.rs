@@ -219,10 +219,10 @@ impl EpochLoop {
                     false
                 }
             },
-            |should_grow, proc, _| {
+            |should_grow, proc, background| {
                 if should_grow {
                     proc.close_switch_hosts();
-                    proc.request_grow(background, GrowTrigger::ReclaimLifted);
+                    proc.request_grow(GrowTrigger::ReclaimLifted);
                 }
             },
         ));
@@ -397,7 +397,7 @@ impl EpochLoop {
         // second serial sanitizer pass.
         if let Some((sanitizer, succession)) = early_sanitized {
             self.sanitizer.handle = Some(sanitizer);
-            return self.sanitized(Ok(Some(succession)));
+            return self.sanitized(background, Ok(Some(succession)));
         }
 
         // Create the lightweight on-demand sanitizer handle pinned to Gen 0 `self.generations.options`.
@@ -415,7 +415,7 @@ impl EpochLoop {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |_| sanitizer.succeed(predecessor).map(Some),
-                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(sanitized),
+                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(background, sanitized),
             ));
         }
         if let Some(predecessor) = predecessor
@@ -438,6 +438,7 @@ impl EpochLoop {
     /// [`sanitizer::Sanitizer::verify`] on demand.
     pub(in crate::process) fn sanitized(
         &mut self,
+        background: &Background,
         sanitized: Result<Option<sanitizer::Succession>>,
     ) {
         let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
@@ -1298,14 +1299,14 @@ impl EpochLoop {
     /// `Grow`, or a promotion with `grow`: enters the unified growth state machine under
     /// [`GrowTrigger::Epoch`].
     pub(super) fn grow(&mut self) {
-        self.request_grow(background, GrowTrigger::Epoch);
+        self.request_grow(GrowTrigger::Epoch);
     }
 
     /// Single entry point into the incremental KV-cache growth state machine for every trigger
     /// (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and `ResizeCache { Grow }`),
     /// serializing rounds on `Lane::Serial` and preventing concurrent growth paths from
     /// interleaving or bypassing update/reclaim guards.
-    pub(in crate::process) fn request_grow(&mut self, background: &Background, trigger: GrowTrigger) {
+    pub(in crate::process) fn request_grow(&mut self, trigger: GrowTrigger) {
         let waiter = match trigger {
             GrowTrigger::Operated { front, id } => {
                 if let Some(refusal) = self.lifecycle.boundary_refusal() {
@@ -1395,8 +1396,7 @@ impl EpochLoop {
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transition.transfers));
-        dispatch_grow_round(background, 
-            self,
+        dispatch_grow_round(self,
             GrowState {
                 schedulers,
                 head,

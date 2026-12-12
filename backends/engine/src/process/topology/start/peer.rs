@@ -106,6 +106,7 @@ pub(super) fn start_peer(
             workers,
             coupled_groups,
         } = spawn_workers(
+            background,
             &mut ranks,
             (&open, &opened),
             &|_| Ok(Vec::new()),
