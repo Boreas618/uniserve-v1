@@ -435,6 +435,10 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
         move || -> Result<GrowStep> {
+            // A round creates segments and grows the dual arenas from the layouts it reads, with
+            // no wait on running requests: it holds the structural lock throughout.
+            let binding = Arc::clone(&state.binding);
+            let _held = binding.restructuring();
             let mut predecessor_retired = false;
             if state.first_round {
                 if let Some(predecessor) = state.relist
@@ -537,6 +541,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 let head = next.head;
                 let binding = next.binding;
                 proc.dispatch(SilentJob::serial(move || {
+                    let _held = binding.restructuring();
                     let _ = epoch::state_growth(&schedulers, &head, &binding, false);
                 }));
                 proc.storage.growth.in_flight = false;

@@ -121,7 +121,13 @@ pub(crate) fn lift_reclaim(
         }
     }
 
-    if let Err(error) = epoch::grow_regions(schedulers, head, binding) {
+    // The reclaim workers waited for above take the structural lock themselves, so the lock is
+    // taken only once they are idle, for the resizes that read the dual arenas.
+    let grown = {
+        let _held = binding.restructuring();
+        epoch::grow_regions(schedulers, head, binding)
+    };
+    if let Err(error) = grown {
         tracing::warn!(
             gpu = %platform::DeviceUuid(gpu),
             %error,
@@ -719,6 +725,9 @@ fn reclaim_claimed_regions(
 
     let mut candidates = Vec::new();
     {
+        // The candidates' tables are read across the hosts under the structural lock, so none is
+        // read in the middle of another operation's host-by-host change.
+        let _held = binding.restructuring();
         let (open, opened) = epoch::session(head)?;
         let retained_regions: BTreeSet<usize> = open
             .groups

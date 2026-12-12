@@ -96,7 +96,7 @@ pub(crate) use self::segments::compute_temporary_host_table_parts;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use self::ledger::QuotaLedger;
 #[cfg(test)]
@@ -442,6 +442,44 @@ pub(crate) struct WeightBinding {
     /// `migrate_dual_segments_versioned`) so out-of-order messages cannot overwrite newer
     /// scheduler mirror state.
     dual_mirror_seq: Mutex<u64>,
+    /// Serializes the structural operations on the epoch's dual arenas ([`Self::restructuring`]).
+    restructure: Mutex<()>,
+}
+
+/// The held lock of the structural operations on an epoch's dual arenas
+/// ([`WeightBinding::restructuring`]).
+///
+/// A structural operation reads the arena's state across every host ([`WeightBinding::dual_layout`]
+/// and the other agreed snapshots) and then changes it host by host. Two such operations that
+/// interleave would let one read the arena while the other has changed it on some hosts and not
+/// yet on the others, which the agreement check reports as hosts that disagree; so each takes
+/// its snapshot and makes the changes that depend on it while it holds this lock. The operations
+/// thread, the reclaim workers and the growth jobs of one engine all take the same lock.
+///
+/// A wait on a scheduler that lasts until running requests let their pages go (a `Bound`) must
+/// not hold it, or a drain's release and a rollback's promotion would wait behind it: such a wait
+/// runs in [`Self::unlocked`], and the operation takes its snapshot again afterwards.
+///
+/// Lock order: only the process that holds the schedulers (the session's head) takes the lock,
+/// and before any rank's cache lock. A peer process runs the operations the head sends it on its
+/// own ranks without taking its own lock, so two hosts never wait on each other's lock; when the
+/// link to a peer closes, the head's request returns an error and the guard is released as the
+/// operation returns.
+pub(crate) struct Restructuring<'a> {
+    lock: &'a Mutex<()>,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Restructuring<'_> {
+    /// Runs `wait` without the lock and takes the lock again before returning `wait`'s value. The
+    /// caller's snapshots of the arena are stale afterwards: other structural operations may have
+    /// run during `wait`.
+    pub(crate) fn unlocked<T>(&mut self, wait: impl FnOnce() -> T) -> T {
+        self.guard = None;
+        let value = wait();
+        self.guard = Some(lock(self.lock));
+        value
+    }
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -645,6 +683,17 @@ impl WeightBinding {
             switch_host_parts: crate::process::control::host::EpochContext::current()
                 .shared_host_parts(),
             dual_mirror_seq: Mutex::new(0),
+            restructure: Mutex::new(()),
+        }
+    }
+
+    /// Takes the lock of the structural operations on the epoch's dual arenas, blocking while
+    /// another holds it ([`Restructuring`]): the caller's snapshots of the arenas and the changes
+    /// it makes from them run while the returned guard lives.
+    pub(crate) fn restructuring(&self) -> Restructuring<'_> {
+        Restructuring {
+            lock: &self.restructure,
+            guard: Some(lock(&self.restructure)),
         }
     }
 

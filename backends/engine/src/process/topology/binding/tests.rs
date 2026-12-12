@@ -178,21 +178,24 @@ fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for(
 }
 
 #[test]
-fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
+fn segments_created_on_ranks_whose_tables_disagree_are_refused_and_given_back() {
     const GROUP: GroupId = GroupId(0);
-    // Two peers create as many segments as asked; one of them holds one more than asked
-    // once asked for one.
+    // Two peers of a single arena that hold no segment create as many as asked; one of them
+    // holds one more than asked once asked for one.
     let created = |behind: bool| {
         move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+            DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(table(0))]),
             DataOperation::CreateSegments { to: Some(to), .. } => {
                 let held = if behind && *to == 1 { 2 } else { *to };
                 OperatedReply::Tables(vec![Some(table(held))])
             }
+            DataOperation::ReleaseSegments { .. } => OperatedReply::Devices(Vec::new()),
             other => panic!("the peer was sent {other:?}"),
         }
     };
 
-    over(
+    let operated = over(
         vec![
             peer(1, vec![GROUP], created(false)),
             peer(2, vec![GROUP], created(true)),
@@ -210,6 +213,17 @@ fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
             );
         },
     );
+
+    // Each peer gives back what the refused create made, down to the segments held before it.
+    let given_back = DataOperation::ReleaseSegments {
+        groups: vec![GROUP],
+        region: 0,
+        from: 0,
+        bounded_mapped: Some(0),
+    };
+    for peer in &operated {
+        assert_eq!(peer.last(), Some(&given_back), "{peer:?}");
+    }
 }
 
 /// A peer rank's arena of three segments: it holds the first `held` and has room for those
@@ -219,6 +233,8 @@ fn arena(held: u32, room: u32) -> impl Fn(&DataOperation) -> OperatedReply + Sen
     move |operation: &DataOperation| {
         let mut held = held.lock().unwrap();
         match operation {
+            DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+            DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(table(*held))]),
             DataOperation::FittingSegments { .. } => {
                 OperatedReply::Reach(Some(SegmentReach::of(*held, room.saturating_sub(*held))))
             }
@@ -235,8 +251,8 @@ fn arena(held: u32, room: u32) -> impl Fn(&DataOperation) -> OperatedReply + Sen
     }
 }
 
-/// Ranks a create left holding different segments, as when one GPU's quota refused a segment
-/// the others created, hold the same ones again after the next grow: those behind create up to
+/// Ranks found holding different segments hold the same ones again after the next grow: those
+/// behind create up to
 /// the segment the others reached, and when one of them has no room for it, the ranks ahead give
 /// back what it cannot hold. Their tables then agree, so the head grants again.
 #[test]
@@ -1487,4 +1503,257 @@ fn set_fractions_first_call_rolls_back_succeeded_peer_on_split_failure() {
             },
         ]
     );
+}
+
+/// The dual layout a peer's ranks state of their `Mutable` subregion when they map `mapped`
+/// segments and own `owned`.
+fn mutable_layout(mapped: u32, owned: u32) -> crate::storage::pool::info::DualLayout {
+    crate::storage::pool::info::DualLayout {
+        peer_region: 1,
+        mapped,
+        peer_mapped: 4,
+        peer_borrowed: 0,
+        peer_borrowed_floor: 0,
+        parked_owned: owned.saturating_sub(mapped),
+        peer_parked_owned: 0,
+        borrowed_tail: 0,
+        owned,
+        seg_units: 16,
+    }
+}
+
+/// A create that one host's quota refuses is given back on the hosts where it succeeded, down to
+/// the segments every rank owned and mapped before it, so the hosts' arenas stay alike: a single
+/// arena down to the segments it held, a dual-arena subregion down to the segments it owned with
+/// the scheduler's bound at those it mapped.
+#[test]
+fn a_create_refused_on_one_host_is_given_back_on_the_others() {
+    use crate::storage::pool::info::DualLayout;
+
+    const GROUP: GroupId = GroupId(0);
+    // What a peer's ranks state before the create: their dual layout of the region (none for a
+    // single arena) and their segment table.
+    let stated = |operation: &DataOperation, layout: Option<DualLayout>, held: u32| match operation
+    {
+        DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(layout)),
+        DataOperation::SegmentTables { .. } => Some(OperatedReply::Tables(vec![Some(table(held))])),
+        _ => None,
+    };
+    let refused = move |layout: Option<DualLayout>, held: u32| {
+        move |operation: &DataOperation| {
+            if let Some(reply) = stated(operation, layout, held) {
+                return Ok(reply);
+            }
+            match operation {
+                DataOperation::CreateSegments { .. } => {
+                    Err("the GPU's quota holds no segment".into())
+                }
+                other => panic!("the refusing peer was sent {other:?}"),
+            }
+        }
+    };
+    let creating = move |layout: Option<DualLayout>, held: u32| {
+        move |operation: &DataOperation| {
+            if let Some(reply) = stated(operation, layout, held) {
+                return Ok(reply);
+            }
+            match operation {
+                DataOperation::CreateSegments { .. } => {
+                    Ok(OperatedReply::Tables(vec![Some(table(held + 1))]))
+                }
+                DataOperation::ReleaseSegments { .. } => Ok(OperatedReply::Devices(Vec::new())),
+                other => panic!("the creating peer was sent {other:?}"),
+            }
+        }
+    };
+    let release = |from, bounded| DataOperation::ReleaseSegments {
+        groups: vec![GROUP],
+        region: 0,
+        from,
+        bounded_mapped: Some(bounded),
+    };
+
+    // A single arena whose ranks hold one segment.
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GROUP], creating(None, 1)),
+            peer_fallible(2, vec![GROUP], refused(None, 1)),
+        ],
+        |binding| {
+            let error = binding.create_segments(&[GROUP], 0, Some(2)).unwrap_err();
+            assert!(error.to_string().contains("quota"), "{error}");
+            assert!(!error.is_partial_unmap(), "{error}");
+        },
+    );
+    assert_eq!(operated[0].last(), Some(&release(1, 1)));
+    assert!(
+        !operated[1]
+            .iter()
+            .any(|op| matches!(op, DataOperation::ReleaseSegments { .. })),
+        "the refusing peer created nothing and gives nothing back: {:?}",
+        operated[1]
+    );
+
+    // A dual-arena `Mutable` subregion that owns five segments and maps three of them.
+    let layout = Some(mutable_layout(3, 5));
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GROUP], creating(layout, 2)),
+            peer_fallible(2, vec![GROUP], refused(layout, 2)),
+        ],
+        |binding| {
+            binding.create_segments(&[GROUP], 0, Some(6)).unwrap_err();
+        },
+    );
+    assert_eq!(operated[0].last(), Some(&release(5, 3)));
+}
+
+/// A give-back that fails after a create refused elsewhere leaves the hosts' arenas different,
+/// which no later operation reconciles: the create's error is fatal, so the engine fails.
+#[test]
+fn a_failed_give_back_after_a_refused_create_is_fatal() {
+    const GROUP: GroupId = GroupId(0);
+    let held = || Ok(OperatedReply::Tables(vec![Some(table(1))]));
+    over(
+        vec![
+            peer_fallible(1, vec![GROUP], move |operation| match operation {
+                DataOperation::SegmentTables { .. } => held(),
+                DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
+                DataOperation::CreateSegments { .. } => {
+                    Ok(OperatedReply::Tables(vec![Some(table(2))]))
+                }
+                DataOperation::ReleaseSegments { .. } => Err("the unmap failed".into()),
+                other => panic!("the creating peer was sent {other:?}"),
+            }),
+            peer_fallible(2, vec![GROUP], move |operation| match operation {
+                DataOperation::SegmentTables { .. } => held(),
+                DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
+                DataOperation::CreateSegments { .. } => {
+                    Err("the GPU's quota holds no segment".into())
+                }
+                other => panic!("the refusing peer was sent {other:?}"),
+            }),
+        ],
+        |binding| {
+            let error = binding.create_segments(&[GROUP], 0, Some(2)).unwrap_err();
+            assert!(error.is_partial_unmap(), "{error}");
+        },
+    );
+}
+
+/// A snapshot of the dual arenas taken under the structural lock never sees another structural
+/// operation's change applied on some hosts and not yet on the others. One operation parks a
+/// segment, which the first peer applies at once and the second only once the test lets it; a
+/// second operation, which starts to read the layout after the first peer applied the park, reads
+/// it after both did, and the hosts agree.
+#[test]
+fn a_snapshot_under_the_structural_lock_never_sees_a_change_half_applied_across_hosts() {
+    use std::sync::atomic::AtomicU32;
+
+    const GROUP: GroupId = GroupId(0);
+    let (applied_tx, applied_rx) = crossbeam_channel::bounded::<()>(1);
+    let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+
+    // Each peer maps four segments of the subregion until it parks one.
+    let arena = |applied: Option<crossbeam_channel::Sender<()>>,
+                 gate: Option<crossbeam_channel::Receiver<()>>| {
+        let mapped = AtomicU32::new(4);
+        move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => {
+                OperatedReply::DualLayout(Some(mutable_layout(mapped.load(Ordering::Acquire), 4)))
+            }
+            DataOperation::ParkDualSegments { count, .. } => {
+                if let Some(gate) = &gate {
+                    gate.recv().unwrap();
+                }
+                let now = mapped.fetch_sub(*count, Ordering::AcqRel) - *count;
+                if let Some(applied) = &applied {
+                    applied.send(()).unwrap();
+                }
+                OperatedReply::DualPool(Some((64, now * 16, 16, 16)))
+            }
+            other => panic!("the peer was sent {other:?}"),
+        }
+    };
+
+    over(
+        vec![
+            peer(1, vec![GROUP], arena(Some(applied_tx), None)),
+            peer(2, vec![GROUP], arena(None, Some(gate_rx))),
+        ],
+        |binding| {
+            std::thread::scope(|scope| {
+                let park = scope.spawn(|| {
+                    let _held = binding.restructuring();
+                    binding.park_dual_segments(&[GROUP], 0, 1)
+                });
+
+                // The first peer parked; the second waits for the gate.
+                applied_rx.recv_timeout(LONG).unwrap();
+                let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring();
+                    read_tx.send(binding.dual_layout(&[GROUP], 0)).unwrap();
+                });
+
+                // The read waits behind the park for as long as the second peer has not parked.
+                assert!(
+                    read_rx
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err(),
+                    "a snapshot ran while a park held the structural lock"
+                );
+                gate_tx.send(()).unwrap();
+                park.join().unwrap().unwrap();
+
+                let layout = read_rx.recv_timeout(LONG).unwrap().unwrap();
+                assert_eq!(layout, Some(mutable_layout(3, 4)));
+            });
+        },
+    );
+}
+
+/// An operation that holds the structural lock while a peer's link closes under its request
+/// returns the error and lets the lock go: the operation waiting behind it runs.
+#[test]
+fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
+    const GROUP: GroupId = GroupId(0);
+    let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+
+    // The peer receives the first operation and closes its link once the test lets it.
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            if channel.recv::<ToPeer>(LONG).unwrap().is_some() {
+                break;
+            }
+        }
+        gate_rx.recv().unwrap();
+        drop(channel);
+        Vec::new()
+    });
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+    over(vec![((vec![GROUP], remote), thread)], |binding| {
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let _held = binding.restructuring();
+                binding.dual_layout(&[GROUP], 0)
+            });
+            let (waiting_tx, waiting_rx) = crossbeam_channel::bounded(1);
+            scope.spawn(move || {
+                let _held = binding.restructuring();
+                waiting_tx.send(()).unwrap();
+            });
+
+            gate_tx.send(()).unwrap();
+            assert!(read.join().unwrap().is_err());
+            waiting_rx
+                .recv_timeout(LONG)
+                .expect("the operation waiting behind the failed one takes the lock");
+        });
+    });
 }
