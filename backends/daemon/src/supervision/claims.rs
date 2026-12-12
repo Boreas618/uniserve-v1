@@ -701,6 +701,22 @@ impl ClaimHolder {
         Ok(())
     }
 
+    /// Gives up the unpublished `epochs` of `deployment` at this node's Storage Server
+    /// (`Request::GiveUp`), over the claim this daemon holds. `Ok(false)` from a server that
+    /// predates the request.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this daemon holds no claim of the deployment, or the server cannot be reached
+    /// or refuses.
+    pub(crate) fn give_up_epochs(
+        &mut self,
+        deployment: &str,
+        epochs: &[u64],
+    ) -> anyhow::Result<bool> {
+        Ok(self.held(deployment)?.give_up(epochs.to_vec())?)
+    }
+
     /// Has this node's Storage Server keep the weights alone of `epochs` of
     /// `deployment` (`Request::KeepWeights`), over the claim this daemon
     /// holds, and with `to_host` move them to host storage

@@ -284,6 +284,10 @@ struct State {
     /// Engines that received a committed generation update's `Commit` and have not yet reported
     /// `Committed` or exited: `(update_number, {(host, launch)})`.
     releasing_commit: Option<(u64, std::collections::BTreeSet<(String, u64)>)>,
+    /// The update whose target epoch the nodes were told it gave up
+    /// ([`Updater::give_up_targets`]), and the requests of those tellings awaiting their replies,
+    /// by request id, with the host each went to.
+    giving_up: (u64, BTreeMap<u64, String>),
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -388,6 +392,7 @@ impl Updater {
                 retained: None,
                 opens: (0, 0),
                 releasing_commit: None,
+                giving_up: (0, BTreeMap::new()),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             quiescent: tokio::sync::watch::Sender::new(true),
@@ -476,6 +481,50 @@ impl Updater {
                     }
                 }
                 (None, None) => {}
+            }
+        }
+        Self::give_up_targets(state);
+    }
+
+    /// Once an epoch update rolls back (`back`) or is abandoned, tells each node that hosts a
+    /// target that the update gave the target epoch up ([`process::GiveUpEpochs`]), once per
+    /// update: the node's Storage Server returns what it booked to that epoch to the epochs that
+    /// serve, and books to them what the target releases from then on, so the epoch that serves
+    /// again is not held off memory a target the deployment gave up keeps booked until it stops.
+    /// The tellings are not effects of the machine: their replies end nothing it awaits
+    /// ([`Self::settle`] reads them).
+    fn give_up_targets(state: &mut State) {
+        let Some(active) = state.core.active() else {
+            return;
+        };
+        let core::ActiveForm::Epoch(epoch_update) = &active.form else {
+            return;
+        };
+        if !(active.back || active.stage == Stage::Abandoned) || state.giving_up.0 == active.number
+        {
+            return;
+        }
+        let number = active.number;
+        let mut hosts: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for target in &epoch_update.targets {
+            let epochs = hosts.entry(target.host.clone()).or_default();
+            if !epochs.contains(&target.epoch) {
+                epochs.push(target.epoch);
+            }
+        }
+        state.giving_up = (number, BTreeMap::new());
+        for (host, epochs) in hosts {
+            match state.processes.send_give_up(&host, &epochs) {
+                Ok(id) => {
+                    state.giving_up.1.insert(id, host);
+                }
+                Err(error) => tracing::warn!(
+                    update = number,
+                    host = %host,
+                    ?epochs,
+                    %error,
+                    "the node could not be told the update gave its target up"
+                ),
             }
         }
     }
@@ -827,6 +876,10 @@ impl Updater {
         let now = Instant::now();
         let mut ended = Vec::new();
         for reply in state.processes.replies() {
+            if let Some(host) = state.giving_up.1.remove(&reply.id) {
+                Self::given_up(state.giving_up.0, &host, &reply);
+                continue;
+            }
             let Some(at) = state
                 .awaiting
                 .iter()
@@ -856,6 +909,30 @@ impl Updater {
                     self.take(state, input, Some(record), driven);
                 }
             }
+        }
+    }
+
+    /// Logs how the node `host` took the update `number`'s giving up of its target
+    /// ([`Self::give_up_targets`]).
+    fn given_up(number: u64, host: &str, reply: &process::Reply) {
+        match &reply.kind {
+            _ if !reply.error.is_empty() => tracing::warn!(
+                update = number,
+                host,
+                error = %reply.error,
+                "the node did not give the update's target up"
+            ),
+            Some(process::reply::Kind::EpochsGivenUp(given)) if !given.given_up => tracing::warn!(
+                update = number,
+                host,
+                "the node's Storage Server predates giving an epoch up; the target's booking \
+                 returns when the target stops"
+            ),
+            _ => tracing::info!(
+                update = number,
+                host,
+                "the node gave the update's target up"
+            ),
         }
     }
 
@@ -1568,10 +1645,12 @@ impl Updater {
         self.finish_publish(expire);
     }
 
-    /// Whether an effect still awaits a node's reply.
+    /// Whether an effect, or a telling that the update gave its target up, still awaits a node's
+    /// reply.
     #[cfg(test)]
     pub(crate) fn awaits_replies(&self) -> bool {
-        !self.lock().awaiting.is_empty()
+        let state = self.lock();
+        !state.awaiting.is_empty() || !state.giving_up.1.is_empty()
     }
 
     /// Commits the update in flight, and returns it as it stands; `None` when no update is there

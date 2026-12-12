@@ -552,6 +552,18 @@ impl Client {
         }
     }
 
+    /// See [`Request::GiveUp`]: give up the head's unpublished `epochs`. A server whose agreed
+    /// version predates the request (60) keeps no such state: `Ok(false)`, nothing asked.
+    pub fn give_up(&mut self, epochs: Vec<u64>) -> Result<bool> {
+        if self.version() < 60 {
+            return Ok(false);
+        }
+        match self.request(&Request::GiveUp { epochs }, &[])?.0 {
+            Response::GivenUp => Ok(true),
+            other => Err(unexpected("give_up", &other)),
+        }
+    }
+
     /// See [`Request::Unclaim`]: end `epoch`'s retention of `scopes`. Returns how many tensors
     /// were released.
     pub fn unclaim(&mut self, epoch: u64, scopes: Vec<Scope>) -> Result<u64> {
@@ -1533,6 +1545,12 @@ impl ClaimClient {
     /// See [`Request::Publish`]: publish the committed `epochs` together.
     pub fn publish(&mut self, epochs: Vec<u64>) -> Result<()> {
         self.client.publish(epochs)
+    }
+
+    /// See [`Request::GiveUp`]: give up the unpublished `epochs`; `Ok(false)` from a server that
+    /// predates the request.
+    pub fn give_up(&mut self, epochs: Vec<u64>) -> Result<bool> {
+        self.client.give_up(epochs)
     }
 
     /// See [`Request::Peers`]: state the deployment's peer secret, which connections from the

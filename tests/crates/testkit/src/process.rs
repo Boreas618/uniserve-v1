@@ -327,6 +327,11 @@ pub fn node_reply(request: &process::Request, refusals: &Refusals) -> process::R
         (Some(Kind::PublishEpochs(_)), _) => {
             reply.kind = Some(reply::Kind::EpochsPublished(process::EpochsPublished {}));
         }
+        (Some(Kind::GiveUpEpochs(_)), _) => {
+            reply.kind = Some(reply::Kind::EpochsGivenUp(process::EpochsGivenUp {
+                given_up: true,
+            }));
+        }
         (
             Some(Kind::Stop(_)),
             Refusals {

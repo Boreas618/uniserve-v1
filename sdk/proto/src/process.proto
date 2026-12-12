@@ -194,6 +194,7 @@ message Request {
     Describe describe = 18;
     ExpirePending expire_pending = 19;
     GpusQuery gpus = 20;
+    GiveUpEpochs give_up_epochs = 21;
   }
 }
 
@@ -220,6 +221,7 @@ message Reply {
     Described described = 20;
     PendingExpired pending_expired = 21;
     GpusReport gpus = 22;
+    EpochsGivenUp epochs_given_up = 23;
   }
   // The node the request went to was lost before it replied: whether it acted
   // on the request is unknown, and `error` says why.
@@ -243,6 +245,23 @@ message PublishEpochs {
 }
 
 message EpochsPublished {}
+
+// Give up the listed unpublished epochs at one node: the targets of an update
+// that rolls back or is abandoned, which still run until their engines stop.
+// The node's Storage Server returns what it booked to them to the epochs that
+// serve and books to those what they release from then on
+// (`storage::protocol::Request::GiveUp`).
+message GiveUpEpochs {
+  string host = 1;
+  string deployment = 2;
+  repeated uint64 epochs = 3;
+}
+
+// `given_up` is false when the node's Storage Server predates the request and
+// keeps no such state.
+message EpochsGivenUp {
+  bool given_up = 1;
+}
 
 // Start one engine process of a worker group on a node, as a child of its daemon.
 message Spawn {
