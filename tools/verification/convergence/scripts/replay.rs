@@ -65,6 +65,7 @@ fn daemon(u: &Updater) -> JsonValue {
         ("ticket", JsonValue::uint(u.next_ticket())),
         ("cont", model::continuation_json(u.continuation())),
         ("retention", model::retention_json(u.retention())),
+        ("retirement", model::retirement_json(u.retirement())),
         ("refusals", JsonValue::uint(u.refusals())),
         (
             "ended",
@@ -77,6 +78,7 @@ fn daemon(u: &Updater) -> JsonValue {
         ),
         ("unavailable", str_set(&unavailable)),
         ("retire", int_set(u.retiring())),
+        ("held", model::held_json(u.held())),
         ("recs", JsonValue::Obj(recs)),
         ("trial", JsonValue::Bool(u.trial_observing())),
         ("cur", JsonValue::uint(0)),
@@ -416,6 +418,10 @@ fn input_of(v: &JsonValue, backend: &mut Backend, number: u64, now: u64, ctx: &s
             epochs: v.get("epochs").as_arr().iter().map(JsonValue::as_u64).collect(),
             hosts: v.get("hosts").as_arr().iter().map(|h| h.as_str().to_owned()).collect(),
         },
+        "retire" => Input::Retire {
+            nodes: v.get("nodes").as_arr().iter().map(parse_node).collect(),
+            hosts: v.get("hosts").as_arr().iter().map(|h| h.as_str().to_owned()).collect(),
+        },
         "promote" => Input::PromoteStandby {
             host: v.get("host").as_str().to_owned(),
             group: "engine".to_owned(),
@@ -483,6 +489,8 @@ impl TraceReplay for ConvergenceReplay {
         u.take(Input::Adopt {
             records,
             unavailable: Vec::new(),
+            retire: Vec::new(),
+            held: Vec::new(),
         });
         while u.next().is_some() {}
         ConvergenceTraceState {

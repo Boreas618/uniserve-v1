@@ -134,8 +134,8 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(
         work.pages,
         [
-            (KV, 0, name(written[0]), name(lent[0])),
-            (KV, 1, name(written[1]), name(lent[1])),
+            (KV, 0, name(written[0]), vec![(0, name(lent[0]))]),
+            (KV, 1, name(written[1]), vec![(1, name(lent[1]))]),
         ]
     );
     assert_eq!(work.lender_memory.as_deref(), Some("prefill"));
@@ -406,7 +406,7 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
             KV,
             0,
             vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
-            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+            vec![(0, vec![(region, u64::from(held[0]) * PAGE, PAGE)])]
         )]
     );
     assert_eq!(fixture.free(UNITS), 0);
@@ -542,7 +542,7 @@ fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
             KV,
             0,
             vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
-            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+            vec![(0, vec![(region, u64::from(held[0]) * PAGE, PAGE)])]
         )]
     );
 
@@ -4485,8 +4485,11 @@ fn a_swapped_lend_is_imported_from_host_memory() {
     assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
     let work = fixture.pool.import_work((QUEUE, id)).unwrap();
     let host_name = fixture.pool.region_name(HOST).to_owned();
-    let read: Vec<Vec<(String, u64, u64)>> =
-        work.pages.iter().map(|(.., read)| read.clone()).collect();
+    let read: Vec<Vec<(String, u64, u64)>> = work
+        .pages
+        .iter()
+        .flat_map(|(.., read)| read.iter().map(|(_, pages)| pages.clone()))
+        .collect();
     let mut wrote: Vec<(String, u64, u64)> = to
         .iter()
         .map(|place| (host_name.clone(), place.offset, place.bytes))
@@ -4518,6 +4521,56 @@ fn a_swapped_lend_is_imported_from_host_memory() {
         retired,
         "the host copy no owner pins leaves with the region"
     );
+}
+
+/// The design model's tables name device blocks alone, and a lend holds by place the host blocks
+/// a swap gave its owner: once a swap's copies landed, the pool states the swapped positions on
+/// the owner's `lent` line, each with the host unit it names, and no longer on its `owner` line.
+#[test]
+fn a_swapped_lend_states_its_host_blocks_on_its_lent_line() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+
+    let mut names = crate::buffer_pool::model::SessionNames::default();
+    names.update(&fixture.pool.open_sessions());
+    let state = fixture.pool.replay_stated(&names, &[], 0);
+    let owner = state
+        .lines()
+        .find(|line| line.starts_with("owner ") && line.contains(" live "))
+        .expect("the lent owner is live");
+    let name = owner.split(' ').nth(1).unwrap();
+    assert!(
+        !owner.contains(" p0=") && !owner.contains(" p1="),
+        "{state}"
+    );
+    let lent = state
+        .lines()
+        .find(|line| line.starts_with(&format!("lent o={name}")))
+        .expect("the owner's lend stands");
+    for position in ["p0", "p1"] {
+        let place = lent
+            .split(' ')
+            .find_map(|word| word.strip_prefix(&format!("{position}=")))
+            .unwrap_or_else(|| panic!("{position} is stated on the lent line: {state}"));
+        assert!(place.starts_with(&format!("{HOST}:")), "{state}");
+    }
 }
 
 /// Two lent owners that share a cached block hold one host copy of it: the second swap mounts
@@ -4886,4 +4939,304 @@ fn an_image_of_an_older_format_waits_for_the_transfers_to_end() {
     );
     let (restored, _) = BufferPool::resume(older).unwrap();
     assert!(restored.check().is_ok());
+
+/// Two replica sessions of one computation on the same GPU, each holding its KV blocks as pages of
+/// a device arena of its own (sixteen pages): session 1, whose blocks cover `lent` positions
+/// each, and session 2, whose blocks cover `own` positions each.
+struct Replicas {
+    pool: BufferPool,
+    free: BTreeMap<u32, BTreeSet<u64>>,
+    number: u64,
+}
+
+impl Replicas {
+    fn new(lent: u32, own: u32) -> Self {
+        use crate::storage::{Open, Region as OpenRegion, VERSIONS};
+
+        let mut replicas = Self {
+            pool: BufferPool::new((1_000_000, 1_000_000)),
+            free: BTreeMap::new(),
+            number: 0,
+        };
+        // Session 1's group spans two GPUs, session 2's the first of them: their memories share
+        // a device, as two parallel configurations on the same GPUs do.
+        for (client, positions, memory) in [(1u32, lent, "node/0,node/1"), (2, own, "node/0")] {
+            let region = |name: String, unit_bytes: u64, reserved: u32, units: u32| OpenRegion {
+                name,
+                tier: Medium::Device,
+                space: format!("space-{client}-{unit_bytes}"),
+                unit_bytes,
+                part_bytes: unit_bytes,
+                reserved,
+                units,
+                limit: units + reserved,
+                segments: Vec::new(),
+                memory: String::new(),
+            };
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    region(format!("kv-{client}"), PAGE, 0, 16),
+                    region(format!("slots-{client}"), 8, 1, 8),
+                ],
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [7; 32],
+                    encoding: [client as u8; 32],
+                    context: Some(Context::Appended { positions }),
+                    pages: vec![(PAGE, PAGE)],
+                }],
+                trajectory: 0,
+                groups: vec![crate::storage::Group {
+                    id: GroupId(0),
+                    memory: memory.to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let numbers = replicas
+                .pool
+                .admit(client, &open)
+                .expect("the replica opens");
+            replicas.free.insert(
+                u32::from(numbers[0].0),
+                (1..=15u64).map(|page| page * PAGE).collect(),
+            );
+        }
+        replicas
+    }
+
+    /// A request of session `client` to the pool, its placements answered from the free pages:
+    /// its id and its completion, if it completed.
+    fn ask(&mut self, client: u32, request: Request) -> (RequestId, Option<Completion>) {
+        self.number += 1;
+        let id = RequestId(self.number);
+        self.pool.take((client, 0), id, request);
+        while let Some(output) = self.pool.next_asked() {
+            if let Output::Allocate(question) = output {
+                let arena = question.demands()[0].1.arena;
+                let pages = self.free.entry(arena).or_default();
+                let answer = question
+                    .demands()
+                    .iter()
+                    .map(|_| pages.pop_first())
+                    .collect();
+                crate::machine::Machine::take(&mut self.pool, question.answer(answer));
+            }
+        }
+        let mut completed = None;
+        while let Some((queue, request, completion)) = self.pool.next_completion() {
+            if queue == (client, 0) && request == id {
+                completed = Some(completion);
+            }
+        }
+        (id, completed)
+    }
+
+    /// Owner `owner` of session `client` attaches and computes a request's first `positions`
+    /// positions: gives the page offset of each block it holds, by position.
+    fn computed(&mut self, client: u32, owner: u64, positions: u32) -> BTreeMap<u32, u64> {
+        let attach = Request::Attach {
+            owner: OwnerId(owner),
+            group: GroupId(0),
+        };
+        assert!(matches!(
+            self.ask(client, attach).1,
+            Some(Completion::Attached { .. })
+        ));
+        let grow = Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(owner), vec![(0, positions)])],
+        };
+        match self.ask(client, grow).1 {
+            Some(Completion::Place { blocks, .. }) => blocks
+                .iter()
+                .map(|block| (block.1, block.2[0].offset))
+                .collect(),
+            other => panic!("grow responded {other:?}"),
+        }
+    }
+}
+
+/// What an import between two layouts of different block sizes reads, as the import task states
+/// it ([`BufferPool::import_work`]): a lender of session 1 whose KV blocks cover `lent` positions
+/// each holds a request's first `prompt` positions and lends them, and an owner of session 2
+/// whose blocks cover `own` positions each imports `ceil(prompt / own)` blocks. Gives, per
+/// importing block, its position and the lender's positions of the blocks it reads; checks that
+/// each block read is the one the lender holds at that position.
+fn read_across_block_sizes(lent: u32, own: u32, prompt: u32) -> Vec<(u32, Vec<u32>)> {
+    let mut replicas = Replicas::new(lent, own);
+
+    // The lender computes the prompt's positions and lends them.
+    let lent_pages = replicas.computed(1, 1, prompt);
+    assert_eq!(lent_pages.len(), prompt.div_ceil(lent) as usize);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100_000,
+        after: Vec::new(),
+    };
+    assert_eq!(replicas.ask(1, lend).1, Some(Completion::Done));
+
+    // The importer takes as many blocks as its own blocks hold the prompt in.
+    let attach = Request::Attach {
+        owner: OwnerId(10),
+        group: GroupId(0),
+    };
+    assert!(matches!(
+        replicas.ask(2, attach).1,
+        Some(Completion::Attached { .. })
+    ));
+    let blocks = prompt.div_ceil(own);
+    let import = Request::Import {
+        owner: OwnerId(10),
+        tables: vec![(0, 0, blocks)],
+        lender: lender(1, 1),
+        follow: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    let (id, completed) = replicas.ask(2, import);
+    assert_eq!(completed, None, "the import runs as a task");
+    let pool = &mut replicas.pool;
+    assert_eq!(pool.next_started(), Some(((2, 0), id)));
+    let work = pool.import_work(((2, 0), id)).expect("the import's task");
+    assert_eq!(work.pages.len(), blocks as usize);
+
+    let read = work
+        .pages
+        .iter()
+        .map(|(class, at, _, reads)| {
+            assert_eq!(*class, 0);
+            let positions = reads
+                .iter()
+                .map(|(position, pages)| {
+                    assert_eq!(
+                        pages[0].1, lent_pages[position],
+                        "the page read at lent position {position} is the lender's"
+                    );
+                    *position
+                })
+                .collect();
+            (*at, positions)
+        })
+        .collect();
+
+    pool.ended(((2, 0), id), true);
+    assert!(pool.check().is_ok());
+    read
+}
+
+/// The request positions `[start, end)` the blocks `blocks` of a table cover, when each covers
+/// `positions`: `None` when they are not consecutive.
+fn covered(blocks: &[u32], positions: u32) -> Option<(u32, u32)> {
+    let first = *blocks.first()?;
+    for (index, block) in blocks.iter().enumerate() {
+        if *block != first + index as u32 {
+            return None;
+        }
+    }
+    Some((first * positions, (first + blocks.len() as u32) * positions))
+}
+
+/// Checks that each importing block of `own` positions reads exactly the lent blocks of `lent`
+/// positions that hold its positions within the prompt's first `prompt` positions: consecutive
+/// lent blocks, the first holding the block's first position, each meeting the block, and
+/// together holding every prompt position the block covers.
+fn assert_reads_cover(read: &[(u32, Vec<u32>)], lent: u32, own: u32, prompt: u32) {
+    for (at, blocks) in read {
+        let start = at * own;
+        let end = ((at + 1) * own).min(prompt);
+        let (from, to) = covered(blocks, lent).expect("consecutive lent blocks");
+        assert!(from <= start, "block {at} reads from its first position");
+        assert!(
+            to >= end,
+            "block {at} reads through its last prompt position"
+        );
+        for block in blocks {
+            assert!(
+                block * lent < end && (block + 1) * lent > start,
+                "lent block {block} holds a position of importing block {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_import_into_blocks_half_as_large_reads_half_of_a_lent_block_for_each() {
+    let read = read_across_block_sizes(64, 32, 128);
+    assert_eq!(
+        read,
+        [(0, vec![0]), (1, vec![0]), (2, vec![1]), (3, vec![1])]
+    );
+    assert_reads_cover(&read, 64, 32, 128);
+}
+
+#[test]
+fn an_import_into_blocks_twice_as_large_reads_two_lent_blocks_for_each() {
+    let read = read_across_block_sizes(32, 64, 128);
+    assert_eq!(read, [(0, vec![0, 1]), (1, vec![2, 3])]);
+    assert_reads_cover(&read, 32, 64, 128);
+
+    // A prompt that ends inside the importer's last block: the lend holds no block past the
+    // prompt's last position, and the last importing block reads only the lent blocks before it.
+    let read = read_across_block_sizes(32, 64, 96);
+    assert_eq!(read, [(0, vec![0, 1]), (1, vec![2])]);
+    assert_reads_cover(&read, 32, 64, 96);
+}
+
+#[test]
+fn an_import_between_equal_block_sizes_reads_the_lent_block_at_its_own_position() {
+    let read = read_across_block_sizes(64, 64, 192);
+    assert_eq!(read, [(0, vec![0]), (1, vec![1]), (2, vec![2])]);
+}
+
+/// The committed runs a session of another block size is told of (`Request::Owners`) are stated
+/// in its own blocks: those whose every position the runs' committed blocks hold, so that it
+/// imports no position the running owner still writes.
+#[test]
+fn listed_owners_state_committed_runs_in_the_asking_session_s_blocks() {
+    let committed_through = |lent: u32, own: u32, positions: u32, committed: u32| {
+        let mut replicas = Replicas::new(lent, own);
+        replicas.computed(1, 1, positions);
+        for at in 0..committed {
+            let commit = Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(100 + at as u8),
+                tokens: u16::try_from(lent).unwrap(),
+                after: Vec::new(),
+            };
+            assert_eq!(replicas.ask(1, commit).1, Some(Completion::Committed));
+        }
+        match replicas.ask(2, Request::Owners).1 {
+            Some(Completion::Owners { runs }) => runs,
+            other => panic!("owners responded {other:?}"),
+        }
+    };
+
+    // Two committed blocks of 64 positions hold four blocks of 32.
+    assert_eq!(
+        committed_through(64, 32, 192, 2),
+        [(1, OwnerId(1), 0, 0, 4)]
+    );
+    // Three committed blocks of 32 positions hold one block of 64 in full; the second holds
+    // positions the owner has not committed.
+    assert_eq!(
+        committed_through(32, 64, 128, 3),
+        [(1, OwnerId(1), 0, 0, 1)]
+    );
+    // Equal block sizes state the run as it is.
+    assert_eq!(
+        committed_through(64, 64, 192, 2),
+        [(1, OwnerId(1), 0, 0, 2)]
+    );
 }

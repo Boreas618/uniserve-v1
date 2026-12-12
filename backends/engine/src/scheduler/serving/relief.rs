@@ -2117,8 +2117,8 @@ impl Scheduler {
     /// ([`Scheduler::scheduled_grow_places`]); for each running request, the pages of its record
     /// and its next position it has not reserved yet (all of them for a request being admitted
     /// or resumed, a block for a decoding request whose next position starts one), its
-    /// overwritten contexts' pages among them until a placement gave it its live pages; and the pages
-    /// of each running request's step that last found no room and has not been placed since
+    /// overwritten contexts' pages among them until a placement gave it its live pages; and the
+    /// pages of each running request's step that last found no room and has not been placed since
     /// (`ExecutionState::lacked`). Counting each running request's next position keeps the room a
     /// preempted request's own pages gave back from being handed straight back to it while the
     /// requests that made it give way still grow into that room.

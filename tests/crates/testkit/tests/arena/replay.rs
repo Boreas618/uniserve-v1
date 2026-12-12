@@ -504,10 +504,6 @@ fn pool(model: &Model, arena: u64) -> BufferPool {
         schedulers: vec![vec![GROUP]],
     };
 
-    // The memory spaces are numbered in the order the layout states them: the arena's, then the
-    // slot rows'.
-    pool.grant(0, 0, arena);
-    pool.grant(1, 0, u64::from(ROWS) + 1);
     Machine::take(
         &mut pool,
         Input::Admit {
@@ -519,6 +515,13 @@ fn pool(model: &Model, arena: u64) -> BufferPool {
         Some(Output::Admitted(Ok(_))) => {}
         other => panic!("the session is admitted: {other:?}"),
     }
+
+    // The admission numbers the spaces the layout states for the first time in the order it
+    // states them, from the lowest number of a pool that holds none: the arena's is 0, the slot
+    // rows' 1. Neither region states units of its own, so the admission grants them no quota;
+    // the arena's space gets its bytes, and the slot rows' space its rows past the reserved one.
+    pool.grant(0, 0, arena);
+    pool.grant(1, 1, u64::from(ROWS));
     pool
 }
 

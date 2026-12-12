@@ -140,8 +140,10 @@ impl EpochLoop {
     /// the metrics. The scheduler's step, batch and policy counts are lifetime values, of which
     /// the metrics state the sum over the schedulers; its tokens are the interval's, which the
     /// metrics sum since the start.
-    pub(in crate::process) fn stats(&mut self, scheduler: usize, stats: SchedulerStats) {
+    pub(in crate::process) fn stats(&mut self, scheduler: usize, mut stats: SchedulerStats) {
         self.telemetry.record_scheduler_stats(scheduler, &stats);
+        // The control thread's own account leaves with the next scheduler report it forwards.
+        stats.samples.extend(self.telemetry.control.samples());
 
         let rank = u32::try_from(scheduler).unwrap_or(u32::MAX);
         self.broadcast(&from_engine::Kind::Stats(wire::Stats {

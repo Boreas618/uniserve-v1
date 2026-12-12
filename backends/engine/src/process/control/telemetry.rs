@@ -35,6 +35,9 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) tuned: Option<Arc<Tuning>>,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-scan rings.
     pub(in crate::process) span_pager: Arc<Mutex<service::span::Pager>>,
+    /// The control thread's account of its own time (`account`), which leaves with the next
+    /// scheduler report the thread forwards.
+    pub(in crate::process) control: super::account::ControlAccount,
 }
 
 impl Telemetry {
@@ -62,6 +65,7 @@ impl Telemetry {
             next_start_progress: Some(now + start_progress_period),
             tuned: None,
             span_pager: Arc::new(Mutex::new(service::span::Pager::new())),
+            control: super::account::ControlAccount::default(),
         })
     }
 

@@ -394,7 +394,7 @@ pub(crate) async fn run_with_admin(
             let connections = Arc::downgrade(&node.connections);
             node.connections
                 .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
-                    service_unavailable(&connections, conn_id, bytes)
+                    service_unavailable(&connections, conn_id, bytes, None)
                 })));
         }
         First::Serving(_) => {
@@ -1002,6 +1002,7 @@ impl Node {
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_sanitizer_holder(&token);
+        leader.spawn_retirer(&token);
         // The last lifecycle event the controllers were lent. They are lent the events after
         // `from`, the last one recorded before the deployment serves, so the `serving` event
         // recorded below reaches them however late their loop's task first runs.
@@ -1142,7 +1143,7 @@ impl Node {
         let connections = Arc::downgrade(&self.connections);
         self.connections
             .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
-                service_unavailable(&connections, conn_id, bytes)
+                service_unavailable(&connections, conn_id, bytes, None)
             })));
         status::node(&self.recorder, NodeState::Stopping, &name, None);
         // The `stopping` event is the last the store appended, or before it.

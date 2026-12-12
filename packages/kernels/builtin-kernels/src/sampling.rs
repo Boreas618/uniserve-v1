@@ -226,9 +226,11 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
     };
     let counted = counted(record, rows)?;
     // Use 32 warps per row when row count is well below SM capacity to saturate memory bandwidth,
-    // and 16 warps once enough rows run concurrently to fill the device's multiprocessors.
-    let sms = multiprocessors()?;
-    let warps: i64 = if rows * 4 < sms { 32 } else { 16 };
+    // and 16 warps once enough rows run concurrently to fill the device's multiprocessors. A host
+    // that serves no GPU states no multiprocessors (a meta-device profile in a process without a
+    // GPU, whose launch runs nothing), so it claims no idle multiprocessors and takes 16 warps.
+    let idle = multiprocessors().is_ok_and(|sms| rows * 4 < sms);
+    let warps: i64 = if idle { 32 } else { 16 };
     let module = compute::module(
         GREEDY_SAMPLE,
         &[

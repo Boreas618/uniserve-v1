@@ -9,9 +9,9 @@
 use std::collections::BTreeSet;
 
 use super::{
-    ActiveForm, ActiveUpdate, ClaimFinish, Continuation, Effect, EngineCommand, EpochRecord,
-    FailureKind, Input, Node, Outcome, Output, ProgramSwap, Retention, Scope, UnavailableMark,
-    UpdateForm, UpdateSpec, WHOLE,
+    ActiveForm, ActiveUpdate, ClaimFinish, ClaimStep, Continuation, Effect, EngineCommand,
+    EpochRecord, FailureKind, Input, Node, Outcome, Output, ProgramSwap, Retention, RetireClaims,
+    Scope, UnavailableMark, UpdateForm, UpdateSpec, WHOLE,
 };
 
 /// Minimal dependency-free JSON builder implemented by both `serde_json::Value` (via a local
@@ -555,21 +555,7 @@ pub fn continuation_json<J: Json>(cont: Option<&Continuation>) -> J {
                 ticket.unwrap_or(0),
                 0,
                 J::arr(Vec::new()),
-                J::arr(
-                    steps
-                        .iter()
-                        .map(|step| {
-                            J::obj(vec![
-                                ("host", J::str(&step.host)),
-                                ("epoch", J::uint(step.epoch)),
-                                ("scopes", scopes_json(&step.scopes)),
-                                ("retire", int_set(&step.retire)),
-                                ("release", scopes_json(&step.release)),
-                                ("batch", J::uint(step.batch as u64)),
-                            ])
-                        })
-                        .collect(),
-                ),
+                J::arr(steps.iter().map(claim_step_json).collect()),
                 model_index(*cursor),
                 first_error.is_some(),
                 finish_json(finish),
@@ -686,6 +672,53 @@ pub fn retention_json<J: Json>(retention: Option<&Retention>) -> J {
             ("failed", J::bool(false)),
         ]),
     }
+}
+
+/// Projects a claim step (`Updater.tla` `ClaimSteps`).
+fn claim_step_json<J: Json>(step: &ClaimStep) -> J {
+    J::obj(vec![
+        ("host", J::str(&step.host)),
+        ("epoch", J::uint(step.epoch)),
+        ("scopes", scopes_json(&step.scopes)),
+        ("retire", int_set(&step.retire)),
+        ("release", scopes_json(&step.release)),
+        ("batch", J::uint(step.batch as u64)),
+    ])
+}
+
+/// Projects the retirement in flight (`Updater.tla` `retirement`); `None` is `NoRetirement`.
+pub fn retirement_json<J: Json>(retirement: Option<&RetireClaims>) -> J {
+    match retirement {
+        Some(r) => J::obj(vec![
+            ("on", J::bool(true)),
+            ("retiring", int_set(&r.epochs)),
+            (
+                "steps",
+                J::arr(r.steps.iter().map(claim_step_json).collect()),
+            ),
+            ("cursor", J::uint(model_index(r.cursor))),
+            ("ticket", J::uint(r.ticket)),
+            ("err", J::bool(r.refused.is_some())),
+        ]),
+        None => J::obj(vec![
+            ("on", J::bool(false)),
+            ("retiring", J::arr(Vec::new())),
+            ("steps", J::arr(Vec::new())),
+            ("cursor", J::uint(0)),
+            ("ticket", J::uint(0)),
+            ("err", J::bool(false)),
+        ]),
+    }
+}
+
+/// Projects an [`Input::Retire`] into the `Updater.tla` `retire` input record: the serving
+/// engines and the hosts to claim on.
+pub fn retire_json<J: Json>(nodes: &[Node], hosts: &[String]) -> J {
+    J::obj(vec![
+        ("k", J::str("retire")),
+        ("nodes", nodes_json(nodes)),
+        ("hosts", strs(hosts)),
+    ])
 }
 
 /// Projects an [`EngineCommand`] sent to launch `launch` in `Updater.tla` terms.
@@ -920,8 +953,24 @@ pub fn done_json<J: Json>(input: &Input) -> J {
     ])
 }
 
+/// Projects the storage held for engines not proven ended ([`super::Updater::held`]) into the
+/// `Updater.tla` set `held` of `<<epoch, launch>>` pairs.
+pub fn held_json<J: Json>(held: &[(u64, u64)]) -> J {
+    J::arr(
+        sorted(held)
+            .into_iter()
+            .map(|(epoch, launch)| J::arr(vec![J::uint(epoch), J::uint(launch)]))
+            .collect(),
+    )
+}
+
 /// Projects an [`Input::Adopt`] batch into the `Updater.tla` `adopt` input record.
-pub fn adopt_json<J: Json>(records: &[(u64, EpochRecord)], marks: &[UnavailableMark]) -> J {
+pub fn adopt_json<J: Json>(
+    records: &[(u64, EpochRecord)],
+    marks: &[UnavailableMark],
+    retire: &[u64],
+    held: &[(u64, u64)],
+) -> J {
     let recs: Vec<(String, J)> = records
         .iter()
         .map(|(epoch, record)| {
@@ -941,5 +990,7 @@ pub fn adopt_json<J: Json>(records: &[(u64, EpochRecord)], marks: &[UnavailableM
         ("k", J::str("adopt")),
         ("recs", J::map(recs)),
         ("unavailable", str_set(&unavailable)),
+        ("retire", int_set(retire)),
+        ("held", held_json(held)),
     ])
 }

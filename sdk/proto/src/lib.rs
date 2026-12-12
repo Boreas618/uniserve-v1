@@ -417,18 +417,40 @@ pub const WORKSPACE: &str = env!("HLSE_WORKSPACE");
 mod tests {
     use super::*;
 
+    /// The versions of the engine interface that the crate names, each of which a version check
+    /// or a message handler uses.
+    const NAMED: [u32; 3] = [EPOCH_SLOTS, LIVE_TRANSFER, ADDED_WEIGHTS];
+
+    /// The window holds at least the previous release's version and the current one
+    /// ([`ENGINE_INTERFACE`]), and it holds every version the crate names: raising the oldest past
+    /// a version removes every handling of that version, so a named version outside the window
+    /// would name a version that no peer is served in.
     #[test]
-    fn engine_interface_window_keeps_only_previous_and_current_versions() {
-        assert_eq!(ENGINE_INTERFACE.oldest(), EPOCH_SLOTS);
-        assert_eq!(ENGINE_INTERFACE.newest(), LIVE_TRANSFER);
-        assert_eq!(
-            agree(EPOCH_SLOTS, EPOCH_SLOTS, ENGINE_INTERFACE),
-            Ok(EPOCH_SLOTS)
+    fn engine_interface_window_holds_two_versions_and_every_named_one() {
+        assert!(
+            ENGINE_INTERFACE.oldest() < ENGINE_INTERFACE.newest(),
+            "the window {ENGINE_INTERFACE} holds a single version"
         );
-        assert_eq!(
-            agree(LIVE_TRANSFER, LIVE_TRANSFER, ENGINE_INTERFACE),
-            Ok(LIVE_TRANSFER)
-        );
-        assert!(agree(EPOCH_SLOTS - 1, EPOCH_SLOTS - 1, ENGINE_INTERFACE).is_err());
+        for version in NAMED {
+            assert!(
+                ENGINE_INTERFACE.speaks(version),
+                "the named version {version} lies outside the window {ENGINE_INTERFACE}"
+            );
+        }
+    }
+
+    /// A peer that speaks any one version of the window is served in it, a peer that speaks the
+    /// whole window and more is served in the newest, and a peer that speaks only versions outside
+    /// the window is refused ([`agree`]).
+    #[test]
+    fn a_peer_agrees_on_the_newest_version_both_speak() {
+        let (oldest, newest) = (ENGINE_INTERFACE.oldest(), ENGINE_INTERFACE.newest());
+
+        for version in NAMED {
+            assert_eq!(agree(version, version, ENGINE_INTERFACE), Ok(version));
+        }
+        assert_eq!(agree(oldest - 1, newest + 1, ENGINE_INTERFACE), Ok(newest));
+        assert!(agree(oldest - 1, oldest - 1, ENGINE_INTERFACE).is_err());
+        assert!(agree(newest + 1, newest + 1, ENGINE_INTERFACE).is_err());
     }
 }

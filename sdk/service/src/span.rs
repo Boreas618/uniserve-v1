@@ -375,7 +375,14 @@ pub struct Ring {
     /// `2 * capacity` words: each record's time, then its tagged word.
     slots: Box<[AtomicU64]>,
     head: AtomicU64,
+    /// The place of the records of the ring's current writer.
     label: AtomicU64,
+    /// The places of the records earlier writers left in the ring, oldest first: each entry is
+    /// `(end, label word)`, the head at which a thread claimed the ring after another released
+    /// it and the place of the records below that head. A record keeps the place of the thread
+    /// that wrote it, so a request's arrival that its thread recorded before it exited stays at
+    /// that thread's place once another thread claims the ring.
+    earlier: Mutex<Vec<(u64, u64)>>,
     /// Whether a thread writes the ring; a thread ring that is free waits for the next thread.
     claimed: AtomicBool,
     /// The stages a thread keeps in it, for a thread's ring; `None` for a ring no thread claims.
@@ -428,6 +435,7 @@ impl Ring {
             slots: zeroed(2 * capacity.max(1)),
             head: AtomicU64::new(0),
             label: AtomicU64::new(label.word()),
+            earlier: Mutex::new(Vec::new()),
             claimed: AtomicBool::new(true),
             retention,
         });
@@ -473,6 +481,14 @@ impl Ring {
     /// may have overwritten while they were copied are left out, and so is the oldest slot, which
     /// a write in progress may be overwriting.
     pub fn read(&self) -> Vec<Record> {
+        self.read_indexed()
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// The records the ring keeps, oldest first, each with its index (the head that wrote it).
+    fn read_indexed(&self) -> Vec<(u64, Record)> {
         let capacity = self.capacity() as u64;
         let written = self.head.load(Ordering::Acquire);
         let first = written.saturating_sub(capacity);
@@ -495,8 +511,51 @@ impl Ring {
         copied
             .into_iter()
             .filter(|&(index, _, _)| index >= kept)
-            .map(|(_, time, word)| Record::of(time, word))
+            .map(|(index, time, word)| (index, Record::of(time, word)))
             .collect()
+    }
+
+    /// The ring's records, oldest first, in runs of one place each: the records an earlier
+    /// writer left keep that writer's place, and the current writer's take its place now.
+    fn read_placed(&self) -> Vec<(Label, Vec<Record>)> {
+        // The records are copied before the places are read: a claim between the two closes the
+        // tenure of every copied record below its head, which the places read after it name.
+        let records = self.read_indexed();
+        let (earlier, current) = {
+            let earlier = lock(&self.earlier);
+            (earlier.clone(), self.label.load(Ordering::Relaxed))
+        };
+
+        let mut runs: Vec<(Label, Vec<Record>)> = Vec::new();
+        for (index, record) in records {
+            let word = earlier
+                .iter()
+                .find(|&&(end, _)| index < end)
+                .map_or(current, |&(_, word)| word);
+            let label = Label::of(word);
+            match runs.last_mut() {
+                Some((last, run)) if *last == label => run.push(record),
+                _ => runs.push((label, vec![record])),
+            }
+        }
+        if runs.is_empty() {
+            runs.push((Label::of(current), Vec::new()));
+        }
+        runs
+    }
+
+    /// Hands this released ring to a thread of the place `label`: the records written so far
+    /// keep the place of the writers that wrote them, and the thread's records take `label`.
+    fn reclaim(&self, label: Label) {
+        let head = self.head.load(Ordering::Acquire);
+        let mut earlier = lock(&self.earlier);
+        if head > earlier.last().map_or(0, |&(end, _)| end) {
+            earlier.push((head, self.label.load(Ordering::Relaxed)));
+        }
+        // A tenure whose records were all overwritten names no record the ring keeps.
+        let kept = head.saturating_sub(self.capacity() as u64);
+        earlier.retain(|&(end, _)| end > kept);
+        self.label.store(label.word(), Ordering::Relaxed);
     }
 
     /// Claims this ring for exclusive writes if no thread currently holds it.
@@ -544,7 +603,7 @@ impl Claim {
             });
             match free {
                 Some(ring) => {
-                    ring.label(label);
+                    ring.reclaim(label);
                     ring
                 }
                 None => Ring::thread(retention, label),
@@ -729,7 +788,9 @@ impl Drop for Guard {
     }
 }
 
-/// The records of every ring of the process, each ring's with its place, oldest first.
+/// The records of every ring of the process, oldest first within each ring, in runs of one place:
+/// a run holds records of one thread and carries the place that thread named, so the records a
+/// thread left in a ring another thread now writes keep their own place.
 pub fn records() -> Vec<(Label, Vec<Record>)> {
     let rings: Vec<Arc<Ring>> = {
         let mut entries = lock(&RINGS);
@@ -738,7 +799,7 @@ pub fn records() -> Vec<(Label, Vec<Record>)> {
     };
     rings
         .into_iter()
-        .map(|ring| (Label::of(ring.label.load(Ordering::Relaxed)), ring.read()))
+        .flat_map(|ring| ring.read_placed())
         .collect()
 }
 
@@ -1209,6 +1270,40 @@ mod tests {
 
         // Other tests' threads may hold rings meanwhile; a ring is reused when one is free.
         assert!(first == second || second == third || lock(&RINGS).len() == rings);
+    }
+
+    /// The records a thread left in a ring keep that thread's place once another thread claims
+    /// the ring and names a place of its own: a reader reads them in a run of their own place,
+    /// and the new writer's records in a run of its place.
+    #[test]
+    fn a_reclaimed_ring_keeps_the_place_of_the_records_its_earlier_writer_left() {
+        let ring = Ring::new(4, Label::Scheduler(5));
+        let admitted = Record {
+            time: 1,
+            id: 7,
+            point: 0,
+            mark: Mark::Begin,
+        };
+        let applied = Record {
+            time: 2,
+            id: 8,
+            point: 0,
+            mark: Mark::Begin,
+        };
+
+        ring.write(&admitted);
+        ring.release();
+        assert!(ring.try_claim());
+        ring.reclaim(Label::Scheduler(6));
+        ring.write(&applied);
+
+        assert_eq!(
+            ring.read_placed(),
+            vec![
+                (Label::Scheduler(5), vec![admitted]),
+                (Label::Scheduler(6), vec![applied]),
+            ]
+        );
     }
 
     /// A request's arrival stays readable however many progress records its thread writes after

@@ -31,11 +31,15 @@ use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 ///   device. The runner derives the device row record `prepare_inputs` reads (`[rows, 6]`: slot,
 ///   first token, tokens, extent, a staged row's first draw and cache position, `u32::MAX` to
 ///   continue at the slot's length) from these columns alone.
-/// - `map`: the device tables' only writer. A completion of the buffer pool that places, moves or
-///   frees pages, with the request it responds (`None` for a completion that responds to no
-///   request) and that request's number, is applied to `group`'s device tables before the
-///   group's next batch launches, under `slot` (the slot row of the request's owner on that
-///   group; `u32::MAX` for a completion that names no owner):
+/// - `map`: the device tables' only writer. Each [`Mapping`] of the call, in order, is a
+///   completion of the buffer pool that places, moves or frees pages, with the request it
+///   responds (`None` for a completion that responds to no request) and that request's number;
+///   it is applied to `group`'s device tables before the group's next batch launches, under its
+///   `slot` (the slot row of the request's owner on that group; `u32::MAX` for a completion that
+///   names no owner). A call hands the workers one job for all its mappings, which they apply
+///   in the call's order as the group's consecutive table jobs, exactly as consecutive calls of
+///   one mapping each would be applied: the many moves of a shrinking arena cost one hand-off
+///   per call rather than one per move:
 ///   - `Attach` / `Attached`: the owner holds `slot`;
 ///   - `Grow` / `Place { owner, blocks }`: each new block `(class, position, pages)` is entered in
 ///     the owner's per-layer page tables of its class (an appended context: one page per layer
@@ -69,19 +73,23 @@ pub trait Executor: Send {
     /// Runs a batch on its group.
     fn submit(&self, batch: ScheduleOutput);
 
-    /// Applies a completion of the buffer pool to `group`'s device tables (the contract above),
-    /// with the request it responds, if any.
-    fn map(
-        &self,
-        group: GroupId,
-        slot: u32,
-        id: storage::runtime::RequestId,
-        request: Option<storage::runtime::Request>,
-        completion: storage::runtime::Completion,
-    );
+    /// Applies completions of the buffer pool to `group`'s device tables, in order (the contract
+    /// above), each with the request it responds, if any.
+    fn map(&self, group: GroupId, mappings: Vec<Mapping>);
 
     /// Applies requests to `group`'s device tables and returns them stamped.
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
+}
+
+/// A completion of the buffer pool for a group's device tables ([`Executor::map`]): the slot row
+/// it is entered under (`u32::MAX` when it names no owner), the number of the request it
+/// responds (0 for one that responds to none), that request, and the completion.
+#[derive(Clone, Debug)]
+pub struct Mapping {
+    pub slot: u32,
+    pub id: storage::runtime::RequestId,
+    pub request: Option<storage::runtime::Request>,
+    pub completion: storage::runtime::Completion,
 }
 
 /// A fault of the schedule: what ends or unregisters the implementation that serves.
