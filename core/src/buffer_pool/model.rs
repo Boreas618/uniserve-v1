@@ -967,10 +967,39 @@ impl BufferPool {
                 lines.push(format!("lent o={}", owner_name(client, owner)));
             }
         }
-        for ((_, client, owner), blocks) in self.handoffs.borrows.iter() {
+        for (&(peer, client, owner), blocks) in self.handoffs.borrows.iter() {
+            // A lend transferred to its importing session: the borrow names that session, and
+            // each block by its position in the lender's tables, as an import task's line does.
+            let transfer = self
+                .handoffs
+                .transfers
+                .iter()
+                .find(|(lender, _)| *lender == (client, owner))
+                .map(|(_, transfer)| transfer);
+            if peer < super::lends::REVOKING
+                && peer & super::lends::TRANSFERRED != 0
+                && let Some(transfer) = transfer
+            {
+                let to = transfer.to;
+                let mut line = format!(
+                    "borrow o={} s={}",
+                    owner_name(client, owner),
+                    names.of(self.epoch(to), to)
+                );
+                for (&(class, at, _), &block) in transfer.positions.iter().zip(blocks.iter()) {
+                    let place = if class == 0 {
+                        format!("p{at}")
+                    } else {
+                        format!("c{class}p{at}")
+                    };
+                    let _ = write!(line, " {place}={}", unit(block));
+                }
+                lines.push(line);
+                continue;
+            }
             let held: BTreeSet<String> = blocks.iter().copied().map(&unit).collect();
             lines.push(
-                format!("borrow o={} {}", owner_name(*client, *owner), units(held))
+                format!("borrow o={} {}", owner_name(client, owner), units(held))
                     .trim_end()
                     .to_owned(),
             );

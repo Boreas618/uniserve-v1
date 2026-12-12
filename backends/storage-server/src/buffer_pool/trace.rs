@@ -82,6 +82,8 @@ pub(super) const DETACH_HOST: u8 = 40;
 // A grant and a withdrawal with the epoch they were made on behalf of and the pool's response.
 pub(super) const GRANT: u8 = 41;
 pub(super) const WITHDRAW: u8 = 42;
+/// A lend transferred to the session that imports it.
+pub(super) const TRANSFER_LEND: u8 = 43;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -137,8 +139,11 @@ pub(crate) enum Input {
     FollowRemoteBatch(Task, Vec<(u8, u32)>),
     /// A cross-host streaming follow ended for a receiver follow task.
     FollowRemoteEnded(Task),
-    /// The lend of a session's owner ends.
+    /// The lend of a session's owner ends, or the transfer of it to its importer ends.
     GiveBack(ClientId, OwnerId),
+    /// The lend of a session's owner, which lies in host memory as a whole, is transferred to
+    /// the session that imports it ([`BufferPool::transfer_lend`]).
+    TransferLend(ClientId, OwnerId, ClientId),
     /// A connection returned its borrow of a session's owner's lend.
     ReleaseBorrows(u64, (ClientId, OwnerId)),
     /// A connection that held borrows closed: the pool asks for their revocations.
@@ -307,6 +312,12 @@ impl Input {
                 body.extend_from_slice(&client.to_le_bytes());
                 body.extend_from_slice(&owner.0.to_le_bytes());
                 GIVE_BACK
+            }
+            Self::TransferLend(client, owner, to) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                body.extend_from_slice(&to.to_le_bytes());
+                TRANSFER_LEND
             }
             Self::ReleaseBorrows(peer, (client, owner)) => {
                 body.extend_from_slice(&peer.to_le_bytes());
@@ -490,6 +501,11 @@ impl Input {
             GIVE_BACK => Self::GiveBack(
                 u32::from_le_bytes(field(body)?),
                 OwnerId(u64::from_le_bytes(field(body)?)),
+            ),
+            TRANSFER_LEND => Self::TransferLend(
+                u32::from_le_bytes(field(body)?),
+                OwnerId(u64::from_le_bytes(field(body)?)),
+                u32::from_le_bytes(field(body)?),
             ),
             RELEASE_BORROWS | REVOKED => {
                 let peer = u64::from_le_bytes(field(body)?);
@@ -824,6 +840,7 @@ mod tests {
             Input::FollowRemoteBatch(task, vec![(0, 1), (1, 2)]),
             Input::FollowRemoteEnded(task),
             Input::GiveBack(2, OwnerId(21)),
+            Input::TransferLend(2, OwnerId(21), 3),
             Input::ReleaseBorrows(20, (2, OwnerId(21))),
             Input::BorrowerGone(20),
             Input::Revoked(20, (2, OwnerId(21))),

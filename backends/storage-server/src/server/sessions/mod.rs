@@ -719,6 +719,24 @@ impl Sessions {
             .send(move |pools| pools.roll_back(&named, epoch));
     }
 
+    /// Transfers to epoch `to` of `deployment` every lend of epoch `from` that lies in host memory
+    /// as a whole and that nothing reads yet ([`polling::Pools::transfer_host_lends`]): the
+    /// importing epoch holds those blocks from now on, and `from` no longer waits for the lends
+    /// to end. Returns how many lends were transferred.
+    pub(super) fn transfer_host_lends(&mut self, deployment: &str, from: u64, to: u64) -> usize {
+        let named = deployment.to_owned();
+        match self
+            .thread
+            .call(move |pools| pools.transfer_host_lends(&named, from, to))
+        {
+            Ok(moved) => moved,
+            Err(error) => {
+                tracing::error!(%error, "the buffer pools' thread transferred no lend");
+                0
+            }
+        }
+    }
+
     /// Withdraws from `deployment`'s pool every table entry that is held by nothing live
     /// ([`polling::Pools::reclaim`]): its granter is not among `holders`' live epochs, and no
     /// live epoch holds storage for its segment. Called whenever the live epochs or the storage

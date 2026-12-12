@@ -668,13 +668,21 @@ impl Server {
                 gpu,
                 steps,
                 complete,
+                lends,
             } => {
                 if !local || epoch == 0 {
                     return Err(invalid(
                         "a release plan must be stated by a local engine head (epoch > 0)",
                     ));
                 }
-                self.release_plan(id, (deployment, epoch), *gpu, steps.clone(), *complete)
+                self.release_plan(
+                    id,
+                    (deployment, epoch),
+                    *gpu,
+                    steps.clone(),
+                    *complete,
+                    lends.clone(),
+                )
             }
             Request::CommandDone { gpu, command } => {
                 if !local || epoch == 0 {

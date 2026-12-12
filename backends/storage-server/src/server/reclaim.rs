@@ -541,7 +541,7 @@ impl Handover {
     /// Whether the handover still moves quota the way it was opened: both epochs are the
     /// deployment's under the claim it opened with, and its source leaves while its target stays
     /// ([`leaving`]). A retired or discarded epoch holds nothing a booking could protect.
-    fn active(self, store: &super::ledger::Store, given_up: &BTreeSet<GivenUp>) -> bool {
+    fn active(self, store: &super::ledger::Store, departing: Departing<'_>) -> bool {
         store
             .ledger()
             .deployment(self.deployment)
@@ -549,31 +549,45 @@ impl Handover {
                 dep.claim == self.claim
                     && dep.epochs.contains(&self.source)
                     && dep.epochs.contains(&self.target)
-                    && leaving(store, given_up, self.deployment, self.source)
-                    && !leaving(store, given_up, self.deployment, self.target)
+                    && leaving(store, departing, self.deployment, self.source)
+                    && !leaving(store, departing, self.deployment, self.target)
             })
     }
 }
 
 /// An epoch of a deployment its head gave up under one of its claims
-/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)): (deployment, claim, epoch).
+/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)), or that an update succeeded
+/// under one of its claims: (deployment, claim, epoch).
 pub(super) type GivenUp = (DeploymentId, u64, u64);
 
+/// The epochs that leave their deployments by record, until they retire: the ones the heads
+/// gave up, and the predecessors whose successors were published ([`Server::publish_epochs`]).
+#[derive(Clone, Copy)]
+pub(super) struct Departing<'a> {
+    pub(super) given_up: &'a BTreeSet<GivenUp>,
+    pub(super) succeeded: &'a BTreeSet<GivenUp>,
+}
+
 /// Whether `epoch` of `deployment` is leaving the deployment: an epoch the head holds, not
-/// discarded, that it gave up under the current claim, or a published epoch while an epoch the
-/// head holds and did not give up is not yet published (the successor an update prepares). The
-/// one reading of which epoch leaves, for both directions of a [`Handover`].
+/// discarded, that it gave up under the current claim, that an update succeeded under the current
+/// claim (it leaves from its successor's publication until it retires, so that every byte it
+/// still gives up goes to the successor by the same handover), or a published epoch while an
+/// epoch the head holds and did not give up is not yet published (the successor an update
+/// prepares). The one reading of which epoch leaves, for both directions of a [`Handover`].
 pub(super) fn leaving(
     store: &super::ledger::Store,
-    given_up: &BTreeSet<GivenUp>,
+    departing: Departing<'_>,
     deployment: DeploymentId,
     epoch: u64,
 ) -> bool {
     store.ledger().deployment(deployment).is_some_and(|dep| {
-        let gave_up = |of: u64| given_up.contains(&(deployment, dep.claim, of));
+        let gave_up = |of: u64| departing.given_up.contains(&(deployment, dep.claim, of));
         dep.epochs.contains(&epoch)
             && !dep.discarded.contains(&epoch)
             && (gave_up(epoch)
+                || departing
+                    .succeeded
+                    .contains(&(deployment, dep.claim, epoch))
                 || (dep.published.contains(&epoch)
                     && dep.epochs.iter().any(|&other| {
                         !dep.published.contains(&other)
@@ -634,6 +648,9 @@ pub(super) struct Coordinator {
     credits: BTreeMap<Handover, Credit>,
     /// The epochs the deployments' heads gave up and that the ledger still holds ([`GivenUp`]).
     given_up: BTreeSet<GivenUp>,
+    /// The epochs whose successors were published and that the ledger still holds: they leave
+    /// until they retire ([`leaving`]).
+    succeeded: BTreeSet<GivenUp>,
     queue: ReclaimQueue,
     /// The release plans of the leaving epochs whose heads speak version 62 ([`Plans`]).
     pub(super) plans: Plans,
@@ -680,6 +697,10 @@ pub(in crate::server) struct ReclaimBoundary {
     /// The epochs given up at the boundary. A predecessor that knows none states none.
     #[serde(default)]
     given_up: Vec<GivenUp>,
+    /// The epochs succeeded at the boundary and not yet retired. A predecessor that knows none
+    /// states none.
+    #[serde(default)]
+    succeeded: Vec<GivenUp>,
     pub(in crate::server) image: ReclaimImage,
     pub(in crate::server) next_req: u64,
     pub(in crate::server) in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
@@ -693,6 +714,7 @@ impl MustBeEmpty for Coordinator {
         let Self {
             credits: _,
             given_up: _,
+            succeeded: _,
             queue,
             plans,
             next_req: _,
@@ -715,9 +737,20 @@ impl MustBeEmpty for Coordinator {
 }
 
 impl Coordinator {
-    /// The epochs the deployments' heads gave up and that the ledger still holds.
-    pub(super) fn given_up(&self) -> &BTreeSet<GivenUp> {
-        &self.given_up
+    /// The epochs that leave their deployments by record ([`Departing`]).
+    pub(super) fn departing(&self) -> Departing<'_> {
+        Departing {
+            given_up: &self.given_up,
+            succeeded: &self.succeeded,
+        }
+    }
+
+    /// Records that `epochs` of `deployment`, under its claim `claim`, were succeeded: an epoch
+    /// that left while its successor was prepared keeps leaving once the successor is published,
+    /// until it retires.
+    pub(super) fn succeed(&mut self, deployment: DeploymentId, claim: u64, epochs: &[u64]) {
+        self.succeeded
+            .extend(epochs.iter().map(|&epoch| (deployment, claim, epoch)));
     }
 
     /// Reads what `input` may move on the quotas the handovers book on, before the ledger takes
@@ -817,7 +850,13 @@ impl Coordinator {
             let mut released: BTreeMap<u64, u64> = BTreeMap::new();
             let mut drawn: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for pair in pairs {
-                if !pair.active(store, &self.given_up) {
+                if !pair.active(
+                    store,
+                    Departing {
+                        given_up: &self.given_up,
+                        succeeded: &self.succeeded,
+                    },
+                ) {
                     if let Some(credit) = self.credits.remove(&pair) {
                         tracing::info!(
                             ?gpu,
@@ -839,11 +878,15 @@ impl Coordinator {
                 let left = released
                     .entry(pair.source)
                     .or_insert_with(|| moved(pair.source).0);
-                // A given-up source books every byte it releases: giving it up is the demand.
+                // A given-up or succeeded source books every byte it releases: giving it up, or
+                // publishing its successor, is the demand.
                 if *left > 0
                     && (self
                         .given_up
                         .contains(&(deployment, pair.claim, pair.source))
+                        || self
+                            .succeeded
+                            .contains(&(deployment, pair.claim, pair.source))
                         || self
                             .queue
                             .has_demand_targeting(gpu, deployment, pair.source))
@@ -894,6 +937,7 @@ impl Coordinator {
         Ok(Self {
             credits: BTreeMap::new(),
             given_up: BTreeSet::new(),
+            succeeded: BTreeSet::new(),
             queue: ReclaimQueue::new(),
             plans: Plans::default(),
             next_req: 1,
@@ -913,6 +957,7 @@ impl Coordinator {
         let Self {
             credits,
             given_up,
+            succeeded,
             queue,
             plans: _,
             next_req,
@@ -930,6 +975,7 @@ impl Coordinator {
                 .map(|(pair, credit)| (*pair, *credit))
                 .collect(),
             given_up: given_up.iter().copied().collect(),
+            succeeded: succeeded.iter().copied().collect(),
             image: queue.image(),
             next_req: *next_req,
             in_flight_reclaim: in_flight_reclaim
@@ -948,6 +994,7 @@ impl Coordinator {
         let ReclaimBoundary {
             credits,
             given_up,
+            succeeded,
             image,
             next_req,
             in_flight_reclaim,
@@ -969,6 +1016,7 @@ impl Coordinator {
         Ok(Self {
             credits: credits.into_iter().collect(),
             given_up: given_up.into_iter().collect(),
+            succeeded: succeeded.into_iter().collect(),
             queue,
             plans: Plans::default(),
             next_req: next_req.max(1),
@@ -1258,10 +1306,14 @@ impl Server {
     /// releases any standing demands targeting it so pending waiters converge immediately without
     /// waiting on a retired epoch that can never reply to `Event::Reclaim`.
     pub(super) fn reclaim_epoch_retired(&mut self, deployment: DeploymentId, epoch: u64) {
-        // A retired epoch leaves nothing to give up: its storage ended with it.
+        // A retired epoch leaves nothing to give up: its storage ended with it, and with it its
+        // leaving.
         self.reclaim
             .given_up
             .retain(|&(of, _, gave)| (of, gave) != (deployment, epoch));
+        self.reclaim
+            .succeeded
+            .retain(|&(of, _, gone)| (of, gone) != (deployment, epoch));
         self.reclaim.clear_epoch_reclaim_notified(deployment, epoch);
         self.step_reclaim(ReclaimInput::EpochRetired { deployment, epoch });
         let demand_gpus: Vec<LocationId> = self
@@ -3330,7 +3382,7 @@ impl Server {
                 target,
                 claim,
             };
-            if target != source && pair.active(&self.store, &self.reclaim.given_up) {
+            if target != source && pair.active(&self.store, self.reclaim.departing()) {
                 self.reclaim.credits.entry(pair).or_default();
             }
         }
@@ -3416,7 +3468,7 @@ impl Server {
                         target,
                         claim,
                     };
-                    if pair.active(&self.store, &self.reclaim.given_up) {
+                    if pair.active(&self.store, self.reclaim.departing()) {
                         self.reclaim.credits.entry(pair).or_default();
                     }
                 }
@@ -3601,7 +3653,12 @@ impl Server {
                 .any(|&(dep, epoch)| {
                     dep == deployment
                         && Some(epoch) != caller.epoch()
-                        && super::reclaim::leaving(&self.store, &self.reclaim.given_up, dep, epoch)
+                        && super::reclaim::leaving(
+                            &self.store,
+                            self.reclaim.departing(),
+                            dep,
+                            epoch,
+                        )
                 })
         });
         Some(Response::Refused {

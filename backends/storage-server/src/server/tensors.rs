@@ -250,11 +250,47 @@ impl Server {
         epochs: &[u64],
     ) -> Result<(Handling, Vec<u64>), (ErrorKind, String)> {
         let what = format!("publishing epochs {epochs:?} of {deployment}");
+        // The epochs that leave now because the successor an update prepares is unpublished: once
+        // it is published they keep leaving until they retire ([`super::reclaim::leaving`]).
+        let predecessors: Vec<u64> = self
+            .store
+            .names
+            .find_deployment(deployment)
+            .and_then(|dep_id| {
+                let dep = self.store.ledger().deployment(dep_id)?;
+                Some(
+                    dep.epochs
+                        .iter()
+                        .copied()
+                        .filter(|epoch| {
+                            !epochs.contains(epoch)
+                                && super::reclaim::leaving(
+                                    &self.store,
+                                    self.reclaim.departing(),
+                                    dep_id,
+                                    *epoch,
+                                )
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         match self.take(Input::Publish {
             head: id,
             epochs: epochs.to_vec(),
         }) {
             Answer::Done(Done::Published { newly }) => {
+                if !newly.is_empty()
+                    && let Some(dep_id) = self.store.names.find_deployment(deployment)
+                    && let Some(dep) = self.store.ledger().deployment(dep_id)
+                {
+                    let claim = dep.claim;
+                    let held: Vec<u64> = predecessors
+                        .into_iter()
+                        .filter(|epoch| dep.epochs.contains(epoch))
+                        .collect();
+                    self.reclaim.succeed(dep_id, claim, &held);
+                }
                 Ok((Handling::Response(Response::Published, Vec::new()), newly))
             }
             Answer::Refused(Refusal::NotHead) => {

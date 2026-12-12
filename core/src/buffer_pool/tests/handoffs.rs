@@ -4638,3 +4638,210 @@ fn a_take_of_a_swapped_lend_takes_no_host_block() {
         Some(Completion::Taken { blocks: Vec::new() })
     );
 }
+
+/// The importing epoch's session of [`swapped_lend_and_importer`] and its queue pair.
+const IMPORTER: u32 = 2;
+const IMPORTER_QUEUE: (u32, u16) = (IMPORTER, 0);
+
+/// A fixture whose serving session lent owner 1 (a committed shared block at position 0 and a
+/// private block at position 1) and swapped it to host memory as a whole, beside the session of
+/// another epoch, [`IMPORTER`], with a KV arena of its own on the same device and owner 5
+/// attached to import the lend. Returns the fixture and the host region's free units before the
+/// swap.
+fn swapped_lend_and_importer() -> (Fixture, u32) {
+    let mut fixture = Fixture::with_host_units(4);
+    let host = fixture.free(HOST);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    assert_eq!(
+        fixture.free(HOST),
+        host - 2,
+        "both blocks lie in host memory"
+    );
+
+    fixture.pool.grant(8, 0, 1 << 20);
+    let other = fixture.pool.open_region(
+        "units of the importing epoch",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        (0, 5, 5),
+    );
+    let regions = vec![vec![other], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        IMPORTER,
+        2,
+        false,
+        classes(),
+        vec![(GroupId(0), group(0, 2, regions, PART))],
+    );
+    fixture.arena(IMPORTER_QUEUE, other, 4);
+    let attach = fixture.submit(
+        IMPORTER_QUEUE,
+        Request::Attach {
+            owner: OwnerId(5),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    (fixture, host)
+}
+
+/// The importer's request to import owner 1's lend of the serving session into its owner 5.
+fn import_of_lend() -> Request {
+    Request::Import {
+        owner: OwnerId(5),
+        tables: vec![(KV, 0, 2)],
+        lender: lender(SERVING, 1),
+        follow: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    }
+}
+
+/// A lend that lies in host memory as a whole is transferred to the session that imports it: the
+/// lender is told its lend ended, as by a return, and its session closes while the importer still
+/// waits to import; the import then reads the transferred host blocks by the lender's name, and
+/// the importer's return of the lend releases them.
+#[test]
+fn a_lend_in_host_memory_moves_to_its_importer_and_its_lender_closes() {
+    let (mut fixture, host) = swapped_lend_and_importer();
+    fixture.drain_completions();
+
+    assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+    fixture.checked();
+    assert!(
+        fixture.drain_completions().contains(&(
+            QUEUE,
+            RequestId(0),
+            Completion::Returned { owner: OwnerId(1) }
+        )),
+        "the lender is told its lend ended"
+    );
+    assert!(
+        !fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER),
+        "a lend is transferred once"
+    );
+
+    // The lender's epoch ends: its session closes, and the host blocks stay held for the import.
+    fixture.pool.end(SERVING);
+    fixture.checked();
+    assert_eq!(
+        fixture.free(HOST),
+        host - 2,
+        "the transferred blocks stay held"
+    );
+
+    let id = fixture.submit(IMPORTER_QUEUE, import_of_lend());
+    assert_eq!(drain_started(&mut fixture.pool), [(IMPORTER_QUEUE, id)]);
+    let work = fixture.pool.import_work((IMPORTER_QUEUE, id)).unwrap();
+    let host_name = fixture.pool.region_name(HOST).to_owned();
+    assert_eq!(work.pages.len(), 2);
+    assert!(
+        work.pages
+            .iter()
+            .all(|(.., read)| !read.is_empty() && read.iter().all(|(name, ..)| *name == host_name)),
+        "the import reads the host blocks"
+    );
+
+    // The import ends and the importer returns the lend by the lender's name.
+    fixture.pool.ended((IMPORTER_QUEUE, id), true);
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Imported { .. })
+    ));
+    assert!(fixture.pool.return_lend(SERVING, OwnerId(1)));
+    fixture.checked();
+    assert_eq!(
+        fixture.free(HOST),
+        host,
+        "the transferred blocks are released"
+    );
+    assert!(!fixture.pool.return_lend(SERVING, OwnerId(1)));
+}
+
+/// The transferred blocks are the importing session's: they are released when it closes before
+/// it imported them.
+#[test]
+fn a_transferred_lend_ends_with_its_importing_session() {
+    let (mut fixture, host) = swapped_lend_and_importer();
+    assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+    fixture.pool.end(SERVING);
+    fixture.checked();
+    assert_eq!(fixture.free(HOST), host - 2);
+
+    fixture.pool.end_transfers_to(IMPORTER);
+    fixture.pool.end(IMPORTER);
+    fixture.checked();
+    assert_eq!(
+        fixture.free(HOST),
+        host,
+        "the transferred blocks are released"
+    );
+}
+
+/// Only a lend that lies in host memory as a whole, that nothing reads, is transferred, and only
+/// to another open session; a refused transfer leaves the lend standing for its lender.
+#[test]
+fn a_lend_is_transferred_only_from_host_memory_to_another_open_session() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    assert!(
+        !fixture.pool.transfer_lend(SERVING, OwnerId(1), 9),
+        "no session 9 is open"
+    );
+    assert!(
+        !fixture.pool.transfer_lend(SERVING, OwnerId(1), SERVING),
+        "a lend is not transferred to its own lender"
+    );
+    fixture.pool.open(
+        IMPORTER,
+        2,
+        false,
+        classes(),
+        vec![(
+            GroupId(0),
+            group(
+                0,
+                2,
+                vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]],
+                PART,
+            ),
+        )],
+    );
+    assert!(
+        !fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER),
+        "a lend whose blocks lie on a device is not transferred"
+    );
+    fixture.checked();
+    assert!(
+        fixture.pool.give_back(SERVING, OwnerId(1)),
+        "the lend still stands"
+    );
+}

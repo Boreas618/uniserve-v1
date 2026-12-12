@@ -50,6 +50,11 @@ pub(crate) struct Handoffs {
     /// Active cross-host streaming follows served by this pool, keyed by `(peer, client, owner)`.
     /// Holds zero [`BlockId`]s: all borrowed source blocks live in [`Self::borrows`].
     pub(crate) peer_follows: DenseMap<(u64, ClientId, OwnerId), lends::PeerFollow>,
+    /// The lends transferred to their importing session, each under the lender's name, which
+    /// names one transfer at most. Holds zero [`BlockId`]s: each transfer's blocks live in
+    /// [`Self::borrows`] under `(TRANSFERRED | to, lender)` ([`lends::Transfer`]); a list, since
+    /// a transfer lives from a swapped lend's transfer to its import's end and few stand at once.
+    pub(crate) transfers: Vec<((ClientId, OwnerId), lends::Transfer)>,
     /// The trace id of each import's request.
     pub(crate) traces: DenseMap<(QueueId, RequestId), u64>,
 }
@@ -86,6 +91,7 @@ impl Handoffs {
             res.borrows.vals_spec() =~= Seq::empty(),
             res.follows.dom_spec() =~= Set::empty(),
             res.peer_follows.dom_spec() =~= Set::empty(),
+            res.transfers@.len() == 0,
             res.traces.dom_spec() =~= Set::empty(),
     {
         let res = Self {
@@ -97,6 +103,7 @@ impl Handoffs {
             borrows: DenseMap::new(),
             follows: DenseMap::new(),
             peer_follows: DenseMap::new(),
+            transfers: Vec::new(),
             traces: DenseMap::new(),
         };
         proof {
@@ -1760,6 +1767,88 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
     {
         self.handoffs.peer_follows.remove(&key)
+    }
+
+    /// The index in `handoffs.transfers` of the transfer of the lend of `lender`, if one stands.
+    pub(crate) fn transfer_index(&self, lender: (ClientId, OwnerId)) -> (res: Option<usize>)
+        ensures
+            match res {
+                Some(i) => i < self.handoffs.transfers@.len(),
+                None => true,
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.handoffs.transfers.len()
+            invariant
+                0 <= i <= self.handoffs.transfers@.len(),
+            decreases self.handoffs.transfers@.len() - i,
+        {
+            let key = self.handoffs.transfers[i].0;
+            if key.0 == lender.0 && key.1.0 == lender.1.0 {
+                return Some(i);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Records that the lend of `lender` is transferred to the importing session `transfer.to`
+    /// ([`lends::Transfer`]); the record holds no block. The caller records no second transfer
+    /// under the same name ([`Self::transfer_index`]).
+    pub(crate) fn transfers_insert(&mut self, lender: (ClientId, OwnerId), transfer: lends::Transfer)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).paging.placing == old(self).paging.placing,
+    {
+        self.handoffs.transfers.push((lender, transfer));
+    }
+
+    /// Removes the record of the transfer at `index` of `handoffs.transfers`.
+    pub(crate) fn transfers_remove(&mut self, index: usize) -> (res: lends::Transfer)
+        requires
+            old(self).inv(),
+            index < old(self).handoffs.transfers@.len(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).paging.placing == old(self).paging.placing,
+    {
+        self.handoffs.transfers.remove(index).1
     }
 
 
