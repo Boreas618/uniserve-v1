@@ -20,8 +20,8 @@ Options:
 - ``--time-scale``: the factor every wait of an end-to-end case is stretched
   by, for a run whose processes run under a tool.
 - ``--compile-cache``: a directory of compile roots the run's sessions share
-  (:func:`hlse_testing.deployments.compile_roots`): each session publishes
-  into a root of its own there and reads the others' read-only.
+  (:func:`hlse_testing.deployments.compile_roots`): the sessions of a host
+  publish into one root there and read every other root read-only.
 - ``--peer-devices``: the GPUs of the second host its daemon runs on, as
   device indices; every GPU of that host by default.
 - ``--peer-host``: the second host of a two-host case, an ssh destination
@@ -90,9 +90,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         metavar="DIR",
         help="a directory on this host's own storage whose compile roots the "
-        "run's sessions share: each publishes the kernels its deployments "
-        "compile into a root of its own there and reads every other root "
-        "there read-only; each deployment's own when unset",
+        "run's sessions share: the sessions of this host publish the kernels "
+        "their deployments compile into one root there and read every other "
+        "root there read-only; each deployment's own when unset",
     )
     e2e.addoption(
         "--peer-host",
