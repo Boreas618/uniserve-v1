@@ -156,16 +156,18 @@ pub(super) struct Coords<'a> {
 
 /// Whether an FP8 E4M3 cache uses unit scale (1.0) so `kv_write` populates it in a single PDL
 /// pass and trtllm-gen's `(BF16 Q, E4M3 KV, BF16 O)` generation kernels can read it directly.
+/// `capability` is the device's compute capability major, `None` on a host that serves no GPU
+/// ([`crate::triton::capability_major`]), where trtllm-gen's kernels never run.
 pub(super) fn trtllm_unit_fp8(
     tactic: AttentionTactic,
-    capability: u32,
+    capability: Option<u32>,
     dtype: DType,
     cache: DType,
     head_dim: usize,
     page: usize,
 ) -> bool {
     tactic == AttentionTactic::Trtllm
-        && capability == TRTLLM_CAPABILITY
+        && capability == Some(TRTLLM_CAPABILITY)
         && dtype == DType::Bf16
         && cache == DType::Fp8
         && TRTLLM_HEADS.contains(&head_dim)
@@ -176,9 +178,10 @@ pub(super) fn trtllm_unit_fp8(
 /// into an `out` output on a GPU of compute capability major `capability`, at `head_dim`, `page`
 /// and `phase`: matching 16-bit types in either phase, a unit-scale E4M3 cache with unit-scale
 /// E4M3 queries and BF16 output in either phase (`QkvE4m3OBfloat16`), or a unit-scale E4M3 cache
-/// with BF16 queries and output on decode (`SeparateKv` generation kernels).
+/// with BF16 queries and output on decode (`SeparateKv` generation kernels). A host that serves no
+/// GPU (`capability` is `None`) holds none of them.
 pub(super) fn trtllm_matches(
-    capability: u32,
+    capability: Option<u32>,
     (query, cache, out): (DType, DType, DType),
     head_dim: usize,
     page: usize,
@@ -190,7 +193,7 @@ pub(super) fn trtllm_matches(
             && query == DType::Bf16
             && cache == DType::Fp8
             && out == DType::Bf16);
-    capability == TRTLLM_CAPABILITY
+    capability == Some(TRTLLM_CAPABILITY)
         && types_ok
         && TRTLLM_HEADS.contains(&head_dim)
         && TRTLLM_PAGES.contains(&page)
@@ -200,7 +203,7 @@ pub(super) fn trtllm_matches(
 /// and its library holds a kernel for them.
 pub(super) fn trtllm_serves(
     tactic: AttentionTactic,
-    capability: u32,
+    capability: Option<u32>,
     types: (DType, DType, DType),
     extents: &Extents,
 ) -> bool {
