@@ -35,6 +35,9 @@
 //!    queue pairs' descriptors. Only the main loop's clients wait for this encoding; the pools'
 //!    thread stops just for the time from its stop to the successor's take-over of the pools.
 //! 4. **Take-over.** The successor checks the versions again, replays each pool's last records,
+//!    holds each replayed pool to the questions and moves the predecessor's pool waits for its
+//!    allocators and workers to answer, as the boundary states them (a question one process
+//!    holds open and the other does not know would never be answered),
 //!    opens the queue pairs (after the predecessor's last ring operation) and serves them,
 //!    rebuilds the main loop, and states it serves ([`HandoverReply::Serving`]); the predecessor lets go
 //!    of everything without another write. A successor that cannot take the boundary over

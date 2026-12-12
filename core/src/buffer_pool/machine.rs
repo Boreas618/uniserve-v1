@@ -101,14 +101,22 @@ pub enum Input {
     /// Release all host copies held by `holder`.
     ReleaseHolds(u64),
     /// Grant `region` the run of consecutive segments `segments`, each with its units, the
-    /// first from unit `first`: all of them, or none.
+    /// first from unit `first`: all of them, or none. `by_epoch` is the epoch the grant is made
+    /// on behalf of, whose open sessions' mapped caps rise; `None` raises every open session's
+    /// ([`BufferPool::grant_segments`]).
     GrantSegments {
         region: u8,
         first: u32,
         segments: Vec<(Segment, u32)>,
+        by_epoch: Option<u64>,
     },
-    /// Withdraw `segment` from `region`.
-    WithdrawSegment { region: u8, segment: Segment },
+    /// Withdraw `segment` from `region` on behalf of epoch `by_epoch`, or of no epoch
+    /// ([`BufferPool::withdraw_segment`]).
+    WithdrawSegment {
+        region: u8,
+        segment: Segment,
+        by_epoch: Option<u64>,
+    },
     /// Borrow lent blocks of `(client, owner)` for peer connection `peer`.
     Borrow {
         peer: u64,
@@ -720,13 +728,18 @@ impl Machine for BufferPool {
                 region,
                 first,
                 segments,
+                by_epoch,
             } => {
-                let result = self.grant_segments(region, first, segments.as_slice());
+                let result = self.grant_segments(region, first, segments.as_slice(), by_epoch);
                 self.respond(Output::Segment(result));
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::WithdrawSegment { region, segment } => {
-                let result = self.withdraw_segment(region, segment);
+            Input::WithdrawSegment {
+                region,
+                segment,
+                by_epoch,
+            } => {
+                let result = self.withdraw_segment(region, segment, by_epoch);
                 self.respond(Output::Segment(result));
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
