@@ -84,10 +84,12 @@ LEMMA ServingStep ==
       BY <2>2, Step11
     <2> QED
       BY <1>10, <2>1, <2>2
-  <1>12. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
+  <1>12. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} :
+                   Import(o, ps, l) \/ Follow(o, ps, l)
               \/ \E o \in Owners : Borrow(o)
               \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
-    <2>1. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
+    <2>1. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} :
+                    Import(o, ps, l) \/ Follow(o, ps, l)
                \/ \E o \in Owners : Borrow(o)
                \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t)
       BY <2>1, Step8
