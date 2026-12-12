@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::Background;
@@ -37,6 +38,10 @@ struct Slab {
     pointer: NonNull<u8>,
     device_address: u64,
     capacity: usize,
+    /// Advisory device affinity (`DeviceId::0`, or `-1` when unassigned) used by
+    /// [`PinnedBuffer::carve`] to steer each device's carves into its own slab before spilling
+    /// into sibling slabs of the same NUMA domain.
+    preferred_device: AtomicI32,
     /// Sorted, non-overlapping, non-adjacent free runs `(offset, length)`.
     free: Mutex<Vec<(usize, usize)>>,
     /// Owned host vector used exclusively by pure-CPU unit tests without a CUDA driver.
@@ -52,9 +57,16 @@ unsafe impl Send for Slab {}
 unsafe impl Sync for Slab {}
 
 impl Slab {
+    /// Carves `aligned_bytes` from the smallest fitting free run (best-fit) so small carves do
+    /// not fragment larger contiguous runs.
     fn try_alloc(&self, aligned_bytes: usize) -> Option<usize> {
         let mut free = lock(&self.free);
-        let idx = free.iter().position(|&(_, len)| len >= aligned_bytes)?;
+        let idx = free
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, len))| len >= aligned_bytes)
+            .min_by_key(|&(_, &(_, len))| len)?
+            .0;
         let (offset, len) = free[idx];
         if len == aligned_bytes {
             free.remove(idx);
@@ -62,6 +74,20 @@ impl Slab {
             free[idx] = (offset + aligned_bytes, len - aligned_bytes);
         }
         Some(offset)
+    }
+
+    /// Returns the length of the smallest free run in this slab that fits `aligned_bytes`, if any.
+    fn best_fit_len(&self, aligned_bytes: usize) -> Option<usize> {
+        lock(&self.free)
+            .iter()
+            .filter(|&&(_, len)| len >= aligned_bytes)
+            .map(|&(_, len)| len)
+            .min()
+    }
+
+    /// Snapshots all currently free run lengths in this slab.
+    fn free_run_lengths(&self) -> Vec<usize> {
+        lock(&self.free).iter().map(|&(_, len)| len).collect()
     }
 
     fn release(&self, offset: usize, aligned_bytes: usize) {
@@ -213,6 +239,7 @@ fn allocate_cuda_slab(
         pointer,
         device_address,
         capacity: bytes,
+        preferred_device: AtomicI32::new(device.0),
         free: Mutex::new(vec![(0, bytes)]),
         #[cfg(test)]
         _mock_storage: None,
@@ -220,10 +247,16 @@ fn allocate_cuda_slab(
 }
 
 struct DomainPool {
-    slabs: Vec<Arc<Slab>>,
-    /// The bytes the live [`PinnedReservation`]s of each device of this NUMA domain hold: the
-    /// domain's slabs hold at least their sum over every device.
-    reserved_by_device: BTreeMap<DeviceId, usize>,
+    /// Backing slabs for [`PinnedBuffer::new`] (background allocations), isolated from
+    /// `reserved_slabs` so background allocations never steal from live [`PinnedReservation`]s
+    /// or distort reservation sizing.
+    general_slabs: Vec<Arc<Slab>>,
+    /// Backing slabs for [`reserve_pinned`] and [`PinnedBuffer::carve`].
+    reserved_slabs: Vec<Arc<Slab>>,
+    /// Active [`PinnedReservation`]s in this NUMA domain, keyed by monotonic reservation id:
+    /// `(device, aligned_bytes)`.
+    reservations: BTreeMap<u64, (DeviceId, usize)>,
+    next_reservation_id: u64,
     /// Serializes `reserve_pinned` slab allocation within this NUMA domain without holding the
     /// global `DOMAINS` mutex across `cuMemHostAlloc`.
     warm_lock: Arc<Mutex<()>>,
@@ -232,8 +265,10 @@ struct DomainPool {
 impl Default for DomainPool {
     fn default() -> Self {
         Self {
-            slabs: Vec::new(),
-            reserved_by_device: BTreeMap::new(),
+            general_slabs: Vec::new(),
+            reserved_slabs: Vec::new(),
+            reservations: BTreeMap::new(),
+            next_reservation_id: 0,
             warm_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -248,19 +283,93 @@ pub(crate) fn clear_domains() {
     drop(drained);
 }
 
+/// Plans how all `active` reservations (each `(device, aligned_bytes, is_new)`) fit into the
+/// current free runs of `slabs`.
+///
+/// Returns `(unplaced_bytes_sum, new_reservation_slab_index)`.
+///
+/// Every live [`PinnedBuffer`] (including long-lived buffers retained across batches such as
+/// readback turns) is already absent from `slab.free`, so simulating best-fit decreasing over
+/// `slab.free` guarantees both that already-carved bytes are accounted for and that each active
+/// reservation has a single contiguous free span in some slab.
+fn plan_reservation_packing(
+    slabs: &[Arc<Slab>],
+    mut active: Vec<(DeviceId, usize, bool)>,
+) -> (usize, Option<usize>) {
+    let mut slab_runs: Vec<(i32, Vec<usize>, Vec<DeviceId>)> = slabs
+        .iter()
+        .map(|slab| {
+            (
+                slab.preferred_device.load(Ordering::Relaxed),
+                slab.free_run_lengths(),
+                Vec::new(),
+            )
+        })
+        .collect();
+
+    // Place largest reservations first (Best-Fit Decreasing).
+    active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut unplaced_sum = 0usize;
+    let mut new_slab_idx = None;
+
+    for (res_dev, res_bytes, is_new) in active {
+        // First look for the tightest fitting free run on a slab already preferring `res_dev`.
+        let mut best: Option<(usize, usize, usize)> = None; // (slab_idx, run_idx, run_len)
+        for (slab_idx, (pref, runs, _)) in slab_runs.iter().enumerate() {
+            if *pref != res_dev.0 {
+                continue;
+            }
+            for (run_idx, &len) in runs.iter().enumerate() {
+                if len >= res_bytes && best.is_none_or(|(_, _, best_len)| len < best_len) {
+                    best = Some((slab_idx, run_idx, len));
+                }
+            }
+        }
+        // Fallback: tightest fitting free run across all slabs in the NUMA domain.
+        if best.is_none() {
+            for (slab_idx, (_, runs, _)) in slab_runs.iter().enumerate() {
+                for (run_idx, &len) in runs.iter().enumerate() {
+                    if len >= res_bytes && best.is_none_or(|(_, _, best_len)| len < best_len) {
+                        best = Some((slab_idx, run_idx, len));
+                    }
+                }
+            }
+        }
+
+        if let Some((slab_idx, run_idx, _)) = best {
+            slab_runs[slab_idx].1[run_idx] -= res_bytes;
+            slab_runs[slab_idx].2.push(res_dev);
+            if is_new {
+                new_slab_idx = Some(slab_idx);
+            }
+        } else {
+            unplaced_sum = unplaced_sum.saturating_add(res_bytes);
+        }
+    }
+
+    // Re-tag an idle/sibling slab to the new reservation's device only when no other device was
+    // placed into that same slab, keeping concurrent devices separated into disjoint slabs.
+    let retag = new_slab_idx.filter(|&idx| {
+        let owners = &slab_runs[idx].2;
+        owners.iter().all(|&d| d == owners[0])
+    });
+    (unplaced_sum, retag)
+}
+
 /// Adds a reservation of `bytes` (rounded up to the slab alignment) for `device` to its NUMA
-/// domain `key` in `domains`, growing the domain's slabs through `allocate` when the sum of every
-/// device's reservations exceeds what they hold. Returns the aligned bytes the reservation holds,
-/// which [`release_in`] gives back.
+/// domain `key` in `domains`, growing `reserved_slabs` through `allocate` whenever the actual free
+/// runs in existing reserved slabs cannot contiguously hold all live reservations plus this one.
+/// Returns `(reservation_id, aligned_bytes)`, which [`release_in`] gives back.
 fn reserve_in(
     domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
     device: DeviceId,
     key: DomainKey,
     bytes: usize,
     allocate: impl FnOnce(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
-) -> Result<usize> {
+) -> Result<(u64, usize)> {
     if bytes == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let aligned = bytes
         .checked_next_multiple_of(SLAB_ALIGNMENT)
@@ -268,56 +377,60 @@ fn reserve_in(
     let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
     let _warm_guard = lock(&warm_lock);
 
-    let deficit = {
+    let (slabs, active) = {
         let guard = lock(domains);
-        let pool = guard.get(&key);
-        let current_total: usize = pool.map_or(0, |p| p.slabs.iter().map(|s| s.capacity).sum());
-        let reserved_total: usize = pool.map_or(0, |p| {
-            p.reserved_by_device
-                .values()
-                .fold(0usize, |sum, &reserved| sum.saturating_add(reserved))
-        });
-        reserved_total
-            .saturating_add(aligned)
-            .saturating_sub(current_total)
+        let Some(pool) = guard.get(&key) else {
+            unreachable!("domain pool entry was initialized when acquiring warm_lock");
+        };
+        let slabs = pool.reserved_slabs.clone();
+        let mut active: Vec<(DeviceId, usize, bool)> = pool
+            .reservations
+            .values()
+            .map(|&(dev, size)| (dev, size, false))
+            .collect();
+        active.push((device, aligned, true));
+        (slabs, active)
     };
 
-    let new_slab = if deficit > 0 {
-        let slab_bytes = deficit.max(MIN_BACKING_SLAB_BYTES);
-        Some(allocate(device, key, slab_bytes)?)
+    let (unplaced_sum, retag_slab) = plan_reservation_packing(&slabs, active);
+
+    let new_slab = if unplaced_sum > 0 {
+        let slab_bytes = unplaced_sum
+            .max(MIN_BACKING_SLAB_BYTES)
+            .checked_next_multiple_of(SLAB_ALIGNMENT)
+            .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
+        let slab = allocate(device, key, slab_bytes)?;
+        slab.preferred_device.store(device.0, Ordering::Relaxed);
+        Some(slab)
     } else {
+        if let Some(idx) = retag_slab {
+            slabs[idx]
+                .preferred_device
+                .store(device.0, Ordering::Relaxed);
+        }
         None
     };
 
     let mut guard = lock(domains);
     let pool = guard.entry(key).or_default();
     if let Some(slab) = new_slab {
-        pool.slabs.push(slab);
+        pool.reserved_slabs.push(slab);
     }
-    let held = pool.reserved_by_device.entry(device).or_default();
-    *held = held.saturating_add(aligned);
-    Ok(aligned)
+    pool.next_reservation_id = pool.next_reservation_id.wrapping_add(1).max(1);
+    let id = pool.next_reservation_id;
+    pool.reservations.insert(id, (device, aligned));
+    Ok((id, aligned))
 }
 
-/// Gives back `aligned` bytes of `device`'s reservations in its NUMA domain `key`; the slabs stay,
-/// for the next reservation, and no driver call is made.
-fn release_in(
-    domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
-    device: DeviceId,
-    key: DomainKey,
-    aligned: usize,
-) {
-    if aligned == 0 {
+/// Gives back reservation `id` in its NUMA domain `key`; the slabs stay, for the next reservation,
+/// and no driver call is made.
+fn release_in(domains: &Mutex<BTreeMap<DomainKey, DomainPool>>, key: DomainKey, id: u64) {
+    if id == 0 {
         return;
     }
     let mut guard = lock(domains);
-    if let Some(pool) = guard.get_mut(&key)
-        && let Some(held) = pool.reserved_by_device.get_mut(&device)
-    {
-        *held = held.saturating_sub(aligned);
-        if *held == 0 {
-            pool.reserved_by_device.remove(&device);
-        }
+    if let Some(pool) = guard.get_mut(&key) {
+        pool.reservations.remove(&id);
     }
 }
 
@@ -327,7 +440,7 @@ fn release_in(
 /// to the pool without a driver call.
 #[derive(Debug)]
 pub struct PinnedReservation {
-    device: DeviceId,
+    id: u64,
     key: DomainKey,
     aligned: usize,
 }
@@ -341,7 +454,7 @@ impl PinnedReservation {
 
 impl Drop for PinnedReservation {
     fn drop(&mut self) {
-        release_in(&DOMAINS, self.device, self.key, self.aligned);
+        release_in(&DOMAINS, self.key, self.id);
     }
 }
 
@@ -361,14 +474,10 @@ pub fn reserve_pinned(
     bytes: usize,
 ) -> Result<PinnedReservation> {
     let key = domain_key(device);
-    let aligned = reserve_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
+    let (id, aligned) = reserve_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
         allocate_cuda_slab(background, device, key, bytes)
     })?;
-    Ok(PinnedReservation {
-        device,
-        key,
-        aligned,
-    })
+    Ok(PinnedReservation { id, key, aligned })
 }
 
 /// Device-mapped page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across
@@ -409,11 +518,11 @@ impl PinnedBuffer {
         }
     }
 
-    /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local slab
-    /// pool, allocating another slab (`cuMemHostAlloc`) when the pool has no room.
+    /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local
+    /// general slab pool, allocating another slab (`cuMemHostAlloc`) when the pool has no room.
     pub fn new(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
         let (aligned, key) = Self::request(device, bytes)?;
-        let (carved, total_bytes) = Self::carve_from_pool(key, aligned, bytes);
+        let (carved, total_bytes) = Self::carve_from_general(&DOMAINS, key, aligned, bytes);
         if let Some(carved) = carved {
             return Ok(carved);
         }
@@ -432,7 +541,7 @@ impl PinnedBuffer {
         lock(&DOMAINS)
             .entry(key)
             .or_default()
-            .slabs
+            .general_slabs
             .push(Arc::clone(&slab));
         Ok(Self::from_slab(slab, offset, aligned, bytes))
     }
@@ -447,7 +556,7 @@ impl PinnedBuffer {
     /// reserved less than it carves.
     pub fn carve(device: DeviceId, bytes: usize) -> Result<Self> {
         let (aligned, key) = Self::request(device, bytes)?;
-        match Self::carve_from_pool(key, aligned, bytes) {
+        match Self::carve_from_reserved(&DOMAINS, device, key, aligned, bytes) {
             (Some(carved), _) => Ok(carved),
             (None, reserved) => Err(Error::PinnedReserve {
                 device,
@@ -468,28 +577,94 @@ impl PinnedBuffer {
         Ok((aligned, domain_key(device)))
     }
 
-    /// A span of `aligned` bytes carved from a slab `key` holds, and the bytes its slabs hold.
-    fn carve_from_pool(key: DomainKey, aligned: usize, bytes: usize) -> (Option<Self>, usize) {
-        // Snapshot slabs without holding `DOMAINS` across free-list checks.
+    /// Carves `aligned` bytes from `slabs` using best-fit, preferring slabs whose
+    /// `preferred_device` matches `preferred` (if `Some`) before falling back to all other slabs.
+    fn carve_from_slabs(
+        slabs: &[Arc<Slab>],
+        preferred: Option<DeviceId>,
+        aligned: usize,
+        bytes: usize,
+    ) -> Option<Self> {
+        let try_subset = |match_preferred: bool| -> Option<Self> {
+            // Order candidate slabs by smallest fitting free run so small carves pack into small
+            // gaps instead of fragmenting large contiguous slabs.
+            let mut candidates: Vec<(usize, usize)> = slabs
+                .iter()
+                .enumerate()
+                .filter(|(_, slab)| {
+                    let is_pref = preferred
+                        .is_some_and(|dev| slab.preferred_device.load(Ordering::Relaxed) == dev.0);
+                    is_pref == match_preferred
+                })
+                .filter_map(|(idx, slab)| slab.best_fit_len(aligned).map(|len| (idx, len)))
+                .collect();
+            candidates.sort_unstable_by_key(|&(_, len)| len);
+            for (idx, _) in candidates {
+                if let Some(offset) = slabs[idx].try_alloc(aligned) {
+                    return Some(Self::from_slab(
+                        Arc::clone(&slabs[idx]),
+                        offset,
+                        aligned,
+                        bytes,
+                    ));
+                }
+            }
+            None
+        };
+
+        if preferred.is_some()
+            && let Some(carved) = try_subset(true)
+        {
+            return Some(carved);
+        }
+        try_subset(false)
+    }
+
+    /// A span of `aligned` bytes carved from `key`'s general slabs, and their total bytes.
+    fn carve_from_general(
+        domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+        key: DomainKey,
+        aligned: usize,
+        bytes: usize,
+    ) -> (Option<Self>, usize) {
         let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
-            let domains = lock(&DOMAINS);
-            match domains.get(&key) {
+            let guard = lock(domains);
+            match guard.get(&key) {
                 Some(pool) => (
-                    pool.slabs.clone(),
-                    pool.slabs.iter().map(|s| s.capacity).sum(),
+                    pool.general_slabs.clone(),
+                    pool.general_slabs.iter().map(|s| s.capacity).sum(),
                 ),
                 None => (Vec::new(), 0),
             }
         };
-        for slab in existing {
-            if let Some(offset) = slab.try_alloc(aligned) {
-                return (
-                    Some(Self::from_slab(slab, offset, aligned, bytes)),
-                    total_bytes,
-                );
+        (
+            Self::carve_from_slabs(&existing, None, aligned, bytes),
+            total_bytes,
+        )
+    }
+
+    /// A span of `aligned` bytes carved from `key`'s reserved slabs, and their total bytes.
+    fn carve_from_reserved(
+        domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+        device: DeviceId,
+        key: DomainKey,
+        aligned: usize,
+        bytes: usize,
+    ) -> (Option<Self>, usize) {
+        let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
+            let guard = lock(domains);
+            match guard.get(&key) {
+                Some(pool) => (
+                    pool.reserved_slabs.clone(),
+                    pool.reserved_slabs.iter().map(|s| s.capacity).sum(),
+                ),
+                None => (Vec::new(), 0),
             }
-        }
-        (None, total_bytes)
+        };
+        (
+            Self::carve_from_slabs(&existing, Some(device), aligned, bytes),
+            total_bytes,
+        )
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
@@ -557,6 +732,7 @@ mod tests {
             pointer,
             device_address: 0x1_0000_0000,
             capacity: bytes,
+            preferred_device: AtomicI32::new(-1),
             free: Mutex::new(vec![(0, bytes)]),
             _mock_storage: Some(storage),
         })
@@ -621,9 +797,9 @@ mod tests {
         let alloc_calls = AtomicUsize::new(0);
         let barrier = Barrier::new(4);
         let capacity = |domains: &Mutex<BTreeMap<DomainKey, DomainPool>>| -> usize {
-            lock(domains)
-                .get(&key)
-                .map_or(0, |pool| pool.slabs.iter().map(|s| s.capacity).sum())
+            lock(domains).get(&key).map_or(0, |pool| {
+                pool.reserved_slabs.iter().map(|s| s.capacity).sum()
+            })
         };
 
         // 4 distinct GPUs on the same NUMA domain reserving `MIN_BACKING_SLAB_BYTES / 2` each at
@@ -646,7 +822,7 @@ mod tests {
         assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
 
         // A second holder on a device that holds a reservation adds to it rather than sharing it.
-        let second = reserve_in(&domains, DeviceId(0), key, per_rank, |_, _, bytes| {
+        let (second_id, _) = reserve_in(&domains, DeviceId(0), key, per_rank, |_, _, bytes| {
             alloc_calls.fetch_add(1, Ordering::SeqCst);
             Ok(mock_slab(bytes))
         })
@@ -655,11 +831,82 @@ mod tests {
         assert!(capacity(&domains) >= 5 * per_rank);
 
         // Released bytes stay in the pool: reserving them again calls no allocator.
-        release_in(&domains, DeviceId(0), key, second);
+        release_in(&domains, key, second_id);
         reserve_in(&domains, DeviceId(1), key, per_rank, |_, _, _| {
             unreachable!("the released reservation's bytes are in the pool")
         })
         .unwrap();
         assert_eq!(alloc_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn reserved_carves_are_isolated_from_general_slabs_and_retained_buffers() {
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let small = 112_384;
+        let large = 4 * MIN_BACKING_SLAB_BYTES;
+        let step_total = small + large;
+
+        // Pre-populate general slabs (simulating startup `PinnedBuffer::new` allocations).
+        // `reserve_in` must not count general slabs toward reserved capacity or split the new
+        // reservation into a slab smaller than `large`.
+        lock(&domains)
+            .entry(key)
+            .or_default()
+            .general_slabs
+            .push(mock_slab(MIN_BACKING_SLAB_BYTES));
+
+        let (r0, _) = reserve_in(&domains, DeviceId(0), key, step_total, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        })
+        .unwrap();
+
+        // Carve a long-lived buffer (e.g. a cached readback turn) and release the batch's
+        // reservation while keeping the carved buffer alive.
+        let retained_dev0 =
+            PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, large, large)
+                .0
+                .expect("first large carve must succeed despite pre-existing general slab");
+        release_in(&domains, key, r0);
+
+        // A sibling device on the same NUMA domain reserves `step_total`: even though total
+        // reserved slab capacity is `>= step_total`, `retained_dev0` still occupies the first
+        // slab, so `reserve_in` must allocate a fresh contiguous slab.
+        let (r1, _) = reserve_in(&domains, DeviceId(1), key, step_total, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        })
+        .unwrap();
+        let retained_dev1 =
+            PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, large, large)
+                .0
+                .expect("sibling large carve must succeed while dev0 retains its buffer");
+        release_in(&domains, key, r1);
+
+        // Two concurrent devices on the same NUMA domain both carving `small` first and `large`
+        // second must not fragment each other's contiguous slabs.
+        let (c0, _) = reserve_in(&domains, DeviceId(0), key, step_total, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        })
+        .unwrap();
+        let (c1, _) = reserve_in(&domains, DeviceId(1), key, step_total, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        })
+        .unwrap();
+        let s0 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, small, small)
+            .0
+            .expect("dev0 small carve");
+        let s1 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, small, small)
+            .0
+            .expect("dev1 small carve");
+        let l0 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, large, large)
+            .0
+            .expect("dev0 large carve after concurrent small carves");
+        let l1 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, large, large)
+            .0
+            .expect("dev1 large carve after concurrent small carves");
+
+        drop((l0, l1, s0, s1, retained_dev0, retained_dev1));
+        release_in(&domains, key, c0);
+        release_in(&domains, key, c1);
     }
 }
