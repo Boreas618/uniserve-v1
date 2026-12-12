@@ -187,6 +187,9 @@ impl WeightBinding {
                     let slot_ctx = slot_ctx.clone();
                     let handle = scope.spawn(move || -> Result<Option<CacheTable>> {
                         let _ctx = slot_ctx.enter();
+                        // Each segment's unmap excludes the process's graph launches while it
+                        // runs: it enters in the slack of the online steps in flight.
+                        let _slack = platform::step_slack::StepSlack::new().enter();
                         let result = platform::reclaim::relaxed(|| work.run(&cache, &*client));
                         // Always drop `work` before locking `cache` so uncommitted RAII rollback
                         // never re-enters `cache`.
@@ -2334,6 +2337,9 @@ impl WeightBinding {
         let Some(runtime) = self.ranks.iter().find_map(|rank| rank.client.runtime()) else {
             return 0;
         };
+        // The slabs' handles go back to the driver for another epoch or process, which no step of
+        // this one waits for: each release enters in the slack of the online steps in flight.
+        let _slack = platform::step_slack::StepSlack::new().enter();
         let released = release_free_slabs_on_runtime(runtime.as_ref(), device_ids, target_bytes);
         if released > 0 {
             let _ = platform::reclaim::flush();

@@ -737,6 +737,11 @@ impl EpochLoop {
         // connected more of NCCL's transports since the start ended.
         state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
+        // The epoch launches the online steps from here on: its threads' driver calls no longer
+        // wait for a predecessor's.
+        if let Some(slack) = crate::process::control::host::EpochContext::current().step_slack {
+            slack.stop();
+        }
         self.announce(true);
         // The admission pause: from the promotion to the moment every scheduler was sent
         // `Resume`, after which each admits at its next step; the opening alone, as every start
