@@ -2213,6 +2213,14 @@ impl Deployment {
         withdrawn
     }
 
+    pub(super) fn cached_blocks(
+        &self,
+        client: ClientId,
+        pages: storage::protocol::TailPages,
+    ) -> Vec<storage::protocol::CachedBlock> {
+        pages.resolve(&self.pool, client)
+    }
+
     /// The authoritative segment table, active-writer peer mapped cap, and open session count of
     /// `region` in this deployment's pool.
     pub(super) fn segments(

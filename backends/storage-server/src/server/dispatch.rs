@@ -619,9 +619,14 @@ impl Server {
                 self.sessions
                     .withdraw(id, (deployment, epoch), region, *segment)
             }
-            Request::Segments { region } => {
+            Request::Segments { region, tail } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
+                }
+                if let Some(pages) = tail {
+                    return self
+                        .sessions
+                        .cached_blocks(id, (deployment, epoch), pages.clone());
                 }
                 self.sessions.segments(id, (deployment, epoch), region)
             }

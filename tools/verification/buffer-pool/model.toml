@@ -73,6 +73,7 @@ hazards = [
   { module = "MC_ImportDedup", hazards = "LeakedImportDedupOnClose", expected = "SessionScopedImportDedup|NoLeakOnClose" },
   { label = "MC_ArenaLeaseCarry StaleCarriedAfterLease", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry", hazards = "StaleCarriedAfterLease", expected = "NoStaleCarryReuse" },
   { label = "MC_CapTailLive DeadlockedDrainedLenderCap", module = "MC_CapTail", config = "MC_CapTailLive", hazards = "DeadlockedDrainedLenderCap", expected = "DrainedLenderUnblocksSuccessor" },
+  { label = "MC_CapTailLive WaitingForLendReturn", module = "MC_CapTail", config = "MC_CapTailLive", hazards = "WaitingForLendReturn", expected = "DrainedLenderUnblocksSuccessor" },
 ]
 
 [suite.parts.validation]

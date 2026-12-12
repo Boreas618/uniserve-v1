@@ -1845,7 +1845,7 @@ fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh(
 /// second same-layout session, and release the memfd immediately when the last session detaches.
 #[test]
 fn attach_host_part_and_detach_releases_switch_host_memory() {
-    let server = Running::with_children(None);
+    let mut server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[1, 2]);
     let mut head1 = engine_head(&server.socket, 1, claim);
     let mut head2 = engine_head(&server.socket, 2, claim);
@@ -1896,7 +1896,7 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
             part_bytes: 4096,
             reserved: 0,
             units: 4,
-            limit: 4,
+            limit: 12,
             segments: Vec::new(),
             memory: String::new(),
         },
@@ -1914,16 +1914,22 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
     let (part_units, _fd) = worker1
         .host_part(switch_name.clone(), 0, 4096, None)
         .unwrap();
-    assert_eq!(part_units, 4);
+    assert_eq!(part_units, 12);
 
-    // Attach same switch region to session 2: gets the exact same region number.
-    let (reg2, units2) = head2.attach_host(attachment).unwrap();
-    assert_eq!((reg2, units2), (reg1, 4));
-    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(4));
+    // The successor must include the first head's reservation when
+    // the second head subsequently requests its own four units.
+    server.hand_over(Some(stand_in_program()));
+    let (reg2, units2) = head2.attach_host(attachment.clone()).unwrap();
+    assert_eq!((reg2, units2), (reg1, 8));
+    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(8));
+    assert_eq!(head1.attach_host(attachment.clone()).unwrap(), (reg1, 8));
 
     // Detaching session 1 keeps the region alive while session 2 still names it.
     assert!(!head1.detach_host(switch_name.clone()).unwrap());
-    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(4));
+    let mut enlarged = attachment;
+    enlarged.region.units = 9;
+    assert_eq!(head2.attach_host(enlarged).unwrap(), (reg1, 9));
+    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(9));
 
     // Detaching session 2 retires the region immediately and frees its host part.
     assert!(head2.detach_host(switch_name.clone()).unwrap());

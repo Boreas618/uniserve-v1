@@ -444,45 +444,104 @@ pub(super) fn partial_release_from(
     }
 }
 
-/// Demotes unheld cached tail blocks past `kept` to host DRAM: uses the pre-registered permanent
-/// host tier when `host_tier = true`, or lazily attaches a temporary canonical switch-time host
-/// region via `Request::AttachHost` + `Message::AttachHost` when `host_tier = false` so unheld
-/// cached blocks are preserved in host memory rather than discarded. Returns `Ok(false)` when the
-/// reclaim has been lifted.
+/// A bound may only cover complete segments whose blocks can be preserved.
+/// If the whole suffix cannot fit, the last segment is the smallest possible
+/// release. Its shortfall is the extra capacity required to make any progress.
 pub(super) fn offload_tail_unheld(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
-    region: u8,
+    candidate: &ReclaimCandidate,
+    plan: (usize, u32),
+    state: Option<&crate::scheduler::TailState>,
+    tally: &mut ReleaseTally,
+) -> Result<Option<(usize, u32)>> {
+    let Some(tail) = state else {
+        return Ok(Some(plan));
+    };
+    let mut missing = save_tail(ctx, inbox, candidate, plan.1, tail)?;
+    if ctx.is_cancelled() {
+        return Ok(None);
+    }
+    if missing == 0 {
+        return Ok(Some(plan));
+    }
+    let last = candidate.table.len() - 1;
+    if plan.0 < last {
+        let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
+        let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
+            .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
+        missing = save_tail(ctx, inbox, candidate, kept, &tail)?;
+        if ctx.is_cancelled() {
+            return Ok(None);
+        }
+        if missing == 0 {
+            return Ok(Some((last, kept)));
+        }
+    }
+    tally.host_shortfall = Some(
+        tally
+            .host_shortfall
+            .map_or(missing, |prior| prior.min(missing)),
+    );
+    Ok(None)
+}
+
+/// Returns the additional host bytes needed without copying any block
+/// when the whole selected tail cannot be saved.
+fn save_tail(
+    ctx: &ReleaseContext<'_>,
+    inbox: &Sender<Message>,
+    candidate: &ReclaimCandidate,
     kept: u32,
     tail: &crate::scheduler::TailState,
-) -> Result<bool> {
-    if ctx.is_cancelled() {
-        return Ok(false);
-    }
-    if tail.reach <= kept || tail.past_unowned == 0 {
-        return Ok(true);
+) -> Result<u64> {
+    let region = candidate.number;
+    if ctx.is_cancelled()
+        || tail.reach <= kept
+        || (tail.past_unowned == 0 && tail.past_running == 0)
+    {
+        return Ok(0);
     }
 
-    if let Err(error) = super::host::ensure_switch_host_attached(ctx, tail) {
-        tracing::warn!(
-            gpu = %platform::DeviceUuid(ctx.gpu),
-            region,
-            kept,
-            %error,
-            "attaching switch-time host region for KV offload failed; continuing reclaim"
-        );
+    // The scheduler owns physical placement while the pool owns cache
+    // identities. Join them here so the scheduler never blocks on RPC.
+    let mut demand = tail.clone();
+    let mut blocks: std::sync::Arc<[storage::protocol::CachedBlock]> = Default::default();
+    if tail.past_unowned != 0 {
+        let pages = ask(std::slice::from_ref(inbox), |reply| {
+            Message::TailPages(region, kept, reply)
+        })?
+        .remove(0);
+        if !pages.offsets.is_empty() {
+            blocks = ctx.head.cached_blocks(&candidate.name, pages)?.into();
+            let required = ask(std::slice::from_ref(inbox), |reply| {
+                Message::TailDemand(std::sync::Arc::clone(&blocks), reply)
+            })?
+            .remove(0);
+            for (class, count) in required.into_iter().enumerate() {
+                if class >= demand.tail_by_class.len() {
+                    demand.tail_by_class.resize(class + 1, 0);
+                }
+                demand.tail_by_class[class] = demand.tail_by_class[class].saturating_add(count);
+            }
+        }
     }
-    if ctx.is_cancelled() {
-        return Ok(false);
+    let missing = super::host::ensure_switch_host_attached(ctx, &demand)?;
+    if missing != 0 || ctx.is_cancelled() || blocks.is_empty() {
+        return Ok(missing);
     }
 
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, kept, reply)
+        Message::DemoteUnheld(region, std::sync::Arc::clone(&blocks), reply)
     })?
     .into_iter()
     .next()
     .unwrap_or_default();
+    anyhow::ensure!(
+        !demoted.failed || ctx.is_cancelled(),
+        "the host could not keep the cached blocks beyond unit {kept} of region {region}"
+    );
     let total_blocks = demoted.blocks;
     let total_bytes = demoted.bytes;
     if total_blocks > 0 {
@@ -504,5 +563,5 @@ pub(super) fn offload_tail_unheld(
             "demoted unheld cached KV blocks for switch reclaim"
         );
     }
-    Ok(!ctx.is_cancelled())
+    Ok(0)
 }

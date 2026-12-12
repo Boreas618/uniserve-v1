@@ -128,8 +128,9 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
 }
 
 /// Computes exact per-class temporary switch-time host attachments for every eligible context
-/// class that currently has unheld tail blocks (`tail_by_class[c] > 0`) and lacks a permanent
-/// `host_tier = true` host region, bounded strictly by `available_host_bytes`.
+/// class that needs to keep blocks on the host (`tail_by_class[c] > 0`) and lacks a permanent
+/// `host_tier = true` host region. A tail is indivisible once bounded.
+/// Report the exact extra bytes needed before attaching any class.
 pub(super) fn build_switch_host_plans(
     config: &EngineConfig,
     cache_layout: Option<&CacheLayout>,
@@ -137,9 +138,9 @@ pub(super) fn build_switch_host_plans(
     (tail_by_class, hosted_by_class, resident_by_class): (&[u32], &[u32], &[u32]),
     attached: &[AttachedSwitchHost],
     available_host_bytes: u64,
-) -> Vec<SwitchHostPlan> {
-    if config.kv_cache.host_tier || !config.kv_cache.prefix_caching || available_host_bytes == 0 {
-        return Vec::new();
+) -> Result<Vec<SwitchHostPlan>, u64> {
+    if config.kv_cache.host_tier || !config.kv_cache.prefix_caching {
+        return Ok(Vec::new());
     }
 
     let mut remaining_host_bytes = available_host_bytes;
@@ -149,6 +150,9 @@ pub(super) fn build_switch_host_plans(
     }
 
     let mut plans = Vec::new();
+    let mut required = 0u64;
+    let budget = remaining_host_bytes;
+    let mut outside_mapping = 0u64;
     for (idx, class_decl) in open.classes.iter().enumerate() {
         let Ok(class) = u8::try_from(idx) else {
             break;
@@ -187,19 +191,33 @@ pub(super) fn build_switch_host_plans(
 
         let delta_units = desired_units.saturating_sub(cur_active);
         let affordable_delta = u32::try_from(remaining_host_bytes / unit_bytes).unwrap_or(u32::MAX);
-        let grant_delta = delta_units.min(affordable_delta);
-        if grant_delta == 0 {
+        let needed = u64::from(delta_units).saturating_mul(unit_bytes);
+        required = required.saturating_add(needed);
+        if existing.is_some() && desired_units > cur_limit {
+            let extra = u64::from(desired_units - cur_limit).saturating_mul(unit_bytes);
+            outside_mapping = outside_mapping.saturating_add(extra);
+        }
+        if required > budget || outside_mapping > 0 {
             continue;
         }
-        let target_units = cur_active.saturating_add(grant_delta);
+        let target_units = desired_units;
         let max_affordable_limit = cur_active.saturating_add(affordable_delta);
-        let target_limit = resident
+        // A shared sparse mapping has one immutable address range for
+        // every replica. A single scheduler's catalogue cannot bound
+        // what the other sessions can store. Size the shared range by
+        // the host budget, and only register the active prefix returned
+        // by the pool. A private mapping can use its own catalogue.
+        let addressable = if config.parallel.data_parallel_size.get() > 1 {
+            max_affordable_limit
+        } else {
+            resident
+        };
+        let target_limit = addressable
             .max(target_units)
             .min(max_affordable_limit)
             .max(cur_limit)
             .max(target_units);
-        remaining_host_bytes =
-            remaining_host_bytes.saturating_sub(u64::from(grant_delta).saturating_mul(unit_bytes));
+        remaining_host_bytes -= needed;
 
         let name = canonical_host_kv_name(class, &class_decl.encoding, &class_decl.pages, tensor);
         plans.push(SwitchHostPlan {
@@ -224,36 +242,30 @@ pub(super) fn build_switch_host_plans(
         });
     }
 
-    plans
+    let missing = required.saturating_sub(budget).max(outside_mapping);
+    if missing > 0 { Err(missing) } else { Ok(plans) }
 }
 
 /// Lazily attaches or grows temporary switch-time host regions when `kv_cache.host_tier = false`
-/// and `tail` reports unheld cached tail blocks (`tail.tail_by_class`), enabling
-/// `Message::DemoteUnheld` to offload them to host DRAM instead of discarding them.
+/// and `tail` reports missing host copies (`tail.tail_by_class`), enabling
+/// `Message::DemoteUnheld` to offload them to host DRAM. Returns the
+/// byte shortfall if this tail cannot fit, or zero when it fits.
 pub(super) fn ensure_switch_host_attached(
     ctx: &ReleaseContext<'_>,
     tail: &TailState,
-) -> Result<()> {
+) -> Result<u64> {
     if ctx.config.kv_cache.host_tier
         || !ctx.config.kv_cache.prefix_caching
         || tail.tail_by_class.iter().all(|&count| count == 0)
         || ctx.is_cancelled()
     {
-        return Ok(());
+        return Ok(0);
     }
 
     let host_op = lock(ctx.switch_host).host_op_lock();
     let _host_guard = lock(&host_op);
     if ctx.is_cancelled() {
-        return Ok(());
-    }
-
-    // A reclaim that offloads again stores to the regions an earlier switch left closed.
-    let reopened = lock(ctx.switch_host).reopen_hosts();
-    if !reopened.is_empty() {
-        let _ = ask(ctx.schedulers, |reply| {
-            Message::AttachHost(reopened.clone(), ctx.host_link_bps, reply)
-        })?;
+        return Ok(0);
     }
 
     let (open, _) = epoch::session(ctx.head)?;
@@ -261,7 +273,7 @@ pub(super) fn ensure_switch_host_attached(
     let cache_layout = ctx.binding.cache_layout();
     let available = platform::host::available_memory().unwrap_or(0);
     let budget = host_budget(ctx.config, available);
-    let plans = build_switch_host_plans(
+    let plans = match build_switch_host_plans(
         ctx.config,
         cache_layout.as_deref(),
         &open,
@@ -272,9 +284,18 @@ pub(super) fn ensure_switch_host_attached(
         ),
         &attached,
         budget,
-    );
+    ) {
+        Ok(plans) => plans,
+        Err(missing) => return Ok(missing),
+    };
+    let reopened = lock(ctx.switch_host).reopen_hosts();
+    if !reopened.is_empty() {
+        let _ = ask(ctx.schedulers, |reply| {
+            Message::AttachHost(reopened.clone(), ctx.host_link_bps, reply)
+        })?;
+    }
     if plans.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut newly_server_attached: Vec<String> = Vec::new();
@@ -292,6 +313,7 @@ pub(super) fn ensure_switch_host_attached(
             let part_bytes = plan.attachment.region.part_bytes;
             let unit_bytes = plan.attachment.region.unit_bytes;
             let req_limit = plan.attachment.region.limit;
+            let requested = plan.attachment.region.units;
             let mut spec = plan.attachment.clone();
             let (region_number, actual_units, actual_limit) =
                 ctx.head.attach_host_with_limit(plan.attachment)?;
@@ -312,7 +334,9 @@ pub(super) fn ensure_switch_host_attached(
                 class,
                 name: name.clone(),
                 region_number,
-                active_units: actual_units,
+                // Other sessions' reservations extend this mapping but
+                // cannot satisfy this scheduler's next storage demand.
+                active_units: requested.min(actual_units),
                 limit_units: effective_limit,
                 unit_bytes,
             });
@@ -321,6 +345,7 @@ pub(super) fn ensure_switch_host_attached(
                 class,
                 region = %name,
                 region_number,
+                requested,
                 active_units = actual_units,
                 limit_units = effective_limit,
                 part_bytes,
@@ -367,7 +392,7 @@ pub(super) fn ensure_switch_host_attached(
     for record in committed_records {
         state.upsert_attached_host(record);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// The host memory switch-time host regions may take when `available` bytes of host memory

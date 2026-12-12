@@ -1123,7 +1123,10 @@ impl Client {
         &mut self,
         region: String,
     ) -> Result<(crate::runtime::Segments, Option<u32>, Option<u32>)> {
-        match self.request(&Request::Segments { region }, &[])?.0 {
+        match self
+            .request(&Request::Segments { region, tail: None }, &[])?
+            .0
+        {
             Response::Segments {
                 segments,
                 peer_mapped_units,

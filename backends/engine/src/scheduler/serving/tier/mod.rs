@@ -64,10 +64,8 @@ pub(in crate::scheduler) struct DemoteUnheld {
     /// Remaining live unheld full blocks queued per `(group, class)` for incremental
     /// `Input::Demote` waves bounded by `copy_budget` and `Pair::max_store_keys()`.
     pub(super) queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>>,
-    /// `(group, class)` buckets whose host store failed (e.g. `Completion::Shortage` on a full
-    /// host region), fast-circuited directly to `Input::Reclaim` without emitting extra `Store`
-    /// RPCs.
-    pub(super) failed_buckets: HashSet<(GroupId, u8)>,
+    /// A live device block was not saved. The caller must not shrink this region.
+    pub(super) failed: bool,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
@@ -542,30 +540,9 @@ impl Scheduler {
             );
         }
 
-        // Fast-circuit any queued `DemoteUnheld` blocks for classes that take no store directly
-        // into `Input::Reclaim` so the caller can reclaim GPU pages without waiting on a host
-        // region that is detached or closed.
-        let mut detached_demote = false;
-        let tier = &self.tier;
-        let unstorable: Vec<(u8, (GroupId, u8))> = tier
-            .demoting_unheld
-            .iter()
-            .flat_map(|(&region, demote)| {
-                demote
-                    .queued_demotes
-                    .keys()
-                    .copied()
-                    .filter(|(_, class)| !tier.stores_class(*class))
-                    .map(move |bucket| (region, bucket))
-            })
-            .collect();
-        for (region, bucket) in unstorable {
-            if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
-                demote.failed_buckets.insert(bucket);
-                detached_demote = true;
-            }
-        }
-        if detached_demote {
+        // A detached class cannot accept stores. Complete its pending demotions
+        // with a failure and keep their device blocks available to the serving epoch.
+        if !self.tier.demoting_unheld.is_empty() {
             self.advance_demote_unheld();
             self.flush_evicts();
             self.reply_to_demote();

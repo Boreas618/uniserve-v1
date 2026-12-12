@@ -255,12 +255,30 @@ impl Clock {
     }
 }
 
+/// The authority a scheduler has to make room for a bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundMode {
+    /// Ordinary quota changes may wait for running requests to finish.
+    Wait,
+    /// A generation change saves and preempts the requests that block it.
+    Yield,
+    /// A borrower may need the answer before it can return the loan.
+    /// Only the second pass may save and preempt the remaining holders.
+    Reclaim { yields: bool },
+}
+
+impl BoundMode {
+    pub(super) fn yields(self) -> bool {
+        matches!(self, Self::Yield | Self::Reclaim { yields: true })
+    }
+}
+
 /// How a `Message::Bound` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bounded {
     /// A `Resized` stated that the region holds no more than the bound: the units it holds.
     Reached(u32),
-    /// The deadline passed first, and the region keeps the quota it holds: the units it holds,
+    /// The deadline passed or reclaim needs an external release. The reply states the units held,
     /// the units its pages reach, and how many running requests hold pages past the bound (the
     /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
     Held {
@@ -288,10 +306,8 @@ pub struct TailState {
     pub past_unowned: usize,
     /// Number of running requests holding pages strictly past the proposed unit bound.
     pub past_running: usize,
-    /// Exact count of unheld published blocks per context class strictly past the proposed unit
-    /// bound on this region that are NOT yet stored in the host tier, used to size incremental
-    /// temporary switch host registration and `DemoteUnheld` transfers strictly to the reclaim
-    /// tail without over-registering already-hosted blocks or the entire arena.
+    /// Missing host copies of recoverable blocks held by requests that
+    /// would have to yield. The pool resolves unheld blocks separately.
     pub tail_by_class: Vec<u32>,
     /// Exact count of blocks per context class currently stored in the host tier
     /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
@@ -309,6 +325,8 @@ pub struct TailState {
 /// Outcome of one tail-bounded `Message::DemoteUnheld` offload pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DemotedUnheld {
+    /// Some live blocks could not be preserved. The caller must leave the device region mapped.
+    pub failed: bool,
     /// Total unheld cached blocks stored to the host tier in this pass.
     pub blocks: u32,
     /// Total device bytes stored to the host tier in this pass.
