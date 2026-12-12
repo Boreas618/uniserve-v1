@@ -76,6 +76,9 @@ pub(crate) struct Plans {
     releasing: Arc<Mutex<()>>,
     /// One swap-out at a time: each sizes the switch's host region by what it holds then.
     swapping: Arc<Mutex<()>>,
+    /// The requests handed over while the epoch leaves: none holds anything in a plan's objects
+    /// any more, so no plan names them, including one stated while the hand over ended.
+    handed: BTreeSet<RequestKey>,
 }
 
 /// The plan of one GPU: the objects not yet released, in plan order, and the scheduler that
@@ -490,6 +493,13 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // GPUs of its ranks, and each GPU's plan lists the same segments. A region of which no plan
     // took anything is not fenced.
     let mut plans = lock(parts.plans);
+    // A hand over that ended while this plan was read names its request no more.
+    for object in &mut plan.objects {
+        object
+            .holders
+            .retain(|(key, _)| !plans.handed.contains(key));
+    }
+    plan.holders.retain(|key, _| !plans.handed.contains(key));
     plans.gpus.insert(gpu, plan);
     let mut lowest: BTreeMap<u8, usize> = BTreeMap::new();
     for object in plans.gpus.values().flat_map(|plan| &plan.objects) {
@@ -646,8 +656,11 @@ fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) 
     let bounded = ask_one(inbox, region.scheduler, |reply| {
         Message::Bound(region.number, kept, None, BoundMode::Wait, reply)
     })?;
+    // A bound another operation of the region ended still released the tail when the region
+    // held no more than the units this release keeps by then.
     let reached = match bounded {
         Bounded::Reached(units) => units,
+        Bounded::Ended(units) if units <= kept => units,
         other => bail!(
             "region {} did not reach the {kept} units a release from segment {from} keeps: {other:?}",
             region.number
@@ -900,6 +913,7 @@ pub(crate) fn hand(
 /// names it no more.
 fn forget_handed(plans: &Mutex<Plans>, request: RequestKey) {
     let mut plans = lock(plans);
+    plans.handed.insert(request);
     for plan in plans.gpus.values_mut() {
         plan.holders.remove(&request);
         for object in &mut plan.objects {
@@ -955,6 +969,7 @@ pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u
     let mut plans = lock(plans);
     plans.gpus.remove(&gpu);
     if plans.gpus.is_empty() {
+        plans.handed.clear();
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
