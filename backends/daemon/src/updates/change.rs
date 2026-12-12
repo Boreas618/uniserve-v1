@@ -83,8 +83,15 @@ pub(crate) enum Convergence {
     /// it stood when its `Preparing` began. A program update that commits in its program form
     /// (its report's `change` is [`proto::admin::ChangeForm::Program`]) swapped host-only package
     /// programs at the replicas' next step boundary without touching device graphs
-    /// (`Effect::Program`).
-    Update(Box<UpdateReport>),
+    /// (`Effect::Program`). `weights` states that the update is an epoch because the target's
+    /// modules read weights the serving epoch does not hold (another checkpoint mapping, another
+    /// layout of a weight, another derived table), which a new epoch loads beside the serving
+    /// one: the change of the modules took effect as an epoch, not as the generation its options
+    /// declare.
+    Update {
+        report: Box<UpdateReport>,
+        weights: bool,
+    },
 }
 
 #[cfg(test)]

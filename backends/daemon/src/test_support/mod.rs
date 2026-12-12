@@ -39,6 +39,10 @@ pub(crate) struct ScriptedEngine {
     pub(crate) programs: Receiver<wire::ApplyProgram>,
     /// Whether the engine took the program it was asked last (`ProgramApplied::swapped`).
     pub(crate) answers: std::sync::mpsc::Sender<bool>,
+    /// What the engine answers when asked which weights another module's model reads that its
+    /// ranks do not serve (`ReadAddedWeights`): none until a test states some, as an engine whose
+    /// modules computed over the serving weights answers.
+    pub(crate) added: Arc<std::sync::Mutex<wire::AddedWeights>>,
 }
 
 /// The line a scripted engine's handler takes for a compute request whose response it delivers
@@ -337,6 +341,8 @@ fn scripted_units(
     let (tunes, tuned) = std::sync::mpsc::channel();
     let (asked_programs, programs) = std::sync::mpsc::channel();
     let (answers, answered_programs) = std::sync::mpsc::channel::<bool>();
+    let added = Arc::new(std::sync::Mutex::new(wire::AddedWeights::default()));
+    let answered_weights = Arc::clone(&added);
     std::thread::Builder::new()
         .name("scripted-engine".into())
         .spawn(move || {
@@ -927,6 +933,19 @@ fn scripted_units(
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
+                    // The weights another module's model reads beside the serving ones, as the
+                    // test states them.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::ReadAddedWeights(read)),
+                    })) => {
+                        let added = service::lock(&answered_weights).clone();
+                        let operated = wire::Operated {
+                            id: read.id,
+                            reports: Some(wire::operated::Reports::AddedWeights(added)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_)
                         | wire::to_engine::Kind::ConditionPart(_)
@@ -962,6 +981,7 @@ fn scripted_units(
             tuned,
             programs,
             answers,
+            added,
         },
     )
 }

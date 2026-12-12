@@ -210,7 +210,7 @@ impl Node {
             .await;
             let step_result = match applied {
                 Ok(Convergence::Unchanged) => Ok(()),
-                Ok(Convergence::Update(_)) => {
+                Ok(Convergence::Update { .. }) => {
                     Self::follow_update(leader, number, &mut phases, held.as_ref())
                         .await
                         .map(drop)

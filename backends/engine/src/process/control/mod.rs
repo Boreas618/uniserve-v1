@@ -1505,6 +1505,7 @@ impl EpochLoop {
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
             Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
+            Kind::ReadAddedWeights(read) => self.read_added_weights(front, read),
             Kind::Series(series) => {
                 let id = series.id;
                 self.telemetry.store.feed(series, registry::clock::now());

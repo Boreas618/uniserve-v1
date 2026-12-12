@@ -598,31 +598,42 @@ impl Revisions {
 
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
     /// current: a new link is renamed over `current`, so `current` names one revision or the
-    /// other at every moment. A `program` change, which the serving engines swapped as a program
-    /// at a step boundary, their modules differing in host code alone, has the changes of its
-    /// modules (`"package"`, `"builtins"`) recorded as [`Effect::Program`] rather than
-    /// [`Effect::Generation`], in the same write. The revisions beyond the newest few stay until
-    /// [`Self::prune`].
+    /// other at every moment. `modules` is the effect the change of the modules (`"package"`,
+    /// `"builtins"`) took when it was not the [`Effect::Generation`] their options declare, which
+    /// their changes are recorded as in the same write: [`Effect::Program`] for a change the
+    /// serving engines swapped at a step boundary, their modules differing in host code alone;
+    /// [`Effect::Epoch`] for one whose modules read weights the serving epoch did not hold. The
+    /// revisions beyond the newest few stay until [`Self::prune`].
     ///
     /// # Errors
     ///
     /// Fails when the record or the link cannot be written.
-    pub fn converged(&self, number: u64, seconds: f64, program: bool) -> anyhow::Result<()> {
-        self.record_converged(number, seconds, program)?;
+    pub fn converged(
+        &self,
+        number: u64,
+        seconds: f64,
+        modules: Option<Effect>,
+    ) -> anyhow::Result<()> {
+        self.record_converged(number, seconds, modules)?;
         self.make_current(number)
     }
 
     /// Records in revision `number`'s record that it converged after `seconds`, by this image,
-    /// its module changes as [`Effect::Program`] when `program` ([`Self::converged`]); returns
-    /// the record written.
+    /// its module changes as `modules` when stated ([`Self::converged`]); returns the record
+    /// written.
     ///
     /// # Errors
     ///
     /// Fails when the record cannot be read or written.
-    fn record_converged(&self, number: u64, seconds: f64, program: bool) -> anyhow::Result<Record> {
+    fn record_converged(
+        &self,
+        number: u64,
+        seconds: f64,
+        modules: Option<Effect>,
+    ) -> anyhow::Result<Record> {
         let mut record = self.record(number)?;
-        if program {
-            as_program(&mut record);
+        if let Some(effect) = modules {
+            modules_took(&mut record, effect);
         }
         // The image that converged it, which an exec the change took replaced since its begin.
         record.hlse = super::hlse_version();
@@ -832,7 +843,7 @@ impl Revisions {
     /// marks `number` converged, records `switchover.toml` as `Taken`, and atomically swaps `current`
     /// to point at `revisions/<number>`.
     pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
-        let record = self.record_converged(number, seconds, false)?;
+        let record = self.record_converged(number, seconds, None)?;
         self.write_switchover_answer(&SwitchoverAnswer {
             revision: number,
             outcome: SwitchoverOutcome::Taken,
@@ -858,15 +869,16 @@ impl Revisions {
 }
 
 /// Records the changes of `record`'s modules, the deployment's package (`"package"`) and the
-/// built-in packages (`"builtins"`), as [`Effect::Program`] where they were
-/// [`Effect::Generation`], and recomputes its heaviest effect: what a revision records of a
-/// change the serving engines swapped as a program.
-fn as_program(record: &mut Record) {
+/// built-in packages (`"builtins"`), as `effect` where they were [`Effect::Generation`], and
+/// recomputes its heaviest effect: what a revision records of a change the serving engines
+/// swapped as a program ([`Effect::Program`]), or of one whose modules read weights the serving
+/// epoch did not hold, which a new epoch loaded ([`Effect::Epoch`]).
+fn modules_took(record: &mut Record, effect: Effect) {
     let mut updated = false;
     for diff in &mut record.changes {
         if matches!(diff.path.as_str(), "package" | "builtins") && diff.effect == Effect::Generation
         {
-            diff.effect = Effect::Program;
+            diff.effect = effect;
             updated = true;
         }
     }
@@ -1105,7 +1117,7 @@ mod tests {
             .unwrap();
         assert_eq!(one, 1);
         assert_eq!(revisions.current().unwrap(), None);
-        revisions.converged(one, 0.5, false).unwrap();
+        revisions.converged(one, 0.5, None).unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
 
         let second = package("model = \"m\"\n[scheduler_config]\nchunked_prefill_size = 4096\n");
@@ -1164,7 +1176,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, false).unwrap();
+        revisions.converged(one, 0.1, None).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
         assert_eq!(loaded.config.engine.builtins.as_ref(), Some(&recorded));
@@ -1188,7 +1200,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.5, false).unwrap();
+        revisions.converged(one, 0.5, None).unwrap();
 
         let two = revisions
             .begin(
@@ -1200,7 +1212,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(two, 0.5, false).unwrap();
+        revisions.converged(two, 0.5, None).unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Daemon));
         assert!(record.changes.is_empty());
@@ -1230,7 +1242,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, false).unwrap();
+        revisions.converged(one, 0.1, None).unwrap();
 
         let mut second = first.clone();
         second.config.engine.package = Some(proto::config::Package {
@@ -1259,7 +1271,9 @@ mod tests {
             Some(Effect::Generation)
         );
 
-        revisions.converged(two, 0.05, true).unwrap();
+        revisions
+            .converged(two, 0.05, Some(Effect::Program))
+            .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Program));
         let changed: Vec<(&str, Effect)> = record
@@ -1292,7 +1306,7 @@ mod tests {
                     &proto::checkpoint::Locks::default(),
                 )
                 .unwrap();
-            revisions.converged(one, 0.1, false).unwrap();
+            revisions.converged(one, 0.1, None).unwrap();
             revisions
                 .begin(
                     &package("model = \"n\"\n"),
@@ -1332,7 +1346,7 @@ mod tests {
             )
             .unwrap();
         revisions.add_module_keys(&[key('b'), key('a')]).unwrap();
-        revisions.converged(one, 0.1, false).unwrap();
+        revisions.converged(one, 0.1, None).unwrap();
         revisions.add_module_keys(&[key('a')]).unwrap();
         assert_eq!(
             revisions.module_keys(one).unwrap(),
@@ -1390,7 +1404,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(one, 0.1, false).unwrap();
+        revisions.converged(one, 0.1, None).unwrap();
         for _ in 0..4 {
             let number = revisions
                 .begin(
@@ -1416,7 +1430,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        revisions.converged(last, 0.1, false).unwrap();
+        revisions.converged(last, 0.1, None).unwrap();
         revisions.prune(2).unwrap();
         assert_eq!(revisions.numbers().unwrap(), [5, 6]);
         assert_eq!(revisions.current().unwrap(), Some(6));
@@ -1442,7 +1456,7 @@ mod tests {
                 &proto::checkpoint::Locks::default(),
             )
             .unwrap();
-        old.converged(r1, 0.2, false).unwrap();
+        old.converged(r1, 0.2, None).unwrap();
 
         let p2 = package("model = \"m\"\nhosts = [\"b\"]\n");
         let changes = proto::reload::changes(Some(&p1.config), &p2.config);

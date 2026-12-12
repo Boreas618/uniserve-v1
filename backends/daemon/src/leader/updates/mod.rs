@@ -91,6 +91,15 @@ fn graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
 /// packages.
 const MODULES: [&str; 2] = ["package", "builtins"];
 
+/// Whether `target`'s modules, the built-in packages' or the deployment's, differ from
+/// `serving`'s: the one change of a generation's options that may change which weights the model
+/// reads, and so the epoch's weights ([`Leader::modules_add_weights`]). The other options a
+/// generation takes (the buckets, the candidates, the drafts and the drafter) change no weight
+/// of the serving checkpoint: a drafter's weights load beside it.
+fn modules_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
+    serving.builtins != target.builtins || serving.package != target.package
+}
+
 /// Whether moving from `serving` to `target` may be a program ([`Effect::Program`]): the
 /// generation-effect options `changes` names are the modules alone ([`MODULES`]), some module
 /// differs, the graph options other than the modules (buckets, logprobs, draft count) stay, and
@@ -648,7 +657,7 @@ impl Leader {
         let name = crate::config::served_model_name(&target).to_owned();
         let applied =
             Box::pin(self.apply_change(target, stated, checkpoints, force, number, revision)).await;
-        if matches!(applied, Ok(Convergence::Update(_))) && *self.served_model_name() != *name {
+        if matches!(applied, Ok(Convergence::Update { .. })) && *self.served_model_name() != *name {
             self.rename_after(number, &name);
         }
         applied
@@ -721,6 +730,14 @@ impl Leader {
         } else {
             return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
         };
+        // Modules that read weights the serving epoch does not hold change the epoch's weights,
+        // which a kernel generation, computing over the serving weights, cannot take: the update
+        // is an epoch, whose targets map every weight the serving epoch published under the same
+        // key and load the rest beside it.
+        let weights = form == Effect::Generation
+            && modules_move(&record.engine_config, &next.engine)
+            && self.modules_add_weights(&next.engine).await?;
+        let form = if weights { Effect::Epoch } else { form };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
                 "the configuration was rolled back from epoch {} ({}); apply it again with force",
@@ -741,7 +758,7 @@ impl Leader {
                     }
                 }
             }
-            Box::pin(self.epoch_update(
+            let started = Box::pin(self.epoch_update(
                 number,
                 (&target, checkpoints),
                 next,
@@ -749,7 +766,11 @@ impl Leader {
                 &options,
                 revision,
             ))
-            .await
+            .await?;
+            Ok(match started {
+                Convergence::Update { report, .. } => Convergence::Update { report, weights },
+                other => other,
+            })
         } else {
             let mut lighter = target.clone();
             lighter.take(&current, Effect::Generation);
@@ -773,6 +794,52 @@ impl Leader {
         }
     }
 
+    /// Whether the model of `target`'s modules reads weights the serving epoch does not hold, as
+    /// the first replica's serving engine answers for every rank of every host it holds
+    /// (`EngineOp::ReadAddedWeights`): every replica serves the same modules over the same
+    /// checkpoint, so one engine's answer is every replica's. The engine opens the model on the
+    /// meta device, reading no weight's bytes, and keeps the modules it built for the update that
+    /// follows.
+    ///
+    /// # Errors
+    ///
+    /// No replica's engine serves, or the engine cannot answer (it fails, a peer of it fails, or
+    /// it speaks an interface without the question): the update is refused rather than planned
+    /// as a generation that may not fit beside the serving weights.
+    async fn modules_add_weights(&self, target: &EngineConfig) -> Result<bool, UpdateError> {
+        let client = self.replicas()[0].client().ok_or(UpdateError::NoEngine)?;
+        let asked = EngineOp::ReadAddedWeights {
+            builtins: target.builtins.clone(),
+            package: target.package.clone(),
+        };
+        let added = match client.operate(asked).await {
+            Ok(EngineReply::AddedWeights(added)) => added,
+            Ok(other) => {
+                return Err(UpdateError::Refused(format!(
+                    "the serving engine answered which weights the target's modules read with \
+                     {other:?}"
+                )));
+            }
+            Err(reason) => {
+                return Err(UpdateError::Refused(format!(
+                    "the serving engine could not tell which weights the target's modules read: \
+                     {reason}"
+                )));
+            }
+        };
+        if added.weights == 0 {
+            return Ok(false);
+        }
+        info!(
+            weights = added.weights,
+            bytes = added.bytes,
+            first = added.first.as_deref().unwrap_or_default(),
+            "the target's modules read weights the serving epoch does not hold: the update is an \
+             epoch"
+        );
+        Ok(true)
+    }
+
     /// Whether the serving epoch's engines run another build than the engines this daemon's
     /// image starts (`builder::sysroot::engine_build`).
     pub(crate) fn runs_other_build(&self) -> bool {
@@ -794,7 +861,7 @@ impl Leader {
             match Box::pin(replica.apply(target.clone(), stated.clone(), checkpoints, revision))
                 .await?
             {
-                applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
+                applied @ (Convergence::Daemon { .. } | Convergence::Update { .. }) => {
                     return Ok(applied);
                 }
                 Convergence::Unchanged => {}
@@ -1257,7 +1324,10 @@ impl Leader {
                 built,
             ));
         }
-        Ok(Convergence::Update(Box::new(report)))
+        Ok(Convergence::Update {
+            report: Box::new(report),
+            weights: false,
+        })
     }
 
     /// The serving engines, one node each.
@@ -1656,7 +1726,10 @@ impl Leader {
         tokio::spawn(async move {
             Box::pin(registry.follow_epoch(&first, &updater, number, &kept, epoch_target)).await;
         });
-        Ok(Convergence::Update(Box::new(report)))
+        Ok(Convergence::Update {
+            report: Box::new(report),
+            weights: false,
+        })
     }
 
     /// Takes at a start what of `config` the daemon executes itself rather than the engines'
