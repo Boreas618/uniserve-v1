@@ -3563,6 +3563,91 @@ fn streaming_follow_copies_committed_blocks_as_lender_commits_and_leaves_only_ta
     fixture.checked();
 }
 
+/// A lender that gives back a committed position its follow has not read yet, as a preempted
+/// request gives back every position, ends the follow once the batch under way lands: the
+/// position becomes readable again only when the lender computes it anew, so no follower is
+/// left waiting for it. Giving back a position the follow already reads leaves it open.
+#[test]
+fn streaming_follow_ends_when_the_lender_gives_back_a_committed_block_it_has_not_read() {
+    let mut fixture = Fixture::built(PART, PART, 8, 2);
+    fixture.attach(1, PREFILL);
+    fixture.attach(2, DECODE);
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 3)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    let follow_id = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 3)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    let commit = |fixture: &mut Fixture, at: u32, after: Vec<(GroupId, u64)>| {
+        fixture.submit(
+            QUEUE,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at,
+                key: key(101 + at as u8),
+                tokens: 16,
+                after,
+            },
+        )
+    };
+    let release = |at: u32| Request::Release {
+        owner: OwnerId(1),
+        class: KV,
+        at,
+        count: 1,
+        after: Vec::new(),
+    };
+
+    // Position 0 commits and its batch starts.
+    let c0 = commit(&mut fixture, 0, vec![(PREFILL, 1)]);
+    fixture.advance(PREFILL, 1);
+    assert_eq!(fixture.response(c0), Some(Completion::Committed));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+
+    // The lender gives back position 0 while the batch reads it: the batch holds what it reads,
+    // and the follow stays open.
+    assert_eq!(fixture.ask(release(0)), Some(Completion::Done));
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(follow_id),
+        Some(Completion::Followed { ref blocks, done: false, .. }) if *blocks == vec![(KV, 0)]
+    ));
+
+    // Position 1 commits and its batch starts; position 2 commits while that batch copies, so
+    // the follow has not read it yet.
+    let c1 = commit(&mut fixture, 1, Vec::new());
+    assert_eq!(fixture.response(c1), Some(Completion::Committed));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+    let c2 = commit(&mut fixture, 2, Vec::new());
+    assert_eq!(fixture.response(c2), Some(Completion::Committed));
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    // The lender gives back position 2 unread: the follow ends with the batch under way.
+    assert_eq!(fixture.ask(release(2)), Some(Completion::Done));
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(follow_id),
+        Some(Completion::Followed { ref blocks, done: true, .. }) if *blocks == vec![(KV, 1)]
+    ));
+    assert!(drain_started(&mut fixture.pool).is_empty());
+}
+
 #[test]
 fn streaming_follow_abandons_cleanly_on_shortage_without_starving_real_requests() {
     let mut fixture = Fixture::new();
