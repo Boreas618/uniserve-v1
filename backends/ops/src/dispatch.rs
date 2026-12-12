@@ -807,24 +807,35 @@ pub fn recording() -> bool {
 
 /// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
 /// `path`: while the context records a launch table, the call adds the entry [`call`] adds for
-/// its own calls, under the operator its path names, with `shadow`, the bytes its comparison's
-/// shadow outputs take ([`crate::comparison::bytes`]), and the probe its beginning placed gets
-/// its stamp behind the call's launches.
+/// its own calls, under the operator its path names, and the probe its beginning placed gets its
+/// stamp behind the call's launches.
+///
+/// The caller's host compares the call and states what that comparison takes: `shadow`, the
+/// bytes its shadow outputs carve from the comparison region ([`crate::comparison::bytes`]), and
+/// `read`, the most bytes one read-back the host makes in comparing it stages at once from the
+/// page-locked staging reserved for the diagnostic forward, each read returned before the next.
+/// The entry's [`crate::LaunchRecord::comparison_bytes`] is that read or the read of the pending
+/// differences, which follows it ([`crate::comparison::readback_bytes`]); a call whose
+/// comparison carves no shadow output writes no tensor, is not compared, and states none.
 ///
 /// # Errors
 ///
 /// [`Error::Launch`] when the probe's stamp cannot be launched.
-pub fn end_call(path: &str, identity: &str, shadow: u64) -> Result<()> {
+pub fn end_call(path: &str, identity: &str, (shadow, read): (u64, u64)) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
     let operator = path.split('/').next().unwrap_or(path);
     if context.state().launches.is_some() {
+        let comparison = match shadow {
+            0 => 0,
+            _ => crate::comparison::readback_bytes(read),
+        };
         record(
             &context,
             Cow::Owned(operator.to_owned()),
             (path, identity),
-            (shadow, 0),
+            (shadow, comparison),
         );
     }
 
@@ -1133,13 +1144,42 @@ pub(crate) mod dispatch_tests {
 
         let path = format!("custom_op_{}/decode", 42);
         begin_call(&path).unwrap();
-        end_call(&path, "package", 0).unwrap();
+        end_call(&path, "package", (0, 0)).unwrap();
 
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].operator, "custom_op_42");
         assert!(matches!(table[0].operator, Cow::Owned(_)));
         assert_eq!(table[0].key, "custom_op_42/decode package");
+    }
+
+    /// A call its host ends states the page-locked bytes its host's comparison of it stages at
+    /// once: the host's largest read-back in whole allocation units, or the read of the pending
+    /// differences when that is larger. A call that carves no shadow output is not compared.
+    #[test]
+    fn a_call_its_host_ends_states_the_read_backs_of_its_comparison() {
+        let context = Context::meta(None);
+        context.record_launches();
+        let _guard = context.enter();
+
+        // A read of 70 000 bytes takes 274 units of 256 bytes, more than the differences area of
+        // 4096 pairs of 8 bytes; a read of 16 bytes takes less than that area.
+        for (path, (shadow, read)) in [
+            ("large/decode", (512, 70_000)),
+            ("small/decode", (512, 16)),
+            ("unwritten/decode", (0, 70_000)),
+        ] {
+            begin_call(path).unwrap();
+            end_call(path, PACKAGE, (shadow, read)).unwrap();
+        }
+
+        let table = context.take_launches();
+        let staged: Vec<u64> = table.iter().map(|entry| entry.comparison_bytes).collect();
+        assert_eq!(
+            staged,
+            [70_144, crate::comparison::DIFFERENCES_AREA, 0],
+            "{table:?}"
+        );
     }
 
     #[test]

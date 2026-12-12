@@ -631,6 +631,187 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     service::lock(&host).end_lending(objects.handles_mut());
 }
 
+/// A profile run states, for the diagnostic forwards of each bucket, the page-locked bytes the
+/// package host's comparison of one of the bucket's calls reads back at once
+/// (`Graphs::comparison_staging`): the slots of an index plane the call writes, eight bytes a
+/// token, or a page column of the field of an overwritten context the call asks for while it
+/// runs, eight bytes a state row, in whole units of 256 bytes. Both reads here are larger than
+/// the differences area of 4096 pairs of 8 bytes, which a comparison reads after them.
+#[test]
+fn a_profile_run_states_the_read_backs_of_the_package_hosts_comparisons() {
+    use registry::sanitizer::CompareHook;
+
+    use crate::runner::buckets::Bucket;
+
+    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
+    // The step's state rows, whose page column of a field is read as 72 000 bytes, and the
+    // tokens whose slots of the index plane are read as 48 000 bytes.
+    let rows = 9_000;
+    let tokens = 6_000;
+    let batch = ops::ForwardBatch {
+        token_ids: None,
+        token_history: None,
+        positions: meta(&[tokens], DType::I32),
+        seq_lens: meta(&[rows], DType::U32),
+        query_offsets: meta(&[rows + 1], DType::U32),
+        queries: meta(&[rows], DType::U32),
+        logits_rows: meta(&[rows], DType::U32),
+        decode: false,
+        page_size: 4,
+        num_tokens: tokens as u32,
+        max_kv_len: 4,
+        content: None,
+        live_tokens: None,
+        state_offsets: Some(meta(&[rows + 1], DType::U32)),
+        state_lens: Some(meta(&[rows], DType::U32)),
+        state_pages: Some(meta(&[1, rows], DType::I64)),
+        checkpoints: Some(meta(&[rows], DType::U32)),
+        checkpoint_pages: Some(meta(&[1, rows], DType::I64)),
+        token_pages: None,
+        parents: None,
+        draws: None,
+        following: None,
+        draft: None,
+        draft_rows: None,
+    };
+    // One layer of index keys of 64 BF16 elements kept once every two of a page's four
+    // positions: two entries fill the page's 256-byte part alone, so the keys are a contiguous
+    // plane whose rows the tokens' slots name.
+    let field = crate::storage::context::StateField {
+        name: "keys".to_owned(),
+        dtype: DType::BF16,
+        dims: vec![1, 64],
+    };
+    let keys =
+        crate::storage::context::ContextLayout::appended_planes("index", (0, 0), 1, vec![field])
+            .strides(vec![2]);
+    let arena = crate::storage::pool::meta_arena(
+        &[keys],
+        (4, DType::BF16),
+        (rows as u32, 1),
+        Default::default(),
+    )
+    .unwrap();
+    let mut blocks = arena.blocks(0).unwrap().part(0..rows, 0..0).unwrap();
+    blocks.slots = Some(meta(&[1, tokens], DType::I64));
+    let view = arena.view();
+
+    let (mut objects, host) = rank_objects();
+    let (keys_present, keys_identity, state_present, state_identity, output) = {
+        let mut host = service::lock(&host);
+        let keys = host.lend(
+            objects.handles_mut(),
+            Runtime::present(&ops::meta()).unwrap(),
+            registry::Access::Write,
+        );
+        let state = host.lend(
+            objects.handles_mut(),
+            Runtime::present(&ops::meta()).unwrap(),
+            registry::Access::Write,
+        );
+        let output = host.lend(
+            objects.handles_mut(),
+            meta(&[4], DType::F32),
+            registry::Access::Write,
+        );
+        let identity = |handle| registry::koid(objects.handles(), handle).unwrap();
+        (keys, identity(keys), state, identity(state), output)
+    };
+    // The overwritten context keeps one field of eight BF16 elements in each state row's page.
+    let overwritten = vec![super::Overwritten {
+        present: state_identity,
+        row: 0,
+        fields: vec!["state".to_owned()],
+        elements: vec![8],
+        dtypes: vec![DType::BF16],
+    }];
+    let mut hook = super::compare::SanitizerCompare {
+        runtime: std::sync::Arc::clone(&host),
+        compare: service::lock(&host).compare(),
+    };
+
+    // A package's call of a kernel as the registry makes it while a profile run records: the
+    // call begins, the comparison hook records it until it ran, and the hook ends it.
+    let record_call = |objects: &mut registry::Objects,
+                       hook: &mut super::compare::SanitizerCompare,
+                       (key, written): (&str, u32),
+                       run: &mut dyn FnMut(&mut registry::Objects)| {
+        ops::begin_call(key).unwrap();
+        let arguments = [registry::Argument::Write(written)];
+        hook.begin_recorded(objects.handles(), key, &arguments, &[written]);
+        run(objects);
+        hook.end_recorded(key, key).unwrap();
+    };
+
+    let graphs = crate::runner::graphs::Graphs::meta(
+        std::sync::Arc::new(crate::modules::kernels::meta_generation(1)),
+        0,
+    );
+    let packages = crate::runner::graphs::tests::packages;
+    let (plane, state) = (Bucket::decode(2, true), Bucket::decode(4, true));
+    Runtime::with_step(
+        &host,
+        &batch,
+        vec![(keys_identity, &blocks, vec!["keys".to_owned()])],
+        None,
+        (Some(&view), overwritten),
+        None,
+        || {
+            // A call writes the plane of index keys the step lends the package.
+            graphs
+                .profile_with(&plane, packages(), || {
+                    let (lent, _): (Vec<u32>, Vec<u64>) = call(
+                        &mut objects,
+                        (keys_present, TENSOR),
+                        <dyn hlse::objects::Tensor>::CONTEXT_PAGES,
+                        &(0u64, "keys"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    record_call(
+                        &mut objects,
+                        &mut hook,
+                        ("plane_writer/decode", lent[0]),
+                        &mut |_| {},
+                    );
+                    Ok(())
+                })
+                .unwrap();
+
+            // A call asks for the field of the overwritten context while it runs.
+            graphs
+                .profile_with(&state, packages(), || {
+                    let ask = &mut |objects: &mut registry::Objects| {
+                        let _: (Vec<u32>, Vec<u64>) = call(
+                            objects,
+                            (state_present, TENSOR),
+                            <dyn hlse::objects::Tensor>::CONTEXT_FIELD,
+                            &(0u64, "state"),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    };
+                    record_call(
+                        &mut objects,
+                        &mut hook,
+                        ("field_reader/decode", output),
+                        ask,
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        },
+    );
+    service::lock(&host).end_lending(objects.handles_mut());
+
+    let units = |bytes: usize| (bytes as u64).next_multiple_of(256);
+    let slots = units(tokens * std::mem::size_of::<i64>());
+    let pages = units(rows * std::mem::size_of::<i64>());
+    assert_eq!(graphs.comparison_staging(&[plane.clone()]), slots);
+    assert_eq!(graphs.comparison_staging(&[state.clone()]), pages);
+    assert_eq!(graphs.comparison_staging(&[plane, state]), pages.max(slots));
+}
+
 /// Open-time derived weights computed via `Tensor::new` and kernel launches are retained by
 /// canonical provenance (input weights, dead intermediate temporaries, and kernel sources):
 /// a second open (even with a different toolchain string, as across a sysroot move) maps the
@@ -919,7 +1100,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         .unwrap()
         .unwrap();
         let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
-        ops::end_call("test_pack", ops::PACKAGE, 0).unwrap();
+        ops::end_call("test_pack", ops::PACKAGE, (0, 0)).unwrap();
 
         service::lock(&host).finalize_open().unwrap();
         let open_launches = ctx.take_launches();
