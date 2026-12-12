@@ -98,8 +98,8 @@ struct ImportPage {
     destination: Vec<NamedPage>,
 }
 
-/// Owned per-region input extracted on the main loop for off-main-loop copy-manifest planning on
-/// the buffer-pool thread.
+/// Owned per-region input extracted on the main loop for copy-manifest planning on the import
+/// planner's thread ([`Planner`]).
 pub(super) struct PlanRegion {
     from_region: String,
     to_region: String,
@@ -108,16 +108,77 @@ pub(super) struct PlanRegion {
     pages: Vec<ImportPage>,
 }
 
-/// Complete owned planning input sent from the main loop to the buffer-pool thread
-/// ([`super::polling::Pools::plan_import`]).
+/// Complete owned planning input sent from the main loop to the import planner's thread
+/// ([`Planner::plan`]).
 pub(super) struct PlanInput {
     regions: Vec<PlanRegion>,
     transport: TransportCode,
     calibration: CopyCosts,
 }
 
+/// The thread that computes the copy manifests of imports ([`compute_import_tasks`]).
+///
+/// A manifest is computed from an owned snapshot of the two layouts and the import's pages
+/// ([`PlanInput`]) and a cache of per-class copy templates that only planning reads and writes:
+/// it touches no buffer pool and no state of the main loop. It costs time in proportion to the
+/// import's pages, so it runs on neither of the threads that others wait for: the main loop,
+/// which serves every connection, and the buffer pool's thread, which answers the serving
+/// engines' requests. The thread takes the inputs in the order they were sent, delivers each
+/// result to the main loop ([`Notice::ImportPlanned`]), and frees each input itself.
+pub(super) struct Planner {
+    inputs: Option<mpsc::Sender<(u64, PlanInput)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Planner {
+    /// Starts the thread, which delivers its results through `notifier`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the thread cannot be made.
+    pub(super) fn start(notifier: Notifier) -> io::Result<Self> {
+        let (inputs, waiting) = mpsc::channel::<(u64, PlanInput)>();
+        let thread = std::thread::Builder::new()
+            .name("import-planner".into())
+            .spawn(move || {
+                let mut templates = arena::TemplateCache::new();
+                for (number, input) in waiting {
+                    let started = Instant::now();
+                    let result = compute_import_tasks(&input, &mut templates);
+                    let elapsed = started.elapsed();
+                    notifier.send(Notice::ImportPlanned {
+                        number,
+                        elapsed,
+                        result,
+                    });
+                }
+            })?;
+        Ok(Self {
+            inputs: Some(inputs),
+            thread: Some(thread),
+        })
+    }
+
+    /// Plans the import `number` from `input`; its result arrives as [`Notice::ImportPlanned`].
+    pub(super) fn plan(&self, number: u64, input: PlanInput) {
+        if let Some(inputs) = &self.inputs {
+            let _ = inputs.send((number, input));
+        }
+    }
+}
+
+impl Drop for Planner {
+    fn drop(&mut self) {
+        // The thread ends once it planned what was sent and no more can arrive.
+        self.inputs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Main-loop metadata for an import that is either waiting for peer calibration measurement or
-/// currently being planned on the buffer-pool thread.
+/// currently being planned on the import planner's thread.
 pub(super) struct PendingImportPlan {
     session: Session,
     task: PoolTask,
@@ -125,13 +186,13 @@ pub(super) struct PendingImportPlan {
     priority: Priority,
     local_heads: Option<(ClientId, ClientId)>,
     /// Present while waiting for one or more peer Storage Servers to report their real measured
-    /// [`storage::protocol::TransferListing`]; `None` once dispatched to the buffer-pool thread.
+    /// [`storage::protocol::TransferListing`]; `None` once dispatched to the import planner.
     waiting: Option<WaitingCalibration>,
 }
 
 impl PendingImportPlan {
     /// Whether this import is still waiting on remote peer calibration before entering the
-    /// buffer-pool thread.
+    /// import planner's thread.
     pub(super) fn is_waiting_calibration(&self) -> bool {
         self.waiting.is_some()
     }
@@ -653,8 +714,8 @@ impl Sessions {
     }
 
     /// Snapshots each `(from_region, to_region)` pair's placed ranks and pages on the main loop
-    /// so copy-manifest computation can run completely off the main loop on the buffer-pool
-    /// thread.
+    /// so copy-manifest computation can run completely off the main loop on the import
+    /// planner's thread.
     fn prepare_plan_regions(
         &self,
         session: &Session,
@@ -700,7 +761,7 @@ impl Sessions {
     }
 
     /// Measures any unmeasured remote destination endpoints off the main loop before dispatching
-    /// copy-manifest planning onto the buffer-pool thread (`polling::Pools::plan_import`).
+    /// copy-manifest planning onto the import planner's thread ([`Planner::plan`]).
     fn schedule_import_plan(
         &mut self,
         number: u64,
@@ -730,8 +791,7 @@ impl Sessions {
                 transport,
                 calibration: merged,
             };
-            self.thread
-                .send(move |pools| pools.plan_import(number, input));
+            self.thread.plan_import(number, input);
             return;
         }
 
@@ -829,12 +889,11 @@ impl Sessions {
                 transport: waiting.transport,
                 calibration: waiting.local_calibration,
             };
-            self.thread
-                .send(move |pools| pools.plan_import(number, input));
+            self.thread.plan_import(number, input);
         }
     }
 
-    /// Consumes the copy manifest computed off the main loop on the buffer-pool thread for import
+    /// Consumes the copy manifest computed on the import planner's thread for import
     /// `number` and either dispatches its transfer spans or ends the task cleanly.
     pub(super) fn import_planned(
         &mut self,
@@ -1158,8 +1217,9 @@ impl Sessions {
     }
 }
 
-/// Computes the spans and cost of an import completely off the main loop on the buffer-pool
-/// thread, using `templates` for cached 1-block handoff plans.
+/// Computes the spans and cost of an import from its owned planning input alone, using
+/// `templates` for cached 1-block handoff plans: the import planner's thread calls it
+/// ([`Planner`]).
 pub(super) fn compute_import_tasks(
     input: &PlanInput,
     templates: &mut arena::TemplateCache,
@@ -1650,11 +1710,11 @@ mod tests {
     /// 1. When an import targets a remote importing rank whose GPU has no measured bandwidth yet,
     ///    `schedule_import_plan` does NOT fabricate a minimum-read-rate fallback; it queries that
     ///    peer Storage Server's real `TransferListing` off the main loop via `Request::List` and
-    ///    then computes the copy manifest off the main loop on the buffer-pool thread.
+    ///    then computes the copy manifest off the main loop on the import planner's thread.
     /// 2. When a peer Storage Server has no calibrated Transfer Server, the import is cleanly
     ///    refused without fabricating any link bandwidth or leaving pending state behind.
     #[test]
-    fn unmeasured_remote_endpoint_is_queried_off_main_loop_and_planned_on_buffer_pool_thread() {
+    fn unmeasured_remote_endpoint_is_queried_off_main_loop_and_planned_by_the_import_planner() {
         use std::os::fd::AsRawFd as _;
         use std::sync::Arc;
 

@@ -182,6 +182,10 @@ pub(super) struct Thread {
     wake: OwnedFd,
     notifier: Notifier,
     thread: Option<JoinHandle<()>>,
+    /// The thread that plans imports' copy manifests, beside the buffer pool's thread and not on
+    /// it: a manifest takes time in proportion to its import's pages, and the buffer pool's
+    /// thread answers the serving engines' requests.
+    planner: super::imports::Planner,
 }
 
 impl Thread {
@@ -219,10 +223,10 @@ impl Thread {
                     notifier: thread_notifier,
                     trace: None,
                     quiet_watch: None,
-                    import_templates: super::arena::TemplateCache::new(),
                 };
                 serve(&jobs, waker, pools);
             })?;
+        let planner = super::imports::Planner::start(notifier.clone())?;
         Ok(Self {
             work: Some(work),
             awake,
@@ -230,7 +234,14 @@ impl Thread {
             wake: reader,
             notifier,
             thread: Some(thread),
+            planner,
         })
+    }
+
+    /// Plans the copy manifest of the import `number` from `input` on the import planner's
+    /// thread; the result arrives among the notices ([`Notice::ImportPlanned`]).
+    pub(super) fn plan_import(&self, number: u64, input: super::imports::PlanInput) {
+        self.planner.plan(number, input);
     }
 
     /// What a helper sends the main loop its notices with.
@@ -370,9 +381,6 @@ pub(super) struct Pools {
     /// this quarantine set, [`Self::turn`] clears the watch and wakes the main loop's `poll(2)`
     /// via `notifier.wake()`.
     quiet_watch: Option<BTreeSet<(String, (QueueId, RequestId))>>,
-    /// Bounded cache of verified 1-block handoff copy templates owned by the buffer-pool thread so
-    /// copy-manifest planning runs completely off the server's main loop.
-    import_templates: super::arena::TemplateCache,
 }
 
 impl Pools {
@@ -413,20 +421,6 @@ impl Pools {
             }
         }
         busy
-    }
-
-    /// Computes a migration import's copy manifest on the buffer-pool thread (off the server's
-    /// main loop) using [`Self::import_templates`], and delivers [`Notice::ImportPlanned`] back
-    /// to the main loop.
-    pub(super) fn plan_import(&mut self, number: u64, input: super::imports::PlanInput) {
-        let started = std::time::Instant::now();
-        let result = super::imports::compute_import_tasks(&input, &mut self.import_templates);
-        let elapsed = started.elapsed();
-        self.notifier.send(Notice::ImportPlanned {
-            number,
-            elapsed,
-            result,
-        });
     }
 
     /// Bounds the tasks every pool starts from now on by `limits` (`BufferPool::set_deadlines`),
