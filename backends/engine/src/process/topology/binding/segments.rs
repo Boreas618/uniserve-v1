@@ -333,9 +333,14 @@ impl WeightBinding {
     /// given-back segments before `to` ([`Self::create_segments`]); a rank that holds more first
     /// gives back those from `to` on ([`Self::release_segments`]).
     ///
-    /// Ranks hold different segments once a create succeeded on some of them and failed on the
-    /// others, as when one GPU's quota refuses a segment; the next grow brings them to one count
-    /// again. The head grants a segment only once every rank holds it (`epoch::grant_held`), so
+    /// A refusal before any rank commits leaves every rank as it was, on every host
+    /// ([`Self::create_segments`]), so a GPU whose quota refuses a segment leaves the ranks holding
+    /// one count. Ranks still come to hold different segments when an operation fails on some
+    /// ranks after others committed it: a create whose commit the dual pool refuses on one rank
+    /// ([`Self::create_of`], its second phase) and a release whose unmap or Storage Server release
+    /// fails on one rank ([`Self::release_of`], its second phase) keep what the other ranks of the
+    /// host did. The next grow brings them to one count again here. The head grants a segment only
+    /// once every rank holds it (`epoch::grant_held`), so
     /// it granted none past the fewest any rank holds; `to` is never below those (every rank has
     /// room for what it holds), so what a rank gives back here holds no unit.
     ///
@@ -399,25 +404,113 @@ impl WeightBinding {
     /// the region, from which the head grants the segments held now; none for a rank that keeps
     /// no cache or whose memory of the region is not split.
     ///
+    /// A create holds on every host or on none. Hosts differ in their quotas and free memory, so
+    /// a create can succeed on one host and be refused on another; the hosts' arenas must stay
+    /// alike ([`Self::dual_layout`] compares them), so when any host refuses, or the hosts' tables
+    /// disagree, the hosts where the create succeeded give back the segments past those they held
+    /// before it. On each host [`Self::create_of`] already holds on every rank or on none.
+    ///
     /// # Errors
     ///
-    /// When the Storage Server or the device refuses, here or on a peer's host, a rank's planes
-    /// then being as they were; or ranks whose tables disagree, of which the head grants nothing.
+    /// When the Storage Server or the device refuses, here or on a peer's host, every rank's
+    /// planes then being as they were; or ranks whose tables disagree, of which the head grants
+    /// nothing. A give-back that fails leaves the hosts' arenas different: the error is then fatal
+    /// ([`Error::is_partial_unmap`]) and the engine fails.
     pub(crate) fn create_segments(
         &self,
         groups: &[GroupId],
         region: u8,
         to: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::CreateSegments {
-            groups: groups.to_vec(),
-            region,
-            to,
-        })?;
-        let here = self.create_of(Some(groups), region, to);
-        let tables = joined_tables(here, responses)?;
-        agreed(&tables)?;
+        // A peer, and a process without peers, creates on its own ranks alone.
+        if self.mesh.is_empty() {
+            let tables = self.create_of(Some(groups), region, to)?;
+            agreed(&tables)?;
+            return Ok(tables);
+        }
+
+        let before = self.created_from(groups, region)?;
+        let (mut tables, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::CreateSegments {
+                    groups: groups.to_vec(),
+                    region,
+                    to,
+                },
+                |reply| match reply {
+                    OperatedReply::Tables(tables) => Ok(tables),
+                    other => Err(other),
+                },
+            ),
+            || self.create_of(Some(groups), region, to),
+            |here, peers| {
+                let every: Vec<Option<CacheTable>> =
+                    here.iter().chain(peers.iter().flatten()).cloned().collect();
+                agreed(&every)
+            },
+            (
+                |_| {
+                    let Some((owned, mapped)) = before else {
+                        return Ok(());
+                    };
+                    self.release_of(Some(groups), Some(region), owned, mapped)
+                        .map(drop)
+                },
+                |_| {
+                    before.map(|(owned, mapped)| DataOperation::ReleaseSegments {
+                        groups: groups.to_vec(),
+                        region,
+                        from: owned,
+                        bounded_mapped: Some(mapped),
+                    })
+                },
+            ),
+        )?;
+        tables.extend(peers.into_iter().flatten());
         Ok(tables)
+    }
+
+    /// The segments of `region` the ranks of `groups` own and map before a create, as
+    /// `(owned, mapped)`: what a give-back after a create refused elsewhere returns them to
+    /// ([`Self::create_segments`]). A dual-arena subregion counts its owned segments apart from
+    /// its mapped ones, which every host states alike ([`Self::dual_layout`]). A single arena owns
+    /// and maps the segments it holds; its ranks may hold different counts, and the give-back
+    /// returns them to the fewest any of them holds, past which the head granted nothing
+    /// ([`Self::grow_segments`]).
+    ///
+    /// Read from this process's ranks when it holds ranks of `groups`, which costs no round trip,
+    /// and otherwise from the peers' when more than one peer holds them. `None` when a single host
+    /// holds every rank of `groups`, which needs no give-back, or when no rank splits its memory
+    /// of the region.
+    fn created_from(&self, groups: &[GroupId], region: u8) -> Result<Option<(u32, u32)>> {
+        let local = self
+            .ranks
+            .iter()
+            .any(|rank| rank.of(groups) && rank.cache.is_some());
+        if !local && self.mesh.links_of(groups) < 2 {
+            return Ok(None);
+        }
+
+        let layout = if local {
+            self.dual_reclaim_info_here(groups, region)?
+        } else {
+            self.dual_layout(groups, region)?
+        };
+        if let Some(layout) = layout {
+            return Ok(Some((layout.owned, layout.mapped)));
+        }
+        let tables = if local {
+            self.segment_tables_here(groups, region)
+        } else {
+            self.segment_tables(groups, region)?
+        };
+        Ok(tables
+            .iter()
+            .flatten()
+            .map(|table| table.held)
+            .min()
+            .map(|fewest| (fewest, fewest)))
     }
 
     /// [`Self::create_segments`] on the ranks of `groups`, or on every rank for `None`.
