@@ -1271,35 +1271,57 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     })
 }
 
-/// Samples raw driver-attributed bytes on `device` across the whole process, excluding
-/// `created_bytes` and `nvml_counted_bytes` (retaining both serving and isolated-scope driver
-/// bytes so isolated-scope NVML deltas measure exact incremental driver allocations).
-fn sample_raw_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+/// The driver-internal bytes of this whole process on `device` out of `nvml_process`, NVML's
+/// usage of the process there: everything but its `cuMemCreate` physical allocations
+/// (`created_bytes`) and the private VMM pages every scope maps (`nvml_counted_bytes`). It keeps
+/// the driver bytes of isolated scopes, so an isolated scope's NVML deltas measure its own driver
+/// allocations exactly.
+fn raw_driver_bytes(device: DeviceId, nvml_process: u64) -> u64 {
+    nvml_process
+        .saturating_sub(crate::created_bytes(device))
+        .saturating_sub(nvml_counted_bytes(device))
+}
+
+/// The driver-internal bytes live serving holds on `device` out of `nvml_process`, NVML's usage
+/// of this process there: its CUDA context, loaded modules, instantiated graphs and communicator
+/// state, which [`StorageTag::Process`] books.
+///
+/// The figure leaves out the `cuMemCreate` physical allocations (`created_bytes`), the private
+/// VMM pages every scope maps (`nvml_counted_bytes`), and the driver bytes the active isolated
+/// [`PrivateScope`]s settled: a colocated sanitizer books those under
+/// [`StorageTag::Sanitizer`] itself, so counting them here too would book them twice, once inside
+/// the deployment's quota.
+pub fn serving_driver_bytes(device: DeviceId, nvml_process: u64) -> u64 {
+    let isolated = entry_for(device)
+        .isolated_driver_bytes
+        .load(Ordering::Acquire);
+    raw_driver_bytes(device, nvml_process).saturating_sub(isolated)
+}
+
+/// Samples NVML's usage of this process on `device` and passes it through `figure`; `Ok(None)`
+/// when NVML is unavailable or the device is gone, and a figure of 0 when NVML attributes no
+/// usage to the process.
+fn sample_process(device: DeviceId, figure: fn(DeviceId, u64) -> u64) -> Result<Option<u64>> {
     let Some(nvml) = shared_nvml()? else {
         return Ok(None);
     };
     match nvml.process_storage(device) {
-        Ok(total) => {
-            let retained = crate::created_bytes(device);
-            let private = nvml_counted_bytes(device);
-            Ok(Some(total.saturating_sub(retained).saturating_sub(private)))
-        }
+        Ok(total) => Ok(Some(figure(device, total))),
         Err(Error::ProcessNotFound { .. }) => Ok(Some(0)),
         Err(Error::Driver { code, .. }) if code == sys::CUDA_ERROR_NO_DEVICE as i32 => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// Samples serving driver-attributed bytes on `device`, excluding `created_bytes`,
-/// `nvml_counted_bytes`, and any driver bytes owned by active isolated [`PrivateScope`]s.
+/// Samples raw driver-attributed bytes on `device` across the whole process
+/// ([`raw_driver_bytes`]), serving and isolated scopes together.
+fn sample_raw_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+    sample_process(device, raw_driver_bytes)
+}
+
+/// Samples serving driver-attributed bytes on `device` ([`serving_driver_bytes`]).
 fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
-    let Some(raw) = sample_raw_driver_bytes(device)? else {
-        return Ok(None);
-    };
-    let isolated = entry_for(device)
-        .isolated_driver_bytes
-        .load(Ordering::Acquire);
-    Ok(Some(raw.saturating_sub(isolated)))
+    sample_process(device, serving_driver_bytes)
 }
 
 /// Process-wide driver-memory conservation snapshot captured before an out-of-window collective
@@ -2170,6 +2192,46 @@ mod tests {
         flush_releases();
         assert_eq!(reserved_bytes(dev_err), 0);
         assert_eq!(backend_err.server_bytes(), 0);
+    }
+
+    /// Live serving's process figure leaves out what a colocated sanitizer's isolated scope settled
+    /// as its own driver memory, which that scope books under `StorageTag::Sanitizer`, so the
+    /// bytes are booked once and never inside the deployment's quota; they come back to serving's
+    /// figure only as the scope gives them up.
+    #[test]
+    fn serving_driver_bytes_leave_out_an_isolated_scope_driver_memory() {
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
+        crate::context::device_state(dev).add_created_bytes(10_000);
+        let pages = reserve(dev, 2_000, NvmlPresence::Counted).unwrap();
+        pages.mark_nvml_live();
+
+        // NVML states 50 000 bytes for the process: 10 000 created, 2 000 private pages, and
+        // 38 000 of driver memory, all of it serving's while no isolated scope settled any.
+        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+
+        let sanitizer = PrivateScope::new();
+        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+        {
+            let _entered = sanitizer.enter();
+            let _registered = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
+            window.settle_total(15_000).unwrap();
+        }
+
+        // The sanitizer's communicator and modules grew NVML's figure by 15 000 bytes.
+        assert_eq!(sanitizer.driver_bytes(dev), 15_000);
+        assert_eq!(serving_driver_bytes(dev, 65_000), 38_000);
+
+        sanitizer.reset_driver_bytes(dev);
+        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+        assert_eq!(serving_driver_bytes(dev, 65_000), 53_000);
+        drop(pages);
     }
 
     #[test]
