@@ -1469,17 +1469,22 @@ fn protected_table_hardware_fault_isolation() {
             let ro = tables.ro_lease().unwrap();
             let err = match mode.as_str() {
                 "write_table_ro" => {
-                    fault_probe::write_u32(device, &stream, ro.address(), 0xDEAD_BEEF)
+                    fault_probe::write_u32(background, device, &stream, ro.address(), 0xDEAD_BEEF)
                         .expect_err("write to table_ro must fault")
                 }
-                "write_guard_before" => {
-                    fault_probe::write_u32(device, &stream, tables.guard_before_address(), 0x1234)
-                        .expect_err("write to leading GuardPage must fault")
-                }
+                "write_guard_before" => fault_probe::write_u32(
+                    background,
+                    device,
+                    &stream,
+                    tables.guard_before_address(),
+                    0x1234,
+                )
+                .expect_err("write to leading GuardPage must fault"),
                 "read_guard_after" => {
                     let scratch =
                         platform::DeviceAllocation::linear(background, device, 64).unwrap();
                     fault_probe::read_u32(
+                        background,
                         device,
                         &stream,
                         tables.guard_after_address(),

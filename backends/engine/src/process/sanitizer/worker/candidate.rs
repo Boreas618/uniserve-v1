@@ -53,7 +53,7 @@ pub(super) struct Candidate {
     /// The page-locked staging one step of the replacement runner carves, reserved for as long
     /// as the candidate lives ([`super::rank::reserve_staging`]); `None` for a candidate
     /// that steps on its rank's own runner, whose staging the rank holds.
-    pub(super) staging: Option<platform::PinnedReservation>,
+    pub(super) _staging: Option<platform::PinnedReservation>,
 }
 
 /// Collects canonical sorted kernel descriptor entries (`operator|entry` plus `module:<key>`)
@@ -192,7 +192,7 @@ pub(super) fn build_replaced_candidates(
                             kernel_entries,
                             replacement: None,
                             opens: 0,
-                            staging: None,
+                            _staging: None,
                         })
                     },
                 )
@@ -506,7 +506,7 @@ fn remodel_rank(
         kernel_entries,
         replacement: Some((opened.model, Arc::new(Mutex::new(*runner)), region, order)),
         opens: opened.opens,
-        staging,
+        _staging: staging,
     })
 }
 

@@ -735,7 +735,10 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         // 2 GiB Private via `platform::private::reserve`, and settles 5 GiB Process via
         // `MeasuredWindow`.
         let slot1 = connect_slot(1, claim1);
-        let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+        let guard1 = hub
+            .register_slot(background, 1, Arc::clone(&slot1))
+            .unwrap()
+            .unwrap();
         let baseline_ctx = 512 << 20;
         hub.record_baseline_process(baseline_ctx);
         assert_eq!(
@@ -761,7 +764,10 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         // (never 10 GiB / 4 GiB), while snapshotting Epoch 1's retiring footprint (5 GiB - 512 MiB
         // process above shared primary context, 2 GiB private) strictly for Epoch 2.
         let slot2 = connect_slot(2, claim2);
-        let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+        let guard2 = hub
+            .register_slot(background, 2, Arc::clone(&slot2))
+            .unwrap()
+            .unwrap();
         assert_eq!(totals_by_tag(&slot2.this), (5 << 30, 2 << 30));
         // Re-recording baseline on Epoch 2 must not overwrite Epoch 1's primary-context baseline.
         hub.record_baseline_process(5 << 30);
@@ -797,7 +803,10 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         // nor Epoch 2 may retain duplicate reservations (zero triple-counting), and Epoch 3 captures
         // the combined retiring footprint while preserving Epoch 2's snapshot.
         let slot3 = connect_slot(3, claim3);
-        let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
+        let guard3 = hub
+            .register_slot(background, 3, Arc::clone(&slot3))
+            .unwrap()
+            .unwrap();
         assert_eq!(totals_by_tag(&slot3.this), (6500 << 20, 3 << 30));
         assert_eq!(
             hub.co_resident_predecessor(3),
@@ -810,7 +819,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         // Epoch 3 fails and drops its guard: ownership returns cleanly to Epoch 2 with no duplicate
         // reservations, Epoch 3's snapshot is cleared, and Epoch 2's snapshot stays intact because
         // Epoch 1 is still co-resident.
-        drop(guard3);
+        guard3.retire(background);
         drop(slot3);
         assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
         assert_eq!(
@@ -837,7 +846,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         .unwrap();
         w3.settle_total(5 << 30).unwrap();
         drop(priv2);
-        drop(guard2);
+        guard2.retire(background);
         drop(slot2);
         assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
         assert_eq!(
@@ -849,7 +858,10 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         // Epoch 1 drops, Epoch 2 is now solo and its co-resident predecessor snapshot must clear to
         // zero immediately.
         let slot2b = connect_slot(2, claim2);
-        let guard2b = hub.register_slot(2, Arc::clone(&slot2b)).unwrap().unwrap();
+        let guard2b = hub
+            .register_slot(background, 2, Arc::clone(&slot2b))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             hub.co_resident_predecessor(2),
             CoResidentPredecessor {
@@ -858,7 +870,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
             }
         );
         drop(priv1);
-        drop(guard1);
+        guard1.retire(background);
         drop(slot1);
         assert_eq!(
             hub.co_resident_predecessor(2),
@@ -867,7 +879,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         );
 
         // Final slot unwinds cleanly.
-        drop(guard2b);
+        guard2b.retire(background);
         drop(slot2b);
     });
 }
@@ -970,7 +982,10 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
 
             // E1 starts: baseline + e1_proc, e1_priv.
             let slot1 = connect_slot(1, claim1);
-            let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+            let guard1 = hub
+                .register_slot(background, 1, Arc::clone(&slot1))
+                .unwrap()
+                .unwrap();
             hub.record_baseline_process(baseline);
             let priv1 = platform::private::reserve(
                 device,
@@ -979,7 +994,6 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
             )
             .unwrap();
             let w1 = platform::private::MeasuredWindow::enter(
-                background,
                 background,
                 device,
                 StorageTag::Process,
@@ -990,7 +1004,10 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
 
             // E2 starts over E1, then adds e2_proc and e2_priv.
             let slot2 = connect_slot(2, claim2);
-            let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+            let guard2 = hub
+                .register_slot(background, 2, Arc::clone(&slot2))
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 hub.co_resident_predecessor(2),
                 CoResidentPredecessor {
@@ -1006,7 +1023,6 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
             .unwrap();
             let w2 = platform::private::MeasuredWindow::enter(
                 background,
-                background,
                 device,
                 StorageTag::Process,
                 baseline + e1_proc + e2_proc,
@@ -1016,7 +1032,10 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
 
             // E3 starts over [E1, E2].
             let slot3 = connect_slot(3, claim3);
-            let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
+            let guard3 = hub
+                .register_slot(background, 3, Arc::clone(&slot3))
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 hub.co_resident_predecessor(3),
                 CoResidentPredecessor {
@@ -1028,7 +1047,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
             if retire_e1_first {
                 // Retire E1 first -> [E2, E3]: E2 becomes solo-oldest (0 pred), E3 sees only E2.
                 drop(priv1);
-                drop(guard1);
+                guard1.retire(background);
                 drop(slot1);
                 assert_eq!(
                     hub.co_resident_predecessor(2),
@@ -1043,7 +1062,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                 );
                 // Retire E2 next -> [E3] solo: E3 clears to 0.
                 drop(priv2);
-                drop(guard2);
+                guard2.retire(background);
                 drop(slot2);
                 assert_eq!(
                     hub.co_resident_predecessor(3),
@@ -1052,7 +1071,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
             } else {
                 // Retire E2 first -> [E1, E3]: E2 cleared, E3 sees only E1.
                 drop(priv2);
-                drop(guard2);
+                guard2.retire(background);
                 drop(slot2);
                 assert_eq!(
                     hub.co_resident_predecessor(2),
@@ -1067,7 +1086,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                 );
                 // Retire E1 next -> [E3] solo: E3 clears to 0.
                 drop(priv1);
-                drop(guard1);
+                guard1.retire(background);
                 drop(slot1);
                 assert_eq!(
                     hub.co_resident_predecessor(3),
@@ -1075,7 +1094,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                 );
             }
 
-            drop(guard3);
+            guard3.retire(background);
             drop(slot3);
         };
 
@@ -1180,7 +1199,10 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
         // Epoch 1 registers, allocates a 2 GiB resident cross-epoch `PrivateReservation` plus a
         // transient 1 GiB reservation that drops before Epoch 1 exits.
         let slot1 = connect_slot(1, claim1);
-        let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+        let guard1 = hub
+            .register_slot(background, 1, Arc::clone(&slot1))
+            .unwrap()
+            .unwrap();
         let resident =
             platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
                 .unwrap();
@@ -1194,7 +1216,7 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
         assert_eq!(private_total(&slot1.this), 2 << 30);
 
         // Last slot (Epoch 1) exits while `resident` remains alive across the epoch boundary.
-        drop(guard1);
+        guard1.retire(background);
         drop(slot1);
         assert_eq!(
             platform::private::reserved_bytes(device),
@@ -1206,7 +1228,10 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
         // 2 GiB resident delta onto the freshly reset `hub.ledger`, so Storage Server must show
         // exactly 2 GiB (never 4 GiB double-counting).
         let slot2 = connect_slot(2, claim2);
-        let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+        let guard2 = hub
+            .register_slot(background, 2, Arc::clone(&slot2))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             private_total(&slot2.this),
             2 << 30,
@@ -1218,7 +1243,7 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
         platform::private::flush_releases(background);
         assert_eq!(private_total(&slot2.this), 0);
 
-        drop(guard2);
+        guard2.retire(background);
         drop(slot2);
     });
 }
@@ -2103,118 +2128,127 @@ fn release_keys_error_preserves_local_ledger_until_unretain_succeeds() {
 /// whatever [`EpochContext`] is active in thread-local storage on the creating or calling thread.
 #[test]
 fn storage_client_uses_explicit_storage_context_independent_of_thread_local_epoch_context() {
-    use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    use crate::process::control::host::{CancelSignal, EpochContext};
+        use crate::process::control::host::{CancelSignal, EpochContext};
 
-    let server = StorageServer::start();
+        let server = StorageServer::start();
 
-    let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
-        Arc::new(
-            MockRuntime::open_with_capacity(
-                DeviceKind::Cpu,
-                &RuntimeConfig {
-                    devices: vec![DeviceId(0)],
-                    slab_bytes: Some(slab_bytes),
-                    preallocate_bytes: Vec::new(),
-                },
-                1 << 30,
-                2 << 20,
+        let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+            Arc::new(
+                MockRuntime::open_with_capacity(
+                    background,
+                    DeviceKind::Cpu,
+                    &RuntimeConfig {
+                        devices: vec![DeviceId(0)],
+                        slab_bytes: Some(slab_bytes),
+                        preallocate_bytes: Vec::new(),
+                    },
+                    1 << 30,
+                    2 << 20,
+                )
+                .expect("open mock runtime"),
             )
-            .expect("open mock runtime"),
+        };
+
+        let rt_explicit = make_runtime(16 << 20);
+        let rt_tls = make_runtime(64 << 20);
+        let buffers_explicit = Arc::new(DeviceBufferRegistry::new());
+        let buffers_tls = Arc::new(DeviceBufferRegistry::new());
+        let cancel_explicit = Arc::new(CancelSignal::default());
+        let cancel_tls = Arc::new(CancelSignal::default());
+
+        let mut tls_ctx = EpochContext::default();
+        tls_ctx.runtime = Some(Arc::clone(&rt_tls));
+        tls_ctx.device_buffers = Some(Arc::clone(&buffers_tls));
+        tls_ctx.cancel = Some(Arc::clone(&cancel_tls));
+
+        let (client_explicit, client_default) = {
+            let _guard = tls_ctx.enter();
+            let explicit = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                StorageContext::new(
+                    Some(Arc::clone(&rt_explicit)),
+                    Some(Arc::clone(&buffers_explicit)),
+                    Some(Arc::clone(&cancel_explicit)),
+                ),
+            )
+            .expect("connect head with explicit context");
+            let default = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                2,
+                2,
+                server.claim(2),
+                StorageContext::default(),
+            )
+            .expect("connect head with default context");
+
+            // Even while `tls_ctx` is active on this thread, each client exposes only its own context.
+            assert_eq!(
+                explicit
+                    .runtime()
+                    .expect("explicit runtime")
+                    .slab_pool()
+                    .slab_bytes(background, DeviceId(0))
+                    .unwrap(),
+                16 << 20
+            );
+            assert!(Arc::ptr_eq(explicit.device_buffers(), &buffers_explicit));
+            assert!(Arc::ptr_eq(
+                explicit.cancel().expect("explicit cancel"),
+                &cancel_explicit
+            ));
+
+            assert!(default.runtime().is_none());
+            assert!(!Arc::ptr_eq(default.device_buffers(), &buffers_tls));
+            assert!(default.cancel().is_none());
+
+            (explicit, default)
+        };
+
+        // Querying from a fresh thread with no thread-local `EpochContext` preserves the exact
+        // explicitly bound handles.
+        let buffers_check = Arc::clone(&buffers_explicit);
+        let cancel_check = Arc::clone(&cancel_explicit);
+        // A fresh thread of its own capability, as every thread that queries a slab pool holds.
+        platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                assert_eq!(
+                    client_explicit
+                        .runtime()
+                        .expect("explicit runtime on fresh thread")
+                        .slab_pool()
+                        .slab_bytes(background, DeviceId(0))
+                        .unwrap(),
+                    16 << 20
+                );
+                assert!(Arc::ptr_eq(
+                    client_explicit.device_buffers(),
+                    &buffers_check
+                ));
+                assert!(Arc::ptr_eq(
+                    client_explicit
+                        .cancel()
+                        .expect("explicit cancel on fresh thread"),
+                    &cancel_check
+                ));
+                assert!(client_default.runtime().is_none());
+                assert!(client_default.cancel().is_none());
+            },
         )
-    };
-
-    let rt_explicit = make_runtime(16 << 20);
-    let rt_tls = make_runtime(64 << 20);
-    let buffers_explicit = Arc::new(DeviceBufferRegistry::new());
-    let buffers_tls = Arc::new(DeviceBufferRegistry::new());
-    let cancel_explicit = Arc::new(CancelSignal::default());
-    let cancel_tls = Arc::new(CancelSignal::default());
-
-    let mut tls_ctx = EpochContext::default();
-    tls_ctx.runtime = Some(Arc::clone(&rt_tls));
-    tls_ctx.device_buffers = Some(Arc::clone(&buffers_tls));
-    tls_ctx.cancel = Some(Arc::clone(&cancel_tls));
-
-    let (client_explicit, client_default) = {
-        let _guard = tls_ctx.enter();
-        let explicit = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            1,
-            1,
-            server.claim(1),
-            StorageContext::new(
-                Some(Arc::clone(&rt_explicit)),
-                Some(Arc::clone(&buffers_explicit)),
-                Some(Arc::clone(&cancel_explicit)),
-            ),
-        )
-        .expect("connect head with explicit context");
-        let default = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            2,
-            2,
-            server.claim(2),
-            StorageContext::default(),
-        )
-        .expect("connect head with default context");
-
-        // Even while `tls_ctx` is active on this thread, each client exposes only its own context.
-        assert_eq!(
-            explicit
-                .runtime()
-                .expect("explicit runtime")
-                .slab_pool()
-                .slab_bytes(DeviceId(0))
-                .unwrap(),
-            16 << 20
-        );
-        assert!(Arc::ptr_eq(explicit.device_buffers(), &buffers_explicit));
-        assert!(Arc::ptr_eq(
-            explicit.cancel().expect("explicit cancel"),
-            &cancel_explicit
-        ));
-
-        assert!(default.runtime().is_none());
-        assert!(!Arc::ptr_eq(default.device_buffers(), &buffers_tls));
-        assert!(default.cancel().is_none());
-
-        (explicit, default)
-    };
-
-    // Querying from a fresh thread with no thread-local `EpochContext` preserves the exact
-    // explicitly bound handles.
-    let buffers_check = Arc::clone(&buffers_explicit);
-    let cancel_check = Arc::clone(&cancel_explicit);
-    std::thread::spawn(move || {
-        assert_eq!(
-            client_explicit
-                .runtime()
-                .expect("explicit runtime on fresh thread")
-                .slab_pool()
-                .slab_bytes(DeviceId(0))
-                .unwrap(),
-            16 << 20
-        );
-        assert!(Arc::ptr_eq(
-            client_explicit.device_buffers(),
-            &buffers_check
-        ));
-        assert!(Arc::ptr_eq(
-            client_explicit
-                .cancel()
-                .expect("explicit cancel on fresh thread"),
-            &cancel_check
-        ));
-        assert!(client_default.runtime().is_none());
-        assert!(client_default.cancel().is_none());
-    })
-    .join()
-    .expect("fresh thread check succeeds");
+        .expect("the operating system starts a thread")
+        .join()
+        .expect("fresh thread check succeeds");
+    });
 }
 
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only
