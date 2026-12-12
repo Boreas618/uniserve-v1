@@ -515,6 +515,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         Request::Instance => seq![24u8],
         Request::Lease { arena } => seq![25u8] + spec_u32_to_le_bytes(arena),
         Request::Owners => seq![26u8],
+        Request::Admission { open } => seq![33u8, if open { 1u8 } else { 0u8 }],
         Request::Take { owner, session, lent, class, at, count } => {
             seq![28u8]
                 + spec_u64_to_le_bytes(owner.0)
@@ -677,7 +678,8 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
         Request::Instance
         | Request::Lease { .. }
         | Request::Owners
-        | Request::Take { .. } => true,
+        | Request::Take { .. }
+        | Request::Admission { .. } => true,
         Request::SwapOut { reservations, .. } => reservations@.len() <= u32::MAX,
     }
 }

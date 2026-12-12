@@ -237,6 +237,55 @@ fn finish_initial_listing(
     }
 }
 
+/// A drain closes the session's admission in the buffer pool, so the pool learns that the
+/// session attaches no owner from then on (`Request::Admission`); the `Resume` that cancels the
+/// drain opens it again before the scheduler admits anything.
+#[test]
+fn a_drain_closes_the_session_s_admission_and_a_resume_opens_it_again() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        false,
+        true,
+        reply_tx,
+    ));
+    sched.step();
+    let drained = drain_requests(&mut pool);
+    let closed = drained
+        .iter()
+        .position(|(_, request)| *request == Request::Admission { open: false })
+        .unwrap_or_else(|| panic!("the drain closes the admission: {drained:?}"));
+    assert!(
+        drained[..closed]
+            .iter()
+            .all(|(_, request)| !matches!(request, Request::Lend { .. })),
+        "the admission closes before any lend: {drained:?}"
+    );
+    for (id, request) in &drained {
+        if matches!(request, Request::Admission { .. }) {
+            push_completion(&mut pool, *id, Completion::Done);
+        }
+    }
+
+    sched.apply(Message::Resume);
+    sched.step();
+    let resumed = drain_requests(&mut pool);
+    let opened = resumed
+        .iter()
+        .position(|(_, request)| *request == Request::Admission { open: true })
+        .unwrap_or_else(|| panic!("the resume opens the admission: {resumed:?}"));
+    assert!(
+        resumed[..opened]
+            .iter()
+            .all(|(_, request)| !matches!(request, Request::Attach { .. })),
+        "the admission opens before any attach: {resumed:?}"
+    );
+}
+
 /// Regression for event-driven shrinking drain: when a shrinking drain's final `SetTarget(0)`
 /// returns `bytes > 0`:
 ///   1. The short shrink emits `Request::List` (`relist_shrunk`) without spinning `Request::Evict`

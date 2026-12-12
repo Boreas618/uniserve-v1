@@ -2261,6 +2261,11 @@ impl BufferPool {
     /// The deadline of `task` passes: the task is told to stop, and its request is answered with
     /// what was found, except an import's, which its end answers. Its copies keep their blocks
     /// until it ends (R9).
+    ///
+    /// Its proof runs in a prover instance of its own: it re-establishes the whole invariant
+    /// after one copy list changes, and the shared instance's context of the pool's other state
+    /// otherwise outweighs it.
+    #[verifier::spinoff_prover]
     fn pass_deadline(&mut self, task: (QueueId, RequestId))
         requires
             old(self).inv(),

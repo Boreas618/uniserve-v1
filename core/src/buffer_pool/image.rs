@@ -79,7 +79,12 @@ use super::{blocks_disjoint, free_blocks_wf};
 /// Format 26 ([`BLOCK_NUMBERS`]) names every block by the pool's own number and states the
 /// pool's free block list, which an older image leaves out: a pool restored from such an image
 /// numbers its blocks by their place in the image and has no empty slot in its block table.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 26);
+///
+/// Format 27 states the sessions whose admission is closed (`Snapshot::admission_closed`), which
+/// an older image leaves out: a pool restored from such an image takes every session as one that
+/// may still attach an owner, so a drained session bounds a newer session's growth again until it
+/// closes.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 27);
 
 /// The first image format that names every block by the pool's own number and states the pool's
 /// free block list ([`Snapshot::block_numbers`], [`Snapshot::free_blocks`]).
@@ -162,6 +167,11 @@ pub struct Snapshot {
     /// [`BLOCK_NUMBERS`], whose pool has no empty slot.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) free_blocks: Option<Vec<BlockId>>,
+    /// The sessions whose admission is closed (`Request::Admission`); `None` in an image of a
+    /// format before [`CLOSED_ADMISSIONS`], which leaves the field out, so a build that reads only
+    /// those formats reads the image.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) admission_closed: Option<Vec<ClientId>>,
 }
 
 // -------------------------------------------------------------------------
@@ -247,6 +257,7 @@ pub(crate) ghost struct PoolState {
     pub(crate) mapped: Map<(ClientId, u8), u32>,
     pub(crate) unpublished: Map<UnpublishedKey, UnpublishedItem>,
     pub(crate) held_ends: Seq<HeldEnd>,
+    pub(crate) admission_closed: Seq<ClientId>,
 }
 
 /// The move ends an image's optional list states: none when the image's format has no such list.
@@ -463,6 +474,7 @@ impl Snapshot {
             mapped: pairs_map(self.mapped@),
             unpublished: pairs_map(self.unpublished@),
             held_ends: held_ends_state(self.held_ends),
+            admission_closed: closed_sessions(self.admission_closed),
         }
     }
 }
@@ -511,6 +523,7 @@ impl BufferPool {
             mapped: self.topology.mapped.map_view(),
             unpublished: self.paging.unpublished.map_view(),
             held_ends: self.paging.held_ends@,
+            admission_closed: self.topology.admission_closed@,
         }
     }
 
@@ -564,6 +577,7 @@ impl BufferPool {
         &&& self.topology.mapped == other.topology.mapped
         &&& self.paging.unpublished == other.paging.unpublished
         &&& self.paging.held_ends == other.paging.held_ends
+        &&& self.topology.admission_closed@ == other.topology.admission_closed@
     }
 }
 
@@ -610,6 +624,14 @@ fn vec_reverse<T>(mut v: Vec<T>) -> (res: Vec<T>)
         }
     }
     out
+}
+
+/// The sessions whose admission an image states closed: none when it leaves them out.
+pub open(crate) spec fn closed_sessions(closed: Option<Vec<ClientId>>) -> Seq<ClientId> {
+    match closed {
+        Some(sessions) => sessions@,
+        None => Seq::empty(),
+    }
 }
 
 /// Inserts an ordered list of `(K, V)` pairs into a fresh [`DenseMap`], preserving last-wins
@@ -913,6 +935,22 @@ fn owners_into_map(
                 assert(owner_wf(value));
                 lemma_pairs_map_push(orig, i as int);
                 assert(map.map_view() =~= before.insert(key, value));
+                // Every table of the inserted owner is sorted (`owner_wf`), and every other
+                // owner's tables are the ones the map held before.
+                assert forall|o: (ClientId, OwnerId), cls: int|
+                    #![trigger map.map_view()[o].tables@[cls]]
+                    map.map_view().dom().contains(o) && 0 <= cls < map.map_view()[o].tables@.len()
+                    implies table_sorted(map.map_view()[o].tables@[cls]@)
+                by {
+                    if o == key {
+                        assert(map.map_view()[o] == value);
+                        assert(table_sorted(value.tables@[cls]@));
+                    } else {
+                        assert(before.dom().contains(o));
+                        assert(map.map_view()[o] == before[o]);
+                        assert(table_sorted(before[o].tables@[cls]@));
+                    }
+                };
             }
             i = i + 1;
         }
@@ -2511,6 +2549,7 @@ impl BufferPool {
             held_ends: raw_held_ends,
             block_numbers: raw_block_numbers,
             free_blocks: raw_free_blocks,
+            admission_closed: raw_admission_closed,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2638,6 +2677,10 @@ impl BufferPool {
         let responses = pairs_into_map(raw_responses);
         let sessions = pairs_into_map(raw_sessions);
         let trial = pairs_into_map(raw_trial);
+        let admission_closed: Vec<ClientId> = match raw_admission_closed {
+            Some(closed) => closed,
+            None => Vec::new(),
+        };
         let numbers = pairs_into_map(raw_numbers);
         let holds = pairs_into_map(raw_holds);
         let lends = pairs_into_map(raw_lends);
@@ -2829,6 +2872,7 @@ impl BufferPool {
                 sessions,
                 trial,
                 issued,
+                admission_closed,
             },
             workload: super::workload::Workload {
                 owners,
@@ -3286,6 +3330,7 @@ impl BufferPool {
                 after: held.after.clone(),
             })
             .collect();
+        let admission_closed = Some(self.topology.admission_closed.clone());
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
@@ -3383,6 +3428,7 @@ impl BufferPool {
             held_ends: Some(held_ends),
             block_numbers: own_numbers.then(|| held.iter().map(|&(bid, _, _)| bid).collect()),
             free_blocks: own_numbers.then(|| self.store.free_blocks.clone()),
+            admission_closed,
         })
     }
 
@@ -3420,6 +3466,10 @@ pub(crate) const SWAP_COPIES: u32 = 24;
 /// block (`Snapshot::held_ends`).
 pub(crate) const HELD_ENDS: u32 = 25;
 
+/// The first image format that states the sessions whose admission is closed
+/// (`Snapshot::admission_closed`).
+const CLOSED_ADMISSIONS: u32 = 27;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -3439,6 +3489,11 @@ impl Snapshot {
     /// before 25, a move end held back while a live copy reads the moved block
     /// (`Snapshot::held_ends`): the pool gives the end to its ledger once the copies that read
     /// the block ended, after which the pool can be stated.
+    ///
+    /// A format before [`CLOSED_ADMISSIONS`] leaves out the sessions whose admission is closed:
+    /// the build that reads it takes each of them as one that may still attach an owner, which
+    /// only bounds a newer session's growth by it again and never lets a session step past the
+    /// units it maps, so the image is stated rather than refused.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
         // Every state `format` cannot state is refused before any field is left out, so a refused
         // snapshot is the snapshot it was.
@@ -3502,6 +3557,9 @@ impl Snapshot {
             for ledger in &mut self.ledgers {
                 ledger.pending_migrate = None;
             }
+        }
+        if format < CLOSED_ADMISSIONS {
+            self.admission_closed = None;
         }
         Ok(())
     }

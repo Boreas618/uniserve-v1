@@ -44,6 +44,28 @@ pub(crate) open spec fn spaces_numbered(spaces: nat, quota: nat, segments: nat) 
     &&& segments == spaces
 }
 
+/// A sequence with `v` pushed holds exactly what it held and `v`.
+proof fn lemma_push_contains_exactly(s: Seq<ClientId>, v: ClientId)
+    ensures
+        forall|x: ClientId| #[trigger] s.push(v).contains(x) <==> (s.contains(x) || x == v),
+{
+    assert forall|x: ClientId| #[trigger] s.push(v).contains(x) <==> (s.contains(x) || x == v) by {
+        if s.push(v).contains(x) {
+            let i = choose|i: int| 0 <= i < s.push(v).len() && s.push(v)[i] == x;
+            if i < s.len() {
+                assert(s[i] == x);
+            }
+        }
+        if s.contains(x) {
+            let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
+            assert(s.push(v)[i] == x);
+        }
+        if x == v {
+            assert(s.push(v)[s.len() as int] == v);
+        }
+    };
+}
+
 /// Regions, memory spaces, free quotas, segment tables, open sessions, trial epochs, and per-session
 /// classes owned by [`BufferPool`].
 pub(crate) struct Topology {
@@ -73,6 +95,10 @@ pub(crate) struct Topology {
     /// The reservations of host region units issued so far ([`Region::reserve`]): the next one
     /// takes the number past it, so no two reservations of the pool's life share a number.
     pub(crate) issued: u64,
+    /// The open sessions whose admission is closed (`Request::Admission`), each once: each
+    /// attaches no owner until it opens its admission again, so once it holds no owner it has not
+    /// lent it runs no step. A pool holds a few sessions, so a list serves.
+    pub(crate) admission_closed: Vec<ClientId>,
 }
 
 impl Topology {
@@ -106,6 +132,7 @@ impl Topology {
             res.sessions.keys_spec() =~= Seq::empty(),
             res.sessions.vals_spec() =~= Seq::empty(),
             res.trial.dom_spec() =~= Set::empty(),
+            res.admission_closed@ == Seq::<ClientId>::empty(),
     {
         proof {
             reveal(spaces_numbered);
@@ -122,7 +149,105 @@ impl Topology {
             sessions: DenseMap::new(),
             trial: DenseMap::new(),
             issued: 0,
+            admission_closed: Vec::new(),
         }
+    }
+
+    /// Whether the admission of session `client` is closed.
+    pub(crate) fn admission_closed_contains(&self, client: ClientId) -> (res: bool)
+        ensures
+            res == self.admission_closed@.contains(client),
+    {
+        let mut i: usize = 0;
+        while i < self.admission_closed.len()
+            invariant
+                0 <= i <= self.admission_closed@.len(),
+                forall|j: int| 0 <= j < i ==> self.admission_closed@[j] != client,
+            decreases self.admission_closed@.len() - i,
+        {
+            if self.admission_closed[i] == client {
+                proof {
+                    assert(self.admission_closed@[i as int] == client);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Closes the admission of session `client`.
+    pub(crate) fn close_admission(&mut self, client: ClientId)
+        ensures
+            final(self).admission_closed@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).admission_closed@.contains(other)
+                    == old(self).admission_closed@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+    {
+        if !self.admission_closed_contains(client) {
+            proof {
+                lemma_push_contains_exactly(self.admission_closed@, client);
+            }
+            self.admission_closed.push(client);
+        }
+    }
+
+    /// Opens the admission of session `client` again.
+    pub(crate) fn open_admission(&mut self, client: ClientId)
+        ensures
+            !final(self).admission_closed@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).admission_closed@.contains(other)
+                    == old(self).admission_closed@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+    {
+        let mut kept: Vec<ClientId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.admission_closed.len()
+            invariant
+                0 <= i <= self.admission_closed@.len(),
+                forall|c: ClientId| kept@.contains(c) <==>
+                    (c != client && self.admission_closed@.subrange(0, i as int).contains(c)),
+            decreases self.admission_closed@.len() - i,
+        {
+            let c = self.admission_closed[i];
+            proof {
+                assert(self.admission_closed@.subrange(0, i as int + 1)
+                    =~= self.admission_closed@.subrange(0, i as int).push(c));
+                lemma_push_contains_exactly(self.admission_closed@.subrange(0, i as int), c);
+                lemma_push_contains_exactly(kept@, c);
+            }
+            if c != client {
+                kept.push(c);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.admission_closed@.subrange(0, self.admission_closed@.len() as int)
+                =~= self.admission_closed@);
+        }
+        self.admission_closed = kept;
     }
 
     pub(crate) fn classes_find(&self, client: ClientId) -> (res: Option<usize>)

@@ -1332,6 +1332,11 @@ impl BufferPool {
     }
 
     /// Removes page set `set` from `self.paging.placing`, transferring its block references into `ghost_held`.
+    ///
+    /// Its proof runs in a prover instance of its own: it re-establishes the reference counts of
+    /// every block after one placement leaves, which the shared instance's context of the pool's
+    /// other state otherwise outweighs.
+    #[verifier::spinoff_prover]
     pub(crate) fn placing_remove(&mut self, set: u64) -> (res: Option<Placing>)
         requires
             old(self).inv(),
