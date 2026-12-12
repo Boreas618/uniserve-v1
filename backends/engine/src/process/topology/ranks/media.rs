@@ -209,7 +209,7 @@ impl ModelRunner {
                     == Some(proto::checkpoint::RootFile::ModularIndex),
                 &config.chat,
             )),
-            Modules::of(&config.builtins, config.package.as_ref()),
+            Modules::of(&config.builtins, config.package.as_deref()),
         ))
     }
 

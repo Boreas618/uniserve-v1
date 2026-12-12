@@ -306,26 +306,26 @@ pub(super) fn run_epoch(
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
-        let builtins = launch.engine_config.builtins.clone();
+        let builtins = Arc::clone(&launch.engine_config.builtins);
         let package = launch.engine_config.package.clone();
         let schedule_ctx = ctx.clone();
         let schedule = std::thread::Builder::new()
             .name("engine-schedule-load".to_owned())
             .spawn(move || {
                 let _ctx = schedule_ctx.enter();
-                generation::schedule(&builtins, package.as_ref())
+                generation::schedule(&builtins, package.as_deref())
             })
             .context("starting schedule module load")?;
         // The packages' device slices, which a module built without them builds on demand, are
         // built beside the ranks' start too: only the schedulers' keys wait for them.
-        let builtins = launch.engine_config.builtins.clone();
+        let builtins = Arc::clone(&launch.engine_config.builtins);
         let package = launch.engine_config.package.clone();
         let slices_ctx = ctx;
         let slices = std::thread::Builder::new()
             .name("engine-slices".to_owned())
             .spawn(move || {
                 let _ctx = slices_ctx.enter();
-                crate::modules::slices(&builtins, package.as_ref())
+                crate::modules::slices(&builtins, package.as_deref())
                     .context("building the packages' device slices")
             })
             .context("starting the device slices' build")?;

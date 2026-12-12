@@ -190,8 +190,8 @@ impl Program {
     /// The packages `config` serves with, to be built by the engine that receives them.
     pub fn of(config: &proto::config::EngineConfig) -> Self {
         Self {
-            builtins: config.builtins.clone(),
-            package: config.package.clone(),
+            builtins: (*config.builtins).clone(),
+            package: config.package.as_deref().cloned(),
             built: None,
         }
     }
@@ -206,7 +206,7 @@ impl Program {
 
     /// Whether `config` serves with this program's packages.
     pub fn serves(&self, config: &proto::config::EngineConfig) -> bool {
-        self.builtins == config.builtins && self.package == config.package
+        self.builtins == *config.builtins && self.package.as_ref() == config.package.as_deref()
     }
 }
 

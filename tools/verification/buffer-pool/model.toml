@@ -21,7 +21,7 @@ configs = [
   "MC_Core", "MC_Copies", "MC_Handoff", "MC_Trial", "MC_TrialTiers", "MC_Resize",
   "MC_Tiers", "MC_Loss", "MC_LossCopies", "MC_Finality", "MC_FinalityCross",
   "MC_Cross", "MC_HostParts", "MC_HostSplit", "MC_RegionMemory", "MC_CapTail",
-  "MC_ResizeOrder", "MC_ImportDedup",
+  "MC_ResizeOrder", "MC_ImportDedup", "MC_ReclaimReserve",
   { label = "MC_ArenaLeaseCarry", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry" },
   { label = "MC_CapTailLive", module = "MC_CapTail", config = "MC_CapTailLive" },
   { label = "MC_ResizeOrder FairSpec", module = "MC_ResizeOrder", live = true, live_properties = ["ResizeOrderFinality"] },
@@ -71,6 +71,7 @@ hazards = [
   { module = "MC_ImportDedup", hazards = "CrossSessionDedupLeak", expected = "SessionScopedImportDedup" },
   { module = "MC_ImportDedup", hazards = "UnfinishedImportDedup", expected = "CompletedOnly" },
   { module = "MC_ImportDedup", hazards = "LeakedImportDedupOnClose", expected = "SessionScopedImportDedup|NoLeakOnClose" },
+  { module = "MC_ReclaimReserve", hazards = "UnreservedTakesReserved", only = "ReservedStoreSucceeds", expected = "ReservedStoreSucceeds" },
   { label = "MC_ArenaLeaseCarry StaleCarriedAfterLease", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry", hazards = "StaleCarriedAfterLease", expected = "NoStaleCarryReuse" },
   { label = "MC_CapTailLive DeadlockedDrainedLenderCap", module = "MC_CapTail", config = "MC_CapTailLive", hazards = "DeadlockedDrainedLenderCap", expected = "DrainedLenderUnblocksSuccessor" },
   { label = "MC_CapTailLive WaitingForLendReturn", module = "MC_CapTail", config = "MC_CapTailLive", hazards = "WaitingForLendReturn", expected = "DrainedLenderUnblocksSuccessor" },
@@ -90,6 +91,7 @@ checks = [
 witnesses = [
   { module = "MC_ResizeOrder", names = ["NoGrowth", "NoRetryUpcall", "NoDelivered"] },
   { module = "MC_ImportDedup", names = ["NoDedupReuse", "NoImportFail", "NoSessionClose", "NoTakeAdopt"] },
+  { module = "MC_ReclaimReserve", names = ["NoReservedStore", "NoContention"] },
 ]
 
 [suite.parts.liveness]

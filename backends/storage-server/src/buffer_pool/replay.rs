@@ -291,6 +291,156 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     Ok((replayed, requests))
 }
 
+/// What a pool sent its queue pairs after an input: each completion and each question or move
+/// it asked an allocator, with its queue pair and request number, as an operator reads it, in
+/// the order the thread writes them. Drains the pool's and `held`'s outputs.
+fn sent(pool: &mut BufferPool, held: &mut Held) -> Vec<(super::QueueId, String)> {
+    let mut sent = Vec::new();
+    while let Some((queue, request, completion)) = pool.next_completion() {
+        sent.push((queue, format!("request {}: {completion:?}", request.0)));
+    }
+    while let Some((queue, completion)) = held.asked.pop_front() {
+        sent.push((queue, format!("asked: {completion:?}")));
+    }
+    super::log::discard_effects(pool, held);
+    sent
+}
+
+/// The image a switchover makes of `pool`.
+fn image_of(pool: &BufferPool) -> Result<Vec<u8>, String> {
+    super::serde_image::to_newest(pool)
+}
+
+/// Where two images first differ, as their snapshots' debug renderings show it.
+fn first_difference(one: &[u8], other: &[u8]) -> String {
+    let shown = |bytes: &[u8]| {
+        rmp_serde::from_slice::<hlse_core::buffer_pool::Snapshot>(bytes)
+            .map(|snapshot| format!("{snapshot:?}"))
+            .unwrap_or_else(|error| format!("<{error}>"))
+    };
+    let (one, other) = (shown(one), shown(other));
+    let at = one
+        .bytes()
+        .zip(other.bytes())
+        .position(|(a, b)| a != b)
+        .unwrap_or(one.len().min(other.len()));
+    let from = at.saturating_sub(400);
+    format!(
+        "at character {at}: ...{}... against ...{}...",
+        one.get(from..(at + 300).min(one.len())).unwrap_or_default(),
+        other
+            .get(from..(at + 300).min(other.len()))
+            .unwrap_or_default()
+    )
+}
+
+/// A pool handed over at one input of a trace: the successor's pool, restored from the image
+/// the run's pool had after that input, and the inputs it has still to act on beside the run's.
+struct Successor {
+    /// The byte of the trace's input after which the pool was handed over.
+    at: u64,
+    pool: BufferPool,
+    held: Held,
+    left: usize,
+}
+
+/// Hands the pool of a trace over at every `every`-th input, as a Storage Server's switchover
+/// does (`super::log`), and checks that the successor goes on as the run did: the successor's
+/// pool is restored from the image the run's pool has after that input, with the tokens of what
+/// it asked held as the thread holds them, and acts on the trace's next `span` inputs beside the
+/// run's pool. After each, both must send their queue pairs the same completions and questions
+/// and wait for the same answers ([`super::outstanding::Awaited`]); and the image the successor's
+/// pool makes as it is restored must be the image it was restored from. An input after which a
+/// maintenance is pending is passed over, as the
+/// switchover drains maintenance before it makes the image, and so is one after which a
+/// revocation is unanswered, which the switchover passes at its boundary rather than in the
+/// image.
+///
+/// Returns how many handovers were checked and how many inputs the trace holds.
+///
+/// # Errors
+///
+/// The first input at which a successor differs from the run's pool, naming the input after
+/// which it was handed over and what differs; or a trace that does not read.
+pub fn handover(inputs: &Path, every: usize, span: usize) -> Result<(u64, u64), String> {
+    let bytes = std::fs::read(inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;
+    let mut records = Vec::new();
+    for (at, kind, body) in frames(&bytes)? {
+        if kind == CLOCK {
+            continue;
+        }
+        let input = Input::decode(kind, body)
+            .map_err(|error| format!("the input at byte {at}: {error}"))?;
+        records.push((at, input));
+    }
+
+    let mut pool = BufferPool::new((0, 0));
+    let mut held = Held::default();
+    let mut names = SessionNames::default();
+    let mut successors: Vec<Successor> = Vec::new();
+    let mut checked = 0u64;
+    for (index, (at, input)) in records.iter().enumerate() {
+        let stated = stated_input(&pool, &names, input);
+        apply(&mut pool, &mut held, input)
+            .map_err(|error| format!("the input at byte {at} ({stated}): {error}"))?;
+        names.update(&pool.open_sessions());
+        let ours = sent(&mut pool, &mut held);
+        let awaited = super::outstanding::Awaited::of(&pool);
+        for successor in &mut successors {
+            let named = || {
+                format!(
+                    "handed over after the input at byte {}, at the input at byte {at} ({stated})",
+                    successor.at
+                )
+            };
+            apply(&mut successor.pool, &mut successor.held, input)
+                .map_err(|error| format!("{}: the successor: {error}", named()))?;
+            let theirs = sent(&mut successor.pool, &mut successor.held);
+            if theirs != ours {
+                return Err(format!(
+                    "{}: the run's pool sent {ours:?}, the successor's {theirs:?}",
+                    named()
+                ));
+            }
+            if let Some(difference) =
+                awaited.difference(&super::outstanding::Awaited::of(&successor.pool))
+            {
+                return Err(format!(
+                    "{}: the run's pool and the successor's wait for other answers: {difference}",
+                    named()
+                ));
+            }
+            successor.left -= 1;
+        }
+        let before = successors.len();
+        successors.retain(|successor| successor.left > 0);
+        checked += (before - successors.len()) as u64;
+
+        if (index + 1) % every == 0 && !pool.has_pending_maintenance() && held.revoking.is_empty() {
+            let image = image_of(&pool)?;
+            let (restored, tokens) = super::serde_image::from_slice(&image)
+                .map_err(|error| format!("the image after the input at byte {at}: {error}"))?;
+            // The successor's pool states the image it was restored from.
+            let again = image_of(&restored)?;
+            if again != image {
+                return Err(format!(
+                    "the image after the input at byte {at} restores a pool whose image differs: {}",
+                    first_difference(&image, &again)
+                ));
+            }
+            let mut successor_held = Held::default();
+            successor_held.outstanding.resume(tokens);
+            successors.push(Successor {
+                at: *at,
+                pool: restored,
+                held: successor_held,
+                left: span,
+            });
+        }
+    }
+    Ok((checked, records.len() as u64))
+}
+
 /// The region condition of a replay: R10 read against the responses the run
 /// recorded. Each memory space's memory is what the trace states it was
 /// granted: the units of the segments an admitted `Open` stated and an admitted
@@ -543,6 +693,15 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         }
         Input::DetachHost(client, region, _) => {
             format!("detach-host s={} r={region}", session(*client))
+        }
+        Input::ReserveHost(client, region, units) => {
+            format!("reserve-host s={} r={region} u={units}", session(*client))
+        }
+        Input::GrowHost(client, region, units) => {
+            format!("grow-host s={} r={region} u={units}", session(*client))
+        }
+        Input::EndReservation(client, reservation) => {
+            format!("end-reservation s={} n={reservation}", session(*client))
         }
     }
 }

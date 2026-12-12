@@ -99,8 +99,7 @@ pub(crate) use types::Budget;
 pub use types::{
     BatchFailure, BoundMode, Bounded, Ceilings, ChunkHolders, Clock, DemotedUnheld, Error,
     Executor, ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, Mapping,
-    ModelCheckpoint,
-    Output, Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
+    ModelCheckpoint, Output, Refusal, Reservations, SegmentHolders, StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -282,16 +281,21 @@ pub enum Message {
     /// once its lend stands and once it holds nothing in this epoch's device memory
     /// ([`Scheduler::hand`]).
     Hand(storage::protocol::RequestKey, Sender<Handed>),
-    /// The switch's host region holds the units the handed request named by the key takes: its
-    /// lent owner's pages are swapped out to the host ([`Scheduler::swap_out`]).
-    SwapOut(storage::protocol::RequestKey),
+    /// The switch's host region holds the reserved units the handed request named by the key
+    /// takes: its lent owner's pages are swapped out to the host under those reservations
+    /// ([`Scheduler::swap_out`]).
+    SwapOut(storage::protocol::RequestKey, Reservations),
     /// The requests whose lends stand now, by their names across epochs
     /// ([`Scheduler::standing_lends`]).
     Lends(Sender<Vec<storage::protocol::RequestKey>>),
-    /// Rechecks the selected blocks before releasing or copying them.
+    /// Keeps on the host the unheld blocks among the published blocks past a reclaim bound of
+    /// region `u8` and reclaims the rest, rechecking each as its turn comes. The stores of a
+    /// class the [`Reservations`] name take their units from that reservation alone, which the
+    /// engine made for this tail's host copies ([`Message::TailDemand`]).
     DemoteUnheld(
         u8,
         std::sync::Arc<[storage::protocol::CachedBlock]>,
+        Reservations,
         Sender<DemotedUnheld>,
     ),
     /// Enables switch-time temporary host offload/load for the given context classes.
@@ -1236,15 +1240,15 @@ impl Scheduler {
             Message::Fence(region, bytes) => self.set_fence(region, bytes),
             Message::Unfence => self.unfence(),
             Message::Hand(key, reply) => self.hand(key, reply),
-            Message::SwapOut(key) => self.swap_out(key),
+            Message::SwapOut(key, reservations) => self.swap_out(key, reservations),
             Message::Lends(reply) => {
                 let _ = reply.send(self.standing_lends());
             }
-            Message::DemoteUnheld(region, blocks, reply) => {
-                self.demote_unheld(region, &blocks, reply);
+            Message::DemoteUnheld(region, blocks, reservations, reply) => {
+                self.demote_unheld(region, &blocks, reservations, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
-                self.tier.attach_switch_host(classes, bps);
+                self.attach_host(classes, bps);
                 let _ = reply.send(());
             }
             Message::DetachHost(classes, reply) => self.detach_host(classes, reply),

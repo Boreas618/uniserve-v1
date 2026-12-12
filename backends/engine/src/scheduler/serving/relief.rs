@@ -961,7 +961,9 @@ impl Scheduler {
                 |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
                 |key| {
                     eviction_demotes.contains(key)
-                        || storing.get(key).is_some_and(|store| store.demotes())
+                        || storing
+                            .get(key)
+                            .is_some_and(|storing| storing.store.demotes())
                         || loading.iter().any(|l| {
                             !l.yielding && l.group == index && l.protected_keys.contains(key)
                         })
@@ -1423,7 +1425,9 @@ impl Scheduler {
                 |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
                 |key| {
                     eviction_demotes.contains(key)
-                        || storing.get(key).is_some_and(|store| store.demotes())
+                        || storing
+                            .get(key)
+                            .is_some_and(|storing| storing.store.demotes())
                 },
             );
             unheld.extend(oldest.into_iter().map(|(block, _)| block));

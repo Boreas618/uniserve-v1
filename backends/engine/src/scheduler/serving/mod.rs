@@ -158,14 +158,18 @@ impl Scheduler {
     /// `next`); the step's `Grow`s leave together, stamped per group; the tokens committed are
     /// sent at the end. Returns `(granted_reclaims, schedule_faulted)`.
     pub(super) fn perform(&mut self) -> (u64, bool) {
-        self.perform_into(None)
+        self.perform_into(None, None)
     }
 
     /// Performs every output the machine queued, optionally recording every `Output::Store` key
-    /// queued into `issued_stores`, and returns `(granted_reclaims, schedule_faulted)`.
+    /// queued into `issued_stores`, and returns `(granted_reclaims, schedule_faulted)`. Each
+    /// store emitted takes its units from the reservation `reservations` names for its class
+    /// (a reclaim's stores, [`super::Reservations`]); with none, or for a class they do not
+    /// name, from the free units no reservation holds.
     pub(super) fn perform_into(
         &mut self,
         mut issued_stores: Option<&mut HashSet<storage::Key>>,
+        reservations: Option<&super::Reservations>,
     ) -> (u64, bool) {
         let mut grows = Vec::new();
         let mut emitted = Vec::new();
@@ -214,7 +218,7 @@ impl Scheduler {
                 Output::Import(import) => self.import(import),
                 Output::Return(token) => self.give_lend_back(token),
                 Output::Store(store) => {
-                    if let Some(key) = self.store(store)
+                    if let Some(key) = self.store(store, reservations)
                         && let Some(issued) = issued_stores.as_deref_mut()
                     {
                         issued.insert(key);
@@ -1091,7 +1095,8 @@ impl Scheduler {
             group,
             function: function.clone(),
             // Stamped as every batch is (`Scheduler::seal`): the worker runs it under the
-            // generation it serves, and starts what the copy budget admits.
+            // generation it serves, starts the queued copies and carries the moves the copy
+            // budget admits.
             kernels: self.policy.generations.kernels(),
             schedule: self.policy.generations.schedule(),
             revision: self.policy.budget.revision,

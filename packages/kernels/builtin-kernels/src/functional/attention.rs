@@ -965,6 +965,9 @@ mod tests {
         let (sm100_res, sm100_launches) = run_sparse(Ok(Properties {
             capability: (10, 0),
             multiprocessors: 148,
+            memory_bandwidth: 0,
+            bf16_throughput: None,
+            nvfp4_throughput: None,
         }));
         assert!(sm100_res.is_ok(), "SM100 should succeed: {sm100_res:?}");
         assert_eq!(sm100_launches, 1);
@@ -972,6 +975,9 @@ mod tests {
         let (sm90_res, sm90_launches) = run_sparse(Ok(Properties {
             capability: (9, 0),
             multiprocessors: 132,
+            memory_bandwidth: 0,
+            bf16_throughput: None,
+            nvfp4_throughput: None,
         }));
         let err = sm90_res.unwrap_err().to_string();
         assert!(err.contains("requires SM100"), "unexpected error: {err}");

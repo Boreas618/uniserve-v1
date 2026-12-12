@@ -9,6 +9,7 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use service::lock;
 
+use super::host::HostReservations;
 use super::{
     ReclaimCandidate, ReleaseContext, ReleaseTally, gpu_reclaim_info, tail_plan,
     unshared_tail_start,
@@ -17,7 +18,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{
     self, PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, ask,
 };
-use crate::scheduler::Message;
+use crate::scheduler::{Message, Reservations};
 use crate::storage::pool::info::DualLayout;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
@@ -96,7 +97,14 @@ pub(super) fn return_peer_borrowed_segments(
                      target_units: u32,
                      _deadline: Option<Instant>,
                      _yields: bool| {
-        ctx.ask_bound(peer_inbox, peer_scheduler, peer_region, target_units)
+        // A peer's return of its tail stores nothing on the host.
+        ctx.ask_bound(
+            peer_inbox,
+            peer_scheduler,
+            peer_region,
+            target_units,
+            Reservations::default(),
+        )
     };
     let target = PeerReturnTarget {
         index: candidate.index,
@@ -451,51 +459,68 @@ pub(super) fn partial_release_from(
 }
 
 /// The plan a bound of a region's tail follows once the host keeps the tail's unheld blocks: the
-/// first segment it releases and the units it keeps.
-pub(super) struct SavedTail {
+/// first segment it releases, the units it keeps, and the reservations of host units the tail's
+/// stores take, which end once it is dropped.
+pub(super) struct SavedTail<'a> {
     pub(super) first: usize,
     pub(super) kept: u32,
+    pub(super) reservations: HostReservations<'a>,
 }
 
 /// A bound may only cover complete segments whose blocks can be preserved.
 /// If the whole suffix cannot fit, the last segment is the smallest possible
 /// release. Its shortfall is the extra capacity required to make any progress.
-pub(super) fn offload_tail_unheld(
-    ctx: &ReleaseContext<'_>,
+pub(super) fn offload_tail_unheld<'a>(
+    ctx: &ReleaseContext<'a>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     plan: (usize, u32),
     state: Option<&crate::scheduler::TailState>,
     tally: &mut ReleaseTally,
-) -> Result<Option<SavedTail>> {
+) -> Result<Option<SavedTail<'a>>> {
     let Some(tail) = state else {
         return Ok(Some(SavedTail {
             first: plan.0,
             kept: plan.1,
+            reservations: HostReservations::none(ctx.head),
         }));
     };
-    let mut missing = save_tail(ctx, inbox, candidate, plan.1, tail)?;
+    let mut missing = match save_tail(ctx, inbox, candidate, plan.1, tail)? {
+        Ok(reservations) => {
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
+            return Ok(Some(SavedTail {
+                first: plan.0,
+                kept: plan.1,
+                reservations,
+            }));
+        }
+        Err(missing) => missing,
+    };
     if ctx.is_cancelled() {
         return Ok(None);
-    }
-    if missing == 0 {
-        return Ok(Some(SavedTail {
-            first: plan.0,
-            kept: plan.1,
-        }));
     }
     let last = candidate.table.len() - 1;
     if plan.0 < last {
         let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
-        let last_missing = save_tail(ctx, inbox, candidate, kept, &tail)?;
-        missing = last_missing;
+        match save_tail(ctx, inbox, candidate, kept, &tail)? {
+            Ok(reservations) => {
+                if ctx.is_cancelled() {
+                    return Ok(None);
+                }
+                return Ok(Some(SavedTail {
+                    first: last,
+                    kept,
+                    reservations,
+                }));
+            }
+            Err(last_missing) => missing = last_missing,
+        }
         if ctx.is_cancelled() {
             return Ok(None);
-        }
-        if missing == 0 {
-            return Ok(Some(SavedTail { first: last, kept }));
         }
     }
     tally.host_shortfall = Some(
@@ -506,24 +531,31 @@ pub(super) fn offload_tail_unheld(
     Ok(None)
 }
 
+/// What [`save_tail`] answers: the reservations the tail's stores take, or the host bytes the
+/// tail lacks.
+type KeptTail<'a> = std::result::Result<HostReservations<'a>, u64>;
+
 /// Keeps on the host the published blocks no request holds whose pages lie past `kept` units of
 /// the region: resolves those pages to their blocks by address, has the scheduler count the host
-/// copies they need ([`crate::scheduler::Message::TailDemand`]), attaches that much switch-time
-/// host memory and demotes them. Returns the additional host bytes needed, without copying any
-/// block, when the host cannot keep them all.
-fn save_tail(
-    ctx: &ReleaseContext<'_>,
+/// copies they need ([`crate::scheduler::Message::TailDemand`]), reserves that many units of
+/// switch-time host memory ([`super::host::reserve_switch_host`]) and demotes the unheld blocks
+/// under the reservations. Nothing is demoted before every reservation stands. Returns the
+/// reservations, or the additional host bytes needed, without copying any block, when the host
+/// cannot keep them all.
+fn save_tail<'a>(
+    ctx: &ReleaseContext<'a>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
     tail: &crate::scheduler::TailState,
-) -> Result<u64> {
+) -> Result<KeptTail<'a>> {
     let region = candidate.number;
+    let none = || Ok(Ok(HostReservations::none(ctx.head)));
     if ctx.is_cancelled()
         || tail.reach <= kept
         || (tail.past_unowned == 0 && tail.past_running == 0)
     {
-        return Ok(0);
+        return none();
     }
 
     // The scheduler owns physical placement while the pool owns cache
@@ -533,7 +565,7 @@ fn save_tail(
     })?
     .remove(0);
     if pages.offsets.is_empty() {
-        return Ok(0);
+        return none();
     }
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         ctx.head.cached_blocks(&candidate.name, pages)?.into();
@@ -541,29 +573,22 @@ fn save_tail(
         Message::TailDemand(Arc::clone(&blocks), reply)
     })?
     .remove(0);
-    let is_cancelled = || ctx.is_cancelled();
-    let host = super::host::HostContext {
-        schedulers: ctx.schedulers,
-        head: ctx.head,
-        binding: ctx.binding,
-        switch_host: ctx.switch_host,
-        config: ctx.config,
-        gpu: ctx.gpu,
-        host_link_bps: ctx.host_link_bps,
-        is_cancelled: &is_cancelled,
+    let reservations = match super::host::reserve_switch_host(ctx, &demand)? {
+        Ok(reservations) => reservations,
+        Err(missing) => return Ok(Err(missing)),
     };
-    let missing = super::host::ensure_switch_host_attached(
-        &host,
-        &tail.hosted_by_class,
-        &demand,
-    )?;
-    if missing != 0 || ctx.is_cancelled() {
-        return Ok(missing);
+    if !ctx.is_cancelled() && !blocks.is_empty() {
+        demote_tail(
+            ctx,
+            inbox,
+            candidate,
+            kept,
+            tail,
+            &blocks,
+            reservations.reservations(),
+        )?;
     }
-    if !blocks.is_empty() {
-        demote_tail(ctx, inbox, candidate, kept, tail, &blocks)?;
-    }
-    Ok(0)
+    Ok(Ok(reservations))
 }
 
 /// Stores on the host the published blocks past `kept` units of the candidate's region that no
@@ -576,11 +601,12 @@ fn demote_tail(
     kept: u32,
     tail: &crate::scheduler::TailState,
     blocks: &Arc<[storage::protocol::CachedBlock]>,
+    reservations: Reservations,
 ) -> Result<()> {
     let region = candidate.number;
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, Arc::clone(blocks), reply)
+        Message::DemoteUnheld(region, Arc::clone(blocks), reservations.clone(), reply)
     })?
     .into_iter()
     .next()

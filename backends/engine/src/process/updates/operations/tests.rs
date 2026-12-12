@@ -495,7 +495,6 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
         running_reach: if past_running > 0 { reach } else { 0 },
         past_unowned: 0,
         past_running,
-        hosted_by_class: Vec::new(),
         pending_demand: 0,
     };
 
@@ -1235,11 +1234,10 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         running_reach: 0,
                         past_unowned: 0,
                         past_running: 0,
-                        hosted_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -1892,11 +1890,10 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         running_reach,
                         past_unowned: 0,
                         past_running,
-                        hosted_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2331,11 +2328,10 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         running_reach,
                         past_unowned: 0,
                         past_running: 0,
-                        hosted_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2786,11 +2782,10 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                         running_reach,
                         past_unowned: 0,
                         past_running,
-                        hosted_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -3190,7 +3185,6 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                         running_reach,
                         past_unowned: 0,
                         past_running: usize::from(region == rw_num && held()),
-                        hosted_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -3220,7 +3214,7 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                 Message::Lends(reply) => {
                     let _ = reply.send(vec![holder, standing]);
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(DemotedUnheld::default());
                 }
                 Message::Bound(region, units, _, _, reply) => {

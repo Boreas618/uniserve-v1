@@ -111,7 +111,7 @@ fn modules_alone(
     serving: &EngineConfig,
     target: &EngineConfig,
 ) -> bool {
-    let modules = |config: &EngineConfig| (config.builtins.clone(), config.package.clone());
+    let modules = |config: &EngineConfig| (Arc::clone(&config.builtins), config.package.clone());
     let kernels = |config: &EngineConfig| {
         (
             config.builtins.kernels.clone(),
@@ -256,10 +256,10 @@ async fn hold_sources(
     let mut copies = tokio::task::JoinSet::new();
     for host in hosts {
         let control = Arc::clone(control);
-        let (package, builtins) = (target.package.clone(), target.builtins.clone());
+        let (package, builtins) = (target.package.clone(), Arc::clone(&target.builtins));
         copies.spawn_blocking(move || {
             control
-                .hold_source(&host, (package.as_ref(), &builtins))
+                .hold_source(&host, (package.as_deref(), &builtins))
                 .with_context(|| {
                     format!(
                         "giving {host} the target's sources before asking which weights its \
@@ -880,8 +880,8 @@ impl Leader {
         let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
         hold_sources(&control, &client, target).await?;
         let asked = EngineOp::ReadAddedWeights {
-            builtins: target.builtins.clone(),
-            package: target.package.clone(),
+            builtins: (*target.builtins).clone(),
+            package: target.package.as_deref().cloned(),
         };
         let added = match client.operate(asked).await {
             Ok(EngineReply::AddedWeights(added)) => added,

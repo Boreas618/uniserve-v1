@@ -59,7 +59,13 @@ use super::{
 /// Format 22 states each ledger's pending step-end `migrate` (`LedgerSnapshot::pending_migrate`),
 /// which a format-21 image leaves out: a pool restored from such an image asks no step-end
 /// `migrate` the imaged pool had pending.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 22);
+///
+/// Format 23 adds the reservations of host region units: each region's reservations
+/// (`Region::reserved`), the count of reservations issued (`Snapshot::issued`), the records of
+/// reserving, growing and ending, and the ring's reserved store and host eviction requests
+/// (variants 30 through 32). An image of an older format states no reservation, which is what a pool
+/// of that format held.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 23);
 
 verus! {
 
@@ -116,6 +122,11 @@ pub struct Snapshot {
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
     /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
+    /// The reservations of host region units the pool issued ([`Topology::issued`]). The last of
+    /// the image's fields, left out while none was issued; an image written in a format before
+    /// reservations states none (it can only once no region holds a reservation).
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "crate::buffer_pool::image::is_zero"))]
+    pub(crate) issued: u64,
 }
 
 // -------------------------------------------------------------------------
@@ -1627,7 +1638,10 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
         decreases pins@.len() - pi,
     {
         let (ro_key, page) = pins[pi];
-        let mut target_key: Option<LedgerId> = None;
+        // The first other ledger holding the page's arena, by its index: the pin is restored in
+        // place, so the ledgers keep the order the image states them in, which the pool's
+        // iterations over its ledgers follow.
+        let mut target: Option<usize> = None;
         let len = ledgers.len();
         let mut li: usize = 0;
         while li < len
@@ -1635,26 +1649,36 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
                 ledgers.wf(),
                 len == ledgers.keys_spec().len(),
                 0 <= li <= len,
+                match target {
+                    Some(t) => t < len,
+                    None => true,
+                },
             decreases len - li,
         {
             let k = *ledgers.key_at(li);
-            if (k.0.0 != ro_key.0.0 || k.0.1 != ro_key.0.1 || k.1 != ro_key.1)
+            if target.is_none()
+                && (k.0.0 != ro_key.0.0 || k.0.1 != ro_key.0.1 || k.1 != ro_key.1)
                 && ledgers.val_at(li).arena_bytes(page.arena).is_some()
             {
-                target_key = Some(k);
-                break;
+                target = Some(li);
             }
             li = li + 1;
         }
-        if let Some(rw_key) = target_key {
+        if let Some(rw) = target {
+            proof {
+                ledgers.lemma_map_view_at(rw as int);
+            }
+            let ghost rw_key = ledgers.keys_spec()[rw as int];
             let ghost pre_map = ledgers.map_view();
-            if let Some(mut rw_ledger) = ledgers.remove(&rw_key) {
+            {
+                let mut rw_ledger = super::arena::Arenas::vacant();
+                ledgers.swap_val(rw, &mut rw_ledger);
                 proof {
                     assert(pre_map.dom().contains(rw_key));
                     assert(rw_ledger == pre_map[rw_key]);
                 }
                 rw_ledger.restore_page_pin(page);
-                let _ = ledgers.insert(rw_key, rw_ledger);
+                ledgers.swap_val(rw, &mut rw_ledger);
                 proof {
                     let post_map = ledgers.map_view();
                     assert forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q)
@@ -1964,6 +1988,7 @@ impl BufferPool {
             dual_borrowed: raw_dual_borrowed,
             mapped: raw_mapped,
             unpublished: raw_unpublished,
+            issued: raw_issued,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2310,6 +2335,7 @@ impl BufferPool {
                 classes,
                 sessions,
                 trial,
+                issued: raw_issued,
             },
             workload: super::workload::Workload {
                 owners,
@@ -2381,8 +2407,21 @@ impl BufferPool {
 
 } // verus!
 
+/// Whether `value` is its type's zero: an image leaves such a trailing count out, which a reader
+/// of any format takes back as zero.
+#[cfg(all(not(verus_keep_ghost), feature = "serde"))]
+pub(crate) fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 impl BufferPool {
     /// Captures the pool's whole state as a portable [`Snapshot`].
+    ///
+    /// Every map is stated in the order the pool iterates it, and the pool restored from the
+    /// snapshot ([`BufferPool::from_snapshot`]) iterates it in the same order: the pool steps its
+    /// ledgers, scans its owners and flushes its retries in that order, so a pool a handover's
+    /// successor restores asks the same questions in the same order as the pool it was made from
+    /// (`buffer-pool-verify handover`).
     ///
     /// # Errors
     ///
@@ -2448,7 +2487,6 @@ impl BufferPool {
                 },
             ));
         }
-        cache.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
 
         let mut owners = Vec::with_capacity(self.workload.owners.len());
         for (&key, found) in self.workload.owners.iter() {
@@ -2474,7 +2512,6 @@ impl BufferPool {
                 },
             ));
         }
-        owners.sort_unstable_by_key(|&(k, _)| k);
 
         let mut groups = Vec::with_capacity(self.workload.groups.len());
         for (&key, found) in self.workload.groups.iter() {
@@ -2572,7 +2609,6 @@ impl BufferPool {
                 },
             ));
         }
-        groups.sort_unstable_by_key(|&(k, _)| k);
 
         let mut copies = Vec::with_capacity(self.workload.copies.len());
         for (&key, found) in self.workload.copies.iter() {
@@ -2593,7 +2629,6 @@ impl BufferPool {
             }
             copies.push((key, mapped));
         }
-        copies.sort_unstable_by_key(|&(k, _)| k);
 
         let mut holds = Vec::with_capacity(self.store.holds.len());
         for (&holder, blks) in self.store.holds.iter() {
@@ -2603,7 +2638,6 @@ impl BufferPool {
             }
             holds.push((holder, mapped));
         }
-        holds.sort_unstable_by_key(|&(h, _)| h);
 
         let mut borrows = Vec::with_capacity(self.handoffs.borrows.len());
         for (&key, blks) in self.handoffs.borrows.iter() {
@@ -2613,7 +2647,6 @@ impl BufferPool {
             }
             borrows.push((key, mapped));
         }
-        borrows.sort_unstable_by_key(|&(k, _)| k);
 
         // The allocators' questions and moves are tokens the backend takes as they leave: a
         // snapshot is made once it took them, and states the questions and moves open in the
@@ -2637,7 +2670,6 @@ impl BufferPool {
                 .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?;
             ledgers.push(snap);
         }
-        ledgers.sort_unstable_by_key(|l| (l.owner, l.tag));
 
         let mut placing = Vec::with_capacity(self.paging.placing.len());
         for (&set, waiting) in self.paging.placing.iter() {
@@ -2662,99 +2694,83 @@ impl BufferPool {
                 },
             ));
         }
-        placing.sort_unstable_by_key(|(set, _)| *set);
 
         let mut places = Vec::with_capacity(self.paging.places.len());
         for (&place, &bid) in self.paging.places.iter() {
             places.push((place, remap(bid as BlockId)? as u64));
         }
-        places.sort_unstable_by_key(|(place, _)| *place);
 
-        let mut lends: Vec<((ClientId, OwnerId), (u64, u16))> =
+        let lends: Vec<((ClientId, OwnerId), (u64, u16))> =
             self.handoffs.lends.iter().map(|(&k, &v)| (k, v)).collect();
-        lends.sort_unstable_by_key(|&((c, o), _)| (c, o));
 
         let mut imported_sources: Vec<(ImportSourceKey, BlockId)> =
             Vec::with_capacity(self.handoffs.imported_sources.len());
         for (&k, &bid) in self.handoffs.imported_sources.iter() {
             imported_sources.push((k, remap(bid)?));
         }
-        imported_sources.sort_unstable_by_key(|&(k, _)| {
-            (k.client, k.group.0, k.class, k.source_client, k.source_uid)
-        });
 
-        let mut classes: Vec<(ClientId, (Vec<Class>, u8))> = self
+        let classes: Vec<(ClientId, (Vec<Class>, u8))> = self
             .topology
             .classes
             .iter()
             .map(|(&client, (classes, traj))| (client, (classes.clone(), *traj)))
             .collect();
-        classes.sort_unstable_by_key(|(c, _)| *c);
 
-        let mut responses: Vec<((QueueId, RequestId), Vec<Key>)> = self
+        let responses: Vec<((QueueId, RequestId), Vec<Key>)> = self
             .workload
             .responses
             .iter()
             .map(|(&key, ks)| (key, ks.clone()))
             .collect();
-        responses.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut sessions: Vec<(ClientId, u64)> = self
+        let sessions: Vec<(ClientId, u64)> = self
             .topology
             .sessions
             .iter()
             .map(|(&c, &e)| (c, e))
             .collect();
-        sessions.sort_unstable_by_key(|&(c, _)| c);
 
-        let mut trial: Vec<(u64, bool)> =
-            self.topology.trial.iter().map(|(&e, &t)| (e, t)).collect();
-        trial.sort_unstable_by_key(|&(e, _)| e);
+        let trial: Vec<(u64, bool)> = self.topology.trial.iter().map(|(&e, &t)| (e, t)).collect();
 
-        let mut numbers: Vec<(QueueId, (u64, u64))> = self
+        let numbers: Vec<(QueueId, (u64, u64))> = self
             .workload
             .numbers
             .iter()
             .map(|(&q, &n)| (q, n))
             .collect();
-        numbers.sort_unstable_by_key(|&(q, _)| q);
 
-        let mut imports: Vec<((QueueId, RequestId), Import)> = self
+        let imports: Vec<((QueueId, RequestId), Import)> = self
             .handoffs
             .imports
             .iter()
             .map(|(&key, imp)| (key, imp.clone()))
             .collect();
-        imports.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut follows: Vec<((QueueId, RequestId), Follow)> = self
+        let follows: Vec<((QueueId, RequestId), Follow)> = self
             .handoffs
             .follows
             .iter()
             .map(|(&key, fl)| (key, fl.clone()))
             .collect();
-        follows.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)> = self
+        let peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)> = self
             .handoffs
             .peer_follows
             .iter()
             .map(|(&key, pf)| (key, pf.clone()))
             .collect();
-        peer_follows.sort_unstable_by_key(|&(k, _)| k);
 
-        // A transfer names no block, so it needs no renumbering.
-        let mut transfers: Vec<((ClientId, OwnerId), Transfer)> = self
+        // A transfer names no block, so it needs no renumbering. The image states the transfers
+        // in the order the pool keeps them, so a successor's replay steps them alike.
+        let transfers: Vec<((ClientId, OwnerId), Transfer)> = self
             .handoffs
             .transfers
             .iter()
             .map(|(key, transfer)| (*key, transfer.clone()))
             .collect();
-        transfers.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut mapped: Vec<((ClientId, u8), u32)> =
+        let mapped: Vec<((ClientId, u8), u32)> =
             self.topology.mapped.iter().map(|(&k, &v)| (k, v)).collect();
-        mapped.sort_unstable_by_key(|&(k, _)| k);
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
@@ -2765,7 +2781,6 @@ impl BufferPool {
                 unpublished.push(((new_bid, page_index, arena), remapped));
             }
         }
-        unpublished.sort_unstable_by_key(|&(k, _)| k);
 
         Ok(Snapshot {
             classes,
@@ -2790,6 +2805,8 @@ impl BufferPool {
                     free_units: r.free_units,
                     immutable_partner: r.immutable_partner,
                     target_units: r.target_units,
+                    reserved: r.reserved.clone(),
+                    reserved_units: r.reserved_units,
                 })
                 .collect(),
             spaces: self.topology.spaces.clone(),
@@ -2844,6 +2861,7 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
+            issued: self.topology.issued,
         })
     }
 
@@ -2869,6 +2887,10 @@ impl BufferPool {
 /// (`LedgerSnapshot::pending_migrate`).
 const PENDING_MIGRATE: u32 = 22;
 
+/// The first image format that states the reservations of host region units
+/// (`Region::reserved`, `Snapshot::issued`).
+const HOST_RESERVATIONS: u32 = 23;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -2879,8 +2901,26 @@ impl Snapshot {
     /// Refuses, changing nothing, a state that `format` cannot state, which the pool leaves by
     /// itself: a ledger whose step-end `migrate` waits for the open question to close
     /// (`Arenas::pending_migrate`) in a format before 22. The snapshot of the pool once the
-    /// question closed, which asks that `migrate`, can be stated.
+    /// question closed, which asks that `migrate`, can be stated. In a format before 23, a
+    /// region that holds a reservation of its units (`Region::reserved`): a reservation ends with
+    /// the reclaim whose stores take it, or with its session or region, after which the pool can
+    /// be stated, its count of reservations issued left out.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < HOST_RESERVATIONS {
+            if self
+                .regions
+                .iter()
+                .any(|region| !region.reserved.is_empty())
+            {
+                return Err(format!(
+                    "a host region holds a reservation of its units, which an image of format \
+                     {format} cannot state"
+                ));
+            }
+            // With no reservation the regions' reserved units are none, and both fields are
+            // left out of the encoding; the count of reservations issued is left out with them.
+            self.issued = 0;
+        }
         if format < PENDING_MIGRATE {
             if self
                 .ledgers

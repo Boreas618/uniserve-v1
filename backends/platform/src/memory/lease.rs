@@ -881,6 +881,13 @@ impl<T> Event<Pending, T> {
         &mut self.value
     }
 
+    /// Whether the work holds nothing: no point on a stream and no lease. Nothing of it remains to
+    /// wait for or to return, so it ended as it was made, and a wait for it returns at once
+    /// without a call to the driver.
+    pub fn holds_nothing(&self) -> bool {
+        self.inner.state.points.is_empty() && self.inner.leases.is_empty()
+    }
+
     /// A wait handle for a single recorded point elsewhere (for example on a lander thread);
     /// `None` once observed or when the event tracks zero or multiple points.
     pub fn watch(&self) -> Option<crate::Watch> {

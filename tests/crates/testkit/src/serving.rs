@@ -383,7 +383,7 @@ pub fn launch() -> EngineArgs {
         profiling: Default::default(),
         kv_events: Default::default(),
         package: None,
-        builtins: crate::builtins::package(),
+        builtins: std::sync::Arc::new(crate::builtins::package()),
     };
 
     let mut launch = EngineArgs::new(config);

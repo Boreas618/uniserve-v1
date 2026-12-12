@@ -54,6 +54,7 @@ mod workload;
 pub use arena::{Allocate, Migrate, Move};
 pub use machine::{Input, Output, PoolView, SpanEvent};
 pub use pages::Reply;
+pub use sessions::Reserved;
 
 use std::time::Duration;
 use vstd::prelude::*;

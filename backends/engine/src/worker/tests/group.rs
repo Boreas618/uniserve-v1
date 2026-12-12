@@ -375,6 +375,7 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
         group: GROUP,
         keys: vec![storage::Key([4; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -386,18 +387,22 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
     };
     map(&route, 0, 10, store, copy);
 
-    // The next batch, number 2, runs it on each rank and returns its `Finish` with its stamp.
-    let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
+    // The next batch, number 2, starts it on each rank and returns its start.
+    let (_, starts) = returned_by(&route.submit(reading(2, 2)).unwrap());
+    assert_eq!(starts, started(&[(10, true)]));
+
+    // The batch after it runs no copy and returns no start.
+    let (_, requests) = returned_by(&route.submit(reading(3, 2)).unwrap());
+    assert!(requests.is_empty());
+
+    // The copy's `Finish`, once it ended on every rank, carries the stamp of the batch it
+    // started with, whatever batch ran since.
     let finish = Request::Finish {
         copy: runtime::RequestId(10),
         ok: true,
         after: vec![(GROUP, 2)],
     };
-    assert_eq!(requests, [finish]);
-
-    // The batch after it runs no copy and returns no `Finish`.
-    let (_, requests) = returned_by(&route.submit(reading(3, 2)).unwrap());
-    assert!(requests.is_empty());
+    assert_eq!(ended(&route, starts), [finish]);
 
     let copies: Vec<String> = entries(&log)
         .into_iter()
@@ -472,6 +477,7 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
         group: GROUP,
         keys: vec![key],
         tier: Medium::Host,
+        reservation: None,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -482,6 +488,25 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
         parts: Vec::new(),
     };
     map(route, 0, id, store, copy);
+}
+
+/// The starts of `copies` a batch returns: each copy's `Finish`, `ok` when its runner issued it,
+/// neither applied nor stamped.
+fn started(copies: &[(u64, bool)]) -> Vec<Request> {
+    copies
+        .iter()
+        .map(|&(copy, ok)| Request::Finish {
+            copy: runtime::RequestId(copy),
+            ok,
+            after: Vec::new(),
+        })
+        .collect()
+}
+
+/// What `route`'s group returns for `starts`, the starts of copies a batch returned, handed back
+/// to it as a stamp as the executor hands them: each copy's `Finish`, once it ended on every rank.
+fn ended(route: &Route, starts: Vec<Request>) -> Vec<Request> {
+    returned_by(&route.stamp(GROUP, starts).unwrap()).1
 }
 
 /// The `Finish` that reports each of `copies` run, stamped with the batch numbered `sequence`.
@@ -508,32 +533,68 @@ fn copied(log: &Log, rank: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_batch_starts_queued_copies_in_their_order_within_the_copy_budget() {
+fn a_batch_starts_every_queued_copy_in_their_order_whatever_their_bytes() {
     let log = Log::default();
     let (route, _, _) = group(ranks(1, &log), Vec::new());
 
-    // Copies of 2, 2, 1, 5 and 1 units under a budget of 3 units.
+    // Copies of 2, 2, 1, 5 and 1 units, more than the batches' copy budget of 3 units, which
+    // bounds the moves a batch carries and no copy.
     for (id, units) in [(10, 2), (11, 2), (12, 1), (13, 5), (14, 1)] {
         store(&route, id, DEVICE, units);
     }
 
-    // The second copy would pass the budget, and the third, which would fit, does not pass it
-    // in the queue; the copy larger than the budget runs, as the only copy of its batch.
-    let started: [&[u64]; 5] = [&[10], &[11, 12], &[13], &[14], &[]];
-    for (sequence, copies) in (1..).zip(started) {
-        let (_, requests) = returned_by(&route.submit(reading(sequence, 2)).unwrap());
-        assert_eq!(requests, finished(copies, sequence), "batch {sequence}");
-    }
+    // The next batch starts them all, in the order they were queued; the batch after it none.
+    let (_, starts) = returned_by(&route.submit(reading(1, 2)).unwrap());
+    let all = [10, 11, 12, 13, 14];
+    assert_eq!(starts, started(&all.map(|copy| (copy, true))));
+    let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
+    assert!(requests.is_empty());
+    assert_eq!(ended(&route, starts), finished(&all, 1));
 
     assert_eq!(
         copied(&log, "rank-0"),
         [
-            "[(10, [((0, 160, 2), (1, 160, 2))])]",
-            "[(11, [((0, 176, 2), (1, 176, 2))]), (12, [((0, 192, 1), (1, 192, 1))])]",
-            "[(13, [((0, 208, 5), (1, 208, 5))])]",
-            "[(14, [((0, 224, 1), (1, 224, 1))])]",
+            "[(10, [((0, 160, 2), (1, 160, 2))]), (11, [((0, 176, 2), (1, 176, 2))]), \
+             (12, [((0, 192, 1), (1, 192, 1))]), (13, [((0, 208, 5), (1, 208, 5))]), \
+             (14, [((0, 224, 1), (1, 224, 1))])]",
         ]
     );
+}
+
+#[test]
+fn a_batch_s_output_does_not_wait_for_its_copies_and_their_finish_does() {
+    let log = Log::default();
+    let (mut runners, kernels) = ranks(1, &log);
+    let gate = CopyGate::default();
+    runners[0].copy_gate = Some(gate.clone());
+    let (route, _, _) = group((runners, kernels), Vec::new());
+    let _opens = gate.opens_on_drop();
+
+    // A store of a long request's blocks to the host, which the device runs until the test
+    // opens the gate.
+    store(&route, 10, DEVICE, 5);
+
+    // The batch it starts with, and the batch after it, return their outputs while the copy
+    // still runs: neither waits for it.
+    let (output, starts) = returned_by(&route.submit(reading(1, 2)).unwrap());
+    assert_eq!(output.calls.len(), 1);
+    assert_eq!(starts, started(&[(10, true)]));
+
+    // The copy's `Finish` waits for the copy: the stamp of its start is applied once the
+    // batch behind it, which reads the tables behind that stamp, has run, and stays open.
+    let finish = route.stamp(GROUP, starts).unwrap();
+    let (output, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
+    assert_eq!(output.calls.len(), 1);
+    assert!(requests.is_empty());
+    assert!(
+        finish.status().is_none(),
+        "the copy's `Finish` came before its end"
+    );
+
+    // Once the device ran the copy, its `Finish` returns, stamped with the batch it started
+    // with.
+    gate.open();
+    assert_eq!(returned_by(&finish).1, finished(&[10], 1));
 }
 
 #[test]
@@ -546,24 +607,19 @@ fn every_rank_starts_the_same_copies_with_a_batch_whatever_runs_it_maps() {
     let (route, _, _) = mapping(ranks(2, &log), Vec::new(), &regions);
 
     // A store of two units from rank 0's product buffer, which rank 1 has no part in, then a
-    // store of two units every rank runs: together they pass the budget of three units on the
-    // group, whatever each rank's own part of them.
+    // store of two units every rank runs.
     store(&route, 10, PRODUCTS[0], 2);
     store(&route, 11, DEVICE, 2);
 
-    // Each batch's `Finish`es are joined over the ranks, which fails unless both started the
-    // same copies with it.
-    for (sequence, copies) in [(1, [10]), (2, [11])] {
-        let (_, requests) = returned_by(&route.submit(reading(sequence, 2)).unwrap());
-        assert_eq!(requests, finished(&copies, sequence), "batch {sequence}");
-    }
+    // The batch's starts and the copies' `Finish`es are joined over the ranks, which fails
+    // unless both started the same copies with it.
+    let (_, starts) = returned_by(&route.submit(reading(1, 2)).unwrap());
+    assert_eq!(starts, started(&[(10, true), (11, true)]));
+    assert_eq!(ended(&route, starts), finished(&[10, 11], 1));
 
     assert_eq!(
         copied(&log, "rank-0"),
-        [
-            "[(10, [((2, 160, 2), (1, 160, 2))])]",
-            "[(11, [((0, 176, 2), (1, 176, 2))])]",
-        ]
+        ["[(10, [((2, 160, 2), (1, 160, 2))]), (11, [((0, 176, 2), (1, 176, 2))])]"]
     );
     // Rank 1 holds no run of the first copy, which asks nothing of it.
     assert_eq!(
@@ -609,10 +665,11 @@ fn a_kv_copy_that_starts_with_a_vision_encode_is_run_by_the_causal_runner() {
 
     // A store of a KV block to the host, and the vision encode it starts with.
     store(&route, 10, DEVICE, 1);
-    let (_, requests) = returned_by(&route.submit(batch(1, "encode_image", 1)).unwrap());
-    assert_eq!(requests, [finish(10, true, 1)]);
+    let (_, starts) = returned_by(&route.submit(batch(1, "encode_image", 1)).unwrap());
+    assert_eq!(starts, started(&[(10, true)]));
+    assert_eq!(ended(&route, starts), [finish(10, true, 1)]);
 
-    // The causal runner issued the copy, which ended with the batch.
+    // The causal runner issued the copy beside the vision encode.
     assert_eq!(
         entries(&log),
         [
@@ -631,8 +688,12 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
     // together, queued ahead of a store of a KV block.
     store(&route, 10, PRODUCTS[0], 1);
     store(&route, 11, DEVICE, 1);
-    let (_, requests) = returned_by(&route.submit(batch(1, "decode", 1)).unwrap());
-    assert_eq!(requests, [finish(10, false, 1), finish(11, true, 1)]);
+    let (_, starts) = returned_by(&route.submit(batch(1, "decode", 1)).unwrap());
+    assert_eq!(starts, started(&[(10, false), (11, true)]));
+    assert_eq!(
+        ended(&route, starts),
+        [finish(10, false, 1), finish(11, true, 1)]
+    );
 
     // No runner was passed the first, and the batch's own runner ran the second.
     assert_eq!(
@@ -643,7 +704,7 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
         ]
     );
 
-    // The failed copy ended with its batch: no later batch starts it.
+    // The failed copy was started once: no later batch starts it.
     let (_, requests) = returned_by(&route.submit(batch(2, "encode_image", 1)).unwrap());
     assert!(requests.is_empty());
 }
@@ -713,7 +774,7 @@ fn a_joined_submission_fails_with_the_rank_that_failed() {
 }
 
 #[test]
-fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
+fn a_batch_that_fails_returns_the_starts_of_its_copies_which_run_on() {
     let log = Log::default();
     let (pool, engine) = queue_pair(1);
     let (route, _, sequences) = group(ranks(2, &log), vec![(engine, 0)]);
@@ -729,19 +790,18 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
         "{fault}"
     );
 
-    // The failure carries the copy's `Finish`, failed and stamped with the batch, and it was
-    // posted once every rank had ended the batch: the group's word covers it.
-    let finished = fault.downcast_ref::<Error>().map(Error::finished);
-    let failed = Request::Finish {
-        copy: runtime::RequestId(10),
-        ok: false,
-        after: vec![(GROUP, 1)],
-    };
-    assert_eq!(finished, Some(&[failed][..]));
+    // The failure carries the copy's start, and it was posted once every rank had ended the
+    // batch: the group's word covers it.
+    let starts = fault
+        .downcast_ref::<Error>()
+        .map(|error| error.finished().to_vec());
+    assert_eq!(starts, Some(started(&[(10, true)])));
     assert_eq!(sequences.completed(), 1);
     assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
 
-    // The copy ended with the batch: no later batch starts it or reports it again.
+    // The copy ran on: its `Finish` reports it run, stamped with the failed batch, and no later
+    // batch starts it again.
+    assert_eq!(ended(&route, starts.unwrap()), finished(&[10], 1));
     let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
     assert!(requests.is_empty());
     assert_eq!(
@@ -761,7 +821,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
 }
 
 /// A batch numbered `id` of group `GROUP` with no rows: what a step sends a group whose worker
-/// holds copies not yet finished when it formed no other batch for the group.
+/// holds copies no batch started when it formed no other batch for the group.
 fn rowless(id: u64) -> ScheduleOutput {
     ScheduleOutput {
         requests: Vec::new(),
@@ -775,15 +835,14 @@ fn a_batch_with_no_rows_takes_its_number_runs_the_copies_and_no_forward() {
     let (pool, engine) = queue_pair(1);
     let (route, workers, sequences) = group(ranks(2, &log), vec![(engine, 0)]);
 
-    // Two copies of two units under a budget of three: each batch with no rows starts one.
-    store(&route, 10, DEVICE, 2);
-    store(&route, 11, DEVICE, 2);
-
+    // A copy queued before each batch with no rows: each batch starts the one queued before it.
     for (sequence, copy) in [(1, 10), (2, 11)] {
-        let (output, requests) = returned_by(&route.submit(rowless(sequence)).unwrap());
+        store(&route, copy, DEVICE, 2);
+        let (output, starts) = returned_by(&route.submit(rowless(sequence)).unwrap());
         assert!(output.calls.is_empty(), "batch {sequence}");
-        assert_eq!(requests, finished(&[copy], sequence), "batch {sequence}");
+        assert_eq!(starts, started(&[(copy, true)]), "batch {sequence}");
         assert_eq!(sequences.completed(), sequence);
+        assert_eq!(ended(&route, starts), finished(&[copy], sequence));
     }
     assert_eq!(pool.register(0).load(Ordering::Acquire), 2);
     assert_eq!(

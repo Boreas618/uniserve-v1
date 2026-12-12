@@ -381,6 +381,7 @@ mod tests {
                 group: GroupId(0),
                 keys: vec![key(5)],
                 tier: Medium::Remote,
+                reservation: None,
             },
             Request::Save {
                 owner: OwnerId(1),
