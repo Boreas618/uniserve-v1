@@ -565,6 +565,8 @@ pub(crate) fn operator(
                 MainProcessResponseError::fatal(message)
             } else if crate::error::has_quota(&error) {
                 MainProcessResponseError::quota(message)
+            } else if crate::error::has_peer_borrowed(&error) {
+                MainProcessResponseError::peer_borrowed(message)
             } else {
                 MainProcessResponseError::non_fatal(message)
             }
