@@ -38,7 +38,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
             &proto::checkpoint::Locks::default(),
         )
         .unwrap();
-    revisions.converged(first, 0.0, false).unwrap();
+    revisions.converged(first, 0.0, None).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
@@ -1196,7 +1196,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
             &proto::checkpoint::Locks::default(),
         )
         .unwrap();
-    revisions.converged(first, 0.0, false).unwrap();
+    revisions.converged(first, 0.0, None).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();

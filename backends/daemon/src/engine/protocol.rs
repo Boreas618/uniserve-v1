@@ -159,6 +159,14 @@ pub enum EngineOp {
         slots: Vec<wire::ReplicaSlot>,
         items: Vec<wire::HeldRouteItem>,
     },
+    /// Asks which weights the model computed by the built-in packages `builtins` and the
+    /// deployment's `package` reads, on every rank of every host of the engine, that the serving
+    /// ranks do not hold (`wire::ReadAddedWeights`). An engine of a version before
+    /// `proto::ADDED_WEIGHTS` is not asked, and the operation fails.
+    ReadAddedWeights {
+        builtins: proto::config::Package,
+        package: Option<proto::config::Package>,
+    },
 }
 
 /// A generation's packages as a program replaces them
@@ -256,6 +264,9 @@ pub enum EngineReply {
     },
     /// Sequential decode slot indices corresponding 1:1 to [`EngineOp::RouteBatch::items`].
     RoutedBatch(Vec<Option<u32>>),
+    /// The weights the model of the modules [`EngineOp::ReadAddedWeights`] named reads that the
+    /// serving ranks do not hold.
+    AddedWeights(wire::AddedWeights),
 }
 
 /// Only sources with retained blocks on this storage server can guide a drain.
