@@ -511,6 +511,15 @@ impl Node {
         self.live().map(|live| live.leader.update_watch())
     }
 
+    /// The serving leader's wait for real traffic before an update's verification
+    /// ([`crate::leader::replay_buffer::TrafficWait`]), as it changes.
+    pub(crate) fn traffic(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<crate::leader::replay_buffer::TrafficWait>> {
+        self.live()
+            .map(|live| live.leader.replay_buffer().traffic())
+    }
+
     fn probe_line_inner(&self, span: Duration) -> Option<String> {
         format::line(
             &self.recorder.store().stats(),
@@ -1892,7 +1901,7 @@ impl Node {
         } = change;
         let _turn = self.applying.lock().await;
         let mut command = commanded.and_then(|descriptor| {
-            command::Connection::resume(descriptor, self.phases())
+            command::Connection::resume(descriptor, self.phases(), self.traffic())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });
