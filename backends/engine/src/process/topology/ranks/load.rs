@@ -245,7 +245,6 @@ pub(crate) enum Backing<'a> {
         storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
         engine_id: u64,
-        memory_limit: u64,
         /// Per-rank serving source GPUs whose retained Storage Server weights are mapped read-only
         /// (empty when colocated on the serving GPUs; 1:1 with `model_runners` when offloaded onto
         /// idle GPUs over P2P VMM).
@@ -1336,13 +1335,10 @@ fn load_rank(
             }
             // A sanitizer rank reads what the serving epoch retains and books all its device
             // storage inside its isolated `PrivateScope` under `StorageTag::Sanitizer` (outside
-            // the deployment quota, bounded by `memory_limit` and whole-GPU room), never colliding
+            // the deployment quota, bounded by the GPU's room alone), never colliding
             // with live serving's `DeviceAccounting` or sampling live serving's driver footprint.
             Backing::Sanitizer {
-                storage,
-                engine_id,
-                memory_limit,
-                ..
+                storage, engine_id, ..
             } => {
                 let client = StorageClient::connect_rank(
                     storage,
@@ -1353,7 +1349,7 @@ fn load_rank(
                 )
                 .context("connecting the sanitizer rank to the Storage Server")?;
                 let private = client
-                    .register_sanitizer_device(device, memory_limit)
+                    .register_sanitizer_device(device)
                     .context("registering the sanitizer rank's isolated VMM and window hooks")?
                     .map(Arc::new);
                 (Some(client), private, None, false)

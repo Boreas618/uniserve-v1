@@ -507,8 +507,6 @@ fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer
         golden: golden.clone(),
         batches: Vec::new(),
         replay_tokens: 1,
-        memory_limit: 0,
-        candidate_room: 0,
         pre_resolved_env: None,
     };
     let peer_lost = Arc::new(Mutex::new(None));
@@ -1297,38 +1295,37 @@ fn a_step_on_a_peer_host_is_ordered_by_the_serving_epochs_scheduler_node() {
     upstream.close();
 }
 
-/// The hosts of a session agree on why a candidate was not built. When builds failed because
-/// the candidate's own storage found no room under `sanitizer_config.memory_limit`, the agreed
-/// failure states the most room any host lacked, so the next session leaves room for every
-/// host's candidate.
+/// The hosts of a session agree on why a candidate was not built: the first failure stated,
+/// a device fault before a clean failure, and every host's changes and opens when all built.
 #[test]
-fn hosts_agree_on_the_most_room_a_candidate_build_lacked() {
+fn hosts_agree_on_why_a_candidate_was_not_built() {
     use super::Built;
 
-    let built = |failure: Option<(&str, bool)>, room: u64| Built {
+    let built = |failure: Option<(&str, bool)>| Built {
         failure: failure.map(|(reason, poisoned)| (reason.to_owned(), poisoned)),
-        room,
         changed: true,
         opens: 1,
     };
 
     let unbuilt = Built::decide(vec![
-        built(None, 0),
-        built(Some(("no room on the first host", false)), 5 << 20),
-        built(Some(("no room on the second host", false)), 9 << 20),
+        built(None),
+        built(Some(("refused on the first host", false))),
+        built(Some(("refused on the second host", false))),
     ])
     .expect_err("a host that failed to build fails the session's build");
-    assert_eq!(unbuilt.room, 9 << 20);
     assert!(!unbuilt.poisoned);
-    assert_eq!(unbuilt.reason, "no room on the first host");
+    assert_eq!(unbuilt.reason, "refused on the first host");
 
-    // A failure for another reason lacks no room.
-    let unbuilt = Built::decide(vec![built(Some(("a module did not compile", false)), 0)])
-        .expect_err("a host that failed to build fails the session's build");
-    assert_eq!(unbuilt.room, 0);
+    let faulted = Built::decide(vec![
+        built(Some(("a module did not compile", false))),
+        built(Some(("an illegal address", true))),
+    ])
+    .expect_err("a host that failed to build fails the session's build");
+    assert!(faulted.poisoned);
+    assert_eq!(faulted.reason, "an illegal address");
 
-    let decided = Built::decide(vec![built(None, 0), built(None, 0)])
-        .expect("every host built the candidate");
+    let decided =
+        Built::decide(vec![built(None), built(None)]).expect("every host built the candidate");
     assert!(decided.changed);
     assert_eq!(decided.opens, 2);
 }

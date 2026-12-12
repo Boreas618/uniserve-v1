@@ -6,6 +6,8 @@
 // each token's routed outputs in router order.
 #include "experts.cuh"
 #include "hlse_abi.h"
+#include <hlse_device.h>
+#include "hlse_plan.h"
 #include <cstdio>
 
 namespace prefill {
@@ -99,11 +101,30 @@ __global__ void combine(const __grid_constant__ Call a) {
 #endif
 }
 
-cudaError_t run(const Call& a, cudaStream_t stream) {
+// Sets `k_expert<true>`'s dynamic shared-memory attribute on the calling thread's device.
+// Calling `cudaFuncSetAttribute` drains the device and acquires an internal driver lock that
+// deadlocks against an open stream capture on another thread in the same process, so `hlse_plan`
+// sets it once per device before any capture and `hlse_launch` skips the driver call once set.
+cudaError_t set_attributes() {
   cudaFuncAttributes attrs{};
   cudaError_t status = cudaFuncGetAttributes(&attrs, k_expert<true>);
   if (status == cudaSuccess && attrs.maxDynamicSharedSizeBytes < X_DYN)
     status = cudaFuncSetAttribute(k_expert<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, X_DYN);
+  return status;
+}
+
+cudaError_t attributes_on_device() {
+  static hlse::OncePerDevice done;
+  int device = 0;
+  if (cudaError_t status = cudaGetDevice(&device)) return status;
+  if (done.is_set(device)) return cudaSuccess;
+  if (cudaError_t status = set_attributes()) return status;
+  done.mark_set(device);
+  return cudaSuccess;
+}
+
+cudaError_t run(const Call& a, cudaStream_t stream) {
+  cudaError_t status = attributes_on_device();
   if (status != cudaSuccess) return status;
   prepare<<<1, NE, 0, stream>>>(a);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
@@ -134,5 +155,19 @@ extern "C" int32_t hlse_launch(prefill::Call* call, void* stream) {
   const auto status = prefill::run(*call, static_cast<cudaStream_t>(stream));
   if (status == cudaSuccess) return 0;
   std::snprintf(call->error, sizeof(call->error), "%s", cudaGetErrorString(status));
+  return 1;
+}
+
+// The module's plan entry (`hlse_plan.h`): runs the one-time per-device `cudaFuncSetAttribute`
+// setup before any stream capture starts so a concurrent capture thread cannot deadlock on the
+// driver lock. Launches nothing on the device (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(const prefill::Call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) return 1;
+  const auto status = prefill::attributes_on_device();
+  if (status == cudaSuccess) return 0;
+  auto* reported = const_cast<prefill::Call*>(call);
+  std::snprintf(reported->error, sizeof(reported->error), "%s", cudaGetErrorString(status));
   return 1;
 }

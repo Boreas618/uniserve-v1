@@ -446,9 +446,10 @@ impl Drop for PrivateScopeInner {
 /// pool, while still coordinating device-wide NVML counters and measurement windows. A
 /// reservation remembers the scope it was booked in, so it is released there from any thread.
 ///
-/// - An isolated scope ([`PrivateScope::new`], for example an in-process sanitizer session bounded
-///   by `sanitizer.memory_limit`) also measures its driver memory apart from live serving and
-///   books it with its private storage under [`StorageTag::Sanitizer`].
+/// - An isolated scope ([`PrivateScope::new`], for example an in-process sanitizer session, whose
+///   storage is booked outside its deployment's quota at its exact size) also measures its driver
+///   memory apart from live serving and books it with its private storage under
+///   [`StorageTag::Sanitizer`].
 /// - A serving scope ([`PrivateScope::serving`], one per epoch of a resident engine process) books
 ///   only its private storage apart: its measurement windows settle the process's driver memory
 ///   ([`StorageTag::Process`]) exactly as the default scope's do.

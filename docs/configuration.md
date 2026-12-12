@@ -509,13 +509,12 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 
 ### `sanitizer_config`
 
-Pre-switch in-process full-SM sanitizer configuration ([admin](admin.md#the-sanitizer)). Runs on demand inside `hlse engine` (`0` idle threads at cold start) on the shared `PrimaryContext` with all SMs via hardware least-priority streams and least-priority NCCL collectives (or automatically offloaded with zero-copy read-only P2P weight mapping onto disjoint idle GPUs), replaying real captured batches from the leader's in-memory `ReplayBuffer` (with CUDA graph replay for decode and repeated buckets) against the epoch's pinned Gen 0 reference inside a quiet-NaN poisoned KV pool, followed by teacher-forced decode steps and matched-sample self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
+Pre-switch in-process full-SM sanitizer configuration ([admin](admin.md#the-sanitizer)). Runs on demand inside `hlse engine` (`0` idle threads at cold start) on the shared `PrimaryContext` with all SMs via hardware least-priority streams and least-priority NCCL collectives (or automatically offloaded with zero-copy read-only P2P weight mapping onto disjoint idle GPUs), replaying real captured batches from the leader's in-memory `ReplayBuffer` (with CUDA graph replay for decode and repeated buckets) against the epoch's pinned Gen 0 reference inside a quiet-NaN poisoned KV pool, followed by teacher-forced decode steps and matched-sample self-calibrated Jensen–Shannon gating (`NumericGate`). No option bounds the sanitizer's device memory: it reserves exactly what each verification needs under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`), admitted against the GPU's calibrated room, and a package that states the removed `memory_limit` option is refused with that statement ([admin](admin.md#the-sanitizer)). Effect: `step`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Whether pre-switch `Sanitizer` verification runs before preparing generations and promoting successor epochs |
 | `timeout` | `"5m"` | Wall-clock deadline for one sanitizer verification pass (waiting for `ReplayBuffer` traffic, replay, and judgement); positive |
-| `memory_limit` | `"2GiB"` | Hard per-GPU outside-quota device storage limit booked under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`); positive. It holds the storage the sanitizer requires (what loading the Gen 0 reference leaves on the GPU and the candidate's own modules, derived storage and activation region) and the replay content, which is selected within what the required storage leaves |
 | `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per pass; positive |
 | `tolerance` | `2.0` | Fixed multiplier applied to the matched-sample natural noise floor in `NumericGate`; finite positive |
 
