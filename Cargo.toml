@@ -79,6 +79,7 @@ members = [
     "tests/packages/chunked-rms-norm",
     "tests/packages/f16-weights",
     "tests/packages/mock",
+    "tests/packages/two-pass-rms-norm",
 
     # Tools
     "tools/eval",
@@ -369,6 +370,7 @@ plugin = [
     "chunked-rms-norm",
     "f16-weights",
     "mock",
+    "two-pass-rms-norm",
     "registry-deployment",
     "registry-composition",
     "testkit-deployment",
