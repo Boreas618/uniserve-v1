@@ -1967,6 +1967,40 @@ mod tests {
         }
     }
 
+    /// What the importer laid out as `to` holds after an import cuts E4M3 pages that one rank lent
+    /// in blocks of `lent_positions` positions ([`write`]) into its blocks `imported`, of the
+    /// request positions below `top`: its E4M3 values of those positions as its own layout holds
+    /// them, and in each of its pages' places in its scale planes the scale of the lender's page
+    /// that holds the page's positions.
+    fn cut_from(lent_positions: u64, to: &[ArenaClass], imported: Placed<'_>, top: u32) -> Memory {
+        let mut expected = memory(2, to.len() as u32);
+        write(&mut expected, 2, to, imported, top);
+        for (part, class) in to.iter().enumerate() {
+            for (position, at) in imported.0.iter().zip(imported.1) {
+                let lender_page = u64::from(*position) * class.positions / lent_positions;
+                for (number, held) in class.pages[0].parts.iter().enumerate() {
+                    let plane = class
+                        .scales
+                        .iter()
+                        .find(|plane| plane.part as usize == number)
+                        .unwrap();
+                    let offset = (4 * ((at[0] + plane.offset) / plane.align)) as usize;
+                    let scales = expected
+                        .get_mut(&plane_key(2, part as u32, plane.part % 2))
+                        .unwrap();
+                    for byte in 0..4 {
+                        scales[offset + byte] = content(
+                            &held.fields[0].tensor,
+                            &[lender_page, u64::from(u32::MAX)],
+                            byte as u64,
+                        );
+                    }
+                }
+            }
+        }
+        expected
+    }
+
     /// Runs `spans` as the Transfer Server runs them: row by row at the pitches.
     fn run(spans: &[Span], from: &Memory, into: &mut Memory) {
         let key = |region: &Region| match region {
@@ -2598,36 +2632,9 @@ mod tests {
             let mut copied = memory(2, ranks);
             run(&placed, &source, &mut copied);
 
-            // The importer's E4M3 values of the positions below `top` as its own layout holds
-            // them, and in each of its pages' places in its scale planes the scale of the
-            // lender's page that holds the page's positions.
-            let mut expected = memory(2, ranks);
-            write(&mut expected, 2, &to, (&imported.0, &imported.1), top);
-            for (part, class) in to.iter().enumerate() {
-                for (position, at) in imported.0.iter().zip(&imported.1) {
-                    let lender_page = u64::from(*position) * positions / 4;
-                    for (number, held) in class.pages[0].parts.iter().enumerate() {
-                        let plane = class
-                            .scales
-                            .iter()
-                            .find(|plane| plane.part as usize == number)
-                            .unwrap();
-                        let offset = (4 * ((at[0] + plane.offset) / plane.align)) as usize;
-                        let scales = expected
-                            .get_mut(&plane_key(2, part as u32, plane.part % 2))
-                            .unwrap();
-                        for byte in 0..4 {
-                            scales[offset + byte] = content(
-                                &held.fields[0].tensor,
-                                &[lender_page, u64::from(u32::MAX)],
-                                byte as u64,
-                            );
-                        }
-                    }
-                }
-            }
             assert_eq!(
-                copied, expected,
+                copied,
+                cut_from(4, &to, (&imported.0, &imported.1), top),
                 "{layout}: the copies write the lender's E4M3 bytes and scales"
             );
 
@@ -3265,5 +3272,103 @@ mod tests {
             );
         }
         assert!(planned_layouts >= 1, "the same pages are planned");
+    }
+
+    /// E4M3 blocks of four positions that a swap-out moved from one lending rank to a host region
+    /// split into the pages of two tensor-parallel ranks, of blocks of two positions, or both, by
+    /// copies alone, the last page each side holds partial: the copies read the host copy's E4M3
+    /// bytes and each lender page's scale after them, every importing page holds the lender's
+    /// bytes of its positions and heads and that lender page's scale, and every destination byte
+    /// is written once. Swapped-out pages of two ranks' blocks of two positions gathered into one
+    /// rank's blocks of four would quantize the values of several pages under one scale anew:
+    /// that import is refused, the refusal saying so.
+    #[test]
+    fn swapped_out_e4m3_blocks_split_into_more_ranks_and_smaller_blocks() {
+        let top = 7;
+        let from = attention_ranks(1, 4, true);
+        let lent = blocks(&[0, 1024]);
+        // The second block's host copy lies in two runs of one unit.
+        let host: Vec<Vec<NamedPage>> = vec![
+            vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)],
+            vec![
+                (SWITCH.to_owned(), 3 * HOST_UNIT, HOST_UNIT),
+                (SWITCH.to_owned(), 6 * HOST_UNIT, HOST_UNIT),
+            ],
+        ];
+        let mut device = memory(1, 1);
+        write(&mut device, 1, &from, (&lent.0, &lent.1), u32::MAX);
+        let mut parts = host_memory(1);
+        swap_out(&from, (&lent.1, &host), &device, &mut parts);
+
+        for (ranks, positions) in [(2, 4), (1, 2), (2, 2)] {
+            let layout = format!("TP{ranks} blocks of {positions}");
+            let to = attention_ranks(ranks, positions, true);
+            let offsets: Vec<u64> = (0..8 / positions)
+                .map(|block| 2048 + block * 1024)
+                .collect();
+            let imported = blocks(&offsets);
+            let imported_pages = named(&imported.1, to[0].pages[0].bytes);
+            let from_host = Blocks {
+                class: 0,
+                lent: (0..2).zip(host.iter().map(Vec::as_slice)).collect(),
+                imported: imported
+                    .0
+                    .iter()
+                    .copied()
+                    .zip(imported_pages.iter().map(Vec::as_slice))
+                    .collect(),
+            };
+            let planned = super::plan(
+                &host_side(&from),
+                &side(2, None, &to),
+                &[from_host],
+                (top, Transport::Nixl),
+                &measured_with_host(ranks),
+            )
+            .unwrap_or_else(|refused| panic!("{layout}: {refused}"));
+
+            let mut copied = memory(2, ranks);
+            let written = run_from_host(&planned.spans, &parts, &mut copied);
+            assert!(
+                written.values().all(|count| *count == 1),
+                "{layout}: a byte is written twice"
+            );
+            assert_eq!(
+                copied,
+                cut_from(4, &to, (&imported.0, &imported.1), top),
+                "{layout}: the host's copies write the lender's E4M3 bytes and scales"
+            );
+        }
+
+        // Two ranks' four blocks of two positions, each block's host copy in two units.
+        let small = attention_ranks(2, 2, true);
+        let small_host: Vec<Vec<NamedPage>> = (0..4)
+            .map(|block| vec![(SWITCH.to_owned(), 2 * block * HOST_UNIT, 2 * HOST_UNIT)])
+            .collect();
+        let into = blocks(&[2048, 3072]);
+        let into_pages = named(&into.1, from[0].pages[0].bytes);
+        let gathered = Blocks {
+            class: 0,
+            lent: (0..4).zip(small_host.iter().map(Vec::as_slice)).collect(),
+            imported: into
+                .0
+                .iter()
+                .copied()
+                .zip(into_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let Err(refused) = super::plan(
+            &host_side(&small),
+            &side(2, None, &from),
+            &[gathered],
+            (top, Transport::Nixl),
+            &measured_with_host(1),
+        ) else {
+            panic!("swapped-out blocks of two ranks gathered into one rank's blocks are planned");
+        };
+        assert!(
+            refused.contains("several of the lender's pages"),
+            "{refused}"
+        );
     }
 }
