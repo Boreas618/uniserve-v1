@@ -456,19 +456,20 @@ fn part((request, plan): (&Request, &Manifest), rank: u32, weights: usize) -> Re
     };
     if conversions.len() != wanted.len() {
         let stated: BTreeSet<u32> = conversions.iter().map(|weight| weight.storage).collect();
-        let unstated: Vec<String> = wanted
+        // A single failed rank can name every expert of every layer. The daemon receives
+        // the failure in one bounded frame, so identify the first entry in the manifest
+        // by position and keep the count independent of the lengths of tensor names.
+        let first = wanted
             .iter()
-            .filter(|storage| !stated.contains(storage))
-            .map(|storage| {
-                let fields = &storages[*storage as usize].layout.fields;
-                let names: Vec<&str> = fields.iter().map(|field| field.tensor.as_str()).collect();
-                names.join("+")
-            })
-            .collect();
+            .copied()
+            .find(|storage| !stated.contains(storage))
+            .ok_or_else(|| {
+                Error::Invariant(format!("rank {rank} has duplicate weight conversions"))
+            })?;
+        let count = wanted.len() - conversions.len();
+        let fields = storages[first as usize].layout.fields.len();
         return Err(Error::Invariant(format!(
-            "the copy manifest gives {} weights whole that no conversion states: {}",
-            unstated.len(),
-            unstated.join(", ")
+            "the copy manifest covers {count} weights without a conversion. The first is on rank {rank} in storage {first} with {fields} fields"
         )));
     }
     let derived = (0..weights)
