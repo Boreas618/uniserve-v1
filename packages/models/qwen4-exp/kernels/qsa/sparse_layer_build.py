@@ -80,7 +80,6 @@ FIELDS = [
     ("top_indices", "*u8"),
     ("top_width", "i64"),
     ("chosen", "*u8"),
-    ("select_scratch", "*u8"),
     ("select_mode", "i64"),
     ("shard_attend", "i64"),
     ("radix_parts", "i64"),
