@@ -14,7 +14,7 @@ mod replay;
 mod scan;
 mod trace;
 
-use hlse::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
+use hlse::allocator::{Allocator, Arena, Demand, Medium, Move, Page, Room};
 use hlse_testing::Base;
 use sha2::{Digest, Sha256};
 
@@ -167,6 +167,11 @@ impl Allocator for Lockstep {
             self.calls
         );
         moves
+    }
+    fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool {
+        let holds = self.indexed.holds(arenas, pages);
+        assert_eq!(holds, self.scanning.holds(arenas, pages), "holds");
+        holds
     }
 }
 
