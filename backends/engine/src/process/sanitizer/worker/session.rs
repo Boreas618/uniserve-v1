@@ -1526,32 +1526,34 @@ mod tests {
 
     #[test]
     fn teardown_guard_runs_parallel_collective_release_on_error_and_skips_when_taken() {
-        const RANKS: usize = 4;
-        let released = AtomicUsize::new(0);
-        let barrier = Barrier::new(RANKS);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            const RANKS: usize = 4;
+            let released = AtomicUsize::new(0);
+            let barrier = Barrier::new(RANKS);
 
-        // Early error path: dropping the guard without calling `take()` runs the parallel
-        // teardown closure so all 4 ranks meet on the collective release barrier concurrently.
-        let err_path = || -> anyhow::Result<()> {
-            let _guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
-                run_rank_tasks(ranks, "guard-test", |_| {
-                    barrier.wait();
-                    released.fetch_add(1, Ordering::Relaxed);
+            // Early error path: dropping the guard without calling `take()` runs the parallel
+            // teardown closure so all 4 ranks meet on the collective release barrier concurrently.
+            let err_path = || -> anyhow::Result<()> {
+                let _guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+                    run_rank_tasks(background, ranks, "guard-test", |_, _| {
+                        barrier.wait();
+                        released.fetch_add(1, Ordering::Relaxed);
+                    });
                 });
-            });
-            anyhow::bail!("simulated replay failure");
-        };
-        assert!(err_path().is_err());
-        assert_eq!(released.load(Ordering::Relaxed), RANKS);
+                anyhow::bail!("simulated replay failure");
+            };
+            assert!(err_path().is_err());
+            assert_eq!(released.load(Ordering::Relaxed), RANKS);
 
-        // Success / reclaim handoff path: `take()` disarms the guard so teardown never runs twice.
-        let spurious = AtomicUsize::new(0);
-        let guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
-            spurious.fetch_add(ranks.len(), Ordering::Relaxed);
+            // Success / reclaim handoff path: `take()` disarms the guard so teardown never runs twice.
+            let spurious = AtomicUsize::new(0);
+            let guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+                spurious.fetch_add(ranks.len(), Ordering::Relaxed);
+            });
+            let taken = guard.take();
+            assert_eq!(taken.len(), RANKS);
+            assert_eq!(spurious.load(Ordering::Relaxed), 0);
         });
-        let taken = guard.take();
-        assert_eq!(taken.len(), RANKS);
-        assert_eq!(spurious.load(Ordering::Relaxed), 0);
     }
 
     #[test]
