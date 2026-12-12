@@ -616,7 +616,7 @@ pub(crate) fn kernels(
     };
 
     if let Err(failure) = prepared_result {
-        if let Err(error) = discard(workers, binding, generation) {
+        if let Err(error) = discard(background, workers, binding, generation) {
             tracing::warn!(%error, generation, "a preparation that failed was not given back");
         }
         return Err(given_back(failure));
@@ -666,7 +666,7 @@ fn stage_kernels(
         .release_regions_before(background, generation)
         .context("giving back the regions of earlier generations")?;
     binding
-        .release_models_before(generation)
+        .release_models_before(background, generation)
         .context("giving back the models of earlier generations")?;
     let held = serving_kernels(workers)?;
     let launched = launched(workers)?;
@@ -694,7 +694,7 @@ fn stage_kernels(
         )?),
         Some(options) => match sourced(&held, &serving_keys, (generation, options), &sources)? {
             Some(plan) => plan,
-            None => match remodel(
+            None => match remodel(background, 
                 workers,
                 binding,
                 &held,

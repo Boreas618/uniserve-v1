@@ -1029,13 +1029,13 @@ impl EpochLoop {
             Output::NumericalFault(batch, requests) => {
                 self.numerical_fault(background, batch, requests)
             }
-            Output::Shrunk(region, units) => self.shrunk(region, units),
+            Output::Shrunk(region, units) => self.shrunk(background, region, units),
             Output::ExpandArena {
                 target,
                 donor,
                 units,
                 flight_id,
-            } => self.expand_arena(scheduler, target, donor, units, flight_id),
+            } => self.expand_arena(background, scheduler, target, donor, units, flight_id),
             Output::CacheDelta(delta) => {
                 self.broadcast(&from_engine::Kind::CacheDelta(delta));
             }
@@ -1383,7 +1383,7 @@ impl EpochLoop {
     }
 
     /// One command of the request interface for the whole engine.
-    fn engine_command(&mut self, front: usize, command: wire::EngineCommand) {
+    fn engine_command(&mut self, background: &Background, front: usize, command: wire::EngineCommand) {
         use engine_command::Kind;
 
         let Some(kind) = command.kind else {
@@ -1512,7 +1512,7 @@ impl EpochLoop {
                     Ok(RankOperation::PrepareExperts { orders }),
                 );
             }
-            Kind::StartExperts(start) => self.start_experts(front, start.id),
+            Kind::StartExperts(start) => self.start_experts(background, front, start.id),
             Kind::AbortExperts(abort) => {
                 self.storage.prepared_experts.clear();
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
@@ -1550,7 +1550,7 @@ impl EpochLoop {
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
             Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
-            Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
+            Kind::ResizeCache(resize) => self.resize_cache(background, front, &resize),
             Kind::CommitExperts(commit) => {
                 self.storage.prepared_experts.clear();
                 let order: BTreeMap<String, Vec<u32>> = commit
@@ -1571,7 +1571,7 @@ impl EpochLoop {
                     front,
                     commit.id,
                     move |_| {
-                        operations::commit_experts(&schedulers, &binding, &order)
+                        operations::commit_experts(background, &schedulers, &binding, &order)
                             .map(|reports| Some(weight_reports(reports)))
                     },
                 ));

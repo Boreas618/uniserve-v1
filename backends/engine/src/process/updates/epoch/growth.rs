@@ -53,11 +53,11 @@ pub(crate) fn grow_round(
     // has a slot before the cache grows.
     let step_mapped = binding.grow_step_pages(background)? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
-    let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
+    let created = create_fitting_with_blocked(background, head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
-        map_parked_owned_after_grow(head, binding, blocked_grants)?;
+        map_parked_owned_after_grow(background, head, binding, blocked_grants)?;
     }
-    let reached = grow_regions(schedulers, head, binding)?;
+    let reached = grow_regions(background, schedulers, head, binding)?;
     Ok((created + step_mapped, reached))
 }
 
@@ -166,13 +166,13 @@ pub(crate) fn state_growth(
 /// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
-    head: &StorageClient,
+    background: &Background, head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
     let mut blocked_grants = BTreeSet::new();
-    create_fitting_with_blocked(head, binding, arena, limit, &mut blocked_grants)
+    create_fitting_with_blocked(background, head, binding, arena, limit, &mut blocked_grants)
 }
 
 pub(super) fn create_fitting_with_blocked(
@@ -187,7 +187,7 @@ pub(super) fn create_fitting_with_blocked(
                        name: &str,
                        batch_limit: Option<u32>|
      -> Result<Option<Vec<Option<crate::storage::pool::info::CacheTable>>>> {
-        match binding.grow_segments(groups, number, batch_limit) {
+        match binding.grow_segments(background, groups, number, batch_limit) {
             Ok(tables) => Ok(tables),
             Err(error) if arena.is_none() && error.is_quota() => {
                 // The measured prefix still does not fit. A reclaim lift or a
@@ -360,7 +360,7 @@ pub(super) fn create_fitting_with_blocked(
 /// rank actually mapped after `open_ranks` (for example after `pre_reclaim` shrank a shared
 /// `ImmutableArena` table between `Open` and `Arena::open`). Releases any excess tail segments on
 /// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
-pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
+pub(crate) fn sync_mapped_tables(background: &Background, head: &StorageClient, binding: &WeightBinding) -> Result<()> {
     let regions = device_regions(head)?;
     let dual_mutable = dual_mutable_regions(&session(head)?.0);
     for (index, number, name, groups) in regions {
@@ -375,7 +375,7 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
             .max()
             .unwrap_or(min_held);
         if min_held < max_held {
-            binding.release_segments(&groups, number, min_held)?;
+            binding.release_segments(background, &groups, number, min_held)?;
             binding.place_peers(head, Some(&groups))?;
         }
         if dual_mutable.contains(&index) {
@@ -430,10 +430,10 @@ pub(crate) fn settle_warm(
     binding
         .reserve_serving(background)
         .context("reserving the warm processes in their GPUs' quotas")?;
-    import_shared_segments(head, binding)
+    import_shared_segments(background, head, binding)
         .context("importing deferred shared predecessor KV segments")?;
-    sync_mapped_tables(head, binding)?;
-    create_fitting(head, binding, arena, None)?;
+    sync_mapped_tables(background, head, binding)?;
+    create_fitting(background, head, binding, arena, None)?;
     // Pre-map all trailing chunked step pages that fit in live GPU room off worker threads
     // (`ask_resizes` then bounds `group.slots` to `mapped_step_slots`).
     binding
@@ -828,9 +828,9 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
 ///
 /// When the head opened no session, or a scheduler has stopped.
 pub(in crate::process::updates) fn grow_regions(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
-    reached(ask_resizes(schedulers, head, binding)?.0)
+    reached(ask_resizes(background, schedulers, head, binding)?.0)
 }

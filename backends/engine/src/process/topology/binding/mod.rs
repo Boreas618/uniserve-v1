@@ -1606,7 +1606,7 @@ impl WeightBinding {
                 groups,
                 target_region,
                 count,
-            } => OperatedReply::DualPool(self.migrate_dual_segments(
+            } => OperatedReply::DualPool(self.migrate_dual_segments(background, 
                 &groups,
                 target_region,
                 count,
@@ -1625,7 +1625,7 @@ impl WeightBinding {
                 count,
             } => OperatedReply::DualPool(self.unpark_dual_segments_here(background, &groups, region, count)?),
             Op::RehomeDualSegments { groups, region } => {
-                OperatedReply::DualPool(self.rehome_dual_segments(&groups, region)?)
+                OperatedReply::DualPool(self.rehome_dual_segments(background, &groups, region)?)
             }
             Op::SetDualRwDemand {
                 groups,
@@ -1676,7 +1676,7 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::CommitExperts { order } => {
-                OperatedReply::WeightsUpdated(self.commit_experts(&order)?)
+                OperatedReply::WeightsUpdated(self.commit_experts(background, &order)?)
             }
             Op::ServingOrder => {
                 let wire: Vec<(u8, bool, Vec<String>)> = self

@@ -701,7 +701,7 @@ impl EpochLoop {
         let workers = engine.execution.workers.clone();
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(SilentJob::serial(move |background| {
-            if let Err(error) = generation::discard(&workers, &binding, generation) {
+            if let Err(error) = generation::discard(background, &workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
             if let Err(error) =
