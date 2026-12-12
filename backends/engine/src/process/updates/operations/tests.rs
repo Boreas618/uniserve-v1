@@ -1260,7 +1260,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -1937,7 +1937,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2377,7 +2377,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2833,7 +2833,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                         pending_demand: 0,
                     });
                 }
-                Message::DemoteUnheld(_, _, reply) => {
+                Message::DemoteUnheld(_, _, _, reply) => {
                     let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {

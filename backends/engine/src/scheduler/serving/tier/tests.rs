@@ -23,7 +23,7 @@ use crate::batch::{
     TimingCounters,
 };
 use crate::scheduler::types::tests::{built_in, capacity, tuned};
-use crate::scheduler::{Executor, KeepFailure, Message, Scheduler, StoreLoss};
+use crate::scheduler::{Executor, KeepFailure, Message, Reservations, Scheduler, StoreLoss};
 use hlse_core::contexts::ContextDecl;
 
 const PAGE: u64 = 4096;
@@ -657,6 +657,7 @@ fn a_closed_switch_host_serves_its_blocks_until_none_is_left() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [key_cached]),
+        Reservations::default(),
         demoted_tx,
     ));
     sched.step();
@@ -763,6 +764,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [gpu_a, gpu_b]),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
@@ -1074,7 +1076,12 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
     let _ = drain_requests(&mut pool);
 
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, cached(0, 0, [key]), demote_tx));
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [key]),
+        Reservations::default(),
+        demote_tx,
+    ));
     sched.step();
     let store_id = drain_requests(&mut pool)
         .into_iter()
@@ -1523,12 +1530,14 @@ fn demote_unheld_and_tail_demand_filter_superseded_and_partial_blocks() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [kv_tail]),
+        Reservations::default(),
         demote0_tx,
     ));
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(
         1,
         cached(0, 1, [snap_live, snap_superseded]),
+        Reservations::default(),
         demote_tx,
     ));
     sched.step();
@@ -1628,6 +1637,7 @@ fn demote_unheld_and_tail_demand_filter_superseded_and_partial_blocks() {
     sched_nohost.apply(Message::DemoteUnheld(
         1,
         cached(0, 1, [snap_live_2, snap_superseded_2]),
+        Reservations::default(),
         demote_tx2,
     ));
     sched_nohost.step();
@@ -1808,6 +1818,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     assert!(
@@ -1994,6 +2005,7 @@ fn demote_unheld_reports_host_shortage_and_preserves_the_entire_device_batch() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
@@ -2057,6 +2069,7 @@ fn demote_unheld_reports_host_shortage_and_preserves_the_entire_device_batch() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         tx,
     ));
     sched.pair.post().unwrap();
@@ -2677,12 +2690,14 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [g0_a, g0_b]),
+        Reservations::default(),
         demote_tx0,
     ));
     let (demote_tx1, _demote_rx1) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(
         1,
         cached(1, 0, [g1_a, g1_b]),
+        Reservations::default(),
         demote_tx1,
     ));
     sched.pair.post().unwrap();
@@ -3074,9 +3089,19 @@ fn concurrent_multi_region_demote_unheld_shared_key_settles_both_regions() {
     // Concurrently trigger `DemoteUnheld` on region 0 then region 1 while the host `Store` for
     // `shared_key` is still in flight.
     let (tx0, rx0) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, cached(0, 0, [shared_key]), tx0));
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [shared_key]),
+        Reservations::default(),
+        tx0,
+    ));
     let (tx1, rx1) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(1, cached(1, 0, [shared_key]), tx1));
+    sched.apply(Message::DemoteUnheld(
+        1,
+        cached(1, 0, [shared_key]),
+        Reservations::default(),
+        tx1,
+    ));
     sched.pair.post().unwrap();
 
     assert!(rx0.try_recv().is_err(), "region 0 waits for host store");
@@ -3169,7 +3194,12 @@ fn demote_unheld_joining_other_region_write_through_store_preserves_other_region
 
         // Concurrently issue `DemoteUnheld` on `region 1` (`block_b`) joining the in-flight store.
         let (tx1, rx1) = crossbeam_channel::bounded(1);
-        sched.apply(Message::DemoteUnheld(1, cached(1, 0, [shared_key]), tx1));
+        sched.apply(Message::DemoteUnheld(
+            1,
+            cached(1, 0, [shared_key]),
+            Reservations::default(),
+            tx1,
+        ));
         sched.pair.post().unwrap();
         assert!(rx1.try_recv().is_err(), "region 1 waits for shared store");
 
@@ -3240,6 +3270,7 @@ fn incremental_demote_unheld_wave_pacing() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
