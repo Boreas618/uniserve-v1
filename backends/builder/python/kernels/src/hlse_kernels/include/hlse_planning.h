@@ -11,20 +11,10 @@
 // the record of those things, and `Scratch` places the run's operands in the plan's scratch, which
 // no replay reads.
 //
-// The same record states what a launch may do under a graph capture. The first run of such a
-// thing on a device loads it, and a load must never be captured: the graph would replay a launch
-// whose kernel the capture itself brought in, on a stream whose capture the load can invalidate.
-// So an entry's launch asks `captures_first_use` before it runs and refuses the capture of a key
-// its device has not run outside one; execution then runs the step eagerly, the entry records
-// the key (`DeviceSet::insert`, after a run outside a capture, a plan's or a launch's), and the
-// next capture finds it. The record is per device: a run on one device loads nothing on another.
-//
 // Everything here has internal linkage, as in the other shared module headers: every module holds
 // its own record, so one module's runs never stand for another's.
 
 #pragma once
-
-#include <cuda_runtime.h>
 
 #include <cstdint>
 #include <mutex>
@@ -66,22 +56,6 @@ class DeviceSet {
   std::mutex mutex_;
   std::set<std::pair<int, Key>> keys_;
 };
-
-// Whether what is issued on `stream` is being captured into a graph instead of run.
-inline bool capturing(void* stream) {
-  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  return cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &status) == cudaSuccess &&
-         status != cudaStreamCaptureStatusNone;
-}
-
-// Whether a launch of `key` on `device` would be the first run of `key` there and would be
-// captured (`capturing`): the launch an entry refuses, so that the load its first run makes is
-// never part of a graph. `ran` is the module's record of the keys each device ran outside a
-// capture. Outside a capture it reads nothing.
-template <typename Key>
-bool captures_first_use(DeviceSet<Key>& ran, int device, const Key& key, bool capturing) {
-  return capturing && !ran.contains(device, key);
-}
 
 // Status returned by `hlse_plan` when a run needs more scratch than `plan->scratch_bytes` held:
 // the entry writes the exact bytes it needs into `plan->scratch_bytes` without enqueuing device
