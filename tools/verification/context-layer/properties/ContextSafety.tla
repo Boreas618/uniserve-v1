@@ -168,6 +168,19 @@ Filled ==
             \/ k * B > n[r]
             \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
 
+\* What the watermark states: every private block of a running request that
+\* writes, in a context without a window and within both its watermark and its
+\* committed positions, was handed the pool under its key (a duplicate a commit
+\* kept as the request's own). A commit while publication is paused keeps the
+\* watermark, so the blocks it keeps private lie past it, and the first commit
+\* after publication resumes hands them the pool.
+Handed ==
+    \A r \in Running \ NoWrite : \A c \in Appended, k \in Indices :
+        (/\ Window[c] = 0
+         /\ tab[r][c][k] = Own
+         /\ k * B <= (IF published[r] < n[r] THEN published[r] ELSE n[r]))
+            => BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+
 \* A running request holds no block of an appended context its window passed:
 \* each commit drops the blocks that left the window, so a commit changes only
 \* the blocks from the committed positions less the window on.

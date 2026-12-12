@@ -45,6 +45,7 @@ View ==
     [phase |-> phase,
      rec |-> [r \in Requests |-> IF phase[r] = "free" THEN <<>> ELSE rec[r]],
      n |-> n,
+     published |-> published,
      grp |-> grp,
      tab |-> tab,
      live |-> live,

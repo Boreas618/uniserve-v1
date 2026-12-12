@@ -31,7 +31,7 @@ from tla_trace import Fn, render_trace_module, run_cli, tla  # noqa: E402
 # and the postcondition that the whole run is a behaviour of the model.
 INVARIANTS = (
     "TypeOK Coherent Retained Keyed Snapshotted Isolated Placement Reserved "
-    "Published Released Filled Windowed SaltIsolated TierKeyed TailPrivate OneSnapshot"
+    "Published Released Filled Handed Windowed SaltIsolated TierKeyed TailPrivate OneSnapshot"
 )
 PROPERTIES = "HandoffKeeps FaultKeeps Recorded"
 
@@ -110,6 +110,7 @@ def view(cfg, st):
         "phase": per_request("phase", str),
         "rec": per_request("rec", tokens),
         "n": per_request("n", int),
+        "published": per_request("published", int),
         "grp": per_request("grp", grp_name),
         "tab": per_request(
             "tab",
