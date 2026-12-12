@@ -1802,7 +1802,7 @@ impl Server {
         Ok(Handling::Response(
             Response::WindowSettled(Usage {
                 quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
-                host: self.host_storage().map_err(resource)?,
+                host: self.host_report(id).map_err(resource)?,
                 tasks: Vec::new(),
             }),
             Vec::new(),

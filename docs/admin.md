@@ -136,7 +136,7 @@ What stands now is a gauge the leader samples every second; a series that ended 
 | `hlse_epoch_state` | `epoch`, `state` | `1` for each recorded epoch's state (`preparing`, `serving`, `trial`, `released`) |
 | `hlse_gpu_total_bytes`, `hlse_gpu_quota_bytes` | `host`, `gpu`, `deployment` | The GPU's total storage and the deployment's quota limit on it |
 | `hlse_gpu_reserved_bytes` | `host`, `gpu`, `deployment`, `item`, `scope`, `epochs` | Bytes the quota reserves for one item (weights, a KV cache segment, a process, staging) |
-| `hlse_host_available_bytes`, `hlse_host_reserve_bytes`, `hlse_host_unallocated_bytes` | `host` | Host storage available, the reserve kept, and what no deployment holds |
+| `hlse_host_available_bytes`, `hlse_host_reserve_bytes`, `hlse_host_unallocated_bytes`, `hlse_host_unnamed_bytes` | `host` | Host storage available, the reserve kept, what no deployment holds, and what the host regions no running epoch names return as they retire for new host storage |
 
 An engine's own gauge series (such as `hlse_kv_cache_used_pages`, `hlse_scheduler_running_requests`, `hlse_scheduler_waiting_requests`) leave `/metrics` once that engine ended or was replaced, while monotonic counters stay cumulative across live replica and topology changes and leave `/metrics` once the deployment's last engine stops; the store keeps their history.
 

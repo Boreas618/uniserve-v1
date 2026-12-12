@@ -1976,6 +1976,25 @@ impl Sessions {
             .sum()
     }
 
+    /// The bytes the host regions no session names return to the host as they retire for new
+    /// host storage ([`Self::make_host_room`]): those of the regions already retiring and of the
+    /// regions still unnamed, each what its parts promise ([`Self::region_bytes`]). A region is
+    /// never both: one retires as it leaves the unnamed regions, and one named again is neither.
+    pub(super) fn unnamed_bytes(&self) -> u64 {
+        let retiring = self
+            .persistent
+            .host_regions
+            .iter()
+            .filter(|(_, record)| record.retiring)
+            .map(|((deployment, region), _)| self.region_bytes(deployment, region));
+        let unnamed = self
+            .persistent
+            .unnamed_host_regions
+            .iter()
+            .map(|(deployment, region)| self.region_bytes(deployment, region));
+        retiring.chain(unnamed).fold(0, u64::saturating_add)
+    }
+
     /// Makes `short` more bytes of host memory available to new host storage by retiring host
     /// regions no session names, the one unnamed longest first
     /// ([`polling::Pools::retire_region`]). Returns the parts of the regions retired at once, for
