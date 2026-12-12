@@ -74,7 +74,8 @@ pub(crate) fn open_ranks(
 
 /// [`open_ranks`] with explicit epoch-owned range `markers` and metric `store`.
 pub(crate) fn open_ranks_with(
-    background: &Background, ranks: &mut [LoadedRank],
+    background: &Background,
+    ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
@@ -461,7 +462,8 @@ fn initial_single_held(
 /// Opens one rank over `region`, its KV region(s) of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
 fn open_rank(
-    background: &Background, rank: &mut LoadedRank,
+    background: &Background,
+    rank: &mut LoadedRank,
     region: Option<RankRegionSpec<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
@@ -515,6 +517,11 @@ fn open_rank(
     };
     // The request slots of the rank's group, whose buffers a media rank's region holds.
     let slots = model_runner.slots();
+    // The batches the rank's worker group keeps in flight, each of which may still be reading
+    // its replay's input slot when the next replays: the runner's input buffer starts with a
+    // slot for each, so a replay takes one without carving it from the rank's page-locked
+    // reservation (`Graphs::new_with_markers`).
+    let in_flight = model_runner.queue_depth()?;
     let member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
@@ -682,7 +689,8 @@ fn open_rank(
             rank.media = Some(runner);
             return Ok(created);
         }
-        let mut runner = model_runner.runner(background, 
+        let mut runner = model_runner.runner(
+            background,
             Arc::clone(&rank.model),
             config.clone(),
             Graphs::meta(Arc::clone(kernels), inputs),
@@ -782,13 +790,14 @@ fn open_rank(
         );
         let calls = region.narrow(start + held, region.bytes() - held)?;
         // A media call keeps no call state: its runner's region holds none.
-        let graphs = Graphs::new_with_markers(background, 
+        let graphs = Graphs::new_with_markers(
+            background,
             stream.clone(),
             Arc::clone(kernels),
             calls,
             (0, 0),
             rank.peaks.inputs,
-            2,
+            in_flight,
             markers.cloned(),
         )?;
         let mut runner = media_runner(
@@ -823,13 +832,14 @@ fn open_rank(
     // the rank's one profile pass, which its captures are checked against.
     // The region's start holds the device state the runner's native calls keep, as large as
     // the rank's load planning walks stated (`Profiles::state`); `peaks.graph` counted it.
-    let graphs = Graphs::new_with_markers(background, 
+    let graphs = Graphs::new_with_markers(
+        background,
         stream.clone(),
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,
         (rank.profiles.state(), inputs),
         rank.peaks.inputs,
-        2,
+        in_flight,
         markers.cloned(),
     )?;
     // The planning region the rank's load planning pass grew is the runner's from here on, and
@@ -838,7 +848,8 @@ fn open_rank(
         graphs.hold_planning(plan);
     }
     check_open_alive()?;
-    let runner = model_runner.runner(background, 
+    let runner = model_runner.runner(
+        background,
         Arc::clone(&rank.model),
         config.clone(),
         graphs,
@@ -1277,6 +1288,7 @@ fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
 /// start.
 #[cfg(test)]
 pub(crate) fn spawn(
+    background: &Background,
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
@@ -1287,6 +1299,7 @@ pub(crate) fn spawn(
         workers,
         coupled_groups,
     } = spawn_workers(
+        background,
         ranks,
         (layout, opened),
         registers,
@@ -1317,6 +1330,7 @@ pub(crate) struct SpawnedWorkers {
 /// `warm_up` and `placed_all`, because peers only enter `Upstream::serve` after their own
 /// `warm_up` and `Placed` reply while `warm_up` itself may perform cross-host collectives.
 pub(crate) fn spawn_workers(
+    background: &Background,
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
@@ -1442,7 +1456,8 @@ pub(crate) fn spawn_workers(
             .iter()
             .find(|group| group.group() == *id)
             .context("every placed group has a watermark")?;
-        let worker = Worker::spawn_with(background, 
+        let worker = Worker::spawn_with(
+            background,
             device,
             runners,
             Arc::clone(&rank.kernels),
@@ -2086,14 +2101,17 @@ mod tests {
             watermarks,
             workers,
             coupled_groups,
-        } = spawn_workers(
-            &mut [],
-            (&open, &opened),
-            &|_| Ok(Vec::new()),
-            &remotes,
-            None,
-            Arc::new(AtomicBool::new(false)),
-        )
+        } = platform::background::run(platform::Admission::Immediate, |background| {
+            spawn_workers(
+                background,
+                &mut [],
+                (&open, &opened),
+                &|_| Ok(Vec::new()),
+                &remotes,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+        })
         .expect("spawn_workers must not block on unserved remote peers");
         assert!(coupled_groups.is_empty());
         assert!(workers.is_empty());
