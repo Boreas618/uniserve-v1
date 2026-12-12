@@ -2688,7 +2688,13 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
         );
     }
     assert!(pool.segments_of(rw_num).is_empty());
-    for ord in 0..2 {
+    // Withdrawing an idle head before the tail would leave a gap in the successor's mapping.
+    let before = pool.segments_of(ro_num);
+    assert_eq!(before.len(), 2);
+    assert!(pool.withdraw_segment(ro_num, before[0].0).is_err());
+    assert_eq!(pool.segments_of(ro_num), before);
+
+    for ord in (0..2).rev() {
         pool.withdraw_segment(
             ro_num,
             Segment {
@@ -2698,6 +2704,7 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
         )
         .expect("every ro segment withdraws cleanly");
     }
+    assert!(pool.segments_of(ro_num).is_empty());
 }
 
 /// A move started by the previous lessee and retired across a `Lease` handoff delivers
@@ -7334,6 +7341,8 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
         // background withdrawal ceiling (`target_units = Some(1)`) on unnamed `ro_num`.
         assert!(pool.withdraw_segment_for(ro_num, seg1, None).is_err());
         assert_eq!(pool.region_units(ro_num), 2);
+        assert!(!pool.tail_free(ro_num, seg1));
+        assert_eq!(pool.tail_occupants(ro_num, seg1), [(ro_num, 1)]);
         (pool, ro_idx, ro_num, seg1)
     };
 
@@ -7352,6 +7361,8 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
             1,
             "unnamed retained region must converge automatically once borrow releases"
         );
+        assert!(pool.tail_free(ro_num, seg1));
+        assert!(pool.tail_occupants(ro_num, seg1).is_empty());
         pool.withdraw_segment_for(ro_num, seg1, None)
             .expect("seg1 withdrawal must now succeed");
         assert_eq!(pool.segments_of(ro_num).len(), 1);

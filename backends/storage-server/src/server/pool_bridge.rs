@@ -487,6 +487,9 @@ impl Server {
             .prepare_notice(notice, connector_connected, calibration)
         {
             None => {}
+            Some(sessions::Dispatch::ReclaimSegments(deployment)) => {
+                self.reclaim_segments(&deployment);
+            }
             Some(sessions::Dispatch::CancelTransfer(number)) => {
                 self.cancel_pool_transfer(number);
             }

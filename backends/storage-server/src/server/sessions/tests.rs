@@ -234,6 +234,15 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     // only the local deployment's first segment, for epoch 2: the local engine's second segment
     // ended without its withdrawal.
     sessions.reclaim(remote, held_by(2, 1, &[]));
+    // The last segment is live. Dropping its predecessor would leave a table starting at unit four.
+    sessions.reclaim(local, held_by(2, 2, &[1]));
+    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
+        sessions.segments(2, (local, 1), region).unwrap()
+    else {
+        panic!("reading the local region should return its segment table");
+    };
+    assert_eq!(segments, [(segment(0), 0, 4), (segment(1), 4, 4)]);
+
     sessions.reclaim(local, held_by(2, 2, &[0]));
 
     for ordinal in [1, 0] {
@@ -241,16 +250,12 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
             .withdraw(1, (remote, 1), region, segment(ordinal))
             .unwrap();
     }
-    let refusal = sessions
-        .withdraw(2, (local, 1), region, segment(1))
-        .err()
-        .map(|(_, message)| message);
-    assert!(
-        refusal
-            .as_deref()
-            .is_some_and(|message| message.ends_with("segment 1/1 is not in the table")),
-        "the orphan stayed: {refusal:?}"
-    );
+    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
+        sessions.segments(2, (local, 1), region).unwrap()
+    else {
+        panic!("reading the local region should return its segment table");
+    };
+    assert_eq!(segments, [(segment(0), 0, 4)]);
     sessions
         .withdraw(2, (local, 1), region, segment(0))
         .unwrap();

@@ -216,6 +216,7 @@ pub(in crate::server) type PlacesMap = BTreeMap<Place, placement::Rank>;
 
 /// Local child-process work a buffer pool notice asks the server's main loop to execute.
 pub(super) enum Dispatch {
+    ReclaimSegments(String),
     CancelTransfer(u64),
     Pages {
         number: u64,
@@ -1975,6 +1976,7 @@ impl Sessions {
                 self.returned(number, returned);
                 None
             }
+            Notice::TailFreed { deployment } => Some(Dispatch::ReclaimSegments(deployment)),
             Notice::HostRegionRetired { deployment, region } => {
                 self.host_region_retired(&deployment, &region)
             }
