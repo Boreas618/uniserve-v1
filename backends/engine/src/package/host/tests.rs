@@ -6,7 +6,6 @@ use registry::Handles;
 use tensor::{DType, Device, Tensor};
 
 use super::{Files, Runtime, Slot, Weights, code, lend_slot, rebind_slot};
-use platform::Background;
 
 const ROW_MAJOR: hlse::checkpoint::Layout = hlse::checkpoint::Layout::ROW_MAJOR;
 
@@ -911,7 +910,8 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             "layer.weight".to_owned(),
             TensorView::new(SafeDtype::F32, vec![2, 2], &w_bytes).unwrap(),
         )]);
-        safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors")).unwrap();
+        safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
+            .unwrap();
         let checkpoint = Checkpoint::open(dir.path()).unwrap();
 
         let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
@@ -942,7 +942,9 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
 
             // SAFETY: `loader` outlives all calls before `end_lending`.
             service::lock(&host).opening = Some(super::Opening {
-                loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
+                loader: Some(
+                    std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>(),
+                ),
                 ..super::Opening::default()
             });
             let weight = service::lock(&host)
@@ -999,9 +1001,10 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             )
             .unwrap()
             .unwrap();
-            let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-                .unwrap()
-                .unwrap();
+            let single_out: u32 =
+                call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                    .unwrap()
+                    .unwrap();
             let _: () = call(
                 &mut objects,
                 (m_pack, "Module"),
@@ -1185,9 +1188,10 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             let _tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
                 .unwrap()
                 .unwrap();
-            let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-                .unwrap()
-                .unwrap();
+            let single_out: u32 =
+                call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                    .unwrap()
+                    .unwrap();
             let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
                 .unwrap()
                 .unwrap();

@@ -32,10 +32,10 @@ use crate::runner::{Forward, Runner};
 use crate::storage::pool::{BlockCopy, PageTable};
 use crate::worker::completion::{Status, Submission, Waker};
 use crate::worker::{Error, Result};
+use platform::Background;
 use service::lock;
 use testkit::LONG;
 use testkit::serving::unlaunched_kernel;
-use platform::Background;
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -651,7 +651,8 @@ fn replacing(serving: &Generation, number: u64, operator: &str) -> Arc<Generatio
 /// The worker with no device of rank `rank` of `sequences`' group over `runners`, mapping
 /// `regions`, with the tests' copy budget.
 fn spawn(
-    background: &Background, runners: Vec<Box<dyn Runner>>,
+    background: &Background,
+    runners: Vec<Box<dyn Runner>>,
     kernels: &Arc<Generation>,
     watermark: &Arc<Watermark>,
     rank: usize,
@@ -689,7 +690,14 @@ fn worker(background: &Background, names: &[&'static str], log: &Log) -> (Worker
         .collect();
 
     let watermark = Watermark::new(GROUP, 1, Vec::new());
-    let worker = spawn(background, runners, &kernels, &watermark, 0, &[DEVICE, HOST]);
+    let worker = spawn(
+        background,
+        runners,
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
     (worker, kernels)
 }
 
@@ -838,14 +846,18 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
 
 /// A worker of one rank over one runner `a` whose steps are in flight across two turns, the
 /// group's sequences, and the runner's launches with what lands each.
-fn in_flight(background: &Background, log: &Log) -> (Worker, Arc<Watermark>, Receiver<(u64, Waker)>) {
+fn in_flight(
+    background: &Background,
+    log: &Log,
+) -> (Worker, Arc<Watermark>, Receiver<(u64, Waker)>) {
     let kernels = serving();
     let (launches, launched) = crossbeam_channel::unbounded();
     let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), log);
     runner.in_flight = Some(launches);
 
     let watermark = Watermark::new(GROUP, 1, Vec::new());
-    let worker = spawn(background, 
+    let worker = spawn(
+        background,
         vec![Box::new(runner)],
         &kernels,
         &watermark,
@@ -904,7 +916,8 @@ fn a_background_driver_call_stays_out_while_a_measured_step_is_in_flight() {
         runner.in_flight = Some(launches);
         runner.step_time = Duration::from_secs(2);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -993,7 +1006,8 @@ fn a_step_whose_completion_never_arrives_is_reported_past_the_stall_bound() {
         assert_eq!(worker.in_flight(), Some((since, Some(BatchId(7)))));
         let performing = worker.performing().unwrap_or_default();
         assert!(
-            performing.contains("batch 7") && performing.contains("waiting for the work it started"),
+            performing.contains("batch 7")
+                && performing.contains("waiting for the work it started"),
             "{performing}"
         );
         assert!(stuck.status().is_none());
@@ -1321,7 +1335,10 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
 
         // One bucket was replayed: it is the shape's first group, and the others follow it.
         let replayed = Bucket::decode(2, true);
-        let graph = runner.graphs.capture(background, &runner, &replayed, &kernels).unwrap();
+        let graph = runner
+            .graphs
+            .capture(background, &runner, &replayed, &kernels)
+            .unwrap();
         runner
             .graphs
             .install_on_demand(&replayed, 1, graph)
@@ -1336,7 +1353,8 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
             release: Mutex::new(released),
         }));
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -1546,7 +1564,8 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
         let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
         runner.held = Some((vec![5], entered, released));
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let first = spawn(background, 
+        let first = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -1625,7 +1644,10 @@ fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
 
         let _first = queue.submit(execute(1)).unwrap();
         let _before = queue.submit(execute(2)).unwrap();
-        let entry = queue.next(background, super::queue::Progress::default()).unwrap().0;
+        let entry = queue
+            .next(background, super::queue::Progress::default())
+            .unwrap()
+            .0;
         queue.park(super::queue::ParkKey::Batch(1), entry);
         // ScheduleOutput 2 was submitted after batch 1 and is taken while batch 1's work runs.
         assert_eq!(taken(&queue), 2);
@@ -1726,15 +1748,26 @@ fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() 
 
         // Capture both test graphs on a temporary runner so the serving runner's `preparing` context
         // does not retain extra `Arc<Generation>` references to `stashed_kernels` or `closed_kernels`.
-        let capture_runner = LoggingRunner::new("capture", "decode", Arc::clone(&base_kernels), &log);
+        let capture_runner =
+            LoggingRunner::new("capture", "decode", Arc::clone(&base_kernels), &log);
         let stashed_graph = capture_runner
             .graphs
-            .capture(background, &capture_runner, &Bucket::decode(2, true), &stashed_kernels)
+            .capture(
+                background,
+                &capture_runner,
+                &Bucket::decode(2, true),
+                &stashed_kernels,
+            )
             .unwrap();
         let closed_kernels = replacing(&base_kernels, 3, "elementwise_binary");
         let closed_graph = capture_runner
             .graphs
-            .capture(background, &capture_runner, &Bucket::decode(4, true), &closed_kernels)
+            .capture(
+                background,
+                &capture_runner,
+                &Bucket::decode(4, true),
+                &closed_kernels,
+            )
             .unwrap();
         drop(capture_runner);
 
@@ -1746,7 +1779,8 @@ fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() 
         }));
 
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &base_kernels,
             &watermark,
@@ -1832,7 +1866,14 @@ fn cold_warmup_captures_active_decode_tiers_and_prepares_without_cold_storm() {
         ];
         runner.graphs.profile_run(&runner).unwrap();
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, vec![Box::new(runner)], &kernels, &watermark, 0, &[DEVICE]);
+        let worker = spawn(
+            background,
+            vec![Box::new(runner)],
+            &kernels,
+            &watermark,
+            0,
+            &[DEVICE],
+        );
 
         // Foreground warm-up captures only the 5 greedy decode buckets.
         output_of(&worker.warm_up(WarmupProfile::Cold).unwrap());
@@ -2050,12 +2091,17 @@ fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
             let bucket = cold_hit.clone();
             let k1 = Arc::clone(&gen1);
             worker
-                .call("on-demand capture under gen 1", move |background, runners| {
-                    let runner = &runners[0];
-                    let graph = runner.graphs().capture(background, &**runner, &bucket, &k1)?;
-                    runner.graphs().install_on_demand(&bucket, 1, graph)?;
-                    Ok(())
-                })
+                .call(
+                    "on-demand capture under gen 1",
+                    move |background, runners| {
+                        let runner = &runners[0];
+                        let graph = runner
+                            .graphs()
+                            .capture(background, &**runner, &bucket, &k1)?;
+                        runner.graphs().install_on_demand(&bucket, 1, graph)?;
+                        Ok(())
+                    },
+                )
                 .unwrap();
         }
 
@@ -2309,7 +2355,10 @@ fn unchanged_model_switch_preserves_unused_serving_graphs() {
         runner.accept_model = true;
         runner.graphs.profile_run(&runner).unwrap();
         for bucket in runner.buckets.clone() {
-            let graph = runner.graphs.capture(background, &runner, &bucket, &gen1).unwrap();
+            let graph = runner
+                .graphs
+                .capture(background, &runner, &bucket, &gen1)
+                .unwrap();
             runner.graphs.install_on_demand(&bucket, 1, graph).unwrap();
         }
         let worker = Worker::spawn(
@@ -2427,7 +2476,10 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
             .unwrap();
 
         // Take batch 10 and park it under `ParkKey::Batch(1)`.
-        let entry1 = queue.next(background, super::queue::Progress::default()).unwrap().0;
+        let entry1 = queue
+            .next(background, super::queue::Progress::default())
+            .unwrap()
+            .0;
         let (since1, batch1) = queue.in_flight().expect("batch 10 in flight");
         assert_eq!(batch1, Some(crate::batch::BatchId(10)));
         queue.park(ParkKey::Batch(1), entry1);
@@ -2438,7 +2490,10 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
         );
 
         // Take the stamp and park it under `ParkKey::Stamp(1)` (same numeric id as `Batch(1)`).
-        let entry2 = queue.next(background, super::queue::Progress::default()).unwrap().0;
+        let entry2 = queue
+            .next(background, super::queue::Progress::default())
+            .unwrap()
+            .0;
         assert_eq!(
             queue.in_flight(),
             Some((since1, Some(crate::batch::BatchId(10)))),
@@ -2448,7 +2503,10 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
 
         // Resuming `Stamp(1)` must NOT resume `Batch(1)`.
         queue.resume(ParkKey::Stamp(1));
-        let resumed_stamp = queue.next(background, super::queue::Progress::default()).unwrap().0;
+        let resumed_stamp = queue
+            .next(background, super::queue::Progress::default())
+            .unwrap()
+            .0;
         assert!(matches!(resumed_stamp.job, super::Job::Stamp { .. }));
         queue.complete(
             resumed_stamp.submission,
@@ -2463,7 +2521,10 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
 
         // Resuming and completing `Batch(1)` clears `in_flight()`.
         queue.resume(ParkKey::Batch(1));
-        let resumed_batch = queue.next(background, super::queue::Progress::default()).unwrap().0;
+        let resumed_batch = queue
+            .next(background, super::queue::Progress::default())
+            .unwrap()
+            .0;
         assert!(matches!(
             resumed_batch.job,
             super::Job::Execute {
@@ -2484,13 +2545,17 @@ type ColdGate = (Receiver<Bucket>, Sender<Result<()>>);
 /// Builds a `LoggingRunner` whose `decode/2` bucket is warm and whose wider buckets (`decode/4`,
 /// `decode/8`) start cold, wired to a channel-controlled capture gate.
 fn cold_runner(
-    background: &Background, name: &'static str,
+    background: &Background,
+    name: &'static str,
     kernels: &Arc<Generation>,
     log: &Log,
 ) -> (LoggingRunner, ColdGate) {
     let mut runner = LoggingRunner::new(name, "decode", Arc::clone(kernels), log);
     let warm = Bucket::decode(2, true);
-    let graph = runner.graphs.capture(background, &runner, &warm, kernels).unwrap();
+    let graph = runner
+        .graphs
+        .capture(background, &runner, &warm, kernels)
+        .unwrap();
     runner.graphs.install_on_demand(&warm, 1, graph).unwrap();
     lock(log).clear();
 
@@ -2511,7 +2576,8 @@ fn cold_bucket_runs_nonblocking_eager_while_capture_paused_deduplicates_and_swit
         let kernels = serving();
         let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -2584,7 +2650,8 @@ fn cold_capture_failure_degrades_cleanly_to_eager_without_poisoning_or_retry_sto
         let kernels = serving();
         let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -2661,9 +2728,11 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
         {
             let log = Log::default();
             let kernels = serving();
-            let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
+            let (runner, (entered_rx, release_tx)) =
+                cold_runner(background, "rank-0", &kernels, &log);
             let watermark = Watermark::new(GROUP, 1, Vec::new());
-            let worker = spawn(background, 
+            let worker = spawn(
+                background,
                 vec![Box::new(runner)],
                 &kernels,
                 &watermark,
@@ -2695,11 +2764,14 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
             );
             let cold_check = cold.clone();
             let has_stale = worker
-                .call("check stale cold graph was not installed", move |_, runners| {
-                    let graphs = runners[0].graphs();
-                    graphs.stamp(1);
-                    Ok(graphs.served_launches(&cold_check).is_some())
-                })
+                .call(
+                    "check stale cold graph was not installed",
+                    move |_, runners| {
+                        let graphs = runners[0].graphs();
+                        graphs.stamp(1);
+                        Ok(graphs.served_launches(&cold_check).is_some())
+                    },
+                )
                 .unwrap();
             assert!(
                 !has_stale,
@@ -2713,9 +2785,11 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
         {
             let log = Log::default();
             let kernels = serving();
-            let (runner, (entered_rx, release_tx)) = cold_runner(background, "staged", &kernels, &log);
+            let (runner, (entered_rx, release_tx)) =
+                cold_runner(background, "staged", &kernels, &log);
             let watermark = Watermark::new(GROUP, 1, Vec::new());
-            let worker = spawn(background, 
+            let worker = spawn(
+                background,
                 vec![Box::new(runner)],
                 &kernels,
                 &watermark,
@@ -2763,37 +2837,46 @@ fn multi_node_route_stages_cold_graph_and_installs_atomically_across_leader_and_
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
 
-        let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
+        let (peer_runner, (peer_entered, peer_release)) =
+            cold_runner(background, "peer", &kernels, &log);
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
         let peer_kernels = Arc::clone(&kernels);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&address, 0, 17, LONG).unwrap();
-            let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-            let peer_worker = Arc::new(spawn(background, 
-                vec![Box::new(peer_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            let peer_route =
-                Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            let _ = peer_closed.recv();
-            upstream.close();
-            peer_worker.close_queue();
-            drop(peer_worker);
-        })
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 17, LONG).unwrap();
+                let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+                let peer_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(peer_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let peer_route =
+                    Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                let _ = peer_closed.recv();
+                upstream.close();
+                peer_worker.close_queue();
+                drop(peer_worker);
+            },
+        )
         .unwrap();
 
         let (rank, channel) = accept(&listener, 1, 17, LONG).unwrap().pop().unwrap();
         let liveness = Liveness::new(Arc::new(|| {}));
         let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-        let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
+        let (leader_runner, (leader_entered, leader_release)) =
+            cold_runner(background, "leader", &kernels, &log);
         let group_wm = Watermark::new(GROUP, 2, Vec::new());
-        let leader_worker = Arc::new(spawn(background, 
+        let leader_worker = Arc::new(spawn(
+            background,
             vec![Box::new(leader_runner)],
             &kernels,
             &group_wm,
@@ -2870,37 +2953,46 @@ fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_e
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
 
-        let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
+        let (peer_runner, (peer_entered, peer_release)) =
+            cold_runner(background, "peer", &kernels, &log);
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
         let peer_kernels = Arc::clone(&kernels);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&address, 0, 19, LONG).unwrap();
-            let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-            let peer_worker = Arc::new(spawn(background, 
-                vec![Box::new(peer_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            let peer_route =
-                Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            let _ = peer_closed.recv();
-            upstream.close();
-            peer_worker.close_queue();
-            drop(peer_worker);
-        })
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 19, LONG).unwrap();
+                let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+                let peer_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(peer_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let peer_route =
+                    Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                let _ = peer_closed.recv();
+                upstream.close();
+                peer_worker.close_queue();
+                drop(peer_worker);
+            },
+        )
         .unwrap();
 
         let (rank, channel) = accept(&listener, 1, 19, LONG).unwrap().pop().unwrap();
         let liveness = Liveness::new(Arc::new(|| {}));
         let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-        let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
+        let (leader_runner, (leader_entered, leader_release)) =
+            cold_runner(background, "leader", &kernels, &log);
         let group_wm = Watermark::new(GROUP, 2, Vec::new());
-        let leader_worker = Arc::new(spawn(background, 
+        let leader_worker = Arc::new(spawn(
+            background,
             vec![Box::new(leader_runner)],
             &kernels,
             &group_wm,
@@ -2983,7 +3075,8 @@ fn cold_capture_resumes_after_prepare_and_rollback_without_bricking() {
         let kernels = serving();
         let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -3063,17 +3156,21 @@ fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discard
         {
             let log = Log::default();
             let kernels = serving();
-            let (r0_runner, (r0_entered, r0_release)) = cold_runner(background, "rank-0", &kernels, &log);
-            let (r1_runner, (r1_entered, r1_release)) = cold_runner(background, "rank-1", &kernels, &log);
+            let (r0_runner, (r0_entered, r0_release)) =
+                cold_runner(background, "rank-0", &kernels, &log);
+            let (r1_runner, (r1_entered, r1_release)) =
+                cold_runner(background, "rank-1", &kernels, &log);
             let wm = Watermark::new(GROUP, 2, Vec::new());
-            let w0 = Arc::new(spawn(background, 
+            let w0 = Arc::new(spawn(
+                background,
                 vec![Box::new(r0_runner)],
                 &kernels,
                 &wm,
                 0,
                 &[DEVICE, HOST],
             ));
-            let w1 = Arc::new(spawn(background, 
+            let w1 = Arc::new(spawn(
+                background,
                 vec![Box::new(r1_runner)],
                 &kernels,
                 &wm,
@@ -3128,17 +3225,21 @@ fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discard
         {
             let log = Log::default();
             let kernels = serving();
-            let (r0_runner, (r0_entered, r0_release)) = cold_runner(background, "rank-0", &kernels, &log);
-            let (r1_runner, (r1_entered, r1_release)) = cold_runner(background, "rank-1", &kernels, &log);
+            let (r0_runner, (r0_entered, r0_release)) =
+                cold_runner(background, "rank-0", &kernels, &log);
+            let (r1_runner, (r1_entered, r1_release)) =
+                cold_runner(background, "rank-1", &kernels, &log);
             let wm = Watermark::new(GROUP, 2, Vec::new());
-            let w0 = Arc::new(spawn(background, 
+            let w0 = Arc::new(spawn(
+                background,
                 vec![Box::new(r0_runner)],
                 &kernels,
                 &wm,
                 0,
                 &[DEVICE, HOST],
             ));
-            let w1 = Arc::new(spawn(background, 
+            let w1 = Arc::new(spawn(
+                background,
                 vec![Box::new(r1_runner)],
                 &kernels,
                 &wm,
@@ -3197,42 +3298,50 @@ fn multi_node_cold_ready_succeeds_when_peer_already_installed_bucket() {
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
         let peer_kernels = Arc::clone(&kernels);
         let peer_log = Arc::clone(&log);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&address, 0, 23, LONG).unwrap();
-            let mut peer_runner =
-                LoggingRunner::new("peer", "decode", Arc::clone(&peer_kernels), &peer_log);
-            peer_runner.report_cold = true;
-            let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-            let peer_worker = Arc::new(spawn(background, 
-                vec![Box::new(peer_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            output_of(
-                &peer_worker
-                    .warm_up(crate::runner::buckets::WarmupProfile::Cold)
-                    .unwrap(),
-            );
-            let peer_route =
-                Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            let _ = peer_closed.recv();
-            upstream.close();
-            peer_worker.close_queue();
-            drop(peer_worker);
-        })
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 23, LONG).unwrap();
+                let mut peer_runner =
+                    LoggingRunner::new("peer", "decode", Arc::clone(&peer_kernels), &peer_log);
+                peer_runner.report_cold = true;
+                let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+                let peer_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(peer_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                output_of(
+                    &peer_worker
+                        .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                        .unwrap(),
+                );
+                let peer_route =
+                    Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                let _ = peer_closed.recv();
+                upstream.close();
+                peer_worker.close_queue();
+                drop(peer_worker);
+            },
+        )
         .unwrap();
 
         let (rank, channel) = accept(&listener, 1, 23, LONG).unwrap().pop().unwrap();
         let liveness = Liveness::new(Arc::new(|| {}));
         let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-        let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
+        let (leader_runner, (leader_entered, leader_release)) =
+            cold_runner(background, "leader", &kernels, &log);
         let group_wm = Watermark::new(GROUP, 2, Vec::new());
-        let leader_worker = Arc::new(spawn(background, 
+        let leader_worker = Arc::new(spawn(
+            background,
             vec![Box::new(leader_runner)],
             &kernels,
             &group_wm,
@@ -3290,25 +3399,32 @@ fn remote_only_multi_node_route_stages_and_installs_cold_graphs_atomically() {
             let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
             let addr = address.clone();
             let peer_kernels = Arc::clone(&kernels);
-            let handle = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-                let channel = register(&addr, peer_rank, 29, LONG).unwrap();
-                let wm = Watermark::new(GROUP, 1, Vec::new());
-                let worker = Arc::new(spawn(background, 
-                    vec![Box::new(runner)],
-                    &peer_kernels,
-                    &wm,
-                    0,
-                    &[DEVICE, HOST],
-                ));
-                let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
-                let liveness = Liveness::new(Arc::new(|| {}));
-                let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
-                let _ = close_rx.recv();
-                upstream.close();
-                worker.close_queue();
-                drop(worker);
-            })
-        .unwrap();
+            let handle = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    let channel = register(&addr, peer_rank, 29, LONG).unwrap();
+                    let wm = Watermark::new(GROUP, 1, Vec::new());
+                    let worker = Arc::new(spawn(
+                        background,
+                        vec![Box::new(runner)],
+                        &peer_kernels,
+                        &wm,
+                        0,
+                        &[DEVICE, HOST],
+                    ));
+                    let route =
+                        Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                    let liveness = Liveness::new(Arc::new(|| {}));
+                    let upstream =
+                        Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                    let _ = close_rx.recv();
+                    upstream.close();
+                    worker.close_queue();
+                    drop(worker);
+                },
+            )
+            .unwrap();
             (gate, close_tx, handle)
         };
 
@@ -3382,7 +3498,8 @@ fn evict_unused_on_prepare_rollback_forces_peer_cold_ready_to_wait_for_recapture
         let kernels = serving();
         let (runner, (entered_rx, release_tx)) = cold_runner(background, "peer", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -3499,25 +3616,32 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
                 let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
                 let addr = address.clone();
                 let peer_kernels = Arc::clone(&kernels);
-                let handle = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-                    let channel = register(&addr, peer_rank, 31, LONG).unwrap();
-                    let wm = Watermark::new(GROUP, 1, Vec::new());
-                    let worker = Arc::new(spawn(background, 
-                        vec![Box::new(runner)],
-                        &peer_kernels,
-                        &wm,
-                        0,
-                        &[DEVICE, HOST],
-                    ));
-                    let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
-                    let liveness = Liveness::new(Arc::new(|| {}));
-                    let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
-                    let _ = close_rx.recv();
-                    upstream.close();
-                    worker.close_queue();
-                    drop(worker);
-                })
-        .unwrap();
+                let handle = platform::background::spawn(
+                    std::thread::Builder::new(),
+                    platform::Admission::Immediate,
+                    move |background| {
+                        let channel = register(&addr, peer_rank, 31, LONG).unwrap();
+                        let wm = Watermark::new(GROUP, 1, Vec::new());
+                        let worker = Arc::new(spawn(
+                            background,
+                            vec![Box::new(runner)],
+                            &peer_kernels,
+                            &wm,
+                            0,
+                            &[DEVICE, HOST],
+                        ));
+                        let route =
+                            Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                        let liveness = Liveness::new(Arc::new(|| {}));
+                        let upstream =
+                            Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                        let _ = close_rx.recv();
+                        upstream.close();
+                        worker.close_queue();
+                        drop(worker);
+                    },
+                )
+                .unwrap();
                 (gate, close_tx, handle)
             };
 
@@ -3586,25 +3710,32 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
                 let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
                 let addr = address.clone();
                 let peer_kernels = Arc::clone(&kernels);
-                let handle = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-                    let channel = register(&addr, peer_rank, 32, LONG).unwrap();
-                    let wm = Watermark::new(GROUP, 1, Vec::new());
-                    let worker = Arc::new(spawn(background, 
-                        vec![Box::new(runner)],
-                        &peer_kernels,
-                        &wm,
-                        0,
-                        &[DEVICE, HOST],
-                    ));
-                    let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
-                    let liveness = Liveness::new(Arc::new(|| {}));
-                    let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
-                    let _ = close_rx.recv();
-                    upstream.close();
-                    worker.close_queue();
-                    drop(worker);
-                })
-        .unwrap();
+                let handle = platform::background::spawn(
+                    std::thread::Builder::new(),
+                    platform::Admission::Immediate,
+                    move |background| {
+                        let channel = register(&addr, peer_rank, 32, LONG).unwrap();
+                        let wm = Watermark::new(GROUP, 1, Vec::new());
+                        let worker = Arc::new(spawn(
+                            background,
+                            vec![Box::new(runner)],
+                            &peer_kernels,
+                            &wm,
+                            0,
+                            &[DEVICE, HOST],
+                        ));
+                        let route =
+                            Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                        let liveness = Liveness::new(Arc::new(|| {}));
+                        let upstream =
+                            Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                        let _ = close_rx.recv();
+                        upstream.close();
+                        worker.close_queue();
+                        drop(worker);
+                    },
+                )
+                .unwrap();
                 (gate, close_tx, handle)
             };
 
@@ -3689,56 +3820,72 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
             let addr_a = address.clone();
             let kernels_a = Arc::clone(&kernels);
             let log_a = Arc::clone(&log);
-            let peer_a = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-                let channel = register(&addr_a, 0, 33, LONG).unwrap();
-                let mut runner = LoggingRunner::new("peer-a", "decode", Arc::clone(&kernels_a), &log_a);
-                runner.report_cold = true;
-                let wm = Watermark::new(GROUP, 1, Vec::new());
-                let worker = Arc::new(spawn(background, 
-                    vec![Box::new(runner)],
-                    &kernels_a,
-                    &wm,
-                    0,
-                    &[DEVICE, HOST],
-                ));
-                output_of(
-                    &worker
-                        .warm_up(crate::runner::buckets::WarmupProfile::Cold)
-                        .unwrap(),
-                );
-                let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
-                let liveness = Liveness::new(Arc::new(|| {}));
-                let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
-                let _ = closed_a.recv();
-                upstream.close();
-                worker.close_queue();
-                drop(worker);
-            })
-        .unwrap();
+            let peer_a = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    let channel = register(&addr_a, 0, 33, LONG).unwrap();
+                    let mut runner =
+                        LoggingRunner::new("peer-a", "decode", Arc::clone(&kernels_a), &log_a);
+                    runner.report_cold = true;
+                    let wm = Watermark::new(GROUP, 1, Vec::new());
+                    let worker = Arc::new(spawn(
+                        background,
+                        vec![Box::new(runner)],
+                        &kernels_a,
+                        &wm,
+                        0,
+                        &[DEVICE, HOST],
+                    ));
+                    output_of(
+                        &worker
+                            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                            .unwrap(),
+                    );
+                    let route =
+                        Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                    let liveness = Liveness::new(Arc::new(|| {}));
+                    let upstream =
+                        Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                    let _ = closed_a.recv();
+                    upstream.close();
+                    worker.close_queue();
+                    drop(worker);
+                },
+            )
+            .unwrap();
 
-            let (runner_b, (b_entered, b_release)) = cold_runner(background, "peer-b", &kernels, &log);
+            let (runner_b, (b_entered, b_release)) =
+                cold_runner(background, "peer-b", &kernels, &log);
             let (close_b, closed_b) = crossbeam_channel::bounded::<()>(1);
             let addr_b = address.clone();
             let kernels_b = Arc::clone(&kernels);
-            let peer_b = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-                let channel = register(&addr_b, 1, 33, LONG).unwrap();
-                let wm = Watermark::new(GROUP, 1, Vec::new());
-                let worker = Arc::new(spawn(background, 
-                    vec![Box::new(runner_b)],
-                    &kernels_b,
-                    &wm,
-                    0,
-                    &[DEVICE, HOST],
-                ));
-                let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
-                let liveness = Liveness::new(Arc::new(|| {}));
-                let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
-                let _ = closed_b.recv();
-                upstream.close();
-                worker.close_queue();
-                drop(worker);
-            })
-        .unwrap();
+            let peer_b = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    let channel = register(&addr_b, 1, 33, LONG).unwrap();
+                    let wm = Watermark::new(GROUP, 1, Vec::new());
+                    let worker = Arc::new(spawn(
+                        background,
+                        vec![Box::new(runner_b)],
+                        &kernels_b,
+                        &wm,
+                        0,
+                        &[DEVICE, HOST],
+                    ));
+                    let route =
+                        Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                    let liveness = Liveness::new(Arc::new(|| {}));
+                    let upstream =
+                        Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                    let _ = closed_b.recv();
+                    upstream.close();
+                    worker.close_queue();
+                    drop(worker);
+                },
+            )
+            .unwrap();
 
             let accepted = accept(&listener, 2, 33, LONG).unwrap();
             let liveness = Liveness::new(Arc::new(|| {}));
@@ -3877,7 +4024,10 @@ fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
         runner.accept_model = true;
         runner.graphs.profile_run(&runner).unwrap();
         // Capture ONLY `hot` (`decode/8`) under gen 1; `cold_prefill` remains uncaptured.
-        let g_hot = runner.graphs.capture(background, &runner, &hot, &gen1).unwrap();
+        let g_hot = runner
+            .graphs
+            .capture(background, &runner, &hot, &gen1)
+            .unwrap();
         runner.graphs.install_on_demand(&hot, 1, g_hot).unwrap();
         let (hot_launches, _) = runner
             .graphs
@@ -3973,62 +4123,71 @@ fn cross_host_stage_cold_drop_aborts_activation_preventing_graph_eager_split() {
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
 
-        let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
+        let (peer_runner, (peer_entered, peer_release)) =
+            cold_runner(background, "peer", &kernels, &log);
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
         let (park_peer_tx, park_peer_rx) = crossbeam_channel::bounded::<()>(1);
         let (peer_parked_tx, peer_parked_rx) = crossbeam_channel::bounded::<()>(1);
         let (unpark_peer_tx, unpark_peer_rx) = crossbeam_channel::bounded::<()>(1);
         let peer_kernels = Arc::clone(&kernels);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&address, 0, 41, LONG).unwrap();
-            let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-            let peer_worker = Arc::new(spawn(background, 
-                vec![Box::new(peer_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            let peer_route =
-                Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            if park_peer_rx.recv().is_ok() {
-                let parked = peer_parked_tx;
-                let unpark = unpark_peer_rx;
-                let gen2 = replacing(&peer_kernels, 2, "scaled");
-                let ctrl = peer_worker
-                    .control(
-                        "hold peer ahead of StageCold then advance serving gen",
-                        Box::new(move |_, runners| {
-                            let _ = parked.send(());
-                            let _ = unpark.recv();
-                            // Advance peer's Graphs to gen 2 so the pending `StageCold(gen 1)` is
-                            // rejected with `ColdInstallAck::Dropped` instead of silently ignored.
-                            let graphs = runners[0].graphs();
-                            let _ = graphs.prepare(Vec::new(), Arc::clone(&gen2))?;
-                            graphs.switch(2)?;
-                            graphs.commit(2)?;
-                            Ok(())
-                        }),
-                    )
-                    .unwrap();
-                let _ = ctrl.wait_timeout(LONG);
-            }
-            let _ = peer_closed.recv();
-            upstream.close();
-            peer_worker.close_queue();
-            drop(peer_worker);
-        })
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 41, LONG).unwrap();
+                let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+                let peer_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(peer_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let peer_route =
+                    Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                if park_peer_rx.recv().is_ok() {
+                    let parked = peer_parked_tx;
+                    let unpark = unpark_peer_rx;
+                    let gen2 = replacing(&peer_kernels, 2, "scaled");
+                    let ctrl = peer_worker
+                        .control(
+                            "hold peer ahead of StageCold then advance serving gen",
+                            Box::new(move |_, runners| {
+                                let _ = parked.send(());
+                                let _ = unpark.recv();
+                                // Advance peer's Graphs to gen 2 so the pending `StageCold(gen 1)` is
+                                // rejected with `ColdInstallAck::Dropped` instead of silently ignored.
+                                let graphs = runners[0].graphs();
+                                let _ = graphs.prepare(Vec::new(), Arc::clone(&gen2))?;
+                                graphs.switch(2)?;
+                                graphs.commit(2)?;
+                                Ok(())
+                            }),
+                        )
+                        .unwrap();
+                    let _ = ctrl.wait_timeout(LONG);
+                }
+                let _ = peer_closed.recv();
+                upstream.close();
+                peer_worker.close_queue();
+                drop(peer_worker);
+            },
+        )
         .unwrap();
 
         let (rank, channel) = accept(&listener, 1, 41, LONG).unwrap().pop().unwrap();
         let liveness = Liveness::new(Arc::new(|| {}));
         let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-        let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
+        let (leader_runner, (leader_entered, leader_release)) =
+            cold_runner(background, "leader", &kernels, &log);
         let group_wm = Watermark::new(GROUP, 2, Vec::new());
-        let leader_worker = Arc::new(spawn(background, 
+        let leader_worker = Arc::new(spawn(
+            background,
             vec![Box::new(leader_runner)],
             &kernels,
             &group_wm,
@@ -4109,28 +4268,32 @@ fn threadless_cold_coordinator_does_not_block_sibling_groups_and_releases_group_
 
         let wm_a = Watermark::new(group_a, 2, Vec::new());
         let wm_b = Watermark::new(group_b, 2, Vec::new());
-        let w_a0 = Arc::new(spawn(background, 
+        let w_a0 = Arc::new(spawn(
+            background,
             vec![Box::new(a0_runner)],
             &kernels,
             &wm_a,
             0,
             &[DEVICE, HOST],
         ));
-        let w_a1 = Arc::new(spawn(background, 
+        let w_a1 = Arc::new(spawn(
+            background,
             vec![Box::new(a1_runner)],
             &kernels,
             &wm_a,
             1,
             &[DEVICE, HOST],
         ));
-        let w_b0 = Arc::new(spawn(background, 
+        let w_b0 = Arc::new(spawn(
+            background,
             vec![Box::new(b0_runner)],
             &kernels,
             &wm_b,
             0,
             &[DEVICE, HOST],
         ));
-        let w_b1 = Arc::new(spawn(background, 
+        let w_b1 = Arc::new(spawn(
+            background,
             vec![Box::new(b1_runner)],
             &kernels,
             &wm_b,
@@ -4228,7 +4391,8 @@ fn cold_capture_during_live_prepare_admits_new_serving_bucket_without_pause() {
         let kernels = serving();
         let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
-        let worker = spawn(background, 
+        let worker = spawn(
+            background,
             vec![Box::new(runner)],
             &kernels,
             &watermark,
@@ -4315,37 +4479,46 @@ fn multi_node_transient_oom_discards_without_tombstone_and_recovers_on_next_batc
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
 
-        let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
+        let (peer_runner, (peer_entered, peer_release)) =
+            cold_runner(background, "peer", &kernels, &log);
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
         let peer_kernels = Arc::clone(&kernels);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&address, 0, 43, LONG).unwrap();
-            let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-            let peer_worker = Arc::new(spawn(background, 
-                vec![Box::new(peer_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            let peer_route =
-                Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            let _ = peer_closed.recv();
-            upstream.close();
-            peer_worker.close_queue();
-            drop(peer_worker);
-        })
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 43, LONG).unwrap();
+                let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+                let peer_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(peer_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let peer_route =
+                    Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                let _ = peer_closed.recv();
+                upstream.close();
+                peer_worker.close_queue();
+                drop(peer_worker);
+            },
+        )
         .unwrap();
 
         let (rank, channel) = accept(&listener, 1, 43, LONG).unwrap().pop().unwrap();
         let liveness = Liveness::new(Arc::new(|| {}));
         let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-        let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
+        let (leader_runner, (leader_entered, leader_release)) =
+            cold_runner(background, "leader", &kernels, &log);
         let group_wm = Watermark::new(GROUP, 2, Vec::new());
-        let leader_worker = Arc::new(spawn(background, 
+        let leader_worker = Arc::new(spawn(
+            background,
             vec![Box::new(leader_runner)],
             &kernels,
             &group_wm,
@@ -4431,18 +4604,22 @@ fn local_two_rank_discard_and_immediate_batch_requeue_activates_both_ranks() {
         for round in 0..8_u64 {
             let log = Log::default();
             let kernels = serving();
-            let (runner_a, (a_entered, a_release)) = cold_runner(background, "rank-a", &kernels, &log);
-            let (runner_b, (b_entered, b_release)) = cold_runner(background, "rank-b", &kernels, &log);
+            let (runner_a, (a_entered, a_release)) =
+                cold_runner(background, "rank-a", &kernels, &log);
+            let (runner_b, (b_entered, b_release)) =
+                cold_runner(background, "rank-b", &kernels, &log);
 
             let wm = Watermark::new(GROUP, 2, Vec::new());
-            let worker_a = Arc::new(spawn(background, 
+            let worker_a = Arc::new(spawn(
+                background,
                 vec![Box::new(runner_a)],
                 &kernels,
                 &wm,
                 0,
                 &[DEVICE, HOST],
             ));
-            let worker_b = Arc::new(spawn(background, 
+            let worker_b = Arc::new(spawn(
+                background,
                 vec![Box::new(runner_b)],
                 &kernels,
                 &wm,
@@ -4524,7 +4701,8 @@ fn local_two_rank_discard_and_immediate_batch_requeue_activates_both_ranks() {
                     .any(|e| e == &format!("rank-a: execute {verify_id} at generation 1 (graph)"))
                     && recorded
                         .iter()
-                        .any(|e| e == &format!("rank-b: execute {verify_id} at generation 1 (graph)")),
+                        .any(|e| e
+                            == &format!("rank-b: execute {verify_id} at generation 1 (graph)")),
                 "round {round}: both local ranks must activate graph after concurrent Discard + \
                  re-admit (no orphaned cold_handles): {recorded:?}"
             );
@@ -4547,7 +4725,9 @@ fn local_two_rank_discard_and_immediate_batch_requeue_activates_both_ranks() {
 #[test]
 fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard_reply() {
     platform::background::run(platform::Admission::Immediate, |background| {
-        use crate::executor::messages::{FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
+        use crate::executor::messages::{
+            FromPeer, MainProcessRequest, MainProcessResponse, ToPeer,
+        };
         use crate::executor::peers::{Liveness, accept, register};
         use crate::executor::route::Route;
         use crate::executor::upstream::Upstream;
@@ -4557,7 +4737,8 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
 
-        let (fast_runner, (fast_entered, fast_release)) = cold_runner(background, "peer-fast", &kernels, &log);
+        let (fast_runner, (fast_entered, fast_release)) =
+            cold_runner(background, "peer-fast", &kernels, &log);
         let (warm_held_tx, warm_held_rx) = crossbeam_channel::unbounded::<u64>();
         let (warm_release_tx, warm_release_rx) = crossbeam_channel::bounded::<()>(0);
         let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
@@ -4565,49 +4746,56 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
         let peer_addr = address.clone();
         let peer_kernels = Arc::clone(&kernels);
         let peer_log = Arc::clone(&log);
-        let peer_thread = platform::background::spawn(std::thread::Builder::new(), platform::Admission::Immediate, move |background| {
-            let channel = register(&peer_addr, 1, 44, LONG).unwrap();
-            let mut warm_runner =
-                LoggingRunner::new("peer-warm", "decode", Arc::clone(&peer_kernels), &peer_log);
-            warm_runner.report_cold = true;
-            warm_runner.held = Some((vec![2], warm_held_tx, warm_release_rx));
+        let peer_thread = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&peer_addr, 1, 44, LONG).unwrap();
+                let mut warm_runner =
+                    LoggingRunner::new("peer-warm", "decode", Arc::clone(&peer_kernels), &peer_log);
+                warm_runner.report_cold = true;
+                warm_runner.held = Some((vec![2], warm_held_tx, warm_release_rx));
 
-            let peer_wm = Watermark::new(GROUP, 2, Vec::new());
-            let fast_worker = Arc::new(spawn(background, 
-                vec![Box::new(fast_runner)],
-                &peer_kernels,
-                &peer_wm,
-                0,
-                &[DEVICE, HOST],
-            ));
-            let warm_worker = Arc::new(spawn(background, 
-                vec![Box::new(warm_runner)],
-                &peer_kernels,
-                &peer_wm,
-                1,
-                &[DEVICE, HOST],
-            ));
-            // Asymmetric warmup: `peer-warm` already has `decode/8` active while `peer-fast` is cold.
-            output_of(
-                &warm_worker
-                    .warm_up(crate::runner::buckets::WarmupProfile::Cold)
-                    .unwrap(),
-            );
-            let peer_route = Route::new(
-                vec![peer_wm],
-                vec![Arc::clone(&fast_worker), Arc::clone(&warm_worker)],
-                Vec::new(),
-            )
-            .unwrap();
-            let liveness = Liveness::new(Arc::new(|| {}));
-            let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
-            let _ = peer_closed.recv();
-            upstream.close();
-            fast_worker.close_queue();
-            warm_worker.close_queue();
-            drop(fast_worker);
-            drop(warm_worker);
-        })
+                let peer_wm = Watermark::new(GROUP, 2, Vec::new());
+                let fast_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(fast_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let warm_worker = Arc::new(spawn(
+                    background,
+                    vec![Box::new(warm_runner)],
+                    &peer_kernels,
+                    &peer_wm,
+                    1,
+                    &[DEVICE, HOST],
+                ));
+                // Asymmetric warmup: `peer-warm` already has `decode/8` active while `peer-fast` is cold.
+                output_of(
+                    &warm_worker
+                        .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                        .unwrap(),
+                );
+                let peer_route = Route::new(
+                    vec![peer_wm],
+                    vec![Arc::clone(&fast_worker), Arc::clone(&warm_worker)],
+                    Vec::new(),
+                )
+                .unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream =
+                    Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+                let _ = peer_closed.recv();
+                upstream.close();
+                fast_worker.close_queue();
+                warm_worker.close_queue();
+                drop(fast_worker);
+                drop(warm_worker);
+            },
+        )
         .unwrap();
 
         let (_, mut channel) = accept(&listener, 1, 44, LONG).unwrap().pop().unwrap();
@@ -4700,7 +4888,9 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
                     group: GROUP,
                     generation: 1,
                     key: (0, cold.clone()),
-                    action: crate::worker::completion::ColdInstallAction::Discard { permanent: false },
+                    action: crate::worker::completion::ColdInstallAction::Discard {
+                        permanent: false,
+                    },
                 },
             })
             .unwrap();
