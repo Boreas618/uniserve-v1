@@ -728,15 +728,16 @@ fn operate(
                 };
                 // This peer's parts register the units the grow makes active before its Storage
                 // Server grows the region.
-                let registered = binding.register_host_ahead(
-                    background,
-                    Some(hosts.deployment()),
-                    &attach.region.name,
-                    attach.region.units,
-                );
-                if let Err(error) =
-                    registered.and_then(|_| Ok(hosts.attach_host_with_limit(peer_attach)?))
-                {
+                let attached = binding
+                    .register_host_ahead(
+                        background,
+                        Some(hosts.deployment()),
+                        &attach.region.name,
+                        attach.region.units,
+                    )
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| hosts.attach_host_with_limit(peer_attach).map(drop));
+                if let Err(error) = attached {
                     for name in peer_attached {
                         if rollback_names.contains(&name) {
                             let _ = hosts.detach_host(name);
