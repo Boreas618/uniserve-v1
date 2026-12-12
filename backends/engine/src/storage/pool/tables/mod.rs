@@ -16,11 +16,11 @@
 //! | [`PageTable::pages`], [`PageTable::writable`] | Single authoritative source for kernel addresses and write checks. |
 //! | [`PageTable::pending`], [`PageTable::mark_written`] | Borrowed dirty entries pending device sync until every runner succeeds; failed writes remain pending whole for retry. |
 //! | [`PageTable::queued_copies`], [`PageTable::start_copy`] | Each copy starts once with the batch that takes it. |
-//! | [`PageTable::start_moves`], [`PageTable::moved`] | Repoints entries and queued copies only once the move's copy was issued, keeping `carried` translations until `Freed`. |
+//! | [`PageTable::start_moves`], [`PageTable::moved`] | Repoints entries and queued copies only once the move's copy was issued, keeping the old place's translation ([`Translations`]) until `Freed`. |
 
 mod storage;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::RangeInclusive;
 
 use ::storage::runtime::{
@@ -106,6 +106,102 @@ type Entry = (u8, u32, Vec<Page>, bool);
 /// The encoding a copy reads and the encoding of the class it writes.
 type Encodings = ([u8; 32], [u8; 32]);
 
+/// The place of a page: its arena and its byte offset in the arena.
+type Place = (u32, u64);
+
+/// The place `page` lies at.
+fn place(page: &Page) -> Place {
+    (page.arena, page.offset)
+}
+
+/// Translations of the places pages moved away from, each kept until the buffer pool states its
+/// old place or the page's current place free: a completion the pool wrote before a move ended
+/// still names the old place. A place holds one page at a time, so a translation is known by the
+/// place it starts at and followed by the place it leads to.
+///
+/// Both directions are indexed, so a move touches only the translations that lead to the moved
+/// page and a `Freed` only those that start or end at the freed place, whatever the number of
+/// translations kept.
+#[derive(Default)]
+struct Translations {
+    /// Old place -> the page that holds its bytes now.
+    current: HashMap<Place, Page>,
+    /// Place of a current page -> the old places translated to it, each old place under exactly
+    /// the place its translation leads to. No list is empty.
+    sources: HashMap<Place, Vec<Place>>,
+    /// Translations a move or a `Freed` has read or changed so far, which states their work.
+    #[cfg(test)]
+    visited: usize,
+}
+
+impl Translations {
+    /// The page that holds the bytes of `page` now: `page` itself unless its place moved.
+    fn resolve(&self, page: Page) -> Page {
+        self.current.get(&place(&page)).copied().unwrap_or(page)
+    }
+
+    /// Records that `page` moved to `to`: every old place translated to `page` follows it, and
+    /// the place of `page` is translated to `to` from now on.
+    fn moved(&mut self, page: Page, to: Page) {
+        let from = place(&page);
+
+        // A translation the moved place already had is replaced by this one.
+        self.forget(from);
+
+        let mut followers = self.sources.remove(&from).unwrap_or_default();
+        followers.push(from);
+        for source in &followers {
+            self.current.insert(*source, to);
+        }
+        #[cfg(test)]
+        {
+            self.visited += followers.len();
+        }
+
+        self.sources
+            .entry(place(&to))
+            .or_default()
+            .append(&mut followers);
+    }
+
+    /// Drops every translation that starts at one of the freed `pages` or leads to one: the old
+    /// place may be given out again, and a page at a freed place holds no block's bytes.
+    fn freed(&mut self, pages: &[Page]) {
+        for page in pages {
+            let freed = place(page);
+            self.forget(freed);
+
+            let sources = self.sources.remove(&freed).unwrap_or_default();
+            for source in &sources {
+                self.current.remove(source);
+            }
+            #[cfg(test)]
+            {
+                self.visited += sources.len();
+            }
+        }
+    }
+
+    /// Drops the translation that starts at `from`, if one is kept.
+    fn forget(&mut self, from: Place) {
+        let Some(page) = self.current.remove(&from) else {
+            return;
+        };
+
+        let target = place(&page);
+        if let Some(sources) = self.sources.get_mut(&target) {
+            #[cfg(test)]
+            {
+                self.visited += sources.len();
+            }
+            sources.retain(|source| *source != from);
+            if sources.is_empty() {
+                self.sources.remove(&target);
+            }
+        }
+    }
+}
+
 /// Authoritative host entry stored at `(slot, class, position)`.
 struct HostEntry {
     pages: Vec<Page>,
@@ -137,16 +233,16 @@ pub struct PageTable {
     attached_slots: HashMap<u32, OwnerId>,
     /// `(slot, class, position)` -> authoritative host entry (every page lies in `self.regions`).
     entries: BTreeMap<Position, HostEntry>,
-    /// `(arena, offset)` -> all positions currently naming this page.
-    named: HashMap<(u32, u64), BTreeSet<Position>>,
+    /// Place -> all positions currently naming the page at it.
+    named: HashMap<Place, BTreeSet<Position>>,
     /// Positions modified since [`Self::mark_written`], in deterministic order.
     dirty: BTreeSet<Position>,
     /// Unstarted copies, oldest first, with total moved bytes.
     queued: VecDeque<(BlockCopy, u64)>,
     /// Unstarted moves, oldest first.
     moves: VecDeque<PageMove>,
-    /// Old `(arena, offset)` -> new page for moves carried out before the pool emits `Freed`.
-    carried: HashMap<(u32, u64), Page>,
+    /// Old place -> current page for moves carried out before the pool emits `Freed`.
+    carried: Translations,
     /// Pending `Load`/`Clone` destinations: request -> `(owner, finish_applied, entries)`.
     destinations: HashMap<RequestId, (OwnerId, bool, Vec<Entry>)>,
 }
@@ -242,7 +338,7 @@ impl PageTable {
             dirty: BTreeSet::new(),
             queued: VecDeque::new(),
             moves: VecDeque::new(),
-            carried: HashMap::new(),
+            carried: Translations::default(),
             destinations: HashMap::new(),
         }
     }
@@ -426,13 +522,7 @@ impl PageTable {
         }
         let published_ro = self.is_immutable_page(&moved.to);
 
-        for to in self.carried.values_mut() {
-            if *to == moved.page {
-                *to = moved.to;
-            }
-        }
-        self.carried
-            .insert((moved.page.arena, moved.page.offset), moved.to);
+        self.carried.moved(moved.page, moved.to);
 
         let repoint = |page: &mut Page| {
             if *page == moved.page {
@@ -460,7 +550,7 @@ impl PageTable {
             }
         }
 
-        let Some(positions) = self.named.remove(&(moved.page.arena, moved.page.offset)) else {
+        let Some(positions) = self.named.remove(&place(&moved.page)) else {
             return;
         };
 
@@ -479,7 +569,7 @@ impl PageTable {
             }
         }
         self.named
-            .entry((moved.to.arena, moved.to.offset))
+            .entry(place(&moved.to))
             .or_default()
             .extend(positions);
     }
@@ -497,7 +587,7 @@ impl PageTable {
                 Completion::Move { id, page, to, .. } => self.queue_move(*id, *page, *to),
                 Completion::Freed { pages } => {
                     self.check_freed(pages)?;
-                    self.forget_carried(pages);
+                    self.carried.freed(pages);
                     Ok(())
                 }
                 other => Err(Error::Invalid(format!(
@@ -921,10 +1011,7 @@ impl PageTable {
     }
 
     fn current(&self, page: Page) -> Page {
-        self.carried
-            .get(&(page.arena, page.offset))
-            .copied()
-            .unwrap_or(page)
+        self.carried.resolve(page)
     }
 
     fn check_group(&self, group: GroupId) -> Result<()> {
@@ -1003,11 +1090,10 @@ impl PageTable {
     }
 
     fn check_freed(&self, pages: &[Page]) -> Result<()> {
-        match pages.iter().find_map(|page| {
-            self.named
-                .get(&(page.arena, page.offset))
-                .map(|at| (page, at))
-        }) {
+        match pages
+            .iter()
+            .find_map(|page| self.named.get(&place(page)).map(|at| (page, at)))
+        {
             Some((page, at)) => Err(Error::Invalid(format!(
                 "`Freed` states the page at byte {} of arena {} free, and the tables name it at \
                  {at:?}",
@@ -1015,16 +1101,6 @@ impl PageTable {
             ))),
             None => Ok(()),
         }
-    }
-
-    fn forget_carried(&mut self, pages: &[Page]) {
-        if self.carried.is_empty() {
-            return;
-        }
-        let freed: HashSet<(u32, u64)> =
-            pages.iter().map(|page| (page.arena, page.offset)).collect();
-        self.carried
-            .retain(|from, to| !freed.contains(from) && !freed.contains(&(to.arena, to.offset)));
     }
 
     fn queue_move(&mut self, id: u64, page: Page, to: Location) -> Result<()> {
@@ -1061,10 +1137,7 @@ impl PageTable {
         for (class, position, pages, writable) in entries {
             let key = (slot, class, position);
             for page in &pages {
-                self.named
-                    .entry((page.arena, page.offset))
-                    .or_default()
-                    .insert(key);
+                self.named.entry(place(page)).or_default().insert(key);
             }
             self.entries.insert(
                 key,
@@ -1091,11 +1164,11 @@ impl PageTable {
         for key in left {
             if let Some(entry) = self.entries.remove(&key) {
                 for page in entry.pages {
-                    let place = (page.arena, page.offset);
-                    if let Some(named) = self.named.get_mut(&place) {
+                    let at = place(&page);
+                    if let Some(named) = self.named.get_mut(&at) {
                         named.remove(&key);
                         if named.is_empty() {
-                            self.named.remove(&place);
+                            self.named.remove(&at);
                         }
                     }
                 }
