@@ -535,33 +535,38 @@ fn reclaim_gpu_inner(
 }
 
 /// Gives back this epoch's own KV cache tail on `gpu` for `bytes` its own kernel generation is
-/// about to map there (`operations::make_own_room`), as the first stage of a reclaim pass does
-/// for a Storage Server demand: parked storage first, then the tails past every running
-/// request's pages, whose cached blocks no request holds are stored to the host first (the host
-/// tier, or a switch-time host region the epoch attaches) and released with the tail. No
-/// running request gives way: its pages stay with it, so what running requests hold is not
-/// given back, and a pass that frees nothing more ends [`Reclaimed::Exhausted`]. Nothing is
-/// reported to the Storage Server, which asked for nothing; the epoch's regions grow back
-/// once the update ends.
+/// about to map there (`operations::make_own_room`), as a reclaim pass does for a Storage
+/// Server demand: parked storage first, then the tails past every running request's pages,
+/// whose cached blocks no request holds are stored to the host first (the host tier, or a
+/// switch-time host region the epoch attaches) and released with the tail, and then, while the
+/// tail still holds too little, the tails running requests hold: their blocks are stored to the
+/// host under the pass's host reservation and the requests give way (`BoundMode::Reclaim`)
+/// through the same event-driven wait a Storage Server demand uses (no deadline; waiting only on
+/// the releases the pass issued). This is the hand over of a request within one epoch: a request
+/// that gave way is admitted again from its host copy once the update ends and the KV cache grows
+/// back. The pass then lifts the bounds it set, as a lifted Storage Server demand does, and
+/// reports nothing to the Storage Server, which asked for nothing. A pass that frees nothing more
+/// ends [`Reclaimed::Exhausted`].
 ///
 /// # Errors
 ///
-/// A host that cannot keep the unheld blocks of the smallest releasable tail, with the
-/// additional host bytes it needs, or a failed release.
+/// A host that cannot keep the blocks of the smallest releasable tail, with the additional host
+/// bytes it needs, or a failed release.
 pub(crate) fn reclaim_own(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
-    gpu: [u8; 16],
-    bytes: u64,
+    (gpu, bytes): ([u8; 16], u64),
 ) -> Result<Reclaimed> {
     let _worker_guard = lock(switch_host).enter_worker();
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
+    let mut bounded = Vec::new();
     let reclaimed = (|| {
         let Some(regions) = matching_regions(head, binding, gpu)? else {
             return Ok(Reclaimed::Exhausted);
         };
+        bounded.extend(regions.iter().map(|&(_, number, _, _, _)| number));
         let outcome = reclaim_claimed_regions(
             schedulers,
             head,
@@ -573,6 +578,13 @@ pub(crate) fn reclaim_own(
         )?;
         Ok(outcome.map_or(Reclaimed::Freed { bytes: 0 }, |(reclaimed, _)| reclaimed))
     })();
+    // The tail is released: the bounds that held the regions to it end, so the schedulers
+    // admit within what is left and the requests that gave way wait for room there.
+    for number in bounded {
+        for inbox in schedulers {
+            let _ = inbox.send(Message::LiftBound(Some(number)));
+        }
+    }
     lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
     reclaimed
 }
@@ -1464,9 +1476,10 @@ fn reclaim_claimed_regions(
 
     // Stage 2 only needs the tails that cover the remaining deficit. A
     // pinned request may generate indefinitely, so preserve it on the host
-    // before giving up the pages that block this switch. The epoch's own
-    // generation (`own`) never makes its running requests give way.
-    if !own && !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
+    // before giving up the pages that block this switch. For the epoch's own
+    // generation (`own`) this is how a running request makes room within the
+    // epoch: its blocks go to the host and it gives way until the update ends.
+    if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
         /// A yielding bound under way: its candidate, the first segment and units it keeps, the
         /// peer of a dual region, its reply, the reservations its stores take, which end once the
         /// bound replied or was lifted, and the published blocks past it whose holders give way.
@@ -1788,8 +1801,9 @@ fn reclaim_claimed_regions(
         return Ok(None);
     }
     // A pass that freed nothing ends exhausted only when nothing is merely held: no running
-    // request pins an unshared tail (for the epoch's own generation, whose requests keep their
-    // pages, none does), and no tail was left because its peer subregion maps it.
+    // request pins an unshared tail (for the epoch's own generation, whose pass made them give
+    // way already and asks no later pass, none does), and no tail was left because its peer
+    // subregion maps it.
     let held_now = (held_by_running && any_unshared && !own) || tally.borrowed;
     if freed_bytes == 0
         && let Some(missing) = tally.host_shortfall

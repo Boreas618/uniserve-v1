@@ -79,7 +79,8 @@ use crate::process::topology::binding::WeightBinding;
 pub(crate) type Boundary<'a> = &'a dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>;
 
 /// Gives back the epoch's own KV cache tail until each device (by GPU UUID) has room in its
-/// quota for the bytes there (`EpochLoop::own_room`), or refuses with the exact shortfall.
+/// quota for the bytes there (`EpochLoop::own_room`), its running requests giving way to the
+/// host where they hold it, or refuses with the exact shortfall.
 pub(crate) type OwnRoom<'a> = &'a dyn Fn(BTreeMap<[u8; 16], u64>) -> Result<()>;
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
@@ -1283,10 +1284,12 @@ fn prepare_shapes(
 /// for the workers' preparation. The serving epoch's KV cache
 /// fills that quota, and no other epoch of the deployment holds room for what the epoch's own
 /// generation takes, so the scheduler node's `room` first gives back the epoch's own KV cache
-/// tail until each device has room for the bytes the generation maps there; when running
-/// requests hold the tail those bytes need, it refuses with the exact shortfall and nothing is
-/// raised on any process. The tail given back returns to the KV cache when the update ends
-/// (`EpochLoop::grow_after_update`).
+/// tail until each device has room for the bytes the generation maps there: the cached blocks
+/// no request holds go to the host first, and the running requests that hold the tail give way
+/// to the host until the update ends. Only when the host cannot keep them, or they do not give
+/// way, does it refuse with the exact shortfall, and nothing is raised on any process. The tail
+/// given back returns to the KV cache when the update ends (`EpochLoop::grow_after_update`),
+/// and the requests that gave way are admitted again from their host copies.
 ///
 /// Only the scheduler node releases segments of the epoch's KV cache, on every host through
 /// `binding`, so it makes the room of every process at once: it asks each peer for the bytes its
