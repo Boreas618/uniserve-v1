@@ -2213,13 +2213,19 @@ fn an_older_image_format_waits_for_reservations_to_end() {
     assert!(newest.express(crate::buffer_pool::FORMATS.newest()).is_ok());
     let mut older = fixture.pool.snapshot().unwrap();
     assert!(
-        older.express(crate::buffer_pool::FORMATS.newest() - 1).is_err(),
+        older
+            .express(crate::buffer_pool::FORMATS.newest() - 1)
+            .is_err(),
         "an older format cannot state a held reservation"
     );
 
     assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(1));
     let mut older = fixture.pool.snapshot().unwrap();
-    assert!(older.express(crate::buffer_pool::FORMATS.newest() - 1).is_ok());
+    assert!(
+        older
+            .express(crate::buffer_pool::FORMATS.newest() - 1)
+            .is_ok()
+    );
     assert_eq!(older.issued, 0, "the count of reservations is left out");
     fixture.checked();
 }

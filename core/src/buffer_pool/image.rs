@@ -2892,7 +2892,11 @@ impl Snapshot {
     /// be stated, its count of reservations issued left out.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
         if format < HOST_RESERVATIONS {
-            if self.regions.iter().any(|region| !region.reserved.is_empty()) {
+            if self
+                .regions
+                .iter()
+                .any(|region| !region.reserved.is_empty())
+            {
                 return Err(format!(
                     "a host region holds a reservation of its units, which an image of format \
                      {format} cannot state"
