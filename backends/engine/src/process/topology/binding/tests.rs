@@ -1753,3 +1753,164 @@ fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
         });
     });
 }
+
+/// A release that one host fails is undone on the hosts where it succeeded: their ranks create
+/// again the segments past those every rank owned before it, and the release's error is returned
+/// once the hosts state the same dual layout again. When the layouts still differ after the
+/// give-back, the error is fatal and the engine fails.
+#[test]
+fn a_release_that_fails_on_one_host_is_created_again_on_the_others() {
+    use std::sync::atomic::AtomicU32;
+
+    const GROUP: GroupId = GroupId(0);
+    // A peer whose `Mutable` subregion owns and maps five segments until it releases one, and
+    // whose ranks map `recreated` segments once they create the released one again.
+    let releasing = |recreated: u32| {
+        let mapped = AtomicU32::new(5);
+        move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => {
+                let mapped = mapped.load(Ordering::Acquire);
+                Ok(OperatedReply::DualLayout(Some(mutable_layout(
+                    mapped, mapped,
+                ))))
+            }
+            DataOperation::ReleaseSegments { .. } => {
+                mapped.store(4, Ordering::Release);
+                Ok(OperatedReply::Devices(vec![0]))
+            }
+            DataOperation::CreateSegments { .. } => {
+                mapped.store(recreated, Ordering::Release);
+                Ok(OperatedReply::Tables(vec![Some(table(3))]))
+            }
+            other => panic!("the releasing peer was sent {other:?}"),
+        }
+    };
+    // A peer whose worker fails the release, leaving its five segments.
+    let failing = |operation: &DataOperation| match operation {
+        DataOperation::DualLayout { .. } => {
+            Ok(OperatedReply::DualLayout(Some(mutable_layout(5, 5))))
+        }
+        DataOperation::ReleaseSegments { .. } => {
+            Err("cuEventSynchronize failed with CUDA_ERROR_CAPTURED_EVENT".into())
+        }
+        other => panic!("the failing peer was sent {other:?}"),
+    };
+
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GROUP], releasing(5)),
+            peer_fallible(2, vec![GROUP], failing),
+        ],
+        |binding| {
+            let error = binding
+                .release_segments_bounded(&[GROUP], 0, 4, 4)
+                .unwrap_err();
+            assert!(error.to_string().contains("CAPTURED_EVENT"), "{error}");
+            assert!(!error.is_partial_unmap(), "{error}");
+        },
+    );
+    let recreate = DataOperation::CreateSegments {
+        groups: vec![GROUP],
+        region: 0,
+        to: Some(5),
+    };
+    assert!(operated[0].contains(&recreate), "{:?}", operated[0]);
+
+    // The give-back maps one segment fewer than the failed host keeps: the hosts differ.
+    over(
+        vec![
+            peer_fallible(1, vec![GROUP], releasing(4)),
+            peer_fallible(2, vec![GROUP], failing),
+        ],
+        |binding| {
+            let error = binding
+                .release_segments_bounded(&[GROUP], 0, 4, 4)
+                .unwrap_err();
+            assert!(error.is_partial_unmap(), "{error}");
+        },
+    );
+}
+
+/// An import that one host fails is undone on the hosts where it succeeded: they give back the
+/// imported segments past those every rank owned and mapped before it.
+#[test]
+fn an_import_that_fails_on_one_host_is_given_back_on_the_others() {
+    const GROUP: GroupId = GroupId(0);
+    let stated = |operation: &DataOperation| match operation {
+        DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(None)),
+        DataOperation::SegmentTables { .. } => Some(OperatedReply::Tables(vec![Some(table(1))])),
+        _ => None,
+    };
+
+    let operated = over(
+        vec![
+            peer_fallible(1, vec![GROUP], move |operation| {
+                if let Some(reply) = stated(operation) {
+                    return Ok(reply);
+                }
+                match operation {
+                    DataOperation::ImportSegments { .. } => {
+                        Ok(OperatedReply::Tables(vec![Some(table(3))]))
+                    }
+                    DataOperation::ReleaseSegments { .. } => Ok(OperatedReply::Devices(Vec::new())),
+                    other => panic!("the importing peer was sent {other:?}"),
+                }
+            }),
+            peer_fallible(2, vec![GROUP], move |operation| {
+                if let Some(reply) = stated(operation) {
+                    return Ok(reply);
+                }
+                match operation {
+                    DataOperation::ImportSegments { .. } => Err("the import failed".into()),
+                    other => panic!("the failing peer was sent {other:?}"),
+                }
+            }),
+        ],
+        |binding| {
+            let error = binding.import_segments(&[GROUP], 0, 3).unwrap_err();
+            assert!(error.to_string().contains("the import failed"), "{error}");
+            assert!(!error.is_partial_unmap(), "{error}");
+        },
+    );
+    assert_eq!(
+        operated[0].last(),
+        Some(&DataOperation::ReleaseSegments {
+            groups: vec![GROUP],
+            region: 0,
+            from: 1,
+            bounded_mapped: Some(1),
+        })
+    );
+}
+
+/// A structural operation that succeeds on some hosts and fails on another, whose inverse this
+/// process cannot derive (it holds no rank of the groups to read the arena's state from, or the
+/// pool has no inverse of the operation), leaves no hosts that differ silently: the failure is
+/// fatal, so the engine fails.
+#[test]
+fn a_split_operation_without_an_inverse_is_fatal() {
+    const GROUP: GroupId = GroupId(0);
+    let pool = || OperatedReply::DualPool(Some((64, 32, 16, 16)));
+    let split = |operation: fn(&WeightBinding) -> Result<()>| {
+        over(
+            vec![
+                peer_fallible(1, vec![GROUP], move |op| match op {
+                    DataOperation::SetDualRwDemand { .. } => Ok(OperatedReply::Unit),
+                    DataOperation::Sleep => Ok(OperatedReply::Tables(vec![Some(table(0))])),
+                    _ => Ok(pool()),
+                }),
+                peer_fallible(2, vec![GROUP], |_| Err("the device call failed".into())),
+            ],
+            |binding| {
+                let error = operation(binding).unwrap_err();
+                assert!(error.is_partial_unmap(), "{error}");
+            },
+        );
+    };
+
+    split(|binding| binding.migrate_dual_segments(&[GROUP], 0, 1).map(drop));
+    split(|binding| binding.premap_dual_buffers(&[GROUP], 0).map(drop));
+    split(|binding| binding.rehome_dual_segments(&[GROUP], 0).map(drop));
+    split(|binding| binding.set_dual_rw_demand(&[GROUP], 0, 3));
+    split(|binding| binding.sleep().map(drop));
+}

@@ -793,6 +793,16 @@ impl Arena {
         Ok(rehomed)
     }
 
+    /// The live `MutableArena` (`kv_rw`) segment demand floor ([`Self::set_dual_rw_demand`]), or
+    /// `None` outside dual-arena mode.
+    pub(crate) fn dual_rw_demand(&self) -> Option<u32> {
+        self.device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.dual.as_ref())
+            .map(|dual| dual.rw_demand_segments)
+    }
+
     /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor so
     /// demand-driven `epoch::grow` funds active `kv_rw` demand directly before growing `kv_ro`.
     pub(crate) fn set_dual_rw_demand(&mut self, demand_segments: u32) {

@@ -338,9 +338,10 @@ pub(crate) fn shrink_for_limits(
                      region {number}: a drain or new quota ended its bound",
                     info.peer_region
                 ),
-                epoch::PeerTailReturn::Unkept { requests } => bail!(
+                epoch::PeerTailReturn::Unkept { requests, failure } => bail!(
                     "{requests} running requests hold peer region {}'s borrowed pages from region \
-                     {number}, and the host tier cannot keep their KV while they give way",
+                     {number}, and the host tier cannot keep their KV while they give way: \
+                     {failure}",
                     info.peer_region
                 ),
                 epoch::PeerTailReturn::Cancelled => bail!(
@@ -404,11 +405,10 @@ pub(crate) fn shrink_for_limits(
                      keeps: a drain or a new quota of the region ended its bound before its requests \
                      let the units past it go"
                 ),
-                Some(Bounded::Unkept { requests }) => bail!(
+                Some(Bounded::Unkept { requests, failure }) => bail!(
                     "{requests} running requests hold region {number}'s pages past the {kept} units \
                      a release of its tail keeps, and the host tier cannot keep their KV while they \
-                     give way: no host tier serves the region's classes, or a store of their blocks \
-                     failed"
+                     give way: {failure}"
                 ),
             }
         } else {

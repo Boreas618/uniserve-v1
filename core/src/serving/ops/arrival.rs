@@ -218,6 +218,17 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
+        // Every path keeps the agreements by a lemma over whole states (`lemma_same_links`,
+        // `lemma_refused_arrival`, `lemma_arrived`, `arrive_waiting`), so the body reasons about
+        // them as facts and never unfolds them for each state it passes through; only the new
+        // slot's agreement is unfolded, where it is established.
+        hide(Serving::spec_linked);
+        hide(Serving::spec_link);
+        // `Contexts`' invariant passes from each of its transitions to the next as a fact: the
+        // body reads the request it registers through the transitions' own postconditions, so
+        // the per-request quantifiers of the invariant stay folded for every state it passes.
+        hide(Contexts::config_wf);
+        hide(Contexts::req_inv);
         let ghost pre = *self;
         let request = arrival.request;
         let seed = arrival.seed;
@@ -246,6 +257,15 @@ impl Serving {
                 lemma_same_links(pre, *self, Set::empty());
             }
             return;
+        }
+
+        // A request `Serving` holds no number of has no record and is not scheduled either
+        // (`spec_tables`).
+        proof {
+            assert(!pre.requests.records_spec().dom().contains(request)
+                && !pre.scheduler.spec_requests_map().dom().contains(request)) by {
+                reveal(Serving::spec_linked);
+            };
         }
 
         // `Contexts` registers the request in its lowest free slot, which holds no request.
@@ -419,7 +439,9 @@ impl Serving {
             let c = self.contexts.reqs@[slot as int];
             assert(c.rec@ =~= r.prompt@ + r.generated@);
             assert(self.spec_scheduled(request) is None);
-            assert(self.spec_link(slot as int, 0));
+            assert(self.spec_link(slot as int, 0)) by {
+                reveal(Serving::spec_link);
+            };
             lemma_arrived(pre, *self, slot as int, request);
         }
         match import {

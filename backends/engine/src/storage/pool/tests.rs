@@ -721,7 +721,7 @@ fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro
         },
     )
     .unwrap();
-    let moves = host.start_moves(u64::MAX);
+    let moves = host.start_moves(u64::MAX, u64::MAX);
     host.moved(&moves[0], true);
 
     // Slot 3 imports directly against `ARENA_RO`.

@@ -26,7 +26,7 @@ pub(in crate::process) enum GrowTrigger {
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::{FnJob, Lane, SilentJob};
+use crate::process::control::jobs::{FnJob, Lane};
 use crate::process::control::lifecycle::{self, Lifecycle, Update};
 use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
@@ -133,18 +133,11 @@ impl EpochLoop {
             return;
         };
         let switch_host = Arc::clone(&self.storage.switch_host);
-        let config = self.launch.engine_config.clone();
 
         self.dispatch(FnJob::new(
             Lane::Detached("close-host"),
             move || {
-                operations::reclaim::close_switch_hosts(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                    &config,
-                )
+                operations::reclaim::close_switch_hosts(&schedulers, &head, &binding, &switch_host)
             },
             |result, _proc: &mut EpochLoop| {
                 if let Err(error) = result {
@@ -1202,6 +1195,11 @@ impl EpochLoop {
         ));
     }
 
+    /// The epoch drained (`drain_gen`): every request left its schedulers. The switch-time host
+    /// regions the epoch attached are detached first, and only then is the daemon told: the
+    /// daemon answers a drained epoch by retiring it and closing its buffer-pool session, after
+    /// which the Storage Server retires the regions itself and refuses a detach that names the
+    /// closed session. With no region attached the daemon is told at once.
     pub(super) fn drained(&mut self, epoch: u64, drain_gen: u64) {
         if !self.draining_now(drain_gen) {
             return;
@@ -1210,20 +1208,39 @@ impl EpochLoop {
             && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
             let switch_host = Arc::clone(&self.storage.switch_host);
-            self.dispatch(SilentJob::serial(move || {
-                if let Err(error) = operations::reclaim::detach_switch_hosts(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                ) {
-                    tracing::warn!(
-                        epoch,
-                        %error,
-                        "detaching switch-time host regions on drain completion failed"
-                    );
-                }
-            }));
+            self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || {
+                    operations::reclaim::detach_switch_hosts(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        &switch_host,
+                    )
+                },
+                move |detached: Result<()>, proc: &mut EpochLoop| {
+                    // The session is still open here, so a refusal is a failure of the detach
+                    // itself; the regions it left attached retire with the session.
+                    if let Err(error) = detached {
+                        tracing::warn!(
+                            epoch,
+                            error = %format!("{error:#}"),
+                            "detaching switch-time host regions on drain completion failed"
+                        );
+                    }
+                    proc.report_drained(epoch, drain_gen);
+                },
+            ));
+            return;
+        }
+        self.report_drained(epoch, drain_gen);
+    }
+
+    /// Tells the daemon the epoch drained (`drain_gen`), unless a later drain, a promotion or a
+    /// cancellation superseded it while its switch-time host regions were detached.
+    fn report_drained(&mut self, epoch: u64, drain_gen: u64) {
+        if !self.draining_now(drain_gen) {
+            return;
         }
         lifecycle::drained(&mut self.lifecycle, &mut self.storage.growth.pending);
         self.metrics();

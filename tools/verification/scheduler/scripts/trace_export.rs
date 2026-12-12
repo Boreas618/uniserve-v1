@@ -78,23 +78,29 @@ fn json_run(run: &Run) -> String {
 /// A scripted run of the executor's parties for one group of two ranks, as the engine runs them
 /// (`Sequencer` on the route, a `Rank` per worker thread, `merge` of a release's stamps, the
 /// `Word` under `Sequences`), recorded as a behaviour of `KvExecutor.tla`: every event names the
-/// action and its parameters with the parties' values after it (`nbatch`, each rank's `launched`
-/// and `done`, what each rank reported, `ended`, and the `word`), which `trace.py` makes TLC
-/// check against `KvExecutor!Next` and `ExecutorSafety`. The job log and the ranks' tables exist
-/// only in the model; the run states them through the actions it takes.
+/// action and its parameters with the parties' values after it (`nbatch`, how many table jobs
+/// each rank applied, each rank's `launched` and `done`, what each rank reported, `ended`, and the
+/// `word`), which `trace.py` makes TLC check against `KvExecutor!Next` and `ExecutorSafety`. The
+/// table jobs and the ranks' tables exist only in the model; the run states them through the
+/// actions it takes. Each rank interleaves its table jobs and its batches as the worker's two
+/// lanes let it (`worker::queue`, "Two lanes"): a batch launches once the rank applied the table
+/// jobs it reads the tables behind, and a release is applied once the rank launched the last
+/// batch handed before it.
 struct GroupTrace {
     sequencer: Sequencer,
     ranks: Vec<Rank>,
     word: Word,
     /// Per rank, what it last reported to the word (`ended`).
     reported: Vec<BatchSeq>,
-    /// Per release handed (by its stamp job's index in the log), each rank's stamp.
+    /// Per release handed (by its stamp job's index among the table jobs), each rank's stamp.
     stamps: BTreeMap<usize, Vec<BatchSeq>>,
-    /// Per release handed, its position and unit.
-    releases: BTreeMap<usize, (Position, Unit)>,
-    /// The jobs handed, and how far each rank took them.
-    jobs: Vec<Option<BatchSeq>>,
-    at: Vec<usize>,
+    /// Per release handed, its position, unit and the last batch handed before it.
+    releases: BTreeMap<usize, (Position, Unit, BatchSeq)>,
+    /// The number of table jobs handed, and how many each rank applied.
+    tables: usize,
+    applied: Vec<usize>,
+    /// Per batch handed, by its number from 1, the table jobs it reads the tables behind.
+    needs: Vec<usize>,
     events: Vec<String>,
 }
 
@@ -119,8 +125,9 @@ impl GroupTrace {
             reported: vec![0, 0],
             stamps: BTreeMap::new(),
             releases: BTreeMap::new(),
-            jobs: Vec::new(),
-            at: vec![0, 0],
+            tables: 0,
+            applied: vec![0, 0],
+            needs: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -131,9 +138,10 @@ impl GroupTrace {
         let launched = list(self.ranks.iter().map(Rank::launched).collect());
         let done = list(self.ranks.iter().map(Rank::ended).collect());
         let ended = list(self.reported.clone());
+        let applied = self.applied.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let comma = if fields.is_empty() { "" } else { "," };
         self.events.push(format!(
-            r#"{{"action":"{action}"{comma}{fields},"nbatch":{},"launched":[{launched}],"done":[{done}],"ended":[{ended}],"word":{}}}"#,
+            r#"{{"action":"{action}"{comma}{fields},"nbatch":{},"applied":[{applied}],"launched":[{launched}],"done":[{done}],"ended":[{ended}],"word":{}}}"#,
             self.sequencer.last(),
             self.word.word()
         ));
@@ -141,45 +149,57 @@ impl GroupTrace {
 
     /// `Allocate(p, u)`: the map of `u` at `p` is handed.
     fn allocate(&mut self, p: Position, u: Unit) {
-        self.jobs.push(None);
+        self.tables += 1;
         self.record("Allocate", &format!(r#""p":"{}","u":"{}""#, position_name(p), unit_name(u)));
     }
 
-    /// `Release(p)`: the release of `p`, holding `u`, is handed to every rank to stamp.
+    /// `Release(p)`: the release of `p`, holding `u`, is handed to every rank to stamp behind the
+    /// last batch handed.
     fn release(&mut self, p: Position, u: Unit) {
-        self.jobs.push(None);
-        self.releases.insert(self.jobs.len(), (p, u));
-        self.stamps.insert(self.jobs.len(), Vec::new());
+        self.tables += 1;
+        self.releases.insert(self.tables, (p, u, self.sequencer.last()));
+        self.stamps.insert(self.tables, Vec::new());
         self.record("Release", &format!(r#""p":"{}""#, position_name(p)));
     }
 
-    /// `Batch`: the route draws the next number.
-    fn batch(&mut self) -> BatchSeq {
+    /// `Batch(need)`: the route draws the next number for a batch that reads the tables behind
+    /// the first `need` table jobs.
+    fn batch(&mut self, need: usize) -> BatchSeq {
+        assert!(need <= self.tables, "a batch reads behind a table job not handed");
         let seq = self.sequencer.hand().expect("batch numbers spent");
-        self.jobs.push(Some(seq));
-        self.record("Batch", "");
+        self.needs.push(need);
+        self.record("Batch", &format!(r#""need":{need}"#));
         seq
     }
 
-    /// `Step(r)`: rank `r` takes its next job: a batch is launched, a release stamped with the
-    /// rank's last launched batch; once every rank stamped a release, its stamps merge and it is
-    /// submitted (`Submit(i)`).
-    fn step(&mut self, r: usize) {
-        let index = self.at[r] + 1;
-        self.at[r] = index;
-        if let Some(seq) = self.jobs[index - 1] {
-            assert!(self.ranks[r].launch(seq), "rank {r} refused batch {seq}");
-        }
+    /// `Launch(r)`: rank `r` launches its next batch, which has to read the tables behind the
+    /// table jobs the rank applied.
+    fn launch(&mut self, r: usize) {
+        let seq = self.ranks[r].launched() + 1;
+        assert!(self.applied[r] >= self.needs[seq as usize - 1], "rank {r} launched batch {seq} early");
+        assert!(self.ranks[r].launch(seq), "rank {r} refused batch {seq}");
+        self.record("Launch", &format!(r#""r":"{}""#, rank_name(r)));
+    }
+
+    /// `Apply(r)`: rank `r` applies its next table job; a release is stamped with the rank's last
+    /// launched batch, which is at or after the batch handed before it. Once every rank stamped a
+    /// release, its stamps merge and it is submitted (`Submit(i)`).
+    fn apply(&mut self, r: usize) {
+        let index = self.applied[r] + 1;
+        self.applied[r] = index;
         let launched = self.ranks[r].launched();
+        if let Some(&(_, _, after)) = self.releases.get(&index) {
+            assert!(launched >= after, "rank {r} applied release {index} before batch {after}");
+        }
         let stamped = self.stamps.get_mut(&index).map(|stamps| {
             stamps.push(launched);
             stamps.clone()
         });
-        self.record("Step", &format!(r#""r":"{}""#, rank_name(r)));
+        self.record("Apply", &format!(r#""r":"{}""#, rank_name(r)));
 
         if let Some(stamps) = stamped.filter(|s| s.len() == self.ranks.len()) {
             let stamp = stamps.into_iter().reduce(merge).unwrap();
-            let (p, u) = self.releases[&index];
+            let (p, u, _) = self.releases[&index];
             self.record(
                 "Submit",
                 &format!(r#""job":{index},"p":"{}","u":"{}","s":{stamp}"#, position_name(p), unit_name(u)),
@@ -214,32 +234,38 @@ impl GroupTrace {
 fn export_executor_trace() -> String {
     let mut t = GroupTrace::new();
 
-    // Batch 1 reads p1's entry; p1 is released while batch 1 may still run, so both ranks stamp
-    // it 1, and the pool takes it only once batch 1 ended on both ranks.
+    // Batch 1 reads p1's entry, the first table job; p2's map, handed after it, is not one it
+    // reads behind. Rank 0 launches batch 1 before it applies p2's map, rank 1 after it. p1 is
+    // released behind batch 1 while batch 1 may still run, so both ranks stamp it 1, and the pool
+    // takes it only once batch 1 ended on both ranks.
     t.allocate(0, 1);
-    let first = t.batch();
+    let first = t.batch(1);
     t.allocate(1, 2);
     t.release(0, 1);
-    for r in 0..2 {
-        for _ in 0..4 {
-            t.step(r);
-        }
-    }
+    t.apply(0);
+    t.launch(0);
+    t.apply(0);
+    t.apply(0);
+    t.apply(1);
+    t.apply(1);
+    t.launch(1);
+    t.apply(1);
     assert_eq!(t.end(0, first), 1);
     assert_eq!(t.word.word(), 0);
     assert_eq!(t.end(1, first), 1);
     assert_eq!(t.word.word(), 1);
     t.take(0, 1, 1);
 
-    // u1 goes to p1 again and batches 2 and 3 run on both ranks; batch 2 takes several turns and
-    // ends after batch 3 on rank 0, so rank 0 states nothing new ended until batch 2 ends.
+    // u1 goes to p1 again and batches 2 and 3, which read p1's new entry, run on both ranks;
+    // batch 2 takes several turns and ends after batch 3 on rank 0, so rank 0 states nothing new
+    // ended until batch 2 ends.
     t.allocate(0, 1);
-    let second = t.batch();
-    let third = t.batch();
+    let second = t.batch(4);
+    let third = t.batch(4);
     for r in 0..2 {
-        for _ in 0..3 {
-            t.step(r);
-        }
+        t.apply(r);
+        t.launch(r);
+        t.launch(r);
     }
     assert_eq!(t.end(0, third), 1);
     assert_eq!(t.end(0, second), 3);

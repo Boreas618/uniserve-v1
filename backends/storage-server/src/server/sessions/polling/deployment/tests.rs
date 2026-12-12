@@ -206,7 +206,6 @@ fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
             lane: Lane::Hot,
             remaining: 1,
             finish_copy: None,
-            lease_arena: None,
             set_target: false,
         },
     );
@@ -3803,4 +3802,332 @@ fn imports_advance_under_online_requests_that_never_pause() {
             (RequestId(4), Completion::Failed),
         ]
     );
+}
+
+/// One group's session of epoch `epoch` whose KV arena region `units` grows by granted segments
+/// of four 64-byte units each, up to eight units, beside the slot-row region of two.
+fn segmented_layout(epoch: u64) -> Open {
+    let mut open = log_layout();
+    open.epoch = epoch;
+    open.regions[0].units = 0;
+    open.regions[0].limit = 8;
+    open
+}
+
+/// The holders of the deployment's segments while epochs 1 and 2 are live: nothing of this
+/// host's ledger holds a segment's storage.
+fn live_epochs() -> crate::server::holders::SegmentHolders {
+    use std::sync::{Arc, Mutex};
+
+    use crate::server::holders::{SegmentHolders, SegmentIndex};
+
+    SegmentHolders::new(
+        [1, 2].into(),
+        0,
+        Arc::new(Mutex::new(SegmentIndex::default())),
+    )
+}
+
+/// The successor of a handover reached from `snapshot` and the boundary the predecessor `hosted`
+/// places now, serving the queue pairs it handed over.
+fn hand_over(hosted: &mut Deployment, snapshot: &[u8]) -> io::Result<Deployment> {
+    let mut descriptors = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let restored = log::restore(snapshot, LIMITS).unwrap();
+    Deployment::take_over(
+        DEPLOYMENT,
+        restored,
+        boundary,
+        &mut descriptors.into_iter(),
+        LIMITS,
+        Duration::ZERO,
+    )
+}
+
+/// A grant and a withdrawal made on behalf of an epoch between the snapshot and the boundary,
+/// while sessions of two epochs map the region, change the successor's pool as they changed the
+/// predecessor's: the epoch-scoped mapped caps of both sessions reach the successor, and the
+/// question the predecessor asked before the boundary is answered to the successor, which places
+/// the page and goes on serving.
+#[test]
+fn segments_granted_and_withdrawn_for_an_epoch_reach_the_successor_and_its_answers() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut serving = open_with_layout(&mut hosted, &segmented_layout(1));
+    let segment = |epoch, ordinal| Segment { epoch, ordinal };
+    let holders = live_epochs();
+    hosted
+        .grant(
+            DEPLOYMENT,
+            "units",
+            Grant {
+                epoch: 1,
+                first: 0,
+                run: vec![(segment(1, 0), 4), (segment(1, 1), 4)],
+            },
+            &holders.read(),
+        )
+        .unwrap();
+    let _target = open_with_layout(&mut hosted, &segmented_layout(2));
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    // Epoch 1 gives back units 4..8 and epoch 2 grants them again: only epoch 1's session maps
+    // less, and only epoch 2's maps the new entry.
+    hosted
+        .withdraw(DEPLOYMENT, "units", segment(1, 1), Some(1))
+        .unwrap();
+    hosted
+        .grant(
+            DEPLOYMENT,
+            "units",
+            Grant {
+                epoch: 2,
+                first: 4,
+                run: vec![(segment(2, 1), 4)],
+            },
+            &holders.read(),
+        )
+        .unwrap();
+
+    // The serving engine sizes its arena to the four units its session maps and its allocator
+    // is asked for a page before the boundary.
+    serving.submit(
+        1,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 256,
+        },
+    );
+    settle(&mut hosted, 5);
+    assert_eq!(
+        serving.completion(),
+        (RequestId(1), Completion::Resized { bytes: 256 })
+    );
+    serving.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    serving.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        serving.completion(),
+        (RequestId(2), Completion::Attached { slot: 1 })
+    );
+    let question = serving.question();
+
+    let mut successor = hand_over(&mut hosted, &snapshot).unwrap();
+    assert!(
+        image(&successor.pool) == image(&hosted.pool),
+        "the successor's pool differs from the predecessor's at the boundary"
+    );
+
+    // The answer reaches the successor, which places the page the question asked for.
+    serving.submit(
+        4,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 20);
+    assert!(matches!(
+        serving.completion(),
+        (RequestId(3), Completion::Place { .. })
+    ));
+    assert_eq!(successor.refused, 0);
+    assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// A lease taken over between the snapshot and the boundary displaces the previous lessee's open
+/// question in the successor as in the predecessor: once the previous lessee takes the lease
+/// back, its `SetTarget` on the arena completes in the successor instead of waiting behind the
+/// displaced question, its late reply to that question is absorbed without a refusal, and the
+/// successor stays quiet, so a later handover can place its boundary.
+#[test]
+fn a_lease_taken_over_in_the_log_displaces_the_same_question_in_the_successor() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut previous = open(&mut hosted);
+    let mut taking = open(&mut hosted);
+    previous.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    previous.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        previous.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    let displaced = previous.question();
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    taking.submit(1, Request::Lease { arena: 0 });
+    settle(&mut hosted, 20);
+    assert_eq!(taking.completion(), (RequestId(1), Completion::Done));
+    assert!(matches!(
+        previous.completion(),
+        (RequestId(2), Completion::Shortage { .. })
+    ));
+    previous.submit(3, Request::Lease { arena: 0 });
+    settle(&mut hosted, 30);
+    assert_eq!(previous.completion(), (RequestId(3), Completion::Done));
+
+    let mut successor = hand_over(&mut hosted, &snapshot).unwrap();
+
+    previous.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    previous.submit(
+        5,
+        Request::Reply {
+            question: displaced,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 40);
+    assert_eq!(
+        previous.completion(),
+        (RequestId(4), Completion::Resized { bytes: 128 })
+    );
+    assert_eq!(successor.refused, 0);
+    assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// A successor whose replayed pool does not wait for the questions the predecessor's pool waits
+/// for refuses the boundary before it serves: here it restores a snapshot older than the one the
+/// log goes on from, so the question asked between the two is unknown to it.
+#[test]
+fn a_successor_refuses_a_boundary_whose_open_questions_its_pool_does_not_hold() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+    let older = hosted.snapshot(DEPLOYMENT).unwrap();
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    let _ = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    let refusal = hand_over(&mut hosted, &older)
+        .err()
+        .expect("the boundary was taken over");
+    assert!(
+        refusal.to_string().contains("waits for other answers"),
+        "the successor refused the boundary for another reason: {refusal}"
+    );
+}
+
+/// A step that ends while the ledger's allocator answers another question leaves the step's
+/// `migrate` pending until that question closes. A handover whose snapshot falls between the
+/// step's end and the answer reaches a successor whose pool asks the pending `migrate` as the
+/// predecessor's did once the answer came: the successor takes the boundary over, and the
+/// allocator's answer to that `migrate` reaches it.
+#[test]
+fn a_migrate_pending_at_the_snapshot_is_asked_alike_in_the_successor() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    let allocate = engine.question();
+
+    // The group's batch ends while the `allocate` is open: the step's `migrate` waits for it.
+    engine.complete(1);
+    settle(&mut hosted, 20);
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    // The answer closes the `allocate`, and the pool asks the pending `migrate`.
+    engine.submit(
+        3,
+        Request::Reply {
+            question: allocate,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(2), Completion::Place { .. })
+    ));
+    let migrate = match engine.completion() {
+        (
+            RequestId(0),
+            Completion::Upcall {
+                question,
+                migrate: true,
+                ..
+            },
+        ) => question,
+        other => panic!("the pool asked no migrate: {other:?}"),
+    };
+
+    let mut successor = hand_over(&mut hosted, &snapshot).unwrap();
+    engine.submit(
+        4,
+        Request::Reply {
+            question: migrate,
+            offsets: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 40);
+    assert_eq!(successor.refused, 0);
+    assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 }

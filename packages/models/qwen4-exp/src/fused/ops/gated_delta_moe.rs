@@ -68,6 +68,7 @@ operator! {
     ///
     /// `streams` are the residual streams, `[tokens, C · H]`; `output`, `[tokens, H]`, and
     /// `logits`, `[tokens, C]`, the pending block's output and combine logits (zero for none).
+    /// The fused kernel and prefill share the same NVFP4 values and block scales.
     /// `weights` are the layer's packed weights ([`GatedDeltaMoePack`]). `present` is the present
     /// half of the overwritten context whose layer `layer` holds the gated delta state, read and
     /// advanced in place. The kernel writes `streams_out` (`[tokens, C · H]`), `output_out`
@@ -77,6 +78,10 @@ operator! {
         output: read,
         logits: read,
         weights: read,
+        up_gate: read,
+        up_gate_scales: read,
+        down: read,
+        down_scales: read,
         present: write,
         layer: integer,
         axis: integer,
@@ -102,10 +107,7 @@ operator! {
     /// - the router's rows, then the rank's rows of the shared expert's gate and up projections,
     ///   then the shared expert's gate row, `[experts + 2 · shared + 1, H]`, and the shared
     ///   expert's down projection columns of the rank, `[H, shared]`;
-    /// - every routed expert's NVFP4 share of the rank's intermediate columns in
-    ///   [`super::Nvfp4FusedMoe`] layout (`UP_GATE` / `UP_GATE_SCALES` and `DOWN` /
-    ///   `DOWN_SCALES`), borrowed from the layer's already-loaded routed stacks so the checkpoint
-    ///   is read once; the tensor scales of the up and gate projections (`[2, experts]` F32, up
+    /// - the tensor scales of the up and gate projections (`[2, experts]` F32, up
     ///   then gate) and of the down projection (`[experts]` F32); and the activation scales of the
     ///   two products, `[1]` F32 each (`hidden_scale` the input's, `gated_scale` the
     ///   intermediate's), with which every token is encoded whichever experts it routes to.
@@ -124,10 +126,6 @@ operator! {
         out_proj: read,
         router: read,
         shared_down: read,
-        up_gate: read,
-        up_gate_scales: read,
-        down: read,
-        down_scales: read,
         up_gate_scale: read,
         down_scale: read,
         hidden_scale: read,

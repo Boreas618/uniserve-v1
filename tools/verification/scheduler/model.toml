@@ -77,6 +77,8 @@ hazards = [
   { label = "MC_Executor LaunchReport Isolated", module = "MC_Executor", hazards = "LaunchReport", only = "Isolated", expected = "Isolated" },
   { module = "MC_Executor", hazards = "EndedStamp", expected = "Stamped" },
   { label = "MC_Executor EndedStamp Isolated", module = "MC_Executor", hazards = "EndedStamp", only = "Isolated", expected = "Isolated" },
+  { module = "MC_Executor", hazards = "EarlyStamp", only = "Visible", expected = "Visible" },
+  { module = "MC_Executor", hazards = "EarlyBatch", only = "Visible", expected = "Visible" },
 ]
 
 [suite.parts.core]

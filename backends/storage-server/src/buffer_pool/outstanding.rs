@@ -11,9 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, Request};
 
-use super::{Allocate, ClientId, Input, Migrate, Move, Output, QueueId};
+use super::{Allocate, BufferPool, ClientId, Input, Migrate, Move, Output, QueueId};
 
 /// A question to an allocator.
 #[derive(Debug)]
@@ -56,6 +57,70 @@ pub(crate) struct Outstanding {
     /// without counting as a protocol refusal) or the lessee's session closes.
     displaced_questions: BTreeSet<(QueueId, u64)>,
     moves: BTreeMap<(QueueId, u64), Move>,
+}
+
+/// The names of the questions a pool's ledgers have open and of the moves they have in flight,
+/// each by the queue pair that answers it and its number, in order ([`BufferPool::outstanding`]):
+/// what a pool waits for its allocators and workers to answer. A handover's predecessor states
+/// them at its boundary, and its successor serves the pool only when its replayed pool waits for
+/// the same ones, so that no question one process holds open is unknown to the other.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Awaited {
+    questions: Vec<(QueueId, u64)>,
+    moves: Vec<(QueueId, u64)>,
+}
+
+impl Awaited {
+    /// What `pool` waits for its allocators and workers to answer.
+    pub(crate) fn of(pool: &BufferPool) -> Self {
+        let mut awaited = Self::default();
+        for token in pool.outstanding() {
+            match token {
+                Output::Allocate(question) => {
+                    awaited.questions.push((question.owner(), question.id()));
+                }
+                Output::Migrate(question) => {
+                    awaited.questions.push((question.owner(), question.id()));
+                }
+                Output::Move(moved) => awaited.moves.push((moved.owner(), moved.id())),
+                _ => {}
+            }
+        }
+        awaited.questions.sort_unstable();
+        awaited.moves.sort_unstable();
+        awaited
+    }
+
+    /// What `self` waits for and `other` does not, and what `other` waits for and `self` does
+    /// not, as an operator reads it; `None` when both wait for the same questions and moves.
+    pub(crate) fn difference(&self, other: &Self) -> Option<String> {
+        let apart = |ours: &[(QueueId, u64)], theirs: &[(QueueId, u64)]| -> Vec<(QueueId, u64)> {
+            let theirs: BTreeSet<_> = theirs.iter().collect();
+            ours.iter()
+                .filter(|name| !theirs.contains(name))
+                .copied()
+                .collect()
+        };
+        let questions = (
+            apart(&self.questions, &other.questions),
+            apart(&other.questions, &self.questions),
+        );
+        let moves = (
+            apart(&self.moves, &other.moves),
+            apart(&other.moves, &self.moves),
+        );
+        if questions.0.is_empty()
+            && questions.1.is_empty()
+            && moves.0.is_empty()
+            && moves.1.is_empty()
+        {
+            return None;
+        }
+        Some(format!(
+            "questions only here {:?}, only there {:?}; moves only here {:?}, only there {:?}",
+            questions.0, questions.1, moves.0, moves.1
+        ))
+    }
 }
 
 /// Classification of a consumed reply token for per-kind polling latency accounting.
@@ -183,6 +248,18 @@ impl Outstanding {
         }
     }
 
+    /// The questions displaced by a lease takeover whose late reply is still absorbed: no state of
+    /// the pool, so a handover passes it at its boundary ([`Outstanding::absorb_displaced`]).
+    pub(crate) fn displaced(&self) -> Vec<(QueueId, u64)> {
+        self.displaced_questions.iter().copied().collect()
+    }
+
+    /// Takes over the displaced questions a handover's predecessor held: they include every
+    /// question a lease displaced in the log the successor replayed, which it displaced alike.
+    pub(crate) fn absorb_displaced(&mut self, displaced: Vec<(QueueId, u64)>) {
+        self.displaced_questions.extend(displaced);
+    }
+
     /// Whether `queue` currently has an unanswered allocator upcall targeting `arena` (or an
     /// untagged multi-arena/empty upcall conservatively covering every arena on `queue`).
     pub(crate) fn has_open_question_for(&self, queue: QueueId, arena: u32) -> bool {
@@ -195,7 +272,9 @@ impl Outstanding {
     /// `Request::Lease { arena }` transfers ownership of the arena's ledger to `new_lessee`
     /// (`Arenas::lease` resets the previous lessee's open question to `Question::Idle`), recording
     /// each displaced `(queue, question)` so an already-in-flight reply from the displaced lessee
-    /// is absorbed cleanly once instead of counted as a protocol refusal.
+    /// is absorbed cleanly once instead of counted as a protocol refusal. The pool's thread and a
+    /// handover's replay both call it from `crate::buffer_pool::log::take`, once the pool states
+    /// `new_lessee` as the ledger's lessee.
     pub(crate) fn clear_other_lessee_questions(&mut self, new_lessee: QueueId, arena: u32) {
         self.questions.retain(|&(queue, question), held| {
             let keep = queue == new_lessee || (held.arena.is_some() && held.arena != Some(arena));

@@ -38,14 +38,7 @@ struct hlse_gdn_pack_call {
   /// bf16, and the shared expert's down projection columns `[2560][ED]` bf16.
   const void *router;
   const void *shared_down;
-  /// The routed experts' NVFP4 shares in Nvfp4FusedMoe's stacks: gate and up rows `[512][2 ED
-  /// padded to 128][1280]` E2M1 pairs with `[512][same][160]` E4M3 block scales, down `[512][2560]
-  /// [ED / 2 padded to 32]` with `[512][2560][ED / 16 padded to 4]`; their tensor scales, gate and
-  /// up `[2][512]` and down `[512]` f32; the activation scales of the two products `[1]` f32 each.
-  const void *up_gate;
-  const void *up_gate_scales;
-  const void *down;
-  const void *down_scales;
+  /// Tensor and activation scales determine the output multipliers at load time.
   const void *up_gate_scale;
   const void *down_scale;
   const void *hidden_scale;
@@ -60,8 +53,8 @@ struct hlse_gdn_pack_call {
 static_assert(offsetof(hlse_gdn_pack_call, attn_down) == 0, "the package's packing of hlse_gdn_pack_call");
 static_assert(offsetof(hlse_gdn_pack_call, in_proj) == 48, "the package's packing of hlse_gdn_pack_call");
 static_assert(offsetof(hlse_gdn_pack_call, router) == 96, "the package's packing of hlse_gdn_pack_call");
-static_assert(offsetof(hlse_gdn_pack_call, up_gate) == 112, "the package's packing of hlse_gdn_pack_call");
-static_assert(offsetof(hlse_gdn_pack_call, packed) == 176, "the package's packing of hlse_gdn_pack_call");
-static_assert(offsetof(hlse_gdn_pack_call, packed_bytes) == 184, "the package's packing of hlse_gdn_pack_call");
-static_assert(offsetof(hlse_gdn_pack_call, error) == 192, "the package's packing of hlse_gdn_pack_call");
-static_assert(sizeof(hlse_gdn_pack_call) == 704, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, up_gate_scale) == 112, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, packed) == 144, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, packed_bytes) == 152, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, error) == 160, "the package's packing of hlse_gdn_pack_call");
+static_assert(sizeof(hlse_gdn_pack_call) == 672, "the package's packing of hlse_gdn_pack_call");

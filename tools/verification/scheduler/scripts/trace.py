@@ -12,11 +12,12 @@ Both are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
   launch that keeps its statement must be rejected.
 - The executor's parties (`Sequencer`, `Rank`, `merge`, `Word` of
   `core/src/executor.rs`): one scripted run, with batches that end
-  out of order, exported as a behaviour of `model/KvExecutor.tla` whose every
-  state states the parties' values (`nbatch`, `launched`, `done`, `ended`,
-  `word`, and each submitted release's merged stamp), and checked by TLC
-  against `KvExecutor!Next` with `properties/ExecutorSafety.tla`'s invariants
-  and `Rising`.
+  out of order and ranks that interleave their table jobs and their batches
+  differently, exported as a behaviour of `model/KvExecutor.tla` whose every
+  state states the parties' values (`nbatch`, `applied`, `launched`, `done`,
+  `ended`, `word`, and each submitted release's merged stamp), and checked by
+  TLC against `KvExecutor!Next` with `properties/ExecutorSafety.tla`'s
+  invariants and `Rising`.
 
 Usage:
     trace.py [--work DIR]
@@ -291,9 +292,11 @@ def executor_action(ev: dict) -> str:
     if act == "Release":
         return f'Release("{ev["p"]}")'
     if act == "Batch":
-        return "Batch"
-    if act == "Step":
-        return f'Step("{ev["r"]}")'
+        return f"Batch({ev['need']})"
+    if act == "Apply":
+        return f'Apply("{ev["r"]}")'
+    if act == "Launch":
+        return f'Launch("{ev["r"]}")'
     if act == "Submit":
         # The release `Submit` puts in `pending` carries the stamp the ranks'
         # stamps merged to.
@@ -331,6 +334,7 @@ def check_executor_trace_tlc(
         values = " /\\ ".join(
             [
                 f"nbatch' = {ev['nbatch']}",
+                f"applied' = {tla_ranks(ev['applied'])}",
                 f"launched' = {tla_ranks(ev['launched'])}",
                 f"done' = {tla_ranks(ev['done'])}",
                 f"ended' = {tla_ranks(ev['ended'])}",
@@ -368,7 +372,7 @@ def check_executor_trace_tlc(
         "    Hazards = {}\n"
         "INVARIANTS\n"
         "    TypeOK\n"
-        "    Mapped Stamped Completed Isolated\n"
+        "    Mapped Stamped Completed Isolated Visible\n"
         "PROPERTIES\n"
         "    Rising\n"
         "CHECK_DEADLOCK FALSE\n"

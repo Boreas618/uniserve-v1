@@ -4,10 +4,14 @@
 
 use std::ops::Range;
 
+use crate::fused::ops::{PackedExperts, PackedExpertsArgs};
+use hlse::checkpoint::{Layout, Rows, Tiles};
+use hlse::kernel::call;
 use layers::nn::{
-    Columns, GatedDeltaNet, HyperConnection, Linear, Moe, PleLayer, Rotary, RowLinear, SparseMoe,
-    SparseMoeConfig,
+    Columns, GatedDeltaNet, HyperConnection, Linear, Moe, Nvfp4Product, PleLayer, Rotary,
+    RowLinear, SparseMoe, SparseMoeConfig,
 };
+use layers::ops::{Nvfp4FusedMoeArgs, activation};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
@@ -97,6 +101,26 @@ impl DecoderLayer {
                 mesh,
             )?)),
         };
+        let streams = config.hyper.stream_shape(config.hidden_size);
+        let experts = ExpertShape {
+            experts: config.moe.routed.num_experts,
+            top: config.moe.routed.num_experts_per_tok,
+            width: config.moe.routed.moe_intermediate_size,
+            shared: config.moe.shared_expert_intermediate_size,
+        };
+        let delta = config.gated_delta(weights.dtype());
+        let attention = config
+            .indexer
+            .shape(config.attention, config.indexer.ring_capacity());
+        let serves = !stacked
+            && match kind {
+                LayerType::LinearAttention => {
+                    GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh)
+                }
+                LayerType::FullAttention => {
+                    IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)?
+                }
+            };
         let mlp = sparse_moe(
             config.hidden_size,
             &config.moe,
@@ -104,10 +128,31 @@ impl DecoderLayer {
             quantization,
             mesh,
             block,
+            serves.then_some(Projection {
+                kind,
+                ranks: mesh.tensor.parts as usize,
+            }),
         )?;
-        let fused = match (stacked, mlp.nvfp4_stacks()) {
-            (false, Some(routed)) => fused(config, weights.clone(), kind, routed, mesh)?,
-            _ => None,
+        let fused = match mlp.nvfp4_stacks().filter(|_| serves) {
+            Some(routed) => Some(match kind {
+                LayerType::LinearAttention => Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
+                    weights.clone(),
+                    &delta,
+                    streams,
+                    experts,
+                    routed,
+                    mesh,
+                )?)),
+                LayerType::FullAttention => Fused::Indexed(Box::new(IndexedMoeLayer::new(
+                    weights.clone(),
+                    streams,
+                    attention,
+                    experts,
+                    routed,
+                    mesh,
+                )?)),
+            }),
+            None => None,
         };
         let ple = match ple {
             Some(id) => Some((
@@ -204,13 +249,19 @@ impl DecoderLayer {
             }
         };
 
+        // Both fused layers borrow the prefill matrices throughout decode.
+        let experts = || {
+            self.mlp
+                .nvfp4_stacks()
+                .ok_or_else(|| Error::new("a fused layer requires NVFP4 experts"))
+        };
         match (&self.fused, fused) {
             (Some(Fused::GatedDelta(layer)), true) => {
                 let (gdn, _) = recurrent
                     .as_mut()
                     .ok_or_else(|| Error::new("a gated delta layer of a stack of no state"))?;
                 return layer
-                    .forward(&streams, pending, gdn, self.ordinal)
+                    .forward(&streams, pending, experts()?, gdn, self.ordinal)
                     .map_err(|error| at("the fused gated delta layer", error));
             }
             (Some(Fused::Indexed(layer)), true) => {
@@ -222,6 +273,7 @@ impl DecoderLayer {
                     .forward(
                         &streams,
                         pending,
+                        experts()?,
                         columns,
                         (rotary.inv_freq(), axes),
                         (kv, ring, self.ordinal),
@@ -277,45 +329,79 @@ fn at(part: &str, error: Error) -> Error {
     Error::new(format!("{part}: {error}"))
 }
 
-/// The fused operator of the layer at `weights` mixing with `kind`, where its kernels serve the
-/// layer on this device and rank; `None` otherwise.
-fn fused(
-    config: &TextConfig,
-    weights: Weights<'_>,
+/// Both decoders interleave gate and up projections in groups of sixteen rows.
+/// The delta kernel omits unused tail vectors. Indexed attention reads whole SW32 tiles.
+struct Projection {
     kind: LayerType,
-    routed: layers::nn::Nvfp4Stacks<'_>,
-    mesh: &DeviceMesh,
-) -> Result<Option<Fused>> {
-    let streams = config.hyper.stream_shape(config.hidden_size);
-    let experts = ExpertShape {
-        experts: config.moe.routed.num_experts,
-        top: config.moe.routed.num_experts_per_tok,
-        width: config.moe.routed.moe_intermediate_size,
-        shared: config.moe.shared_expert_intermediate_size,
-    };
-    Ok(match kind {
-        LayerType::LinearAttention => {
-            let delta = config.gated_delta(weights.dtype());
-            match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh) {
-                true => Some(Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
-                    weights, &delta, streams, experts, routed, mesh,
-                )?))),
-                false => None,
-            }
+    ranks: usize,
+}
+
+impl Projection {
+    fn values(&self, down: bool) -> Tiles {
+        match self.kind {
+            LayerType::LinearAttention => Tiles::Blocked {
+                rows: 128,
+                columns: 32,
+                width: 16,
+                column_major: down,
+            },
+            LayerType::FullAttention => Tiles::Xor {
+                rows: 128,
+                width: 16,
+                period: 4,
+            },
         }
-        LayerType::FullAttention => {
-            let attention = config
-                .indexer
-                .shape(config.attention, config.indexer.ring_capacity());
-            let eps = config.rms_norm_eps;
-            match IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)? {
-                true => Some(Fused::Indexed(Box::new(IndexedMoeLayer::new(
-                    weights, streams, attention, experts, routed, mesh,
-                )?))),
-                false => None,
-            }
+    }
+}
+
+impl Nvfp4Product for Projection {
+    fn up_gate(&self) -> (Layout, Layout) {
+        let rows = Rows::Interleaved { block: 16 };
+        let multiple = match self.kind {
+            LayerType::LinearAttention => 64,
+            LayerType::FullAttention => 128,
+        };
+        (
+            Layout::new(rows, self.values(false)).padded(multiple, 1),
+            Layout::new(rows, Tiles::Swizzled),
+        )
+    }
+
+    fn down(&self) -> (Layout, Layout) {
+        let (multiple, scales) = match self.kind {
+            LayerType::LinearAttention => (16, Tiles::SwizzledK),
+            LayerType::FullAttention => (32, Tiles::Swizzled),
+        };
+        (
+            Layout::new(Rows::Stored, self.values(true)).padded(1, multiple),
+            Layout::new(Rows::Stored, scales),
+        )
+    }
+
+    fn forward(&self, a: Nvfp4FusedMoeArgs<'_>) -> Result<()> {
+        if a.first != 0 || a.experts != a.down.len() || a.activation != activation::SILU {
+            return Err(Error::new(
+                "fused experts require SiLU and all experts in expert-id order on each rank",
+            ));
         }
-    })
+        call::<PackedExperts>(PackedExpertsArgs {
+            hidden: a.hidden,
+            hidden_scale: a.hidden_scale,
+            up_gate: a.up_gate,
+            up_gate_scales: a.up_gate_scales,
+            up_gate_scale: a.up_gate_scale,
+            gated_scale: a.gated_scale,
+            down: a.down,
+            down_scales: a.down_scales,
+            down_scale: a.down_scale,
+            ids: a.ids,
+            weights: a.weights,
+            live: a.live,
+            ranks: self.ranks,
+            indexed: usize::from(matches!(self.kind, LayerType::FullAttention)),
+            out: a.out,
+        })
+    }
 }
 
 /// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), at the rank
@@ -333,6 +419,7 @@ fn sparse_moe(
     quantization: &Quantization,
     mesh: &DeviceMesh,
     block: String,
+    projection: Option<Projection>,
 ) -> Result<SparseMoe> {
     let (experts, intermediate) = (
         config.routed.num_experts,
@@ -356,9 +443,18 @@ fn sparse_moe(
     // The decoder stack's experts are stored one module an expert (NVFP4); the drafter's as
     // Hugging Face's two BF16 stacks.
     let stacks = weights.at("experts");
-    let stacks = match stacks.at("gate_up_proj").holds()? {
-        true => held.stacked(&stacks, (hidden_size, intermediate), &columns)?,
-        false => held.modules(&stacks, quantization, (experts, hidden_size), &columns)?,
+    let stacks = if stacks.at("gate_up_proj").holds()? {
+        held.stacked(&stacks, (hidden_size, intermediate), &columns)?
+    } else if let Some(product) = projection.filter(|_| held.identity(experts)) {
+        held.modules_with(
+            &stacks,
+            quantization,
+            (experts, hidden_size),
+            &columns,
+            product,
+        )?
+    } else {
+        held.modules(&stacks, quantization, (experts, hidden_size), &columns)?
     };
     // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (keeping `N`
     // and every strided output slice 16-byte aligned for Blackwell `tcgen05` GEMM, `topk_softmax`,

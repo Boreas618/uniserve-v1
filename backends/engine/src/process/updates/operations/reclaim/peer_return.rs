@@ -585,10 +585,14 @@ fn demote_tail(
     .into_iter()
     .next()
     .unwrap_or_default();
-    anyhow::ensure!(
-        !demoted.failed || ctx.is_cancelled(),
-        "the host could not keep the cached blocks beyond unit {kept} of region {region}"
-    );
+    if let Some(failure) = &demoted.unkept
+        && !ctx.is_cancelled()
+    {
+        anyhow::bail!(
+            "the host could not keep the cached blocks beyond unit {kept} of region {region}: \
+             {failure}"
+        );
+    }
     let total_blocks = demoted.blocks;
     let total_bytes = demoted.bytes;
     if total_blocks > 0 {

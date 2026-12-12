@@ -1,13 +1,17 @@
 //! The executor: the job, stamp and completed-word protocol of a worker group (`KvExecutor.tla`,
 //! guarantees A1–A4 to the buffer pool and X1–X4 of its own), as the parties that run it.
 //!
-//! The scheduler hands every rank of a group the same ordered jobs: maps of a unit at a table
-//! position, the group's batches, and stamps of released positions. Each rank applies them in
-//! order, so a released position is stamped with the last batch that rank launched before the
-//! release; a stamped release reaches the buffer pool with the largest such batch across the
-//! group's ranks, and the group's completed word rises to the smallest batch every rank reported
-//! ended. The pool frees a stamped unit only once the word reaches its stamp, after every batch
-//! that could read it ended on every rank.
+//! The scheduler hands every rank of a group the same table jobs in one order (maps of a unit at
+//! a table position, and stamps of released positions) and the same batches in the order of
+//! their numbers. A rank applies the table jobs in their order and launches the batches in
+//! theirs, and interleaves the two as it finds time: it launches a batch once it applied the
+//! table job the batch reads the tables behind, and it applies a release once it launched the
+//! last batch handed before the release. A released position is therefore stamped with the last
+//! batch that rank launched before it applied the release, which every batch that could read the
+//! position on that rank lies at or below; a stamped release reaches the buffer pool with the
+//! largest such batch across the group's ranks, and the group's completed word rises to the
+//! smallest batch every rank reported ended. The pool frees a stamped unit only once the word
+//! reaches its stamp, after every batch that could read it ended on every rank.
 //!
 //! Each party keeps only its own facts, where it runs, so the protocol costs the serving path no
 //! thread it does not already have and no state that grows with the jobs handed:
@@ -21,8 +25,9 @@
 //! - [`Word`]: the group's completed word, the smallest ended number over its reporters, under
 //!   the lock its registers are written under.
 //!
-//! What they run together is the ghost composition [`Group`] (`executor/group.rs`): its job log,
-//! the ranks' device tables and the entries each running batch reads exist only in the proof.
+//! What they run together is the ghost composition [`Group`] (`executor/group.rs`): its table
+//! jobs, the ranks' device tables and the entries each running batch reads exist only in the
+//! proof.
 //! Verus proves every one of its actions, 1-to-1 with `KvExecutor.tla`'s, from the parties'
 //! own verified transitions, and that each keeps the composition's invariant, which implies X3;
 //! the pool's take of a stamped release keeps X1–X4 (`executor/safety.rs`). The parties are

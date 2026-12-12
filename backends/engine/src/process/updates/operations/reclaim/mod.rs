@@ -1631,9 +1631,10 @@ fn reclaim_claimed_regions(
                         cancelled = true;
                         break;
                     }
-                    Some(Bounded::Unkept { requests }) => {
+                    Some(Bounded::Unkept { requests, failure }) => {
                         anyhow::bail!(
-                            "the host could not preserve the KV of {requests} requests blocking region {}",
+                            "the host could not preserve the KV of {requests} requests blocking \
+                             region {}: {failure}",
                             candidate.number
                         );
                     }
@@ -1658,7 +1659,8 @@ fn reclaim_claimed_regions(
         && let Some(missing) = tally.host_shortfall
     {
         anyhow::bail!(
-            "preserving the smallest releasable cache tail requires {missing} additional host bytes"
+            "preserving the smallest releasable cache tail requires {missing} additional host \
+             bytes beyond the deployment's host KV budget (`kv_cache_config.host_gib`)"
         );
     }
     let reclaimed = if freed_bytes == 0 && !held_now {

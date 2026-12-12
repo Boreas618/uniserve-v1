@@ -21,16 +21,6 @@ use super::trace::{CLOCK, COMPLETED, COMPLETION, Input, Task, frames, queue};
 use super::{BufferPool, ClientId};
 pub(crate) use hlse_core::buffer_pool::model::{SessionNames, joined, stated_request};
 
-/// The response the run recorded for an input that has one.
-fn recorded_response(input: &Input) -> Option<&Result<(), String>> {
-    match input {
-        Input::Open(_, _, response)
-        | Input::Grant(.., response)
-        | Input::Withdraw(_, _, response) => Some(response),
-        _ => None,
-    }
-}
-
 /// A response as a replay's report states it.
 fn response_shown(response: &Result<(), String>) -> String {
     match response {
@@ -203,7 +193,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         let response = apply(&mut pool, &mut held, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
-        if let (Some(ran), Some(replayed)) = (recorded_response(input), &response)
+        if let (Some(ran), Some(replayed)) = (input.response(), &response)
             && ran != replayed
         {
             return Err(format!(
@@ -307,7 +297,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
 /// grant added, less those of the segments an admitted withdrawal took out,
 /// and, for a space new to the pool whose first region states no segment, the
 /// units that region asks for on the device or its whole numbering on the
-/// host. After every input, the bytes of each space's free ranges and of its
+/// host. A space an admitted `Open` retired (no region, borrow or segment held
+/// it) leaves with its memory, and a later space of its name starts anew. After every input, the bytes of each space's free ranges and of its
 /// regions' units are exactly that memory, and the space's segment table is
 /// the one the recorded responses leave. Nothing here reads the replay's own
 /// responds or infers a response from the states that follow it: a response the
@@ -337,6 +328,26 @@ impl Grants {
             // The image is the recorded pool the trace goes on from.
             Input::Image(_) => self.restart(pool),
             Input::Open(_, open, Ok(())) => {
+                // The spaces the admission retired: a retired space held no segment.
+                let retired: Vec<String> = self
+                    .memory
+                    .keys()
+                    .filter(|name| !pool.holds_space(name))
+                    .cloned()
+                    .collect();
+                for name in retired {
+                    if self
+                        .segments
+                        .get(&name)
+                        .is_some_and(|table| !table.is_empty())
+                    {
+                        return Err(format!(
+                            "memory space {name} left the pool with segments the recorded responses leave"
+                        ));
+                    }
+                    self.memory.remove(&name);
+                    self.segments.remove(&name);
+                }
                 for stated in &open.regions {
                     self.regions.entry(stated.name.clone()).or_insert_with(|| {
                         (stated.space.clone(), stated.unit_bytes, stated.reserved)
@@ -360,14 +371,14 @@ impl Grants {
                     }
                 }
             }
-            Input::Grant(region, first, run, Ok(())) => {
+            Input::Grant(region, first, run, _, Ok(())) => {
                 let mut from = *first;
                 for &(segment, units) in run {
                     self.enter(region, (segment, from, units))?;
                     from = from.saturating_add(units);
                 }
             }
-            Input::Withdraw(region, segment, Ok(())) => {
+            Input::Withdraw(region, segment, _, Ok(())) => {
                 let (space, unit_bytes, reserved) = self.region(region)?;
                 let table = self.segments.entry(space.clone()).or_default();
                 let at = table
@@ -500,7 +511,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Hold(..) => "hold".into(),
         Input::ReleaseHolds(_) => "release-holds".into(),
         Input::Grant(.., response) => format!("grant ok={}", u8::from(response.is_ok())),
-        Input::Withdraw(_, _, response) => format!("withdraw ok={}", u8::from(response.is_ok())),
+        Input::Withdraw(.., response) => format!("withdraw ok={}", u8::from(response.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
         Input::BorrowFollow(_, client, owner) => {
             format!("borrow-follow o={}.{}", session(*client), owner.0)

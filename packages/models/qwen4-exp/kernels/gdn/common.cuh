@@ -173,7 +173,6 @@ __device__ __forceinline__ float sigmoid_fast(float x) {
 __device__ __forceinline__ float siluf_(float x) { return hlse::silu_f32(x); }
 
 __device__ __forceinline__ void fence_proxy_async_smem() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-__device__ __forceinline__ float rcp_approx(float x) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
 // E2M1 codes of two values (round to nearest even, saturating): lo in bits 0-3, hi in bits 4-7
 __device__ __forceinline__ uint32_t e2m1x2(float lo, float hi) {
   uint32_t r;

@@ -343,7 +343,9 @@ mod tests {
         let inbound = Inbound::new();
         let shutdown = CancellationToken::new();
 
-        let listener = inbound.listen(1, "127.0.0.1:0").unwrap();
+        // A loopback address no other test listens on, so the port the listener frees stays free
+        // for this test's check: on 127.0.0.1 another test's listener may take the freed port.
+        let listener = inbound.listen(1, "127.0.0.2:0").unwrap();
         let address = bound(&inbound, listener);
         let mut peer = TcpStream::connect(address).await.unwrap();
         accepted(&inbound, &manager, 1, listener, &shutdown).await;
@@ -355,9 +357,17 @@ mod tests {
             .expect("the peer sees the close")
             .unwrap();
         assert!(rest.is_empty());
+
+        // The listener closed: its address binds again, which a socket listening on it refuses
+        // whatever SO_REUSEADDR says. The bound socket then holds the port without listening, so
+        // a dial to it is refused and no other socket can take the port and accept it.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.set_reuseaddr(true).unwrap();
+        held.bind(address)
+            .expect("the listener closed and freed its address");
         assert!(
             TcpStream::connect(address).await.is_err(),
-            "the listener closed"
+            "nothing listens on the released address"
         );
         shutdown.cancel();
     }

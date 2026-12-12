@@ -19,7 +19,7 @@ use super::common::{
 };
 use super::gated_delta_moe::{ExpertShape, StreamShape};
 use super::ops::{
-    PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
+    ExpertScales, ExpertScalesArgs, PackDenseTiles, PackDenseTilesArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_DOWN_ROWS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
     SparseLayerAttentionArgs, SparseShape,
 };
@@ -265,9 +265,6 @@ pub struct IndexedMoeLayer {
     gate: Tensor,
     gate_tiles: Tensor,
     shared_down: Tensor,
-    first_tiles: Tensor,
-    first_stream: Tensor,
-    second_tiles: Tensor,
     first_scales: Tensor,
     second_scales: Tensor,
 }
@@ -339,25 +336,15 @@ impl IndexedMoeLayer {
             load_router_and_shared(weights.at("mlp"), experts, hidden, tensor)?;
         let gate = padded(&gate, shape.gate_rows())?;
 
-        // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
-        // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
+        // Decode borrows the routed matrices directly, so prepare only the quantization scales.
         check_nvfp4_columns(tensor, experts.width)?;
-        let (mut first_tiles, mut first_stream, mut second_tiles) =
-            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
         let (mut first_scales, mut second_scales) = (Tensor::unbound(), Tensor::unbound());
-        call::<PackExperts>(PackExpertsArgs {
-            first: &routed.up_gate.values,
-            first_scales: &routed.up_gate.scales,
+        call::<ExpertScales>(ExpertScalesArgs {
             first_global: &routed.up_gate.scale,
-            second: &routed.down.values,
-            second_scales: &routed.down.scales,
             second_global: &routed.down.scale,
             input_scale: routed.hidden_scale,
             intermediate_scale: routed.gated_scale,
             ranks,
-            first_tiles: &mut first_tiles,
-            first_stream: &mut first_stream,
-            second_tiles: &mut second_tiles,
             first_out_scales: &mut first_scales,
             second_out_scales: &mut second_scales,
         })?;
@@ -367,9 +354,6 @@ impl IndexedMoeLayer {
             gate_tiles: pack_dense_tiles(&gate, ranks)?,
             gate,
             shared_down,
-            first_tiles,
-            first_stream,
-            second_tiles,
             first_scales,
             second_scales,
         })
@@ -393,6 +377,7 @@ impl IndexedMoeLayer {
         &self,
         streams: &Tensor,
         pending: Option<(Tensor, Tensor)>,
+        routed: Nvfp4Stacks<'_>,
         columns: &Columns,
         (inv_freq, axes): (&Tensor, usize),
         (kv, ring, layer): (&mut Context, &mut Context, usize),
@@ -430,9 +415,10 @@ impl IndexedMoeLayer {
             gate: &self.gate,
             gate_tiles: &self.gate_tiles,
             shared_down: &self.shared_down,
-            first_tiles: &self.first_tiles,
-            first_stream: &self.first_stream,
-            second_tiles: &self.second_tiles,
+            up_gate: &routed.up_gate.values,
+            up_gate_scales: &routed.up_gate.scales,
+            down: &routed.down.values,
+            down_scales: &routed.down.scales,
             first_scales: &self.first_scales,
             second_scales: &self.second_scales,
             entry: &columns.entry,

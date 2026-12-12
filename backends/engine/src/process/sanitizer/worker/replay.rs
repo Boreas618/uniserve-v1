@@ -813,13 +813,22 @@ fn capture_shadow_buckets(
                             captured.insert(bucket_idx);
                             continue;
                         }
-                        match graphs.capture_shadow_bucket(
-                            &*runner,
-                            bucket,
-                            Arc::clone(&kernels),
-                            |block| runner.idle_inputs(bucket, block),
-                            || runner.shadow_forward(bucket),
-                        ) {
+                        // The capture records the native calls' launches, not their host work:
+                        // the bucket is planned first, as a serving bucket is before its capture.
+                        let captured_bucket = graphs
+                            .plan_shadow_bucket(&*runner, bucket, &kernels, || {
+                                runner.shadow_forward(bucket).map(drop)
+                            })
+                            .and_then(|_| {
+                                graphs.capture_shadow_bucket(
+                                    &*runner,
+                                    bucket,
+                                    Arc::clone(&kernels),
+                                    |block| runner.idle_inputs(bucket, block),
+                                    || runner.shadow_forward(bucket),
+                                )
+                            });
+                        match captured_bucket {
                             Ok(()) => {
                                 captured.insert(bucket_idx);
                             }

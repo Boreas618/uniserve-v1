@@ -354,7 +354,12 @@ def test_a_runner_that_executes_every_step_computes_the_graphs_logits(
             responses[name] = [
                 scored(server.base_url, prompt) for prompt in PROMPTS
             ]
-            replayed[name] = replays(server)
+            # `/metrics` is eventually consistent: a step's replay reaches it
+            # with its scheduler's next report, so the last prompt's steps are
+            # counted only once the reports stop moving.
+            replayed[name] = admin.settled(
+                server, lambda: replays(server), f"the {name} graph replays"
+            )
 
     for name, written in responses.items():
         (deployments.directory / f"{name}.jsonl").write_text(

@@ -889,9 +889,12 @@ impl WeightBinding {
             (
                 |prev_local: &Vec<_>| self.rollback_fractions_here(prev_local),
                 |prev_peer: &BTreeMap<u32, f64>| {
-                    (!prev_peer.is_empty()).then(|| DataOperation::SetFractions {
-                        fractions: prev_peer.clone(),
-                    })
+                    Ok((!prev_peer.is_empty())
+                        .then(|| DataOperation::SetFractions {
+                            fractions: prev_peer.clone(),
+                        })
+                        .into_iter()
+                        .collect())
                 },
             ),
         )?;
@@ -1211,7 +1214,7 @@ impl WeightBinding {
                             Ok(())
                         }
                     },
-                    |_| Some(DataOperation::RestoreGraphs),
+                    |_| Ok(vec![DataOperation::RestoreGraphs]),
                 ),
             )
             .map(drop)
@@ -1308,7 +1311,7 @@ impl WeightBinding {
                         }
                         res
                     },
-                    |_| Some(DataOperation::SuspendGraphs),
+                    |_| Ok(vec![DataOperation::SuspendGraphs]),
                 ),
             )
             .map(drop)

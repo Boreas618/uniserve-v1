@@ -1338,7 +1338,7 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
     let reshape = Arc::new(super::Reshape {
         options,
         model: None,
-        regions: vec![(None, 0, 0)],
+        regions: vec![(None, 0, 0, 0)],
         profiles: vec![None],
         force_replan: false,
         recapture: false,
@@ -1573,17 +1573,21 @@ fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
     let execute = |id: u64| super::Job::Execute {
         batch: Arc::new(batch(id, "decode", 2)),
         sequence: Some(id),
+        tables: 0,
         guard: None,
         prepare: None,
     };
-    let taken = |queue: &super::queue::Queue| match queue.next().map(|entry| entry.job) {
+    let taken = |queue: &super::queue::Queue| match queue
+        .next(super::queue::Progress::default())
+        .map(|(entry, _)| entry.job)
+    {
         Some(super::Job::Execute { batch, .. }) => batch.id.0,
         _ => panic!("the queue held no batch"),
     };
 
     let _first = queue.submit(execute(1)).unwrap();
     let _before = queue.submit(execute(2)).unwrap();
-    let entry = queue.next().unwrap();
+    let entry = queue.next(super::queue::Progress::default()).unwrap().0;
     queue.park(super::queue::ParkKey::Batch(1), entry);
     // ScheduleOutput 2 was submitted after batch 1 and is taken while batch 1's work runs.
     assert_eq!(taken(&queue), 2);
@@ -2350,14 +2354,21 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
         .submit(super::Job::Execute {
             batch: Arc::new(batch(10, "decode", 2)),
             sequence: Some(1),
+            tables: 0,
             guard: None,
             prepare: None,
         })
         .unwrap();
-    let _sub2 = queue.submit(super::Job::Stamp(Vec::new())).unwrap();
+    let _sub2 = queue
+        .submit(super::Job::Stamp {
+            position: 1,
+            after: 0,
+            requests: Vec::new(),
+        })
+        .unwrap();
 
     // Take batch 10 and park it under `ParkKey::Batch(1)`.
-    let entry1 = queue.next().unwrap();
+    let entry1 = queue.next(super::queue::Progress::default()).unwrap().0;
     let (since1, batch1) = queue.in_flight().expect("batch 10 in flight");
     assert_eq!(batch1, Some(crate::batch::BatchId(10)));
     queue.park(ParkKey::Batch(1), entry1);
@@ -2368,7 +2379,7 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
     );
 
     // Take the stamp and park it under `ParkKey::Stamp(1)` (same numeric id as `Batch(1)`).
-    let entry2 = queue.next().unwrap();
+    let entry2 = queue.next(super::queue::Progress::default()).unwrap().0;
     assert_eq!(
         queue.in_flight(),
         Some((since1, Some(crate::batch::BatchId(10)))),
@@ -2378,8 +2389,8 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
 
     // Resuming `Stamp(1)` must NOT resume `Batch(1)`.
     queue.resume(ParkKey::Stamp(1));
-    let resumed_stamp = queue.next().unwrap();
-    assert!(matches!(resumed_stamp.job, super::Job::Stamp(_)));
+    let resumed_stamp = queue.next(super::queue::Progress::default()).unwrap().0;
+    assert!(matches!(resumed_stamp.job, super::Job::Stamp { .. }));
     queue.complete(
         resumed_stamp.submission,
         Ok((BatchOutput::default(), Vec::new())),
@@ -2393,7 +2404,7 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
 
     // Resuming and completing `Batch(1)` clears `in_flight()`.
     queue.resume(ParkKey::Batch(1));
-    let resumed_batch = queue.next().unwrap();
+    let resumed_batch = queue.next(super::queue::Progress::default()).unwrap().0;
     assert!(matches!(
         resumed_batch.job,
         super::Job::Execute {
@@ -4646,3 +4657,38 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
 }
 
 mod group;
+
+/// A measured shape computes in its runner's region when its forwards fit there after the block
+/// of call state the region holds, and takes a region of its own when its calls keep more state
+/// than that block or when its forwards do not fit after it.
+#[test]
+fn a_shape_takes_its_own_region_when_its_call_state_or_its_forwards_outgrow_the_runners() {
+    use ops::allocator::ALIGNMENT;
+
+    let shape = |state: u64, rest: u64, (region, held_state): (u64, u64)| {
+        let mut profiles = crate::runner::graphs::Profiles::default();
+        profiles.plan_peaks(&std::collections::HashMap::new(), state);
+        super::Measured {
+            keys: BTreeSet::new(),
+            profiles,
+            // The shape's own region: its call state, then its input tensors and allocations.
+            peak: state.next_multiple_of(ALIGNMENT) + rest,
+            values: 0,
+            planning: 0,
+            region,
+            region_base: 0,
+            held_state,
+        }
+    };
+    let held = 4 * ALIGNMENT;
+
+    // Its state fits the held block and its forwards fit after it.
+    assert!(!shape(held, 10 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // Less state than the block holds: its forwards still follow the whole block.
+    assert!(shape(ALIGNMENT, 10 * ALIGNMENT, (12 * ALIGNMENT, held)).needs_region());
+    assert!(!shape(ALIGNMENT, 10 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // More state than the block holds, though its peak fits the region.
+    assert!(shape(held + 1, 2 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // Forwards that do not fit.
+    assert!(shape(held, 11 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+}

@@ -20,8 +20,8 @@ use storage::runtime::{
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::super::{PoolTask, Session};
-use crate::buffer_pool::log::Log;
-use crate::buffer_pool::outstanding::{Outstanding, ReplyKind, ReplyOutcome};
+use crate::buffer_pool::log::{self, Log};
+use crate::buffer_pool::outstanding::{Awaited, Outstanding, ReplyKind, ReplyOutcome};
 use crate::buffer_pool::trace::{Input, Trace};
 use crate::buffer_pool::{
     BufferPool, ClientId, ImportWork, Input as PoolInput, LentBlocks, NamedPage, Output, QueueId,
@@ -364,10 +364,6 @@ struct InFlight {
     /// Wire copy `RequestId` being finalized by `Request::Finish`; removed from
     /// [`Queue::active_copies`] only once the finish completes without refusal.
     finish_copy: Option<u64>,
-    /// Arena targeted by an in-flight `Request::Lease`; once it completes with `Completion::Done`,
-    /// any open allocator question held for the displaced lessee on `arena` is cleared from
-    /// [`Outstanding`] to match `Arenas::lease`.
-    lease_arena: Option<u32>,
     /// Whether this in-flight request is a `Request::SetTarget` whose bounded shrink convergence
     /// has not yet emitted its terminal `Completion::Resized` / `Completion::Refused`.
     set_target: bool,
@@ -381,8 +377,6 @@ struct InFlightState {
     engine_id: u64,
     remaining: u32,
     finish_copy: Option<u64>,
-    #[serde(default)]
-    lease_arena: Option<u32>,
     #[serde(default)]
     set_target: bool,
 }
@@ -565,9 +559,11 @@ fn unstated_version() -> u32 {
 
 /// What the pool's thread holds for one pool at the boundary of a two-process handover, beside
 /// the pool the successor reaches from the snapshot and the log: the log's last records, the
-/// number the next session takes, each queue pair's state, the host regions retiring, and each
-/// table entry's granter and whether this host's ledger held its storage at its grant
-/// (`crate::buffer_pool::log` lists the alignment).
+/// number the next session takes, each queue pair's state, the host regions retiring, each
+/// table entry's granter and whether this host's ledger held its storage at its grant, and the
+/// questions lease takeovers displaced (`crate::buffer_pool::log` lists the alignment); and what
+/// the predecessor's pool waits for its allocators and workers to answer, which the successor's
+/// replayed pool must wait for alike.
 #[derive(Serialize, Deserialize)]
 pub(in crate::server) struct Boundary {
     #[serde(with = "serde_bytes")]
@@ -582,6 +578,12 @@ pub(in crate::server) struct Boundary {
     session_class_tokens: Vec<((ClientId, u8), u16)>,
     #[serde(default)]
     task_tokens: Vec<((QueueId, RequestId), u16)>,
+    #[serde(default)]
+    displaced: Vec<(QueueId, u64)>,
+    /// `None` from a predecessor whose build states nothing here; such a boundary gives the
+    /// successor nothing to hold its pool to.
+    #[serde(default)]
+    awaited: Option<Awaited>,
 }
 
 /// What sees one pool's inputs at the thread's entry into the pool: the pool's log while an exec
@@ -908,7 +910,9 @@ impl Deployment {
                 } if items.is_empty() => Some((*queue, *id)),
                 _ => None,
             };
-            Machine::take(&mut self.pool, input);
+            // The replay of a handover's log takes each request through the same function, so a
+            // lease displaces the same questions in both processes.
+            log::take(&mut self.pool, turn.to.outstanding, input);
             while let Some(output) = self.pool.next() {
                 turn.perform(output);
             }
@@ -1138,7 +1142,6 @@ impl Carry<'_> {
             },
         };
         let mut request_finished = id.0 != 0;
-        let mut leased_arena = None;
         if let Some(served) = self.queues.get_mut(&queue) {
             let (out_lane, wire_id) = if id.0 == 0 {
                 (Lane::Hot, id)
@@ -1162,10 +1165,6 @@ impl Carry<'_> {
                             // `Request::Finish` settled without refusal: retire the active copy
                             // mapping now that `BufferPool::finished` consumed the copy.
                             served.active_copies.remove(&engine_copy_id);
-                        } else if let Some(arena) = done.lease_arena
-                            && matches!(completion, Completion::Done)
-                        {
-                            leased_arena = Some(arena);
                         }
                     }
                 } else {
@@ -1181,9 +1180,6 @@ impl Carry<'_> {
             let mut record = Vec::new();
             completion.encode(wire_id, &mut record);
             served.push_pending(out_lane, record);
-        }
-        if let Some(arena) = leased_arena {
-            self.outstanding.clear_other_lessee_questions(queue, arena);
         }
         // A request's terminal completion ends its stay in the pool; number 0 responds to no
         // request, and multi-item `Request::Grow` keeps its span open until its last item settles.
@@ -1697,10 +1693,6 @@ impl Turn<'_> {
             finish_copy = Some(copy.0);
             *copy = RequestId(pool_copy);
         }
-        let lease_arena = match &request {
-            Request::Lease { arena } => Some(*arena),
-            _ => None,
-        };
         let set_target = matches!(&request, Request::SetTarget { .. });
         if let Request::Prefetch { class, .. } = &request {
             let tokens = self
@@ -1717,7 +1709,6 @@ impl Turn<'_> {
                 engine_id: number,
                 remaining,
                 finish_copy,
-                lease_arena,
                 set_target,
             },
         );
@@ -2169,11 +2160,14 @@ impl Deployment {
             },
         );
 
-        let granted = self
-            .pool
-            .grant_segments_for(number, first, &run, Some(epoch));
-        // The trace states the pool's response, which a replay holds its own to.
-        let input = || Input::Grant(region.to_owned(), first, run.clone(), granted.clone());
+        // The grant is made on behalf of the granting epoch, by the function a handover's replay
+        // acts on its record with; the record states that epoch and the pool's response, which a
+        // replay holds its own to.
+        let granted = log::grant(&mut self.pool, region, first, &run, Some(epoch));
+        let input = || {
+            let response = granted.clone();
+            Input::Grant(region.to_owned(), first, run.clone(), Some(epoch), response)
+        };
         self.watch.acted(deployment, input);
         if granted.is_ok() {
             for &(segment, _) in &run {
@@ -2189,7 +2183,9 @@ impl Deployment {
         Ok(self.deliver(deployment))
     }
 
-    /// See [`BufferPool::withdraw_segment_for`], for the region `region` of this deployment's pool.
+    /// See [`BufferPool::withdraw_segment`], for the region `region` of this deployment's pool:
+    /// on behalf of epoch `by_epoch`, or of no epoch when the server reclaims an entry nothing
+    /// live holds.
     pub(super) fn withdraw(
         &mut self,
         deployment: &str,
@@ -2197,12 +2193,14 @@ impl Deployment {
         segment: Segment,
         by_epoch: Option<u64>,
     ) -> Result<(), String> {
-        let number = self
-            .pool
-            .region_number(region)
-            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let withdrawn = self.pool.withdraw_segment_for(number, segment, by_epoch);
-        let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
+        if self.pool.region_number(region).is_none() {
+            return Err(format!(
+                "no session of {deployment} stated a region {region}"
+            ));
+        }
+        // The function a handover's replay acts on the record with; the record states the epoch.
+        let withdrawn = log::withdraw(&mut self.pool, region, segment, by_epoch);
+        let input = || Input::Withdraw(region.to_owned(), segment, by_epoch, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
             self.blocked_tails.remove(region);
@@ -2843,7 +2841,6 @@ impl Deployment {
                         engine_id: entry.engine_id.0,
                         remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
                         finish_copy: entry.finish_copy,
-                        lease_arena: entry.lease_arena,
                         set_target: entry.set_target,
                     })
                     .collect(),
@@ -2885,6 +2882,8 @@ impl Deployment {
                 .iter()
                 .map(|(&key, &tokens)| (key, tokens))
                 .collect(),
+            displaced: self.outstanding.displaced(),
+            awaited: Some(Awaited::of(&self.pool)),
         })
     }
 
@@ -2898,8 +2897,9 @@ impl Deployment {
     /// # Errors
     ///
     /// Fails when the last records do not replay, a revocation the pool asked is unanswered (the
-    /// predecessor places no boundary then), the pool is inconsistent, or a queue pair's
-    /// descriptors are missing or do not open.
+    /// predecessor places no boundary then), the replayed pool waits for other answers than the
+    /// predecessor's pool did (a question or move one of them holds open would be unknown to the
+    /// other), the pool is inconsistent, or a queue pair's descriptors are missing or do not open.
     pub(super) fn take_over(
         deployment: &str,
         (mut pool, mut held): (BufferPool, crate::buffer_pool::log::Held),
@@ -2916,6 +2916,15 @@ impl Deployment {
                 "{deployment}'s buffer pool has a revocation unanswered at the boundary"
             )));
         }
+        if let Some(awaited) = &boundary.awaited
+            && let Some(difference) = Awaited::of(&pool).difference(awaited)
+        {
+            // "Here" is the replayed pool, "there" the predecessor's.
+            return Err(failed(format!(
+                "{deployment}'s replayed buffer pool waits for other answers than the \
+                 predecessor's: {difference}"
+            )));
+        }
         #[cfg(feature = "verification")]
         pool.check().map_err(|inconsistency| {
             failed(format!(
@@ -2926,6 +2935,7 @@ impl Deployment {
         let mut hosted = Self::new(deployment, limits, maintenance_slice, None);
         hosted.pool = pool;
         hosted.outstanding = held.outstanding;
+        hosted.outstanding.absorb_displaced(boundary.displaced);
         hosted.next = boundary.next;
         hosted.retiring = boundary.retiring.into_iter().collect();
         hosted.blocked_tails = boundary.blocked_tails.into_iter().collect();
@@ -2966,7 +2976,6 @@ impl Deployment {
                                         .unwrap_or(usize::MAX)
                                         .max(1),
                                     finish_copy: entry.finish_copy,
-                                    lease_arena: entry.lease_arena,
                                     set_target: entry.set_target,
                                 },
                             )

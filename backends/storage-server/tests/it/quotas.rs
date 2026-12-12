@@ -8582,3 +8582,97 @@ fn a_given_up_epoch_survives_a_server_handover() {
         .unwrap();
     assert_eq!(quota_of(&mut daemon).usage(), 1000);
 }
+
+/// An epoch that raises its own reservation past its quota is refused at once with the bytes it
+/// lacks when no holder can give them: the earlier epoch of its deployment is kept only as the
+/// weights both epochs map, which it cannot give back while the raising epoch maps them. The
+/// refusal leaves the GPU's queue free, so a request after it that fits is admitted.
+#[test]
+fn a_raise_no_holder_can_cover_is_refused_with_its_shortfall() {
+    use std::time::{Duration, Instant};
+
+    let server = with_stand_in();
+
+    // Epoch 1 published the weights; epoch 2 maps them, and epoch 1 is kept as them once its
+    // processes exited.
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    first
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 100)])
+        .unwrap();
+    let weights = memfd(&[1; 4]);
+    publish(
+        &mut first,
+        vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        &[(device(200, None), weights.as_fd())],
+    )
+    .unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    worker.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
+    first
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 0)])
+        .unwrap();
+    first.close().unwrap();
+    daemon.keep_weights(vec![1], Vec::new()).unwrap();
+    // The kept epoch's head stays connected, as the head of an epoch kept as its weights does.
+    let _kept_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reserved(&quota_of(&mut daemon), StorageTag::Weights, &[1, 2]),
+        200
+    );
+    daemon.publish(vec![2]).unwrap();
+    let _serving_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 2,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+
+    // The serving epoch's worker holds 700 bytes beside the 200 of the weights, of the quota of
+    // 1000; a raise of 400 bytes lacks 300.
+    worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    assert_eq!(quota_of(&mut worker).usage(), 900);
+    let refused = std::thread::spawn(move || {
+        let result = worker.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1100)]);
+        (worker, result)
+    });
+    let started = Instant::now();
+    while !refused.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the raise no holder can cover is held instead of refused"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (mut worker, result) = refused.join().unwrap();
+    let message = quota_refusal(result);
+    assert!(message.contains("past its quota"), "{message}");
+
+    // Nothing of the refused raise stays queued: a raise that fits is admitted.
+    worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 750)])
+        .unwrap();
+    assert_eq!(quota_of(&mut worker).usage(), 950);
+}
