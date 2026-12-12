@@ -148,13 +148,17 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     let room_control = control.clone();
     let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
-        if !room_control.post(move |proc| proc.own_room(devices, reply)) {
+        let devices_bound = (devices, crate::storage::capacity::Bound::Quota);
+        if !room_control.post(move |proc| proc.own_room(devices_bound, reply)) {
             bail!("the control thread ended before making room for the generation");
         }
         replied.recv().map_err(|_| {
             anyhow::anyhow!("the engine ended before making room for the generation")
         })?
     };
+    // The epoch's sanitizer verifies the generation with storage of its own outside every quota,
+    // and takes the room a raise of it lacks from the same tail, on one device as on several.
+    let sanitizer_room = super::sanitizer_room(control.clone());
     let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
         if alone {
             return service::logging::timed("load", job);
@@ -210,7 +214,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         verify(
             &sandbox,
             (generation, options.as_ref()),
-            replay_batches.clone(),
+            (replay_batches.clone(), Some(Arc::clone(&sanitizer_room))),
             (&serving_options, &engine_config),
             (probing.as_deref(), &store, &egress),
         )

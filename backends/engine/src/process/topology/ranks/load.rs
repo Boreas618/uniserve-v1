@@ -249,6 +249,10 @@ pub(crate) enum Backing<'a> {
         /// (empty when colocated on the serving GPUs; 1:1 with `model_runners` when offloaded onto
         /// idle GPUs over P2P VMM).
         weight_sources: &'a [DeviceId],
+        /// Makes room for a refused raise of a rank's storage in the serving epoch's own KV
+        /// cache, for a session that verifies a generation of that epoch
+        /// ([`crate::storage::client::RoomMaker`]).
+        room: Option<&'a crate::storage::client::RoomMaker>,
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
     /// ([`weights::MetaWeights`]), its runner and owners hold no device, its tensor group
@@ -1338,7 +1342,10 @@ fn load_rank(
             // the deployment quota, bounded by the GPU's room alone), never colliding
             // with live serving's `DeviceAccounting` or sampling live serving's driver footprint.
             Backing::Sanitizer {
-                storage, engine_id, ..
+                storage,
+                engine_id,
+                room,
+                ..
             } => {
                 let client = StorageClient::connect_rank(
                     storage,
@@ -1349,7 +1356,7 @@ fn load_rank(
                 )
                 .context("connecting the sanitizer rank to the Storage Server")?;
                 let private = client
-                    .register_sanitizer_device(device)
+                    .register_sanitizer_device(device, room.cloned())
                     .context("registering the sanitizer rank's isolated VMM and window hooks")?
                     .map(Arc::new);
                 (Some(client), private, None, false)

@@ -77,6 +77,8 @@ impl SanitizerMember {
             },
             batches: start.batches.clone(),
             replay_tokens: start.replay_tokens,
+            // A peer member's room is made by the scheduler node's epoch.
+            room: None,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
     }
