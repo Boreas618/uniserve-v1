@@ -2016,12 +2016,12 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&restored).0, vec![sibling_key]);
 }
 
-/// From image format 24 on, an image names each block by the pool's own number, in ascending
-/// order, and states the pool's free block list as the pool holds it, so the pool restored from
-/// it numbers the blocks it makes next as this pool does; an image of an older format numbers
-/// the blocks by their place in it and states no free block list.
+/// From image format 26 (`BLOCK_NUMBERS`) on, an image names each block by the pool's own number,
+/// in ascending order, and states the pool's free block list as the pool holds it, so the pool
+/// restored from it numbers the blocks it makes next as this pool does; an image of an older
+/// format numbers the blocks by their place in it and states no free block list.
 #[test]
-fn an_image_of_format_24_states_the_pools_block_numbers_and_free_list() {
+fn an_image_of_format_26_states_the_pools_block_numbers_and_free_list() {
     let mut fixture = Fixture::new();
     fixture.attach(1, PREFILL);
     fixture.allocate(1, 0, 3);
@@ -2038,22 +2038,29 @@ fn an_image_of_format_24_states_the_pools_block_numbers_and_free_list() {
         .filter(|&number| store.blocks[number].is_some())
         .collect();
 
-    let own = fixture.pool.snapshot_in(24).unwrap();
+    let own = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS)
+        .unwrap();
     assert_eq!(own.block_numbers.as_deref(), Some(live.as_slice()));
     assert_eq!(
         own.free_blocks.as_deref(),
         Some(store.free_blocks.as_slice())
     );
 
-    let older = fixture.pool.snapshot_in(22).unwrap();
+    let older = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS - 1)
+        .unwrap();
     assert_eq!(older.block_numbers, None);
     assert_eq!(older.free_blocks, None);
     assert_eq!(older.blocks.len(), live.len());
 }
 
-/// A pool restored from its image of format 24 goes on as the pool the image was made of: it
-/// holds its blocks under the same numbers and the same free block list, the blocks it makes next
-/// take the numbers the pool's free list gives, and it answers the same requests alike.
+/// A pool restored from its image of format 26 (`BLOCK_NUMBERS`) goes on as the pool the image
+/// was made of: it holds its blocks under the same numbers and the same free block list, the
+/// blocks it makes next take the numbers the pool's free list gives, and it answers the same
+/// requests alike.
 #[test]
 fn a_pool_restored_from_its_image_makes_its_next_blocks_as_the_pool_did() {
     let mut fixture = Fixture::new();
@@ -2062,7 +2069,13 @@ fn a_pool_restored_from_its_image_makes_its_next_blocks_as_the_pool_did() {
     // The owner gives its first two blocks up while no batch reads them: their numbers are free.
     fixture.release(1, 0, 2, Vec::new());
     fixture.carry_out();
-    let (restored, _) = BufferPool::resume(fixture.pool.snapshot_in(24).unwrap()).unwrap();
+    let (restored, _) = BufferPool::resume(
+        fixture
+            .pool
+            .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS)
+            .unwrap(),
+    )
+    .unwrap();
     let mut twin = Fixture {
         pool: restored,
         number: fixture.number,
@@ -2858,6 +2871,28 @@ fn a_restore_refuses_block_numbers_or_a_free_list_no_pool_has() {
     assert!(restored.check().is_ok());
     assert_eq!(
         format!("{:?}", restored.snapshot().unwrap()),
+        format!("{:?}", plain.snapshot().unwrap())
+    );
+
+    // Expressing a newest-format snapshot in a format before `BLOCK_NUMBERS` compacts its block
+    // numbers to `0..blocks.len()`, omits `block_numbers`/`free_blocks`, and restores cleanly.
+    let mut expressed = fixture.pool.snapshot().expect("newest snapshot succeeds");
+    assert!(expressed.block_numbers.is_some() && expressed.free_blocks.is_some());
+    expressed
+        .express(crate::buffer_pool::image::BLOCK_NUMBERS - 1)
+        .expect("format before BLOCK_NUMBERS succeeds");
+    assert_eq!(
+        (
+            expressed.block_numbers.as_ref(),
+            expressed.free_blocks.as_ref()
+        ),
+        (None, None)
+    );
+    let (from_expressed, _) =
+        BufferPool::resume(expressed).expect("compacted older-format snapshot restores");
+    assert!(from_expressed.check().is_ok());
+    assert_eq!(
+        format!("{:?}", from_expressed.snapshot().unwrap()),
         format!("{:?}", plain.snapshot().unwrap())
     );
 
