@@ -344,7 +344,10 @@ pub(super) fn run_epoch(
         )
     });
 
-    match main.serve(background, start, filed) {
+    let served = main.serve(background, start, filed);
+    // Every rank of the epoch is released by now: the epoch's accounting guards retire last.
+    host::EpochContext::current().retire_accounting(background);
+    match served {
         Ok(()) => {
             tracing::info!(engine = engine_id, epoch, "epoch shut down cleanly");
             host::EpochExit {
