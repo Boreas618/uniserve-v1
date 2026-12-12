@@ -1488,3 +1488,33 @@ fn a_request_preempted_for_a_full_page_size_resumes_only_once_that_size_has_room
         harness.summary()
     );
 }
+
+/// Two requests of a model whose recurrent state's page takes a cell of its own, on an arena of
+/// four cells, which holds neither of them alone (a request submitted alone there ends with an
+/// error at its first shortage): once one of them gives way, the other is the only request
+/// holding pages on its group, and it ends as a request alone does instead of waiting for
+/// pages the preempted request does not hold; the preempted request then resumes and ends the
+/// same way. Neither waits without end.
+#[test]
+fn a_request_the_whole_cache_cannot_hold_ends_while_another_is_preempted() {
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    let (kv, state) = (64 << 10, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(8)
+        .build();
+    let ids: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 8, 40);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+}

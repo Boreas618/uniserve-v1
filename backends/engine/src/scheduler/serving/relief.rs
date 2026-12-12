@@ -681,7 +681,14 @@ impl Scheduler {
             self.adjust_credited(index, id, &Places::default(), &lack);
             return;
         }
-        let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
+        // Alone: no other request of the group holds pages it could give way with. A preempted
+        // request keeps its slot (`WorkerGroup::held` counts it) but holds no page, and resumes
+        // only beside what the group owes ([`Scheduler::readmit`]), so it does not keep a request
+        // that the whole cache cannot hold from ending.
+        let preempted = self.serving.preempted();
+        let alone = !self.requests.homes.iter().any(|(&request, &home)| {
+            home == index && request != id && !preempted.contains(&request)
+        });
         let growing = match self.below_reach(index) {
             Ok(v) => v,
             Err(error) => {
@@ -2112,7 +2119,12 @@ impl Scheduler {
                     return;
                 }
             };
-            let Some(first) = first.filter(|_| spare >= waiting_record) else {
+            // A group with nothing running and nothing owed resumes the request whatever its
+            // positions count: nothing else would ever free room there, and the request's own
+            // shortage evicts the cached blocks no request holds, or ends it when the whole
+            // cache cannot hold it ([`Scheduler::relieve`]).
+            let Some((first, _)) = first.filter(|&(_, idle)| idle || spare >= waiting_record)
+            else {
                 blocked_groups.insert(home);
                 continue;
             };
@@ -2131,7 +2143,8 @@ impl Scheduler {
     }
 
     /// The pages request `id`'s first step after resuming asks for, when group `index`'s arenas
-    /// place them now beside the pages the group still owes; `None` when they do not. The group
+    /// place them now beside the pages the group still owes, with whether the group is idle
+    /// (nothing running there and nothing owed); `None` when they do not fit. The group
     /// owes the unplaced pages of its reservations in flight, loads and imports
     /// ([`Scheduler::scheduled_grow_places`]) and, for each of its running requests whose last
     /// step found no room or which resumed and has not had its first step placed, that step's
@@ -2150,7 +2163,7 @@ impl Scheduler {
         &self,
         id: RequestId,
         index: usize,
-    ) -> Result<Option<Places>, super::super::Error> {
+    ) -> Result<Option<(Places, bool)>, super::super::Error> {
         let preempted = self.serving.preempted();
         let mut wanted = self.scheduled_grow_places(index);
         let mut running = false;
@@ -2180,10 +2193,10 @@ impl Scheduler {
             }
         };
         if !running && wanted.is_empty() {
-            return Ok(Some(first));
+            return Ok(Some((first, true)));
         }
         wanted.add_all(&first, 1);
-        Ok(self.room_holds(&wanted)?.then_some(first))
+        Ok(self.room_holds(&wanted)?.then_some((first, false)))
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.
