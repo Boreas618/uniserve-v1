@@ -891,15 +891,17 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
-        // Only the leader process that owns the epoch's schedulers may trigger
-        // `binding.release_step_pages()` (which fans out `DataOperation::ReleaseStepPages` to all
-        // peer processes after every scheduler reaches `running == 0 && in_flight == 0`), and ONLY
-        // when the drain is shrinking to free GPU quota for a successor epoch (`drain.shrink`). A
-        // non-shrinking drain (such as a same-layout switch or admission pause) keeps step pages
-        // mapped so rollback resumes with zero step-page churn. A peer process has
-        // `schedulers.is_empty()`: firing `release_step_pages()` locally on an empty scheduler
-        // list would unmap `column = 1` step pages while the leader is still launching GPU steps.
-        let release_steps = !schedulers.is_empty() && drain.shrink;
+        // The request slots' step pages are private to the epoch and follow its requests: a drain
+        // whose requests continue on a successor (`lend`) or that gives its memory back
+        // (`drain.shrink`) releases them once every scheduler runs nothing, so the successor maps
+        // its own for the requests it takes over, whether or not it shares this epoch's KV
+        // regions. A lent request's state is in its live block by then: the lend settles the
+        // slot's ring before the pool takes it, and a scheduler is idle only once every lend it
+        // asked was answered. A drain that neither lends nor shrinks (an admission pause) keeps
+        // the step pages mapped. Only the process that owns the epoch's schedulers releases, on
+        // every peer too (`DataOperation::ReleaseStepPages`): a peer has `schedulers.is_empty()`
+        // and would unmap step pages the leader's steps still address.
+        let release_steps = !schedulers.is_empty() && (lend || drain.shrink);
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
@@ -954,20 +956,14 @@ impl EpochLoop {
                         );
                     }
                 }
-                proc.draining(
-                    epoch,
-                    drain_gen,
-                    shrink,
-                    release_steps,
-                    replies,
-                    idle_replies,
-                );
+                proc.draining(epoch, drain_gen, release_steps, replies, idle_replies);
             },
         ));
     }
 
-    /// Reports released device bytes per host (`proto::process::Shrunk`) to the daemon so target
-    /// engines with ranks on those hosts can immediately grow into the freed quota.
+    /// Reports released device bytes per host (`proto::process::Shrunk`) to the daemon, which has
+    /// the engines of the update's other side with ranks on those hosts grow into the freed
+    /// quota.
     fn report_shrunk(&mut self, devices: crate::process::topology::binding::Released, bytes: u64) {
         if bytes == 0 {
             return;
@@ -991,13 +987,13 @@ impl EpochLoop {
     /// When `idle_replies` is present (`release_steps == true`), a parallel detached waiter fires
     /// as soon as every scheduler reaches `running == 0 && in_flight == 0` (even while lent KV
     /// blocks still await successor import) and immediately releases all idle `StepPages` chunks
-    /// on `Lane::Serial`, settling Storage Server `Item::Private` and notifying the daemon via
-    /// `Shrunk` when `shrink` is set.
+    /// on `Lane::Serial`, settling Storage Server `Item::Private` and telling the daemon of the
+    /// bytes each host got back (`Shrunk`), which the engines of the update's other side on that
+    /// host grow their own step pages into.
     pub(super) fn draining(
         &mut self,
         epoch: u64,
         drain_gen: u64,
-        shrink: bool,
         release_steps: bool,
         replies: Result<Vec<Receiver<()>>>,
         idle_replies: Option<Vec<Receiver<()>>>,
@@ -1048,13 +1044,11 @@ impl EpochLoop {
                                     epoch,
                                     drain_gen,
                                     bytes,
-                                    shrink,
+                                    realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                                     "released idle step pages once draining schedulers reached \
                                      running=0 in_flight=0"
                                 );
-                                if shrink {
-                                    proc.report_shrunk(devices, bytes);
-                                }
+                                proc.report_shrunk(devices, bytes);
                             }
                             Ok(_) => {}
                             Err(error) if error.is_partial_unmap() => {
@@ -1111,7 +1105,7 @@ impl EpochLoop {
                     move || binding.map(|binding| binding.release_step_pages()),
                     move |released, proc: &mut EpochLoop| {
                         match released {
-                            Some(Ok((devices, bytes))) if bytes > 0 && shrink => {
+                            Some(Ok((devices, bytes))) if bytes > 0 => {
                                 proc.report_shrunk(devices, bytes);
                             }
                             Some(Err(error)) if error.is_partial_unmap() => {
@@ -1401,6 +1395,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crossbeam_channel::Sender;
     use service::Connection;
     use storage::runtime::GroupId;
     use testkit::LONG;
@@ -1413,7 +1408,7 @@ mod tests {
     use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
     use crate::process::topology::shapes::Bounds;
     use crate::process::topology::start::{
-        EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane,
+        EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane, SchedulerThread,
     };
 
     /// Regression for Defect 4a: a late `idle_replies` completion from a rolled-back earlier
@@ -1525,14 +1520,7 @@ mod tests {
 
         let (drain1_tx, drain1_rx) = crossbeam_channel::bounded(1);
         let (idle1_tx, idle1_rx) = crossbeam_channel::bounded(1);
-        main.draining(
-            1,
-            gen1,
-            true,
-            true,
-            Ok(vec![drain1_rx]),
-            Some(vec![idle1_rx]),
-        );
+        main.draining(1, gen1, true, Ok(vec![drain1_rx]), Some(vec![idle1_rx]));
 
         // Rollback `Promote` arrives while Drain #1 is still stuck (neither `drain1_tx` nor
         // `idle1_tx` has fired): `open_admission()` bumps `drain_gen` to `2` and immediately
@@ -1561,14 +1549,7 @@ mod tests {
         assert_eq!(gen2, 3);
         let (drain2_tx, drain2_rx) = crossbeam_channel::bounded(1);
         let (idle2_tx, idle2_rx) = crossbeam_channel::bounded(1);
-        main.draining(
-            2,
-            gen2,
-            true,
-            true,
-            Ok(vec![drain2_rx]),
-            Some(vec![idle2_rx]),
-        );
+        main.draining(2, gen2, true, Ok(vec![drain2_rx]), Some(vec![idle2_rx]));
 
         // Stale `idle1_tx` and `drain1_tx` from cancelled Drain #1 now fire while Drain #2 is
         // actively `Lifecycle::Draining`. Both detached callbacks must be dropped by
@@ -1610,14 +1591,13 @@ mod tests {
         }
         assert_eq!(release_calls.load(Ordering::Acquire), 1);
 
-        // Complete Drain #2 cleanly and verify `EpochLoop::drain` bumps `drain_gen` without
-        // releasing step pages on a non-shrinking drain (`shrink: false, complete: false`).
+        // Complete Drain #2 cleanly and verify that the next `EpochLoop::drain` bumps
+        // `drain_gen` again.
         drain2_tx.send(()).unwrap();
         while main.lifecycle != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
             finish.apply(&mut main);
         }
-        let after_drain2 = release_calls.load(Ordering::Acquire);
         main.lifecycle = Lifecycle::Serving;
         main.drain(proto::process::Drain {
             epoch: 3,
@@ -1633,11 +1613,6 @@ mod tests {
             let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
             finish.apply(&mut main);
         }
-        assert_eq!(
-            release_calls.load(Ordering::Acquire),
-            after_drain2,
-            "non-shrinking drain (shrink=false) must never release step pages"
-        );
 
         drop(main);
         remote.close();
@@ -1781,6 +1756,294 @@ mod tests {
         peer_thread.join().unwrap();
     }
 
+    /// A scheduler's end of its inbox on a thread of the test's: it answers
+    /// `Message::AwaitDrainIdle` at once, as a scheduler that runs nothing and has nothing in
+    /// flight does while the lends it made still stand, and hands the reply of each
+    /// `Message::Drain` to the test, which ends the drain by sending on it.
+    fn idle_scheduler() -> (SchedulerThread, Receiver<Sender<()>>) {
+        let (inbox, messages) = crossbeam_channel::unbounded::<crate::scheduler::Message>();
+        let (outputs_open, outputs) = crossbeam_channel::unbounded();
+        let (drains, draining) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(move || {
+            // The scheduler's outputs stay open for as long as it takes messages.
+            let _outputs_open = outputs_open;
+            for message in messages {
+                match message {
+                    crate::scheduler::Message::Drain(.., reply) => {
+                        let _ = drains.send(reply);
+                    }
+                    crate::scheduler::Message::AwaitDrainIdle(reply) => {
+                        let _ = reply.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (
+            SchedulerThread {
+                inbox,
+                outputs,
+                thread,
+            },
+            draining,
+        )
+    }
+
+    /// The host of the peer process of [`serving_over_a_peer`].
+    const PEER_HOST: &str = "peer-host";
+
+    /// An engine that serves with one scheduler ([`idle_scheduler`]) and one peer process,
+    /// which counts in `released` the `ReleaseStepPages` it is asked and answers each with one
+    /// mebibyte released on its device 0. Returns the engine's loop, the daemon's end of its
+    /// process connection, the replies of the drains its scheduler takes, and what closes the
+    /// peer.
+    fn serving_over_a_peer(
+        released: &Arc<AtomicUsize>,
+    ) -> (EpochLoop, Connection, Receiver<Sender<()>>, impl FnOnce()) {
+        let released = Arc::clone(released);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data {
+                        operation: DataOperation::ReleaseStepPages,
+                    } => {
+                        released.fetch_add(1, Ordering::AcqRel);
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated {
+                                    reply: OperatedReply::StepReleased {
+                                        devices: vec![0],
+                                        bytes: 1 << 20,
+                                    },
+                                },
+                            })
+                            .expect("deliver StepReleased");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The peer process holds the group's second rank, on a host of its own.
+        let mut launch = testkit::serving::launch();
+        let mut peer_rank = launch.engine_config.parallel.worker_groups[0].ranks[0].clone();
+        peer_rank.host = PEER_HOST.to_owned();
+        launch.engine_config.parallel.worker_groups[0]
+            .ranks
+            .push(peer_rank);
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        let (scheduler, draining) = idle_scheduler();
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: vec![scheduler],
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Serving;
+
+        let close = move || {
+            remote.close();
+            peer_thread.join().unwrap();
+        };
+        (
+            main,
+            Connection::new(daemon_process).unwrap(),
+            draining,
+            close,
+        )
+    }
+
+    /// The reports the engine sent the daemon so far, in order.
+    fn reports(daemon: &mut Connection) -> Vec<proto::process::report::Kind> {
+        let mut kinds = Vec::new();
+        while let Ok(Some(upstream)) =
+            daemon.recv::<proto::process::Upstream>(std::time::Duration::from_millis(200))
+        {
+            if let Some(proto::process::upstream::Kind::Report(proto::process::Report {
+                kind: Some(kind),
+            })) = upstream.kind
+            {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    }
+
+    /// The request slots' step pages follow the requests: a drain that lends its requests to a
+    /// successor without giving its regions back (an update that keeps the layout) releases the
+    /// step pages on every process as soon as its schedulers run nothing, while the lends still
+    /// stand, and tells the daemon of the release (`Shrunk`), so the successor grows its own
+    /// step pages before the drain ends.
+    #[test]
+    fn a_lending_drain_releases_its_step_pages_once_idle_and_reports_the_release() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let (mut main, mut daemon, draining, close) = serving_over_a_peer(&released);
+        let done = main.jobs.completions();
+
+        main.drain(proto::process::Drain {
+            epoch: 1,
+            shrink: false,
+            lend: true,
+            complete: false,
+        });
+        while released.load(Ordering::Acquire) == 0 {
+            let finish = done.recv_timeout(LONG).expect("the idle drain's release");
+            finish.apply(&mut main);
+        }
+        // The release's report follows its answer on the control thread.
+        let (flushed, flush) = crossbeam_channel::bounded(1);
+        main.dispatch(FnJob::new(
+            Lane::Serial,
+            || (),
+            move |(), _| {
+                let _ = flushed.send(());
+            },
+        ));
+        while flush.try_recv().is_err() {
+            let finish = done.recv_timeout(LONG).expect("the release's report");
+            finish.apply(&mut main);
+        }
+
+        assert_eq!(
+            main.lifecycle,
+            Lifecycle::Draining,
+            "the drain still waits for its lends"
+        );
+        let shrunk: Vec<proto::process::Shrunk> = reports(&mut daemon)
+            .into_iter()
+            .filter_map(|kind| match kind {
+                proto::process::report::Kind::Shrunk(shrunk) => Some(shrunk),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shrunk.len(),
+            1,
+            "one release on the peer's host: {shrunk:?}"
+        );
+        assert_eq!(shrunk[0].host, PEER_HOST);
+        assert_eq!(shrunk[0].bytes, 1 << 20);
+        assert_eq!(shrunk[0].devices, [0]);
+
+        // The lends end: the drain ends with nothing more to release.
+        let reply = draining.recv_timeout(LONG).expect("the scheduler's drain");
+        reply.send(()).unwrap();
+        while main.lifecycle != Lifecycle::Parked {
+            let finish = done.recv_timeout(LONG).expect("the drain's end");
+            finish.apply(&mut main);
+        }
+        assert!(
+            reports(&mut daemon)
+                .iter()
+                .any(|kind| matches!(kind, proto::process::report::Kind::Drained(_))),
+            "the drain reports its end"
+        );
+
+        drop(main);
+        close();
+    }
+
+    /// A drain that neither lends its requests nor gives its memory back keeps its step pages
+    /// mapped: the engine serves its requests on them again once it is promoted.
+    #[test]
+    fn a_drain_that_neither_lends_nor_shrinks_keeps_its_step_pages() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let (mut main, mut daemon, draining, close) = serving_over_a_peer(&released);
+        let done = main.jobs.completions();
+
+        main.drain(proto::process::Drain {
+            epoch: 1,
+            shrink: false,
+            lend: false,
+            complete: false,
+        });
+        let reply = loop {
+            if let Ok(reply) = draining.try_recv() {
+                break reply;
+            }
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("the drain reaches its scheduler");
+            finish.apply(&mut main);
+        };
+        reply.send(()).unwrap();
+        while main.lifecycle != Lifecycle::Parked {
+            let finish = done.recv_timeout(LONG).expect("the drain's end");
+            finish.apply(&mut main);
+        }
+
+        assert_eq!(
+            released.load(Ordering::Acquire),
+            0,
+            "the step pages stay mapped"
+        );
+        assert!(
+            reports(&mut daemon)
+                .iter()
+                .all(|kind| !matches!(kind, proto::process::report::Kind::Shrunk(_))),
+            "nothing was released, so nothing is reported"
+        );
+
+        drop(main);
+        close();
+    }
+
     /// Regression for `#2156` Item 1: a fatal partial-unmap error reported by a peer during
     /// `release_step_pages` MUST immediately fail the `EpochLoop` (`Lifecycle::Failed`) rather
     /// than logging a warning and continuing.
@@ -1882,7 +2145,7 @@ mod tests {
 
         let (_drain_tx, drain_rx) = crossbeam_channel::bounded(1);
         let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
-        main.draining(1, 1, true, true, Ok(vec![drain_rx]), Some(vec![idle_rx]));
+        main.draining(1, 1, true, Ok(vec![drain_rx]), Some(vec![idle_rx]));
         idle_tx.send(()).unwrap();
 
         while main.lifecycle != Lifecycle::Failed {

@@ -93,8 +93,18 @@ pub(super) struct RequestRegistry {
     cache: HashMap<RequestId, Entry>,
     /// O(1) reverse index mapping every live `Entry::owner` back to its `RequestId`.
     owner_to_request: HashMap<OwnerId, RequestId>,
-    /// The requests that arrived and wait for a slot, in arrival order.
+    /// The requests that arrived and wait for a slot, in arrival order. A request's place here is
+    /// the scheduler's record that the serving machine does not hold it yet: its admission takes
+    /// the place and states its arrival to the machine, once.
     pub(super) waiting: VecDeque<RequestId>,
+    /// Whether an admission of waiting requests is under way (`Scheduler::admit`,
+    /// `Scheduler::enter_named`). A request's arrival runs the machine's outputs at once, and
+    /// what they do (an import that finds no room gives a follower's slot up, an import that can
+    /// never fit ends) asks for admission again: that admission is owed to the one under way.
+    pub(super) admitting: bool,
+    /// Whether an admission was asked for while one was under way: the one under way runs again
+    /// once it ended, over the waiting queue as it then stands.
+    pub(super) admission_owed: bool,
     /// Requests of the daemon that took the id of a warm-up request still held, with their event
     /// windows: each arrives once that warm-up request is forgotten.
     pub(super) behind_warm_up: Vec<(
@@ -125,6 +135,8 @@ impl Default for RequestRegistry {
             cache: HashMap::new(),
             owner_to_request: HashMap::new(),
             waiting: VecDeque::new(),
+            admitting: false,
+            admission_owed: false,
             behind_warm_up: Vec::new(),
             homes: HomeMap::default(),
             passed_over: HashMap::new(),

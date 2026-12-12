@@ -1592,18 +1592,23 @@ impl Scheduler {
     /// before ever attaching a borrower owner (`admit.rs::arrive`, `exceeds_capacity`, schedule
     /// rejection, waiting `cancel`, or `end_waiting`), or a standing drain lend cancelled by
     /// `Scheduler::resume()`. Queues the lend and drains via [`Self::flush_pending_returns`]
-    /// whenever a worker group has a free slot (`group_slot_demand < mapped_slots`), ensuring zero
-    /// slot overbooking and zero leaked lends (same-host `give_back` or cross-host `Request::Return`).
+    /// whenever a worker group has an open slot (`group_slot_demand < open_slots`), ensuring zero
+    /// slot overbooking and zero leaked lends (same-host `give_back` or cross-host
+    /// `Request::Return`).
     pub(in crate::scheduler) fn return_unattached_lend(&mut self, lend: &proto::request::Lend) {
         self.handoff.pending_returns.push_back(lend.clone());
         self.flush_pending_returns();
     }
 
     /// Launches transient zero-page `Attach` + `Import { tables: [] }` + `Detach` return cycles
-    /// for queued lends while any worker group holds a free slot beyond `group_slot_demand`.
+    /// for queued lends while any worker group has an open slot beyond `group_slot_demand`. A
+    /// return waits as every attach does while its group's region holds rows past the backed
+    /// slots: a promotion for a rollback leaves the standing lends' rows in a region otherwise
+    /// cut to the slots the ranks could map again, where the transient owner would find no free
+    /// row, and the returns go out once the engine mapped the step pages and stated them.
     pub(in crate::scheduler) fn flush_pending_returns(&mut self) {
         while let Some(home) = (0..self.groups.len())
-            .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].mapped_slots)
+            .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].open_slots())
         {
             let Some(lend) = self.handoff.pending_returns.pop_front() else {
                 break;
@@ -2696,7 +2701,7 @@ impl Scheduler {
 
     /// Attaches a target-group owner (or adopts `adopted_follower`) for a lent intra-engine move
     /// and transitions it into `MoveStage::Importing`, or parks it in `MoveStage::WaitingSlot`
-    /// without overbooking `groups[to].mapped_slots` when no target slot is free yet.
+    /// without overbooking the slots `groups[to]` has open when no target slot is free yet.
     fn start_move_import(
         &mut self,
         from: OwnerId,
@@ -2738,7 +2743,7 @@ impl Scheduler {
             return;
         };
 
-        if adopted_follower.is_none() && self.groups[to].held >= self.groups[to].mapped_slots {
+        if adopted_follower.is_none() && self.groups[to].held >= self.groups[to].open_slots() {
             if let ImportPhase::Moving { stage, .. } = &mut moving_entry.phase {
                 *stage = MoveStage::WaitingSlot { began };
             }
@@ -2824,7 +2829,7 @@ impl Scheduler {
     }
 
     /// Advances intra-engine group migrations parked in `MoveStage::WaitingSlot` (oldest first)
-    /// once their target group frees or maps a slot row (`held < mapped_slots`).
+    /// once their target group frees or maps a slot row (`held < open_slots`).
     pub(in crate::scheduler) fn flush_waiting_move_slots(&mut self) {
         let mut waiting: Vec<(Instant, OwnerId, usize)> = self
             .handoff
@@ -2846,7 +2851,7 @@ impl Scheduler {
             if self
                 .groups
                 .get(to)
-                .is_none_or(|group| group.held >= group.mapped_slots)
+                .is_none_or(|group| group.held >= group.open_slots())
             {
                 continue;
             }

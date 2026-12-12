@@ -758,7 +758,10 @@ message Drain {
   // Its continuation finds the full blocks by their keys where it shares this
   // engine's regions and imports the rest, the partial last block and the
   // recurrent state, from the lend. The engine's `Drained` waits for each such
-  // lend's return, at most one lease.
+  // lend's return, at most one lease. The request slots' step pages are the
+  // engine's own and go with the requests: once the engine runs nothing it
+  // releases them, while its lends still stand, and reports the release
+  // (`Shrunk`).
   bool lend = 5;
 }
 
@@ -1140,6 +1143,10 @@ message GpusReport {
   repeated NodeGpu gpus = 2;
 }
 
+// A draining engine released device memory on a host: regions it gave back
+// (`Drain.shrink`), or its request slots' step pages, which a drain that
+// lends or shrinks releases once the engine runs nothing. The engines of the
+// update's other side on that host are sent `Grow` for it.
 message Shrunk {
   // The CUDA ordinals of the devices whose quota the release freed, on
   // `host`.
