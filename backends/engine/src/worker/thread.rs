@@ -923,7 +923,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Commit(number) => {
-                if self.commit(background, number, submission)? {
+                if self.commit(handed(background)?, number, submission)? {
                     Ok(ControlFlow::Break(Ended::detached()))
                 } else {
                     Ok(done)

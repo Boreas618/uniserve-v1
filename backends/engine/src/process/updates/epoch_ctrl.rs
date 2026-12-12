@@ -222,7 +222,7 @@ impl EpochLoop {
             |should_grow, proc, _| {
                 if should_grow {
                     proc.close_switch_hosts();
-                    proc.request_grow(GrowTrigger::ReclaimLifted);
+                    proc.request_grow(background, GrowTrigger::ReclaimLifted);
                 }
             },
         ));
@@ -428,7 +428,7 @@ impl EpochLoop {
                 "epoch {predecessor}: the engine runs no sanitizer to compare with it in"
             )];
         }
-        self.start_ended();
+        self.start_ended(background);
     }
 
     /// Handles the outcome of an epoch update target's sanitizer comparison against its
@@ -481,7 +481,7 @@ impl EpochLoop {
                     lifecycle::fault(proto::process::FaultKind::Start, reason, None),
                 );
             }
-            self.start_ended();
+            self.start_ended(background);
         }
     }
 
@@ -689,7 +689,7 @@ impl EpochLoop {
             Lane::Serial,
             move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
-                let queued_ms = promoted.elapsed().as_secs_f64(background) * 1e3;
+                let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
                 let opened = epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
                     tracing::info!(
@@ -1131,7 +1131,7 @@ impl EpochLoop {
                     return;
                 }
                 if point == DrainPoint::Finished {
-                    proc.outputs_sent();
+                    proc.outputs_sent(background);
                 }
                 if !confirmed || !proc.draining_now(drain_gen) {
                     return;
@@ -1150,7 +1150,7 @@ impl EpochLoop {
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
                     move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
-                    move |released, proc: &mut EpochLoop| {
+                    move |released, proc: &mut EpochLoop, _| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
                                 tracing::info!(
@@ -1298,7 +1298,7 @@ impl EpochLoop {
     /// `Grow`, or a promotion with `grow`: enters the unified growth state machine under
     /// [`GrowTrigger::Epoch`].
     pub(super) fn grow(&mut self) {
-        self.request_grow(GrowTrigger::Epoch);
+        self.request_grow(background, GrowTrigger::Epoch);
     }
 
     /// Single entry point into the incremental KV-cache growth state machine for every trigger
@@ -1393,7 +1393,7 @@ impl EpochLoop {
         let grow_retrigger = Arc::clone(&self.storage.growth.retrigger);
         let transfers = self
             .engine
-            .as_ref(background)
+            .as_ref()
             .map(|engine| Arc::clone(&engine.transition.transfers));
         dispatch_grow_round(background, 
             self,

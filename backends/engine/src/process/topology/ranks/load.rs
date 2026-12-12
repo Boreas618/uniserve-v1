@@ -2987,7 +2987,7 @@ fn profile_instances(
     group: Option<&Arc<ops::Group>>,
     content: bool,
 ) -> Result<Vec<step::ModelRunner>> {
-    let instance = || -> Result<step::ModelRunner> {
+    let instance = |background: &Background| -> Result<step::ModelRunner> {
         let model = model_runner
             .load_text(&weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
@@ -3013,12 +3013,15 @@ fn profile_instances(
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {
             let ctx = instance_ctx.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("rank-instance-{}", index + 1))
-                .spawn_scoped(scope, move || {
-                    let _ctx = ctx.enter();
-                    instance()
-                })
+            let thread = background
+                .spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-instance-{}", index + 1)),
+                    scope,
+                    move |background| {
+                        let _ctx = ctx.enter();
+                        instance(background)
+                    },
+                )
                 .context("starting a thread of the rank's profile instances")?;
             threads.push(thread);
         }
