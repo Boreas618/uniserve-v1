@@ -776,9 +776,10 @@ pub(in crate::process) fn job_outputs(format: wire::FormatJob) -> Vec<hlse::hand
 }
 
 /// The response of a synchronous video request to its events (`FormatEvents` of a
-/// [`handlers::VideoSession`]): its job's record, advanced by the events (its phase and steps,
-/// completed once it finished), then the video its `Artifact` carries, whose bytes the daemon
-/// writes after the handler's; or the request's failure.
+/// [`handlers::VideoSession`]): its job's record, advanced by the events (its phase, steps and
+/// durations as its progress reports state them, `wire::JobRecord::progress`, completed once it
+/// finished), then the video its `Artifact` carries, whose bytes the daemon writes after the
+/// handler's; or the request's failure.
 ///
 /// # Errors
 ///
@@ -801,7 +802,7 @@ fn format_video(
         size,
         total_steps,
     } = session;
-    let mut job = job_of(wire::JobRecord {
+    let mut record = wire::JobRecord {
         model,
         seconds,
         num_frames,
@@ -809,7 +810,7 @@ fn format_video(
         size,
         total_steps,
         ..wire::JobRecord::default()
-    });
+    };
     let mut media = None;
     let mut failure = None;
     for timed in events {
@@ -831,17 +832,17 @@ fn format_video(
             Event::MediaProgress {
                 phase,
                 completed_steps,
+                elapsed,
             } => {
-                job.phase = Some(phase);
-                job.completed_steps = completed_steps;
-                job.status = hlse::handler::JobStatus::InProgress;
+                record.progress(phase, completed_steps, elapsed);
+                record.status = wire::JobStatus::InProgress as i32;
             }
             Event::Finished {
                 reason: FinishReason::Completed,
                 ..
             } => {
-                job.status = hlse::handler::JobStatus::Completed;
-                job.completed_steps = job.total_steps;
+                record.status = wire::JobStatus::Completed as i32;
+                record.completed_steps = record.total_steps;
             }
             Event::Rejected { kind, message } => {
                 let (status, code) = match kind {
@@ -877,7 +878,7 @@ fn format_video(
     let failed = failure.is_some() || media.is_none();
     let outputs = match (failure, media) {
         (Some(failure), _) => vec![Output::Failed(failure)],
-        (None, Some(media)) => vec![Output::Job(Box::new(job)), media],
+        (None, Some(media)) => vec![Output::Job(Box::new(job_of(record))), media],
         (None, None) => vec![Output::Failed(Failure {
             status: 500,
             code: "server_error".to_owned(),

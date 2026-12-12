@@ -14,7 +14,7 @@ use hlse::request::{AudioDecode, Capacity, Condition, Decode, Media, Role, Span,
 
 use super::wire;
 use super::{
-    ArtifactEvent, ArtifactMedia, CachePolicy, CacheResume, Event, FinishReason,
+    ArtifactEvent, ArtifactMedia, CachePolicy, CacheResume, Elapsed, Event, FinishReason,
     GenerationFeatures, GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput,
     ImageInput, Lend, MediaKind, MediaRequest, MigrationCause, MultimodalInputs, PositionLogprobs,
     RejectionKind, Request, RequestId, SamplingParams, StopReason, TokenLogprob, validate_extras,
@@ -616,9 +616,14 @@ impl Event {
             Self::MediaProgress {
                 phase,
                 completed_steps,
+                elapsed,
             } => Kind::MediaProgress(wire::MediaProgress {
                 phase: phase.clone(),
                 completed_steps: *completed_steps,
+                elapsed: elapsed.map(|elapsed| wire::Elapsed {
+                    queued_s: elapsed.queued_s,
+                    phase_s: elapsed.phase_s,
+                }),
             }),
             Self::Artifact(artifact) => {
                 let media_kind = match artifact.media_kind {
@@ -733,6 +738,10 @@ impl Event {
             Kind::MediaProgress(progress) => Self::MediaProgress {
                 phase: progress.phase,
                 completed_steps: progress.completed_steps,
+                elapsed: progress.elapsed.map(|elapsed| Elapsed {
+                    queued_s: elapsed.queued_s,
+                    phase_s: elapsed.phase_s,
+                }),
             },
             Kind::Artifact(artifact) => {
                 let media_kind = match known::<wire::MediaKind>(artifact.media_kind, "media kind")?

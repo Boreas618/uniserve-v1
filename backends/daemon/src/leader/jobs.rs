@@ -8,7 +8,10 @@
 //! events and updating its record. A record is created `queued`, turns `in_progress` at the
 //! request's first event, and ends `completed` with the media it generated or `failed` with
 //! why; a finished record and its media are kept for `server_config.video_jobs.retention`,
-//! then removed. Cancelling a job removes its record at once and ends its request.
+//! then removed. Cancelling a job removes its record at once and ends its request. A record's
+//! durations are the sums of what its request's progress reports state
+//! (`JobRecord::progress`): the engine that computes the request measures them, and the leader
+//! keeps no clock of a job.
 //!
 //! The records are bounded by `server_config.video_jobs` (`proto::config::VideoJobs`): at
 //! most `max_jobs` records at once, and at most `max_retained_bytes` of media held by
@@ -25,7 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use proto::config::VideoJobs;
 use proto::request::wire::{JobFailure, JobRecord, JobStatus};
@@ -62,8 +65,6 @@ pub(crate) struct SavedJob {
     /// A completed job's media, or the media a running job's request generated before it
     /// finished.
     pub(crate) media: Option<Media>,
-    /// When its request first reported, in nanoseconds since the Unix epoch.
-    pub(crate) started_ns: Option<u64>,
     /// Where a running job's stream stopped; `None` for a finished job.
     pub(crate) stream: Option<ResumeToken>,
 }
@@ -99,8 +100,6 @@ struct Entry {
     /// Cancelled when the record is removed before the job finished: its driver ends the
     /// request.
     cancel: CancellationToken,
-    /// When its request first reported, which its inference time counts from.
-    started: Option<SystemTime>,
     /// Stops the job's driver at an event boundary for an exec; `None` when no driver runs.
     pause: Option<Pause>,
 }
@@ -112,7 +111,6 @@ impl Entry {
             media: None,
             generated: None,
             cancel: CancellationToken::new(),
-            started: None,
             pause: None,
         }
     }
@@ -226,6 +224,7 @@ impl Jobs {
         record.phase = None;
         record.completed_steps = 0;
         record.inference_time_s = None;
+        record.stage_durations.clear();
         record.error = None;
 
         let entry = Entry::new(record.clone());
@@ -283,10 +282,6 @@ impl Jobs {
             .map(|entry| SavedJob {
                 record: entry.record.clone(),
                 media: entry.media.clone().or_else(|| entry.generated.clone()),
-                started_ns: entry.started.and_then(|started| {
-                    let since = started.duration_since(std::time::UNIX_EPOCH).ok()?;
-                    u64::try_from(since.as_nanos()).ok()
-                }),
                 stream: handed.get(&entry.record.id).cloned(),
             })
             .collect()
@@ -304,9 +299,6 @@ impl Jobs {
             );
             let id = job.record.id.clone();
             let mut entry = Entry::new(job.record);
-            entry.started = job
-                .started_ns
-                .map(|ns| std::time::UNIX_EPOCH + Duration::from_nanos(ns));
             if entry.record.status == JobStatus::Completed as i32 {
                 state.retained += job.media.as_ref().map_or(0, Media::len);
                 entry.media = job.media;
@@ -424,22 +416,17 @@ impl Jobs {
         }
     }
 
-    /// The job `id`'s request reported: it is `in_progress` from its first report on, in
-    /// `phase` with `completed_steps` of its steps done when the report states its progress.
-    fn progress(&self, id: &str, progress: Option<(String, u32)>) {
+    /// The job `id`'s request reported: it is `in_progress` from its first report on, and
+    /// `update` writes to its record what the report states of its progress.
+    fn reported(&self, id: &str, update: impl FnOnce(&mut JobRecord)) {
         let mut state = service::lock(&self.state);
         let Some(entry) = state.entry(id) else {
             return;
         };
-        entry.started.get_or_insert_with(SystemTime::now);
         if entry.record.status == JobStatus::Queued as i32 {
             entry.record.status = JobStatus::InProgress as i32;
         }
-        if let Some((phase, completed_steps)) = progress {
-            entry.record.phase = Some(phase);
-            // Steps only advance: a request that migrated reports its stored steps again.
-            entry.record.completed_steps = entry.record.completed_steps.max(completed_steps);
-        }
+        update(&mut entry.record);
     }
 
     /// The job `id` completed at `now` with `media`, which its record keeps for
@@ -496,10 +483,6 @@ fn finish(entry: &mut Entry, outcome: Result<Media, JobFailure>, limits: &VideoJ
     record.phase = None;
     record.completed_at = Some(now);
     record.expires_at = Some(now.saturating_add(limits.retention.as_secs()));
-    record.inference_time_s = entry
-        .started
-        .and_then(|started| started.elapsed().ok())
-        .map(|elapsed| elapsed.as_secs_f64());
 }
 
 /// The status a record states, as the job API names it.
@@ -520,9 +503,10 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// Drives the job `id` over its request's `events` until the request ends or the record is
-/// cancelled (`cancel`), and records what the events state: its progress (`MediaProgress`), the
-/// media it generated (`Artifact`, the last one of its request), and how it ended. `limits`
-/// reads the deployment's bounds as they stand when the job ends.
+/// cancelled (`cancel`), and records what the events state: its progress and the time its
+/// progress reports account for (`MediaProgress`), the media it generated (`Artifact`, the last
+/// one of its request), and how it ended. `limits` reads the deployment's bounds as they stand
+/// when the job ends.
 ///
 /// A request that finishes without media, ends otherwise than completed, is refused or loses
 /// its stream fails its job. A cancelled record ends the request (its stream is cancelled). An
@@ -590,9 +574,12 @@ pub(crate) async fn drive(
             Event::MediaProgress {
                 phase,
                 completed_steps,
-            } => jobs.progress(&id, Some((phase, completed_steps))),
+                elapsed,
+            } => jobs.reported(&id, |record| {
+                record.progress(phase, completed_steps, elapsed);
+            }),
             Event::Artifact(artifact) => {
-                jobs.progress(&id, None);
+                jobs.reported(&id, |_| ());
                 let media = Media {
                     content_type: artifact.content_type,
                     bytes: artifact.media,
@@ -645,7 +632,7 @@ pub(crate) async fn drive(
                 warn!(job = %id, %message, "a job's media could not be read");
             }
             // Its first report puts the job in progress.
-            _ => jobs.progress(&id, None),
+            _ => jobs.reported(&id, |_| ()),
         }
     };
 

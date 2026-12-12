@@ -31,13 +31,24 @@
 //! After each landed call the request's client hears its phase and the denoising steps landed
 //! (`Event::MediaProgress`), and after its last call the artifact its rank muxed
 //! (`Event::Artifact`) and its end (`Event::Finished` with `Completed`).
+//!
+//! The reports also state where the request's time went. The driver cuts a request's time on
+//! the engine at each of its landed calls and at each of its admissions: the interval that ends
+//! at a landed call belongs to the call's phase, and the interval that ends at an admission is
+//! time the request waited ([`MediaWork::land_call`]). The intervals tile the time from the
+//! request's arrival to its last landed call, so whoever sums the reports (a job's record,
+//! `proto::request::wire::JobRecord::progress`) states every stage's duration without a clock
+//! of its own. A cut costs the driver one read of its clock where it forms the landed call's
+//! report, and keeps one instant per request. A schedule's denoising steps overlap in flight,
+//! so the step after a landed one runs on the device while that report is formed.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
 use hlse::request::Media;
 use proto::request::{
-    ArtifactEvent, CachePolicy, Event, GenerationRequest, MediaKind, MediaRequest,
+    ArtifactEvent, CachePolicy, Elapsed, Event, GenerationRequest, MediaKind, MediaRequest,
     MultimodalInputs, RejectionKind, RequestId, SamplingParams,
 };
 use storage::runtime::GroupId;
@@ -149,7 +160,8 @@ impl Scheduler {
             window.get(),
             warm_up,
         );
-        entry.media = Some(Box::new(MediaWork::new(record, conditions, calls)));
+        let arrival = entry.timing.arrival;
+        entry.media = Some(Box::new(MediaWork::new(record, conditions, calls, arrival)));
         self.requests.insert(id, entry);
         self.requests.waiting.push_back(id);
     }
@@ -345,7 +357,8 @@ impl Scheduler {
     }
 
     /// What a landed call of request `id`, the media row at `row` of `batch`, tells its client:
-    /// its phase and the denoising steps landed, and after the request's last call the artifact
+    /// its phase, the denoising steps landed and the time the call accounts for
+    /// ([`MediaWork::land_call`]), and after the request's last call the artifact
     /// the call muxed, returning [`MediaCallOutcome::Completed`] so the serving machine ends the
     /// request cleanly without generating tokens. If the last call succeeds without producing a
     /// `media_output`, logs an error, records an `Event::Error` terminal, and returns
@@ -362,21 +375,21 @@ impl Scheduler {
         };
         let index = media_row.call as usize;
         let is_last = media_row.call.saturating_add(1) == media_row.calls;
+        let now = self.clock.now();
         // A call of a request whose terminal was sent (a drain or cancellation ended it while
         // consecutive denoising steps were in flight) tells its client nothing more.
-        let Some(work) = self
+        let Some(entry) = self
             .requests
             .get_mut(&id)
             .filter(|entry| !entry.delivery.ended)
-            .and_then(|entry| entry.media.as_deref_mut())
         else {
             return MediaCallOutcome::Continue;
         };
-        let (phase, completed_steps) = work.land_call(index);
-        let progress = Event::MediaProgress {
-            phase: phase.to_owned(),
-            completed_steps,
+        let admitted = entry.timing.admitted;
+        let Some(work) = entry.media.as_deref_mut() else {
+            return MediaCallOutcome::Continue;
         };
+        let progress = work.land_call(index, admitted, now);
         self.send_event(id, progress);
 
         if let Some(output) = &call.media_output {
@@ -452,6 +465,9 @@ pub(super) struct MediaWork {
     steps: Option<u32>,
     /// The denoising steps that landed.
     landed: u32,
+    /// The instant up to which the request's reports account for its time: its arrival, then
+    /// the landing of its last reported call.
+    reported: Instant,
     /// Whether the call the model named last may run while its predecessor is in flight: the
     /// model stated more than one consecutive call of its function.
     overlaps: bool,
@@ -459,11 +475,12 @@ pub(super) struct MediaWork {
 
 impl MediaWork {
     /// Constructs a media request's execution state from its record, condition containers, and
-    /// planned function sequence.
+    /// planned function sequence, for a request that arrived at `arrival`.
     pub(super) fn new(
         record: Arc<Media>,
         conditions: Vec<Arc<proto::MappedMedia>>,
         calls: Vec<u32>,
+        arrival: Instant,
     ) -> Self {
         let steps = steps_function(&calls, record.steps);
         Self {
@@ -472,6 +489,7 @@ impl MediaWork {
             calls,
             steps,
             landed: 0,
+            reported: arrival,
             overlaps: false,
         }
     }
@@ -534,13 +552,36 @@ impl MediaWork {
         self.overlaps = overlaps;
     }
 
-    /// Records that the call at `index` landed, returning `(phase, completed_steps)` for client
-    /// progress reporting.
-    pub(super) fn land_call(&mut self, index: usize) -> (&'static str, u32) {
+    /// Records that the call at `index` landed at `now` and returns its report
+    /// (`Event::MediaProgress`): the call's phase, the denoising steps landed, and the
+    /// request's time since its previous report (since its arrival, for its first).
+    ///
+    /// `admitted` is the request's last admission. When it came after the previous report, the
+    /// request waited until it and spent the rest of the interval in the call's phase;
+    /// otherwise the whole interval is the phase's. Consecutive calls that overlap in flight
+    /// land in order, so each one's interval starts where its predecessor landed.
+    pub(super) fn land_call(
+        &mut self,
+        index: usize,
+        admitted: Option<Instant>,
+        now: Instant,
+    ) -> Event {
         if self.steps.is_some() && self.calls.get(index).copied() == self.steps {
             self.landed = self.landed.saturating_add(1).min(self.record.steps);
         }
-        (self.phase(index), self.landed)
+
+        let since = self.reported;
+        let computing = admitted.map_or(since, |admitted| admitted.max(since));
+        self.reported = now;
+
+        Event::MediaProgress {
+            phase: self.phase(index).to_owned(),
+            completed_steps: self.landed,
+            elapsed: Some(Elapsed {
+                queued_s: computing.saturating_duration_since(since).as_secs_f64(),
+                phase_s: now.saturating_duration_since(computing).as_secs_f64(),
+            }),
+        }
     }
 
     /// The phase of a request whose call at `index` landed.
@@ -608,6 +649,7 @@ mod tests {
             calls: vec![0, 1, 4, 4, 5, 6],
             steps: Some(4),
             landed: 0,
+            reported: Instant::now(),
             overlaps: false,
         };
         let phases: Vec<&str> = (0..6).map(|index| work.phase(index)).collect();

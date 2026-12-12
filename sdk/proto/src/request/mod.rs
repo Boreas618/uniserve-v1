@@ -12,6 +12,7 @@ mod diffusion;
 mod dtype;
 mod event;
 mod generation;
+mod job;
 mod sampling;
 mod spec;
 mod values;
@@ -23,7 +24,7 @@ pub use convert::WireError;
 pub use diffusion::{MediaRequest, MediaRequestError};
 pub use dtype::ModelDtype;
 pub use event::{
-    ArtifactEvent, Event, FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs,
+    ArtifactEvent, Elapsed, Event, FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs,
     RejectionKind, StopReason,
 };
 pub use generation::{
