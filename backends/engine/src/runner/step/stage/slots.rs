@@ -1158,20 +1158,21 @@ mod tests {
 
     /// `bytes` bytes at `address` of the stream's device, once the stream passed what it was
     /// given before.
-    fn read(stream: &Stream, from: &Lease) -> Vec<u8> {
+    fn read(background: &platform::Background, stream: &Stream, from: &Lease) -> Vec<u8> {
         let mut host = vec![0_u8; from.bytes() as usize];
-        platform::copy_to_host(&mut host, from, stream).unwrap();
+        platform::copy_to_host(background, &mut host, from, stream).unwrap();
         host
     }
 
     /// The future tokens and their parents of `slots`, `(future, parents)` row by row, as the
     /// stream left them.
-    fn futures(slots: &Slots) -> (Vec<Vec<u32>>, Vec<Vec<i32>>) {
+    fn futures(background: &platform::Background, slots: &Slots) -> (Vec<Vec<u32>>, Vec<Vec<i32>>) {
         let device = slots.device.as_ref().unwrap();
         let width = slots.width as usize;
         let bytes = (slots.slots as usize + 1) * width * 4;
         let rows = |table: Table| -> Vec<Vec<u32>> {
             let held = read(
+                background,
                 &device.stream,
                 &device.table(table, 0, bytes as u64).unwrap(),
             );
@@ -1232,81 +1233,94 @@ mod tests {
     #[test]
     #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn a_wider_shape_takes_the_slots_next_tokens_at_the_switch_and_hands_them_back() {
-        let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
-        let (slots, vocabulary, rows) = (3, 40, 4);
-        let mut serving = Slots::new(
-            Some(stream.clone()),
-            slots,
-            vocabulary,
-            rows,
-            1,
-            (None, false),
-        )
-        .unwrap();
-
-        // Each slot's next token, as a step's commit leaves it.
-        serving.begin().unwrap();
-        serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
-        let wider = serving.with_future(4, false).unwrap();
-        assert_eq!(wider.future().dims()[1], 4);
-        let address = |slots: &Slots, table: Table| {
-            let device = slots.device.as_ref().unwrap();
-            device.table(table, 0, 4).unwrap().address()
-        };
-        assert_eq!(
-            address(&serving, Table::Counts),
-            address(&wider, Table::Counts)
-        );
-        assert_ne!(
-            address(&serving, Table::Future),
-            address(&wider, Table::Future)
-        );
-        assert_eq!(
-            futures(&wider),
-            (
-                vec![vec![0, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL]; 3]
-                    .into_iter()
-                    .chain([vec![0; 4]])
-                    .collect(),
-                vec![vec![-1, 0, 1, 2]; 3]
-                    .into_iter()
-                    .chain([vec![0; 4]])
-                    .collect(),
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
+            let (slots, vocabulary, rows) = (3, 40, 4);
+            let mut serving = Slots::new(
+                Some(stream.clone()),
+                slots,
+                vocabulary,
+                rows,
+                1,
+                (None, false),
             )
-        );
+            .unwrap();
+            // A step's staging turn is carved from the page-locked memory reserved for the steps.
+            platform::warm_pinned(background, DeviceId(0), serving.staging_bytes()).unwrap();
 
-        serving.carry(&wider).unwrap();
-        let (future, parents) = futures(&wider);
-        assert_eq!(
-            future,
-            [
-                vec![11, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
-                vec![12, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
-                vec![13, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
-                vec![0; 4],
-            ]
-        );
-        assert_eq!(parents[0], [-1, 0, 1, 2]);
-        assert_eq!(futures(&serving).0, [vec![11], vec![12], vec![13], vec![0]]);
+            // Each slot's next token, as a step's commit leaves it.
+            serving.begin().unwrap();
+            serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
+            let wider = serving.with_future(4, false).unwrap();
+            assert_eq!(wider.future().dims()[1], 4);
+            let address = |slots: &Slots, table: Table| {
+                let device = slots.device.as_ref().unwrap();
+                device.table(table, 0, 4).unwrap().address()
+            };
+            assert_eq!(
+                address(&serving, Table::Counts),
+                address(&wider, Table::Counts)
+            );
+            assert_ne!(
+                address(&serving, Table::Future),
+                address(&wider, Table::Future)
+            );
+            assert_eq!(
+                futures(background, &wider),
+                (
+                    vec![vec![0, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL]; 3]
+                        .into_iter()
+                        .chain([vec![0; 4]])
+                        .collect(),
+                    vec![vec![-1, 0, 1, 2]; 3]
+                        .into_iter()
+                        .chain([vec![0; 4]])
+                        .collect(),
+                )
+            );
 
-        // The wider shape serves: its steps advance the slots and propose drafts; a rollback
-        // hands the next tokens back alone.
-        let device = wider.device.as_ref().unwrap();
-        let advanced: [u32; 8] = [21, 5, 22, 6, 23, 7, 0, 0];
-        let staged: &[u8] = bytemuck::cast_slice(&advanced);
-        // Rows 0 and 1 hold a next token and one draft each in their first two columns.
-        for row in 0..2_u64 {
-            let to = device.table(Table::Future, row * 16, 8).unwrap();
-            let from = &staged[row as usize * 8..][..8];
-            drop(platform::copy_from_host(&to, from, &stream).unwrap());
-        }
-        wider.carry(&serving).unwrap();
-        stream.synchronize().unwrap();
-        assert_eq!(futures(&serving).0, [vec![21], vec![22], vec![13], vec![0]]);
-        assert_eq!(futures(&serving).1, [vec![-1], vec![-1], vec![-1], vec![0]]);
+            serving.carry(&wider).unwrap();
+            let (future, parents) = futures(background, &wider);
+            assert_eq!(
+                future,
+                [
+                    vec![11, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                    vec![12, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                    vec![13, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                    vec![0; 4],
+                ]
+            );
+            assert_eq!(parents[0], [-1, 0, 1, 2]);
+            assert_eq!(
+                futures(background, &serving).0,
+                [vec![11], vec![12], vec![13], vec![0]]
+            );
 
-        // Two values over one future hand nothing over, and a width no wider is refused.
-        serving.carry(&serving.with_rows(2).unwrap()).unwrap();
-        assert!(wider.with_future(4, false).is_err());
+            // The wider shape serves: its steps advance the slots and propose drafts; a rollback
+            // hands the next tokens back alone.
+            let device = wider.device.as_ref().unwrap();
+            let advanced: [u32; 8] = [21, 5, 22, 6, 23, 7, 0, 0];
+            let staged: &[u8] = bytemuck::cast_slice(&advanced);
+            // Rows 0 and 1 hold a next token and one draft each in their first two columns.
+            for row in 0..2_u64 {
+                let to = device.table(Table::Future, row * 16, 8).unwrap();
+                let from = &staged[row as usize * 8..][..8];
+                drop(platform::copy_from_host(&to, from, &stream).unwrap());
+            }
+            wider.carry(&serving).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(
+                futures(background, &serving).0,
+                [vec![21], vec![22], vec![13], vec![0]]
+            );
+            assert_eq!(
+                futures(background, &serving).1,
+                [vec![-1], vec![-1], vec![-1], vec![0]]
+            );
+
+            // Two values over one future hand nothing over, and a width no wider is refused.
+            serving.carry(&serving.with_rows(2).unwrap()).unwrap();
+            assert!(wider.with_future(4, false).is_err());
+        });
     }
 }

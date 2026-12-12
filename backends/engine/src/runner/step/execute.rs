@@ -783,6 +783,15 @@ impl Forward for ModelRunner {
 }
 
 impl Runner for ModelRunner {
+    /// What the runner's graphs carve for a step ([`Graphs::host_staging`]), the step's slot
+    /// state turn ([`stage::Slots::staging_bytes`]) and its readback turn, the largest outputs a
+    /// step reads back ([`Graphs::outputs_bytes`]).
+    fn host_staging(&self) -> u64 {
+        let graphs = &self.active.graphs;
+        let slots = u64::try_from(self.active.slots.staging_bytes()).unwrap_or(u64::MAX);
+        graphs.host_staging(0) + slots + graphs.outputs_bytes()
+    }
+
     fn serves(&self, shape: &BatchShape) -> bool {
         lock(&self.active.policy).serves(shape)
     }
