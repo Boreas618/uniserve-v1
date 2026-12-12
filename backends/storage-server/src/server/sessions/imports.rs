@@ -74,6 +74,33 @@ pub(super) struct RemoteFollowState {
 }
 
 impl RemoteFollowState {
+    /// The request positions one lent block of class `class` holds, as the lender's layout
+    /// states it ([`class_positions`]).
+    fn positions(&self, class: u8) -> u32 {
+        class_positions(self.source.values().flat_map(BTreeMap::values), class)
+    }
+
+    /// Caches the lent blocks the stream announced, `(class, position, pages)`, and gives the
+    /// pool's view of them: each block's class and position with the request positions one lent
+    /// block of its class holds ([`crate::buffer_pool::BufferPool::follow_remote_batch`]).
+    fn announced(&mut self, pages: Vec<(u8, u32, Vec<NamedPage>)>) -> Vec<(u8, u32, u32)> {
+        let mut positions: BTreeMap<u8, u32> = BTreeMap::new();
+        let mut blocks = Vec::with_capacity(pages.len());
+        for (class, position, named) in pages {
+            self.pages.insert((class, position), named);
+            let lent = match positions.get(&class) {
+                Some(&lent) => lent,
+                None => {
+                    let lent = self.positions(class);
+                    positions.insert(class, lent);
+                    lent
+                }
+            };
+            blocks.push((class, position, lent));
+        }
+        blocks
+    }
+
     pub(super) fn stop(self) {
         self.stop.stop();
     }
@@ -441,20 +468,40 @@ impl Sessions {
                 .ok_or_else(|| "the cross-host follow stream is no longer active".to_owned())?;
             let mut pages: Vec<ImportPage> = Vec::with_capacity(work.pages.len());
             for (class, position, destination, _) in &work.pages {
-                let source = state
+                let (class, position) = (*class, *position);
+                // The pool dispatches a block of the follower once the stream announced every
+                // lent block that holds one of its positions, so none of them is past the last
+                // block announced of the class.
+                let last = state
                     .pages
-                    .get(&(*class, *position))
-                    .cloned()
+                    .range((class, 0)..=(class, u32::MAX))
+                    .next_back()
+                    .map(|((_, last), _)| *last)
                     .ok_or_else(|| {
                         format!(
-                            "the follow stream at {} announced no page {position} of class {class}",
+                            "the follow stream at {} announced no page of class {class}",
                             state.endpoint
                         )
                     })?;
+                // Each side's blocks of the class hold the positions its own layout states.
+                let own = class_positions(
+                    self.ranks(
+                        &session.0,
+                        Some(session.1),
+                        &region_of(destination)?,
+                        &work.memory,
+                    )
+                    .into_values(),
+                    class,
+                );
+                let lender = state.positions(class);
+                let reads = covering_reads((class, position), (own, lender), last, |read| {
+                    state.pages.get(&(class, read)).cloned()
+                })?;
                 pages.push(ImportPage {
-                    class: *class,
-                    position: *position,
-                    reads: vec![(*position, source)],
+                    class,
+                    position,
+                    reads,
                     destination: destination.clone(),
                 });
             }
@@ -1141,11 +1188,7 @@ impl Sessions {
             }
         };
         state.source = sources_of(lent.ranks, &endpoint, here.as_deref());
-        let mut positions = Vec::with_capacity(lent.pages.len());
-        for (class, position, pages) in lent.pages {
-            state.pages.insert((class, position), pages);
-            positions.push((class, position));
-        }
+        let positions = state.announced(lent.pages);
         if !positions.is_empty() {
             self.thread
                 .send(move |pools| pools.follow_remote_batch(&deployment, task, positions));
@@ -1163,11 +1206,7 @@ impl Sessions {
         let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
             return;
         };
-        let mut positions = Vec::with_capacity(pages.len());
-        for (class, position, named) in pages {
-            state.pages.insert((class, position), named);
-            positions.push((class, position));
-        }
+        let positions = state.announced(pages);
         if !positions.is_empty() {
             self.thread
                 .send(move |pools| pools.follow_remote_batch(&deployment, task, positions));

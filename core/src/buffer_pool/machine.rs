@@ -131,11 +131,13 @@ pub enum Input {
         owner: OwnerId,
     },
     /// Notify a receiver-side remote follow `(queue, request)` that its remote lender committed
-    /// `positions` (`(class, pos)`).
+    /// the blocks `positions`: `(class, position, positions)`, each block's position in the
+    /// lender's table and the request positions one lent block of its class covers
+    /// ([`BufferPool::follow_remote_batch`]).
     FollowBatch {
         queue: QueueId,
         request: RequestId,
-        positions: Vec<(u8, u32)>,
+        positions: Vec<(u8, u32, u32)>,
     },
     /// Notify a receiver-side remote follow `(queue, request)` that its remote lender ended
     /// streaming (lent, detached, closed, or disconnected).

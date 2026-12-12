@@ -165,8 +165,11 @@ pub(crate) struct Follow {
     pub(crate) transport: TransportCode,
     /// Remaining `(class, at, count)` position ranges not yet dispatched.
     pub(crate) remaining: Vec<(u8, u32, u32)>,
-    /// Remote lender positions `(class, pos)` announced by `FollowBatch` and not yet dispatched.
-    pub(crate) remote_ready: Vec<(u8, u32)>,
+    /// The blocks a lender of another host announced by `FollowBatch` that an importing block
+    /// not yet dispatched may still read: `(class, position, positions)`, where `position` is
+    /// the block's position in the lender's table and `positions` the request positions one
+    /// lent block of the class covers ([`crate::storage::Class::positions`]).
+    pub(crate) remote_ready: Vec<(u8, u32, u32)>,
     /// Whether a Transfer Server copy batch is currently in flight under `(queue, request)`.
     pub(crate) in_flight: bool,
     /// Whether the lender has stopped committing (`Lend` / `Detach` / `Close` / `FollowEnded`).
@@ -5426,7 +5429,7 @@ impl BufferPool {
     /// lender of another host (`announced`, `remote`). No table holds a block past `u32::MAX`.
     fn lent_ready(
         reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
-        (announced, remote): (&[(u8, u32)], bool),
+        (announced, remote): (&[(u8, u32, u32)], bool),
         class: u8,
         (first, last): (u64, u64),
     ) -> (ready: bool)
@@ -5443,7 +5446,7 @@ impl BufferPool {
                 return false;
             }
             let found = if remote {
-                contains_pos(announced, class, q as u32)
+                contains_lent(announced, class, q as u32)
             } else {
                 reads_index.contains_key(&Self::lent_block_key(class, q as u32))
             };
@@ -5458,17 +5461,66 @@ impl BufferPool {
         true
     }
 
+    /// The blocks of a remote lender's `ready` blocks that follow `fl` of session `client` may
+    /// still read once the runs `wanted` are dispatched. A lent block stays while an importing
+    /// block that holds one of its request positions, `covering(position, other, own)`, lies in
+    /// no dispatched run: that block's copy reads it later. With equal block sizes a lent block
+    /// stays unless the importing block at its own position was dispatched.
+    fn unread_remote(
+        &self,
+        client: ClientId,
+        ready: &[(u8, u32, u32)],
+        wanted: &[(u8, u32, u32, u8, u32)],
+    ) -> Vec<(u8, u32, u32)>
+        requires
+            self.inv(),
+    {
+        let mut kept: Vec<(u8, u32, u32)> = Vec::new();
+        let mut i: usize = 0;
+        while i < ready.len()
+            invariant
+                self.inv(),
+                0 <= i <= ready@.len(),
+            decreases ready@.len() - i,
+        {
+            let (class, position, other) = ready[i];
+            let own = self.block_positions(client, class);
+            let (first, last) = crate::storage::covering(position, other, own);
+            // No importing table holds a block past `u32::MAX`, so none reads from there.
+            let mut read = false;
+            let mut p = first;
+            while p <= last && p <= u32::MAX as u64
+                decreases last - p,
+            {
+                if !wanted_contains(wanted, class, p as u32) {
+                    read = true;
+                    break;
+                }
+                if p == last {
+                    break;
+                }
+                p = p + 1;
+            }
+            if read {
+                kept.push(ready[i]);
+            }
+            i = i + 1;
+        }
+        kept
+    }
+
     /// The importing owner's blocks the next batch of follow `fl` copies, as runs `(class, at,
-    /// count, region, size)` in the order of the lender's `ready` blocks `(class, position)`.
+    /// count, region, size)` in the order of the lender's `ready` blocks `(class, position,
+    /// other)`, where `other` is the request positions one lent block of the class covers.
     ///
     /// A ready lent block at `position` holds request positions of the importing blocks
     /// `covering(position, other, own)`, where one block of the class covers `own` request
-    /// positions at the importing owner and `other` at the lender ([`Self::follow_sizes`]). Such
-    /// an importing block is copied once it lies in a remaining range, the owner holds no entry
-    /// for it, no copy in flight writes for it (`writing`), and every lent block its copy reads,
-    /// `covering(at, own, other)`, is ready ([`Self::lent_ready`]). With equal block sizes both
-    /// ranges are the block's own position, so the lent block at a position fills the importing
-    /// block at the same position.
+    /// positions at the importing owner ([`Self::block_positions`]). Such an importing block is
+    /// copied once it lies in a remaining range, the owner holds no entry for it, no copy in
+    /// flight writes for it (`writing`), and every lent block its copy reads, `covering(at, own,
+    /// other)`, is ready ([`Self::lent_ready`]). With equal block sizes both ranges are the
+    /// block's own position, so the lent block at a position fills the importing block at the
+    /// same position.
     ///
     /// Each ready block is visited once and meets `other / own + 1` importing blocks at most, so
     /// an open-ended follow (`count = u32::MAX - at`) stays O(|ready| * |remaining|) per step.
@@ -5477,7 +5529,7 @@ impl BufferPool {
         (client, group): (ClientId, GroupId),
         fl: &Follow,
         reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
-        ready: &[(u8, u32)],
+        ready: &[(u8, u32, u32)],
         writing: &[(u8, u32)],
     ) -> (wanted: Vec<(u8, u32, u32, u8, u32)>)
         requires
@@ -5497,15 +5549,8 @@ impl BufferPool {
                 wanted@.len() > 0 ==> self.workload.groups.dom_spec().contains((client, group)),
             decreases ready@.len() - pi,
         {
-            let (class, position) = ready[pi];
+            let (class, position, other) = ready[pi];
             let own = self.block_positions(client, class);
-            // A lender of another host states no block size to this pool: its blocks pair with
-            // the importing owner's by their position alone.
-            let other = if remote {
-                own
-            } else {
-                self.block_positions(fl.lender.session, class)
-            };
             let (first, last) = crate::storage::covering(position, other, own);
             let mut p = first;
             while p <= last && p <= u32::MAX as u64
@@ -5631,7 +5676,9 @@ impl BufferPool {
 
         let mut reads_index: crate::collections::DenseMap<u64, (BlockId, bool)> =
             crate::collections::DenseMap::new();
-        let mut ready_positions: Vec<(u8, u32)> = Vec::new();
+        // The lender's ready blocks, each with the request positions one block of its class
+        // covers at the lender ([`Self::follow_batch`]).
+        let mut ready_positions: Vec<(u8, u32, u32)> = Vec::new();
         proof {
             reveal(reads_index_live);
         }
@@ -5658,11 +5705,12 @@ impl BufferPool {
             let mut ci: usize = 0;
             while ci < committed.len()
                 invariant
+                    self.inv(),
                     0 <= ci <= committed@.len(),
                 decreases committed@.len() - ci,
             {
                 let (c, p, _, _) = committed[ci];
-                ready_positions.push((c, p));
+                ready_positions.push((c, p, self.block_positions(fl.lender.session, c)));
                 ci = ci + 1;
             }
         } else {
@@ -5761,7 +5809,11 @@ impl BufferPool {
             BatchLaunch::Reused(blocks, runs) => {
                 fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
                 if is_remote {
-                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                    fl.remote_ready = self.unread_remote(
+                        client,
+                        fl.remote_ready.as_slice(),
+                        batch_wanted.as_slice(),
+                    );
                 }
                 let done = fl.remaining.len() == 0 || fl.closing;
                 if done {
@@ -5779,7 +5831,11 @@ impl BufferPool {
             BatchLaunch::Started => {
                 fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
                 if is_remote {
-                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                    fl.remote_ready = self.unread_remote(
+                        client,
+                        fl.remote_ready.as_slice(),
+                        batch_wanted.as_slice(),
+                    );
                 }
                 fl.in_flight = true;
                 self.follows_insert(task, fl);
@@ -6888,9 +6944,15 @@ impl BufferPool {
         }
     }
 
-    /// Feeds newly committed remote lender positions into receiver-side follow `task` and
-    /// immediately advances it if idle.
-    pub fn follow_remote_batch(&mut self, task: (QueueId, RequestId), positions: Vec<(u8, u32)>)
+    /// Feeds the blocks a remote lender newly committed into receiver-side follow `task` and
+    /// immediately advances it if idle: `(class, position, positions)`, each block's position in
+    /// the lender's table and the request positions one lent block of its class covers, as the
+    /// lender's layout states them. A block announced twice is kept once.
+    pub fn follow_remote_batch(
+        &mut self,
+        task: (QueueId, RequestId),
+        positions: Vec<(u8, u32, u32)>,
+    )
         requires
             old(self).inv(),
         ensures
@@ -6910,9 +6972,9 @@ impl BufferPool {
                 0 <= i <= positions@.len(),
             decreases positions@.len() - i,
         {
-            let (class, pos) = positions[i];
-            if !contains_pos(fl.remote_ready.as_slice(), class, pos) {
-                fl.remote_ready.push((class, pos));
+            let (class, pos, _) = positions[i];
+            if !contains_lent(fl.remote_ready.as_slice(), class, pos) {
+                fl.remote_ready.push(positions[i]);
             }
             i = i + 1;
         }
@@ -7262,39 +7324,20 @@ fn subtract_wanted(
     ranges
 }
 
-/// Removes positions covered by `wanted` from `ready`.
-fn filter_remote_ready(
-    ready: &[(u8, u32)],
-    wanted: &[(u8, u32, u32, u8, u32)],
-) -> Vec<(u8, u32)> {
-    let mut out: Vec<(u8, u32)> = Vec::new();
+/// Whether `list` holds the lent block at `(class, pos)`, whatever block size it states.
+fn contains_lent(list: &[(u8, u32, u32)], class: u8, pos: u32) -> bool {
     let mut i: usize = 0;
-    while i < ready.len()
+    while i < list.len()
         invariant
-            0 <= i <= ready@.len(),
-        decreases ready@.len() - i,
+            0 <= i <= list@.len(),
+        decreases list@.len() - i,
     {
-        let (c, p) = ready[i];
-        let mut covered = false;
-        let mut j: usize = 0;
-        while j < wanted.len()
-            invariant
-                0 <= j <= wanted@.len(),
-            decreases wanted@.len() - j,
-        {
-            let (wc, wat, wcnt, _, _) = wanted[j];
-            if wc == c && (p as u64) >= (wat as u64) && (p as u64) < (wat as u64) + (wcnt as u64) {
-                covered = true;
-                break;
-            }
-            j = j + 1;
-        }
-        if !covered {
-            out.push((c, p));
+        if list[i].0 == class && list[i].1 == pos {
+            return true;
         }
         i = i + 1;
     }
-    out
+    false
 }
 
 } // verus!

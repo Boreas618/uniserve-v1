@@ -2730,13 +2730,13 @@ impl Deployment {
         lent
     }
 
-    /// Feeds newly committed remote lender positions into a cross-host streaming follow
-    /// ([`BufferPool::follow_remote_batch`]).
+    /// Feeds the blocks a remote lender newly committed into a cross-host streaming follow
+    /// ([`BufferPool::follow_remote_batch`]): `(class, position, positions)`.
     pub(super) fn follow_remote_batch(
         &mut self,
         deployment: &str,
         task: (QueueId, RequestId),
-        positions: Vec<(u8, u32)>,
+        positions: Vec<(u8, u32, u32)>,
     ) {
         self.pool.follow_remote_batch(task, positions.clone());
         self.watch
