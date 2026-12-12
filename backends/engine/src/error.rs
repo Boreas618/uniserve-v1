@@ -95,15 +95,17 @@ pub enum Error {
         /// The failure taken while it ran.
         error: Box<Error>,
     },
-    /// The failure of a batch that copies had started with, and what the worker returns for
-    /// them: their result is unknown, so each is reported failed. It reports and classifies as
-    /// the batch's failure.
+    /// The failure of a batch that copies had started with or that carried page moves, and what
+    /// the worker returns for them: the start of each copy, which runs on and is reported by its
+    /// own `Finish` (`crate::worker`, "Copies"), and the `Moved` of each move. It reports and
+    /// classifies as the batch's failure.
     #[error("{error}")]
     Copies {
         /// The batch's failure.
         error: Box<Error>,
-        /// A `Finish { ok: false }` per copy that started with the batch, stamped with the
-        /// batch's group and number, returned once the device has passed what the batch issued.
+        /// The start of each copy that started with the batch (its `Finish`, neither applied nor
+        /// stamped), and the `Moved` of each move it carried, stamped with the batch's group and
+        /// number, returned once the device has passed what the batch issued.
         finished: Vec<storage::runtime::Request>,
     },
     /// A failure every party of one operation observes: the result of a read,
@@ -153,10 +155,9 @@ impl Error {
         }
     }
 
-    /// The `Finish { ok: false }` of each copy that started with a failed batch, which the
-    /// batch's failure carries ([`Error::Copies`]), also inside the statement of the work in
-    /// flight or a failure a submission shares: what the scheduler submits for those copies.
-    /// Empty for any other failure.
+    /// The starts of the copies that started with a failed batch and the `Moved` of its moves,
+    /// which the batch's failure carries ([`Error::Copies`]), also inside the statement of the
+    /// work in flight or a failure a submission shares. Empty for any other failure.
     pub fn finished(&self) -> &[storage::runtime::Request] {
         match self {
             Self::Copies { finished, .. } => finished,

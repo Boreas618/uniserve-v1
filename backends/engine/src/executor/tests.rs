@@ -113,7 +113,6 @@ impl Runner for Stub {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         _: &PageTable,
-        _: &mut Option<platform::Event<platform::Pending>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
         if let Some((held_id, wakers)) = &self.hold
@@ -500,7 +499,7 @@ fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
 }
 
 #[test]
-fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
+fn a_copy_s_finish_arrives_apart_from_the_outputs_stamped_with_the_batch_that_started_it() {
     let (groups, messages) = served(2);
 
     // A store of a device block to the host, which every rank runs.
@@ -530,24 +529,34 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
     groups.submit(decode(1, 1));
     groups.submit(decode(2, 1));
 
+    // The batches' outputs arrive in their order; the copy's `Finish` arrives once the copy
+    // ended on both ranks, in no fixed place among them.
     let sent = sent(groups, &messages);
-    let [
-        Message::Submit(finished),
-        Message::Output(first, Ok(_)),
-        Message::Output(second, Ok(_)),
-    ] = sent.as_slice()
-    else {
-        panic!("the copy's `Finish`, the first batch's output, the second's output: {sent:?}");
-    };
-    assert_eq!((first.id, second.id), (BatchId(1), BatchId(2)));
+    let outputs: Vec<BatchId> = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Output(batch, Ok(_)) => Some(batch.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs, [BatchId(1), BatchId(2)], "{sent:?}");
+    let submitted: Vec<&Vec<Request>> = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Submit(requests) => Some(requests),
+            _ => None,
+        })
+        .collect();
 
-    // The copy ran with batch 1 on both ranks, and batch 1 is the group's stamp of its `Finish`.
+    // The copy started with batch 1 on both ranks, and batch 1 is the group's stamp of its
+    // `Finish`.
     let finish = Request::Finish {
         copy: runtime::RequestId(10),
         ok: true,
         after: vec![(GROUP, 1)],
     };
-    assert_eq!(finished, &[finish]);
+    assert_eq!(submitted, [&vec![finish]], "{sent:?}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
 }
 
 #[test]

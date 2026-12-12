@@ -764,7 +764,6 @@ mod idle_serving {
             &mut self,
             _: &Arc<crate::batch::ScheduleOutput>,
             _: &PageTable,
-            _: &mut Option<platform::Event<platform::Pending>>,
             _: crate::error::Waker,
         ) -> crate::worker::Result<bool> {
             Ok(false)

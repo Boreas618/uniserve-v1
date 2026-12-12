@@ -9,12 +9,14 @@
 //! and it returns what they produce to the scheduler as [`Message`]s on its one channel:
 //!
 //! - a batch's output arrives exactly once, as `Message::Output`: the runner's output, or the
-//!   error of a batch the workers refused or failed;
-//! - the `Finish` of each copy that ran with a batch arrives just before the batch's output, as
-//!   one `Message::Submit`, each `Finish` stamped by the group with that batch. A batch that
-//!   failed after copies had started with it carries a `Finish { ok: false }` for each
-//!   (`worker::Error::finished`), sent the same way, so the scheduler learns that those copies
-//!   ended instead of giving them up at its bound;
+//!   error of a batch the workers refused or failed. The `Moved` of each page move the batch
+//!   carried arrives just before it, as one `Message::Submit`;
+//! - the `Finish` of each copy that started with a batch arrives once the copy ended on every
+//!   rank, as one `Message::Submit` per batch, each `Finish` stamped by the group with that batch,
+//!   whatever batches ended meanwhile. The batch returns the copies' starts (`crate::worker`,
+//!   "Copies"), also when it failed (`worker::Error::finished`); the batch's waiter hands them back
+//!   to the group as a stamp, which each rank applies once its copies ended, and the group's copy
+//!   waiter sends what that stamp returns;
 //! - the requests of a stamp arrive as one `Message::Submit` once every rank of the group has
 //!   applied them to its device block tables, each with the group's stamp, without waiting for
 //!   the outputs of the group's batches passed before them (below);
@@ -25,13 +27,17 @@
 //! ## Threads and state
 //!
 //! The scheduler's thread calls `submit`, `map` and `stamp`, which hand the job to the node's
-//! route and never wait for it. Each worker group of the scheduler has two waiter threads, each
+//! route and never wait for it. Each worker group of the scheduler has three waiter threads, each
 //! of which takes its submissions in the order they were passed and blocks on each in turn until
 //! it completes:
 //!
 //! - the job waiter takes the group's batches and maps. The workers complete these in that
 //!   order, so it never waits behind a job that ended after a later one, and the batches'
 //!   outputs and their copies' `Finish`es arrive in the order the batches were passed;
+//! - the copy waiter takes the stamps that end copies, in the order they were passed: those the
+//!   job waiter makes of the copies' starts, and the scheduler's stamps that give a copy up. A
+//!   rank completes one once the copies it names ended on its device, so a long copy holds back
+//!   neither the batches' outputs nor the scheduler's other stamps;
 //! - the stamp waiter takes the group's stamps, which the workers complete in their order too.
 //!   A worker applies a stamp as soon as it takes it, while a batch it launched before still
 //!   computes (`Runner::start`), and stamps it with that batch's number: the buffer pool applies
@@ -46,7 +52,8 @@
 //!
 //! [`WorkerExecutor`] owns the waiters: dropping it closes their channels and joins them once the
 //! submissions they hold have completed. The node's route is shared with the control thread and
-//! the node's other schedulers, whose groups are other groups.
+//! the node's other schedulers, whose groups are other groups; the job waiters hand the route the
+//! stamps of the copies' starts.
 
 pub(crate) mod messages;
 pub mod peers;
@@ -78,31 +85,44 @@ pub(crate) struct WorkerExecutor {
     threads: Vec<JoinHandle<()>>,
 }
 
-/// The channels of one worker group's waiters (module documentation): its batches and maps, and
-/// its stamps.
+/// The channels of one worker group's waiters (module documentation): its batches and maps, its
+/// stamps, and the stamps that end copies, which its job waiter sends to as well ([`Copies`]).
 struct Waiters {
     jobs: Sender<Wait>,
     stamps: Sender<Wait>,
+    copies: Sender<Wait>,
+}
+
+/// What a group's job waiter hands the starts of the copies a batch returned to: the route, which
+/// gives the group their stamp, and the group's copy waiter, which waits for it (module
+/// documentation).
+struct Copies {
+    route: Arc<Route>,
+    waiter: Sender<Wait>,
 }
 
 /// One submission a group's waiter waits for, in the order the job was passed to the group's
 /// ranks, with what the scheduler is sent once it completes. A job the route refused carries the
 /// refusal in place of its submission.
 enum Wait {
-    /// A batch: the `Finish` of each copy that ran with it goes to the scheduler as
-    /// `Message::Submit`, then its output as `Message::Output`. Shared via `Arc` with local
-    /// workers so the batch is never deep-cloned across the dispatch/completion cycle.
+    /// A batch: the `Moved` of each move it carried goes to the scheduler as `Message::Submit`,
+    /// the starts of its copies to the group as a stamp, then its output as `Message::Output`.
+    /// Shared via `Arc` with local workers so the batch is never deep-cloned across the
+    /// dispatch/completion cycle.
     Batch(Arc<ScheduleOutput>, crate::worker::Result<Submission>),
     /// The map of completions, the first of which responds to the request numbered here, and
     /// how many there are: nothing is sent.
     Map(runtime::RequestId, usize, crate::worker::Result<Submission>),
     /// A stamp: its requests go to the scheduler as `Message::Submit`.
     Stamp(crate::worker::Result<Submission>),
+    /// A stamp that ends copies (it carries a `Finish`), which completes once the copies ended
+    /// on every rank: its requests go to the scheduler as `Message::Submit`, from the copy waiter.
+    Ends(crate::worker::Result<Submission>),
 }
 
 impl WorkerExecutor {
     /// The executor of a scheduler whose worker groups are `groups`, over `route`, the node's,
-    /// with two waiter threads per group (module documentation), which send what the group's
+    /// with three waiter threads per group (module documentation), which send what the group's
     /// ranks return to the scheduler's channel `inbox`.
     ///
     /// A job of a group that is not one of `groups` is refused without reaching the route: it
@@ -132,30 +152,44 @@ impl WorkerExecutor {
         let mut built = Self {
             route,
             waiters: Vec::with_capacity(groups.len()),
-            threads: Vec::with_capacity(groups.len() * 2),
+            threads: Vec::with_capacity(groups.len() * 3),
         };
         for &group in groups {
-            let jobs = built.waiter(group, format!("group-{}", group.0), &inbox)?;
-            let stamps = built.waiter(group, format!("group-{}-stamps", group.0), &inbox)?;
-            built.waiters.push((group, Waiters { jobs, stamps }));
+            let copies = built.waiter(group, format!("group-{}-copies", group.0), &inbox, None)?;
+            let ends = Copies {
+                route: Arc::clone(&built.route),
+                waiter: copies.clone(),
+            };
+            let jobs = built.waiter(group, format!("group-{}", group.0), &inbox, Some(ends))?;
+            let stamps = built.waiter(group, format!("group-{}-stamps", group.0), &inbox, None)?;
+            built.waiters.push((
+                group,
+                Waiters {
+                    jobs,
+                    stamps,
+                    copies,
+                },
+            ));
         }
         Ok(built)
     }
 
     /// Starts a waiter of `group` on a thread named `name`, kept for `Drop` to join, and returns
-    /// its channel.
+    /// its channel. The job waiter is given `copies`, where the starts of the copies a batch
+    /// returned go.
     fn waiter(
         &mut self,
         group: GroupId,
         name: String,
         inbox: &Sender<Message>,
+        copies: Option<Copies>,
     ) -> Result<Sender<Wait>, Error> {
         let (waits, waiting) = crossbeam_channel::unbounded();
         let inbox = inbox.clone();
 
         let thread = std::thread::Builder::new()
             .name(name)
-            .spawn(move || wait(group, &waiting, &inbox))
+            .spawn(move || wait(group, &waiting, &inbox, copies.as_ref()))
             .map_err(|error| {
                 Error::Executor(format!(
                     "a waiter of worker group {} did not start: {error}",
@@ -199,6 +233,7 @@ impl WorkerExecutor {
         if let Some((_, waiters)) = waiter
             && match wait {
                 Wait::Stamp(_) => &waiters.stamps,
+                Wait::Ends(_) => &waiters.copies,
                 Wait::Batch(..) | Wait::Map(..) => &waiters.jobs,
             }
             .send(wait)
@@ -233,14 +268,25 @@ impl Executor for WorkerExecutor {
             return;
         }
 
+        // A stamp that gives a copy up waits, on a rank that started the copy, for the copy's
+        // end: the copy waiter takes it, so it holds back none of the group's other stamps.
+        let ends = requests
+            .iter()
+            .any(|request| matches!(request, runtime::Request::Finish { .. }));
         let submission = self.hand(group, |route| route.stamp(group, requests));
-        self.send(group, Wait::Stamp(submission));
+        let wait = if ends {
+            Wait::Ends(submission)
+        } else {
+            Wait::Stamp(submission)
+        };
+        self.send(group, wait);
     }
 }
 
 impl Drop for WorkerExecutor {
     fn drop(&mut self) {
-        // A waiter ends once its channel is closed and the submissions in it have completed.
+        // A waiter ends once its channel is closed and the submissions in it have completed. A
+        // copy waiter's channel closes once its job waiter, which holds it, ended.
         self.waiters.clear();
 
         for thread in self.threads.drain(..) {
@@ -254,20 +300,46 @@ impl Drop for WorkerExecutor {
 /// A waiter of worker group `group`: waits for each submission of its channel in the order they
 /// were passed and sends the scheduler what each returns ([`Wait`]), until its channel is closed
 /// and empty. A map or a stamp that failed is sent as `Message::Failed`, and the
-/// scheduler stops on it.
-fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
+/// scheduler stops on it. The job waiter hands the starts of the copies a batch returned to
+/// `copies` (module documentation).
+fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, copies: Option<&Copies>) {
     // A scheduler that stopped reads nothing more: what it is sent then is dropped.
     for wait in waits {
         match wait {
             Wait::Batch(batch, submission) => {
-                // A failed batch's `Finish`es are those of the copies that had started with it.
-                let (output, finished) = match returned(submission) {
-                    Ok((output, finished)) => (Ok(output), finished),
-                    Err((failure, finished)) => (Err(failure), finished),
+                // A failed batch returns the starts of the copies that had started with it too.
+                let (output, returned) = match returned(submission) {
+                    Ok((output, returned)) => (Ok(output), returned),
+                    Err((failure, returned)) => (Err(failure), returned),
                 };
 
-                if !finished.is_empty() {
-                    let _ = inbox.send(Message::Submit(finished));
+                // A batch returns each copy's start as the copy's `Finish` (`crate::worker`,
+                // "Copies"), and each move it carried as its stamped `Moved`, which ended with
+                // the batch.
+                let (started, moved): (Vec<_>, Vec<_>) = returned
+                    .into_iter()
+                    .partition(|request| matches!(request, runtime::Request::Finish { .. }));
+                if !moved.is_empty() {
+                    let _ = inbox.send(Message::Submit(moved));
+                }
+                if !started.is_empty() {
+                    match copies {
+                        // The group applies the copies' `Finish`es once they ended on every rank.
+                        Some(copies) => {
+                            let ended = copies.route.stamp(group, started);
+                            if copies.waiter.send(Wait::Ends(ended)).is_err() {
+                                tracing::error!(
+                                    group = group.0,
+                                    "a worker group's copy waiter has ended"
+                                );
+                            }
+                        }
+                        None => tracing::error!(
+                            group = group.0,
+                            copies = started.len(),
+                            "a batch's copies reached a waiter that reports no copy"
+                        ),
+                    }
                 }
                 let batch = Arc::try_unwrap(batch).unwrap_or_else(|shared| (*shared).clone());
                 let _ = inbox.send(Message::Output(batch, output.map_err(Error::Batch)));
@@ -285,7 +357,7 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
                 }
             }
 
-            Wait::Stamp(submission) => match returned(submission) {
+            Wait::Stamp(submission) | Wait::Ends(submission) => match returned(submission) {
                 Ok((_, stamped)) => {
                     let _ = inbox.send(Message::Submit(stamped));
                 }
@@ -304,8 +376,8 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
 
 /// What a submission returned once it completed: a batch's output and the requests the group's
 /// workers hand back for the submission queue; or a structured [`BatchFailure`] preserving error
-/// class, originating rank/source, and fatality, with the `Finish { ok: false }` of each copy that
-/// had started with a failed batch (`worker::Error::finished`; none for any other failure).
+/// class, originating rank/source, and fatality, with the start of each copy that had started
+/// with a failed batch (`worker::Error::finished`; none for any other failure).
 fn returned(
     submission: crate::worker::Result<Submission>,
 ) -> Result<(BatchOutput, Vec<runtime::Request>), (BatchFailure, Vec<runtime::Request>)> {

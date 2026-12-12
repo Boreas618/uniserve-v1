@@ -1166,7 +1166,6 @@ impl Runner for Reader {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         tables: &PageTable,
-        _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Resume,
     ) -> Result<bool> {
         if self.turns == Turns::One {
@@ -1552,22 +1551,30 @@ impl<'a> Replay<'a> {
             }
             Hand::Stamp(request) => {
                 // Every rank applies the request after the batches passed before it and before
-                // those passed after it.
+                // those passed after it, and stamps it with the last of them; a `Finish` of a
+                // copy a batch started with the batch it started with, once it ended.
                 self.expected.stamp(&request);
-                let returns = vec![stamped(&request, vec![(GROUP, self.views.len() as u64)])];
+                let stamp = match &request {
+                    Request::Finish { copy, .. } => self.started.get(&copy.0).copied(),
+                    _ => None,
+                };
+                let stamp = stamp.unwrap_or(self.views.len() as u64);
+                let returns = vec![stamped(&request, vec![(GROUP, stamp)])];
                 let submitted = self.group.route.stamp(GROUP, vec![request]);
                 self.push(index, submitted, returns);
             }
             Hand::Batch => {
                 let number = self.views.len() as u64 + 1;
                 let view = self.expected.batch();
+                // The batch returns the start of each copy that started with it: the copy's
+                // `Finish`, neither applied nor stamped.
                 let returns = view
                     .copies
                     .iter()
                     .map(|(copy, _)| Request::Finish {
                         copy: RequestId(*copy),
                         ok: true,
-                        after: vec![(GROUP, number)],
+                        after: Vec::new(),
                     })
                     .collect();
                 for (copy, _) in &view.copies {
@@ -1584,10 +1591,12 @@ impl<'a> Replay<'a> {
                 copy,
                 response,
             } => {
-                // The scheduler hands the response with the `Finish` it submitted: the one the
-                // batch that ran the copy returned, which every rank has ended.
-                let job = self.batches[&self.started[&copy]];
-                let finish = self.jobs[job]
+                // The scheduler hands the response with the `Finish` it submitted: the start the
+                // batch that ran the copy returned, which every rank has ended, stamped with that
+                // batch once the copy ended (a reader's copies end as they are issued).
+                let number = self.started[&copy];
+                let job = self.batches[&number];
+                let mut finish = self.jobs[job]
                     .returned
                     .iter()
                     .flatten()
@@ -1597,10 +1606,12 @@ impl<'a> Replay<'a> {
                     .cloned()
                     .ok_or_else(|| {
                         format!(
-                            "obligation 2: the batch that ran copy {copy} returned no `Finish` for \
-                             it"
+                            "obligation 2: the batch that ran copy {copy} returned no start for it"
                         )
                     })?;
+                if let Request::Finish { after, .. } = &mut finish {
+                    *after = vec![(GROUP, number)];
+                }
 
                 self.expected
                     .map(slot, RESPONSES + copy, &finish, &response);

@@ -1021,9 +1021,9 @@ pub(crate) enum MainProcessResponse {
     Error {
         /// Structured failure details.
         error: MainProcessResponseError,
-        /// The `Finish { ok: false }` of each copy a failed batch had started, stamped with the
-        /// batch, as records (`storage::runtime::Request::encode`) whose numbers are not read;
-        /// empty for any other failure.
+        /// The start of each copy a failed batch had started (`crate::worker`, "Copies") and the
+        /// `Moved` of each move it carried, as records (`storage::runtime::Request::encode`) whose
+        /// numbers are not read; empty for any other failure.
         requests: Vec<Vec<u8>>,
         /// The last numbered job of the failed job's group every rank of the responding
         /// process has ended, with every earlier one ended; zero for a job of no group.
@@ -1064,8 +1064,8 @@ impl MainProcessResponse {
     }
 
     /// Constructs the response to a request that failed for `message`, returning `finished`, the
-    /// `Finish { ok: false }` of each copy a failed batch had started, from a process whose ranks
-    /// of the job's group have ended every numbered job up to `ended`.
+    /// start of each copy a failed batch had started and the `Moved` of each move it carried, from
+    /// a process whose ranks of the job's group have ended every numbered job up to `ended`.
     pub(crate) fn failed(message: String, finished: &[Request], ended: u64) -> Self {
         Self::failed_error(
             MainProcessResponseError::non_fatal(message),
