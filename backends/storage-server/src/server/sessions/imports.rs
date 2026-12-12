@@ -100,12 +100,12 @@ struct ImportPage {
     destination: Vec<NamedPage>,
 }
 
-/// Owned per-region input extracted on the main loop for copy-manifest planning on the import
-/// planner's thread ([`Planner`]).
+/// Owned input of the copies into one importing region, extracted on the main loop for
+/// copy-manifest planning on the import planner's thread ([`Planner`]): the lender's ranks of
+/// every region the pages' lent blocks lie in, and the importer's ranks of the region.
 pub(super) struct PlanRegion {
-    from_region: String,
     to_region: String,
-    from_ranks: BTreeMap<u32, Rank>,
+    from: arena::Lender,
     to_ranks: BTreeMap<u32, Rank>,
     pages: Vec<ImportPage>,
 }
@@ -207,15 +207,6 @@ struct WaitingCalibration {
     remote_endpoints: BTreeSet<String>,
     remaining_endpoints: BTreeSet<String>,
     error: Option<String>,
-}
-
-impl ImportPage {
-    /// The pages of the block's reads that name the region they lie in.
-    fn read_pages(&self) -> &[NamedPage] {
-        self.reads
-            .first()
-            .map_or(&[], |(_, pages)| pages.as_slice())
-    }
 }
 
 /// When the stages of one import ended, from its start ([`Sessions::start_import`]): the
@@ -531,11 +522,16 @@ impl Sessions {
         // The classes of the lent blocks a swap-out left in each host region of this host's
         // pool: their source is the lender's parts of that region, not its device arena.
         let mut hosted: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
-        for page in &pages {
-            let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
+        // Every lent block a page reads lies in a region of its own: a page of a larger block
+        // than the lender's may read blocks of two regions.
+        for (class, (_, read)) in pages
+            .iter()
+            .flat_map(|page| page.reads.iter().map(move |read| (page.class, read)))
+        {
+            let region = region_of(read).map_err(LocalImportError::Refused)?;
             let host_region = (session.0.clone(), region.clone());
             if self.persistent.host_regions.contains_key(&host_region) {
-                hosted.entry(region).or_default().insert(page.class);
+                hosted.entry(region).or_default().insert(class);
                 continue;
             }
             if source.contains_key(&region) {
@@ -715,24 +711,45 @@ impl Sessions {
             if work.pages.is_empty() {
                 return Ok(None);
             }
-            let wanted = |class: u8, position: u32| {
-                lent.pages
-                    .iter()
-                    .find(|(of, at, _)| *of == class && *at == position)
-                    .map(|(.., pages)| pages.clone())
-            };
+            let source = sources_of(lent.ranks.iter().cloned(), endpoint, here);
+            // The lent blocks by class and position, and the last of each class.
+            let by_position: BTreeMap<(u8, u32), &Vec<NamedPage>> = lent
+                .pages
+                .iter()
+                .map(|(class, position, pages)| ((*class, *position), pages))
+                .collect();
             let mut pages: Vec<ImportPage> = Vec::with_capacity(work.pages.len());
             for (class, position, destination, _) in &work.pages {
-                let source = wanted(*class, *position)
-                    .ok_or_else(|| format!("the lend holds no page {position} of class {class}"))?;
+                let (class, position) = (*class, *position);
+                let last = by_position
+                    .range((class, 0)..=(class, u32::MAX))
+                    .next_back()
+                    .map(|((_, last), _)| *last)
+                    .ok_or_else(|| format!("the lend holds no page of class {class}"))?;
+                // Each side's blocks of the class hold the positions its own layout states.
+                let own = class_positions(
+                    self.ranks(
+                        &session.0,
+                        Some(session.1),
+                        &region_of(destination)?,
+                        &work.memory,
+                    )
+                    .into_values(),
+                    class,
+                );
+                let lender = class_positions(source.values().flat_map(BTreeMap::values), class);
+                let reads = covering_reads((class, position), (own, lender), last, |read| {
+                    by_position
+                        .get(&(class, read))
+                        .map(|pages| (*pages).clone())
+                })?;
                 pages.push(ImportPage {
-                    class: *class,
-                    position: *position,
-                    reads: vec![(*position, source)],
+                    class,
+                    position,
+                    reads,
                     destination: destination.clone(),
                 });
             }
-            let source = sources_of(lent.ranks.iter().cloned(), endpoint, here);
             let regions = self.prepare_plan_regions(&session, work, &source, pages)?;
             Ok(Some(regions))
         });
@@ -765,9 +782,12 @@ impl Sessions {
         }
     }
 
-    /// Snapshots each `(from_region, to_region)` pair's placed ranks and pages on the main loop
-    /// so copy-manifest computation can run completely off the main loop on the import
-    /// planner's thread.
+    /// Snapshots, for each region the import writes, its pages and the placed ranks of the
+    /// importer's region and of every region of the lender its pages read, on the main loop, so
+    /// copy-manifest computation can run completely off the main loop on the import planner's
+    /// thread. One importing block may read lent blocks of several regions (a lender's committed
+    /// blocks and its tail lie in two when its blocks hold fewer positions than the importer's),
+    /// so the copies into one region are one plan over every region they read.
     fn prepare_plan_regions(
         &self,
         session: &Session,
@@ -775,26 +795,34 @@ impl Sessions {
         source: &Sources,
         pages: Vec<ImportPage>,
     ) -> std::result::Result<Vec<PlanRegion>, String> {
-        let mut by_pair: BTreeMap<(String, String), Vec<ImportPage>> = BTreeMap::new();
+        let mut by_target: BTreeMap<String, Vec<ImportPage>> = BTreeMap::new();
         for page in pages {
-            let from = region_of(page.read_pages())?;
             let to = region_of(&page.destination)?;
-            by_pair.entry((from, to)).or_default().push(page);
+            by_target.entry(to).or_default().push(page);
         }
-        let mut regions = Vec::with_capacity(by_pair.len());
-        for ((from_region, to_region), pair_pages) in by_pair {
-            let from_ranks = source
-                .get(&from_region)
-                .cloned()
-                .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
+        let mut regions = Vec::with_capacity(by_target.len());
+        for (to_region, target_pages) in by_target {
+            let mut from = arena::Lender::new();
+            for (_, read) in target_pages.iter().flat_map(|page| &page.reads) {
+                let from_region = region_of(read)?;
+                if from.contains_key(&from_region) {
+                    continue;
+                }
+                let ranks = source
+                    .get(&from_region)
+                    .filter(|ranks| !ranks.is_empty())
+                    .cloned()
+                    .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
+                from.insert(from_region, ranks);
+            }
+            if from.is_empty() {
+                return Err(format!("the import into {to_region} reads no lent block"));
+            }
             let to_ranks: BTreeMap<u32, Rank> = self
                 .ranks(&session.0, Some(session.1), &to_region, &work.memory)
                 .into_iter()
                 .map(|(part, rank)| (part, rank.clone()))
                 .collect();
-            if from_ranks.is_empty() {
-                return Err(format!("the lender placed no unit of {from_region}"));
-            }
             if to_ranks.is_empty() {
                 return Err(format!(
                     "the importer placed no unit of {to_region} in memory '{}'",
@@ -802,11 +830,10 @@ impl Sessions {
                 ));
             }
             regions.push(PlanRegion {
-                from_region,
                 to_region,
-                from_ranks,
+                from,
                 to_ranks,
-                pages: pair_pages,
+                pages: target_pages,
             });
         }
         Ok(regions)
@@ -1250,6 +1277,59 @@ impl Sessions {
     }
 }
 
+/// The request positions a block of class `class` holds on `ranks`, as their layouts state it
+/// (`ArenaClass::positions`); 0 for an overwritten class, or one no rank describes, whose blocks
+/// pair by their position in the table alone (`hlse_core::storage::covering` takes 0 as one).
+pub(super) fn class_positions<'a>(ranks: impl IntoIterator<Item = &'a Rank>, class: u8) -> u32 {
+    ranks
+        .into_iter()
+        .find_map(|rank| arena::described(rank, class))
+        .map_or(0, |described| {
+            u32::try_from(described.positions).unwrap_or(u32::MAX)
+        })
+}
+
+/// The lent blocks block `at` of class `class` of the importer reads: every block of the
+/// lender's table that holds a request position the importing block holds, each with its
+/// position in the lender's table and its pages (`lent`), when the importer's blocks hold `own`
+/// positions and the lender's `lender` ([`class_positions`]; `hlse_core::storage::covering`).
+/// Equal block sizes read the lent block at the importing block's own position; an importing
+/// block of half a lent block's positions reads that block, one of twice as many reads two.
+/// Positions past the lender's last block of the class, `last`, are past the request's end, so
+/// the importer's last block may reach past the lender's: the blocks the range names past `last`
+/// are not read.
+///
+/// # Errors
+///
+/// A block the range names at or before `last` that the lender does not lend, or an importing
+/// block that holds no position the lender's blocks hold.
+pub(super) fn covering_reads(
+    (class, at): (u8, u32),
+    (own, lender): (u32, u32),
+    last: u32,
+    lent: impl Fn(u32) -> Option<Vec<NamedPage>>,
+) -> std::result::Result<Vec<(u32, Vec<NamedPage>)>, String> {
+    let (first, end) = hlse_core::storage::covering(at, own, lender);
+    let end = end.min(u64::from(last));
+    if first > end {
+        return Err(format!(
+            "block {at} of class {class} holds no position of the lender's blocks, whose last is \
+             {last}"
+        ));
+    }
+    // Both bounds are at most `last`, a position of the lender's table.
+    (first as u32..=end as u32)
+        .map(|position| {
+            lent(position).map(|pages| (position, pages)).ok_or_else(|| {
+                format!(
+                    "block {at} of class {class} reads the lender's block {position}, which the \
+                     lend does not hold"
+                )
+            })
+        })
+        .collect()
+}
+
 /// Where each rank of a lent owner's group holds its part of each region, as this host reaches
 /// it, from what the lender's Storage Server at `lender` states (`ranks`).
 ///
@@ -1308,16 +1388,22 @@ pub(super) fn compute_import_tasks(
         let mut blocks: BTreeMap<u8, arena::Blocks<'_>> = BTreeMap::new();
         for page in &region.pages {
             let class = page.class;
-            if let Some((part, _)) = region
-                .from_ranks
+            if let Some((name, part)) = region
+                .from
                 .iter()
-                .chain(&region.to_ranks)
-                .find(|(_, rank)| arena::described(rank, class).is_none())
+                .flat_map(|(name, ranks)| ranks.iter().map(move |ranks| (name, ranks)))
+                .chain(
+                    region
+                        .to_ranks
+                        .iter()
+                        .map(|ranks| (&region.to_region, ranks)),
+                )
+                .find(|(_, (_, rank))| arena::described(rank, class).is_none())
+                .map(|(name, (part, _))| (name, part))
             {
                 return Err(format!(
-                    "rank {part} of {} or {} describes no page of class {class}, which no copy \
-                     manifest then states",
-                    region.from_region, region.to_region
+                    "rank {part} of {name} describes no page of class {class}, which no copy \
+                     manifest then states"
                 ));
             }
             let class_blocks = blocks.entry(class).or_insert_with(|| arena::Blocks {
@@ -1335,7 +1421,7 @@ pub(super) fn compute_import_tasks(
         let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
         // The import brings every position its blocks hold.
         let plan = arena::plan_cached(
-            &region.from_ranks,
+            &region.from,
             &region.to_ranks,
             &blocks,
             (u32::MAX, transport),
@@ -1389,8 +1475,9 @@ fn unmeasured_remote_endpoints(
     let mut unmeasured = BTreeSet::new();
     for region in regions {
         let source_gpus: Vec<[u8; 16]> = region
-            .from_ranks
+            .from
             .values()
+            .flat_map(BTreeMap::values)
             .filter_map(|rank| {
                 rank.runs.iter().find_map(|run| match run.location {
                     Location::Device { gpu } => Some(gpu),
@@ -1980,9 +2067,8 @@ mod tests {
             to_ranks.insert(0, make_rank(2, local_gpu, None, 0, 1));
             to_ranks.insert(1, make_rank(3, remote_gpu, Some(endpoint), 1, 1));
             PlanRegion {
-                from_region: "kv".into(),
                 to_region: "kv".into(),
-                from_ranks,
+                from: [("kv".to_owned(), from_ranks)].into(),
                 to_ranks,
                 pages: vec![ImportPage {
                     class: 0,
@@ -2172,5 +2258,39 @@ mod tests {
         drop(peer_transfer);
         peer_control.stop();
         assert!(!peer_thread.join().unwrap().0);
+    }
+
+    /// An importing block reads the lent blocks that hold its request positions: the block at
+    /// its own position when both sides' blocks hold as many positions (an overwritten class's
+    /// too), the one block holding it when the importer's blocks are smaller, every block it
+    /// spans when they are larger, none past the lender's last block, and a refusal when a block
+    /// it needs before that is not lent.
+    #[test]
+    fn importing_blocks_read_the_lent_blocks_holding_their_positions() {
+        let page = |position: u32| vec![("kv".to_owned(), u64::from(position) * 1024, 1024)];
+        let lent = |held: &'static [u32]| {
+            move |position: u32| held.contains(&position).then(|| page(position))
+        };
+        let read = |at: u32, sizes: (u32, u32), last: u32, held: &'static [u32]| {
+            covering_reads((0, at), sizes, last, lent(held)).map(|reads| {
+                reads
+                    .into_iter()
+                    .map(|(position, _)| position)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Equal sizes, and an overwritten class (0 positions a block on both sides).
+        assert_eq!(read(5, (64, 64), 9, &[5]), Ok(vec![5]));
+        assert_eq!(read(1, (0, 0), 1, &[1]), Ok(vec![1]));
+        // Blocks of 32 from blocks of 64: blocks 6 and 7 both read block 3.
+        assert_eq!(read(6, (32, 64), 4, &[3]), Ok(vec![3]));
+        assert_eq!(read(7, (32, 64), 4, &[3]), Ok(vec![3]));
+        // Blocks of 64 from blocks of 32: block 3 reads blocks 6 and 7, and a last block past
+        // the lender's last one reads what the lender holds of it.
+        assert_eq!(read(3, (64, 32), 9, &[6, 7]), Ok(vec![6, 7]));
+        assert_eq!(read(4, (64, 32), 8, &[8]), Ok(vec![8]));
+        // A block past the lender's last one, and a lent block missing inside the range.
+        assert!(read(5, (64, 32), 9, &[]).is_err());
+        assert!(read(3, (64, 32), 9, &[6]).is_err());
     }
 }
