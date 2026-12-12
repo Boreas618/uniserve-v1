@@ -209,15 +209,6 @@ struct WaitingCalibration {
     error: Option<String>,
 }
 
-impl ImportPage {
-    /// The pages of the block's reads that name the region they lie in.
-    fn read_pages(&self) -> &[NamedPage] {
-        self.reads
-            .first()
-            .map_or(&[], |(_, pages)| pages.as_slice())
-    }
-}
-
 /// When the stages of one import ended, from its start ([`Sessions::start_import`]): the
 /// borrow of the lend of another host, the plan of its spans, their submission to the Transfer
 /// Servers (this host's, which registers the storage it has not registered yet with the
@@ -531,11 +522,16 @@ impl Sessions {
         // The classes of the lent blocks a swap-out left in each host region of this host's
         // pool: their source is the lender's parts of that region, not its device arena.
         let mut hosted: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
-        for page in &pages {
-            let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
+        // Every lent block a page reads lies in a region of its own: a page of a larger block
+        // than the lender's may read blocks of two regions.
+        for (class, (_, read)) in pages
+            .iter()
+            .flat_map(|page| page.reads.iter().map(move |read| (page.class, read)))
+        {
+            let region = region_of(read).map_err(LocalImportError::Refused)?;
             let host_region = (session.0.clone(), region.clone());
             if self.persistent.host_regions.contains_key(&host_region) {
-                hosted.entry(region).or_default().insert(page.class);
+                hosted.entry(region).or_default().insert(class);
                 continue;
             }
             if source.contains_key(&region) {
