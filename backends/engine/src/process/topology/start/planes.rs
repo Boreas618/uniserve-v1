@@ -34,6 +34,7 @@ use crate::profiling::counters::Counters;
 use crate::scheduler::{Message, Output};
 use crate::storage::client::StorageClient;
 use crate::worker::Worker;
+use platform::Background;
 
 /// One scheduler of an [`Engine`](super::Engine) and how the control thread reaches it.
 pub(crate) struct SchedulerThread {
@@ -234,6 +235,7 @@ impl StorageTeardown {
     /// Server session, and resets primary contexts on standalone (non-hosted) engines.
     pub(crate) fn finish(
         self,
+        background: &Background,
         streams_released: bool,
         peer_hosts: Option<StorageClient>,
     ) -> Result<()> {
@@ -269,7 +271,7 @@ impl StorageTeardown {
         // `GraphPool`) synchronously before returning `Stopped` so retired GPU pages and Storage
         // Server reservations leave the device deterministically before the next epoch starts.
         if devices && hosted {
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
         }
 
         result = result.and(session().context("ending the session with the buffer pool"));

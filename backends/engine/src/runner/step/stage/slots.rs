@@ -901,7 +901,11 @@ impl Slots {
             let bytes: usize = turn.blocks.iter().map(|block| block.len()).sum();
             // Fold multi-block growth into one geometrically sized buffer; `PinnedBuffer` returns
             // replaced ranges directly to the pinned slab pool in O(1) without calling `cuMemFreeHost`.
-            let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
+            let grown = PinnedBuffer::new(
+                background,
+                device.stream.device(),
+                bytes.next_power_of_two(),
+            )?;
             turn.blocks = vec![Arc::new(grown)];
         }
         turn.used = 0;
@@ -1094,8 +1098,11 @@ impl Slots {
             .map_or(0, |block| block.len() - turn.used);
         if source.len() > free {
             let bytes = source.len().next_power_of_two().max(ALIGNMENT as usize);
-            turn.blocks
-                .push(Arc::new(PinnedBuffer::new(stream.device(), bytes)?));
+            turn.blocks.push(Arc::new(PinnedBuffer::new(
+                background,
+                stream.device(),
+                bytes,
+            )?));
             turn.used = 0;
         }
         let Some(block) = turn.blocks.last() else {

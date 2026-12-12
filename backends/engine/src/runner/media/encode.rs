@@ -324,7 +324,7 @@ fn read_rows(stream: &Stream, tensor: &Tensor, offset: usize, bytes: usize) -> R
     let mut host = vec![0u8; bytes];
     let from =
         super::super::span(tensor, (offset + bytes) as u64)?.slice(offset as u64, bytes as u64)?;
-    platform::copy_to_host(&mut host, &from, stream)?;
+    platform::copy_to_host(background, &mut host, &from, stream)?;
     Ok(host)
 }
 
@@ -332,7 +332,12 @@ fn read_rows(stream: &Stream, tensor: &Tensor, offset: usize, bytes: usize) -> R
 fn read_tensor(stream: &Stream, tensor: &Tensor) -> Result<Vec<u8>> {
     let size = bytes(tensor);
     let mut host = vec![0u8; size as usize];
-    platform::copy_to_host(&mut host, &super::super::span(tensor, size)?, stream)?;
+    platform::copy_to_host(
+        background,
+        &mut host,
+        &super::super::span(tensor, size)?,
+        stream,
+    )?;
     Ok(host)
 }
 

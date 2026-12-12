@@ -167,13 +167,15 @@ impl Executable {
         let began = std::time::Instant::now();
         let mut instantiate_error: Option<tensor::Error> = None;
         let (refreshed, delta_bytes) =
-            platform::private::measure_process(device, || match self.recording.instantiate() {
-                Ok(()) => Ok(true),
-                Err(err) => {
-                    instantiate_error = Some(err);
-                    Err(platform::Error::InvalidArgument(
-                        "graph instantiation failed".to_owned(),
-                    ))
+            platform::private::measure_process(background, device, || {
+                match self.recording.instantiate() {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        instantiate_error = Some(err);
+                        Err(platform::Error::InvalidArgument(
+                            "graph instantiation failed".to_owned(),
+                        ))
+                    }
                 }
             })
             .map_err(|err| {

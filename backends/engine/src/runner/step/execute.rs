@@ -1637,7 +1637,7 @@ impl ModelRunner {
             let to =
                 future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
             let bytes: &[u8] = bytemuck::cast_slice(futures);
-            last = Some(platform::copy_from_host(&to, bytes, stream)?);
+            last = Some(platform::copy_from_host(background, &to, bytes, stream)?);
         }
         if let Some(issued) = last {
             issued.wait()?;
@@ -1796,7 +1796,7 @@ impl ModelRunner {
         graphs.set_defer_profile_symmetric(false);
         let deferred = graphs.take_deferred_profile_symmetric();
         profiled_result?;
-        ops::collective::commit_symmetric(deferred)?;
+        ops::collective::commit_symmetric(background, deferred)?;
         Ok(ShadowProfile {
             profiles: graphs.profiles(),
             keys: graphs.keys(),

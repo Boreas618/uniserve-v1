@@ -28,6 +28,7 @@ use crate::storage::pool::host_pages::HostParts;
 use crate::storage::pool::{CacheRegions, KvStorage, PageTable, Placement};
 use crate::worker::{Watermark, Worker};
 use hlse_core::dual_pool::Subregion;
+use platform::Background;
 
 /// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
 /// response states each region's segment table (`Opened::segments`), each rank on a thread of its
@@ -277,7 +278,7 @@ where
 
 /// Releases partially opened runners, pools, streams, and expert-exchange transports in parallel
 /// across all ranks when [`open_ranks_with`] aborts on a partial failure.
-fn cleanup_failed_open(ranks: &mut [LoadedRank]) {
+fn cleanup_failed_open(background: &Background, ranks: &mut [LoadedRank]) {
     std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
@@ -304,7 +305,7 @@ fn cleanup_failed_open(ranks: &mut [LoadedRank]) {
             let _ = handle.join();
         }
     });
-    let _ = platform::reclaim::flush();
+    let _ = platform::reclaim::flush(background);
 }
 
 /// Minimum whole-segment KV units needed at `open_rank` when a fresh region (`table.is_empty()`)

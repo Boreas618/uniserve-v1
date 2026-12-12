@@ -73,6 +73,7 @@ use ops::LaunchRecord;
 
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
+use platform::Background;
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
 /// ([`Worker::measure`]); empty for a generation of the serving options.
@@ -1062,6 +1063,7 @@ type DeviceModules = Vec<(builder::Key, Arc<ops::Image>)>;
 /// Finishes CUDA loading for every device's [`PreparedModules`] in parallel across devices
 /// (no-op for entries whose modules were already in the process cache).
 fn finish_prepared(
+    background: &Background,
     compiler: Option<&'static crate::modules::kernels::Compiler>,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
 ) -> Result<Vec<DeviceModules>> {
@@ -1077,6 +1079,7 @@ fn finish_prepared(
         }
         let prior = platform::private::process_bytes(device);
         let window = platform::private::MeasuredWindow::enter(
+            background,
             device,
             platform::private::StorageTag::Process,
             prior,

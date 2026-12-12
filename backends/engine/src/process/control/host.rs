@@ -54,6 +54,7 @@ use crate::executor::route::Route;
 use crate::executor::upstream::SlotAsks;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 use crate::storage::weights::WeightStore;
+use platform::Background;
 
 /// Serializes in-place remaps of weight mappings a colocated read-only borrower (an in-process
 /// sanitizer) shares with a serving store against the borrower's own GPU submissions.
@@ -724,7 +725,6 @@ pub(crate) struct ContextGuard {
     _source: Option<ops::ScopeGuard>,
     _stream: Option<platform::StreamScopeGuard>,
     _private: Option<platform::private::PrivateScopeGuard>,
-    _slack: Option<platform::step_slack::SlackGuard>,
 }
 
 impl Drop for ContextGuard {
@@ -814,18 +814,48 @@ impl EpochContext {
             .private_scope
             .as_ref()
             .map(platform::private::PrivateScope::enter);
-        let slack_guard = self
-            .step_slack
-            .as_ref()
-            .map(platform::step_slack::StepSlack::enter);
         let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
         ContextGuard {
             previous,
             _source: source_guard,
             _stream: stream_guard,
             _private: private_guard,
-            _slack: slack_guard,
         }
+    }
+
+    /// When the driver calls of this epoch's background threads enter the driver's gate: in the
+    /// slack of the serving predecessor's online steps while the epoch prepares beside it, at
+    /// once otherwise ([`platform::Admission`]).
+    pub(crate) fn admission(&self) -> platform::Admission {
+        match &self.step_slack {
+            Some(slack) => platform::Admission::Slack(slack.clone()),
+            None => platform::Admission::Immediate,
+        }
+    }
+
+    /// Spawns `work` inside `scope` with a capability of its own, admitted as this epoch's
+    /// background threads are ([`Self::admission`]), while inheriting this [`EpochContext`]: the
+    /// thread of a loader, a rank's opening or any other background work of the epoch, which
+    /// maps, registers and waits for devices.
+    pub(crate) fn spawn_background_scoped<'scope, 'env, F, T>(
+        &self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        work: F,
+    ) -> std::thread::ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce(&platform::Background) -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        let ctx = self.clone();
+        let admission = self.admission();
+        // A capability exists only on a thread the platform starts for it: the scoped thread
+        // waits for that one, which runs the work inside this context.
+        scope.spawn(move || {
+            platform::background::run(admission, move |background| {
+                let _guard = ctx.enter();
+                work(background)
+            })
+        })
     }
 
     /// Spawns `work` inside `scope` while inheriting this [`EpochContext`] (including its
@@ -1100,7 +1130,11 @@ fn runtime_device_kind(launch: &EngineArgs) -> DeviceKind {
 /// Resolves the non-empty CUDA device list for `launch`: uses `launch.devices` when stated, or
 /// enumerates every CUDA device visible to this process (`0..DeviceId::count()`) so a CUDA host
 /// runtime never opens with an empty device list.
-fn resolve_host_devices(kind: DeviceKind, launch: &EngineArgs) -> Result<Vec<DeviceId>> {
+fn resolve_host_devices(
+    background: &Background,
+    kind: DeviceKind,
+    launch: &EngineArgs,
+) -> Result<Vec<DeviceId>> {
     let devices: Vec<DeviceId> = launch
         .devices
         .iter()
@@ -1132,7 +1166,7 @@ pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRun
         slab_bytes: None,
         preallocate_bytes: Vec::new(),
     };
-    match platform::runtime::open_runtime(kind, &config) {
+    match platform::runtime::open_runtime(background, kind, &config) {
         Ok(runtime) => Ok(runtime),
         Err(error) if kind == DeviceKind::Cuda && error.is_out_of_memory() => {
             tracing::info!(
@@ -1141,7 +1175,7 @@ pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRun
                 "resident CudaRuntime context preload hit OOM; opening deferred CudaRuntime \
                  preserving all devices so rank startup reclaim retry can free room and enable P2P"
             );
-            platform::runtime::open_runtime_deferred(kind, &config)
+            platform::runtime::open_runtime_deferred(background, kind, &config)
                 .context("opening deferred CudaRuntime")
         }
         Err(error) => Err(error).with_context(|| format!("opening {kind} DeviceRuntime")),
@@ -1317,6 +1351,7 @@ impl Process {
     /// Runs the resident [`Process`] event loop over a pre-greeted `--host-control` channel and
     /// an already-opened [`DeviceRuntime`].
     fn run_with_greeted_control<F>(
+        background: &Background,
         runtime: Arc<dyn DeviceRuntime>,
         initial_launch: EngineArgs,
         greeted_control: Option<GreetedControl>,
@@ -1700,12 +1735,12 @@ impl Process {
                         if let Some(writer) = control_writer.take() {
                             writer.shutdown();
                         }
-                        if let Err(error) = runtime.shutdown() {
+                        if let Err(error) = runtime.shutdown(background) {
                             tracing::warn!(%error, "DeviceRuntime::shutdown reported an error");
                         }
                         // SAFETY: every active epoch has exited and its control/worker/scheduler
                         // threads have joined; no device work remains in this process.
-                        if let Err(error) = unsafe { runtime.reset_devices_on_exit() } {
+                        if let Err(error) = unsafe { runtime.reset_devices_on_exit(background) } {
                             tracing::warn!(
                                 %error,
                                 "DeviceRuntime::reset_devices_on_exit reported an error"

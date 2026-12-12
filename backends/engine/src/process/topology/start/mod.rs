@@ -92,6 +92,7 @@ use crate::process::updates::epoch;
 use crate::scheduler::ceilings;
 use crate::scheduler::{Message, Output, Scheduler};
 use crate::storage::client::{StorageClient, StorageLaunch};
+use platform::Background;
 
 /// The started epoch: its schedulers and the ranks they drive (module documentation).
 pub struct Engine {
@@ -610,6 +611,7 @@ impl Startup<'_> {
     }
 
     fn run(
+        background: &Background,
         storage: &StorageLaunch,
         remotes: &[Arc<Remote>],
         start: impl FnOnce(&mut Startup<'_>) -> Result<Engine>,
@@ -633,7 +635,7 @@ impl Startup<'_> {
             // A resident process may serve a sibling epoch indefinitely. Explicitly
             // end this session once every deferred unmap has succeeded. On failure
             // the server still has to follow the process until its mappings vanish.
-            if let Err(reclaim) = platform::reclaim::flush() {
+            if let Err(reclaim) = platform::reclaim::flush(background) {
                 return Err(error.context(format!(
                     "releasing device mappings after startup failed: {reclaim:#}"
                 )));

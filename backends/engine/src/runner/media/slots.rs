@@ -238,7 +238,7 @@ impl RequestSlots {
 
             // The destination is the request's buffer just allocated, which no call reads yet.
             let to = super::super::span(buffer, bytes.len() as u64)?;
-            platform::copy_from_host(&to, &bytes, stream)?.wait()?;
+            platform::copy_from_host(background, &to, &bytes, stream)?.wait()?;
         }
         Ok(())
     }

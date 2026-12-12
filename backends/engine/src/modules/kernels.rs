@@ -29,6 +29,7 @@ use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
 use ops::compute::{KernelCatalog, KernelHandle, StagedArtifact};
 use ops::{Image, LaunchRecord};
+use platform::Background;
 use platform::DeviceId;
 use proto::config::EngineArgs;
 
@@ -1038,6 +1039,7 @@ impl Compiler {
     /// A module the device refuses to load.
     pub(crate) fn finish_load_ref(
         &self,
+        background: &Background,
         prepared: &PreparedModules,
     ) -> Result<Vec<(Key, Arc<Image>)>> {
         let device_id = prepared.device;
@@ -1054,7 +1056,7 @@ impl Compiler {
         let mut loaded_now = Vec::with_capacity(prepared.staged.len());
         for (key, entry, _) in &prepared.staged {
             let (directory, module) = entry.as_ref();
-            let image = ops::compute::load_staged(&device, module)
+            let image = ops::compute::load_staged(background, &device, module)
                 .with_context(|| format!("loading module {key} from {}", directory.display()))?;
             loaded_now.push((key.clone(), Arc::new(image)));
         }
@@ -1105,6 +1107,7 @@ impl Compiler {
     /// does not load.
     pub(crate) fn images<S: AsRef<str>, F: AsRef<[builder::File<S>]>>(
         &self,
+        background: &Background,
         device: DeviceId,
         source: &hlse::compute::Source<S, F>,
         variants: &[Vec<hlse::compute::Constant<S>>],
@@ -1133,7 +1136,7 @@ impl Compiler {
             .iter()
             .map(|(entry, _)| {
                 let (directory, module) = entry.as_ref();
-                let image = ops::compute::load_staged(&device, module)
+                let image = ops::compute::load_staged(background, &device, module)
                     .with_context(|| format!("loading the module in {}", directory.display()))?;
                 Ok(Arc::new(image))
             })

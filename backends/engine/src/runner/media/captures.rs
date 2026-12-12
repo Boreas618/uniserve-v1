@@ -227,7 +227,7 @@ pub(super) fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> 
     if let Some(stream) = stream {
         let bytes: &[u8] = bytemuck::cast_slice(values);
         let to = super::super::span(&tensor, bytes.len() as u64)?;
-        platform::copy_from_host(&to, bytes, stream)?.wait()?;
+        platform::copy_from_host(background, &to, bytes, stream)?.wait()?;
     }
     Ok(tensor)
 }

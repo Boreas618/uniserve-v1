@@ -7,6 +7,7 @@ use crate::process::topology::ranks::Place;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::unit_runs;
 use crate::storage::pool::info::{DualLayout, SegmentReach};
+use platform::Background;
 
 /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` paired with the
 /// exact count of parked segments mapped by one `MapFreeSegments` step.
@@ -2322,7 +2323,10 @@ impl WeightBinding {
     /// flight on step pages, unmaps/releases all chunks in parallel off worker threads, updates KV
     /// gauges, and settles Storage Server `Item::Process` alongside the synchronous
     /// `PrivateReservation` drop.
-    pub(super) fn release_step_pages_here(&self) -> Result<(Vec<u32>, u64)> {
+    pub(super) fn release_step_pages_here(
+        &self,
+        background: &Background,
+    ) -> Result<(Vec<u32>, u64)> {
         let any_mapped = self.ranks.iter().any(|rank| {
             rank.cache
                 .as_ref()
@@ -2437,7 +2441,7 @@ impl WeightBinding {
 
         // Flush any deferred reclaim entries and settle exact `Item::Process` alongside the
         // synchronous `Item::Private` drop so Storage Server quota reflects all freed bytes now.
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
         if let Err(error) = self.ledger.settle_process(&self.ranks) {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -2865,7 +2869,12 @@ impl WeightBinding {
         self.release_free_slabs_for_device_ids(&device_ids, target_bytes)
     }
 
-    fn release_free_slabs_for_device_ids(&self, device_ids: &[DeviceId], target_bytes: u64) -> u64 {
+    fn release_free_slabs_for_device_ids(
+        &self,
+        background: &Background,
+        device_ids: &[DeviceId],
+        target_bytes: u64,
+    ) -> u64 {
         if target_bytes == 0 || device_ids.is_empty() {
             return 0;
         }
@@ -2877,7 +2886,7 @@ impl WeightBinding {
         let _slack = platform::step_slack::StepSlack::new().enter();
         let released = release_free_slabs_on_runtime(runtime.as_ref(), device_ids, target_bytes);
         if released > 0 {
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             if let Err(error) = self.ledger.settle_process(&self.ranks) {
                 tracing::warn!(
                     ?device_ids,

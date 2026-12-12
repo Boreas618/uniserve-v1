@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use platform::Background;
 use weights::WeightLoader as _;
 
 impl WeightBinding {
@@ -184,7 +185,11 @@ impl WeightBinding {
     /// Maps `replacement`'s weights at the addresses of the ones they replace, on every rank's
     /// worker between two of its jobs, has the runners recompute what they derive from them,
     /// and returns each rank's report.
-    fn rebind(&self, replacement: Replacement) -> Result<Vec<WeightsUpdated>> {
+    fn rebind(
+        &self,
+        background: &Background,
+        replacement: Replacement,
+    ) -> Result<Vec<WeightsUpdated>> {
         let Replacement { target, ranks, .. } = replacement;
 
         // What a runner derives from its weights is computed in its graph pool, which a suspended
@@ -205,7 +210,7 @@ impl WeightBinding {
                 // The worker runs this between two jobs; the observation states that the device
                 // ran every use the rank gave it, which the region permission map asks of each
                 // weight mapping it replaces.
-                let quiet = platform::quiesce(weights.device())?;
+                let quiet = platform::quiesce(background, weights.device())?;
                 let moved = weights.rebind(&pairs, &quiet)?;
                 // The graphs read the weights at the addresses that were mapped again.
                 crate::profiling::storage_remapped();

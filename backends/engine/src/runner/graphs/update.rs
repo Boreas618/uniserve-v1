@@ -55,7 +55,7 @@ impl PlanningRegion {
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
             device,
-            memory: std::sync::Mutex::new(private::allocate(device, bytes)?),
+            memory: std::sync::Mutex::new(private::allocate(background, device, bytes)?),
             grows: std::sync::atomic::AtomicBool::new(false),
             turn: std::sync::Mutex::new(()),
         })
@@ -123,7 +123,7 @@ impl PlanningRegion {
             used: held,
             capacity: usize::MAX as u64,
         })?;
-        *memory = private::allocate(self.device, bytes)?;
+        *memory = private::allocate(background, self.device, bytes)?;
         Ok(memory.lease())
     }
 }
@@ -595,7 +595,7 @@ impl RetargetPlan {
     pub(crate) fn build_template(self) -> Result<(Graph, usize, Option<platform::DeviceId>)> {
         let (executable, nodes) = match self.templates {
             Some((recording, kernels, pairs)) => {
-                let (retargeted, nodes) = ops::retarget(&*recording, &pairs)?;
+                let (retargeted, nodes) = ops::retarget(background, &*recording, &pairs)?;
                 (Some(Executable::new(retargeted, kernels)), nodes)
             }
             None => (None, 0),

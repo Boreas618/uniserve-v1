@@ -12,6 +12,7 @@ use service::lock;
 use tensor::{DType, Device, Tensor};
 
 use super::{Overwritten, Replaced, Runtime, Slot, slot_ref};
+use platform::Background;
 
 type Stated = (Vec<u32>, Box<dyn ::ops::Extents>);
 
@@ -654,6 +655,7 @@ fn page_scatter(
 }
 
 fn active_plane_slots(
+    background: &Background,
     slots: &Tensor,
     ratio: usize,
     total_rows: usize,
@@ -666,8 +668,13 @@ fn active_plane_slots(
     let raw: Vec<i64> = if !matches!(slots.device(), Device::Cpu) {
         let mut host = vec![0_i64; count];
         let from = tensor_span(slots, 0, (count * std::mem::size_of::<i64>()) as u64)?;
-        platform::copy_to_host(bytemuck::cast_slice_mut(&mut host), &from, stream)
-            .map_err(|error| error.to_string())?;
+        platform::copy_to_host(
+            background,
+            bytemuck::cast_slice_mut(&mut host),
+            &from,
+            stream,
+        )
+        .map_err(|error| error.to_string())?;
         host
     } else {
         slots

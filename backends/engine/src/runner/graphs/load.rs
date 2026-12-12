@@ -72,10 +72,10 @@ impl Counters {
         let total: usize = layers.iter().map(|(_, experts)| experts).sum();
         let bytes = total * COUNTER;
 
-        let device = private::allocate(stream.device(), bytes)?;
+        let device = private::allocate(background, stream.device(), bytes)?;
         // The stream orders the fill before every forward that adds into the counters.
         drop(platform::fill_u8(&device.lease(), 0, stream)?);
-        let host = Arc::new(PinnedBuffer::new(stream.device(), bytes)?);
+        let host = Arc::new(PinnedBuffer::new(background, stream.device(), bytes)?);
 
         // Each layer's run, as the external tensor its top-k adds into.
         let mut lent = BTreeMap::new();

@@ -1968,6 +1968,7 @@ impl Graphs {
         let buf = match reused {
             Some(held) => held,
             None => Arc::new(platform::PinnedBuffer::new(
+                background,
                 cuda.stream.device(),
                 staging_bytes,
             )?),
