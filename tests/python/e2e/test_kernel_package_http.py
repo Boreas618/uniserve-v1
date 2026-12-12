@@ -13,34 +13,43 @@ poison tampering commits; a defective generation is refused before reaching
 serving and its offline per-operator diagnostic logs each compared call and
 names the worst-diverging operator.
 
-- **A kernel package within tolerance commits.** The deployment of the model
-  alone gains the kernel package ``tests/packages/chunked-rms-norm``, whose
-  `add_rms_norm` (a Triton source in the package, compiled through the
-  compile cache while the update prepares) traverses a row in chunks of 1024
-  elements: the sandbox's difference lies within tolerance, the update
-  commits and no request fails.
+- **A kernel package of the same outputs commits.** The deployment of the
+  model alone gains the kernel package ``tests/packages/two-pass-rms-norm``,
+  whose `rms_norm` (a CUDA source in the package, compiled through the
+  compile cache while the update prepares) is another kernel than the
+  built-in one and performs its floating-point operations in its order: the
+  sandbox measures no difference, the update commits and no request fails.
 - **A kernel beyond tolerance is refused.** An `add_rms_norm` that launches
-  the package's kernel with its weight's form inverted differs far beyond
-  tolerance: the update is abandoned while it prepares, the diagnosis
-  compares it with the base's kernel, and the deployment keeps serving its
-  generation with no failed request.
+  the kernel package ``tests/packages/chunked-rms-norm``'s kernel with its
+  weight's form inverted differs far beyond tolerance: the update is
+  abandoned while it prepares, the diagnosis compares it with the base's
+  kernel, and the deployment keeps serving its generation with no failed
+  request.
 - **A kernel that replaces the module's kernel commits.** A deployment that
-  serves the chunked kernel at 1024 elements changes its chunk to 256, and
-  one that serves it goes back to the model alone: each update commits.
+  serves the two-pass kernel in blocks of 256 threads changes its blocks to
+  128 threads, and one that serves it goes back to the model alone: each
+  update commits with no difference measured.
 - **A kernel beyond tolerance of the module's kernel is refused.** The
-  inverted kernel replacing the serving chunked kernel is refused, and the
+  inverted kernel replacing a serving chunked kernel is refused, and the
   diagnosis compares it with the serving module's kernel.
-- **A tensor-parallel group verifies its reduced adds.** Qwen3-32B served
-  over two or four GPUs adds each layer's partial sums to its residual
-  stream with `all_reduce_add_rms_norm`, the reduction fused into the norm.
-  The sandbox loads every rank of the group, its collectives over
-  communicators of its own; the kernel package's reduced add
-  (``register_reduced``: the communicator's all-reduce, then the chunked
-  norm) replacing those calls commits, and an inverted reduced add is
-  refused.
+- **A tensor-parallel group verifies a kernel package.** Qwen3-32B served
+  over two or four GPUs gains the two-pass kernel: the sandbox loads every
+  rank of the group, its collectives over communicators of its own, measures
+  no difference, and the update commits.
+- **A tensor-parallel group refuses a reduced add beyond tolerance.** The
+  group adds each layer's partial sums to its residual stream with
+  `all_reduce_add_rms_norm`, the reduction fused into the norm. A reduced
+  add that launches the chunked package's (``ChunkedAllReduceAddRmsNorm``:
+  the communicator's all-reduce, then the chunked norm) with its weight's
+  form inverted scales every layer's normalized rows by a factor far from
+  one, so the generation's outputs diverge from the serving one's far beyond
+  the batch variance of any deployment: the command fails stating that
+  divergence with every replayed row finite, the update is abandoned while
+  it prepares, its diagnosis compares the reduced add with the base's, and
+  the group keeps its revision and keeps serving with no failed request.
 - **A generation on trial rolls back.** On one GPU and over two and four, the
-  command that adds the reduced adds is interrupted once the generation is on
-  trial: every bucket returns to its kept graph and no request fails.
+  command that adds the two-pass kernel is interrupted once the generation is
+  on trial: every bucket returns to its kept graph and no request fails.
 - **A restart finds the modules its revision records.** The revision records
   the key of every compiled module its engines loaded (``module_keys`` beside
   its ``revision.toml``), the update's modules among them; the deployment
@@ -48,9 +57,9 @@ names the worst-diverging operator.
   nothing.
 - **Recurrent, speculating, and device-kernel-opening models verify and
   commit generations.** Qwen3.6 (with and without speculation, and
-  speculating over a tensor-parallel group whose reduced adds the kernel
-  package covers) and Qwen3.8 Flash Next gain ``chunked-rms-norm`` while
-  requests run, and Qwen3.6 turns speculation on and off in place; every
+  speculating over a tensor-parallel group) and Qwen3.8 Flash Next gain
+  ``two-pass-rms-norm`` while requests run, and Qwen3.6 turns speculation on
+  and off in place; every
   response holds by vLLM's near-tie rule to the responses of its prompt
   served before the update.
 """
@@ -151,6 +160,16 @@ BEYOND = re.compile(
     r"replay step (?P<step>.+?) differed most, by (?P<difference>\S+)"
 )
 
+#: What the numeric gate states first of a generation it refuses for its
+#: divergence: the largest or the mean Jensen-Shannon divergence of the
+#: replayed rows, beyond the bound calibrated from the serving generation's
+#: own batch variance or beyond the gate's ceiling. A poisoned byte or a
+#: non-finite row is stated before it.
+DIVERGENCE = re.compile(
+    r"the sanitizer refused generation \d+: d_(?:max|mean) \S+ nats exceeds "
+    r"(?:catastrophic cap|calibrated bound)"
+)
+
 #: The operator a refusal names: the one that differed most, or the one whose
 #: output was not finite, which refuses the per-operator comparison.
 OPERATOR = re.compile(
@@ -166,9 +185,27 @@ ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
 MODEL = "fn main() {\n    qwen3::register();\n}\n"
 
 
+def two_pass(threads: int) -> str:
+    """The `main` of a deployment whose `rms_norm` the kernel package
+    ``two-pass-rms-norm`` computes in blocks of `threads` threads: another
+    kernel than the built-in one, whose outputs are the built-in kernel's bit
+    for bit.
+    """  # noqa: D205
+    return f"""fn main() {{
+    qwen3::register();
+    two_pass_rms_norm::register({threads});
+}}
+"""
+
+
+#: The two-pass kernel in blocks of 256 threads.
+TWO_PASS = two_pass(256)
+
+
 def chunked(chunk: int) -> str:
     """The `main` of a deployment whose `add_rms_norm` the kernel package
-    computes, traversing a row in chunks of `chunk` elements.
+    ``chunked-rms-norm`` computes, traversing a row in chunks of `chunk`
+    elements.
     """  # noqa: D205
     return f"""fn main() {{
     qwen3::register();
@@ -259,14 +296,14 @@ fn main() {{
 
 #: The `main` of a deployment whose `paged_attention` computes with the
 #: built-in kernel package's Triton programs for every cache, beside the
-#: chunked add: on a cache trtllm-gen serves, every attention call launches
+#: two-pass norm: on a cache trtllm-gen serves, every attention call launches
 #: other modules than the serving one's, so the per-operator comparison
 #: computes each attention call's reference in the serving model's instance,
 #: over the step's appended context.
 TRITON_ATTENTION = """fn main() {
     qwen3::register();
     builtin_kernels::register_paged_attention(builtin_kernels::AttentionTactic::Triton);
-    chunked_rms_norm::register(1024);
+    two_pass_rms_norm::register(256);
 }
 """
 
@@ -327,28 +364,46 @@ def deployment(degree: int = 1) -> dict[str, Any]:
     }
 
 
+#: The kernel packages a `main` of this module registers, by the crate its
+#: registration names.
+KERNEL_PACKAGES = {
+    "two_pass_rms_norm": "two-pass-rms-norm",
+    "chunked_rms_norm": "chunked-rms-norm",
+    "builtin_kernels": "builtin-kernels",
+}
+
+
+def kernel_packages(main: str) -> tuple[str, ...]:
+    """The kernel packages `main` registers, as a deployment package names
+    them among its dependencies.
+    """  # noqa: D205
+    return tuple(
+        package
+        for crate, package in KERNEL_PACKAGES.items()
+        if f"{crate}::" in main
+    )
+
+
 def write_kernels(server: Server, repository: Path, main: str) -> None:
-    """Write the deployment's next package: the kernel packages among its
-    dependencies and `main` as its registration, every option unchanged.
+    """Write the deployment's next package: the kernel packages `main`
+    registers among its dependencies and `main` as its registration, every
+    option unchanged.
     """  # noqa: D205
     assert server.package is not None
     packages.write(
         server.package,
         admin.current(server).config,
         dependencies=packages.path_dependencies(
-            repository,
-            "layers",
-            "qwen3",
-            "chunked-rms-norm",
-            *(("builtin-kernels",) if "builtin_kernels::" in main else ()),
+            repository, "layers", "qwen3", *kernel_packages(main)
         ),
         main=main,
     )
 
 
 def add_kernels(server: Server, repository: Path, main: str) -> admin.Result:
-    """Run the deployment's command again with the kernel package among its
-    dependencies and `main` as its registration, every option unchanged.
+    """Run the deployment's command again with the kernel packages `main`
+    registers among its dependencies and `main` as its registration, every
+    option unchanged.
     """  # noqa: D205
     write_kernels(server, repository, main)
     return admin.run(server)
@@ -362,15 +417,16 @@ def served(
     log: str | None = None,
     degree: int = 1,
 ) -> Iterator[Server]:
-    """The deployment of the model package, and of the kernel package when
-    `main` registers one, serving with `main` as its registration over
-    `degree` GPUs; its log is `log` when stated (a start of the deployment
-    again keeps the first start's log apart).
+    """The deployment of the model package, and of the kernel packages
+    `main` registers, serving with `main` as its registration over `degree`
+    GPUs; its log is `log` when stated (a start of the deployment again keeps
+    the first start's log apart).
     """  # noqa: D205
-    names = ("qwen3",) if main == MODEL else ("qwen3", "chunked-rms-norm")
     with deployments.serve(
         deployment(degree),
-        dependencies=packages.path_dependencies(repository, "layers", *names),
+        dependencies=packages.path_dependencies(
+            repository, "layers", "qwen3", *kernel_packages(main)
+        ),
         main=main,
         log=log,
     ) as server:
@@ -453,6 +509,17 @@ def committed(
     return recorded, verified
 
 
+def assert_identical(verified: list[dict[str, str]]) -> None:
+    """Hold that every verification of `verified` measured no difference
+    between the generation and the serving one: no divergence of any replayed
+    row's distribution and no difference of any logit.
+    """  # noqa: D205
+    for line in verified:
+        assert float(line["d_max"]) == 0.0, line
+        assert float(line["d_mean"]) == 0.0, line
+        assert float(line["difference"]) == 0.0, line
+
+
 def refused(
     deployments: Deployments,
     repository: Path,
@@ -460,6 +527,7 @@ def refused(
     defective: str = DEFECTIVE,
     degree: int = 1,
     attempts: int = 1,
+    divergence: bool = False,
 ) -> list[dict[str, str]]:
     """Serve the deployment registered by `serving` over `degree` GPUs,
     change its registration to the `defective` kernel while requests run
@@ -467,18 +535,27 @@ def refused(
     comparisons compared once every update was abandoned while it prepared,
     each refusal naming the same probe step and operator, and the serving
     generation kept responding with no failed request.
+
+    With `divergence`, also hold that the numeric gate refused each
+    generation for its divergence from the serving one, every replayed row
+    finite and no byte beside the generation's own tampered with, that each
+    command's output states that refusal, and that the deployment kept its
+    revision.
     """  # noqa: D205
     updates = []
+    outputs = []
     with served(deployments, repository, serving, degree=degree) as server:
         traffic = chat.Traffic(
             server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
         )
         try:
             traffic.served(len(PROMPTS))
+            revision = admin.current(server).revision
             for _ in range(attempts):
                 after_event = admin.now(server)
                 response = add_kernels(server, repository, defective)
                 assert response.code != 0, response.output
+                outputs.append(response.output)
                 updates.append(
                     admin.wait_for_log(
                         server,
@@ -491,9 +568,23 @@ def refused(
                 # The serving generation keeps responding.
                 completed = traffic.completed
                 traffic.served(completed + len(PROMPTS))
+            kept = admin.current(server).revision
         finally:
             traffic.stop()
         pairs = compared(server)
+        verified = logged(server, VERIFIED)
+
+    if divergence:
+        for output in outputs:
+            assert DIVERGENCE.search(output), output
+        for update in updates:
+            assert DIVERGENCE.search(update["failure"]["reason"]), update
+        assert len(verified) == attempts, verified
+        for line in verified:
+            assert line["verdict"] == "Refused", line
+            assert int(line["poison_tampered_bytes"]) == 0, line
+            assert int(line["non_finite_rows"]) == 0, line
+        assert kept == revision, (revision, kept)
 
     operators = set()
     for update in updates:
@@ -524,8 +615,8 @@ def rolled_back(
     deployments: Deployments, repository: Path, degree: int
 ) -> None:
     """Serve the model alone over `degree` GPUs, run the command that adds the
-    reduced adds while requests run, interrupt it once the generation is on
-    trial, and hold that the update rolled back with no failed request and
+    two-pass kernel while requests run, interrupt it once the generation is
+    on trial, and hold that the update rolled back with no failed request and
     the kept generation kept responding.
     """  # noqa: D205
     with served(deployments, repository, MODEL, degree=degree) as server:
@@ -537,7 +628,7 @@ def rolled_back(
             traffic.served(len(PROMPTS))
             after_event = admin.now(server)
 
-            write_kernels(server, repository, REDUCED)
+            write_kernels(server, repository, TWO_PASS)
             command = subprocess.Popen(
                 [str(server.executable), "serve", str(server.package)],
                 env=dict(server.environment),
@@ -579,10 +670,13 @@ def rolled_back(
 def test_a_kernel_package_is_verified_and_commits_under_load(
     deployments: Deployments, repository: Path
 ) -> None:
-    """Adding a kernel package while requests run is verified in the shadow
-    sandbox within tolerance, and the update commits with no failed request.
+    """Adding a kernel package whose kernel computes the built-in kernel's
+    outputs while requests run is verified in the shadow sandbox with no
+    difference measured, and the update commits with no failed request.
     """  # noqa: D205
-    committed(deployments, repository, (MODEL, chunked(1024)))
+    _, verified = committed(deployments, repository, (MODEL, TWO_PASS))
+
+    assert_identical(verified)
 
 
 def test_a_kernel_beyond_tolerance_is_refused(
@@ -602,18 +696,23 @@ def test_a_kernel_beyond_tolerance_is_refused(
 def test_a_kernel_that_replaces_the_module_kernel_commits(
     deployments: Deployments, repository: Path
 ) -> None:
-    """A deployment serving the chunked kernel that changes its chunk while
-    requests run is verified within tolerance and commits with no failed
-    request; started again, it finds every module its revision records.
+    """A deployment serving the two-pass kernel that changes its blocks'
+    thread count while requests run is verified with no difference measured
+    and commits with no failed request; started again, it finds every module
+    its revision records.
     """  # noqa: D205
-    recorded, _ = committed(
-        deployments, repository, (chunked(1024), chunked(256))
+    recorded, verified = committed(
+        deployments, repository, (TWO_PASS, two_pass(128))
     )
 
+    assert_identical(verified)
+
     # Started again, the deployment finds every module of its start by the
-    # key its revision records, the update's chunked kernel among them, and
+    # key its revision records, the update's two-pass kernel among them, and
     # compiles none.
-    with served(deployments, repository, chunked(256), log="restart") as server:
+    with served(
+        deployments, repository, two_pass(128), log="restart"
+    ) as server:
         found = logged(server, FOUND)
         restarted = module_keys(server)
     for start in found:
@@ -644,22 +743,26 @@ def test_a_kernel_beyond_tolerance_of_the_module_kernel_is_refused(
 def test_a_kernel_the_new_module_no_longer_registers_commits(
     deployments: Deployments, repository: Path
 ) -> None:
-    """A deployment serving the chunked kernel that goes back to the model
-    alone while requests run is verified within tolerance, and the update
-    commits with no failed request.
+    """A deployment serving the two-pass kernel that goes back to the model
+    alone while requests run is verified with no difference measured, and
+    the update commits with no failed request.
     """  # noqa: D205
-    committed(deployments, repository, (chunked(1024), MODEL))
+    _, verified = committed(deployments, repository, (TWO_PASS, MODEL))
+
+    assert_identical(verified)
 
 
 @pytest.mark.parametrize("degree", DEGREES)
-def test_a_tensor_parallel_group_verifies_its_reduced_adds_under_load(
+def test_a_tensor_parallel_group_verifies_a_kernel_package_under_load(
     deployments: Deployments, repository: Path, degree: int
 ) -> None:
-    """A tensor-parallel group that gains the kernel package's reduced add
-    while requests run is verified in a sandbox of every rank of the group,
-    within tolerance, and the update commits with no failed request.
+    """A tensor-parallel group that gains the two-pass kernel while requests
+    run is verified in a sandbox of every rank of the group with no
+    difference measured, and the update commits with no failed request.
     """  # noqa: D205
-    committed(deployments, repository, (MODEL, REDUCED), degree)
+    _, verified = committed(deployments, repository, (MODEL, TWO_PASS), degree)
+
+    assert_identical(verified)
 
 
 @pytest.mark.parametrize("degree", DEGREES)
@@ -667,11 +770,20 @@ def test_a_tensor_parallel_group_refuses_a_reduced_add_beyond_tolerance(
     deployments: Deployments, repository: Path, degree: int
 ) -> None:
     """A reduced add that differs from the built-in one beyond tolerance is
-    refused by a tensor-parallel group while the update prepares, its
-    diagnosis compares the reduced add with the base's on every rank, and
-    the group keeps serving its generation with no failed request.
+    refused by a tensor-parallel group while the update prepares: the
+    command fails stating the generation's divergence, every replayed row
+    finite, its diagnosis compares the reduced add with the base's on every
+    rank, and the group keeps its revision and keeps serving its generation
+    with no failed request.
     """  # noqa: D205
-    pairs = refused(deployments, repository, MODEL, DEFECTIVE_REDUCED, degree)
+    pairs = refused(
+        deployments,
+        repository,
+        MODEL,
+        DEFECTIVE_REDUCED,
+        degree,
+        divergence=True,
+    )
 
     functions = {pair["function"] for pair in pairs}
     assert functions == {"all_reduce_add_rms_norm"}, functions
@@ -779,14 +891,14 @@ def test_a_module_that_changes_the_attention_compares_it_with_the_serving_one(
     deployments: Deployments, repository: Path
 ) -> None:
     """A module whose attention computes with the Triton programs (with the
-    chunked add) is verified by the colocated sanitizer against pinned Gen 0
+    two-pass norm) is verified by the colocated sanitizer against pinned Gen 0
     GoldenRef on real ReplayBuffer traffic within the self-calibrated B/2
     NumericGate bound and commits with zero bystander poison tampering.
     """  # noqa: D205
     _, verified = committed(deployments, repository, (MODEL, TRITON_ATTENTION))
 
-    # Whole-model NumericGate admits the Triton attention + chunked-add
-    # generation directly without running post-rejection operator diagnostics.
+    # Whole-model NumericGate admits the Triton attention generation
+    # directly without running post-rejection operator diagnostics.
     rest = verified[0]["rest"]
     assert verified[0]["verdict"] == "Admitted", verified
     assert int(verified[0]["poison_tampered_bytes"]) == 0, verified
@@ -821,22 +933,17 @@ QWEN36 = ("qwen36", "qwen36")
 FLASH_NEXT = ("qwen4-exp", "qwen4_exp")
 
 
-#: The registration of the kernel package ``chunked-rms-norm`` for every
-#: ``add_rms_norm`` call of a model, traversing a row in chunks of 1024
-#: elements.
-CHUNKED_ADDS = "chunked_rms_norm::register(1024);"
-
-#: The registration of the kernel package for every residual add of a model,
-#: reduced over a tensor-parallel group (``all_reduce_add_rms_norm``) or not.
-REDUCED_ADDS = "chunked_rms_norm::register_reduced(1024);"
+#: The registration of the kernel package ``two-pass-rms-norm`` for every
+#: ``rms_norm`` call of a model, in blocks of 256 threads.
+TWO_PASS_NORM = "two_pass_rms_norm::register(256);"
 
 
 def _model_main(crate: str, kernel: str | None) -> str:
     """The ``main`` of a deployment that registers the model crate `crate`
-    and, with `kernel` (:data:`CHUNKED_ADDS`, :data:`REDUCED_ADDS`), also
-    the kernel package ``chunked-rms-norm`` as `kernel` registers it: a
-    kernel other than the base's, at a function every step of the model
-    computes, verifications among them.
+    and, with `kernel` (:data:`TWO_PASS_NORM`), also the kernel package
+    ``two-pass-rms-norm``: a kernel other than the base's, at a function
+    every step of the model computes on one GPU and over a tensor-parallel
+    group alike, verifications among them.
     """  # noqa: D205
     registered = f"    {kernel}\n" if kernel else ""
     return f"fn main() {{\n    {crate}::register();\n{registered}}}\n"
@@ -848,12 +955,11 @@ def _kernel_generation(
     name: str,
     options: Config,
     model: tuple[str, str] = QWEN36,
-    kernel: str = CHUNKED_ADDS,
 ) -> dict[str, Any]:
     """Serve the model package `model` (:data:`QWEN36`, :data:`FLASH_NEXT`)
     with `options` and, while a closed loop of greedy requests runs, apply
-    the same package with the kernel package ``chunked-rms-norm`` registered
-    beside the model as `kernel` registers it.
+    the same package with the kernel package ``two-pass-rms-norm`` registered
+    beside the model (:data:`TWO_PASS_NORM`).
 
     Holds what every such update states: it is a generation the engine's
     shadow sandbox verified within the deployment's shadow bounds, it
@@ -896,9 +1002,9 @@ def _kernel_generation(
                 server.package,
                 current,
                 dependencies=packages.path_dependencies(
-                    repository, package, "chunked-rms-norm"
+                    repository, package, "two-pass-rms-norm"
                 ),
-                main=_model_main(crate, kernel),
+                main=_model_main(crate, TWO_PASS_NORM),
             )
             record = admin.revision(admin.run(server))
 
@@ -951,7 +1057,7 @@ def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
     speculating three drafts, so every step past a prompt is a verification
     whose rows each take the request's token and its drafts. While a closed
     loop of greedy requests runs, the package gains the kernel package
-    ``chunked-rms-norm``, which covers the base's ``add_rms_norm`` for every
+    ``two-pass-rms-norm``, which covers the base's ``rms_norm`` for every
     call of the model. The sandbox computes its probe steps with the
     generation within the deployment's shadow bounds; the update commits,
     no request fails, requests keep completing on the new kernel, and every
@@ -981,13 +1087,13 @@ def test_a_speculating_groups_kernel_generation_is_verified_and_commits(
 
     Qwen3.6 serves over four GPUs of a tensor-parallel group with its
     multi-token-prediction head speculating three drafts. While a closed
-    loop of greedy requests runs, the package gains the kernel package's
-    reduced adds (``register_reduced``), which cover every residual add of
-    the group. The sandbox verifies the generation on every rank; the update
-    switches, stands its trial and commits, no request fails, requests keep
-    completing on the new kernel, and every response of a prompt kept across
-    and after the switch holds by vLLM's near-tie rule to the responses of
-    its prompt served before the update.
+    loop of greedy requests runs, the package gains the kernel package
+    ``two-pass-rms-norm``, which covers the base's ``rms_norm`` on every
+    rank of the group. The sandbox verifies the generation on every rank; the
+    update switches, stands its trial and commits, no request fails, requests
+    keep completing on the new kernel, and every response of a prompt kept
+    across and after the switch holds by vLLM's near-tie rule to the responses
+    of its prompt served before the update.
     """  # noqa: D205
     name = "qwen36-live-speculating-group"
     options = merged(
@@ -999,9 +1105,7 @@ def test_a_speculating_groups_kernel_generation_is_verified_and_commits(
             "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
         },
     )
-    _kernel_generation(
-        deployments, repository, name, options, kernel=REDUCED_ADDS
-    )
+    _kernel_generation(deployments, repository, name, options)
 
 
 @pytest.mark.model("qwen3.6")
@@ -1014,7 +1118,7 @@ def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
 
     Qwen3.6 serves as its model package without drafts. While a closed loop
     of greedy requests runs, the package gains the kernel package
-    ``chunked-rms-norm``. The sandbox advances the recurrent states of its
+    ``two-pass-rms-norm``. The sandbox advances the recurrent states of its
     own probe requests through its prompts and decodes with the generation,
     within the deployment's shadow bounds; the update commits, no request fails,
     requests keep completing on the new kernel, and every response kept
@@ -1044,7 +1148,7 @@ def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
     launches kernels that write tables its load allocates, which the
     sandbox's model of the generation computes with as the serving model
     does. While a closed loop of greedy requests runs, the package gains the
-    kernel package ``chunked-rms-norm``, a generation of other modules, whose
+    kernel package ``two-pass-rms-norm``, a generation of other modules, whose
     model the sandbox opens over the serving weights; the sandbox passes it
     within the deployment's shadow bounds, the update commits, no request
     fails, requests keep completing on the new kernel, and every response

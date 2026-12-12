@@ -20,7 +20,7 @@ observation store (``/admin/query``) and the deployment's log:
   host code alone: a program, which mounts the new schedule over the serving
   one at the next step and commits at once, handing it the serving one's
   soft state. Then a change that adds the kernel package
-  ``chunked-rms-norm`` and changes the schedule again is a generation, which
+  ``two-pass-rms-norm`` and changes the schedule again is a generation, which
   mounts its schedule at its switch and stands a trial; the command is
   interrupted on trial, which rolls the generation back: the schedule on
   trial is unmounted and the one it covered serves again. No request of the
@@ -262,7 +262,7 @@ fn main() {
 }
 """
 
-#: A generation: the kernel package `chunked-rms-norm` added, and the
+#: A generation: the kernel package `two-pass-rms-norm` added, and the
 #: schedule by role again.
 GENERATION_MAIN = """
 use schedules::arrival::Arrival;
@@ -272,7 +272,7 @@ use schedules::hierarchical::{
 
 fn main() {
     qwen3::register();
-    chunked_rms_norm::register(1024);
+    two_pass_rms_norm::register(256);
     register(Division::role(0.5));
     register_child(PREFILL, Arrival::default());
     register_child(DECODE, Arrival::default());
@@ -332,7 +332,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
         dependencies=packages.path_dependencies(
             repository,
             "qwen3",
-            "chunked-rms-norm",
+            "two-pass-rms-norm",
             "schedules",
         ),
         main=ROLE_MAIN,

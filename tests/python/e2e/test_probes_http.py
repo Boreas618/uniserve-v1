@@ -21,7 +21,7 @@ of greedy requests. One run shows the probes' whole life:
    functions of the model's module inside ``forward`` (the attention's and
    the MLP's), which the rank's probed copy of the module brackets with the
    same stamps: ``forward_seconds`` by function.
-3. **Judged.** The crate gains the kernel package ``chunked-rms-norm``: the
+3. **Judged.** The crate gains the kernel package ``two-pass-rms-norm``: the
    engine's colocated sanitizer replays real traffic with both sides, and
    ``agreement`` counts the positions compared and those chosen otherwise.
 4. **Detached.** The crate drops ``latency``: the update captures the graphs
@@ -135,7 +135,7 @@ def forward_time(directory: Path, repository: Path) -> Path:
 #: Non-default ``register(...)`` arguments for packages whose registration takes
 #: a parameter.
 PACKAGE_ARGS: dict[str, str] = {
-    "chunked-rms-norm": "1024",
+    "two-pass-rms-norm": "256",
 }
 
 
@@ -380,7 +380,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                 "qwen3",
                 "latency",
                 "agreement",
-                "chunked-rms-norm",
+                "two-pass-rms-norm",
                 extra={"forward-time": probe},
             )
             admin.revision(judged)
@@ -396,7 +396,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
 
             # 4. `latency` detached: the graphs carry no stamp.
             detached = compose(
-                server, repository, "qwen3", "agreement", "chunked-rms-norm"
+                server, repository, "qwen3", "agreement", "two-pass-rms-norm"
             )
             admin.revision(detached)
             traffic.served(traffic.completed + len(PROMPTS))
