@@ -530,8 +530,9 @@ impl Scheduler {
     /// from the writable half's surplus instead of evicting cached blocks: an expansion of `ro`
     /// was emitted for `lack_bytes` now, or one is already in flight. `rw_reserve_bytes` is the
     /// writable half's step reserve, which the policy keeps mapped with its held units and a
-    /// one-quantum hysteresis band. `false` when the policy refuses (the writable half has no
-    /// surplus, its tail is pinned, a session shares the pair, a bound or a drain is active),
+    /// one-quantum hysteresis band. `false` when a running request waits for room in the
+    /// writable half ([`Scheduler::writable_awaited`]) or the policy refuses (the writable half has
+    /// no surplus, its tail is pinned, a session shares the pair, a bound or a drain is active),
     /// and the caller evicts. The shift itself runs on the update thread, never on a step.
     pub(in crate::scheduler) fn grow_immutable(
         &mut self,
@@ -547,6 +548,14 @@ impl Scheduler {
         };
         if growing(self) {
             return true;
+        }
+        // A segment shifted back to the writable half for a request that fell short stays there
+        // until the request placed its pages, so the two shifts never chase each other.
+        if self
+            .dual_pair(ro)
+            .is_some_and(|(rw, _)| self.writable_awaited(rw))
+        {
+            return false;
         }
         self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
     }

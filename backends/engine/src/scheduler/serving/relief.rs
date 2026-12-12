@@ -2231,6 +2231,18 @@ impl Scheduler {
         Ok(self.room_now_holds(&wanted).then_some(false))
     }
 
+    /// Whether a request running on a group that places pages in writable arena `rw` waits for
+    /// room there: its last step found none and has not been placed since
+    /// (`ExecutionState::lacked`).
+    pub(in crate::scheduler) fn writable_awaited(&self, rw: u32) -> bool {
+        self.exec.lacked.iter().any(|(request, pages)| {
+            self.requests.homes.get(request).is_some()
+                && pages
+                    .iter()
+                    .any(|(&(arena, _, _), &count)| arena == rw && count > 0)
+        })
+    }
+
     /// Whether the allocator places `places` (pages per size) now, each size in the arena its
     /// pages name: the slots of each size free now (`Fit::now`), the room a step's shortage is
     /// decided by ([`Scheduler::relieve`] counts `Fit::now` of `Allocator::room` for the arena a
