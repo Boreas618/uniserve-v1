@@ -1768,15 +1768,15 @@ fn tables_through_changes(handed: bool) -> Vec<Vec<(Segment, u32, u32)>> {
     let run = [(segment(1, 0), 2), (segment(1, 1), 2), (segment(1, 2), 2)];
     serving.grant(units.clone(), 0, &run).unwrap();
 
-    // Its target, epoch 2, maps the middle segment's storage and allocates a segment of its
-    // own that it has not put yet, which its head grants past epoch 1's.
+    // Its target, epoch 2, maps the storage of the table's first two segments, the prefix a
+    // successor imports, and allocates a segment of its own that it has not put yet.
     pass_on(&mut server);
     let target_claim = daemon
         .claim(Claimant::Head, 2, ranks.clone(), Vec::new())
         .unwrap();
     let mut target_rank = epoch_worker(&server.socket, scope("text", 0), 2, target_claim);
     target_rank
-        .get(vec![key(11)], Mode::Standby, Vec::new())
+        .get(vec![key(10), key(11)], Mode::Standby, Vec::new())
         .unwrap();
     let own = device(10, Some(segment(2, 0)));
     target_rank
@@ -1785,12 +1785,9 @@ fn tables_through_changes(handed: bool) -> Vec<Vec<(Segment, u32, u32)>> {
     let mut target = engine_head(&server.socket, 2, target_claim);
     let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
     tables.push(opened.segments[UNITS].clone());
-    target
-        .grant(units.clone(), 6, &[(segment(2, 0), 2)])
-        .unwrap();
 
-    // Epoch 1's engine and ranks end, and the commit retires it: what only epoch 1 held leaves
-    // the table, the segment epoch 2 maps and the one it granted stay.
+    // Epoch 1's engine and ranks end, and the commit retires it: the last segment, whose storage
+    // only epoch 1 held, leaves the table, and the two epoch 2 maps stay.
     pass_on(&mut server);
     serving.close_pool().unwrap();
     rank.close().unwrap();
@@ -1807,9 +1804,9 @@ fn tables_through_changes(handed: bool) -> Vec<Vec<(Segment, u32, u32)>> {
     };
     tables.push(reopened(&mut target));
 
-    // Epoch 2's head grants a run over the units epoch 1's segments left.
+    // Epoch 2's head grants its own segment over the units epoch 1's last segment left.
     pass_on(&mut server);
-    target.grant(units, 0, &[(segment(2, 1), 2)]).unwrap();
+    target.grant(units, 4, &[(segment(2, 0), 2)]).unwrap();
     tables.push(reopened(&mut target));
     tables
 }
@@ -1829,11 +1826,11 @@ fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh(
                 (segment(1, 1), 2, 2),
                 (segment(1, 2), 4, 2),
             ],
-            vec![(segment(1, 1), 2, 2), (segment(2, 0), 6, 2)],
+            vec![(segment(1, 0), 0, 2), (segment(1, 1), 2, 2)],
             vec![
-                (segment(2, 1), 0, 2),
+                (segment(1, 0), 0, 2),
                 (segment(1, 1), 2, 2),
-                (segment(2, 0), 6, 2),
+                (segment(2, 0), 4, 2),
             ],
         ]
     );
