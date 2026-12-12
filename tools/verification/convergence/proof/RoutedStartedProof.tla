@@ -85,8 +85,8 @@ LEMMA LifeKept ==
     BY <1>1, <1>0 DEF vars, engineVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
              \/ (\E s \in Steers : Steer(s))
-             \/ Wake \/ TakeEnd \/ RetainWeights
-    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, OutsideDaemon
+             \/ Wake \/ TakeEnd \/ RetainWeights \/ RetireKept
+    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, RetireKept, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE LiveKept
       BY <1>3
@@ -298,7 +298,7 @@ LEMMA EndsOfStarted ==
         <4> QED
           BY <1>0, <4>1 DEF End, Outcome
       <3>6. CASE m.k = "stop"
-        <4>1. e \in {End(Outcome("done"), Stopped(env, m.launch))}
+        <4>1. e \in {End(Outcome("done"), Stopped(env, m.launch)), End(Outcome("done"), env)}
                     \cup IfEnd(TRUE, "unknown", env)
                     \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
                     \cup (IF [k |-> "stop", launch |-> m.launch] \in Leases
@@ -673,6 +673,16 @@ LEMMA RouteNext ==
       BY Assumptions DEF ConstantsOK, InputS, InputOK, InputKinds
     <2> QED
       BY <2>1, <2>2, <1>2 DEF DaemonActs
+  <1>8. CASE RetireKept
+    <2> DEFINE hs == {ServingNodes[i].host : i \in DOMAIN ServingNodes}
+                     \cup {Info[l].host : l \in {x \in Launches : Info[x].epoch \in d.retire}}
+               input == [k |-> "retire", nodes |-> ServingNodes, hosts |-> Sorted(hs)]
+    <2>1. DaemonActs(input, exits) /\ UNCHANGED <<replies, reports>>
+      BY <1>8 DEF RetireKept
+    <2>2. InputS(input)
+      BY DEF InputS, InputOK, InputKinds
+    <2> QED
+      BY <2>1, <2>2, <1>2 DEF DaemonActs
   <1>9. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE RouteEnvInv'
       BY <1>9
@@ -934,7 +944,7 @@ LEMMA RouteNext ==
     <2> QED
       BY <2>1, <1>0, <1>a, <1>b, <1>c DEF RouteEnvInv
   <1> QED
-    BY <1>1, <1>3, <1>4, <1>4a, <1>5, <1>6, <1>7, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>3, <1>4, <1>4a, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 (* C4.                                                                      *)
@@ -1010,6 +1020,16 @@ LEMMA RoutedStep ==
       BY Assumptions DEF ConstantsOK, InputS, InputOK, InputKinds
     <2> QED
       BY <2>1, <2>2, <1>a DEF DaemonActs
+  <1>7. CASE RetireKept
+    <2> DEFINE hs == {ServingNodes[i].host : i \in DOMAIN ServingNodes}
+                     \cup {Info[l].host : l \in {x \in Launches : Info[x].epoch \in d.retire}}
+               input == [k |-> "retire", nodes |-> ServingNodes, hosts |-> Sorted(hs)]
+    <2>1. DaemonActs(input, exits)
+      BY <1>7 DEF RetireKept
+    <2>2. InputS(input)
+      BY DEF InputS, InputOK, InputKinds
+    <2> QED
+      BY <2>1, <2>2, <1>a DEF DaemonActs
   <1>8. CASE \E x \in Executors : Perform(x)
     BY <1>8 DEF Perform
   <1>9. CASE \E l \in Launches :
@@ -1057,7 +1077,7 @@ LEMMA RoutedStep ==
               \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>11 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, Follow, RoleSwitch
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
 
 THEOREM RoutedStartedHolds == Spec => RoutedStarted
   <1>1. Inv /\ [Next]_vars
