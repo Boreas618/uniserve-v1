@@ -324,8 +324,8 @@ impl EpochLoop {
         let inputs = PrepareInputs {
             generation,
             stated_graphs,
-            builtins,
-            package,
+            builtins: Arc::unwrap_or_clone(builtins),
+            package: package.map(Arc::unwrap_or_clone),
             next_drafts,
             next_drafter,
             serving_options,
@@ -451,8 +451,15 @@ impl EpochLoop {
             return self.operated(front, id, Err(error));
         }
         let replaced = (
-            std::mem::replace(&mut self.generations.options.builtins, builtins.clone()),
-            std::mem::replace(&mut self.generations.options.package, package.clone()),
+            Arc::unwrap_or_clone(std::mem::replace(
+                &mut self.generations.options.builtins,
+                Arc::new(builtins.clone()),
+            )),
+            std::mem::replace(
+                &mut self.generations.options.package,
+                package.clone().map(Arc::new),
+            )
+            .map(Arc::unwrap_or_clone),
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
@@ -463,7 +470,7 @@ impl EpochLoop {
         {
             probing.serve(
                 &self.generations.options.builtins,
-                self.generations.options.package.as_ref(),
+                self.generations.options.package.as_deref(),
             );
         }
         let _ = self.services.controller.invalidate();
@@ -490,7 +497,7 @@ impl EpochLoop {
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
             let target_lost = slot.with_host(
                 version,
-                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                || build_controllers(&builtins, package.as_deref(), &store, &egress),
                 |host, fresh| {
                     if fresh && !launch_states.is_empty() {
                         host.restore_policies(&launch_states);
@@ -594,7 +601,7 @@ impl EpochLoop {
             let asked = controllers::Asked::of(&ctx);
             let tuned = slot.with_host(
                 version,
-                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                || build_controllers(&builtins, package.as_deref(), &store, &egress),
                 |host, _| host.tune_with_policies(&options, ctx, asked, &incoming_states),
             )?;
 
@@ -813,7 +820,7 @@ impl EpochLoop {
             if let Some(probing) = engine.observability.probing.as_ref() {
                 probing.serve(
                     &self.generations.options.builtins,
-                    self.generations.options.package.as_ref(),
+                    self.generations.options.package.as_deref(),
                 );
             }
             self.services.reset_packages();
@@ -1149,7 +1156,7 @@ impl EpochLoop {
             if let Some(probing) = engine.observability.probing.as_ref() {
                 probing.serve(
                     &self.generations.options.builtins,
-                    self.generations.options.package.as_ref(),
+                    self.generations.options.package.as_deref(),
                 );
             }
             self.services.reset_packages();
