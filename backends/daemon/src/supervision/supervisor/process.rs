@@ -144,6 +144,12 @@ pub(super) struct Process {
     /// `control`. `false` for standby failover replicas and retained previous-build processes,
     /// keeping them isolated in dedicated OS processes.
     pub(super) shared: bool,
+    /// Whether the process subscribed to CUPTI (`true`) or kept it unloaded (`false`) as its
+    /// first epoch started (`profiling_config.counters`): CUPTI is subscribed or kept unloaded
+    /// once per process, so only an epoch of the same setting may be multiplexed into it.
+    /// `None` for a process adopted from a daemon that did not record it, which takes no
+    /// further epoch.
+    pub(super) counters: Option<bool>,
     pub(super) child: Child,
     /// Daemon end of the local `--host-control` Unix socketpair; `None` when `!shared` or closed.
     pub(super) control: Option<Connection>,
@@ -188,20 +194,24 @@ impl Process {
         })
     }
 
-    /// Whether this process accepts new `ToHost::SpawnEpoch` multiplexing right now.
-    pub(super) fn accepts_shared(&self, build: &str, now: Instant) -> bool {
+    /// Whether this process accepts new `ToHost::SpawnEpoch` multiplexing right now for an epoch
+    /// of build `build` whose CUPTI counters are `counters` (`profiling_config.counters`).
+    pub(super) fn accepts_shared(&self, build: &str, counters: bool, now: Instant) -> bool {
         self.shared
             && self.build == build
+            && self.counters == Some(counters)
             && self.ready
             && self.draining.is_none()
             && self.control.is_some()
             && !self.has_overdue_stop(now)
     }
 
-    /// Whether this process is a newly spawned shared process awaiting `FromHost::Hello`.
-    pub(super) fn awaiting_hello(&self, build: &str) -> bool {
+    /// Whether this process is a newly spawned shared process awaiting `FromHost::Hello` that an
+    /// epoch of build `build` whose CUPTI counters are `counters` may queue into.
+    pub(super) fn awaiting_hello(&self, build: &str, counters: bool) -> bool {
         self.shared
             && self.build == build
+            && self.counters == Some(counters)
             && !self.ready
             && self.draining.is_none()
             && self.control.is_some()
@@ -310,6 +320,7 @@ impl Process {
         Ok(ProcessSnapshot {
             build: self.build,
             shared: self.shared,
+            counters: self.counters,
             pid: self.child.id(),
             pidfd: fds.push(pidfd),
             reason_fd: reason.map(|fd| fds.push(fd)),
@@ -334,6 +345,10 @@ pub(crate) struct DrainingSnapshot {
 pub(crate) struct ProcessSnapshot {
     pub(crate) build: String,
     pub(crate) shared: bool,
+    /// The process's CUPTI setting ([`Process::counters`]); absent from the snapshot of a daemon
+    /// that did not record it.
+    #[serde(default)]
+    pub(crate) counters: Option<bool>,
     pub(crate) pid: u32,
     pub(crate) pidfd: usize,
     pub(crate) reason_fd: Option<usize>,
