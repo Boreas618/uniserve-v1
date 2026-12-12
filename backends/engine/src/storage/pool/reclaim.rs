@@ -123,6 +123,11 @@ impl KvStorage {
         self.arena.rehome_dual(subregion)
     }
 
+    /// The live `MutableArena` (`kv_rw`) segment demand floor, or `None` outside dual-arena mode.
+    pub(crate) fn dual_rw_demand(&self) -> Option<u32> {
+        self.arena.dual_rw_demand()
+    }
+
     /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor so
     /// demand-driven `epoch::grow` allocates directly into `kv_rw` before filling `kv_ro`.
     pub(crate) fn set_dual_rw_demand(&mut self, demand_segments: u32) {
