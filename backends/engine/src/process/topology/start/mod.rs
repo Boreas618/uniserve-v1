@@ -1083,7 +1083,7 @@ pub(crate) fn start(
         route.serve_peer_slot_asks();
         crate::process::control::host::publish_serving_route(
             &route,
-            true,
+            None,
             local_devices,
             remote_groups,
         );

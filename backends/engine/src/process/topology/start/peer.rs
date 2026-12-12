@@ -248,9 +248,14 @@ pub(super) fn start_peer(
         .iter()
         .filter_map(|worker| Some((worker.device()?, worker.group())))
         .collect();
+    let scheduler = launch
+        .world
+        .as_ref()
+        .context("a peer engine process serves an engine of no world")?
+        .scheduler;
     crate::process::control::host::publish_serving_route(
         &route,
-        false,
+        Some(scheduler),
         local_devices,
         std::collections::BTreeSet::new(),
     );
