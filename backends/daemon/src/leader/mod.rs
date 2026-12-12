@@ -880,8 +880,27 @@ impl Leader {
         self.submit_routed(request, None, None).await
     }
 
-    /// Takes over an in-flight engine request stream adopted across a daemon `exec` on `replica`,
-    /// with what the request's events carried across it (`continuity`).
+    /// Waits until every serving engine's connection wrote the request commands queued on it
+    /// ([`EngineClient::flush`]): an exec calls it once the responses it pauses handed their
+    /// streams over or cancelled them, so the cancellations reach the engines before this
+    /// process exits. Blocks the calling thread.
+    pub(crate) fn flush_engines(&self) {
+        for replica in self.replicas() {
+            if let Some(client) = replica.client() {
+                client.flush();
+            }
+        }
+    }
+
+    /// Takes over an in-flight engine request stream adopted across a daemon `exec` on the
+    /// replica at position `replica` of the serving replicas, as the checkpoint placed it
+    /// (`RequestEvents::placement`), with what the request's events carried across it
+    /// (`continuity`).
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming the position, when no replica stands at it: the request's engine identity
+    /// names a request on that replica's engine alone, so no other engine may be asked for it.
     pub(crate) fn take_over(
         &self,
         replica: usize,
@@ -891,12 +910,13 @@ impl Leader {
         continuity: &Continuity,
     ) -> Result<RequestEvents, SubmitError> {
         let replicas = self.replicas();
-        let target = replicas
-            .get(replica)
-            .or_else(|| replicas.first())
-            .ok_or_else(|| {
-                SubmitError::Unavailable("no replica available for takeover".to_owned())
-            })?;
+        let target = replicas.get(replica).ok_or_else(|| {
+            SubmitError::Unavailable(format!(
+                "the request was handed over on replica {replica}, and the deployment serves {} \
+                 replica(s)",
+                replicas.len()
+            ))
+        })?;
         target.take_over(engine_request, consumed, record, continuity)
     }
 

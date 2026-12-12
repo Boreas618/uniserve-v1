@@ -23,6 +23,7 @@ use super::checkpoint::StreamSnapshot;
 use super::responses::{
     ActiveStreams, Response, Resume, StreamPermit, drive_compute_request, drive_subscription,
     end_unfinished, refuse_compute, response_head_deadline, resume_compute_request, serve_job,
+    take_over_compute_request,
 };
 use crate::config::ServerConfig;
 use crate::connections::{ADMIN_LISTENER, ByteDecision, ConnectionManager, Consumer, StreamStart};
@@ -139,13 +140,24 @@ impl Bridge {
                     return;
                 };
                 let (conn_id, streamed) = (stream.conn_id, stream.streamed);
+                // The takeovers go out here, before the response's task starts: a response that
+                // does not start cancels the streams it took over as they drop.
+                let adopted = match take_over_compute_request(&leader, &recorder, stream) {
+                    Ok(adopted) => adopted,
+                    Err(error) => {
+                        warn!(conn_id, %error, "taking over in-flight compute stream after exec failed");
+                        conns.close_connection(conn_id);
+                        recorder.requests().ended(true);
+                        return;
+                    }
+                };
                 let response_conns = Arc::clone(&conns);
                 let leader = Arc::clone(&leader);
                 let unfinished = recorder.clone();
                 let recorder = recorder.clone();
                 let permit = streams.admit_unbounded();
                 let request_timeout = leader.server_config().request_timeout;
-                let started = streams.spawn(conn_id, streamed, Some(permit), |pause, permit| {
+                let started = streams.spawn(Some(permit), |pause, permit| {
                     let response = Response {
                         conn_id,
                         leader,
@@ -154,7 +166,7 @@ impl Bridge {
                         pause,
                         permit,
                     };
-                    resume_compute_request(response, stream, request_timeout)
+                    resume_compute_request(response, adopted, request_timeout)
                 });
                 if !started {
                     end_unfinished(&conns, conn_id, streamed);
@@ -750,42 +762,39 @@ impl Bridge {
         let (leader, recorder) = (Arc::clone(&self.leader), self.recorder.clone());
         let response_conns = Arc::clone(&conns);
         let request_timeout = server.request_timeout;
-        let started = self
-            .streams
-            .spawn(dialed, task.streamed, permit, |pause, permit| {
-                let response = Response {
-                    conn_id: dialed,
-                    leader,
-                    recorder,
-                    conns: response_conns,
-                    pause,
-                    permit,
-                };
-                async move {
-                    if !overloaded {
-                        drive_compute_request(response, task, routes, request_timeout, arrived)
-                            .await;
-                    } else {
-                        let Response {
-                            conn_id,
-                            leader,
-                            recorder,
-                            conns,
-                            ..
-                        } = response;
-                        refuse_compute(
-                            leader,
-                            recorder,
-                            conns,
-                            conn_id,
-                            task.session,
-                            proto::request::RejectionKind::Overloaded,
-                            "Too many concurrent requests".to_owned(),
-                        )
-                        .await;
-                    }
+        let started = self.streams.spawn(permit, |pause, permit| {
+            let response = Response {
+                conn_id: dialed,
+                leader,
+                recorder,
+                conns: response_conns,
+                pause,
+                permit,
+            };
+            async move {
+                if !overloaded {
+                    drive_compute_request(response, task, routes, request_timeout, arrived).await;
+                } else {
+                    let Response {
+                        conn_id,
+                        leader,
+                        recorder,
+                        conns,
+                        ..
+                    } = response;
+                    refuse_compute(
+                        leader,
+                        recorder,
+                        conns,
+                        conn_id,
+                        task.session,
+                        proto::request::RejectionKind::Overloaded,
+                        "Too many concurrent requests".to_owned(),
+                    )
+                    .await;
                 }
-            });
+            }
+        });
         if !started {
             // An exec's pause keeps the response from starting: it ends at once.
             conns.close_connection(dialed);
@@ -831,7 +840,7 @@ impl Bridge {
         let unfinished = self.recorder.clone();
         let start: StreamStart = Box::new(move |_delivered| {
             let response_conns = Arc::clone(&conns);
-            let started = streams.spawn(conn_id, streamed, permit, |pause, permit| {
+            let started = streams.spawn(permit, |pause, permit| {
                 response(Response {
                     conn_id,
                     leader,

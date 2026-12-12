@@ -2197,9 +2197,67 @@ impl RequestEvents {
         self.close(StreamCancelCause::DroppedStream);
     }
 
+    /// The position, among `replicas` (the serving replicas a daemon exec hands over, in the
+    /// order the next image adopts them), of the replica the next image goes on with this
+    /// request on; `Ok(None)` for a request [`Self::checkpoint`] hands over none of.
+    ///
+    /// A request that streams goes on with the replica whose engine feeds its stream
+    /// ([`EventStream::is_from`]): the request may have migrated to another engine since it was
+    /// submitted (an epoch change that moves every replica, a rollback), and engines number
+    /// their requests each on its own, so its engine identity names it on that engine alone. A
+    /// request handed over with its migration pending goes on with the replica whose hold it
+    /// migrates from, whose kept state its continuation reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming the engine or the hold, when no replica of `replicas` holds it: the next
+    /// image could not go on with the request, and the exec must not hand it over.
+    pub(crate) fn placement(
+        &self,
+        replicas: &[Arc<super::replica::Replica>],
+    ) -> Result<Option<usize>, String> {
+        if !self.open {
+            return Ok(None);
+        }
+        if self.pending.is_some() {
+            let hold = self.hold.as_ref().ok_or_else(|| {
+                "a request whose migration is pending has no hold to migrate from".to_owned()
+            })?;
+            return replicas
+                .iter()
+                .position(|replica| Arc::ptr_eq(&replica.hold, hold))
+                .map(Some)
+                .ok_or_else(|| {
+                    "the replica a pending migration moves from is not handed over".to_owned()
+                });
+        }
+        let Some(stream) = self
+            .stream
+            .as_ref()
+            .filter(|stream| stream.engine_id().is_some())
+        else {
+            return Ok(None);
+        };
+        replicas
+            .iter()
+            .position(|replica| {
+                replica
+                    .client()
+                    .is_some_and(|client| stream.is_from(&client))
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "the engine of epoch {} that streams the request is not handed over",
+                    stream.epoch()
+                )
+            })
+    }
+
     /// Checkpoints and detaches the request for a daemon exec, returning the choice's unified
     /// [`ChoiceSnapshot`] for the next image ([`Migrator::take_over`]): the engine stream it
-    /// takes over, at the events the consumer took, the request's record, and what its events
+    /// takes over, at the events the consumer took, on the replica at position `replica` of the
+    /// handed-over replicas ([`Self::placement`]), the request's record, and what its events
     /// carry (including [`RecoveryCursor`]); `None` for a request that ended, or that an engine
     /// dropped before admitting it.
     pub(crate) fn checkpoint(&mut self, replica: usize) -> Option<ChoiceSnapshot> {

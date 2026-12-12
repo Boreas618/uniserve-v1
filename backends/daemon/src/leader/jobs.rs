@@ -28,7 +28,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use proto::config::VideoJobs;
 use proto::request::wire::{JobFailure, JobRecord, JobStatus};
@@ -39,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::Leader;
+use super::replica::Replica;
 use super::wal::{Continuity, RequestEvents};
 
 /// Where a running job's driver stopped its request's event stream for an exec, as a change
@@ -71,10 +71,6 @@ pub(crate) struct SavedJob {
 
 /// What a driver answers an exec's pause with: where it stopped its stream.
 type Pause = oneshot::Sender<oneshot::Sender<ResumeToken>>;
-
-/// How long an exec's pause waits for a driver to stop at an event boundary: a driver waits on
-/// nothing but its request's next event, so it answers at once.
-const PAUSE_GRACE: Duration = Duration::from_secs(5);
 
 /// The media a completed job generated, held with its record until the record is removed.
 #[derive(Clone, Debug)]
@@ -259,13 +255,13 @@ impl Jobs {
                 .filter_map(|entry| Some((entry.record.id.clone(), entry.pause.take()?)))
                 .collect()
         };
+        // A driver waits on nothing but its request's next event, whose wait it leaves for the
+        // pause at once ([`drive`]), so each answer comes without a time bound of its own; a
+        // driver that ends its job instead drops the reply's sender with its pause.
         let stopped = pauses.into_iter().map(|(id, pause)| async move {
             let (reply, stopped) = oneshot::channel();
             pause.send(reply).ok()?;
-            let stream = tokio::time::timeout(PAUSE_GRACE, stopped)
-                .await
-                .ok()?
-                .ok()?;
+            let stream = stopped.await.ok()?;
             Some((id, stream))
         });
         let handed: BTreeMap<String, ResumeToken> = futures::future::join_all(stopped)
@@ -511,12 +507,14 @@ pub(crate) fn unix_now() -> u64 {
 /// A request that finishes without media, ends otherwise than completed, is refused or loses
 /// its stream fails its job. A cancelled record ends the request (its stream is cancelled). An
 /// exec's save ([`Jobs::save`]) stops the driver at an event boundary, handing its stream over
-/// as it stands on `replica`.
+/// on the replica of `replicas` (the serving replicas, as the exec hands them over) that serves
+/// the request at that moment; a request no handed-over replica serves fails its job instead.
 pub(crate) async fn drive(
     jobs: Arc<Jobs>,
     id: String,
-    (mut events, replica): (RequestEvents, usize),
+    mut events: RequestEvents,
     cancel: CancellationToken,
+    replicas: impl Fn() -> Vec<Arc<Replica>>,
     limits: impl Fn() -> VideoJobs,
 ) {
     let mut pause = jobs.attach(&id);
@@ -541,7 +539,18 @@ pub(crate) async fn drive(
                     pause = None;
                     continue;
                 };
-                let stream = events.checkpoint(replica).map(|saved| ResumeToken {
+                let replica = match events.placement(&replicas()) {
+                    Ok(replica) => replica,
+                    Err(error) => {
+                        events.cancel();
+                        break Err(refusal(
+                            500,
+                            "server_error",
+                            format!("the job's request cannot be handed over: {error}"),
+                        ));
+                    }
+                };
+                let stream = replica.and_then(|replica| events.checkpoint(replica)).map(|saved| ResumeToken {
                     replica: saved.replica,
                     engine_request: saved.engine_request,
                     consumed: saved.consumed,
@@ -667,11 +676,13 @@ pub(crate) fn resume(leader: &Arc<Leader>) {
         match taken {
             Ok(events) => {
                 let bounds = Arc::clone(leader);
+                let serving = Arc::clone(leader);
                 tokio::spawn(drive(
                     Arc::clone(&jobs),
                     id,
-                    (events, stream.replica),
+                    events,
                     cancel,
+                    move || serving.replicas(),
                     move || bounds.server_config().video_jobs,
                 ));
             }

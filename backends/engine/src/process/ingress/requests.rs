@@ -28,11 +28,19 @@
 //! took, so it counts as that consumer's last `Consumed` report: the credit the scheduler holds
 //! back does not depend on whether the previous front's own last report arrives before the
 //! takeover or after it.
+//!
+//! A front's streams end with the front's consumer. A hot restart ends every stream of the
+//! closing front by a command of its own: the predecessor cancels each stream it does not hand
+//! over on its own connection before it closes, and the successor takes each stream it was handed
+//! over (cancelling it after the takeover when it cannot go on with it). What remains to the
+//! engine are the connections' closes, the ends of a daemon that failed: a front that closes keeps
+//! its streams only while a successor it attached (`Attach`), or one it asked for whose dial has
+//! not ended, may still take them over; a front that closes with none, or whose successor closes
+//! after it, has its remaining streams cancelled, since no consumer reads them any more.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use proto::MappedMedia;
@@ -60,11 +68,14 @@ pub(in crate::process) struct ServingStreams {
     /// The engine's identity of each admitted or unconsumed-finished request, by
     /// `(front, front_local_id)`.
     pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
-    /// Disconnected daemon fronts awaiting optional takeover of active streams or unconsumed
-    /// `finished` journals, stamped with the instant `FrontClosed` arrived so orphaned streams are
-    /// cancelled and journals reclaimed once the typed takeover retention window
-    /// (`worker.join_timeout`) elapses.
-    pub(in crate::process) closed_fronts: HashMap<usize, Instant>,
+    /// Daemon fronts whose connection closed while a successor may still take their streams
+    /// over ([`Self::awaits_takeover`]).
+    pub(in crate::process) closed_fronts: HashSet<usize>,
+    /// The front each hot restart's successor front was attached from, by the successor's
+    /// front, until the successor closes.
+    pub(in crate::process) successors: HashMap<usize, usize>,
+    /// The attaches each front asked for (`Attach`) whose dial has not ended, by front.
+    pub(in crate::process) attaching: HashMap<usize, usize>,
     /// Monotonic engine request id allocator shared with `HandleBytes` span ids.
     pub(in crate::process) next_request: Arc<AtomicU64>,
     /// Requests queued at the pause gate in arrival order.
@@ -82,7 +93,9 @@ impl ServingStreams {
             streams: HashMap::new(),
             finished: HashMap::new(),
             named: HashMap::new(),
-            closed_fronts: HashMap::new(),
+            closed_fronts: HashSet::new(),
+            successors: HashMap::new(),
+            attaching: HashMap::new(),
             next_request: Arc::new(AtomicU64::new(1)),
             held: VecDeque::new(),
             paused: false,
@@ -125,68 +138,38 @@ impl ServingStreams {
         }
     }
 
-    /// Records that daemon front `front` closed at `now` so any streams, pause-gated requests, or
-    /// unconsumed `finished` journals still bound to that front are cancelled/reclaimed once the
-    /// takeover window expires.
-    pub(in crate::process) fn mark_front_closed(&mut self, front: usize, now: Instant) {
-        self.closed_fronts.entry(front).or_insert(now);
+    /// Whether a hot restart's successor may still take `front`'s streams over: one `front`
+    /// attached that serves, or an attach `front` asked for whose dial has not ended.
+    pub(in crate::process) fn awaits_takeover(&self, front: usize) -> bool {
+        self.attaching.get(&front).is_some_and(|&count| count > 0)
+            || self
+                .successors
+                .values()
+                .any(|&predecessor| predecessor == front)
     }
 
-    /// Reclaims orphaned streams, pause-gated requests, and unconsumed `finished` journals still
-    /// bound to disconnected fronts whose `FrontClosed` timestamp has aged past `retention`.
-    ///
-    /// Returns `(engine_request_id, scheduler_index)` for every active stream whose front expired
-    /// without a consumer taking it over so the caller cancels it on its scheduler and frees its
-    /// slot and KV cache.
-    pub(in crate::process) fn reap_closed_fronts(
-        &mut self,
-        now: Instant,
-        retention: Duration,
-    ) -> Vec<(RequestId, usize)> {
-        if self.closed_fronts.is_empty() {
-            return Vec::new();
-        }
-        let expired: Vec<usize> = self
-            .closed_fronts
+    /// Takes every stream, unconsumed finished journal and held request of `front` away, which
+    /// no consumer reads any more, and returns the streams' requests with their schedulers,
+    /// which the caller cancels.
+    pub(in crate::process) fn abandon_front(&mut self, front: usize) -> Vec<(RequestId, usize)> {
+        self.closed_fronts.remove(&front);
+        self.finished.retain(|_, stream| stream.front() != front);
+        self.held.retain(|(held_front, ..)| *held_front != front);
+        let abandoned: Vec<(RequestId, RequestId, usize)> = self
+            .streams
             .iter()
-            .filter_map(|(&front, &closed_at)| {
-                (now.saturating_duration_since(closed_at) >= retention).then_some(front)
-            })
+            .filter(|(_, stream)| stream.front() == front)
+            .map(|(&id, stream)| (id, stream.local(), stream.scheduler()))
             .collect();
-        if expired.is_empty() {
-            return Vec::new();
+        for &(id, _, _) in &abandoned {
+            self.streams.remove(&id);
         }
-        let mut cancelled = Vec::new();
-        for front in expired {
-            let mut drop_finished = Vec::new();
-            for (&id, stream) in &self.finished {
-                if stream.front() == front {
-                    drop_finished.push((id, stream.local()));
-                }
-            }
-            for (id, local) in drop_finished {
-                self.finished.remove(&id);
-                if self.named.get(&(front, local)) == Some(&id) {
-                    self.named.remove(&(front, local));
-                }
-            }
-            let mut drop_active = Vec::new();
-            for (&id, stream) in &self.streams {
-                if stream.front() == front {
-                    drop_active.push((id, stream.local(), stream.scheduler()));
-                }
-            }
-            for (id, local, scheduler) in drop_active {
-                self.streams.remove(&id);
-                if self.named.get(&(front, local)) == Some(&id) {
-                    self.named.remove(&(front, local));
-                }
-                cancelled.push((id, scheduler));
-            }
-            self.held.retain(|(held_front, ..)| *held_front != front);
-            self.closed_fronts.remove(&front);
-        }
-        cancelled
+        self.named
+            .retain(|(named_front, _), _| *named_front != front);
+        abandoned
+            .into_iter()
+            .map(|(id, _, scheduler)| (id, scheduler))
+            .collect()
     }
 
     /// Moves a completed stream out of `streams` into `finished` until the consumer acknowledges
@@ -238,6 +221,8 @@ impl ServingStreams {
         self.named.clear();
         self.finished.clear();
         self.closed_fronts.clear();
+        self.successors.clear();
+        self.attaching.clear();
         let streams = std::mem::take(&mut self.streams)
             .into_values()
             .map(|stream| (stream.local(), stream.front()));
@@ -703,18 +688,65 @@ impl EpochLoop {
         }
     }
 
-    /// Reclaims expired closed fronts at `now`, cancelling any active stream whose disconnected
-    /// front aged past the takeover retention window without a consumer taking it over so its
-    /// scheduler releases its slot and KV cache.
-    pub(in crate::process) fn reap_closed_fronts(&mut self, now: Instant) {
-        let retention = self.launch.engine_config.worker.join_timeout;
-        let cancelled = self.requests.reap_closed_fronts(now, retention);
-        for (id, scheduler) in cancelled {
+    /// Notes that `front` asked for an attach (`Attach`): until its dial ends
+    /// ([`Self::attach_ended`]) a successor may take `front`'s streams over.
+    pub(in crate::process) fn attach_requested(&mut self, front: usize) {
+        *self.requests.attaching.entry(front).or_default() += 1;
+    }
+
+    /// Notes that the attach `predecessor` asked for ended: with the front of its successor, or
+    /// with none when the dial failed. A failed dial may leave a closed predecessor with nobody
+    /// to take its streams over ([`Self::settle_front`]).
+    pub(in crate::process) fn attach_ended(
+        &mut self,
+        predecessor: usize,
+        successor: Option<usize>,
+    ) {
+        if let Some(count) = self.requests.attaching.get_mut(&predecessor) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.requests.attaching.remove(&predecessor);
+            }
+        }
+        match successor {
+            Some(successor) => {
+                self.requests.successors.insert(successor, predecessor);
+            }
+            None => self.settle_front(predecessor),
+        }
+    }
+
+    /// Notes that `front`'s connection closed. Its streams wait while a successor may still take
+    /// them over; otherwise they end now. A successor front that closes leaves what its
+    /// predecessor still streams to the same rule.
+    pub(in crate::process) fn front_closed(&mut self, front: usize) {
+        self.requests.closed_fronts.insert(front);
+        if let Some(predecessor) = self.requests.successors.remove(&front) {
+            self.settle_front(predecessor);
+        }
+        self.settle_front(front);
+    }
+
+    /// Ends the streams of `front` when its connection closed and no successor may take them
+    /// over any more.
+    fn settle_front(&mut self, front: usize) {
+        if self.requests.closed_fronts.contains(&front) && !self.requests.awaits_takeover(front) {
+            self.abandon_front(front);
+        }
+    }
+
+    /// Cancels every request whose stream `front` still holds, which no consumer reads, so that
+    /// its scheduler releases its slot and cache.
+    fn abandon_front(&mut self, front: usize) {
+        let abandoned = self.requests.abandon_front(front);
+        if !abandoned.is_empty() {
             tracing::warn!(
-                request = id.0,
-                scheduler,
-                "cancelling disconnected stream whose front expired without takeover"
+                front,
+                requests = abandoned.len(),
+                "the requests of a daemon front that nobody took over are cancelled"
             );
+        }
+        for (id, scheduler) in abandoned {
             if let Some(inbox) = self.inbox_of(scheduler) {
                 let _ = inbox.send(Message::Cancel(id, FinishReason::Cancelled));
             }
@@ -1244,6 +1276,18 @@ mod tests {
         Input::Frame(front, Box::new(frame), Vec::new())
     }
 
+    /// Attaches a successor front for an attach front 0 asked for, as a hot restart's exec does:
+    /// the attach is asked for (`Attach`) and its dial ends with the successor's connection.
+    /// Returns the daemon's end of that connection, which the caller keeps open.
+    fn attach_successor(main: &mut EpochLoop) -> UnixStream {
+        let (engine_successor, successor) = UnixStream::pair().unwrap();
+        let connection = Connection::new(engine_successor).unwrap();
+        let window = std::num::NonZeroU32::new(WINDOW).unwrap();
+        main.attach_requested(0);
+        main.attached(0, "successor", Ok((connection, window)), None);
+        successor
+    }
+
     /// The scheduler writes `count` token events of the request.
     fn generate(main: &mut EpochLoop, count: usize) {
         let token = Event::TextToken {
@@ -1289,10 +1333,7 @@ mod tests {
 
             // The successor attaches and takes the stream over at 40; the predecessor's report
             // of 40 arrives before or after its takeover; then the predecessor's front closes.
-            let (engine_successor, _successor) = UnixStream::pair().unwrap();
-            let successor = Connection::new(engine_successor).unwrap();
-            let window = std::num::NonZeroU32::new(WINDOW).unwrap();
-            main.attached("successor", Ok((successor, window)), None);
+            let _successor = attach_successor(&mut main);
             let takeover = command::Kind::Takeover(wire::Takeover {
                 events: 40,
                 engine_request: ENGINE.0,
@@ -1450,6 +1491,9 @@ mod tests {
         assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
     }
 
+    /// A finished request whose terminal event its consumer had not reported survives the
+    /// close of its front while the successor the front attached may take it over, and is
+    /// reclaimed once the successor's consumer reports the terminal event.
     #[test]
     fn finished_stream_survives_front_close_and_reclaims_after_takeover_consumed() {
         let (engine_front, _predecessor) = UnixStream::pair().unwrap();
@@ -1467,16 +1511,12 @@ mod tests {
                 completion_tokens: 2,
             },
         )]);
+        let _successor = attach_successor(&mut main);
         main.input(Input::FrontClosed(0));
         assert!(
             main.requests.finished.contains_key(&ENGINE),
             "finished journal must survive predecessor front close during execve"
         );
-
-        let (engine_successor, _successor) = UnixStream::pair().unwrap();
-        let successor = Connection::new(engine_successor).unwrap();
-        let window = std::num::NonZeroU32::new(WINDOW).unwrap();
-        main.attached("successor", Ok((successor, window)), None);
 
         // Takeover from position 1 replays events 2..=3 and rebinds to the successor front.
         let takeover = command::Kind::Takeover(wire::Takeover {
@@ -1494,14 +1534,15 @@ mod tests {
         assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
     }
 
+    /// A front reusing a local request identity reclaims the unconsumed journal it superseded,
+    /// and a front that closes without having asked for a successor has nobody to take its
+    /// journals over: they are reclaimed at its close.
     #[test]
-    fn local_id_reuse_and_expired_closed_front_reclaim_finished_journals() {
+    fn local_id_reuse_and_unattached_closed_front_reclaim_finished_journals() {
         let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
         let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
 
-        // 1. A finished stream whose terminal event was never acknowledged is reclaimed immediately
-        // when the front reuses the same local request ID for a new admitted stream.
         let first = RequestId(10);
         let second = RequestId(11);
         main.requests.insert_admitted(first, 0, PREDECESSOR, 0);
@@ -1522,8 +1563,6 @@ mod tests {
         );
         assert_eq!(main.requests.named.get(&(0, PREDECESSOR)), Some(&second));
 
-        // 2. When a front disconnects without a takeover, unconsumed finished journals survive
-        // inside the takeover retention window and are reclaimed once the window expires.
         main.events(vec![(
             second,
             Event::Finished {
@@ -1535,90 +1574,91 @@ mod tests {
         )]);
         assert!(main.requests.finished.contains_key(&second));
         main.input(Input::FrontClosed(0));
-        let closed_at = main.requests.closed_fronts[&0];
-        let retention = Duration::from_secs(10);
-
-        main.requests
-            .reap_closed_fronts(closed_at + Duration::from_secs(5), retention);
-        assert!(
-            main.requests.finished.contains_key(&second),
-            "finished journal must remain available while takeover window is still open"
-        );
-
-        main.requests
-            .reap_closed_fronts(closed_at + retention, retention);
-        assert!(
-            !main.requests.finished.contains_key(&second),
-            "expired closed front must reclaim unconsumed finished journals"
-        );
+        assert!(!main.requests.finished.contains_key(&second));
         assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
-        assert!(!main.requests.closed_fronts.contains_key(&0));
     }
 
+    /// A daemon that fails without having asked for a successor leaves its requests without a
+    /// consumer: at its connection's close each request it streams is cancelled on its scheduler
+    /// and its request at the pause gate is dropped. Its successor, had it attached one, takes
+    /// the requests it was handed over and they go on.
     #[test]
-    fn expired_closed_front_cancels_orphaned_active_streams_and_preserves_taken_over_streams() {
-        let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+    fn a_front_closing_without_a_successor_cancels_its_requests() {
+        for attached in [false, true] {
+            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
 
-        let orphaned = RequestId(20);
-        let taken_over = RequestId(21);
-        let orphaned_local = RequestId(100);
-        let taken_over_local = RequestId(101);
-        main.requests
-            .insert_admitted(orphaned, 0, orphaned_local, 0);
-        main.requests
-            .insert_admitted(taken_over, 0, taken_over_local, 0);
-        main.requests.held.push_back((
-            0,
-            wire::Request {
-                id: 102,
-                ..Default::default()
-            },
-            Vec::new(),
-        ));
+            let streamed = RequestId(20);
+            let streamed_local = RequestId(100);
+            main.requests
+                .insert_admitted(streamed, 0, streamed_local, 0);
+            main.requests.held.push_back((
+                0,
+                wire::Request {
+                    id: 102,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ));
 
-        main.input(Input::FrontClosed(0));
-        let closed_at = main.requests.closed_fronts[&0];
-        let retention = main.launch.engine_config.worker.join_timeout;
+            let _successor = attached.then(|| attach_successor(&mut main));
+            if attached {
+                main.input(frame(
+                    1,
+                    SUCCESSOR,
+                    command::Kind::Takeover(wire::Takeover {
+                        events: 0,
+                        engine_request: streamed.0,
+                    }),
+                ));
+            }
+            main.input(Input::FrontClosed(0));
 
-        // A successor front attaches and takes over `taken_over`, leaving `orphaned` and the
-        // pause-gated request abandoned on closed front 0.
-        let (engine_successor, _successor) = UnixStream::pair().unwrap();
-        let successor = Connection::new(engine_successor).unwrap();
-        let window = std::num::NonZeroU32::new(WINDOW).unwrap();
-        main.attached("successor", Ok((successor, window)), None);
-        main.input(frame(
-            1,
-            SUCCESSOR,
-            command::Kind::Takeover(wire::Takeover {
-                events: 0,
-                engine_request: taken_over.0,
-            }),
-        ));
+            if attached {
+                assert!(mailbox.try_recv().is_err());
+                assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&streamed));
+            } else {
+                assert!(matches!(
+                    mailbox.try_recv(),
+                    Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == streamed
+                ));
+                assert!(mailbox.try_recv().is_err());
+                assert!(!main.requests.streams.contains_key(&streamed));
+                assert!(!main.requests.named.contains_key(&(0, streamed_local)));
+                assert!(main.requests.held.is_empty());
+            }
+        }
+    }
 
-        // Before the retention window expires, nothing is cancelled yet.
-        main.reap_closed_fronts(closed_at + retention.saturating_sub(Duration::from_millis(1)));
-        assert!(main.requests.streams.contains_key(&orphaned));
-        assert!(main.requests.streams.contains_key(&taken_over));
-        assert_eq!(main.requests.held.len(), 1);
-        assert!(mailbox.try_recv().is_err());
+    /// A successor whose connection closes before it took the predecessor's requests over (a
+    /// hot restart that failed after the predecessor closed) leaves nobody to take them over:
+    /// they are cancelled at the successor's close. While the predecessor's connection is open,
+    /// it may take its requests back itself, and nothing is cancelled.
+    #[test]
+    fn a_successor_closing_before_its_takeovers_leaves_no_request_running() {
+        for predecessor_closes in [true, false] {
+            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+            main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
 
-        // Once the retention window elapses, the orphaned active stream is cancelled on its
-        // scheduler and removed from `streams`/`named`, the abandoned held request is dropped,
-        // and the taken-over stream on front 1 continues undisturbed.
-        main.reap_closed_fronts(closed_at + retention);
-        assert!(!main.requests.streams.contains_key(&orphaned));
-        assert!(!main.requests.named.contains_key(&(0, orphaned_local)));
-        assert!(main.requests.held.is_empty());
-        assert!(!main.requests.closed_fronts.contains_key(&0));
+            let _successor = attach_successor(&mut main);
+            if predecessor_closes {
+                main.input(Input::FrontClosed(0));
+            }
+            assert!(mailbox.try_recv().is_err());
 
-        assert!(main.requests.streams.contains_key(&taken_over));
-        assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&taken_over));
-        assert!(matches!(
-            mailbox.try_recv(),
-            Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == orphaned
-        ));
-        assert!(mailbox.try_recv().is_err());
+            main.input(Input::FrontClosed(1));
+            if predecessor_closes {
+                assert!(matches!(
+                    mailbox.try_recv(),
+                    Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == ENGINE
+                ));
+            } else {
+                assert!(mailbox.try_recv().is_err());
+                assert!(main.requests.streams.contains_key(&ENGINE));
+            }
+        }
     }
 }
