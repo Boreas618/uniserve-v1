@@ -86,7 +86,14 @@ def moe_modules(tmp_path_factory):
 
     def build_cubin(src: Path, tag: str, defs: dict[str, int] | None = None):
         out = work / f"{tag}.cubin"
-        cmd = [nvcc, "-cubin", f"-arch={arch}", "-O3", "-std=c++20"]
+        cmd = [
+            nvcc,
+            "-cubin",
+            f"-arch={arch}",
+            "-O3",
+            "-std=c++20",
+            f"-I{ABI_INC}",
+        ]
         for k, v in (defs or {}).items():
             cmd.append(f"-D{k}={v}")
         cmd += [str(src), "-o", str(out)]
