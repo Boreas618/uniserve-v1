@@ -882,7 +882,7 @@ fn media_runner(
         bail!("a model of no token step routes no expert, so its ranks join no expert union");
     }
     let (functions, computes) = model_runner.media_functions()?;
-    let (processors, modules) = model_runner.processors();
+    let (processors, modules) = model_runner.processors()?;
     // The runner captures over the same records its profile run computed over, so the state it
     // allocates is the one the profile sized the region for.
     let records = model_runner

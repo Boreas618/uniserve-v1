@@ -158,14 +158,21 @@ pub struct AdapterRule {
 
 /// Declarative weight-adapter container format owned by a model package ([`Model::adapter_format`]).
 ///
-/// Models state their container filename, suffix-to-parameter rules, and safetensors header
-/// completeness keys without placing model-specific format code in shared crates.
+/// Models state their container filename, the filename of the student's contract beside it,
+/// suffix-to-parameter rules, and safetensors header completeness keys without placing
+/// model-specific format code in shared crates.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct AdapterFormat {
     /// Expected value of the safetensors header metadata `"format"` entry.
     pub format: String,
     /// Filename inside an adapter directory holding the safetensors container.
     pub file: String,
+    /// Filename inside an adapter directory stating the student the adapter makes of the
+    /// release (its contract: the student's schedule and attention). The base presents it over
+    /// the checkpoint's own files, so the model reads it as it reads a student export's; a
+    /// directory that does not hold it is refused, since the model would otherwise run the
+    /// student's weights on the release's own schedule.
+    pub contract: String,
     /// Suffix rules matched in declaration order (put more specific suffixes before shorter ones).
     pub rules: Vec<AdapterRule>,
     /// Metadata key stating the count of low-rank factor tensors (`Down` + `Up`).

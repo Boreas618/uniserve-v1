@@ -148,13 +148,18 @@ pub(in crate::process) struct HostServices {
 impl HostServices {
     /// Loads the chat engine and initializes lazy Wasm service pools before the control loop
     /// accepts requests.
+    ///
+    /// # Errors
+    ///
+    /// A chat engine that does not load ([`chat::ChatEngine::of`]): the checkpoint the
+    /// deployment's model reads does not open, or its weight adapter is refused.
     pub(in crate::process) fn load(
         launch: &EngineArgs,
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
         work_threads: usize,
         query_threads: usize,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         // The chat engine is loaded before the control thread serves anything, so no request's
         // handling reads the tokenizer: the first response an epoch update's target formats is a
         // migrated request's, on the client's stream.
@@ -162,7 +167,7 @@ impl HostServices {
             &launch.engine_config,
             Arc::clone(&store),
             Arc::clone(&egress),
-        ));
+        )?);
         let incompatible_predecessor = match launch
             .predecessor
             .as_ref()
@@ -173,7 +178,7 @@ impl HostServices {
             }
             Some(crate::package::processor::PredecessorModules::Compatible(_)) | None => None,
         };
-        Self {
+        Ok(Self {
             handlers: Arc::new(HandlerPool::with_threads(
                 Arc::clone(&store),
                 Arc::clone(&egress),
@@ -188,7 +193,7 @@ impl HostServices {
             ))),
             chat,
             incompatible_predecessor,
-        }
+        })
     }
 
     /// Resets pooled protocol handlers and clears cached router instances after a generation

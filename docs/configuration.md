@@ -304,7 +304,7 @@ Each table states an option's name, its default, and its meaning. Effects follow
 | `model_dir` | Unset | `epoch` | A local checkpoint directory, read in place, instead of `model`; stating both is refused |
 | `served_model_name` | `model` or `model_dir` | `step` | The model name the API serves; a request naming a former name is refused |
 | `max_model_len` | The checkpoint's `max_position_embeddings` (top level or under `text_config`) | `epoch` | Longest sequence a request may reach, in tokens |
-| `lora` | Unset | `epoch` | A weight adapter fused into a video model's weights at load, for every request: a Hugging Face repository or folder resolved as `model` is, holding the adapter in its family's declared file and the contract of the student it is; video models only |
+| `lora` | Unset | `epoch` | A weight adapter fused into a video model's weights at load, for every request: a Hugging Face repository or folder resolved as `model` is, holding the adapter and the contract of the student it is, each in the file its family declares (MiniMax-H3: `adapter_model.safetensors` and `fastvideo_inference.json`); the model, its schedulers and its request processor read the contract over the release's own files, and an adapter without one is refused; video models only |
 | `lora_dir` | Unset | `epoch` | The adapter as a local directory, instead of `lora`; stating both is refused |
 | `dtype` | `"bfloat16"` | `epoch` | Element type of parameters and activations: `bfloat16`, `float16` or `float32` |
 | `load_format` | Unset | `epoch` | The weight loader format, in place of `load_config.format` when set |
