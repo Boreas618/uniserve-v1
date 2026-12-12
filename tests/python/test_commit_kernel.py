@@ -372,7 +372,9 @@ def run(
         ctypes.c_int64(step.vocabulary),
         ctypes.c_int32(width),
         ctypes.c_int32(int(step.commit is None)),
-        ctypes.c_int32(int(step.proposal is not None)),
+        ctypes.c_int32(
+            len(step.proposal[0]) if step.proposal is not None else 0
+        ),
         ctypes.c_int32(held),
         ctypes.c_int32(step.ring),
     ]
