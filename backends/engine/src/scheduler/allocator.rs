@@ -33,6 +33,13 @@ const KEY: &str = "allocator";
 
 /// Sparse attribution index tracking only pages owned by active running owners (`OwnerId`),
 /// leaving unowned cached blocks completely out of host-side maps.
+///
+/// A publish's copy into another arena (a dual arena's read-only half) is a cached block's page
+/// from its placement on, never its publisher's: the pool keeps it while any request holds the
+/// block or the copy runs, and evicts it once only the cache holds it, as for every other cached
+/// block. Attributing it to the publisher would count a block the publisher no longer holds (one
+/// that left its sliding window, say) as that request's page for as long as the request runs,
+/// and a shrink of the arena would wait for the request instead of evicting the block.
 #[derive(Debug, Default)]
 struct OwnerLedger {
     /// Active `(arena, offset) -> (owner, end)` for O(1) owner lookup and removal on `freed`.
@@ -838,7 +845,9 @@ impl Allocator {
     }
 
     /// Confirms a started move: marks its destination started (removing it from `unstarted`),
-    /// adopts it into the destination ledger if needed, and carries source owner attribution.
+    /// adopts it into the destination ledger if needed, and carries source owner attribution
+    /// within the arena. A move into another arena is a publish's copy, whose destination is a
+    /// cached block's page that no owner is attributed ([`OwnerLedger`]).
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
         let runtime::Location::Page(dest) = to else {
             return;
@@ -864,7 +873,9 @@ impl Allocator {
                     .insert((dest.arena, dest.offset), page.bytes);
             }
         }
-        if let Some(owner) = owner {
+        if let Some(owner) = owner
+            && dest.arena == page.arena
+        {
             dst.owners
                 .insert(dest.arena, dest.offset, page.bytes, owner);
         }
@@ -1442,8 +1453,16 @@ impl LedgerAllocator {
                 self.unplaced_places.clear();
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
-                        self.owners
-                            .insert(demand.arena, *offset, demand.bytes, demand.owner);
+                        // A publish's copy into another arena is a cached block's page, not its
+                        // publisher's ([`OwnerLedger`]).
+                        let publishes = matches!(
+                            demand.copy_of,
+                            Some(runtime::Location::Page(source)) if source.arena != demand.arena
+                        );
+                        if !publishes {
+                            self.owners
+                                .insert(demand.arena, *offset, demand.bytes, demand.owner);
+                        }
                         if let Backend::Custom(wasm) = &self.backend {
                             lock(&wasm.host.0)
                                 .held
@@ -2662,7 +2681,7 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_allocator_isolates_ledgers_and_tracks_cross_ledger_publish_owners() {
+    fn partitioned_allocator_isolates_ledgers_and_attributes_no_publish_copy_to_its_publisher() {
         const PAGE: u64 = 2 * MIB;
         const RO: u32 = 1;
         const RW: u32 = 2;
@@ -2738,9 +2757,15 @@ mod tests {
         };
         allocator.moving(&src, &runtime::Location::Page(dst));
         assert_eq!(allocator.usage(RO), (2 * PAGE, 4 * PAGE));
+        // The publish's copy is a cached block's page in the read-only ledger, not its
+        // publisher's; the publisher's page in its own ledger stays its own until freed.
         assert_eq!(
             allocator.running_owner_reach(RO, |owner| *owner == OwnerId(42)),
-            2 * PAGE
+            0
+        );
+        assert_eq!(
+            allocator.running_owner_reach(RW, |owner| *owner == OwnerId(42)),
+            PAGE
         );
 
         let second_rw = allocator
@@ -3095,16 +3120,18 @@ mod tests {
             offset: 40 * MIB,
             bytes: SMALL,
         };
+        // A publish's copy into the read-only arena is a cached block's page, never its
+        // publisher's: past every page the running owner placed there, it adds nothing to that
+        // owner's reach and counts among the unowned places past a bound until it is freed.
+        let reach_before = allocator.running_owner_reach_in(RO, &running);
+        assert!(reach_before <= 40 * MIB, "{reach_before}");
         allocator.moving(&rw_page, &runtime::Location::Page(published_dst));
-        assert_eq!(
-            allocator.running_owner_reach_in(RO, &running),
-            40 * MIB + SMALL
-        );
-        assert!(allocator.any_owner_past(RO, 40 * MIB, &running));
-        assert_eq!(allocator.past_unowned_in(RO, 40 * MIB, &running), 0);
+        assert_eq!(allocator.running_owner_reach_in(RO, &running), reach_before);
+        assert!(!allocator.any_owner_past(RO, 40 * MIB, &running));
+        assert_eq!(allocator.past_unowned_in(RO, 40 * MIB, &running), 1);
 
         let _ = allocator.freed(&[published_dst]).expect("free moved page");
-        assert!(!allocator.any_owner_past(RO, 40 * MIB, &running));
+        assert_eq!(allocator.past_unowned_in(RO, 40 * MIB, &running), 0);
 
         let kept_only: Vec<runtime::Page> = ro_pages
             .iter()

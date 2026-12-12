@@ -23,9 +23,10 @@
 //! the machine forget the blocks the pool no longer holds without an `Evict`
 //! ([`Scheduler::relist_shrunk`]).
 //!
-//! A cached block past the bound that a running request maps is no page of that request's: the
-//! block's pages are its publisher's, long ended, and no shrink evicts it while a request holds
-//! it. Under a yielding bound (which preempts holders past the bound) or a custom deployment
+//! A cached block past the bound that a running request maps is no page of that request's, nor
+//! of the request that published it, which may still run: the pool keeps the block while a
+//! request holds it, and evicts it with the shrink once none does. Under a yielding bound
+//! (which preempts holders past the bound) or a custom deployment
 //! allocator that may not compact tail pages below a bound, new admissions skip reading the prefix
 //! cache (`Arrival::skip_reading_prefix_cache`) so requests admitted after the bound do not keep
 //! pinning blocks past it. Under a non-yielding bound (such as switch-time reclaim) with the
