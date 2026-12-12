@@ -549,6 +549,27 @@ pub(crate) fn at_boundary<T>(
     done
 }
 
+/// Runs `work` at one batch boundary of every scheduler at which the schedulers submit nothing
+/// at all: as [`at_boundary`], with each scheduler sent `Halt`, so that from its reply to its
+/// `Resume` it submits no batch, the one that carries out pending moves included. What changes
+/// the functions the ranks serve runs here: the ranks and the limits the schedulers form their
+/// batches within change between the same two batches of every group, and no batch is formed
+/// within the ones while the ranks serve the others. The work must wait for no move.
+///
+/// # Errors
+///
+/// As [`at_boundary`].
+pub(crate) fn at_halt<T>(
+    schedulers: &[Sender<Message>],
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let halted = ask(schedulers, Message::Halt);
+    let done = halted.and_then(|_| work());
+
+    resume(schedulers);
+    done
+}
+
 /// Returns the number of leading segments required to cover `units` usable units past `reserved`,
 /// enforcing the `NoUnboundedDetach` lower bound for `DualPool::detach`.
 pub(in crate::process::updates) fn bounded_mapped_segments(

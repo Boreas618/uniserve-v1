@@ -11,7 +11,7 @@ use crossbeam_channel::Sender;
 use crate::batch::{Generations, Numerics};
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
-use crate::process::updates::epoch::{ask, at_boundary, every, receive, stopped};
+use crate::process::updates::epoch::{ask, at_boundary, at_halt, every, receive, stopped};
 use crate::scheduler::{GraphLimits, Message};
 use crate::worker::Worker;
 use crate::worker::capture::Key;
@@ -298,6 +298,11 @@ pub(crate) fn switch(
 /// the generation's limits ([`Message::SetGraphs`]), and key their blocks by `trial`, the trial's
 /// numerics ([`Message::Numerics`]). The trial begins with the boundary's end.
 ///
+/// The shapes serve other functions than the ones they replace, and a batch names a function of
+/// the ranks as its scheduler knew them, so the boundary is one at which the schedulers submit
+/// nothing at all ([`at_halt`]): the batch that carries out a group's pending moves waits for the
+/// boundary's end too, and is formed within the generation's limits.
+///
 /// # Errors
 ///
 /// As [`switch`]: a rank that did not prepare or switch, or a scheduler that refused the schedule,
@@ -355,10 +360,11 @@ fn switch_whole(
             return Err(failure.context(format!("switching to generation {generation}")));
         }
     };
-    // Keep the entire switch and any failure rollback inside the same quiescent boundary so
-    // `at_boundary` never resumes batches against a half-switched rank/scheduler state.
+    // Keep the entire switch and any failure rollback inside the same boundary, at which no
+    // scheduler submits a batch, so no batch is formed against a half-switched rank/scheduler
+    // state and none resumes against one.
     let mut entered_boundary = false;
-    let switched = at_boundary(schedulers, || {
+    let switched = at_halt(schedulers, || {
         entered_boundary = true;
         // The schedulers that took the generation's schedule: the ones a failed switch rolls back,
         // each once, from the rollback block below. A scheduler keeps one replaced schedule, so a
@@ -377,10 +383,10 @@ fn switch_whole(
                 .collect();
             every(replies, "the generation's schedule")?;
 
-            // Nothing is in flight: every rank's runners switch their shapes between the same two
-            // batches, the last of the serving shapes and the first of the generation's. A rank
-            // whose switch fails leaves its runners as they were (`Runner::switch_shape`), for the
-            // rollback below.
+            // Nothing is in flight and nothing is submitted: every rank's runners switch their
+            // shapes between the same two batches, the last of the serving shapes and the first of
+            // the generation's. A rank whose switch fails leaves its runners as they were
+            // (`Runner::switch_shape`), for the rollback below.
             ranks_switched = true;
             ended(
                 on_ranks(route, |route| route.switch(generation)),
@@ -697,7 +703,8 @@ pub(crate) fn commit(
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
-/// regions the generation mapped are given back.
+/// regions the generation mapped are given back. Its boundary is one at which the schedulers
+/// submit nothing at all, as its switch's is ([`switch_whole`]).
 ///
 /// # Errors
 ///
@@ -714,7 +721,7 @@ pub(crate) fn rollback(
     limits: Option<&Arc<GraphLimits>>,
     untrusted: bool,
 ) -> Result<()> {
-    at_boundary(schedulers, || {
+    let back = || {
         let devices = ended(
             on_ranks(route, |route| route.rollback(generation)),
             &format!("rolling generation {generation} back"),
@@ -752,7 +759,13 @@ pub(crate) fn rollback(
             .and(shaped)
             .and(regions)
             .and(models)
-    })
+    };
+
+    // The shapes the ranks serve again serve other functions than the generation's.
+    match limits {
+        Some(_) => at_halt(schedulers, back),
+        None => at_boundary(schedulers, back),
+    }
 }
 
 /// Has every scheduler key the blocks of the batches it forms from here on by `numerics`

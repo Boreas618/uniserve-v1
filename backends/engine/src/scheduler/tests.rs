@@ -372,6 +372,88 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
     );
 }
 
+/// A halted scheduler submits nothing between the reply to its `Halt` and its `Resume`: a move
+/// that arrives while the ranks change what they serve waits, and the batch that carries it out
+/// is formed after the `Resume`, within the limits the scheduler took at the boundary.
+#[test]
+fn a_halted_scheduler_carries_a_move_after_its_resume_within_the_limits_it_took() {
+    let (mut sched, mut pool, submitted, mapped) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Nothing is in flight: the halt is replied to at the next step.
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Halt(reply));
+    sched.step();
+    replied
+        .try_recv()
+        .expect("a scheduler with nothing in flight stands at its boundary");
+
+    // A move arrives during the halt: its group's workers are passed it, and no batch carries
+    // it out yet.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 7,
+            page: Page {
+                arena: 0,
+                offset: PAGE,
+                bytes: PAGE,
+            },
+            to: Location::Page(Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            }),
+            after: Vec::new(),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert_eq!(mapped.lock().unwrap().len(), 1, "the move was passed on");
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "a halted scheduler submits no batch, a carrier included"
+    );
+
+    // The generation that switches at the boundary serves `verify` on the group's ranks.
+    let group = GroupId(0);
+    let functions = BTreeMap::from([("prefill".to_owned(), 16), ("verify".to_owned(), 16)]);
+    let buckets = vec![
+        Shape {
+            function: Cow::Borrowed("prefill"),
+            mode: StepMode::default(),
+            rows: 16,
+            tokens: 64,
+            extent: BatchExtent::None,
+        },
+        Shape::verify(16, 64, true),
+    ];
+    let limits = GraphLimits {
+        config: sched.policy.stated.clone(),
+        buckets: vec![(group, buckets)],
+        functions: vec![(group, functions)],
+        max_logprobs: sched.policy.limits.max_logprobs,
+        model: None,
+    };
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SetGraphs(Arc::new(limits), reply));
+    replied.try_recv().expect("the scheduler took the limits");
+    sched.step();
+    assert!(submitted.lock().unwrap().is_empty());
+
+    // The boundary ends: the move is carried out by a batch of the generation's function.
+    sched.apply(Message::Resume);
+    sched.step();
+    let carrier = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the move's carrier follows the resume");
+    assert_eq!(carrier.shape.rows, 0);
+    assert_eq!(carrier.function, "verify");
+}
+
 /// Regression for W-1 Part (b) move-carrier race: `respond_to_drain` must wait for any
 /// queued pool-initiated `Completion::Move` and its pending carrier batch to complete before
 /// issuing the final `Resize(0)`.
