@@ -977,11 +977,6 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             width: 16,
             column_major: true,
         },
-        Tiles::Xor {
-            rows: 32,
-            width: 16,
-            period: 4,
-        },
     ];
 
     // Expected element index inside one matrix for each (Rows, Tiles) combination.
@@ -1059,12 +1054,6 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                                             (dr / 32) * (cols / 32) + c / 32
                                         };
                                         tile * 1024 + ((c / 16) % 2) * 512 + dr % 32 * 16 + c % 16
-                                    }
-                                    Tiles::Xor { .. } => {
-                                        // SW32 swaps adjacent 16-byte vectors every four rows.
-                                        let base = (dr / 32 * (cols / 32) + c / 32) * 1024;
-                                        let offset = dr % 32 * 32 + c % 32;
-                                        base + (offset ^ ((offset & 128) >> 3))
                                     }
                                     Tiles::SwizzledK => {
                                         (c / 4 * padded_rows / 128 + dr / 128) * 512

@@ -26,7 +26,7 @@ pub(in crate::process) enum GrowTrigger {
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::{FnJob, Lane};
+use crate::process::control::jobs::{FnJob, Lane, SilentJob};
 use crate::process::control::lifecycle::{self, Lifecycle, Update};
 use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
@@ -126,7 +126,7 @@ impl EpochLoop {
     /// serving: they take no more stores and are detached once the requests that hit their
     /// blocks loaded them back (`operations::reclaim::close_switch_hosts`). The close waits for
     /// the schedulers' answers, so it runs on a detached worker.
-    fn close_switch_hosts(&mut self) {
+    pub(super) fn close_switch_hosts(&mut self) {
         if !lock(&self.storage.switch_host).has_attached_hosts() {
             return;
         }
@@ -533,6 +533,7 @@ impl EpochLoop {
             eps_nat_mean = metrics.eps_nat_mean,
             max_bound = metrics.max_bound,
             mean_bound = metrics.mean_bound,
+            calibration = metrics.calibration().as_deref().unwrap_or("no bound calibrated"),
             poison_tampered_bytes = metrics.poison_tampered_bytes,
             non_finite_rows = metrics.non_finite_rows,
             l_inf = metrics.l_inf,
@@ -557,7 +558,10 @@ impl EpochLoop {
                 ),
                 sticky_fault: metrics.poison_tampered_bytes > 0,
             }),
-            sanitizer::Verdict::Admitted => Ok(()),
+            sanitizer::Verdict::Admitted => {
+                self.sanitizer.succession_calibration = super::verify::calibration_sample(&metrics);
+                Ok(())
+            }
         }
     }
 
@@ -655,11 +659,12 @@ impl EpochLoop {
             .as_ref()
             .and_then(|engine| engine.transition.shares_regions);
         let uncompared = std::mem::take(&mut self.sanitizer.succession_uncompared);
+        let calibration = self.sanitizer.succession_calibration.take();
         self.report(lifecycle::parked(
             self.launch.engine,
             self.generations.generation,
             shares,
-            uncompared,
+            (uncompared, calibration),
         ));
     }
 
@@ -958,9 +963,10 @@ impl EpochLoop {
             self.report(lifecycle::rolled_back(reason));
         }
         // The daemon's client reads this before the first request ends migratable, on the same
-        // connection, so a request that moves never finds this engine serving.
+        // connection, so a request that moves never finds this engine serving. The requests the
+        // gate holds were never admitted, and go back to the daemon for the engine that serves.
         self.announce(false);
-        self.refuse_held("the engine drains and admits nothing");
+        self.hand_back_held();
 
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -1426,6 +1432,45 @@ impl EpochLoop {
         if std::mem::take(&mut self.storage.growth.pending) {
             self.grow();
         }
+    }
+
+    /// Gives back the KV cache tail of this epoch until every device of `devices` (by GPU UUID)
+    /// has room in its quota for the bytes there, and answers `reply` with the outcome: what a
+    /// kernel generation of the epoch maps of its own (its shapes' step pages and regions,
+    /// `generation::kernels`) before it raises the quota for them
+    /// ([`operations::make_own_room`]).
+    ///
+    /// It runs on `Lane::Serial`, where the epoch's segments change, while the schedulers serve.
+    /// The tail returns to the KV cache, and the switch-time host regions the release attached
+    /// close, when the update ends (`grow_after_update`). `devices` may name the GPUs of peer
+    /// processes, whose segments the release gives back through the binding: a peer holds no
+    /// Storage Server session over the epoch's KV cache and asks the scheduler node for its room
+    /// (`generation::make_room`), so an engine with no such session is refused here.
+    pub(in crate::process) fn own_room(
+        &mut self,
+        devices: std::collections::BTreeMap<[u8; 16], u64>,
+        reply: crossbeam_channel::Sender<Result<()>>,
+    ) {
+        let (schedulers, head, binding) = match self.segment_parts() {
+            Ok(parts) => parts,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let switch_host = Arc::clone(&self.storage.switch_host);
+        let config = self.launch.engine_config.clone();
+        self.dispatch(SilentJob::serial(move |background| {
+            let made = operations::make_own_room(
+                background,
+                &schedulers,
+                &head,
+                &binding,
+                (&switch_host, &config),
+                &devices,
+            );
+            let _ = reply.send(made);
+        }));
     }
 
     /// Shrinks KV tail segments if `PrepareExperts` reported pending allocations, then starts

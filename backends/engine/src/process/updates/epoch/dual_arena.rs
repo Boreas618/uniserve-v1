@@ -1261,6 +1261,10 @@ pub(in crate::process::updates) fn bound_region_tail(
                 Some(scheduler::Bounded::Unkept { requests, failure }) => {
                     Ok(TailBound::Unkept { requests, failure })
                 }
+                Some(scheduler::Bounded::Short { needs }) => Err(anyhow::anyhow!(
+                    "the host reservations of a dual region's tail hold fewer units than its \
+                     requests need per class: {needs:?}"
+                )),
             }
         }
     }

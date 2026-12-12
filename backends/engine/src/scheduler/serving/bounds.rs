@@ -58,6 +58,15 @@
 //! bound; any remaining unmovable or tight-capacity pages wait for their requests without
 //! preempting them.
 //!
+//! A reclaim bound (`BoundMode::Reclaim`, a generation update's reclaim pass) has no deadline and
+//! waits for no request to end by itself. It waits only for releases it issued: the host stores of
+//! its yield or of blocks that lost their last holder, the preemption of the requests that give
+//! way, and a `Resize` in flight. Once none of them is under way and the region still reaches
+//! past the bound, it is answered as held ([`Bounded::Held`]) at once, with the units the region
+//! holds and the running requests that keep it past the bound: in [`Scheduler::approach_bounds`]
+//! when running requests own pages past it, and in [`Scheduler::bound_resized`] when the pool
+//! took the shrink short.
+//!
 //! A bound that yields (a generation update's room, which the update cannot wait out) does not
 //! wait for the requests that hold pages past it to end: it has them give way at once, their KV
 //! kept in the host tier. Each holder’s recoverable blocks missing from the host are stored there
@@ -71,7 +80,7 @@
 //! or a store that failed, keeps the requests running and answers the bound at once
 //! ([`Bounded::Unkept`]): a yield never discards a request's KV.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -147,17 +156,47 @@ fn tail_keys(tail: &[Key]) -> HashSet<Key, FastBuildHasher> {
 }
 
 impl Scheduler {
+    /// The device block and context class of published block `key` of group `group` (its index
+    /// in [`Scheduler::groups`]) when a reclaim must make a host copy of it before giving its
+    /// pages back: the group's device holds the block, the host tier holds no copy of it, and it
+    /// is the current copy of a whole block (a superseded checkpoint is reclaimed and a sub-block
+    /// tail recomputed instead). The class is that of the block's context, the class whose
+    /// reservation its store takes a unit from.
+    ///
+    /// This is the one test of which blocks of a reclaim tail take a host unit: the units the
+    /// reclaim reserves ([`Self::tail_host_demand`]), the unheld blocks it demotes
+    /// ([`Self::region_unheld_tail_candidates`]) and the held blocks a yield stores
+    /// ([`Self::missing_host_blocks`]) all follow it, so the stores of the tail never take more
+    /// units of a class than were reserved for it.
+    pub(in crate::scheduler) fn host_copy_needed(
+        &self,
+        group: usize,
+        key: Key,
+    ) -> Option<(usize, u8)> {
+        let contexts = self.serving.contexts();
+        let digest = hlse_core::key::Key(key.0);
+        if contexts.has_tier_block(&digest) {
+            return None;
+        }
+        let shared = contexts.shared_entry(group, &digest)?;
+        let block = shared.id?;
+        if self.blocks.catalogue.is_superseded(block) || self.blocks.catalogue.is_tail(block) {
+            return None;
+        }
+        let class = *self.arenas.contexts.get(shared.ctx)?;
+        Some((block, class))
+    }
+
     /// `Message::TailDemand`: the host copies, per context class, that the tail past a reclaim
     /// bound needs before its pages can be given back, from its published blocks as the pool
-    /// resolved them by address. A block needs one when the host tier holds no copy of it and
-    /// its device copy is still the block's current one: an unheld block is demoted, a held
-    /// block is stored before its holders give way. A superseded checkpoint or a tail block is
-    /// reclaimed instead, and nothing below the bound is counted.
+    /// resolved them by address: each block [`Self::host_copy_needed`] states, once. An unheld
+    /// one is demoted, a held one is stored before its holders give way. A block the pool
+    /// states a usable host copy of (`hosted`) takes no unit, since a store of it writes no new
+    /// host block, and nothing below the bound is counted.
     pub(in crate::scheduler) fn tail_host_demand(
         &self,
         blocks: &[storage::protocol::CachedBlock],
     ) -> Vec<u32> {
-        let contexts = self.serving.contexts();
         let mut counts = Vec::new();
         let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
         for cached in blocks {
@@ -171,22 +210,10 @@ impl Scheduler {
             else {
                 continue;
             };
-            let digest = hlse_core::key::Key(cached.key.0);
-            if contexts.has_tier_block(&digest)
-                || contexts
-                    .shared_entry(group, &digest)
-                    .and_then(|entry| entry.id)
-                    .is_none()
-            {
-                continue;
-            }
-            let Some(id) = self.blocks.catalogue.id_of(&cached.key) else {
+            let Some((_, class)) = self.host_copy_needed(group, cached.key) else {
                 continue;
             };
-            if self.blocks.catalogue.is_superseded(id) || self.blocks.catalogue.is_tail(id) {
-                continue;
-            }
-            let class = usize::from(cached.class);
+            let class = usize::from(class);
             if class >= counts.len() {
                 counts.resize(class + 1, 0u32);
             }
@@ -195,8 +222,10 @@ impl Scheduler {
         counts
     }
 
-    /// The pool identifies physical copies. The scheduler decides which
-    /// ones are still useful and unheld when a copy is about to start.
+    /// The pool identifies physical copies. The scheduler decides which ones are still useful and
+    /// unheld when a copy is about to start: a superseded checkpoint, a sub-block tail or a block
+    /// the pool holds a usable host copy of is reclaimed, and an unheld block
+    /// [`Self::host_copy_needed`] states is demoted.
     pub(in crate::scheduler) fn region_unheld_tail_candidates(
         &self,
         blocks: &[storage::protocol::CachedBlock],
@@ -222,20 +251,17 @@ impl Scheduler {
             if contexts.holder_count(group, &key) != 0 {
                 continue;
             }
-            let Some(id) = self.blocks.catalogue.id_of(&key) else {
-                continue;
-            };
             if cached.hosted
-                || self.blocks.catalogue.is_superseded(id)
-                || self.blocks.catalogue.is_tail(id)
+                || self.blocks.catalogue.is_superseded(block)
+                || self.blocks.catalogue.is_tail(block)
             {
                 reclaims.push(block);
-            } else if !contexts.has_tier_block(&key) {
+            } else if let Some((block, class)) = self.host_copy_needed(group, key) {
                 live.push(TailCandidate {
                     group,
                     block,
                     key,
-                    class: cached.class,
+                    class,
                 });
             }
         }
@@ -318,9 +344,13 @@ impl Scheduler {
         }
         let yields = mode.yields();
         self.begin_bound(arena, bytes, deadline, mode, reply);
+        // A yield issues its stores and marks its requests before the bound is first approached:
+        // a reclaim bound is answered as held once no release it issued can move its region
+        // ([`Self::approach_bounds`]), and its yield is such a release.
         if yields {
             self.begin_yield(arena);
         }
+        self.approach_bounds(Some(&[]));
     }
 
     /// The `Resize` of arena `arena` was answered with more bytes than `bytes`, the most this
@@ -355,8 +385,8 @@ impl Scheduler {
     }
 
     /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
-    /// `reply`, at `deadline` at the latest, and moves the bound toward its region
-    /// ([`Self::approach_bounds`]). The pool's `evict_past` evicts unheld cached blocks past
+    /// `reply`, at `deadline` at the latest. The caller then moves the bound toward its region
+    /// ([`Self::approach_bounds`]); the pool's `evict_past` evicts unheld cached blocks past
     /// `bytes` atomically on `Request::Resize`.
     fn begin_bound(
         &mut self,
@@ -389,7 +419,6 @@ impl Scheduler {
             yielding: BTreeSet::new(),
         });
         self.sync_expand_bound(arena);
-        self.approach_bounds(Some(&[]));
     }
 
     /// Records that published key `key` just dropped to zero holders so any active
@@ -454,9 +483,10 @@ impl Scheduler {
         keys
     }
 
-    /// Returns the published full blocks needed to resume these requests that
-    /// have no host copy. An overwritten checkpoint can become superseded,
-    /// and a partial block is recomputed from its last committed boundary.
+    /// Returns the published full blocks needed to resume these requests that have no host copy,
+    /// each with its device block and class, by [`Self::host_copy_needed`]: an overwritten
+    /// checkpoint can become superseded, and a partial block is recomputed from its last
+    /// committed boundary.
     ///
     /// With `tail`, the published blocks whose pages lie past a reclaim bound, only those of
     /// the holders' blocks are returned: the holders' blocks below the bound stay on the device
@@ -467,7 +497,6 @@ impl Scheduler {
         tail: Option<&HashSet<Key, FastBuildHasher>>,
     ) -> HashMap<Key, (usize, u8)> {
         let mut blocks = HashMap::new();
-        let contexts = self.serving.contexts();
         for id in holders {
             let Some(entry) = self.requests.get(id) else {
                 continue;
@@ -475,26 +504,13 @@ impl Scheduler {
             let Some(&group) = self.requests.homes.get(id) else {
                 continue;
             };
-            for ((ctx, _), &key) in entry.binding.shared.iter() {
-                if tail.is_some_and(|tail| !tail.contains(&key)) {
+            for (_, &key) in entry.binding.shared.iter() {
+                if tail.is_some_and(|tail| !tail.contains(&key)) || blocks.contains_key(&key) {
                     continue;
                 }
-                let digest = hlse_core::key::Key(key.0);
-                if blocks.contains_key(&key) || contexts.has_tier_block(&digest) {
-                    continue;
+                if let Some(needed) = self.host_copy_needed(group, key) {
+                    blocks.insert(key, needed);
                 }
-                let Some(block) = contexts
-                    .shared_entry(group, &digest)
-                    .and_then(|shared| shared.id)
-                else {
-                    continue;
-                };
-                if self.blocks.catalogue.is_superseded(block)
-                    || self.blocks.catalogue.is_tail(block)
-                {
-                    continue;
-                }
-                blocks.insert(key, (block, self.arenas.contexts[ctx]));
             }
         }
         blocks
@@ -528,6 +544,16 @@ impl Scheduler {
             self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
+        // The holders give way only once their reservations hold a unit for every host copy
+        // they still need: a store the pool answers short after a holder was preempted would
+        // leave the request's KV on neither side.
+        if let Some(reservations) = &reservations {
+            let needs = self.reservations_short(&blocks, reservations);
+            if !needs.is_empty() {
+                self.end_unyielded(arena, Bounded::Short { needs });
+                return;
+            }
+        }
         let keys = match self.store_for_yield(blocks, reservations.as_ref()) {
             Ok(keys) => keys,
             Err(key) => {
@@ -544,6 +570,46 @@ impl Scheduler {
             bound.keeping = Some((keys, None));
         }
         self.yield_kept();
+    }
+
+    /// The context classes whose reservation in `reservations` has fewer units left than the host
+    /// copies `blocks` still need, each with the units they need in all: a block not yet stored
+    /// under its class's reservation takes one unit, and the reservation has left its granted
+    /// units less the stores queued under it so far
+    /// ([`super::tier::TierState::reserved_stores`]). A class without a reservation stores into
+    /// the unreserved units and is not counted. Sorted by class.
+    fn reservations_short(
+        &self,
+        blocks: &HashMap<Key, (usize, u8)>,
+        reservations: &crate::scheduler::Reservations,
+    ) -> Vec<(u8, u32)> {
+        let mut needs: BTreeMap<u8, u32> = BTreeMap::new();
+        for (key, &(_, class)) in blocks {
+            let Some((reservation, _)) = reservations.granted(class) else {
+                continue;
+            };
+            let stored_under_it = self
+                .tier
+                .storing
+                .get(key)
+                .is_some_and(|storing| storing.bucket.reservation == Some(reservation));
+            if !stored_under_it {
+                *needs.entry(class).or_default() += 1;
+            }
+        }
+        needs
+            .into_iter()
+            .filter_map(|(class, need)| {
+                let (reservation, granted) = reservations.granted(class)?;
+                let given = self
+                    .tier
+                    .reserved_stores
+                    .get(&reservation)
+                    .copied()
+                    .unwrap_or(0);
+                (need > granted.saturating_sub(given)).then_some((class, need))
+            })
+            .collect()
     }
 
     /// The running requests that hold pages past `bound`: those that own places past it, and
@@ -785,6 +851,13 @@ impl Scheduler {
     /// Ends the bound of `arena` as unkept ([`Bounded::Unkept`]): `requests` running requests hold
     /// pages past it and the host tier cannot keep their KV, for the reason `failure` states.
     fn unkept(&mut self, arena: u32, requests: usize, failure: KeepFailure) {
+        self.end_unyielded(arena, Bounded::Unkept { requests, failure });
+    }
+
+    /// Ends the yielding bound of `arena` with `answer`, its requests left running and the region
+    /// at the quota it holds: their KV could not be kept on the host ([`Bounded::Unkept`]), or
+    /// the reservations were short before any of them gave way ([`Bounded::Short`]).
+    fn end_unyielded(&mut self, arena: u32, answer: Bounded) {
         let Some(position) = self
             .arenas
             .bounds
@@ -797,9 +870,14 @@ impl Scheduler {
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
+        tracing::info!(
+            arena,
+            ?answer,
+            "a yielding bound ends with its requests running"
+        );
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
-            let _ = reply.send(Bounded::Unkept { requests, failure });
+            let _ = reply.send(answer);
         }
     }
 
@@ -886,6 +964,24 @@ impl Scheduler {
             // `held_eq`) and preserves every block still held by a running request.
             let running = running.get_or_insert_with(|| self.running_owners());
             if self.allocator.any_owner_past(arena, bytes, running.keys()) {
+                // A reclaim bound waits only for releases it issued: the host stores of its
+                // yield (`keeping`) or of blocks that lost their last holder (`offloading`), and
+                // the preemption of the requests that give way (`yielding`). With none of them
+                // under way, the running requests that own pages past the bound keep them until
+                // they end by themselves, which nothing issued, so the bound is answered now
+                // with the units its region holds and the requests that keep it past the bound.
+                let bound = &self.arenas.bounds[index];
+                if is_bound
+                    && matches!(bound.mode, BoundMode::Reclaim { .. })
+                    && bound.keeping.is_none()
+                    && bound.offloading.is_empty()
+                    && bound.yielding.is_empty()
+                {
+                    let bound = self.arenas.bounds.remove(index);
+                    self.sync_expand_bound(arena);
+                    self.answer_held(bound, running);
+                    continue;
+                }
                 index += 1;
                 continue;
             }
@@ -1254,7 +1350,7 @@ mod tests {
         TimingCounters,
     };
     use crate::scheduler::types::tests::{built_in, capacity, tuned};
-    use crate::scheduler::{Bounded, Executor, Message, Scheduler};
+    use crate::scheduler::{BoundMode, Bounded, Executor, Message, Reservations, Scheduler};
     use hlse_core::contexts::ContextDecl;
 
     const PAGE: u64 = 4096;
@@ -1716,6 +1812,144 @@ mod tests {
             demand(&mut sched, &[Key([0xA7; 32])]),
             0,
             "a tail without the held block needs no copy of it"
+        );
+    }
+
+    /// The stores a yielding reclaim bound issues for its holders' blocks are exactly the host
+    /// copies `TailDemand` counted for the tail, class by class, and each takes its units from
+    /// the reservation the engine made for that class: the yield never needs a unit the
+    /// reservation does not hold.
+    #[test]
+    fn a_yield_stores_exactly_the_host_copies_tail_demand_counted() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Request 1 runs on after its prompt's first block was published: it holds the block.
+        let prompt: Vec<u32> = (1..=24).collect();
+        let held = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+        let id = sched
+            .blocks
+            .catalogue
+            .id_of(&held)
+            .expect("the block is published");
+        let class = sched
+            .blocks
+            .catalogue
+            .class_of(id)
+            .expect("the block has a class");
+        let (attached, attach) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![class], None, attached));
+        assert_eq!(attach.try_recv(), Ok(()));
+        let tail: Arc<[storage::protocol::CachedBlock]> = [storage::protocol::CachedBlock {
+            group: GroupId(0),
+            class,
+            key: held,
+            hosted: false,
+        }]
+        .into();
+
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        sched.apply(Message::TailDemand(Arc::clone(&tail), reply));
+        let demand = replied.try_recv().expect("TailDemand is answered at once");
+
+        // The engine reserves each class's demand under reservation `100 + class`.
+        let reservations = Reservations::new(
+            (0u8..)
+                .zip(&demand)
+                .filter(|&(_, &units)| units > 0)
+                .map(|(class, &units)| (class, 100 + u64::from(class), units))
+                .collect(),
+        );
+        let (bound_tx, _bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            Some(Instant::now() + Duration::from_secs(30)),
+            BoundMode::Reclaim {
+                yields: Some(tail.iter().map(|cached| cached.key).collect()),
+                reservations,
+            },
+            bound_tx,
+        ));
+        sched.step();
+
+        let mut stored = vec![0u32; demand.len()];
+        for (_, request) in drain_requests(&mut pool) {
+            if let PoolRequest::Store {
+                keys, reservation, ..
+            } = request
+            {
+                let reservation = reservation.expect("a yield's store names its reservation");
+                let class = usize::try_from(reservation - 100).unwrap();
+                assert!(
+                    class < stored.len(),
+                    "a store of a class TailDemand counted none of"
+                );
+                stored[class] += u32::try_from(keys.len()).unwrap();
+            }
+        }
+        assert_eq!(
+            stored, demand,
+            "the yield stores exactly what TailDemand counted"
+        );
+        assert_eq!(
+            demand.iter().sum::<u32>(),
+            1,
+            "the held block needs its one host copy"
+        );
+    }
+
+    /// A yield whose reservation has fewer units left than its holders' host copies need gives
+    /// none of its requests way and stores nothing: the bound ends `Short`, stating the units
+    /// each short class needs in all, so the engine can reserve that much and bound the region
+    /// again.
+    #[test]
+    fn a_yield_short_of_reserved_units_preempts_nothing_and_states_its_needs() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let prompt: Vec<u32> = (1..=24).collect();
+        let held = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+        let id = sched
+            .blocks
+            .catalogue
+            .id_of(&held)
+            .expect("the block is published");
+        let class = sched
+            .blocks
+            .catalogue
+            .class_of(id)
+            .expect("the block has a class");
+        let (attached, attach) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![class], None, attached));
+        assert_eq!(attach.try_recv(), Ok(()));
+
+        // The class's reservation granted no unit, and the held block needs one.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            Some(Instant::now() + Duration::from_secs(30)),
+            BoundMode::Reclaim {
+                yields: Some([held].into()),
+                reservations: Reservations::new(vec![(class, 100, 0)]),
+            },
+            bound_tx,
+        ));
+        sched.step();
+
+        assert_eq!(
+            bound_rx.try_recv(),
+            Ok(Bounded::Short {
+                needs: vec![(class, 1)]
+            })
+        );
+        assert!(!sched.has_yielding(), "no request gives way");
+        assert!(
+            drain_requests(&mut pool)
+                .iter()
+                .all(|(_, request)| !matches!(request, PoolRequest::Store { .. })),
+            "a short yield stores nothing"
         );
     }
 

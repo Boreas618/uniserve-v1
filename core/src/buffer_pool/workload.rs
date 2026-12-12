@@ -2005,7 +2005,7 @@ impl BufferPool {
                 at,
                 count,
                 after,
-            } => self.release(queue, owner, class, at, count, &after),
+            } => self.release_followed(queue, owner, class, at, count, &after),
             Request::Commit {
                 owner,
                 class,

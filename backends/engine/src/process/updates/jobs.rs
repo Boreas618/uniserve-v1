@@ -138,6 +138,24 @@ pub(super) fn prepare_generation(
         markers,
     } = inputs;
 
+    // Gives back the epoch's own KV cache tail, its running requests giving way to the host
+    // where they hold it, until each device has room for what the generation maps there, the
+    // peers' devices among them (`generation::make_room`), on the operations thread, where the
+    // epoch's segments change, while the schedulers serve. Only the scheduler node calls it: a
+    // peer asks the scheduler node for its room. A process of one device makes its room so
+    // too: its KV cache fills its quota as any process's does, and only the boundary's module
+    // loads, which wait on no other device, skip the control thread when it serves alone.
+    let room_control = control.clone();
+    let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        if !room_control.post(move |proc, _| proc.own_room(devices, reply)) {
+            bail!("the control thread ended before making room for the generation");
+        }
+        replied.recv().map_err(|_| {
+            anyhow::anyhow!("the engine ended before making room for the generation")
+        })?
+    };
+
     // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
@@ -206,6 +224,7 @@ pub(super) fn prepare_generation(
         admitted,
         uncompared,
         opens: verified_opens,
+        calibration,
     } = match resolve() {
         Ok(verification) => verification,
         Err(error) => {
@@ -229,7 +248,7 @@ pub(super) fn prepare_generation(
         &binding,
         peer_modules.as_ref(),
         markers.as_deref(),
-        &boundary,
+        (&boundary, &room),
     )
     .and_then(|(sources, reshaped)| {
         // The generation's graph options with the bounds they hold the engine to, and how its
@@ -301,6 +320,7 @@ pub(super) fn prepare_generation(
             sources,
             numerics,
             opens,
+            calibration,
         };
         Ok((prepared, uncompared))
     })

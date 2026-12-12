@@ -2610,7 +2610,7 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
         "PrecopyDemand must deduct all 4 seeded prefix blocks per class and report only 2 tail blocks"
     );
 
-    // Phase 4: `Message::Precopy` lists `Owners` ONCE, submits zero-copy `Request::Pin` for
+    // Phase 4: `Message::Precopy` lists `Owners` to start, submits zero-copy `Request::Pin` for
     // `[0..4)` and `Request::Import { follow: true }` ONLY for `[4..6)`. Simulate class 0 Pin
     // returning short (only 2 of 4 blocks) so the evicted `[2..4)` falls back directly to a
     // streaming `Request::Import { follow: true }` without polling `Owners` again or retrying `Pin`.
@@ -2690,8 +2690,9 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     }
 
     assert_eq!(
-        owners_rounds, 1,
-        "streaming precopy must list Request::Owners exactly once (no polling loop)"
+        owners_rounds, 2,
+        "streaming precopy lists Request::Owners once to start its follows and once more to \
+         confirm what the owners still hold, and never polls"
     );
     assert_eq!(
         pin_calls,
@@ -2716,11 +2717,12 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     );
 }
 
-/// Streaming pre-copy lists `Owners` once, launches one `Request::Import { follow: true }` per
-/// listed predecessor owner, replies ready once initial targets land, and keeps any still-open
-/// follow streaming newly committed blocks into the holder until `done: true`.
+/// Streaming pre-copy lists `Owners` to start and once more to confirm its targets, launches one
+/// `Request::Import { follow: true }` per listed predecessor owner, replies ready once the targets
+/// land, and keeps any still-open follow streaming newly committed blocks into the holder until
+/// `done: true`.
 #[test]
-fn streaming_precopy_lists_owners_once_and_continues_streaming_new_commits() {
+fn streaming_precopy_confirms_its_listing_once_and_continues_streaming_new_commits() {
     let (mut target, mut target_pool, _) = hybrid_scheduler(2, 20, 0xB2, 0x55, 1, false, true);
     finish_initial_list(&mut target, &mut target_pool, Vec::new());
     assert!(!target.has_seeded_owners());
@@ -2805,7 +2807,10 @@ fn streaming_precopy_lists_owners_once_and_continues_streaming_new_commits() {
         done,
         "precopy must reply ready as soon as initial targets land"
     );
-    assert_eq!(owners_rounds, 1, "must list Owners exactly once");
+    assert_eq!(
+        owners_rounds, 2,
+        "lists Owners once to start the follows and once to confirm the targets, never more"
+    );
     assert_eq!(follow_ids.len(), 3);
 
     // While switch/drain proceeds, the open follow streams additional newly committed blocks

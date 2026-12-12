@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -15,7 +15,6 @@ use crate::process::control::host::CancelSignal;
 use crate::process::topology::ranks::{Backing, LoadedRank, ModelRunner, load_ranks};
 use crate::process::updates::generation::same_modules;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::storage::pool::{CacheLayout, KvStorage};
 
 use super::super::group::Peers;
 use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, GateTally, Verdict, agreement};
@@ -27,7 +26,7 @@ use super::super::published::{
 };
 use super::super::replay::{
     BatchLimits, CalibratedPlan, ReplayBatch, ReplayShape, SuiteOutputs, batch_digest,
-    candidate_buckets, select_fitting_batch, smallest_content_bytes,
+    candidate_buckets, select_fitting_batch,
 };
 use super::super::{SanitizerSpec, VerifyOutcome};
 use super::candidate::{
@@ -35,30 +34,22 @@ use super::candidate::{
     compare_operators_offline, golden_kernel_entries, judged, release_candidates,
     same_model_options,
 };
-use super::memory::{
-    discover_sanitizer_placement, measure_sanitizer_bytes, observed_open_overhead, reserve_outside,
-    sanitizer_diagnostic_bytes, sanitizer_fixed_bytes, sanitizer_non_arena_bytes,
-    sanitizer_region_bytes, settle_nvml_outside, settle_sanitizer_device_since,
-    settle_sanitizer_devices,
-};
+use super::memory::{discover_sanitizer_placement, settle_nvml_outside, settle_sanitizer_devices};
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
-use super::rank::{
-    GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, teardown_ranks,
-};
+use super::rank::{GoldenRank, init_golden_ranks, open_sanitizer_ranks, teardown_ranks};
 use super::replay::{ReplayRun, evaluate_candidate_tally, run_replay_suites};
 use super::{Built, Failure, meeting};
 
 /// Sanitizer worker session holding pinned Gen 0 `GoldenRef`, the active real [`CalibratedPlan`]
-/// of the pinned batch, the matched-sample [`CalibrationBaseline`], and the configured
-/// `memory_limit` enforced authoritatively by Storage Server `DeviceStorage` (`OutsideBound` +
-/// `DeviceBound`).
+/// of the pinned batch and the matched-sample [`CalibrationBaseline`]. Every byte it holds on a
+/// GPU is reserved at its exact size in Storage Server `DeviceStorage` and admitted against the
+/// GPU's room (`DeviceBound`).
 pub(super) struct Session<'a> {
     /// The capability of the sanitizer thread that owns the session: its ranks' storage, modules
     /// and communicators are made and released on that thread or on scoped threads it starts,
     /// including when the session drops without an explicit teardown.
     pub(super) background: &'a Background,
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
-    pub(super) memory_limit: u64,
     pub(super) offloaded: bool,
     pub(super) ranks: Vec<GoldenRank>,
     /// Every real batch the session was started with: the pinned batch is a form of one of them,
@@ -82,7 +73,7 @@ pub(super) struct Session<'a> {
 
 impl<'a> Session<'a> {
     /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
-    /// [`CalibratedPlan`] + `PoisonPool` arena within `spec.memory_limit`.
+    /// [`CalibratedPlan`] + `PoisonPool` arena, each byte reserved at its exact size.
     pub(super) fn load(
         background: &'a Background,
         spec: &mut SanitizerSpec,
@@ -100,7 +91,7 @@ impl<'a> Session<'a> {
         }
 
         let mut launch = prepare_golden_launch(spec);
-        let placement = discover_sanitizer_placement(&launch.devices, spec.memory_limit);
+        let placement = discover_sanitizer_placement(&launch.devices);
         let offloaded = placement.offloaded;
         let weight_sources: Vec<DeviceId> = if offloaded {
             tracing::info!(
@@ -184,8 +175,7 @@ impl<'a> Session<'a> {
             .collect();
         settle_sanitizer_devices(background, &loaded_devices)?;
 
-        let memory_limit = spec.memory_limit;
-        let baselines = measure_post_warmup_baselines(&loaded, memory_limit, offloaded)?;
+        let baselines = measure_post_warmup_baselines(&loaded, offloaded)?;
 
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let shape = ReplayShape {
@@ -238,7 +228,6 @@ impl<'a> Session<'a> {
         Ok(Self {
             background,
             compiler,
-            memory_limit,
             offloaded,
             ranks,
             batches: spec.batches.clone(),
@@ -292,7 +281,6 @@ impl<'a> Session<'a> {
         let local = match &built {
             Ok(build) => Built {
                 failure: None,
-                room: 0,
                 changed: build
                     .candidates
                     .iter()
@@ -305,7 +293,6 @@ impl<'a> Session<'a> {
             },
             Err(failure) => Built {
                 failure: Some((failure.reason.clone(), failure.poisoned)),
-                room: failure.room,
                 ..Built::default()
             },
         };
@@ -321,7 +308,6 @@ impl<'a> Session<'a> {
                     poisoned: unbuilt.poisoned,
                     agreed: true,
                     cancelled: cancel.is_cancelled(),
-                    room: unbuilt.room,
                 });
             }
             (Err(failure), Ok(_)) => return Err(failure),
@@ -407,7 +393,6 @@ impl<'a> Session<'a> {
                     &self.compiler,
                     &self.plan.full,
                     &mut staged,
-                    self.memory_limit,
                     peers,
                 );
                 self.staged = Some(staged);
@@ -469,16 +454,10 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Builds the candidate of `generation` on every local rank.
-    ///
-    /// The candidate's own storage (its modules, its model's derived storage, its activation
-    /// region when it outgrows the Gen 0 one) is taken from the same `memory_limit` the replay
-    /// content was sized in. When a request of that storage is refused under the limit, the
-    /// failure states the room the candidate needs free beside the replay content
-    /// ([`Failure::room`]): on each GPU, the refused total less what the sanitizer held before
-    /// the build. Both numbers are exact: the first from the refused request's size, the second
-    /// from the sanitizer's accounting. Such a failure is no device fault, whatever the step it
-    /// stopped reported.
+    /// Builds the candidate of `generation` on every local rank. The candidate's own storage
+    /// (its modules, its model's derived storage, its activation region when it outgrows the
+    /// Gen 0 one) is reserved at its exact size beside the replay content; a reservation the
+    /// Storage Server refuses fails the build with the bytes asked and what the GPU lacked.
     fn build(
         &mut self,
         generation: u64,
@@ -486,55 +465,7 @@ impl<'a> Session<'a> {
         cancel: &CancelSignal,
     ) -> std::result::Result<Build, Failure> {
         self.discard_staged()?;
-
-        // What the sanitizer holds on each rank's GPU before the candidate takes any storage;
-        // taking the refusal record leaves it holding only refusals of this build.
-        let held: Vec<Option<u64>> = self
-            .ranks
-            .iter()
-            .map(|rank| {
-                if let Some(client) = rank.client.as_deref() {
-                    client.take_sanitizer_refused_excess(rank.device);
-                }
-                measure_sanitizer_bytes(rank.device, self.offloaded, "before_candidate")
-                    .ok()
-                    .flatten()
-            })
-            .collect();
-
-        let built = self.build_candidates(generation, stated_golden, cancel);
-        let Err(mut failure) = built else {
-            return built;
-        };
-        if failure.cancelled {
-            return Err(failure);
-        }
-
-        let room = self
-            .ranks
-            .iter()
-            .zip(held)
-            .filter_map(|(rank, held)| {
-                let excess = rank
-                    .client
-                    .as_deref()?
-                    .take_sanitizer_refused_excess(rank.device);
-                if excess == 0 {
-                    return None;
-                }
-                Some(
-                    self.memory_limit
-                        .saturating_add(excess)
-                        .saturating_sub(held?),
-                )
-            })
-            .max()
-            .unwrap_or(0);
-        if room > 0 {
-            failure.room = room;
-            failure.poisoned = false;
-        }
-        Err(failure)
+        self.build_candidates(generation, stated_golden, cancel)
     }
 
     fn build_candidates(
@@ -559,7 +490,7 @@ impl<'a> Session<'a> {
                 &self.compiler,
                 generation,
                 &sources,
-                (self.memory_limit, self.offloaded),
+                self.offloaded,
                 cancel,
             )?,
             false => build_remodeled_candidates(
@@ -568,7 +499,7 @@ impl<'a> Session<'a> {
                 (&self.compiler, &self.plan.full.buckets),
                 generation,
                 (&sources, stated),
-                (self.memory_limit, self.offloaded),
+                self.offloaded,
                 cancel,
             )?,
         };
@@ -584,7 +515,7 @@ impl<'a> Session<'a> {
             candidates,
             true,
             "release_candidate_activation_region",
-            (self.memory_limit, self.offloaded),
+            self.offloaded,
         )
     }
 
@@ -598,7 +529,7 @@ impl<'a> Session<'a> {
                 staged.candidates,
                 false,
                 "discard_staged_activation_region",
-                (self.memory_limit, self.offloaded),
+                self.offloaded,
             )?;
         }
         Ok(())
@@ -723,7 +654,7 @@ impl<'a> Session<'a> {
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
         let _ = self.discard_staged();
         let ranks = std::mem::take(&mut self.ranks);
-        let private_guards = teardown_ranks(background, ranks, self.memory_limit, poisoned);
+        let private_guards = teardown_ranks(background, ranks, poisoned);
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
@@ -772,7 +703,7 @@ impl Drop for Session<'_> {
         let ranks = std::mem::take(&mut self.ranks);
         if !ranks.is_empty() {
             let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
-            let private_guards = teardown_ranks(background, ranks, self.memory_limit, false);
+            let private_guards = teardown_ranks(background, ranks, false);
             for device in devices {
                 let _ = platform::quiesce(background, device);
             }
@@ -830,447 +761,134 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
     }
 }
 
-/// Sizes the sanitizer's replay content within `spec.memory_limit`, opens ranks, runs the Gen 0
-/// `golden_full` pass, and reclaims/retries with exact measured baselines if first-forward
-/// driver initialization exceeds the limit.
+/// Selects the sanitizer's replay content, opens ranks over it, and runs the Gen 0 `golden_full`
+/// pass.
 ///
-/// The limit holds two kinds of storage. The required storage is what the session cannot run
-/// without: what loading the Gen 0 reference left on each GPU (`baselines`, measured) and the
-/// room the candidate needs for its own storage (`spec.candidate_room`, measured by an earlier
-/// attempt of the verification and agreed across the session's hosts). The replay content is
-/// what the session selects: the real batch (its rows and their tokens), whose `PoisonPool`
-/// arena, KV structures, activation region and slot buffers are sized exactly. The content is
-/// selected within what the required storage leaves, so the Gen 0 side never takes the
-/// candidate's room. When the required storage leaves less than the smallest real batch takes,
-/// the error states each part in bytes; no content is tried and nothing is sent to the Storage
-/// Server's admission queue.
+/// The content is the widest form of the real batches within `sanitizer_config.replay_tokens`
+/// ([`select_fitting_batch`]): no device memory budget narrows it. Every byte it takes is
+/// reserved at its exact size as the ranks open (the `PoisonPool` arena, KV structures, slot
+/// buffers and activation region, from their exact allocation sizes) and the growth the first
+/// forward leaves (driver handles and workspaces, measured) is booked once the pass ended. The
+/// Storage Server admits each reservation against the GPU's room, reclaiming from older epochs of
+/// the deployment when the room is short; one it refuses fails the session with the bytes asked
+/// and what the GPU lacked.
 fn size_and_warm_golden(
     background: &Background,
     spec: &SanitizerSpec,
-    mut baselines: Vec<u64>,
+    baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
     (shape, page): (&ReplayShape, u32),
     offloaded: bool,
     (progress, peers): (&Progress, &Peers),
 ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
-    let memory_limit = spec.memory_limit;
     let cancel = peers.cancel_signal();
-    // Only the leader's spec states the candidate's room; every host leaves the most stated.
-    let candidate_room = peers
-        .agree(spec.candidate_room, |parts| {
-            parts.into_iter().max().unwrap_or(0)
-        })
+    peers
+        .check_cancelled()
         .map_err(|failure| anyhow!(failure.reason))?;
-    // What the Gen 0 side may hold on a GPU: the limit less the candidate's room.
-    let content_limit = memory_limit.saturating_sub(candidate_room);
     // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
     // verbatim row counts (`0..k`, matching `is_verbatim_row_prefix`) over prefix trimming,
     // which alters prompt tokens and forces `Uncompared("rebuilding GoldenRef")`.
     let prefer_verbatim = crate::process::topology::ranks::beside(&spec.launch).is_some();
-    let mut measured_open_overheads = vec![0_u64; baselines.len()];
-    let mut max_rows_cap: Option<usize> = None;
-    let mut max_tokens_cap: Option<usize> = None;
-    let mut prev_attempt: Option<(usize, usize, u64)> = None;
-
     let layout = Arc::clone(service::lock(&loaded[0].text()?.cache).layout());
-    let meta_caches: Vec<Arc<Mutex<KvStorage>>> = loaded
+    let selected_batch = select_fitting_batch(
+        &spec.batches,
+        shape,
+        page,
+        BatchLimits {
+            max_replay_tokens: spec.replay_tokens,
+            prefer_verbatim,
+        },
+    )
+    .ok_or_else(|| {
+        anyhow!(
+            "no real ReplayBuffer batch has a row the sanitizer replays within \
+             sanitizer_config.replay_tokens ({}) and the replay shapes the deployment serves",
+            spec.replay_tokens
+        )
+    })?;
+    let plan = CalibratedPlan::build(&selected_batch, shape, page)?;
+    let selected_slots = plan.full.slots + 1;
+    let poison_layout = build_poison_layout(&layout, &plan.full.pages);
+    let memories = open_sanitizer_ranks(
+        background,
+        loaded,
+        (selected_slots, poison_layout.total_bytes),
+        &plan.all_buckets,
+        &baselines,
+        offloaded,
+        cancel,
+    )?;
+
+    // The content digest the published reference names this batch by, in hexadecimal: two
+    // sessions replayed the same real rows exactly when their digests are equal, whichever
+    // requests and sequence numbers carried the rows.
+    let digest: String = batch_digest(&plan.batch)
         .iter()
-        .map(|rank| Ok(Arc::clone(&rank.text()?.cache)))
-        .collect::<Result<Vec<_>>>()?;
-    let base_model_runners: Vec<ModelRunner> = loaded
-        .iter()
-        .map(|rank| rank.model_runner.clone())
+        .map(|byte| format!("{byte:02x}"))
         .collect();
+    tracing::info!(
+        batch_seq = plan.batch.seq,
+        batch_digest = %digest,
+        rows = plan.batch.rows.len(),
+        total_tokens = plan.batch.total_tokens(),
+        full_steps = plan.full.steps.len(),
+        scored_steps = plan.full.scored_step_count(),
+        bisections = plan.bisections.len(),
+        poison_total_bytes = poison_layout.total_bytes,
+        bystander_guards = poison_layout.bystander_ranges.len(),
+        "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"
+    );
 
-    loop {
-        peers
-            .check_cancelled()
-            .map_err(|failure| anyhow!(failure.reason))?;
-        let agreed_avail =
-            agreed_avail_bytes(content_limit, &baselines, &measured_open_overheads, peers)?;
-        let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
-            sanitizer_non_arena_bytes(background, loaded, selected_slots, selected_buckets)
-        };
-        let effective_replay_tokens =
-            max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
-        let selected_batch = select_fitting_batch(
-            &spec.batches,
-            &layout,
-            shape,
-            BatchLimits {
-                max_replay_tokens: effective_replay_tokens,
-                max_rows_cap,
-                avail_bytes: agreed_avail,
-                prefer_verbatim,
-            },
-            non_arena_for_plan,
-        )
-        .ok_or_else(|| {
-            let loaded_bytes = baselines
-                .iter()
-                .zip(&measured_open_overheads)
-                .map(|(&baseline, &overhead)| baseline.saturating_add(overhead))
-                .max()
-                .unwrap_or(0);
-            let smallest =
-                smallest_content_bytes(&spec.batches, &layout, shape, non_arena_for_plan)
-                    .map_or_else(
-                        || "no real batch has a replayable row".to_owned(),
-                        |bytes| format!("the smallest real replay batch takes {bytes} bytes"),
-                    );
-            anyhow!(
-                "no real ReplayBuffer batch fits within sanitizer_config.memory_limit \
-                 ({memory_limit} bytes): loading the Gen 0 reference holds {loaded_bytes} bytes \
-                 on this host's fullest GPU, the candidate's own storage needs \
-                 {candidate_room} bytes, which leaves {agreed_avail} bytes for replay content \
-                 on the session's fullest GPU, and {smallest} \
-                 (max_rows_cap={max_rows_cap:?}, max_tokens_cap={max_tokens_cap:?}, \
-                 replay_tokens={})",
-                spec.replay_tokens
-            )
-        })?;
-        let plan = CalibratedPlan::build(&selected_batch, shape, page)?;
-        let selected_slots = plan.full.slots + 1;
-        let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
-        let unit = crate::storage::pool::layout::MAX_ALIGN;
-        let arena_budget =
-            (agreed_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
-        let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
-        let memories = open_sanitizer_ranks(
-            background,
-            loaded,
-            (selected_slots, poison_layout.total_bytes),
-            &plan.all_buckets,
-            &baselines,
-            (memory_limit, offloaded),
-            cancel,
-        )?;
-
-        tracing::info!(
-            batch_seq = plan.batch.seq,
-            rows = plan.batch.rows.len(),
-            total_tokens = plan.batch.total_tokens(),
-            full_steps = plan.full.steps.len(),
-            scored_steps = plan.full.scored_step_count(),
-            bisections = plan.bisections.len(),
-            poison_total_bytes = poison_layout.total_bytes,
-            bystander_guards = poison_layout.bystander_ranges.len(),
-            "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"
-        );
-
-        let watches = loaded
-            .iter()
-            .map(|rank| progress.watch(rank.model_runner.rank() as usize))
-            .collect();
-        let mut ranks = TeardownGuard::new(
-            init_golden_ranks(
-                background,
-                loaded,
-                memories,
-                watches,
-                &plan.full.pages,
-                arena_budget,
-            )?,
-            move |ranks| {
-                let private_guards = teardown_ranks(background, ranks, memory_limit, false);
-                let _ = platform::reclaim::flush(background);
-                for guard in private_guards {
-                    guard.retire(background);
-                }
-            },
-        );
-
-        // Execute `golden_full` (graphed on decode/repeated buckets over least-priority full-SM
-        // primary-context streams) to warm first-launch driver handles, check bystander
-        // `PoisonPool` integrity on the Gen 0 baseline, and verify exact sanitizer memory stays
-        // strictly within `memory_limit`.
-        let full_began = Instant::now();
-        let full_outputs = run_replay_suites(
-            background,
-            &mut ranks,
-            None,
-            &plan.full,
-            None,
-            ReplayRun {
-                phase: "golden_full",
-                verify_poison: true,
-            },
-            peers,
-        )?;
-        let full_elapsed = full_began.elapsed();
-
-        let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
-        let mut local_over: Option<u64> = None;
-        for (rank, loaded_rank) in ranks.iter().zip(loaded.iter()) {
-            let measured = measure_sanitizer_bytes(rank.device, offloaded, "after_golden_full")?;
-            let rank_diag =
-                sanitizer_diagnostic_bytes(background, loaded_rank, &plan.full.buckets)?;
-            if let Some(bytes) = measured {
-                let peak_with_diag = bytes.saturating_add(rank_diag);
-                if peak_with_diag > content_limit {
-                    local_over =
-                        Some(local_over.map_or(peak_with_diag, |prev| prev.max(peak_with_diag)));
-                }
-            }
-            local_measured.push((rank.device, measured));
-        }
-        let any_over = peers
-            .agree(local_over, |parts| parts.into_iter().flatten().max())
-            .map_err(|failure| anyhow!(failure.reason))?;
-
-        if let Some(peak_measured) = any_over {
-            let prev_rows = plan.batch.rows.len();
-            let prev_tokens = plan.batch.total_tokens();
-            let prev_arena = poison_layout.total_bytes;
-            let already_retried_shape = prev_attempt
-                .is_some_and(|(rows, tokens, _)| rows == prev_rows && tokens == prev_tokens);
-            if prev_rows > 1 || prev_tokens > 1 || !already_retried_shape {
-                tracing::info!(
-                    prev_rows,
-                    prev_tokens,
-                    prev_arena,
-                    peak_measured,
-                    limit = memory_limit,
-                    candidate_room,
-                    "first-forward sanitizer storage plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit less the candidate's room; reclaiming PoisonPool/runner and retrying with exact measured baseline"
-                );
-                let reclaim_snaps: Vec<Option<platform::private::DriverSnapshot>> = loaded
-                    .iter()
-                    .map(|rank| {
-                        rank.model_runner
-                            .device()
-                            .and_then(platform::private::snapshot_driver)
-                    })
-                    .collect();
-                reclaim_oversized_ranks(
-                    background,
-                    ranks.take(),
-                    loaded,
-                    &meta_caches,
-                    &base_model_runners,
-                );
-                platform::reclaim::flush(background)
-                    .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
-                remeasure_after_reclaim(
-                    background,
-                    (memory_limit, offloaded),
-                    (&mut baselines, &mut measured_open_overheads),
-                    loaded,
-                    &local_measured,
-                    &reclaim_snaps,
-                    (selected_slots, prev_arena, &plan.all_buckets),
-                )?;
-                let next_avail =
-                    agreed_avail_bytes(content_limit, &baselines, &measured_open_overheads, peers)?;
-                if let Some((next_rows, next_tokens)) = next_retry_caps(
-                    background,
-                    spec,
-                    loaded,
-                    (&layout, shape, &plan),
-                    (
-                        prev_arena,
-                        selected_non_arena,
-                        next_avail,
-                        prefer_verbatim,
-                        already_retried_shape,
-                    ),
-                    peers,
-                )? {
-                    prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
-                    max_rows_cap = next_rows;
-                    max_tokens_cap = next_tokens;
-                    continue;
-                }
-                // Release `Item::Sanitizer` cleanly to 0 and fail fast instead of sending an
-                // unsatisfiable `bytes > memory_limit` reservation into Storage Server (`#2036`).
-                for rank in loaded.iter() {
-                    if let Some(device) = rank.model_runner.device() {
-                        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
-                    }
-                }
-                bail!(
-                    "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes, of \
-                     which the candidate's own storage needs {candidate_room}; peak \
-                     {peak_measured}) even at minimum row count and compact PoisonPool guards"
-                );
-            }
-            for rank in loaded.iter() {
-                if let Some(device) = rank.model_runner.device() {
-                    let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
-                }
-            }
-            bail!(
-                "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes, of which \
-                 the candidate's own storage needs {candidate_room}; peak {peak_measured}) at \
-                 minimum shape"
-            );
-        }
-
-        let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
-        settle_sanitizer_devices(background, &devices)?;
-        for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
-            if let Some(bytes) = measured {
-                reserve_outside(rank.client.as_deref(), rank.device, bytes, memory_limit)?;
-            }
-        }
-        for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
-            rank.golden_outputs = outputs;
-            rank.golden_poison = poison;
-        }
-        return Ok((ranks.take(), plan, full_elapsed));
-    }
-}
-
-/// The bytes every GPU of the session has for replay content: the least, over the session's
-/// ranks, of `content_limit` (the limit less the candidate's room) less what the rank's GPU
-/// holds once the Gen 0 reference is loaded.
-fn agreed_avail_bytes(
-    content_limit: u64,
-    baselines: &[u64],
-    measured_open_overheads: &[u64],
-    peers: &Peers,
-) -> Result<u64> {
-    let min_avail_bytes = baselines
+    let watches = loaded
         .iter()
-        .zip(measured_open_overheads)
-        .map(|(&baseline, &overhead)| {
-            content_limit.saturating_sub(baseline.saturating_add(overhead))
-        })
-        .min()
-        .unwrap_or(0);
-    peers
-        .agree(min_avail_bytes, |parts| {
-            parts.into_iter().min().unwrap_or(0)
-        })
-        .map_err(|failure| anyhow!(failure.reason))
-}
+        .map(|rank| progress.watch(rank.model_runner.rank() as usize))
+        .collect();
+    let mut ranks = TeardownGuard::new(
+        init_golden_ranks(background, loaded, memories, watches, &plan.full.pages)?,
+        move |ranks| {
+            let private_guards = teardown_ranks(background, ranks, false);
+            let _ = platform::reclaim::flush(background);
+            for guard in private_guards {
+                guard.retire(background);
+            }
+        },
+    );
 
-fn remeasure_after_reclaim(
-    background: &Background,
-    (memory_limit, offloaded): (u64, bool),
-    (baselines, measured_open_overheads): (&mut [u64], &mut [u64]),
-    loaded: &[LoadedRank],
-    local_measured: &[(DeviceId, Option<u64>)],
-    reclaim_snaps: &[Option<platform::private::DriverSnapshot>],
-    (selected_slots, prev_arena, all_buckets): (u32, u64, &[Bucket]),
-) -> Result<()> {
-    for (idx, ((rank, baseline_slot), overhead_slot)) in loaded
-        .iter()
-        .zip(baselines.iter_mut())
-        .zip(measured_open_overheads.iter_mut())
-        .enumerate()
-    {
-        let device = rank
-            .model_runner
-            .device()
-            .context("a sanitizer rank serves no device")?;
-        let snap = reclaim_snaps.get(idx).copied().flatten();
-        settle_sanitizer_device_since(background, device, snap)?;
-        let post_reclaim = settle_nvml_outside(
+    // Execute `golden_full` (graphed on decode/repeated buckets over least-priority full-SM
+    // primary-context streams) to warm first-launch driver handles and check bystander
+    // `PoisonPool` integrity on the Gen 0 baseline.
+    let full_began = Instant::now();
+    let full_outputs = run_replay_suites(
+        background,
+        &mut ranks,
+        None,
+        &plan.full,
+        None,
+        ReplayRun {
+            phase: "golden_full",
+            verify_poison: true,
+        },
+        peers,
+    )?;
+    let full_elapsed = full_began.elapsed();
+
+    // What the first forward left on each GPU (driver handles and workspaces) is measured and
+    // booked at its exact size.
+    let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
+    settle_sanitizer_devices(background, &devices)?;
+    for rank in ranks.iter() {
+        settle_nvml_outside(
             rank.client.as_deref(),
-            device,
+            rank.device,
             offloaded,
-            "after_reclaim_driver_warmup",
-            memory_limit,
+            "after_golden_full",
         )?;
-        *baseline_slot = post_reclaim.unwrap_or(0);
-        let prev_fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(0);
-        let prev_region =
-            sanitizer_region_bytes(background, rank, selected_slots, all_buckets).unwrap_or(0);
-        if let Some(prev_measured) = local_measured[idx].1 {
-            let delta = observed_open_overhead(
-                prev_measured,
-                prev_arena,
-                *baseline_slot,
-                prev_fixed.saturating_add(prev_region),
-            );
-            *overhead_slot = (*overhead_slot).max(delta);
-        }
-        tracing::info!(
-            device = device.0,
-            post_reclaim_bytes = ?post_reclaim,
-            observed_open_overhead = *overhead_slot,
-            available = memory_limit.saturating_sub(baseline_slot.saturating_add(*overhead_slot)),
-            limit = memory_limit,
-            "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
-        );
     }
-    Ok(())
-}
-
-/// Strictly descends `(rows, total_tokens, arena_bytes)`:
-/// 1. First keep `(prev_rows, prev_tokens)` if a strictly smaller compact `PoisonPool` now fits;
-/// 2. Else if `prefer_verbatim` and `prev_rows > 1`, narrow row count to `prev_rows - 1`;
-/// 3. Else keep `prev_rows` with a strictly shorter real prefix window if one fits;
-/// 4. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
-fn next_retry_caps(
-    background: &Background,
-    spec: &SanitizerSpec,
-    loaded: &[LoadedRank],
-    (layout, shape, plan): (&CacheLayout, &ReplayShape, &CalibratedPlan),
-    (prev_arena, selected_non_arena, next_agreed_avail, prefer_verbatim, already_retried_shape): (
-        u64,
-        u64,
-        u64,
-        bool,
-        bool,
-    ),
-    peers: &Peers,
-) -> Result<Option<(Option<usize>, Option<usize>)>> {
-    let prev_rows = plan.batch.rows.len();
-    let prev_tokens = plan.batch.total_tokens();
-    let local_compact_fits = !already_retried_shape
-        && next_agreed_avail
-            .checked_sub(selected_non_arena)
-            .is_some_and(|budget| {
-                let unit = crate::storage::pool::layout::MAX_ALIGN;
-                let aligned_budget = (budget / unit).saturating_mul(unit);
-                let compact = build_poison_layout(layout, &plan.full.pages, Some(aligned_budget));
-                let aligned = compact.total_bytes.div_ceil(unit).saturating_mul(unit);
-                compact.total_bytes < prev_arena && aligned <= aligned_budget
-            });
-    let local_shorter_prefix_fits = prev_tokens > 1
-        && select_fitting_batch(
-            &spec.batches,
-            layout,
-            shape,
-            BatchLimits {
-                max_replay_tokens: spec.replay_tokens.min(prev_tokens - 1),
-                max_rows_cap: Some(prev_rows),
-                avail_bytes: next_agreed_avail,
-                prefer_verbatim: false,
-            },
-            |selected_slots, selected_buckets| {
-                sanitizer_non_arena_bytes(background, loaded, selected_slots, selected_buckets)
-            },
-        )
-        .is_some_and(|cand| cand.rows.len() == prev_rows && cand.total_tokens() < prev_tokens);
-    let (compact_fits, shorter_prefix_fits) = peers
-        .agree((local_compact_fits, local_shorter_prefix_fits), |parts| {
-            let mut compact_all = true;
-            let mut shorter_all = true;
-            for (c, s) in parts {
-                compact_all &= c;
-                shorter_all &= s;
-            }
-            (compact_all, shorter_all)
-        })
-        .map_err(|failure| anyhow!(failure.reason))?;
-
-    if compact_fits {
-        return Ok(Some((Some(prev_rows), Some(prev_tokens))));
+    for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
+        rank.golden_outputs = outputs;
+        rank.golden_poison = poison;
     }
-    let next_cap = prev_rows.saturating_sub(1);
-    if prefer_verbatim && next_cap >= 1 {
-        return Ok(Some((Some(next_cap), None)));
-    }
-    if shorter_prefix_fits {
-        return Ok(Some((Some(prev_rows), Some(prev_tokens - 1))));
-    }
-    if next_cap >= 1 {
-        return Ok(Some((Some(next_cap), None)));
-    }
-    Ok(None)
+    Ok((ranks.take(), plan, full_elapsed))
 }
 
 fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
@@ -1328,7 +946,7 @@ fn retain_primary_contexts(
 ///    replay prefill step monopolizes the GPU far beyond one serving decode step.
 /// 2. Snap down to the largest serving prefill bucket `<= envelope` when one exists so every full
 ///    replay prefill chunk hits the serving selection table (`found == 1`, zero online GEMM
-///    benchmarking) and keeps the sanitizer activation region compact inside `memory_limit`.
+///    benchmarking) and keeps the sanitizer activation region compact.
 fn bounded_replay_prefill_chunk<'a>(
     serving_buckets: impl IntoIterator<Item = &'a Bucket>,
     page: u32,
@@ -1442,7 +1060,6 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: None,
                 engine_id: super::super::SANITIZER_ENGINE_ID,
-                memory_limit: spec.memory_limit,
                 weight_sources,
             },
             launch,
@@ -1466,7 +1083,6 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: Some(compiler),
                 engine_id: super::super::SANITIZER_ENGINE_ID,
-                memory_limit: spec.memory_limit,
                 weight_sources,
             },
             launch,
@@ -1479,32 +1095,20 @@ fn load_golden_ranks(
     }
 }
 
-fn measure_post_warmup_baselines(
-    loaded: &[LoadedRank],
-    memory_limit: u64,
-    offloaded: bool,
-) -> Result<Vec<u64>> {
+fn measure_post_warmup_baselines(loaded: &[LoadedRank], offloaded: bool) -> Result<Vec<u64>> {
     let mut baselines: Vec<u64> = Vec::with_capacity(loaded.len());
     for rank in loaded {
         let device = rank
             .model_runner
             .device()
             .context("a sanitizer rank serves no device")?;
-        let measured = settle_nvml_outside(
-            rank.client.as_deref(),
-            device,
-            offloaded,
-            "load_golden_ref",
-            memory_limit,
-        )?;
-        let baseline = measured.unwrap_or(0);
-        baselines.push(baseline);
+        let measured =
+            settle_nvml_outside(rank.client.as_deref(), device, offloaded, "load_golden_ref")?;
+        baselines.push(measured.unwrap_or(0));
         tracing::info!(
             device = device.0,
             post_warmup_bytes = ?measured,
-            available = memory_limit.saturating_sub(baseline),
-            limit = memory_limit,
-            "sanitizer measured exact post-warmup GPU baseline before PoisonPool sizing"
+            "sanitizer measured and booked what loading the Gen 0 reference holds"
         );
     }
     Ok(baselines)

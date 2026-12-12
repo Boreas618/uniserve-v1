@@ -729,7 +729,7 @@ impl Node {
         match Box::pin(self.bring(&package, &checkpoints, number, join)).await {
             Ok(Some(brought)) => {
                 self.revisions
-                    .converged(number, began.elapsed().as_secs_f64(), None)?;
+                    .converged(number, began.elapsed().as_secs_f64(), (None, None))?;
                 self.revisions.prune(KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
                 self.observe_revision(number);
@@ -1857,6 +1857,7 @@ impl Node {
         if let Some(Followed {
             switched: Some(switched),
             opens,
+            calibration,
             ..
         }) = &followed
         {
@@ -1865,14 +1866,18 @@ impl Node {
                 begin_to_switch_s = switched.saturating_duration_since(began).as_secs_f64(),
                 switch_to_converged_s = switched.elapsed().as_secs_f64(),
                 opens,
+                calibration_rows = calibration.map(|(rows, _)| rows),
+                calibration_placements = calibration.map(|(_, placements)| placements),
                 "an update committed"
             );
         }
+        // The sample the update's bounds were calibrated on, which the revision's record states.
+        let calibration = followed.as_ref().and_then(|followed| followed.calibration);
         let revisions = Arc::clone(&self.revisions);
         let refused = ended.as_ref().err().map(|refused| refused.message.clone());
         revised(move || match refused {
             None => service::logging::timed("converged", || {
-                revisions.converged(number, seconds, modules)
+                revisions.converged(number, seconds, (modules, calibration))
             }),
             Some(reason) => revisions.ended(number, Status::RolledBack, reason, seconds),
         })

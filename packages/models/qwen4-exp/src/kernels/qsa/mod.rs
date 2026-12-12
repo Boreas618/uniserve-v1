@@ -27,8 +27,8 @@ mod layer;
 mod pack;
 
 use crate::fused::ops::{
-    ExpertScales, PackDenseTiles, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
-    SparseLayer, SparseLayerAttention, SparseShape,
+    DeltaShape, ExpertScales, PackDenseTiles, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN,
+    SPARSE_STREAMS, SparseLayer, SparseLayerAttention, SparseShape,
 };
 use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
 use hlse::kernel::call;
@@ -43,10 +43,13 @@ const SOURCE: Source = Source::Cuda {
         kernel_file!("build.py", "qsa/sparse_layer_build.py"),
         kernel_file!("sparse_layer.cu", "qsa/sparse_layer.cu"),
         kernel_file!("sparse_layer.h", "qsa/sparse_layer.h"),
-        kernel_file!("fp4.h", "qsa/fp4.h"),
         kernel_file!("shape.h", "qsa/shape.h"),
-        kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
-        kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
+        kernel_file!("experts.cu", "qsa/experts.cu"),
+        kernel_file!("experts.h", "qsa/experts.h"),
+        kernel_file!("gdn/experts.cuh", "gdn/experts.cuh"),
+        kernel_file!("gdn/common.cuh", "gdn/common.cuh"),
+        kernel_file!("gdn/tc.cuh", "gdn/tc.cuh"),
+        kernel_file!("gdn/weights.cuh", "gdn/weights.cuh"),
         kernel_file!("swiglu.cuh", "swiglu.cuh"),
         kernel_file!("common.cuh", "qsa/common.cuh"),
         kernel_file!("lamport.cuh", "qsa/lamport.cuh"),
@@ -89,6 +92,9 @@ const HEAD: usize = 256;
 const INDEX_HEAD: usize = 128;
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
+/// A row of the routed experts' quantized input: 1280 bytes of E2M1 codes, then 160 E4M3 block
+/// scales (`XQ_ROW`, `kernels/gdn/common.cuh`).
+const QUANTIZED_ROW: usize = SPARSE_HIDDEN / 2 + SPARSE_HIDDEN / 16;
 
 /// The positions a compressed index key stands for, and the width of a token's selection.
 const COMPRESS: usize = 4;
@@ -115,22 +121,39 @@ fn shape_of(operator: &str, ranks: usize) -> Result<SparseShape> {
     })
 }
 
-/// The module of `shape` (its constants, `sparse_layer_build.py`).
+/// The module of `shape` (its constants, `sparse_layer_build.py`): the sparse layer's, and the
+/// gated delta layer's at the same ranks, whose routed expert kernel the module runs.
 fn module_of(shape: SparseShape) -> Result<Module> {
+    // Both layers hold the same experts' columns a rank, so the kernel's parts are the same.
+    let delta = DeltaShape::of_ranks(shape.ranks).filter(|delta| delta.columns == shape.columns);
+    let Some(delta) = delta else {
+        return Err(Error::new(format!(
+            "sparse_layer: the routed expert kernel has no shape of {} columns at {} ranks",
+            shape.columns, shape.ranks
+        )));
+    };
     compute::module(
         SOURCE,
         &[
             ("ranks", Value::from(shape.ranks)),
             ("heads", Value::from(shape.heads)),
             ("columns", Value::from(shape.columns)),
+            ("key_heads", Value::from(delta.key_heads)),
+            ("value_heads", Value::from(delta.value_heads)),
         ],
     )
 }
 
-/// The 128-row segments of an expert's first product at `shape`: its gate and up rows, 64 of each
-/// a segment, its columns padded with zeros to a multiple of 64 (`kernels/qsa/shape.h`).
-const fn expert_segments(shape: SparseShape) -> usize {
-    shape.columns.div_ceil(64)
+/// The slots each choice of a step of `rows` rows takes in the routed outputs at `shape`
+/// (`routed_parts`, `kernels/qsa/experts.cu`): up to 16 rows one a part of the routed experts'
+/// kernel (64 of an expert's columns a part, the last part of the rest: `NPART`,
+/// `kernels/gdn/weights.cuh`), past that one.
+const fn routed_parts(shape: SparseShape, rows: usize) -> usize {
+    if rows <= 16 {
+        shape.columns.div_ceil(64)
+    } else {
+        1
+    }
 }
 
 /// `hc_down` output-row tile count (`ceil((SPARSE_GATE_RANK + SPARSE_STREAMS) / 64) = 6`).
@@ -337,24 +360,19 @@ enum Field {
     GateTiles,
     FuseRouter,
     Logits,
-    Counts,
-    Active,
-    RouteRows,
-    RouteSlots,
-    SlotExperts,
-    SlotIndices,
-    RouteWeights,
-    RouteScales,
+    ExpertCounts,
+    ExpertLists,
+    ChoiceExperts,
+    ChoiceWeights,
+    ChoiceScales,
     SharedMid,
     Quantized,
-    QuantizedScales,
     UpGate,
     UpGateScales,
     Down,
     DownScales,
     FirstScales,
     SecondScales,
-    ExpertPartials,
     Routed,
     SharedDown,
     Combined,

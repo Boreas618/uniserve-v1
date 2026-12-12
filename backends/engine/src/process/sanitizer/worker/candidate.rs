@@ -120,7 +120,7 @@ pub(super) fn build_replaced_candidates(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -171,7 +171,6 @@ pub(super) fn build_replaced_candidates(
                             rank.device,
                             offloaded,
                             "load_replaced_modules",
-                            memory_limit,
                         )
                         .map_err(|error| Failure::clean(format!("{error:#}")))?;
                         let launched = crate::process::updates::generation::sourced_modules(
@@ -224,7 +223,7 @@ pub(super) fn build_remodeled_candidates(
     (compiler, buckets): (&Arc<crate::modules::kernels::Compiler>, &[Bucket]),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -252,7 +251,7 @@ pub(super) fn build_remodeled_candidates(
                         (&*rank, index),
                         generation,
                         (sources, stated),
-                        (memory_limit, offloaded),
+                        offloaded,
                         cancel,
                     )
                 })
@@ -307,13 +306,8 @@ pub(super) fn build_remodeled_candidates(
             .unwrap_or_else(|| Failure::clean("remodeling failed"));
         let _ = platform::reclaim::flush(background);
         for (client, device) in released_devices {
-            let _ = settle_nvml_outside(
-                client,
-                device,
-                offloaded,
-                "abort_remodel_activation_region",
-                memory_limit,
-            );
+            let _ =
+                settle_nvml_outside(client, device, offloaded, "abort_remodel_activation_region");
         }
         given_back(ranks);
         return Err(failure);
@@ -330,7 +324,7 @@ fn remodel_rank(
     (rank, index): (&GoldenRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Candidate, Failure> {
     if cancel.is_cancelled() {
@@ -439,11 +433,11 @@ fn remodel_rank(
             let next = base
                 .checked_add(bytes as u64)
                 .ok_or_else(|| Failure::clean("sanitizer activation reservation overflow"))?;
-            reserve_outside(client, rank.device, next, memory_limit)
+            reserve_outside(client, rank.device, next)
                 .map_err(|error| Failure::clean(format!("{error:#}")))?;
             prior_outside = Some(base);
             let region = Storage::linear(background, rank.device, bytes).map_err(|error| {
-                let _ = reserve_outside(client, rank.device, base, memory_limit);
+                let _ = reserve_outside(client, rank.device, base);
                 Failure::poisoned(format!("allocating candidate activation region: {error}"))
             })?;
             (Some(region.lease()), Some((region, bytes)))
@@ -461,27 +455,21 @@ fn remodel_rank(
         )
         .map_err(|error| {
             if let Some(base) = prior_outside {
-                let _ = reserve_outside(client, rank.device, base, memory_limit);
+                let _ = reserve_outside(client, rank.device, base);
             }
             Failure::poisoned(format!("opening candidate runner: {error}"))
         })?;
     let staging =
         reserve_staging(background, rank.device, runner.host_staging()).map_err(|error| {
             if let Some(base) = prior_outside {
-                let _ = reserve_outside(client, rank.device, base, memory_limit);
+                let _ = reserve_outside(client, rank.device, base);
             }
             Failure::poisoned(format!(
                 "reserving the candidate runner's staging: {error:#}"
             ))
         })?;
-    let _ = settle_nvml_outside(
-        client,
-        rank.device,
-        offloaded,
-        "remodel_candidate",
-        memory_limit,
-    )
-    .map_err(|error| Failure::clean(format!("{error:#}")))?;
+    let _ = settle_nvml_outside(client, rank.device, offloaded, "remodel_candidate")
+        .map_err(|error| Failure::clean(format!("{error:#}")))?;
 
     tracing::info!(
         generation,
@@ -598,7 +586,7 @@ pub(super) fn release_candidates(
     candidates: Vec<Candidate>,
     abandon: bool,
     phase: &str,
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
 ) -> std::result::Result<(), Failure> {
     let mut released_devices = Vec::new();
     for (rank, candidate) in ranks.iter().zip(candidates) {
@@ -623,7 +611,7 @@ pub(super) fn release_candidates(
     }
     release_unused_modules(background, compiler);
     for (client, device) in released_devices {
-        let _ = settle_nvml_outside(client, device, offloaded, phase, memory_limit);
+        let _ = settle_nvml_outside(client, device, offloaded, phase);
     }
     Ok(())
 }
@@ -704,7 +692,6 @@ pub(super) fn compare_operators_offline(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     plan: &ReplayPlan,
     staged: &mut StagedCandidate,
-    memory_limit: u64,
     peers: &Peers,
 ) -> std::result::Result<Option<OperatorCheck>, Failure> {
     peers.check_cancelled()?;
@@ -838,7 +825,6 @@ pub(super) fn compare_operators_offline(
                         candidate,
                         plan,
                         (step, slots),
-                        memory_limit,
                         (&sync, &cancel, peers),
                     )
                 })
@@ -939,7 +925,6 @@ fn compare_rank_offline(
     candidate: &mut Candidate,
     plan: &ReplayPlan,
     (step, slots): (usize, &[u32]),
-    memory_limit: u64,
     (sync, cancel, peers): (&StepSync, &CancelSignal, &Peers),
 ) -> Result<ops::Compared> {
     if cancel.is_cancelled() {
@@ -970,7 +955,6 @@ fn compare_rank_offline(
             rank.client.as_deref(),
             Forward::graphs(&*runner),
             std::slice::from_ref(target_bucket),
-            memory_limit,
         )?;
         (staging, region)
     };
@@ -1203,7 +1187,7 @@ fn compare_rank_offline(
         let _ = platform::reclaim::flush(background);
     }
     if let Some(prior) = prior_outside {
-        let _ = reserve_outside(rank.client.as_deref(), rank.device, prior, memory_limit);
+        let _ = reserve_outside(rank.client.as_deref(), rank.device, prior);
     }
     // Every handle to the comparison, the launch's included, was dropped with the step: nothing
     // carves its readbacks any more.

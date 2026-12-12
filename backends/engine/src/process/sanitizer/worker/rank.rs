@@ -196,7 +196,7 @@ pub(super) fn open_sanitizer_ranks(
     (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baselines: &[u64],
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
     cancel: &CancelSignal,
 ) -> Result<Vec<SanitizerRankMemory>> {
     if cancel.is_cancelled() {
@@ -219,7 +219,7 @@ pub(super) fn open_sanitizer_ranks(
                             (selected_slots, arena_placed_bytes),
                             selected_buckets,
                             baseline,
-                            (memory_limit, offloaded),
+                            offloaded,
                             cancel,
                         )
                     },
@@ -283,7 +283,7 @@ fn open_sanitizer_rank(
     (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baseline: u64,
-    (memory_limit, offloaded): (u64, bool),
+    offloaded: bool,
     cancel: &CancelSignal,
 ) -> Result<SanitizerRankMemory> {
     if cancel.is_cancelled() {
@@ -309,8 +309,8 @@ fn open_sanitizer_rank(
     })?;
 
     // Exact `PoisonPool` arena + fixed KV structures (`StepPages` + `TableRing` + `per_page`),
-    // booked directly in Storage Server `DeviceStorage` (`Item::Sanitizer`, enforced against
-    // `OutsideBound` + `DeviceBound`; zero headroom).
+    // booked directly in Storage Server `DeviceStorage` (`Item::Sanitizer`, admitted against the
+    // GPU's room, `DeviceBound`; zero headroom).
     let config = model_runner.step_config(text.model.as_ref())?;
     let units = u32::try_from(arena_placed_bytes.div_ceil(SANITIZER_UNIT))
         .context("a sanitizer rank's PoisonPool blocks exceed an arena's units")?
@@ -337,7 +337,7 @@ fn open_sanitizer_rank(
         "booking sanitizer PoisonPool arena and exact KV structures"
     );
     let mut booked = baseline.saturating_add(kv_total_bytes);
-    reserve_outside(client, device, booked, memory_limit)?;
+    reserve_outside(client, device, booked)?;
     let local_storage = crate::storage::exclusive::LocalStorage::with_cancel(
         client.and_then(|c| c.cancel().cloned()),
     );
@@ -357,7 +357,7 @@ fn open_sanitizer_rank(
     let cache = Arc::new(Mutex::new(cache));
     if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_poison_pool_arena")? {
         booked = booked.max(measured);
-        reserve_outside(client, device, booked, memory_limit)?;
+        reserve_outside(client, device, booked)?;
     }
     text.units = units;
     text.unit = SANITIZER_UNIT;
@@ -370,7 +370,7 @@ fn open_sanitizer_rank(
     let region_bytes = (graph_peak as usize).max(1).next_multiple_of(granularity);
     let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
-    reserve_outside(client, device, booked, memory_limit)?;
+    reserve_outside(client, device, booked)?;
     let region = Storage::linear(background, device, region_bytes)
         .context("allocating the sanitizer rank's activation region")?;
     let graphs = Graphs::new(
@@ -418,14 +418,13 @@ fn open_sanitizer_rank(
     // Refresh exact measured sanitizer GPU memory after runner/stream/allocator setup.
     if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_sanitizer_rank")? {
         booked = booked.max(measured);
-        reserve_outside(client, device, booked, memory_limit)?;
+        reserve_outside(client, device, booked)?;
     }
     tracing::info!(
         device = device.0,
         arena_bytes,
         region_bytes,
         accounted_bytes = booked,
-        memory_limit,
         "sanitizer rank opened with exact PoisonPool arena and activation region"
     );
 
@@ -447,7 +446,6 @@ pub(super) fn init_golden_ranks(
     memories: Vec<SanitizerRankMemory>,
     watches: Vec<Arc<Watch>>,
     pages: &[u32],
-    arena_budget: u64,
 ) -> Result<Vec<GoldenRank>> {
     let outcomes: Vec<Result<GoldenRank>> = std::thread::scope(|scope| {
         let spawned: Vec<_> = loaded
@@ -471,7 +469,7 @@ pub(super) fn init_golden_ranks(
                         anyhow::bail!("a sanitizer rank was not opened");
                     }
                     let rank_layout = Arc::clone(service::lock(&text.cache).layout());
-                    let rank_poison = build_poison_layout(&rank_layout, pages, Some(arena_budget));
+                    let rank_poison = build_poison_layout(&rank_layout, pages);
                     let tables = poison_tables(&rank_layout, pages, &rank_poison)?;
                     service::lock(&text.cache).sync_tables(&tables, Some(&memory.stream))?;
                     memory.stream.synchronize()?;
@@ -573,44 +571,6 @@ pub(super) fn init_golden_ranks(
     outcomes.into_iter().collect()
 }
 
-/// Reclaims every byte of oversized `PoisonPool`, `StepPages`, `Slots`, and activation regions
-/// across all ranks in parallel while keeping CUDA contexts, NCCL communicators, modules, RO
-/// weights, and warmed cuBLASLt handles intact for a smaller retry attempt.
-pub(super) fn reclaim_oversized_ranks(
-    background: &Background,
-    ranks: Vec<GoldenRank>,
-    loaded: &mut [LoadedRank],
-    meta_caches: &[Arc<Mutex<KvStorage>>],
-    base_model_runners: &[ModelRunner],
-) {
-    let items: Vec<_> = ranks
-        .into_iter()
-        .zip(loaded.iter_mut())
-        .zip(meta_caches.iter().zip(base_model_runners.iter()))
-        .collect();
-    run_rank_tasks(background, items, "reclaim", |background, (pair, bases)| {
-        let (rank, loaded_rank) = pair;
-        let (meta_cache, base_mr) = bases;
-        let _ = rank.stream.synchronize();
-        let member = {
-            let mut runner = service::lock(&rank.runner);
-            Forward::graphs(&*runner).clear_shadow_graphs();
-            runner.leave_union()
-        };
-        drop(rank.runner);
-        drop(rank.cache);
-        drop(rank.region);
-        drop(rank.readback);
-        let Loaded::Text(text) = &mut loaded_rank.loaded;
-        text.cache = Arc::clone(meta_cache);
-        loaded_rank.model_runner = base_mr.clone();
-        if let Some(member) = member {
-            let _ = member.release(background);
-        }
-        drop(rank.stream);
-    });
-}
-
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
 ///
@@ -620,7 +580,6 @@ pub(super) fn reclaim_oversized_ranks(
 pub(super) fn teardown_ranks(
     background: &Background,
     ranks: Vec<GoldenRank>,
-    memory_limit: u64,
     poisoned: bool,
 ) -> Vec<Arc<crate::storage::client::AccountingGuard>> {
     let guards = Mutex::new(Vec::with_capacity(ranks.len()));
@@ -689,7 +648,7 @@ pub(super) fn teardown_ranks(
         if let Some(scope) = platform::private::current_scope() {
             scope.reset_driver_bytes(device);
         }
-        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
+        let _ = reserve_outside(rank.client.as_deref(), device, 0);
         drop(rank.client);
         if let Some(private) = rank.private.take() {
             service::lock(&guards).push(private);

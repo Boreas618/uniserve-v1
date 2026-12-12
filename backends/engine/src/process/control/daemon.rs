@@ -15,7 +15,10 @@
 //!
 //! No wait on a daemon has a bound of its own: a daemon responds or closes the connection, and the
 //! daemon that started this process bounds its own waits on it and ends it, as the owner of its
-//! lifetime, when one passes.
+//! lifetime, when one passes. An epoch of a resident engine process also ends a handshake wait
+//! when the daemon stops the epoch (`StopEpoch`): a target spawned for an update that ended
+//! before the daemon welcomed it is stopped, and no daemon thread accepts or closes its
+//! connection any more.
 
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
@@ -266,7 +269,7 @@ pub(crate) fn attach_process(
         )),
     })?;
     let welcome: proto::process::Welcome = next(&mut connection)
-        .context("the attaching daemon closed the process interface before its welcome")?;
+        .context("the attaching daemon did not welcome this engine's process interface")?;
     if let Some(refusal) = welcome.refusal {
         return Err(anyhow::Error::new(refusal)
             .context("the attaching daemon refused this engine's process interface"));
@@ -293,7 +296,7 @@ fn hello(
         abi_identity: hlse::abi::IDENTITY.to_owned(),
     })?;
     let welcome: wire::Welcome = next(connection)
-        .context("the daemon closed the request interface before it welcomed this engine")?;
+        .context("the daemon did not welcome this engine on the request interface")?;
     if let Some(refusal) = welcome.refusal {
         return Err(anyhow::Error::new(refusal).context("the daemon refused this engine"));
     }
@@ -313,15 +316,30 @@ fn next<M: Message>(connection: &mut Connection) -> std::io::Result<M> {
     next_with(connection).map(|(message, _)| message)
 }
 
-/// [`next`], with the descriptors the message's frame carried.
+/// [`next`], with the descriptors the message's frame carried. In an epoch of a resident engine
+/// process the wait also ends when the epoch is stopped ([`super::host::current_cancel`]).
 ///
 /// # Errors
 ///
-/// As [`next`].
+/// As [`next`], and [`std::io::ErrorKind::Interrupted`] once the epoch is stopped.
 fn next_with<M: Message>(connection: &mut Connection) -> std::io::Result<(M, Vec<OwnedFd>)> {
+    let cancel = super::host::current_cancel();
     loop {
-        if let Some(frame) = connection.recv_with(Duration::MAX)? {
+        if let Some(frame) = connection.try_recv_with()? {
             return Ok(frame);
+        }
+        let stopped = match cancel.as_deref().and_then(super::host::CancelSignal::wake) {
+            Some(wake) => connection.wait_or(wake, Duration::MAX)?,
+            None => {
+                connection.wait(Duration::MAX)?;
+                false
+            }
+        };
+        if stopped {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the daemon stopped this epoch while it waited for the daemon's answer",
+            ));
         }
     }
 }
@@ -605,6 +623,24 @@ mod tests {
             }
             _ => panic!("the reader hands the control thread the submission"),
         }
+    }
+
+    /// An epoch the daemon stopped does not wait for a welcome the daemon never sends: a target
+    /// spawned for an update that ended before the daemon welcomed it ends its handshake, while
+    /// the daemon keeps the connection open.
+    #[test]
+    fn a_stopped_epoch_ends_its_wait_for_the_daemons_welcome() {
+        let (_daemon, engine) = UnixStream::pair().unwrap();
+        let mut engine = Connection::new(engine).unwrap();
+        let cancel = Arc::new(super::super::host::CancelSignal::new().unwrap());
+        let mut context = super::super::host::EpochContext::default();
+        context.cancel = Some(Arc::clone(&cancel));
+        let _entered = context.enter();
+
+        cancel.trigger();
+        let error = next::<wire::Welcome>(&mut engine)
+            .expect_err("a stopped epoch's handshake ends without the daemon's answer");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     }
 
     /// A front on this host passes each condition's sealed memory file beside the `Submit`, and

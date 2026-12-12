@@ -9,10 +9,13 @@
 //!    - Measure natural FP / 256-expert MoE Top-8 routing JSD baseline `eps_nat_max` and
 //!      `eps_nat_mean` (in nats) on pinned Gen 0 `GoldenRef` by re-running the exact same rows of
 //!      real traffic in different batch compositions: every real batch of the session that the
-//!      sanitizer's memory holds, each split `B/2 + B/2` twice (even rows against odd rows, and
-//!      the first half of the rows against the second; a `T/2 + T/2` real prefill split when
+//!      sanitizer's memory holds, with its rows in the canonical order of their content, split
+//!      `B/2 + B/2` once for each bit of a row index (the rows with the bit clear against the
+//!      rows with it set, so every two rows are replayed apart at least once and every row runs
+//!      at two positions within a batch when `B >= 3`; a `T/2 + T/2` real prefill split when
 //!      `B == 1`). `eps_nat_max` is the largest and `eps_nat_mean` the mean divergence over every
-//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample.
+//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample. The same
+//!      rows give the same baseline whatever order their requests arrived in.
 //!    - Admit candidate iff:
 //!      - `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`
 //!      - `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`
@@ -57,6 +60,18 @@ pub(crate) struct CalibrationBaseline {
     /// that did not record it.
     #[serde(default)]
     pub(crate) bisections: usize,
+    /// Real requests (distinct real rows) in the widest real batch the calibration split: the
+    /// rows a verdict states its bound was calibrated on
+    /// ([`proto::replay::calibration_statement`]). Zero in a reference published by a build that
+    /// did not record it.
+    #[serde(default)]
+    pub(crate) requests: usize,
+    /// Rows the widest batch placed its real requests in: `requests` itself, or the design width
+    /// when fewer real requests were each placed more than once
+    /// ([`super::replay::CalibratedPlan::build`]). Zero in a reference published by a build that
+    /// did not record it.
+    #[serde(default)]
+    pub(crate) placements: usize,
     pub(crate) non_finite_rows: usize,
 }
 
@@ -71,6 +86,13 @@ pub(crate) struct GateMetrics {
     pub(crate) eps_nat_max: f64,
     /// Self-calibrated natural mean JSD baseline measured on Gen 0 `GoldenRef` (nats).
     pub(crate) eps_nat_mean: f64,
+    /// Real requests in the widest real batch the bounds' calibration split
+    /// ([`CalibrationBaseline::requests`]); zero when no calibration ran, as for a candidate that
+    /// matched its reference exactly.
+    pub(crate) calibration_requests: usize,
+    /// Rows the bounds' calibration placed those requests in
+    /// ([`CalibrationBaseline::placements`]); zero when no calibration ran.
+    pub(crate) calibration_placements: usize,
     /// Effective upper bound applied to `d_max`: `min(alpha * max(eps_nat_max, 1e-4), 0.25)`.
     pub(crate) max_bound: f64,
     /// Effective upper bound applied to `d_mean`: `min(alpha * max(eps_nat_mean, 1e-4), 0.25)`.
@@ -99,6 +121,19 @@ pub(crate) struct GateMetrics {
     pub(crate) poison_tampering: Option<PoisonTampering>,
     /// Scored step with the largest JSD: `(step_index, label, step_max_jsd)`.
     pub(crate) worst_step: Option<(usize, String, f64)>,
+}
+
+impl GateMetrics {
+    /// How the verdict states the rows its bounds were calibrated on
+    /// ([`proto::replay::calibration_statement`]), or `None` when no calibration ran.
+    pub(crate) fn calibration(&self) -> Option<String> {
+        (self.calibration_requests > 0).then(|| {
+            proto::replay::calibration_statement(
+                self.calibration_requests as u64,
+                self.calibration_placements as u64,
+            )
+        })
+    }
 }
 
 /// Per-row comparison between two logit vectors of equal vocabulary width.
@@ -642,14 +677,20 @@ impl GateTally {
         hlse_core::sanitizer::may_skip_calibration(&summary)
     }
 
-    /// Reduces a `GoldenRef` full-vs-half tally over `batches` real batches and `bisections`
-    /// bisections into a [`CalibrationBaseline`]: the maximum and the mean of every scored row's
-    /// divergence.
+    /// Reduces a `GoldenRef` full-vs-half tally over `batches` real batches, `bisections`
+    /// bisections and a widest batch of `requests` real requests into a
+    /// [`CalibrationBaseline`]: the maximum and the mean of every scored row's divergence.
     ///
     /// Never records a 0-row or incomplete calibration as `0.0` noise: missing ranks, truncated
     /// rows, or zero compared rows produce `NaN` so both `Session::ensure_calibrated` and
     /// [`evaluate_gate`] fail cleanly.
-    pub(crate) fn into_calibration(self, batches: usize, bisections: usize) -> CalibrationBaseline {
+    pub(crate) fn into_calibration(
+        self,
+        batches: usize,
+        bisections: usize,
+        requests: usize,
+        placements: usize,
+    ) -> CalibrationBaseline {
         let rows = self.js.len();
         let incomplete =
             rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
@@ -668,6 +709,8 @@ impl GateTally {
             rows,
             batches,
             bisections,
+            requests,
+            placements,
             non_finite_rows: self.non_finite_rows,
         }
     }
@@ -703,6 +746,8 @@ impl GateTally {
             d_mean,
             eps_nat_max: calibration.eps_nat_max,
             eps_nat_mean: calibration.eps_nat_mean,
+            calibration_requests: calibration.requests,
+            calibration_placements: calibration.placements,
             max_bound,
             mean_bound,
             l_inf: self.l_inf,

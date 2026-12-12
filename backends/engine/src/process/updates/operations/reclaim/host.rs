@@ -56,12 +56,16 @@ pub(super) struct SwitchHostPlan {
 }
 
 /// The reservations of switch-time host region units the stores of one reclaim take, one per
-/// context class whose tail needs host copies (`(class, reservation)`), ended at the Storage
-/// Server when dropped: once the reclaim's demotions and yielding stores ended, or when it fails
-/// or is cancelled first. A reservation also ends with its session and when its region detaches.
+/// context class whose tail needs host copies (`(class, reservation, units granted)`), ended at
+/// the Storage Server when dropped: once the reclaim's demotions and yielding stores ended, or
+/// when it fails or is cancelled first. A reservation also ends with its session and when its
+/// region detaches.
 pub(crate) struct HostReservations<'a> {
     head: &'a StorageClient,
-    by_class: Vec<(u8, u64)>,
+    by_class: Vec<(u8, u64, u32)>,
+    /// Reservations a class's renewed reservation replaced ([`renew_switch_host`]): the stores
+    /// already queued under them still take their units, so they end with the others.
+    superseded: Vec<u64>,
 }
 
 impl<'a> HostReservations<'a> {
@@ -70,6 +74,21 @@ impl<'a> HostReservations<'a> {
         Self {
             head,
             by_class: Vec::new(),
+            superseded: Vec::new(),
+        }
+    }
+
+    /// Takes over the reservations of `renewed`: each replaces this one's reservation of its
+    /// class, which ends with the others when this one is dropped.
+    fn adopt(&mut self, mut renewed: HostReservations<'a>) {
+        for entry in std::mem::take(&mut renewed.by_class) {
+            match self.by_class.iter_mut().find(|held| held.0 == entry.0) {
+                Some(held) => {
+                    self.superseded.push(held.1);
+                    *held = entry;
+                }
+                None => self.by_class.push(entry),
+            }
         }
     }
 
@@ -78,10 +97,16 @@ impl<'a> HostReservations<'a> {
         Reservations::new(self.by_class.clone())
     }
 
+    /// The reservations the stores take now, `(class, reservation, units granted)`.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> Vec<(u8, u64, u32)> {
+        self.by_class.clone()
+    }
+
     /// The context classes that hold a reservation.
     #[cfg(test)]
     pub(super) fn classes(&self) -> Vec<u8> {
-        self.by_class.iter().map(|&(class, _)| class).collect()
+        self.by_class.iter().map(|&(class, ..)| class).collect()
     }
 }
 
@@ -96,12 +121,20 @@ impl std::fmt::Debug for HostReservations<'_> {
 
 impl Drop for HostReservations<'_> {
     fn drop(&mut self) {
-        for &(class, reservation) in &self.by_class {
+        let superseded = self
+            .superseded
+            .iter()
+            .map(|&reservation| (None, reservation));
+        let held = self
+            .by_class
+            .iter()
+            .map(|&(class, reservation, _)| (Some(class), reservation));
+        for (class, reservation) in superseded.chain(held) {
             // A reservation the server cannot end ends with the session or the region's
             // detachment; what it still holds stays out of other stores' reach until then.
             if let Err(error) = self.head.end_reservation(reservation) {
                 tracing::warn!(
-                    class,
+                    ?class,
                     reservation,
                     %error,
                     "ending a reservation of switch-time host region units failed"
@@ -391,9 +424,19 @@ pub(super) fn reserve_switch_host<'a>(
                 &name,
                 attached_units.saturating_add(plan.units).min(most),
             )?;
-            let active = match ctx.head.reserve_host(name.clone(), (plan.units, most))? {
+            let mut asked = ctx.head.reserve_host(name.clone(), (plan.units, most))?;
+            if let Err(lacking) = asked {
+                // The class's host copies that no request holds and no device keeps are cache the
+                // host may give up now: once the schedulers released up to the units lacking and
+                // the pool answered their evictions, the pool answers the reservation again from
+                // the free units it then holds.
+                if release_host_cache(ctx.schedulers, class, lacking)? > 0 {
+                    asked = ctx.head.reserve_host(name.clone(), (plan.units, most))?;
+                }
+            }
+            let active = match asked {
                 Ok((reservation, active)) => {
-                    reserved.by_class.push((class, reservation));
+                    reserved.by_class.push((class, reservation, plan.units));
                     active
                 }
                 Err(lacking) => {
@@ -492,6 +535,69 @@ pub(super) fn reserve_switch_host<'a>(
         state.upsert_attached_host(record);
     }
     Ok(Ok(reserved))
+}
+
+/// Renews, for every class `needs` names (`(class, units)`), the reservation of `reservations`
+/// with a fresh one of exactly those units: a yielding bound found that the stores it is to make
+/// before its requests give way need them ([`crate::scheduler::Bounded::Short`]), having
+/// preempted nothing and stored nothing. The fresh reservations are made as the reclaim's first
+/// ones are ([`reserve_switch_host`]); each replaces its class's in `reservations`, the replaced
+/// one ending with the others. Returns the host bytes lacking when the host cannot hold some
+/// class's units, having renewed nothing then.
+pub(super) fn renew_switch_host<'a>(
+    background: &Background,
+    ctx: &ReleaseContext<'a>,
+    reservations: &mut HostReservations<'a>,
+    needs: &[(u8, u32)],
+) -> Result<std::result::Result<(), u64>> {
+    let mut by_class: Vec<u32> = Vec::new();
+    for &(class, units) in needs {
+        let index = usize::from(class);
+        if by_class.len() <= index {
+            by_class.resize(index + 1, 0);
+        }
+        by_class[index] = units;
+    }
+    match reserve_switch_host(background, ctx, &by_class)? {
+        Ok(renewed) => {
+            // Only a class the reclaim reserved for can be short, and its region is attached:
+            // a renewal that reserves no unit for such a class would bound the tail again with
+            // the same reservations.
+            if let Some(&(class, _)) = needs
+                .iter()
+                .find(|&&(class, _)| !renewed.by_class.iter().any(|held| held.0 == class))
+            {
+                anyhow::bail!(
+                    "a yielding bound needs host units of class {class}, for which the reclaim \
+                     reserves none"
+                );
+            }
+            reservations.adopt(renewed);
+            Ok(Ok(()))
+        }
+        Err(missing) => Ok(Err(missing)),
+    }
+}
+
+/// Has the schedulers, one after the other, give up the host copies of `class` that no request
+/// holds and no device keeps, up to `units` units in all (`Message::EvictHost`), each answering
+/// once the pool evicted them. Returns the units the evictions released.
+fn release_host_cache(schedulers: &[Sender<Message>], class: u8, units: u32) -> Result<u32> {
+    let mut released = 0u32;
+    for inbox in schedulers {
+        let remaining = units.saturating_sub(released);
+        if remaining == 0 {
+            break;
+        }
+        let freed = ask(std::slice::from_ref(inbox), |reply| {
+            Message::EvictHost(class, remaining, reply)
+        })?
+        .into_iter()
+        .next()
+        .unwrap_or(0);
+        released = released.saturating_add(freed);
+    }
+    Ok(released)
 }
 
 /// The host bytes the switch-time host regions of a deployment of `config` may take together on

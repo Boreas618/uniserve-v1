@@ -81,7 +81,6 @@ impl Session<'_> {
                 poisoned: false,
                 agreed: true,
                 cancelled: false,
-                room: 0,
             }),
         }
     }
@@ -239,6 +238,7 @@ impl Session<'_> {
                 batches = self.calibration.batches,
                 bisections = self.calibration.bisections,
                 rows = self.calibration.rows,
+                requests = self.calibration.requests,
                 batch_seq = self.plan.batch.seq,
                 "sanitizer reused published pinned Gen 0 GoldenRef B/2 self-calibration"
             );
@@ -291,7 +291,6 @@ impl Session<'_> {
                 rank.device,
                 self.offloaded,
                 "after_golden_calibration",
-                self.memory_limit,
             )
             .map_err(|error| Failure::clean(format!("{error:#}")))?;
         }
@@ -330,6 +329,7 @@ impl Session<'_> {
             batches = calibration.batches,
             bisections = calibration.bisections,
             rows = calibration.rows,
+            requests = calibration.requests,
             session_batches = self.batches.len(),
             elapsed_ms = elapsed.as_millis() as u64,
             "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
@@ -399,12 +399,12 @@ impl Session<'_> {
                     let compat = match self.identity.uncompared(&read_pub.identity, predecessor) {
                         None => Ok(()),
                         Some(reason) => {
-                            // When checkpoint and weight format match, and a tighter successor
-                            // layout (e.g. `TP4 -> TP2` or `TP4 -> TP8` under `memory_limit = 2GiB`)
-                            // narrowed only the row count to a verbatim prefix `0..k` of the
-                            // predecessor's batch, project the predecessor's scored logits and
-                            // teacher-forcing outputs onto those exact `k` rows instead of
-                            // skipping cross-epoch `NumericGate` verification.
+                            // When checkpoint and weight format match, and a successor layout
+                            // whose replay shapes serve fewer decode rows narrowed only the row
+                            // count to a verbatim prefix `0..k` of the predecessor's batch, project
+                            // the predecessor's scored logits and teacher-forcing outputs onto
+                            // those exact `k` rows instead of skipping cross-epoch `NumericGate`
+                            // verification.
                             if self.identity.same_weights(&read_pub.identity)
                                 && is_verbatim_row_prefix(&self.plan.batch, &read_pub.batch)
                                 && let Some(projected) = project_published_row_prefix(
@@ -416,8 +416,8 @@ impl Session<'_> {
                                 )
                             {
                                 narrowed_note = Some(format!(
-                                    "narrowed replay batch from {} to {} verbatim rows within \
-                                     sanitizer_config.memory_limit",
+                                    "narrowed replay batch from {} to {} verbatim rows the \
+                                     target's replay shapes serve",
                                     read_pub.batch.rows.len(),
                                     self.plan.batch.rows.len()
                                 ));
@@ -535,7 +535,6 @@ impl Session<'_> {
                     poisoned: false,
                     agreed: true,
                     cancelled: false,
-                    room: 0,
                 });
             }
         };
@@ -699,6 +698,7 @@ impl Session<'_> {
             rows = metrics.rows,
             d_max = metrics.d_max,
             eps_nat_max = metrics.eps_nat_max,
+            calibration_requests = metrics.calibration_requests,
             "sanitizer compared its Gen 0 GoldenRef against its predecessor"
         );
         let verdict = evaluate_gate(&metrics, tolerance);

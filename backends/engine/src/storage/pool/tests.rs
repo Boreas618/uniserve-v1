@@ -237,7 +237,7 @@ fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
         let cache = arena(4);
         let tokens = 16;
         let pages = cache
-            .shape_pages(background, StepCounts { pages: tokens }, false)
+            .shape_pages(background, StepCounts { pages: tokens }, false, None)
             .unwrap();
 
         let fields: Vec<u64> = cache

@@ -1025,8 +1025,22 @@ impl Storage {
         }
         let reservation = private::reserve(*device, bytes as u64, private::NvmlPresence::Counted)
             .map_err(map_private_reserve_error)?;
-        match lock(mapping).create_segment_local_reserved(background, index, requested, reservation)
-        {
+        Self::create_segment_reserved(background, mapping, index, requested, reservation)
+    }
+
+    /// Creates the storage of segment `index` of `mapping` over `reservation`, the bytes its
+    /// caller booked: nothing is stated to the Storage Server here. A refused creation drops
+    /// the reservation outside the mapping mutex, which gives its bytes back.
+    fn create_segment_reserved(
+        background: &Background,
+        mapping: &Mutex<DualMapping<SegmentPayload>>,
+        index: usize,
+        requested: Option<usize>,
+        reservation: PrivateReservation,
+    ) -> Result<()> {
+        let created =
+            lock(mapping).create_segment_local_reserved(background, index, requested, reservation);
+        match created {
             Ok(()) => Ok(()),
             Err((error, reservation)) => {
                 drop(reservation);
@@ -1106,17 +1120,58 @@ impl Storage {
         self.create_segment_local(background, index)
     }
 
-    /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
-    /// reserved length holds them (`DualMapping::create_segment_within`): addresses a segmented
-    /// storage reserves past its retained parts, which its owner maps only while it needs them.
-    /// Released by [`Storage::release_segments`], as a retained segment is.
+    /// Creates storage of this process alone at the start of segment `index`, whose reserved
+    /// length holds it: addresses a segmented storage reserves past its retained parts, which
+    /// its owner maps only while it needs them. The storage is the bytes of `reservation`,
+    /// which its caller booked on the storage's device ([`private::reserve`]) where a raise of
+    /// the device's quota may wait for memory, so creating it states nothing to the Storage
+    /// Server and never waits. Released by [`Storage::release_segments`], as a retained
+    /// segment is, which gives the reservation back.
+    ///
+    /// # Errors
+    ///
+    /// A storage that is not segmented, a segment that does not exist, is a guard or reserves
+    /// fewer addresses than the reservation's bytes, a reservation of another device, or the
+    /// driver's refusal of the storage. The reservation is given back.
     pub(crate) fn create_within(
         &self,
         background: &Background,
         index: usize,
-        bytes: usize,
+        reservation: PrivateReservation,
     ) -> Result<()> {
-        self.create_segment_local_bytes(background, index, Some(bytes))
+        let Kind::Segmented {
+            device,
+            view,
+            mapping,
+            ..
+        } = &self.kind
+        else {
+            return Err(Error::Invariant(
+                "local segment allocation requires segmented storage".into(),
+            ));
+        };
+        let Some(reserved) = view.segment_reserved(index) else {
+            return Err(Error::Invalid(format!("segment {index} does not exist")));
+        };
+        if view.segment_kind(index) == Some(SegmentKind::Guard) {
+            return Err(Error::Invalid(format!(
+                "segment {index} is a Guard hole and cannot be mapped"
+            )));
+        }
+        if reservation.device() != *device {
+            return Err(Error::Invariant(format!(
+                "segment {index} of a storage on {device} cannot map storage reserved on {}",
+                reservation.device()
+            )));
+        }
+        let bytes = usize::try_from(reservation.bytes())
+            .map_err(|_| Error::Invalid("reserved storage larger than memory".into()))?;
+        if bytes == 0 || bytes > reserved {
+            return Err(Error::Invalid(format!(
+                "segment {index} cannot map {bytes} bytes within {reserved} reserved bytes"
+            )));
+        }
+        Self::create_segment_reserved(background, mapping, index, Some(bytes), reservation)
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created

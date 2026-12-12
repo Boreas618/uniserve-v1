@@ -265,16 +265,17 @@ impl Clock {
 
 /// The reservations of switch host regions that the host stores of one reclaim take their units
 /// from, by context class: each the number the buffer pool answered the engine's
-/// `Request::ReserveHost` of the class's region with. A store of a class named here names its
-/// reservation (`runtime::Request::Store::reservation`) and takes units from it alone; a store of
-/// a class not named here (one the session gives a permanent host tier, or one with nothing to
-/// keep) takes only the free units no reservation holds, as every other host store does.
+/// `Request::ReserveHost` of the class's region with, and the units it granted. A store of a
+/// class named here names its reservation (`runtime::Request::Store::reservation`) and takes
+/// units from it alone; a store of a class not named here (one the session gives a permanent
+/// host tier, or one with nothing to keep) takes only the free units no reservation holds, as
+/// every other host store does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Reservations(Option<Arc<[(u8, u64)]>>);
+pub struct Reservations(Option<Arc<[(u8, u64, u32)]>>);
 
 impl Reservations {
-    /// The reservations `by_class` states, each `(class, reservation)`.
-    pub fn new(by_class: Vec<(u8, u64)>) -> Self {
+    /// The reservations `by_class` states, each `(class, reservation, units granted)`.
+    pub fn new(by_class: Vec<(u8, u64, u32)>) -> Self {
         if by_class.is_empty() {
             return Self::default();
         }
@@ -283,11 +284,16 @@ impl Reservations {
 
     /// The reservation the stores of `class` take their units from, if any.
     pub(crate) fn of(&self, class: u8) -> Option<u64> {
+        self.granted(class).map(|(reservation, _)| reservation)
+    }
+
+    /// The reservation of `class` and the units it granted, if any.
+    pub(crate) fn granted(&self, class: u8) -> Option<(u64, u32)> {
         self.0
             .as_deref()?
             .iter()
-            .find(|(reserved, _)| *reserved == class)
-            .map(|&(_, reservation)| reservation)
+            .find(|(reserved, ..)| *reserved == class)
+            .map(|&(_, reservation, units)| (reservation, units))
     }
 }
 
@@ -309,7 +315,9 @@ pub enum BoundMode {
     /// the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
     /// store the bound issues to keep a block of the tail takes its units from them, both the
     /// yield's and, in a pass that does not yield, the store of a block that lost its last
-    /// holder while the bound waited.
+    /// holder while the bound waited. A reclaim bound is sent with no deadline: the scheduler
+    /// answers it once its region is within it, or as held as soon as no release it issued can
+    /// move the region further (`serving::bounds`).
     Reclaim {
         yields: Option<Arc<[Key]>>,
         reservations: Reservations,
@@ -440,7 +448,8 @@ impl fmt::Display for KeepFailure {
 pub enum Bounded {
     /// A `Resized` stated that the region holds no more than the bound: the units it holds.
     Reached(u32),
-    /// The deadline passed or reclaim needs an external release. The reply states the units held,
+    /// The deadline passed, or no release a reclaim bound issued can move its region further and
+    /// what remains needs a release from outside it. The reply states the units held,
     /// the units its pages reach, and how many running requests hold pages past the bound (the
     /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
     Held {
@@ -458,6 +467,13 @@ pub enum Bounded {
         requests: usize,
         failure: KeepFailure,
     },
+    /// A yielding reclaim bound found its reservations short before any of its requests gave
+    /// way, the region left at the quota it holds and no request preempted: for each context
+    /// class whose reservation has fewer units left than the yield needs, the units its
+    /// holders' host copies need in all, one a block not yet stored (`Scheduler::begin_yield`).
+    /// Nothing is stored under the class's reservation by then, so the engine ends it, reserves
+    /// that many units instead, and bounds the region again.
+    Short { needs: Vec<(u8, u32)> },
 }
 
 /// Snapshot of occupancy past a proposed unit bound on one device region (`Message::InspectTail`).

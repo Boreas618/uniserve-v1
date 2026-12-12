@@ -74,6 +74,9 @@ impl Scheduler {
             (Some(runtime::Request::SetTarget { .. }), Completion::Resized { .. }) => {
                 self.load_room();
             }
+            (Some(runtime::Request::EvictHost { keys }), completion) => {
+                self.host_evicted(keys, completion);
+            }
             (Some(runtime::Request::Finish { copy, .. }), completion)
                 if self.tier.load_copies.contains_key(&copy.0) =>
             {
@@ -232,9 +235,12 @@ impl Scheduler {
                     }
                     self.take(store.stored());
                     // A store issued before its class's host region closed ends in the region:
-                    // the close waits for this block to leave it as well.
+                    // the close waits for this block to leave it as well. One into an open
+                    // switch region is the switch under way's.
                     if self.tier.closed.contains(&class) {
                         self.tier.closed_keys.insert(key);
+                    } else if self.tier.switch_hosted.contains(&class) {
+                        self.tier.kept.insert(key);
                     }
                 }
                 StoreEnd::Lost(StoreLoss::Skipped) => {}
@@ -452,6 +458,9 @@ impl Scheduler {
             class,
             reservation: reservations.and_then(|reservations| reservations.of(class)),
         };
+        if let Some(reservation) = bucket.reservation {
+            *self.tier.reserved_stores.entry(reservation).or_default() += 1;
+        }
         self.tier.storing.insert(
             key,
             Storing {
@@ -493,6 +502,7 @@ impl Scheduler {
             };
             moved.entry(storing.bucket).or_default().insert(key);
             storing.bucket.reservation = Some(reservation);
+            *self.tier.reserved_stores.entry(reservation).or_default() += 1;
             self.tier
                 .pending_stores
                 .entry(storing.bucket)

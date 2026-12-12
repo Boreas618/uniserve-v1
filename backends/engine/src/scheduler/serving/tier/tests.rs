@@ -3743,7 +3743,7 @@ fn demote_unheld_stores_under_its_reservation_apart_from_unreserved_stores() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [b, c]),
-        Reservations::new(vec![(0, 7)]),
+        Reservations::new(vec![(0, 7, 8)]),
         demoted_tx,
     ));
     sched.step();
@@ -3791,7 +3791,7 @@ fn demote_unheld_waits_on_a_submitted_unreserved_store_and_stores_again_if_it_fa
         sched.apply(Message::DemoteUnheld(
             0,
             cached(0, 0, [a]),
-            Reservations::new(vec![(0, 7)]),
+            Reservations::new(vec![(0, 7, 8)]),
             demoted_tx,
         ));
         sched.step();
@@ -3859,7 +3859,7 @@ fn a_failed_unreserved_store_drops_no_other_store() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [c]),
-        Reservations::new(vec![(0, 7)]),
+        Reservations::new(vec![(0, 7, 8)]),
         demoted_tx,
     ));
     sched.step();
@@ -3964,4 +3964,98 @@ fn attaching_a_switch_host_learns_the_copies_its_region_already_holds() {
             .any(|(digest, _)| digest.0 == key.0),
         "the copy the region held must be learned as a host-tier block"
     );
+}
+
+/// The `EvictHost` requests among `requests`: `(request, keys)` each.
+fn host_evictions(requests: &[(PoolRequestId, PoolRequest)]) -> Vec<(PoolRequestId, Vec<Key>)> {
+    requests
+        .iter()
+        .filter_map(|(id, request)| match request {
+            PoolRequest::EvictHost { keys } => Some((*id, keys.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A reclaim whose host reservation is short frees the units of host-tier blocks no device
+/// holds: the scheduler forgets them, those an earlier switch left before those the switch
+/// under way kept, the pool drops their host copies, and the reply counts the copies the pool
+/// actually dropped once it answered.
+#[test]
+fn evict_host_frees_the_units_of_host_blocks_no_device_holds() {
+    let (earlier, kept) = (Key([0xB1; 32]), Key([0xB2; 32]));
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    assert_eq!(rx.try_recv(), Ok(()));
+    // `earlier` is a copy an earlier switch left in the region; `kept` is on the device.
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(earlier, 0, 16, 0, 0, 1), (kept, 0, 16, 0, 1, 0)],
+    );
+
+    // The switch under way demotes `kept` to the host under its reservation.
+    let (demoted_tx, demoted_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [kept]),
+        Reservations::new(vec![(0, 7, 8)]),
+        demoted_tx,
+    ));
+    sched.step();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    push_completion(
+        &mut pool,
+        stores[0].0,
+        Completion::Stored { keys: vec![kept] },
+    );
+    sched.step();
+    assert_eq!(demoted_rx.try_recv().map(|demoted| demoted.blocks), Ok(1));
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 2);
+
+    // One unit short: the earlier switch's block goes first, and the reply waits for the pool.
+    let (freed_tx, freed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EvictHost(0, 1, freed_tx));
+    sched.step();
+    let evictions = host_evictions(&drain_requests(&mut pool));
+    assert_eq!(evictions.len(), 1, "{evictions:?}");
+    assert_eq!(evictions[0].1, vec![earlier]);
+    assert!(
+        freed_rx.try_recv().is_err(),
+        "the reply waits for the pool's answer"
+    );
+    push_completion(
+        &mut pool,
+        evictions[0].0,
+        Completion::Evicted {
+            keys: vec![earlier],
+        },
+    );
+    sched.step();
+    assert_eq!(freed_rx.try_recv(), Ok(1));
+
+    // The next shortfall takes the switch's own block; a copy the pool keeps (another session
+    // names the region) frees no unit, and the reply says so.
+    let (freed_tx, freed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EvictHost(0, 1, freed_tx));
+    sched.step();
+    let evictions = host_evictions(&drain_requests(&mut pool));
+    assert_eq!(evictions.len(), 1, "{evictions:?}");
+    assert_eq!(evictions[0].1, vec![kept]);
+    push_completion(
+        &mut pool,
+        evictions[0].0,
+        Completion::Evicted { keys: Vec::new() },
+    );
+    sched.step();
+    assert_eq!(freed_rx.try_recv(), Ok(0));
+
+    // Nothing qualifies any more: the reply is immediate.
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 0);
+    let (freed_tx, freed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EvictHost(0, 1, freed_tx));
+    assert_eq!(freed_rx.try_recv(), Ok(0));
 }
