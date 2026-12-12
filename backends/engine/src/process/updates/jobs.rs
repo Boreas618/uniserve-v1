@@ -182,8 +182,10 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     }
     let mut resolve = || -> Result<Verification> {
         if let Some(options) = options.as_mut() {
-            let serving_probes =
-                device_probes(&serving_options.builtins, serving_options.package.as_ref());
+            let serving_probes = device_probes(
+                &serving_options.builtins,
+                serving_options.package.as_deref(),
+            );
             options.recapture = next_probes != serving_probes;
         }
         // The generation is verified in the sanitizer before anything of it reaches the

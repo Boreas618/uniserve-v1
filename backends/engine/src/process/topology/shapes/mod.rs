@@ -46,7 +46,7 @@ pub(crate) fn runner_options(
             &options.cuda_graph,
             options.num_draft_tokens,
             &options.builtins,
-            options.package.as_ref(),
+            options.package.as_deref(),
         )?,
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,

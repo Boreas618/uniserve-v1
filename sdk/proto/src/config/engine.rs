@@ -614,8 +614,8 @@ impl EngineConfig {
             draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
             drafter: self.speculative.drafter_source(),
-            package: self.package.clone(),
-            builtins: self.builtins.clone(),
+            package: self.package.clone().map(std::sync::Arc::new),
+            builtins: std::sync::Arc::new(self.builtins.clone()),
         }
     }
 

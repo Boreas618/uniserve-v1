@@ -108,7 +108,7 @@ impl ModelRunner {
         let modules = match modules {
             Some(modules) => modules,
             None => {
-                owned = super::model::runner_modules(&opts.builtins, opts.package.as_ref())?;
+                owned = super::model::runner_modules(&opts.builtins, opts.package.as_deref())?;
                 (&owned.0, owned.1.as_ref())
             }
         };
@@ -118,7 +118,7 @@ impl ModelRunner {
             &build.cuda_graph,
             drafts,
             &opts.builtins,
-            opts.package.as_ref(),
+            opts.package.as_deref(),
             Some(modules),
         )?;
         let widest = super::model::widest_buckets(
@@ -126,7 +126,7 @@ impl ModelRunner {
             &buckets,
             drafts,
             &opts.builtins,
-            opts.package.as_ref(),
+            opts.package.as_deref(),
             Some(modules),
         )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())

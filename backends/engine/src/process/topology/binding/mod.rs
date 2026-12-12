@@ -158,11 +158,12 @@ pub(crate) struct Target {
     /// The model reads it when it opens, so another drafter is another load.
     pub drafter: Option<PathBuf>,
     /// The deployment's root package whose module's model the rank loads; `None` for the
-    /// engine's own family.
-    pub package: Option<proto::config::Package>,
+    /// engine's own family. Shared with the generation's options, never copied
+    /// (`proto::config::GraphOptions::package`).
+    pub package: Option<Arc<proto::config::Package>>,
     /// The built-in packages of the same generation, whose module the rank's model registry
-    /// layers `package`'s over.
-    pub builtins: proto::config::Package,
+    /// layers `package`'s over, shared as `package` is.
+    pub builtins: Arc<proto::config::Package>,
 }
 
 impl Target {
@@ -186,8 +187,8 @@ impl Target {
                 .speculative
                 .drafter()
                 .map(std::path::Path::to_path_buf),
-            package: config.package.clone(),
-            builtins: config.builtins.clone(),
+            package: config.package.clone().map(Arc::new),
+            builtins: Arc::new(config.builtins.clone()),
         }
     }
 }

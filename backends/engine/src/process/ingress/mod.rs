@@ -917,7 +917,7 @@ impl EpochLoop {
         );
         // The generation whose processor renders the request's prompt and parses its
         // completion to its end.
-        let modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
+        let modules = crate::package::processor::Modules::of(&builtins, package.as_deref());
         let chat = Arc::clone(&self.services.chat);
         let limits = self
             .engine
@@ -1065,14 +1065,14 @@ impl EpochLoop {
                     let mut pooled_host: Option<PooledHandler<'_>> = None;
                     let parsing = service::span::now();
                     let accepted = if is_observability && !is_query {
-                        handlers.with_admin(&builtins, package.as_ref(), context, |host| {
+                        handlers.with_admin(&builtins, package.as_deref(), context, |host| {
                             host.accept_with(&req.input, &policy)
                         })?
                     } else {
                         let mut pooled = if is_query {
-                            handlers.checkout_query(&builtins, package.as_ref(), context)?
+                            handlers.checkout_query(&builtins, package.as_deref(), context)?
                         } else {
-                            handlers.checkout(&builtins, package.as_ref(), context)?
+                            handlers.checkout(&builtins, package.as_deref(), context)?
                         };
                         match pooled.get_mut()?.accept_with(&req.input, &policy) {
                             Ok(frame) => {
@@ -1141,7 +1141,7 @@ impl EpochLoop {
                                 Some(pooled) => pooled,
                                 None => handlers.checkout(
                                     &builtins,
-                                    package.as_ref(),
+                                    package.as_deref(),
                                     handlers::HandlerContext::default(),
                                 )?,
                             };
@@ -1429,7 +1429,7 @@ impl EpochLoop {
                                 // waiter number it gives it.
                                 let route = router_core.route(
                                     &engine_config,
-                                    (&builtins, package.as_ref()),
+                                    (&builtins, package.as_deref()),
                                     &lowered.generation,
                                     &slots,
                                     None,
@@ -1561,7 +1561,8 @@ impl EpochLoop {
             self.generations.options.builtins.clone(),
             self.generations.options.package.clone(),
         );
-        let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
+        let fallback_modules =
+            crate::package::processor::Modules::of(&builtins, package.as_deref());
         let incompatible_predecessor = self.services.incompatible_predecessor.clone();
         let chat = Arc::clone(&self.services.chat);
         let probing = self
@@ -1576,7 +1577,7 @@ impl EpochLoop {
                 FormatSession::Video(video) => {
                     return format_video(
                         &handlers,
-                        (&builtins, package.as_ref()),
+                        (&builtins, package.as_deref()),
                         *video,
                         req.events.clone(),
                     );
@@ -1601,7 +1602,7 @@ impl EpochLoop {
                 let mut pooled = handlers
                     .checkout(
                         &builtins,
-                        package.as_ref(),
+                        package.as_deref(),
                         handlers::HandlerContext::default(),
                     )
                     .map_err(|err| err.to_string())?;
@@ -1668,14 +1669,14 @@ impl EpochLoop {
                 (proto::request::Request::Generation(request), Some(current)) => router_core
                     .route_held(
                         &engine_config,
-                        (&builtins, package.as_ref()),
+                        (&builtins, package.as_deref()),
                         request,
                         &slots,
                         current,
                     ),
                 (proto::request::Request::Generation(request), None) => router_core.route(
                     &engine_config,
-                    (&builtins, package.as_ref()),
+                    (&builtins, package.as_deref()),
                     request,
                     &slots,
                     Some(req.waiter),
@@ -1711,7 +1712,7 @@ impl EpochLoop {
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
             let routed = router_core.route_held_batch(
                 &engine_config,
-                (&builtins, package.as_ref()),
+                (&builtins, package.as_deref()),
                 &slots,
                 &req.items,
             );
@@ -1767,7 +1768,7 @@ impl EpochLoop {
             let outputs = job_outputs(req);
             let mut pooled = handlers.checkout(
                 &builtins,
-                package.as_ref(),
+                package.as_deref(),
                 handlers::HandlerContext::default(),
             )?;
             let response = pooled
@@ -1816,7 +1817,7 @@ impl EpochLoop {
                     ..handlers::HandlerContext::default()
                 };
                 let response =
-                    handlers.with_admin(&builtins, package.as_ref(), context, |host| {
+                    handlers.with_admin(&builtins, package.as_deref(), context, |host| {
                         host.respond(&key, &request, &[])
                     })?;
 
