@@ -150,7 +150,7 @@ impl ModelRunner {
             );
         }
         // The stages of a pipeline meet on the host before each handoff an eager forward makes
-        // (`crate::process::ranks`, `pipeline_meetings`), at a barrier of one process.
+        // (`super::load::meetings`), in a meeting of one process.
         if block.pipeline_parallel_size > 1
             && group
                 .ranks

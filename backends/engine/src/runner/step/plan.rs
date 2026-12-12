@@ -327,6 +327,12 @@ pub(crate) mod experts {
             self.transport.as_ref().map(Transport::handle)
         }
 
+        /// Where the union's members in this process meet before each exchange launch of an
+        /// eager forward (`ops::Context::set_exchange`); `None` for a union with one member here.
+        pub(crate) fn meeting(&self) -> Option<Arc<ops::collective::Meeting>> {
+            self.group.meeting()
+        }
+
         /// What the member lends its runner's forwards: the transport's regions and the shape of an
         /// exchange over them, as they stand once the transport exists.
         pub(crate) fn regions(&self) -> Regions {

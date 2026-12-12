@@ -8,7 +8,7 @@ use hlse_core::graph_lease::{
     BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase, StreamItemKind,
 };
 use ops::allocator::ALIGNMENT;
-use ops::collective::Meet;
+use ops::collective::Meeting;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group, LaunchRecord};
 use platform::private::{self, PrivateAllocation};
@@ -815,20 +815,28 @@ impl Graphs {
             .unwrap_or_default()
     }
 
-    /// The expert exchange of the runner's forwards (`ops::Context::set_exchange`).
-    pub(crate) fn set_exchange(&self, transport: Option<ExchangeTransport>, meet: Option<Meet>) {
+    /// The expert exchange of the runner's forwards and the meeting of its eager launches
+    /// (`ops::Context::set_exchange`).
+    pub(crate) fn set_exchange(
+        &self,
+        transport: Option<ExchangeTransport>,
+        meeting: Option<Arc<Meeting>>,
+    ) {
         if let Some(cuda) = &self.device {
-            cuda.launching.set_exchange(transport, meet);
+            cuda.launching.set_exchange(transport, meeting);
         }
     }
 
-    /// Gives the runner's eager exchange launches `meet`, or withdraws it
-    /// (`ops::Context::set_exchange_meet`); returns whether the runner's forwards exchange at
-    /// all, which is false for graphs that hold no device or no transport.
-    pub(crate) fn set_exchange_meet(&self, meet: Option<Meet>) -> bool {
+    /// Every meeting the runner's eager forwards wait in for the other ranks of this process
+    /// (`ops::Context::meetings`); none for graphs that hold no device.
+    ///
+    /// Whoever learns that this rank stops ends them (`ops::collective::Meeting::end`), so the
+    /// ranks waiting for it fail instead of waiting on.
+    pub(crate) fn meetings(&self) -> Vec<Arc<Meeting>> {
         self.device
             .as_ref()
-            .is_some_and(|cuda| cuda.launching.set_exchange_meet(meet))
+            .map(|cuda| cuda.launching.meetings())
+            .unwrap_or_default()
     }
 
     /// Counts the tokens each expert of `layers`, the model's routed layers by module path with
