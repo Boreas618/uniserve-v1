@@ -36,9 +36,9 @@ pub(super) fn drained(event: Option<&Event>) -> bool {
 }
 
 /// Steps until `replied` holds the drain's reply, at most `steps` steps; returns whether it came.
-pub(super) fn replied_within(
+pub(super) fn replied_within<T>(
     harness: &mut Harness,
-    replied: &crossbeam_channel::Receiver<()>,
+    replied: &crossbeam_channel::Receiver<T>,
     steps: u64,
 ) -> bool {
     for _ in 0..steps {

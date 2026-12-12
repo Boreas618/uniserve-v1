@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use proto::request::wire;
 
-use super::{Prepared, Shaped, epoch, generation, operations};
+use super::{Prepared, Shaped, generation, operations};
 use crate::batch::Numerics;
 use crate::process::control::lifecycle::Update;
 use crate::process::control::reports;
@@ -130,8 +130,10 @@ pub(in crate::process) struct EpochStorage {
     pub(in crate::process) relist_predecessor: Option<u64>,
     /// Timestamp when the last promotion opened admission, cleared once opening completes.
     pub(in crate::process) promoted: Option<Instant>,
-    /// Pre-computed opening state from `epoch::ready_promotion` while parked.
-    pub(in crate::process) readied: Option<epoch::Opening>,
+    /// Whether the first promotion can use the preparation performed before parking.
+    pub(in crate::process) readied: bool,
+    /// The sources this target held when it parked, retained through its serving announcement.
+    pub(in crate::process) precopy: Option<proto::request::wire::Precopy>,
     /// Per-GPU bytes reported by `PrepareExperts`, shrunk from the KV tail before `StartExperts`.
     pub(in crate::process) prepared_experts: BTreeMap<[u8; 16], u64>,
     /// Background watcher consuming `Event::Reclaim` / `Event::LiftReclaim` / `Event::LocalCopy`.
@@ -158,7 +160,8 @@ impl EpochStorage {
             growth: Growth::new(),
             relist_predecessor: None,
             promoted: None,
-            readied: None,
+            readied: false,
+            precopy: None,
             prepared_experts: BTreeMap::new(),
             reclaim_watch: None,
             switch_host: Arc::new(Mutex::new(operations::reclaim::ReclaimState::default())),

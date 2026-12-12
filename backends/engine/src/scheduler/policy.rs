@@ -46,6 +46,8 @@ pub(super) struct StepPolicy {
     pub(super) data_parallel_size: u32,
     /// Its number across the deployment.
     pub(super) ordinal: u32,
+    /// Deployment ordinals of the target schedulers that query this host's buffer pool.
+    pub(super) precopy_targets: Vec<u32>,
     /// Whether the encoded `hlse::options::Options` cached in schedule `Records` must be
     /// refreshed before the next schedule/allocator call.
     pub(super) options_dirty: bool,

@@ -258,6 +258,13 @@ pub enum EngineReply {
     RoutedBatch(Vec<Option<u32>>),
 }
 
+/// Only sources with retained blocks on this storage server can guide a drain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Precopied {
+    pub endpoint: Option<String>,
+    pub owners: std::collections::BTreeMap<(u32, u64), u32>,
+}
+
 /// What a ready engine reported it serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineInfo {
@@ -275,6 +282,7 @@ pub struct EngineInfo {
     /// (`storage::key::page_seed`): equal between epochs whose models,
     /// numerics and page layouts agree.
     pub prefix_seeds: Vec<[u8; 32]>,
+    pub precopied: Option<Precopied>,
     /// How often each scheduler reports its statistics: the period whose
     /// interval each report covers, which the readers of the reports (the
     /// metrics, an epoch's observer and trial) take as the reports' cadence.
@@ -330,6 +338,17 @@ impl TryFrom<wire::EngineInfo> for EngineInfo {
             segments: info.segments,
             capacity: info.capacity.ok_or(InfoError::Capacity)?,
             prefix_seeds,
+            precopied: info.precopy.map(|copy| Precopied {
+                endpoint: copy.endpoint,
+                owners: copy
+                    .sources
+                    .into_iter()
+                    .filter_map(|source| {
+                        let ordinal = source.target(&copy.targets)?;
+                        Some(((source.session, source.owner), ordinal))
+                    })
+                    .collect(),
+            }),
             stats_period: std::time::Duration::from_millis(u64::from(info.stats_period_ms)),
             host_responses,
         })

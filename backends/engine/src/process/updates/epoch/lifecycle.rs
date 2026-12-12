@@ -386,8 +386,10 @@ pub(crate) fn end_transfers(
 
 /// What an opening's parts took ([`promote`], [`ready_promotion`]), in milliseconds, and when
 /// every scheduler was sent `Resume`: the end of the admission pause.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Opening {
+    /// Sources whose committed positions had landed before this target parked.
+    pub(crate) precopied: Vec<proto::request::wire::PrecopySource>,
     /// Restoring the graph pools a parked engine gave back.
     pub(crate) restore_ms: f64,
     /// Reserving what the ranks' processes hold beside their pools in their GPUs' quotas.
@@ -495,9 +497,8 @@ pub(crate) fn ready_promotion(
         }
     }
 
-    // Phase 3: query unseeded `PrecopyDemand`, partition across sibling target schedulers, grow
-    // `kv_rw` concurrently only for remaining unseeded decode-tail deficits, and run `Precopy`.
-    precopy_beside(schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
+    // Each scheduler requests its own deficit after accounting for the seeded pages.
+    opening.precopied = precopy_beside(schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
         .context("pre-copying the predecessor's running requests")?;
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
@@ -659,27 +660,6 @@ fn pinned_bytes_by_region(
         }
     }
     Ok(totals)
-}
-
-/// Computes per-region target total bytes for `precopy_beside` by dividing session-wide raw
-/// unseeded `PrecopyDemand` evenly across `scheduler_count` sibling target schedulers and adding
-/// each region's already-committed `seeded_bytes`.
-fn target_bytes_for_precopy(
-    raw_unseeded_demand: &BTreeMap<(usize, u8), u64>,
-    seeded_bytes: &BTreeMap<(usize, u8), u64>,
-    scheduler_count: usize,
-) -> BTreeMap<(usize, u8), u64> {
-    let share_div = scheduler_count.max(1) as u64;
-    let mut totals = BTreeMap::new();
-    for (&key, &raw_needed) in raw_unseeded_demand {
-        let fair_share = raw_needed.div_ceil(share_div);
-        let held = seeded_bytes.get(&key).copied().unwrap_or(0);
-        let required = held.saturating_add(fair_share);
-        if required > 0 {
-            totals.insert(key, required);
-        }
-    }
-    totals
 }
 
 /// Grows one region from `initial_owned` toward `target_owned`: sets demand to `target_owned`,
@@ -917,16 +897,15 @@ fn grow_dual_rw_regions(
     Ok(())
 }
 
-/// Queries unseeded `Message::PrecopyDemand`, grows unshared target `kv_rw` arenas concurrently
-/// for the fair-shared unseeded deficit, and runs `Message::Precopy` on every scheduler
-/// concurrently.
+/// Grows unshared target arenas to cover the assigned sources and returns the
+/// subset held after all local schedulers finish pre-copying.
 fn precopy_beside(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
     seeded_bytes: &BTreeMap<(usize, u8), u64>,
-) -> Result<()> {
+) -> Result<Vec<proto::request::wire::PrecopySource>> {
     if !unshared_dual_rw.is_empty() {
         let mut demand_replies = Vec::new();
         let mut queried = BTreeSet::new();
@@ -942,15 +921,17 @@ fn precopy_beside(
                 demand_replies.push((region.scheduler, replied));
             }
         }
-        let mut raw_unseeded: BTreeMap<(usize, u8), u64> = BTreeMap::new();
+        let mut required = BTreeMap::new();
         for (scheduler, replied) in demand_replies {
             for (region, bytes) in receive(replied)?.ok_or_else(|| stopped(scheduler))? {
                 if bytes > 0 {
-                    *raw_unseeded.entry((scheduler, region)).or_insert(0) += bytes;
+                    let key = (scheduler, region);
+                    let held = seeded_bytes.get(&key).copied().unwrap_or(0);
+                    let total = required.entry(key).or_insert(held);
+                    *total = total.saturating_add(bytes);
                 }
             }
         }
-        let required = target_bytes_for_precopy(&raw_unseeded, seeded_bytes, schedulers.len());
         if !required.is_empty() {
             grow_dual_rw_regions(
                 schedulers,
@@ -963,8 +944,10 @@ fn precopy_beside(
         }
     }
 
-    ask(schedulers, Message::Precopy)?;
-    Ok(())
+    Ok(ask(schedulers, Message::Precopy)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 /// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`).
@@ -1070,31 +1053,6 @@ pub(crate) fn promote(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn target_bytes_for_precopy_partitions_multi_dp_session_demand_and_adds_seeded_bytes() {
-        // PD S7 shape: 4 sibling target schedulers sharing one `StorageClient` session each see
-        // identical raw running KV = 9.49 GiB across all 68 owners, zero seeded prefix bytes.
-        let raw_9_49_gib: u64 = 9_490_000_000;
-        let raw_unseeded = BTreeMap::from([
-            ((0, 12), raw_9_49_gib),
-            ((1, 15), raw_9_49_gib),
-            ((2, 18), raw_9_49_gib),
-            ((3, 21), raw_9_49_gib),
-        ]);
-        let required = target_bytes_for_precopy(&raw_unseeded, &BTreeMap::new(), 4);
-        for &(sched, reg) in &[(0, 12), (1, 15), (2, 18), (3, 21)] {
-            assert_eq!(required[&(sched, reg)], raw_9_49_gib.div_ceil(4));
-            // Against 2.93 GiB initial free capacity, per-scheduler deficit is strictly 0.
-            assert_eq!(required[&(sched, reg)].saturating_sub(2_930_000_000), 0);
-        }
-
-        // Fig2 #3/#4 shape: 1 scheduler, 2.12 GiB already seeded + 400 MiB unseeded decode tails.
-        let raw_fig2 = BTreeMap::from([((0, 1), 400 << 20)]);
-        let seeded_fig2 = BTreeMap::from([((0, 1), 2_120 << 20)]);
-        let required_fig2 = target_bytes_for_precopy(&raw_fig2, &seeded_fig2, 1);
-        assert_eq!(required_fig2[&(0, 1)], (2_120 + 400) << 20);
-    }
 
     #[test]
     fn grow_region_to_target_uses_single_shot_when_fitting_and_bisects_cleanly_on_refusal() {

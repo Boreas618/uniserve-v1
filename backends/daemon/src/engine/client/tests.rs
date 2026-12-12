@@ -571,6 +571,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
                 prefix_seeds: Vec::new(),
                 stats_period_ms: 1000,
                 host_responses: Vec::new(),
+                precopy: None,
             }),
             error: String::new(),
             stage: String::new(),

@@ -228,9 +228,8 @@ pub enum Message {
     /// Queries the Storage Server's `Owners` listing and returns exact per-region KV byte
     /// deficits needed above current allocator capacity for `precopy_beside`.
     PrecopyDemand(Sender<Vec<(u8, u64)>>),
-    /// Copy the committed blocks of the predecessor's running requests into holder owners of this
-    /// scheduler in bounded rounds (`serving::precopy`), replying once the rounds end.
-    Precopy(Sender<()>),
+    /// Follow this scheduler's assigned sources and reply with the ones it actually holds.
+    Precopy(Sender<Vec<proto::request::wire::PrecopySource>>),
     /// Inspects occupancy past `units` on device region `region` (by number) using the
     /// scheduler's own allocator and published block catalogue.
     InspectTail(u8, u32, Sender<TailState>),
@@ -681,6 +680,7 @@ impl Scheduler {
             index,
             data_parallel_size,
             ordinal: index,
+            precopy_targets: Vec::new(),
             options_dirty: true,
         };
         let mut scheduler = Self {
@@ -729,9 +729,10 @@ impl Scheduler {
         self.policy.config.max_running_requests
     }
 
-    /// Numbers the scheduler `ordinal` across the deployment.
-    pub(crate) fn number(&mut self, ordinal: u32) {
+    /// Numbers this scheduler and identifies the other targets sharing its source listing.
+    pub(crate) fn number(&mut self, ordinal: u32, precopy_targets: &[u32]) {
         self.policy.ordinal = ordinal;
+        self.policy.precopy_targets = precopy_targets.to_vec();
     }
 
     /// Attaches a shared-memory lock-free [`service::AtomicPage`] mirrored on every step so a
