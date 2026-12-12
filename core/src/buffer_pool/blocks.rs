@@ -32,7 +32,8 @@ verus! {
 pub(crate) struct BlockStore {
     /// Arena of live blocks (`None` for freed slots).
     pub(crate) blocks: Vec<Option<Block>>,
-    /// Free-list of reusable [`BlockId`] indices in `blocks`.
+    /// Free list: the number of every empty slot of `blocks`, each once, in the order the slots
+    /// were emptied; a new block takes the slot at the end (`free_blocks_wf`).
     pub(crate) free_blocks: Vec<BlockId>,
     /// Monotonic counter assigning each newly created [`Block`] a unique `uid` (`>= 1`).
     pub(crate) next_block_uid: u64,
@@ -59,6 +60,7 @@ impl BlockStore {
                 Some(b) => b.wf(regions),
             }
         &&& blocks_disjoint(self.blocks@)
+        &&& free_blocks_wf(self.free_blocks@, self.blocks@)
         &&& self.cache.wf()
         &&& trial_keys_wf(self.cache.map_view(), self.trial_keys)
         &&& non_paged_keys_wf(self.non_paged_keys)
@@ -765,6 +767,7 @@ impl BufferPool {
             }
             self.store.blocks.set(id, slot);
             proof {
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 if retained {
                     reveal(extents_unheld_sound);
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
@@ -900,6 +903,7 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 lemma_extents_unheld_sound_blocks_monotone(
                     self.paging.ledgers.map_view(),
                     self.paging.places.map_view(),
@@ -1012,6 +1016,7 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 lemma_extents_unheld_sound_blocks_monotone(
                     self.paging.ledgers.map_view(),
                     self.paging.places.map_view(),
@@ -1130,6 +1135,7 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 lemma_extents_unheld_sound_blocks_monotone(
                     self.paging.ledgers.map_view(),
                     self.paging.places.map_view(),
@@ -1448,6 +1454,7 @@ impl BufferPool {
             }
             self.store.blocks.set(id, slot);
             proof {
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
                 if regions_covered(old(self).topology.regions@, pre_blocks) {
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
@@ -1596,6 +1603,7 @@ impl BufferPool {
             }
             self.store.blocks.set(id, slot);
             proof {
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 if regions_covered(old(self).topology.regions@, pre_blocks) {
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 }
@@ -1735,6 +1743,7 @@ impl BufferPool {
             }
             self.store.blocks.set(id, slot);
             proof {
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
                 if regions_covered(old(self).topology.regions@, pre_blocks) {
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
@@ -1865,6 +1874,7 @@ impl BufferPool {
             }
             self.store.blocks.set(id, slot);
             proof {
+                lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
                 assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
                 if regions_covered(old(self).topology.regions@, pre_blocks) {
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
@@ -1948,57 +1958,26 @@ impl BufferPool {
             forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
                 ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
-        let mut reused: Option<BlockId> = None;
-        while self.store.free_blocks.len() > 0
-            invariant_except_break
-                reused.is_none(),
-            invariant
-                self.struct_inv(),
-                self.refs_balanced(),
-                regions_covered_except(self.topology.regions@, self.store.blocks@, block.runs@),
-                self.roles_inv(),
-                extents_unheld_sound(
-                    self.paging.ledgers.map_view(),
-                    self.paging.places.map_view(),
-                    self.store.blocks@,
-                    self.store.cache.vals_spec(),
-                    self.handoffs.imported_by_block.dom_spec(),
-                ),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@ == old(self).topology.regions@,
-                self.workload.groups == old(self).workload.groups,
-                self.workload.owners == old(self).workload.owners,
-                self.store.cache == old(self).store.cache,
-                self.store.holds == old(self).store.holds,
-                self.handoffs.borrows == old(self).handoffs.borrows,
-                self.paging.placing == old(self).paging.placing,
-                self.workload.copies == old(self).workload.copies,
-                self.topology.classes == old(self).topology.classes,
-                self.store.blocks@ == old(self).store.blocks@,
-            ensures
-                match reused {
-                    Some(slot) => slot < self.store.blocks@.len() && self.store.blocks@[slot as int].is_none(),
-                    None => true,
-                },
-            decreases self.store.free_blocks@.len(),
-        {
-            if let Some(candidate) = self.store.free_blocks.pop() {
-                if candidate < self.store.blocks.len() && self.store.blocks[candidate].is_none() {
-                    reused = Some(candidate);
-                    break;
-                }
+        // The free list names exactly the empty slots (`free_blocks_wf`), so its last entry is
+        // an empty slot to reuse, and an empty list means the table has none.
+        let ghost pre_free = self.store.free_blocks@;
+        let ghost old_blocks = self.store.blocks@;
+        proof {
+            if pre_free.len() > 0 {
+                lemma_free_blocks_reuse(pre_free, old_blocks, block);
+            } else {
+                lemma_free_blocks_append(pre_free, old_blocks, block);
             }
         }
-        let ghost old_blocks = self.store.blocks@;
+        let reused = self.store.free_blocks.pop();
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
         let ghost bref = block.refs;
         let id = match reused {
             Some(slot) => {
+                proof {
+                    assert(pre_free.drop_last() =~= self.store.free_blocks@);
+                }
                 self.store.blocks.set(slot, Some(block));
                 slot
             }
@@ -2510,6 +2489,7 @@ impl BufferPool {
         }
         self.store.blocks.set(id, slot);
         proof {
+            lemma_free_blocks_same_slots(self.store.free_blocks@, old_blocks, self.store.blocks@);
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             lemma_extents_unheld_sound_blocks_monotone(
                 self.paging.ledgers.map_view(),
@@ -2993,9 +2973,12 @@ impl BufferPool {
             assert(pre_blocks[id as int].is_some() && pre_blocks[id as int].unwrap().refs == 1);
             assert(self.principal_refs(id) == 0 && held_at(pre_gh, id) == 1);
         }
+        let ghost pre_free = self.store.free_blocks@;
         let taken = crate::collections::vec_replace(&mut self.store.blocks, id, None);
         self.store.free_blocks.push(id);
         proof {
+            lemma_free_blocks_reclaim(pre_free, pre_blocks, id);
+            assert(self.store.blocks@ =~= pre_blocks.update(id as int, None));
             reveal(extents_unheld_sound);
             self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(

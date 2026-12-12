@@ -129,6 +129,157 @@ pub(crate) open spec fn blocks_disjoint(blocks: Seq<Option<Block>>) -> bool {
         )
 }
 
+/// The free list `free` names exactly the empty slots of the block table `blocks`, each once.
+/// A slot joins the list when the pool reclaims its block and leaves it when the pool reuses
+/// it for a new block, from the end of the list; no other step empties or fills a slot.
+#[verifier::opaque]
+pub(crate) open spec fn free_blocks_wf(free: Seq<BlockId>, blocks: Seq<Option<Block>>) -> bool {
+    &&& forall|i: int|
+        0 <= i < free.len() ==> {
+            &&& ((#[trigger] free[i]) as int) < blocks.len()
+            &&& blocks[free[i] as int].is_none()
+        }
+    &&& forall|i: int, j: int|
+        #![trigger free[i], free[j]]
+        0 <= i < j < free.len() ==> free[i] != free[j]
+    &&& forall|b: BlockId|
+        (b as int) < blocks.len() && (#[trigger] blocks[b as int]).is_none() ==> free.contains(b)
+}
+
+/// A step that leaves every slot of the block table holding a block or empty as it was keeps
+/// the free list exact.
+pub(crate) proof fn lemma_free_blocks_same_slots(
+    free: Seq<BlockId>,
+    pre: Seq<Option<Block>>,
+    post: Seq<Option<Block>>,
+)
+    requires
+        free_blocks_wf(free, pre),
+        post.len() == pre.len(),
+        forall|b: int| 0 <= b < pre.len() ==> (#[trigger] post[b]).is_some() == pre[b].is_some(),
+    ensures
+        free_blocks_wf(free, post),
+{
+    reveal(free_blocks_wf);
+    assert forall|i: int| 0 <= i < free.len() implies {
+        &&& ((#[trigger] free[i]) as int) < post.len()
+        &&& post[free[i] as int].is_none()
+    } by {
+        assert(pre[free[i] as int].is_none());
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies free.contains(b)
+    by {
+        assert(pre[b as int].is_none());
+    };
+}
+
+/// Reclaiming the block of slot `id` and pushing `id` on the free list keeps the list exact.
+pub(crate) proof fn lemma_free_blocks_reclaim(free: Seq<BlockId>, pre: Seq<Option<Block>>, id: BlockId)
+    requires
+        free_blocks_wf(free, pre),
+        (id as int) < pre.len(),
+        pre[id as int].is_some(),
+    ensures
+        free_blocks_wf(free.push(id), pre.update(id as int, None)),
+{
+    reveal(free_blocks_wf);
+    let post = pre.update(id as int, None);
+    let next = free.push(id);
+    assert forall|i: int| 0 <= i < next.len() implies {
+        &&& ((#[trigger] next[i]) as int) < post.len()
+        &&& post[next[i] as int].is_none()
+    } by {
+        if i < free.len() {
+            assert(next[i] == free[i]);
+            assert(pre[free[i] as int].is_none());
+        }
+    };
+    assert forall|i: int, j: int|
+        #![trigger next[i], next[j]]
+        0 <= i < j < next.len() implies next[i] != next[j]
+    by {
+        assert(next[i] == free[i]);
+        if j < free.len() {
+            assert(next[j] == free[j]);
+        } else {
+            assert(pre[free[i] as int].is_none());
+        }
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies next.contains(b)
+    by {
+        if b == id {
+            assert(next[free.len() as int] == id);
+        } else {
+            assert(pre[b as int].is_none());
+            let i = choose|i: int| 0 <= i < free.len() && free[i] == b;
+            assert(next[i] == free[i]);
+        }
+    };
+}
+
+/// The last slot of a non-empty exact free list is empty; filling it with `block` and popping it
+/// keeps the list exact.
+pub(crate) proof fn lemma_free_blocks_reuse(free: Seq<BlockId>, pre: Seq<Option<Block>>, block: Block)
+    requires
+        free_blocks_wf(free, pre),
+        free.len() > 0,
+    ensures
+        (free.last() as int) < pre.len(),
+        pre[free.last() as int].is_none(),
+        free_blocks_wf(free.drop_last(), pre.update(free.last() as int, Some(block))),
+{
+    reveal(free_blocks_wf);
+    let id = free.last();
+    let last = free.len() - 1;
+    let post = pre.update(id as int, Some(block));
+    let rest = free.drop_last();
+    assert(free[last] == id);
+    assert forall|i: int| 0 <= i < rest.len() implies {
+        &&& ((#[trigger] rest[i]) as int) < post.len()
+        &&& post[rest[i] as int].is_none()
+    } by {
+        assert(rest[i] == free[i]);
+        assert(free[i] != free[last]);
+        assert(pre[free[i] as int].is_none());
+    };
+    assert forall|i: int, j: int|
+        #![trigger rest[i], rest[j]]
+        0 <= i < j < rest.len() implies rest[i] != rest[j]
+    by {
+        assert(rest[i] == free[i] && rest[j] == free[j]);
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies rest.contains(b)
+    by {
+        assert(b != id);
+        assert(pre[b as int].is_none());
+        let i = choose|i: int| 0 <= i < free.len() && free[i] == b;
+        assert(i != last);
+        assert(rest[i] == free[i]);
+    };
+}
+
+/// With an empty free list the block table has no empty slot, so a block appended to it keeps
+/// the list exact.
+pub(crate) proof fn lemma_free_blocks_append(free: Seq<BlockId>, pre: Seq<Option<Block>>, block: Block)
+    requires
+        free_blocks_wf(free, pre),
+        free.len() == 0,
+    ensures
+        free_blocks_wf(free, pre.push(Some(block))),
+{
+    reveal(free_blocks_wf);
+    let post = pre.push(Some(block));
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies free.contains(b)
+    by {
+        assert((b as int) < pre.len());
+        assert(pre[b as int] == post[b as int]);
+    };
+}
+
 /// `pre` is a prefix of `post`: what `pre` holds stays, in order, with anything new after it.
 pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
     &&& pre.len() <= post.len()

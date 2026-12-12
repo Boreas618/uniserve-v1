@@ -2005,7 +2005,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 25)
+        crate::storage::Versions::new(21, 26)
     );
     let snap = fixture
         .pool
@@ -2014,6 +2014,88 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     let (restored, _) = BufferPool::resume(snap).expect("resume after bounded drain must succeed");
     assert!(restored.check().is_ok());
     assert_eq!(cached_keys(&restored).0, vec![sibling_key]);
+}
+
+/// From image format 26 (`BLOCK_NUMBERS`) on, an image names each block by the pool's own number,
+/// in ascending order, and states the pool's free block list as the pool holds it, so the pool
+/// restored from it numbers the blocks it makes next as this pool does; an image of an older
+/// format numbers the blocks by their place in it and states no free block list.
+#[test]
+fn an_image_of_format_26_states_the_pools_block_numbers_and_free_list() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 3);
+    // The owner gives its first two blocks up while no batch reads them: their numbers are free,
+    // and the third block's number is past them.
+    fixture.release(1, 0, 2, Vec::new());
+    fixture.carry_out();
+    let store = &fixture.pool.store;
+    assert!(
+        !store.free_blocks.is_empty(),
+        "the pool freed block numbers"
+    );
+    let live: Vec<usize> = (0..store.blocks.len())
+        .filter(|&number| store.blocks[number].is_some())
+        .collect();
+
+    let own = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS)
+        .unwrap();
+    assert_eq!(own.block_numbers.as_deref(), Some(live.as_slice()));
+    assert_eq!(
+        own.free_blocks.as_deref(),
+        Some(store.free_blocks.as_slice())
+    );
+
+    let older = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS - 1)
+        .unwrap();
+    assert_eq!(older.block_numbers, None);
+    assert_eq!(older.free_blocks, None);
+    assert_eq!(older.blocks.len(), live.len());
+}
+
+/// A pool restored from its image of format 26 (`BLOCK_NUMBERS`) goes on as the pool the image
+/// was made of: it holds its blocks under the same numbers and the same free block list, the
+/// blocks it makes next take the numbers the pool's free list gives, and it answers the same
+/// requests alike.
+#[test]
+fn a_pool_restored_from_its_image_makes_its_next_blocks_as_the_pool_did() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 3);
+    // The owner gives its first two blocks up while no batch reads them: their numbers are free.
+    fixture.release(1, 0, 2, Vec::new());
+    fixture.carry_out();
+    let (restored, _) = BufferPool::resume(
+        fixture
+            .pool
+            .snapshot_in(crate::buffer_pool::image::BLOCK_NUMBERS)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut twin = Fixture {
+        pool: restored,
+        number: fixture.number,
+        pending: Vec::new(),
+        free_pages: fixture.free_pages.clone(),
+        groups: fixture.groups.clone(),
+        follow_outputs: Vec::new(),
+    };
+    let numbers = |fixture: &Fixture| -> Vec<usize> {
+        (0..fixture.pool.store.blocks.len())
+            .filter(|&number| fixture.pool.store.blocks[number].is_some())
+            .collect()
+    };
+    assert_eq!(numbers(&twin), numbers(&fixture));
+    assert_eq!(twin.pool.store.free_blocks, fixture.pool.store.free_blocks);
+
+    let made = fixture.allocate(1, 3, 1);
+    assert_eq!(twin.allocate(1, 3, 1), made);
+    assert_eq!(numbers(&twin), numbers(&fixture));
+    assert_eq!(twin.pool.store.free_blocks, fixture.pool.store.free_blocks);
 }
 
 #[test]
@@ -2744,4 +2826,108 @@ fn machine_take_budgeted_inputs_and_step_maintenance_preserve_equivalence() {
     );
     segmented.checked();
     sync.checked();
+}
+
+/// A restore refuses block numbers or a free list no pool has: numbers without a free list or
+/// the reverse, two blocks numbered alike or a block numbered past the block table, and a free
+/// list that names a slot holding a block or names a slot twice. An image of a format before
+/// block numbers, given the numbers `0..n` and an empty free list, restores the pool it restores
+/// without them.
+#[test]
+fn a_restore_refuses_block_numbers_or_a_free_list_no_pool_has() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 2), [1, 2]);
+    // An image that numbers the blocks by their place in it, so the numbers `0..n` are its own.
+    let image = fixture
+        .pool
+        .snapshot_in(crate::buffer_pool::FORMATS.oldest())
+        .expect("a pool without queued outputs makes an image");
+    assert_eq!(
+        (image.block_numbers.as_ref(), image.free_blocks.as_ref()),
+        (None, None)
+    );
+    let count = image.blocks.len();
+    assert!(count >= 2, "the pool holds a slot block and two KV blocks");
+    let dense: Vec<usize> = (0..count).collect();
+
+    let stated = |numbers: Option<Vec<usize>>, free: Option<Vec<usize>>| {
+        let mut stated = image.clone();
+        stated.block_numbers = numbers;
+        stated.free_blocks = free;
+        BufferPool::from_snapshot(stated)
+    };
+    let refused = |numbers: Option<Vec<usize>>, free: Option<Vec<usize>>, cause: &str| {
+        let error = stated(numbers, free).err();
+        assert!(
+            error.as_ref().is_some_and(|error| error.contains(cause)),
+            "the restore of an image that {cause} gave {error:?}"
+        );
+    };
+
+    let restored =
+        stated(Some(dense.clone()), Some(Vec::new())).expect("a pool's numbering restores");
+    let (plain, _) = BufferPool::resume(image.clone()).expect("the image restores");
+    assert!(restored.check().is_ok());
+    assert_eq!(
+        format!("{:?}", restored.snapshot().unwrap()),
+        format!("{:?}", plain.snapshot().unwrap())
+    );
+
+    // Expressing a newest-format snapshot in a format before `BLOCK_NUMBERS` compacts its block
+    // numbers to `0..blocks.len()`, omits `block_numbers`/`free_blocks`, and restores cleanly.
+    let mut expressed = fixture.pool.snapshot().expect("newest snapshot succeeds");
+    assert!(expressed.block_numbers.is_some() && expressed.free_blocks.is_some());
+    expressed
+        .express(crate::buffer_pool::image::BLOCK_NUMBERS - 1)
+        .expect("format before BLOCK_NUMBERS succeeds");
+    assert_eq!(
+        (
+            expressed.block_numbers.as_ref(),
+            expressed.free_blocks.as_ref()
+        ),
+        (None, None)
+    );
+    let (from_expressed, _) =
+        BufferPool::resume(expressed).expect("compacted older-format snapshot restores");
+    assert!(from_expressed.check().is_ok());
+    assert_eq!(
+        format!("{:?}", from_expressed.snapshot().unwrap()),
+        format!("{:?}", plain.snapshot().unwrap())
+    );
+
+    refused(
+        Some(dense.clone()),
+        None,
+        "states block numbers without a free list",
+    );
+    refused(
+        None,
+        Some(Vec::new()),
+        "states a free list without block numbers",
+    );
+    let mut alike = dense.clone();
+    alike[1] = alike[0];
+    refused(
+        Some(alike),
+        Some(Vec::new()),
+        "numbers two blocks alike or a block past its block table",
+    );
+    let mut past = dense.clone();
+    past[count - 1] = count;
+    refused(
+        Some(past),
+        Some(Vec::new()),
+        "numbers two blocks alike or a block past its block table",
+    );
+    refused(
+        Some(dense.clone()),
+        Some(vec![0]),
+        "names a slot twice or one that holds a block",
+    );
+    refused(
+        Some(dense),
+        Some(vec![count, count]),
+        "names a slot twice or one that holds a block",
+    );
 }
