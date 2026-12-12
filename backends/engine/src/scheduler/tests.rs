@@ -1488,7 +1488,13 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
     sched.step();
 
     // Streaming pre-copy completes after the single initial `Owners` listing (no polling loop).
-    assert_eq!(precopy_rx.try_recv(), Ok(()));
+    assert_eq!(
+        precopy_rx.try_recv(),
+        Ok(vec![proto::request::wire::PrecopySource {
+            session: 2,
+            owner: 99
+        }])
+    );
 
     // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
     //    whole blocks `{0..2}` live in shared `kv_ro`, whole block `{2}` is already in
@@ -5437,6 +5443,34 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
     let _ = drain_requests(&mut pool);
 
+    // Two schedulers share this listing. Each must reserve and follow ten owners,
+    // even though the unfiltered listing exceeds the scheduler's slot capacity.
+    sched.number(0, &[0, 1]);
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
+        (1..=20u64).map(|i| (3, OwnerId(i), 0, 0, 2)).collect();
+    let (demand_tx, demand_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::PrecopyDemand(demand_tx));
+    sched.step();
+    let listing = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("the demand probe must list the source owners");
+    push_completion(
+        &mut pool,
+        listing,
+        Completion::Owners { runs: runs.clone() },
+    );
+    sched.step();
+    assert_eq!(
+        demand_rx
+            .try_recv()
+            .unwrap()
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum::<u64>(),
+        20 * PAGE
+    );
+
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::Precopy(reply_tx));
     sched.step();
@@ -5444,9 +5478,6 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("Precopy must submit Request::Owners");
-
-    let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
-        (1..=10u64).map(|i| (3, OwnerId(i), 0, 0, 2)).collect();
     push_completion(&mut pool, owners_id, Completion::Owners { runs });
     sched.step();
 
@@ -5514,8 +5545,14 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
         );
     }
     sched.step();
-    reply_rx.try_recv().expect(
+    let retained = reply_rx.try_recv().expect(
         "Precopy with 10 concurrent open follows must complete immediately once targets land",
+    );
+    assert_eq!(retained.len(), 10);
+    assert!(
+        retained
+            .iter()
+            .all(|source| source.target(&[0, 1]) == Some(0))
     );
 
     // While all 10 open follows remain outstanding on `Lane::Hot`, another request (`Detach` via

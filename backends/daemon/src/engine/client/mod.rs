@@ -831,6 +831,17 @@ impl EngineClient {
         lock(&self.shared.info).prefix_seeds.clone()
     }
 
+    /// A session and owner identify a source only within the lending storage server.
+    pub fn holds_precopy(&self, lend: &proto::request::Lend, ordinal: u32) -> bool {
+        lock(&self.shared.info)
+            .precopied
+            .as_ref()
+            .is_some_and(|copy| {
+                copy.endpoint == lend.endpoint
+                    && copy.owners.get(&(lend.session, lend.owner)) == Some(&ordinal)
+            })
+    }
+
     /// Protocol-owned host-response wire templates exported by this engine's registered
     /// `Handler::declare()` packages, when reported. Cheap `Arc` clone with zero info-mutex lock.
     pub fn host_responses(&self) -> Option<Arc<hlse::handler::HostResponses>> {

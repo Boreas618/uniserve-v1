@@ -132,6 +132,18 @@ pub mod wire {
     };
 }
 
+impl wire::PrecopySource {
+    /// Assigns each source to one of the schedulers sharing its storage server.
+    /// Consecutive owners cycle through all targets. The session offsets independent
+    /// owner sequences, and neither a departing owner nor a later arrival moves a source.
+    pub fn target(&self, targets: &[u32]) -> Option<u32> {
+        let count = u64::try_from(targets.len()).ok()?;
+        let position = self.owner.checked_rem(count)?;
+        let index = (position + u64::from(self.session)) % count;
+        targets.get(usize::try_from(index).ok()?).copied()
+    }
+}
+
 /// A worker group's prefix cache index, as the process interface carries it too
 /// (`process::Drained`, `process::Inherit`).
 pub use wire::GroupIndex;

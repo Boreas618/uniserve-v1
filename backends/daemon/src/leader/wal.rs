@@ -798,6 +798,7 @@ pub(crate) trait Router: Send + Sync {
         &'a self,
         request: &'a Request,
         named: Option<(u32, u32)>,
+        lender: Option<&'a proto::request::Lend>,
     ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>>;
 
     /// Current monotonic program-swap epoch used to detect commits racing with in-flight routing
@@ -1919,8 +1920,19 @@ impl RequestEvents {
                     migration.provenance,
                     num_computed_tokens,
                 );
+                // A request still in prefill must keep the schedule's prefill/decode
+                // split. Only a draining decode can resume on a pre-copy holder.
+                let lender = match &continuation {
+                    Request::Generation(request)
+                        if cause == MigrationCause::Drain
+                            && !request.generated_token_ids.is_empty() =>
+                    {
+                        request.lend.as_ref()
+                    }
+                    _ => None,
+                };
                 let target = routes
-                    .route(&continuation, named)
+                    .route(&continuation, named, lender)
                     .await
                     .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
                 drop(routes);

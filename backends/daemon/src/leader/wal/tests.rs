@@ -2370,6 +2370,7 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
             &'a self,
             _request: &'a Request,
             named: Option<(u32, u32)>,
+            _lender: Option<&'a proto::request::Lend>,
         ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>> {
             assert_eq!(
                 named, None,

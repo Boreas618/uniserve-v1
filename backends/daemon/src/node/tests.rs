@@ -1471,6 +1471,7 @@ async fn serving_reannouncement_propagates_updated_host_responses_without_reques
                     prefix_seeds: Vec::new(),
                     stats_period_ms: 1000,
                     host_responses: encoded,
+                    precopy: None,
                 }),
                 error: String::new(),
                 stage: String::new(),

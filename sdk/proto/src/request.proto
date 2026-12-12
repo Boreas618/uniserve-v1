@@ -386,6 +386,22 @@ message EngineInfo {
   // protocol `Handler::declare()` packages so the daemon formats host-level
   // refusals without hardcoding client protocol framing or routes.
   bytes host_responses = 13;
+  // Only the sources whose blocks the target held at the end of pre-copy.
+  Precopy precopy = 14;
+}
+
+// Session and owner numbers identify a source within one storage server.
+message PrecopySource {
+  uint32 session = 1;
+  uint64 owner = 2;
+}
+
+// The scheduler ordinals that shared the pre-copy work on this storage
+// server, and the subset of their sources retained by this engine.
+message Precopy {
+  optional string endpoint = 1;
+  repeated uint32 targets = 2;
+  repeated PrecopySource sources = 3;
 }
 
 // The batch an engine's workers were started for.
@@ -2249,4 +2265,6 @@ message Predecessor {
   // holding this concurrency instead of instantiating higher-concurrency buckets while the
   // predecessor is still serving live traffic on the same GPUs.
   uint32 active_rows = 10;
+  // Deployment ordinals of the starting schedulers sharing this buffer pool.
+  repeated uint32 precopy_targets = 11;
 }
