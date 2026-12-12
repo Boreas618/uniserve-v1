@@ -17,6 +17,8 @@ use crate::collections::{
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, Medium, OwnerId, Page, RequestId, Stamps};
 
+#[cfg(verus_keep_ghost)]
+use super::ImportSourceKey;
 use super::util::{bytes32_eq, div_ceil_u64, medium_eq, sat_add_u32};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deferred, Encoding, Held, Memories, QueueId, Taken,
@@ -885,7 +887,7 @@ impl BufferPool {
     /// The units of a host copy of a block of a class: the configured size,
     /// or the units whose part on one rank holds what the block holds on one
     /// rank (`crate::storage::Region::part_bytes`).
-    fn host_units(&self, client: ClientId, class: u8, block_id: BlockId) -> Result<(u8, u32), Cause>
+    pub(super) fn host_units(&self, client: ClientId, class: u8, block_id: BlockId) -> Result<(u8, u32), Cause>
         requires
             self.inv(),
     {
@@ -1212,7 +1214,7 @@ impl BufferPool {
     /// Returns every block of `blocks`, which `obtain` took for a request it cannot serve whole:
     /// each is private to the request and held once by it, so each reclaim frees it.
     /// `held` and `privs` are the reference counts before `obtain` took the blocks.
-    fn release_obtained(
+    pub(super) fn release_obtained(
         &mut self,
         blocks: &Vec<BlockId>,
         Ghost(held): Ghost<spec_fn(BlockId) -> nat>,
@@ -1228,6 +1230,7 @@ impl BufferPool {
             forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_commit@, bid) <= held_at(held, bid),
         ensures
             final(self).inv(),
+            final(self).workload.copies == old(self).workload.copies,
             held_eq(final(self)._ghost_held@, held),
             held_eq(final(self)._ghost_priv@, privs),
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1241,6 +1244,7 @@ impl BufferPool {
         while b < blocks.len()
             invariant
                 self.inv(),
+                self.workload.copies == old(self).workload.copies,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
@@ -4008,6 +4012,53 @@ impl BufferPool {
                 }
                 (Completion::Restored, false)
             }
+            Target::Swap { owner, class, at, key } => {
+                // The swap's copy landed: the host block holds the device block's bytes in the
+                // host parts the copy wrote, and the lent owner's position names it from now on,
+                // the session's one host copy of a shared block or the owner's own of a private
+                // one; the position's device block goes with the reference the position held. An
+                // owner whose lend ended meanwhile is gone, and the host block goes with the copy.
+                if memory.0 != 0
+                    && self.lies_on_host(cp.write)
+                    && self.handoffs.lends.contains_key(&(client, owner))
+                    && self.topology.sessions_find(client).is_some()
+                {
+                    proof {
+                        assert(copy_is_priv_write(*cp));
+                        assert(block_roles_ok_fields(
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
+                            cp.write,
+                        ));
+                    }
+                    self.set_block_valid(cp.write, Validity::In(memory));
+                    let held = match key {
+                        Some(source) if source.client == client => {
+                            Held::Shared(self.swap_source(source, cp.write))
+                        }
+                        _ => Held::Private(cp.write),
+                    };
+                    self.attach_finished_held(client, owner, class, at, held);
+                }
+                proof {
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b) >= 1 implies {
+                        &&& (b as int) < self.store.blocks@.len()
+                        &&& self.store.blocks@[b as int].is_some()
+                        &&& old(self).store.blocks@[b as int].is_some()
+                    } by {
+                        old(self).lemma_held_is_live(b);
+                        self.lemma_held_is_live(b);
+                    };
+                }
+                (Completion::Done, duplicate)
+            }
             Target::Entry { remote: true, .. }
             | Target::Import { .. }
             | Target::Memory { .. } => {
@@ -4042,9 +4093,14 @@ impl BufferPool {
             match held {
                 Held::Private(b) => held_at(old(self)._ghost_priv@, b) >= 1
                     && old(self).store.blocks@[b as int].unwrap().valid.nonempty_spec(),
-                Held::Shared(b) => seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b)) == 1
+                Held::Shared(b) => (seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b)) == 1
                     // `client`'s session sees the block's device copy (P5).
-                    && super::block_seen_map(old(self).store.cache.map_view(), old(self).topology.sessions.map_view(), b, client),
+                    && super::block_seen_map(old(self).store.cache.map_view(), old(self).topology.sessions.map_view(), b, client))
+                    // Or a session-scoped host copy of `client`'s (`Target::Swap`).
+                    || exists|k: ImportSourceKey|
+                        old(self).handoffs.imported_sources.dom_spec().contains(k)
+                            && (#[trigger] old(self).handoffs.imported_sources.map_view()[k]) == b
+                            && k.client == client,
             },
         ensures
             final(self).topology.sessions == old(self).topology.sessions,
@@ -4086,7 +4142,10 @@ impl BufferPool {
             super::lemma_kept_refl(self.store.cache.map_view());
         }
         if let Some(oidx) = self.workload.owners_find(client, owner) {
-            if (class as usize) < self.workload.owners.val_at(oidx).tables.len() {
+            // Host isolation (P9): a block in host memory enters a lent owner's table alone.
+            if (class as usize) < self.workload.owners.val_at(oidx).tables.len()
+                && self.may_name(client, owner, held.block_id())
+            {
                 let ghost pre_owners = self.workload.owners;
                 self.retain_block(held.block_id());
                 if held.is_private() {

@@ -1177,7 +1177,6 @@ fn register_adopted_continuations(
             session: 2,
             owner: *id,
             tokens: *lent_tokens,
-            stored: 0,
             root: Some(root),
         });
         sched.apply(Message::AddRequest(

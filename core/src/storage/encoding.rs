@@ -499,6 +499,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_u32_to_le_bytes(at)
                 + spec_u32_to_le_bytes(count)
         }
+        Request::SwapOut { owner } => seq![29u8] + spec_u64_to_le_bytes(owner.0),
     }
 }
 
@@ -643,7 +644,11 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
             &&& moves@.len() <= u32::MAX
         }
         Request::Moved { after, .. } => spec_valid_stamps(after@),
-        Request::Instance | Request::Lease { .. } | Request::Owners | Request::Take { .. } => true,
+        Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::Take { .. }
+        | Request::SwapOut { .. } => true,
     }
 }
 

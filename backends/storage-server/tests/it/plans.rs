@@ -1,5 +1,5 @@
 //! A successor's demand for device memory answered by its leaving predecessor's release plan
-//! (Storage Protocol version 62), and the reclaim coordination a predecessor whose head speaks
+//! (Storage Protocol version 63), and the reclaim coordination a predecessor whose head speaks
 //! version 59 keeps while resident services roll over.
 
 use std::time::{Duration, Instant};
@@ -91,7 +91,7 @@ fn object(object: u64, bytes: u64, holders: &[u64]) -> ReleaseStep {
 fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release() {
     let server = with_stand_in();
     let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, VERSIONS_62);
+        leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     match next_event(&mut pred_head) {
@@ -127,7 +127,7 @@ fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release
 fn every_holder_of_the_next_object_is_handed_over_before_it_is_released() {
     let server = with_stand_in();
     let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, VERSIONS_62);
+        leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     assert!(matches!(
@@ -178,7 +178,7 @@ fn every_holder_of_the_next_object_is_handed_over_before_it_is_released() {
 #[test]
 fn a_demand_a_complete_plan_cannot_serve_is_refused_with_its_exact_shortfall() {
     let server = with_stand_in();
-    let (claim, _daemon, mut pred_head, _pred_worker) = leaving_predecessor(&server, VERSIONS_62);
+    let (claim, _daemon, mut pred_head, _pred_worker) = leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     assert!(matches!(
@@ -220,5 +220,5 @@ fn a_predecessor_whose_head_speaks_version_59_is_asked_to_reclaim() {
     assert_eq!(successor.join().unwrap().unwrap(), 300);
 }
 
-/// This build's window, which agrees on version 62.
-const VERSIONS_62: Versions = ::storage::protocol::VERSIONS;
+/// This build's window, which agrees on the release plans version.
+const THIS_BUILD: Versions = ::storage::protocol::VERSIONS;
