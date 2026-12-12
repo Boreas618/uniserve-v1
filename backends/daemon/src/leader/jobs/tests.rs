@@ -86,8 +86,9 @@ async fn start(jobs: &Arc<Jobs>, hold: &Arc<RequestHold>, bounds: VideoJobs) -> 
     tokio::spawn(drive(
         Arc::clone(jobs),
         record.id.clone(),
-        (events, 0),
+        events,
         cancel,
+        Vec::new,
         move || bounds,
     ));
     record.id

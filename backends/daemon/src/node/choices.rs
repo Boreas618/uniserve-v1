@@ -6,15 +6,18 @@
 //! stream still open, takes the first event any of them holds (starting after the choice it took
 //! from last, so no choice's events wait behind another's), and carries out a migration on the
 //! stream it met it on. A stop string, an acknowledgement or a cancellation concerns the choice
-//! whose events it formatted; an exec checkpoints each open stream ([`Choices::checkpoint`]). Each
+//! whose events it formatted; an exec checkpoints each open stream on the replica that serves it
+//! at that moment ([`Choices::checkpoint`]). Each
 //! choice's engine request is recorded in the observation store once it ends
 //! ([`record::Request`]): every event a choice delivers passes through its record.
 
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
+use crate::leader::replica::Replica;
 use crate::leader::wal::{Continuity, RequestEvents, Step};
 use crate::observation::record;
 
@@ -26,11 +29,10 @@ pub(crate) struct Choices {
     next: usize,
 }
 
-/// One choice's engine stream, the replica it was routed to, and the record of its request.
+/// One choice's engine stream and the record of its request.
 struct Choice {
     /// The stream's events; `None` once its terminal event was received or it ended.
     events: Option<RequestEvents>,
-    replica: usize,
     /// What the observation store records of the choice's request when it ends; `None` for a
     /// choice recorded elsewhere (one that ended before an exec handed the response over).
     request: Option<record::Request>,
@@ -40,6 +42,10 @@ struct Choice {
 /// or that it ended (`ended`), whose stream the next image takes over at none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ChoiceSnapshot {
+    /// The position, among the replicas the exec hands over in the order the next image adopts
+    /// them, of the replica the choice goes on with: the one whose engine streams it at the
+    /// checkpoint, or the one whose hold a pending migration moves from
+    /// ([`RequestEvents::placement`]).
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
@@ -51,20 +57,43 @@ pub(crate) struct ChoiceSnapshot {
     pub(crate) continuity: Continuity,
 }
 
+impl ChoiceSnapshot {
+    /// A choice whose request no engine admitted when the exec paused its response (one that
+    /// waited at an engine's admission gate, or for a replica to serve), of the request interface's
+    /// message `record`: it crosses as a drain's continuation, which the next image submits from
+    /// the record through the deployment's routing. Its replica only lends the continuation its
+    /// migrator, the router choosing where it runs, so the first serving replica takes it.
+    pub(crate) fn unadmitted(record: Vec<u8>) -> Self {
+        let (drain, _) = Event::Migratable {
+            cause: proto::request::MigrationCause::Drain,
+            denoised_steps: 0,
+            stored_layout: Vec::new(),
+            lend: None,
+        }
+        .to_wire(proto::request::RequestId(0));
+        Self {
+            replica: 0,
+            engine_request: 0,
+            consumed: 0,
+            record: Some(record),
+            ended: false,
+            continuity: Continuity {
+                migratable: Some(prost::Message::encode_to_vec(&drain)),
+                scheduled: Some(false),
+                ..Continuity::default()
+            },
+        }
+    }
+}
+
 impl Choices {
-    /// The response's `streams`, each with the replica it was routed to and the record of its
-    /// request, in choice order; a `None` stream is a choice that ended.
-    pub(crate) fn new(
-        streams: Vec<(Option<RequestEvents>, usize, Option<record::Request>)>,
-    ) -> Self {
+    /// The response's `streams`, each with the record of its request, in choice order; a `None`
+    /// stream is a choice that ended.
+    pub(crate) fn new(streams: Vec<(Option<RequestEvents>, Option<record::Request>)>) -> Self {
         Self {
             choices: streams
                 .into_iter()
-                .map(|(events, replica, request)| Choice {
-                    events,
-                    replica,
-                    request,
-                })
+                .map(|(events, request)| Choice { events, request })
                 .collect(),
             next: 0,
         }
@@ -122,34 +151,55 @@ impl Choices {
         }
     }
 
-    /// Detaches every open choice's stream for the next image of an exec, and returns each
-    /// choice's snapshot; `None` when no choice is open, the response having nothing to go on
-    /// with.
-    pub(crate) fn checkpoint(&mut self) -> Option<Vec<ChoiceSnapshot>> {
-        let mut open = false;
+    /// Detaches every open choice's stream for the next image of an exec, each on the replica
+    /// of `replicas` (the serving replicas the exec hands over, in the order the next image
+    /// adopts them) that serves it now, and returns each choice's snapshot, a choice that ended
+    /// as `ended`.
+    ///
+    /// Every open choice is placed before any is detached, so a refusal leaves the response
+    /// whole in this image.
+    ///
+    /// # Errors
+    ///
+    /// Fails, detaching nothing, when a choice's replica is not among `replicas`
+    /// ([`RequestEvents::placement`]).
+    pub(crate) fn checkpoint(
+        &mut self,
+        replicas: &[Arc<Replica>],
+    ) -> Result<Vec<ChoiceSnapshot>, String> {
+        let placements = self
+            .choices
+            .iter()
+            .map(|choice| match &choice.events {
+                Some(events) => events.placement(replicas),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
         let snapshots = self
             .choices
             .iter_mut()
-            .map(|choice| {
-                let Some(saved) = choice
-                    .events
-                    .as_mut()
-                    .and_then(|events| events.checkpoint(choice.replica))
-                else {
+            .zip(placements)
+            .map(|(choice, placement)| {
+                let saved = placement.and_then(|replica| {
+                    choice
+                        .events
+                        .as_mut()
+                        .and_then(|events| events.checkpoint(replica))
+                });
+                let Some(saved) = saved else {
                     return ChoiceSnapshot {
-                        replica: choice.replica,
                         ended: true,
                         ..ChoiceSnapshot::default()
                     };
                 };
-                open = true;
                 if let Some(request) = &mut choice.request {
                     request.checkpoint();
                 }
                 saved
             })
             .collect();
-        open.then_some(snapshots)
+        Ok(snapshots)
     }
 
     /// `event` of choice `index` as the response reads it, the choice ended by a terminal one.
@@ -289,7 +339,7 @@ mod tests {
         let mut streams = Vec::new();
         for tokens in [3, 5, 1] {
             let (events, _) = migrator.submit(request(tokens), None, None).await.unwrap();
-            streams.push((Some(events), 0, None));
+            streams.push((Some(events), None));
         }
         let mut choices = Choices::new(streams);
 
@@ -301,7 +351,11 @@ mod tests {
             "{ends:?}"
         );
         assert!(
-            choices.checkpoint().is_none(),
+            choices
+                .checkpoint(&[])
+                .unwrap()
+                .iter()
+                .all(|choice| choice.ended),
             "no choice is left to checkpoint"
         );
     }
@@ -332,7 +386,7 @@ mod tests {
                     let (events, _) = migrator.submit(request(tokens), None, None).await.unwrap();
                     let at = (1, Some(u32::try_from(scheduler).unwrap()));
                     let record = record::Request::new(recorder.clone(), at, arrived, 0);
-                    streams.push((Some(events), 1, Some(record)));
+                    streams.push((Some(events), Some(record)));
                 }
                 Choices::new(streams)
             }
@@ -460,7 +514,7 @@ mod tests {
         let (staying, _) = migrator.submit(request(2), None, None).await.unwrap();
         hold.set_target(HoldTarget::Engine(generating()));
 
-        let mut choices = Choices::new(vec![(Some(migrating), 0, None), (Some(staying), 0, None)]);
+        let mut choices = Choices::new(vec![(Some(migrating), None), (Some(staying), None)]);
         let (tokens, ends) = read(&mut choices, 2).await;
         assert_eq!(tokens, [vec![0, 1, 2, 3], vec![0, 1]]);
         assert!(ends.iter().all(Option::is_some), "{ends:?}");

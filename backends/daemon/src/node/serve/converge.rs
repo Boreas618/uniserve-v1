@@ -306,9 +306,13 @@ impl Node {
         if !was_paused {
             leader.pause_all();
         }
-        let paused_streams = self.active_streams.pause_all(&self.connections).await;
+        let paused_streams = self.active_streams.pause_all().await;
         self.connections.flush_outbound().await;
         let kept_jobs = leader.jobs().save().await;
+        // The responses and job drivers cancelled what they did not hand over; their
+        // cancellations reach the engines before this process hands the deployment on.
+        let flushing = Arc::clone(leader);
+        let _ = tokio::task::spawn_blocking(move || flushing.flush_engines()).await;
         let mut guards = FreezeGuards {
             node: self,
             restore_live,

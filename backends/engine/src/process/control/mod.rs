@@ -874,14 +874,16 @@ impl EpochLoop {
             },
             Input::FrontClosed(front) => {
                 // A hot restart's successor may have taken every stream of the front over
-                // already: only the streams still written to it wait for a takeover.
+                // already: only the streams still written to it wait for a takeover, and only
+                // while a successor may still take them over (`front_closed`).
                 let streamed = self.requests.front_stream_count(front);
-                tracing::warn!(
+                tracing::info!(
                     front,
                     streamed,
-                    "a daemon front closed; the requests it still streams wait for a takeover"
+                    awaits_takeover = self.requests.awaits_takeover(front),
+                    "a daemon front closed"
                 );
-                self.requests.mark_front_closed(front, Instant::now());
+                self.front_closed(front);
                 self.links.close_front(front);
                 self.end_when_unserved();
             }
@@ -1444,6 +1446,9 @@ impl EpochLoop {
                 let agreed = self.links.agreed;
                 let requests = attach.requests;
                 let process_addr = attach.process;
+                // Until the dial ends, the successor it reaches may take this front's streams
+                // over.
+                self.attach_requested(front);
                 let job = FnJob::new(
                     Lane::Detached("attach"),
                     move || {
@@ -1458,10 +1463,13 @@ impl EpochLoop {
                         };
                         (requests, attached, process)
                     },
-                    |(address, result, process), proc| proc.attached(&address, result, process),
+                    move |(address, result, process), proc| {
+                        proc.attached(front, &address, result, process);
+                    },
                 );
                 if let Err((_, error)) = self.jobs.submit(job) {
                     tracing::warn!(%error, "an attach did not start");
+                    self.attach_ended(front, None);
                 }
             }
             Kind::PrepareExperts(prepare) => {
