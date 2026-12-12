@@ -162,7 +162,7 @@ pub enum EngineOp {
     /// Asks which weights the model computed by the built-in packages `builtins` and the
     /// deployment's `package` reads, on every rank of every host of the engine, that the serving
     /// ranks do not hold (`wire::ReadAddedWeights`). An engine of a version before
-    /// `proto::ADDED_WEIGHTS` cannot answer, and the operation fails.
+    /// `proto::ADDED_WEIGHTS` is not asked, and the operation fails.
     ReadAddedWeights {
         builtins: proto::config::Package,
         package: Option<proto::config::Package>,

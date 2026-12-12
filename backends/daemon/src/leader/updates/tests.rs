@@ -393,12 +393,18 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
 }
 
 /// A leader serving epoch 1 through a scripted engine, which the test keeps to state what the
-/// engine answers, with its node's processes supervised by `supervision`.
+/// engine answers, with its node's processes supervised by `supervision`; the engine's request
+/// link agreed on version `interface` of the engine interface, or this build's newest for `None`.
 fn serving_scripted(
     supervision: &crate::test_support::Supervision,
     directory: &std::path::Path,
+    interface: Option<u32>,
 ) -> (Leader, crate::test_support::ScriptedEngine) {
     let (client, engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+    let client = match interface {
+        Some(version) => client.with_interface_for_test(version),
+        None => client,
+    };
     // The engine's process runs on the leader's host, where its world places its first rank.
     let host = crate::config::leader_host(&crate::test_support::default_config());
     let leader = crate::test_support::leader_over(
@@ -424,6 +430,23 @@ fn serving_scripted(
     (leader, engine)
 }
 
+/// A node whose description of a target states that it holds none of the target's weights yet:
+/// each rank reads all of them, on the GPUs the launch names.
+fn describing_nothing_retained() -> crate::test_support::Supervision {
+    crate::test_support::Supervision::describing(
+        |_| Ok(()),
+        Box::new(|args| {
+            let devices = rank_devices(&args.engine_config);
+            let ranks = devices.len();
+            Ok(proto::config::Description {
+                devices,
+                local: vec![vec![0; ranks]; ranks],
+                seconds: vec![vec![0.0; ranks]; ranks],
+            })
+        }),
+    )
+}
+
 /// The serving configuration of `leader` with the deployment's package at source digest
 /// `digest`: a change of the modules alone, whose options declare a generation.
 fn with_package(leader: &Leader, digest: &str) -> Config {
@@ -443,22 +466,9 @@ fn with_package(leader: &Leader, digest: &str) -> Config {
 /// options declare.
 #[tokio::test(flavor = "multi_thread")]
 async fn modules_that_read_other_weights_are_an_epoch() {
-    // The node describes the target as holding none of its weights yet: each rank reads all of
-    // them, on the GPUs the launch names.
-    let supervision = crate::test_support::Supervision::describing(
-        |_| Ok(()),
-        Box::new(|args| {
-            let devices = rank_devices(&args.engine_config);
-            let ranks = devices.len();
-            Ok(proto::config::Description {
-                devices,
-                local: vec![vec![0; ranks]; ranks],
-                seconds: vec![vec![0.0; ranks]; ranks],
-            })
-        }),
-    );
+    let supervision = describing_nothing_retained();
     let directory = tempfile::tempdir().unwrap();
-    let (leader, engine) = serving_scripted(&supervision, directory.path());
+    let (leader, engine) = serving_scripted(&supervision, directory.path(), None);
 
     *service::lock(&engine.added) = proto::request::wire::AddedWeights {
         weights: 48,
@@ -483,7 +493,7 @@ async fn modules_that_read_other_weights_are_an_epoch() {
     leader.shutdown().await.unwrap();
 
     let directory = tempfile::tempdir().unwrap();
-    let (leader, engine) = serving_scripted(&supervision, directory.path());
+    let (leader, engine) = serving_scripted(&supervision, directory.path(), None);
     let kept = apply(&leader, with_package(&leader, "kept")).await;
     match kept {
         Ok(Convergence::Update { report, weights }) => {
@@ -495,6 +505,31 @@ async fn modules_that_read_other_weights_are_an_epoch() {
     // The program the update asks of the engine is never answered; the update ends with the
     // leader.
     drop(engine);
+    leader.shutdown().await.unwrap();
+}
+
+/// A change of the modules whose serving engine speaks an engine interface too old to tell which
+/// weights the target's modules read (an engine started while its daemon could still roll back
+/// to an earlier image) is planned as an epoch, which is right whatever the modules read, and
+/// the change states that its modules made it one.
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_whose_engine_cannot_tell_their_weights_are_an_epoch() {
+    let supervision = describing_nothing_retained();
+    let directory = tempfile::tempdir().unwrap();
+    let older = proto::ADDED_WEIGHTS - 1;
+    let (leader, _engine) = serving_scripted(&supervision, directory.path(), Some(older));
+
+    let changed = apply(&leader, with_package(&leader, "untold")).await;
+    match changed {
+        Ok(Convergence::Update { report, weights }) => {
+            assert_eq!(report.change, proto::admin::ChangeForm::Epoch);
+            assert!(
+                weights,
+                "the change states that its modules made it an epoch"
+            );
+        }
+        other => panic!("modules whose engine cannot tell start an epoch update: {other:?}"),
+    }
     leader.shutdown().await.unwrap();
 }
 

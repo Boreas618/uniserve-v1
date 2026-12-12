@@ -108,7 +108,8 @@ pub const LIVE_TRANSFER: u32 = 45;
 /// that the serving ranks do not hold (`request::wire::ReadAddedWeights`,
 /// `request::wire::AddedWeights`): modules that read other weights change the epoch's weights,
 /// and the update is planned as an epoch. An engine whose request link agreed on an earlier
-/// version cannot answer, and such an update is refused rather than planned without the answer.
+/// version is not asked: the daemon cannot tell whether the modules keep the epoch's weights, and
+/// plans the update as an epoch, which is right for any change.
 pub const ADDED_WEIGHTS: u32 = 46;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
