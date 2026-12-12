@@ -35,15 +35,19 @@
 //!    moves in its canonical encoding: the source converts its group to a
 //!    staging space, the target converts its staging space back
 //!    ([`Conversion`]); a source of the same encoding and region instead
-//!    copies the bytes as they are.
+//!    copies the bytes as they are, and an E4M3 page that lies whole in
+//!    one page of a source copies its values' bytes and that page's scale
+//!    ([`pages`]).
 //! 5. Padding the target holds is zeroed ([`Fill`]); regions no source
 //!    holds are reported ([`Missing`]) for the target to load.
 //!
 //! A request's context is described in the same vocabulary ([`pages`]):
 //! each field of each layer one storage whose chunks are its pages, so that
-//! pages of one size map onto pages of another and E4M3 pages, whose
-//! scales are a field of the page, convert to and from the element type the
-//! model computes them in through their canonical form. Weights, a running
+//! pages of one size map onto pages of another. An E4M3 page, whose scale
+//! is a field of the page, is cut from a larger page of the source by
+//! copies of its bytes and that page's scale, and converts through the
+//! element type the model computes it in where it gathers several pages of
+//! the source. Weights, a running
 //! request's pages and recurrent states, and a committed block of the
 //! prefix cache thus move by one mapping: the copy manifest.
 //!

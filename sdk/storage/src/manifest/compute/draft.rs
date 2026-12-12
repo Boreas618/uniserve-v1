@@ -378,6 +378,35 @@ impl<'c, 'r> Draft<'c, 'r> {
                                 },
                             )?;
                         }
+                        Block::Pages(pages) => {
+                            self.context.page_runs(
+                                (cell.target, source),
+                                pages.clone(),
+                                |((from, into), length, rows, (source_pitch, target_pitch))| {
+                                    out.push(Copy {
+                                        source: Endpoint {
+                                            rank: source.rank,
+                                            space: Space::Storage {
+                                                storage: source.storage,
+                                            },
+                                            offset: from,
+                                        },
+                                        target: Endpoint {
+                                            rank: cell.target.rank,
+                                            space: Space::Storage {
+                                                storage: cell.target.storage,
+                                            },
+                                            offset: into,
+                                        },
+                                        length,
+                                        rows,
+                                        source_pitch,
+                                        target_pitch,
+                                    });
+                                    Ok(())
+                                },
+                            )?;
+                        }
                     }
                 }
                 Ok(out)
