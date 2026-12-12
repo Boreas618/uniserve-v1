@@ -70,8 +70,10 @@ pub(crate) struct Parts<'a> {
 #[derive(Default)]
 pub(crate) struct Plans {
     gpus: HashMap<[u8; 16], GpuPlan>,
-    /// One release at a time per GPU: the objects of a region are released from its tail on.
-    releasing: HashMap<[u8; 16], Arc<Mutex<()>>>,
+    /// One plan statement or release at a time over every GPU: a region spans the GPUs of its
+    /// ranks, and a release of its tail bounds, withdraws and releases it on all of them, so two
+    /// releases of one region from two GPUs' commands would end each other's bound.
+    releasing: Arc<Mutex<()>>,
     /// One swap-out at a time: each sizes the switch's host region by what it holds then.
     swapping: Arc<Mutex<()>>,
 }
@@ -335,9 +337,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // Physical memory the process keeps parked for reuse holds no object of any plan: it goes
     // back to the driver at once.
     let parked = parts.binding.release_free_slabs_for_gpu(gpu, u64::MAX);
-    // A plan of the GPU is stated or released one at a time: a release changes the objects a
-    // later plan starts with.
-    let serial = Arc::clone(lock(parts.plans).releasing.entry(gpu).or_default());
+    // Plans are stated and released one at a time over every GPU: a release changes the objects
+    // a later plan starts with, and a region's release acts on every GPU it spans.
+    let serial = Arc::clone(&lock(parts.plans).releasing);
     let _serial = lock(&serial);
     let regions = regions_on(parts, gpu)?;
     let mut plan = lock(parts.plans).gpus.remove(&gpu).unwrap_or_default();
@@ -579,7 +581,7 @@ pub(crate) fn release(
     command: u64,
     objects: &[u64],
 ) -> Result<()> {
-    let serial = Arc::clone(lock(parts.plans).releasing.entry(gpu).or_default());
+    let serial = Arc::clone(&lock(parts.plans).releasing);
     let _serial = lock(&serial);
 
     let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
@@ -952,7 +954,6 @@ pub(crate) fn report_failed(parts: &Parts<'_>, gpu: [u8; 16], error: &anyhow::Er
 pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) {
     let mut plans = lock(plans);
     plans.gpus.remove(&gpu);
-    plans.releasing.remove(&gpu);
     if plans.gpus.is_empty() {
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
