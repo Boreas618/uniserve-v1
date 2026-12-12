@@ -7065,13 +7065,12 @@ fn cache_reporting_emits_truthful_snapshot_deltas_and_respects_disable() {
     );
 }
 
-/// When `kv_cache_config.lease` is unset (`None`), a target scheduler whose settled arena cannot
-/// hold a migrated continuation's cache (`Message::Growing(None)` clears post-switch growth) must
-/// immediately emit `Output::DrainFailed` (so `EpochLoop` reports `FaultKind::Drain` for immediate
-/// rollback) and submit a zero-page `Request::Import { tables: [] }` to return the lender's
-/// standing lend instead of deadlocking forever.
-#[test]
-fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
+/// A dual-arena target (`kv_rw` 2 pages, `kv_ro` 1 page at its 1-segment floor, no free pool,
+/// numbered up to 8 pages) whose migrated continuation from the leaving epoch needs 4 pages of
+/// `kv_rw`, once post-switch growth and dual expansion settled without adding a page: the
+/// import lacks 2 pages that only the leaving epoch holds. Returns the scheduler, its pool, its
+/// outputs, the continuation's owner and every output the scheduler sent so far.
+fn short_continuation() -> (Scheduler, QueuePair, Receiver<Output>, OwnerId, Vec<Output>) {
     use super::handoff::ImportPhase;
 
     // Dual-arena target with `kv_rw = 2` pages, `kv_ro = 1` page (at its 1-segment floor,
@@ -7159,18 +7158,17 @@ fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
         ),
         "handoff must stay parked while post-switch growth is still outstanding"
     );
-    while let Ok(out) = out_rx.try_recv() {
-        assert!(
-            !matches!(out, Output::DrainFailed(_)),
-            "must not emit DrainFailed while Message::Growing is still active"
-        );
-    }
+    let mut outputs: Vec<Output> = out_rx.try_iter().collect();
+    assert!(
+        !outputs
+            .iter()
+            .any(|out| matches!(out, Output::DrainFailed(_))),
+        "must not emit DrainFailed while Message::Growing is still active: {outputs:?}"
+    );
 
-    // Post-switch growth and dual-arena expansion both settle without adding enough pages
-    // (`Message::CancelExpand` + `Message::Growing(0, None)`): 4-page import exceeds 2-page
-    // `kv_rw` capacity with `ro` at its 1-segment floor and `free_pool == 0` -> must immediately
-    // emit `Output::DrainFailed` and submit zero-page `Request::Import { tables: [] }` to return
-    // the standing lend.
+    // Post-switch growth and dual-arena expansion both settle without adding a page
+    // (`Message::CancelExpand` + `Message::Growing(0, None)`): the 4-page import exceeds the
+    // 2-page `kv_rw` with `ro` at its 1-segment floor and `free_pool == 0`.
     let flight_id = sched
         .arenas
         .expand
@@ -7184,17 +7182,142 @@ fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
     });
     sched.apply(Message::Growing(0, None));
     sched.step();
+    outputs.extend(out_rx.try_iter());
+    (sched, pool, out_rx, owner, outputs)
+}
 
-    let mut saw_drain_failed = false;
-    while let Ok(out) = out_rx.try_recv() {
-        if matches!(out, Output::DrainFailed(_)) {
-            saw_drain_failed = true;
+/// While its epoch takes requests over, a continuation whose import lacks room that only the
+/// leaving epoch holds asks for exactly the bytes its arena lacks (the writable half's need less
+/// its capacity, what it holds and what imports in flight reserve), on the read-only half the
+/// writable half takes its segments from, and waits for the answer: it neither fails the update
+/// nor asks again while the demand is unanswered.
+#[test]
+fn a_short_continuation_demands_the_exact_bytes_its_arena_lacks_once() {
+    use super::handoff::ImportPhase;
+
+    let (mut sched, mut pool, out_rx, owner, outputs) = short_continuation();
+    assert!(
+        !outputs
+            .iter()
+            .any(|out| matches!(out, Output::DrainFailed(_))),
+        "a continuation waiting for its demand's answer must not fail the update: {outputs:?}"
+    );
+    let demands: Vec<(u8, u64)> = outputs
+        .iter()
+        .filter_map(|out| match out {
+            Output::Demand { region, bytes } => Some((*region, *bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        demands,
+        vec![(1, 2 * PAGE)],
+        "the import lacks 2 pages of kv_rw, asked of kv_ro"
+    );
+    assert!(matches!(
+        sched.handoff.imports.get(&owner).map(|p| &p.phase),
+        Some(ImportPhase::Handoff { .. })
+    ));
+
+    // Further passes over the waiting import ask nothing more of the region before the answer.
+    for _ in 0..3 {
+        sched.submit_roomed_imports();
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            if let Request::Lease { .. } = req {
+                push_completion(&mut pool, id, Completion::Done);
+            }
         }
     }
+    let again: Vec<Output> = out_rx
+        .try_iter()
+        .filter(|out| matches!(out, Output::Demand { .. } | Output::DrainFailed(_)))
+        .collect();
     assert!(
-        saw_drain_failed,
-        "target unable to fit migrated cache after growth and expansion settle must emit \
-         Output::DrainFailed"
+        again.is_empty(),
+        "a region has one unanswered demand at a time: {again:?}"
+    );
+}
+
+/// A given demand grew the read-only half before its answer: the import is judged again and the
+/// dual expansion shifts the new segments across the frontier to the writable half, with no
+/// update failed.
+#[test]
+fn a_given_demand_resumes_the_import_through_the_dual_expansion() {
+    let (mut sched, mut pool, out_rx, _owner, _) = short_continuation();
+    let _ = drain_requests(&mut pool);
+
+    // The engine head granted 2 more pages of kv_ro and resized the region to them.
+    sched.arenas.numbered_bytes.insert(1, 8 * PAGE);
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 3, reply_tx));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+            Request::SetTarget { arena: 1, .. } => {
+                push_completion(&mut pool, id, Completion::Resized { bytes: 3 * PAGE });
+            }
+            _ => {}
+        }
+    }
+    sched.step();
+    assert_eq!(reply_rx.try_recv(), Ok(3));
+
+    sched.apply(Message::Answered {
+        region: 1,
+        refusal: None,
+    });
+    sched.step();
+    let outputs: Vec<Output> = out_rx.try_iter().collect();
+    assert!(
+        !outputs
+            .iter()
+            .any(|out| matches!(out, Output::DrainFailed(_))),
+        "a given demand must not fail the update: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "the import must continue by shifting kv_ro's new segments to kv_rw: {outputs:?}"
+    );
+}
+
+/// A refused demand states its exact shortfall and fails the update (`Output::DrainFailed`, so
+/// `EpochLoop` reports `FaultKind::Drain` and the update rolls back); the import no room will
+/// hold then submits a zero-page `Request::Import { tables: [] }` that returns the lender's
+/// standing lend instead of waiting forever.
+#[test]
+fn a_refused_demand_fails_the_update_with_its_shortfall_and_returns_the_lend() {
+    use super::handoff::ImportPhase;
+
+    let (mut sched, mut pool, out_rx, owner, _) = short_continuation();
+    sched.apply(Message::Answered {
+        region: 1,
+        refusal: Some(super::Refusal {
+            shortfall: 2 * PAGE,
+            cause: "the leaving epoch's release plan leaves the demand short".to_owned(),
+        }),
+    });
+    sched.step();
+
+    let failures: Vec<String> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::DrainFailed(reason) => Some(reason),
+            _ => None,
+        })
+        .collect();
+    let shortfall = (2 * PAGE).to_string();
+    assert!(
+        failures.iter().any(|reason| reason.contains(&shortfall)),
+        "a refused demand must fail the update with its exact shortfall: {failures:?}"
     );
     let return_req = drain_requests(&mut pool)
         .into_iter()

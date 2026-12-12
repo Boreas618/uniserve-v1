@@ -46,6 +46,7 @@ mod admit;
 mod adoption;
 mod blocks;
 mod bounds;
+mod demand;
 mod events;
 mod handover;
 #[cfg(test)]

@@ -74,6 +74,14 @@ pub(super) struct ArenaState {
     /// maps a cached block there, so no object of the plan gains a holder. A bound of the arena
     /// never lifts it; the end of the update does (`Message::Unfence`).
     pub(super) fences: HashMap<u32, u64>,
+    /// The bytes of each arena's demand the engine head has not answered yet (`Output::Demand`),
+    /// by number: an arena has one at a time, and what it lacks is judged again once it is
+    /// answered (`Message::Answered`).
+    pub(super) demands: HashMap<u32, u64>,
+    /// The arenas whose last demand was refused, by number, with the bytes they still lacked.
+    /// No demand of one is sent again before its next resize, the only event that changes what
+    /// it holds room for.
+    pub(super) refused: HashMap<u32, u64>,
 }
 
 /// Derived context-class declarations passed from [`super::group::declarations`] into
@@ -235,6 +243,8 @@ impl ArenaState {
             resizing: Vec::new(),
             bounds: Vec::new(),
             fences: HashMap::new(),
+            demands: HashMap::new(),
+            refused: HashMap::new(),
         })
     }
 
@@ -1100,6 +1110,9 @@ impl Scheduler {
                 self.flush_pending_returns();
             }
         }
+        // A resize changes the room the arena holds, so a demand of it refused before may be
+        // asked again for what it lacks now.
+        self.arenas.refused.remove(&arena);
         let pending = self
             .arenas
             .resizing
