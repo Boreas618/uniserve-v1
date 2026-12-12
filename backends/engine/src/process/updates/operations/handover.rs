@@ -467,6 +467,23 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         });
     }
 
+    // The requests whose lends stand and that no planned object names: their pages lie in
+    // segment 0, in segments shared with the other epoch or in no segment the plan lists, yet
+    // each keeps this epoch's session until it is handed over.
+    let named: BTreeSet<RequestKey> = plan
+        .objects
+        .iter()
+        .flat_map(|object| object.holders.iter().map(|&(key, _)| key))
+        .collect();
+    let mut lends: BTreeSet<RequestKey> = BTreeSet::new();
+    for (scheduler, inbox) in parts.schedulers.iter().enumerate() {
+        for key in ask_one(inbox, scheduler, Message::Lends)? {
+            if !named.contains(&key) {
+                lends.insert(key);
+            }
+        }
+    }
+
     // Each region's fence stands at its lowest segment any GPU's plan holds: a region spans the
     // GPUs of its ranks, and each GPU's plan lists the same segments. A region of which no plan
     // took anything is not fenced.
@@ -541,10 +558,11 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         listed,
         complete,
         cut_by_foreign,
+        lends = lends.len(),
         "stated the epoch's release plan to the Storage Server"
     );
     drop(plans);
-    report_plan(parts, gpu, steps, complete)
+    report_plan(parts, gpu, steps, complete, lends.into_iter().collect())
 }
 
 /// Answers `Event::Release { gpu, command, objects }`: releases the named objects, which no
@@ -877,14 +895,15 @@ fn report_plan(
     gpu: [u8; 16],
     steps: Vec<ReleaseStep>,
     complete: bool,
+    lends: Vec<RequestKey>,
 ) -> Result<()> {
     if parts
         .binding
-        .report_peer_release_plan(gpu, &steps, complete)?
+        .report_peer_release_plan(gpu, &steps, complete, &lends)?
     {
         return Ok(());
     }
-    parts.head.release_plan(gpu, steps, complete)
+    parts.head.release_plan(gpu, steps, complete, lends)
 }
 
 /// Reports `command` on `gpu` done to the Storage Server that owns the GPU.

@@ -372,12 +372,14 @@ impl StorageClient {
     /// States the release plan of this head's epoch on `gpu` (`Request::ReleasePlan`),
     /// answering `Event::DescribeRelease`: its objects in the order they are released, each with
     /// its exact bytes and the requests that hold it; `complete` when they are every object the
-    /// epoch can release before it retires.
+    /// epoch can release before it retires; and `lends`, the requests whose standing lends no
+    /// object names, which keep the epoch from retiring until they are handed over.
     pub(crate) fn release_plan(
         &self,
         gpu: [u8; 16],
         steps: Vec<storage::protocol::ReleaseStep>,
         complete: bool,
+        lends: Vec<storage::protocol::RequestKey>,
     ) -> anyhow::Result<()> {
         match self
             .inner
@@ -386,7 +388,7 @@ impl StorageClient {
                 gpu,
                 steps,
                 complete,
-                lends: Vec::new(),
+                lends,
             })
             .context("stating a release plan to the Storage Server")?
             .0

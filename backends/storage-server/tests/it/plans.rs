@@ -143,7 +143,7 @@ fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release
 fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it() {
     let server = with_stand_in();
     let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, VERSIONS_62);
+        leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     assert!(matches!(
@@ -153,7 +153,7 @@ fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it
     // Request 41 holds the region's tail segment, which comes first in the plan; the step-page
     // chunk behind it releases without waiting for the request to be handed over.
     pred_head
-        .release_plan(GPU, vec![object(7, 200, &[41]), chunk(9, 200)], true)
+        .release_plan(GPU, vec![object(7, 200, &[41]), chunk(9, 200)], true, Vec::new())
         .unwrap();
     let command = match next_event(&mut pred_head) {
         Event::Release {

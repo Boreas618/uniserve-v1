@@ -1214,6 +1214,7 @@ impl WeightBinding {
         gpu: [u8; 16],
         steps: &[storage::protocol::ReleaseStep],
         complete: bool,
+        lends: &[storage::protocol::RequestKey],
     ) -> Result<bool> {
         let Some(remote) = self.remote_for_gpu(gpu) else {
             return Ok(false);
@@ -1222,6 +1223,7 @@ impl WeightBinding {
             gpu,
             steps: steps.to_vec(),
             complete,
+            lends: lends.to_vec(),
         })?;
         match operated(remote.rank(), &pending)? {
             OperatedReply::Unit => Ok(true),

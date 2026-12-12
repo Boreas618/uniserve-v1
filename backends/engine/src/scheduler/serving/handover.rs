@@ -291,6 +291,17 @@ impl Scheduler {
         self.hand_idle();
     }
 
+    /// `Message::Lends`: the requests whose lends stand now, by their names across epochs. A
+    /// release plan names those no planned object names (`Request::ReleasePlan::lends`): each
+    /// keeps the epoch's session, and so its retirement, until it is handed over.
+    pub(in crate::scheduler) fn standing_lends(&self) -> Vec<RequestKey> {
+        self.handoff
+            .lent_requests
+            .values()
+            .map(|lent| lent.key)
+            .collect()
+    }
+
     /// Whether request `id` is being handed over: it forms no new step.
     pub(in crate::scheduler) fn is_handing(&self, id: RequestId) -> bool {
         self.handoff.handing.contains_key(&id)
