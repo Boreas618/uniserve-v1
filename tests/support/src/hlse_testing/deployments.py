@@ -100,32 +100,33 @@ _COMPILE_ROOTS: dict[Path, dict[str, Any]] = {}
 
 def compile_roots(cache: Path) -> dict[str, Any]:
     """The ``builder_config`` of a deployment of this session under the
-    run's shared compile cache `cache` (``--compile-cache``): a writable root
-    of the session's own there, named by this host and process, and every
-    other session's root there read-only.
+    run's shared compile cache `cache` (``--compile-cache``): one writable
+    root there that every session of this host publishes into, named by the
+    host, and every other root there read-only.
+
+    The sessions of a run start their deployments at the same time, each in a
+    worker of its own, and their deployments load mostly the same kernels.
+    The builder serializes the compilation of one key across every process
+    that publishes into one root (the root's ``.locks``) and seals the root's
+    modules under the key the root itself holds (``.keys``,
+    ``docs/configuration.md``, ``builder_config``), whichever process's cache
+    directory it runs with. So the sessions that share one writable root
+    compile each module once and each finds what another compiled, where
+    roots of their own would have them compile every shared module once
+    each. The other roots there, such as a root the runner links in from
+    earlier runs, are read by their modules' content.
 
     The roots are read once per session and cache: a deployment the session
     states again (a restart of the same package, a rollback to it) states the
     same ``builder_config``, so its package is the one its revision records
     and the daemon serves that revision again instead of a new one. A root
-    another session creates later is therefore not read by this session, which
-    compiles what it lacks into its own root.
-
-    A writable root's modules are sealed under the key of the cache directory
-    whose engines publish them, and a module that key does not verify is
-    compiled again and replaced (``docs/configuration.md``,
-    ``builder_config``). Every session has a cache directory of its own
-    (``XDG_CACHE_HOME``), so sessions that published into one root would
-    replace each other's modules, and each engine's start would compile what
-    the others replaced. A read-only root is read by its modules' content
-    instead, whoever sealed them, so each session publishes into its own
-    root alone and finds what the others compiled in theirs. A two-host
-    case's second host serves the same paths on its own storage, which is
-    why `cache` lies on this host's own storage.
+    another session creates later is therefore not read by this session. A
+    two-host case's second host serves the same paths on its own storage,
+    which is why `cache` lies on this host's own storage.
     """  # noqa: D205
     roots = _COMPILE_ROOTS.get(cache)
     if roots is None:
-        own = cache / f"{os.uname().nodename}-{os.getpid()}"
+        own = cache / os.uname().nodename
         own.mkdir(parents=True, exist_ok=True)
         others = sorted(
             str(root)

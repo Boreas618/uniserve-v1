@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,27 +21,41 @@ def _deployments(directory: Path, cache: Path | None) -> Deployments:
     return Deployments(Path("hlse"), None, settings, None, directory)
 
 
-def test_a_session_publishes_into_its_own_root_and_reads_the_others(
+def test_the_sessions_of_a_host_publish_into_one_root_and_read_the_others(
     tmp_path: Path,
 ):
     cache = tmp_path / "modules"
-    other = cache / "another-host-1"
+    other = cache / "another-host"
     other.mkdir(parents=True)
 
     config = _deployments(tmp_path, cache).config("server", {"model": "m"})
     roots = config["builder_config"]
 
-    # The session's root is a directory of the cache that no other session
-    # publishes into, and every other session's root is read alone.
+    # The writable root is a directory of the cache, and every other root
+    # there is read alone.
     own = Path(roots["writable_root"])
     assert own.parent == cache
     assert own.is_dir()
     assert own != other
     assert roots["read_only_roots"] == [str(other)]
 
-    # A later deployment of the session publishes into the same root.
-    again = _deployments(tmp_path, cache).config("other", {})
-    assert again["builder_config"]["writable_root"] == str(own)
+    # Another session of this host, a worker process of the run, publishes
+    # into the same root, so a module one session compiled is one the other
+    # finds.
+    sibling = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, sys, pathlib\n"
+            "from hlse_testing.deployments import compile_roots\n"
+            "print(json.dumps(compile_roots(pathlib.Path(sys.argv[1]))))",
+            str(cache),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(sibling.stdout)["writable_root"] == str(own)
 
 
 def test_a_deployment_stated_again_states_the_same_roots(tmp_path: Path):
