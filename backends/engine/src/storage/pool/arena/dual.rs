@@ -1034,9 +1034,12 @@ impl Arena {
 
     /// Convenience single-threaded retire completion for direct GPU unit tests.
     #[cfg(test)]
-    pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
+    pub(crate) fn complete_dual_retire(
+        &mut self,
+        background: &platform::Background,
+    ) -> Result<(u32, u32)> {
         let (storage, op) = self.prepare_complete_dual_retire()?;
-        if let Err(error) = storage.apply_dual_pool_output(&op) {
+        if let Err(error) = storage.apply_dual_pool_output(background, &op) {
             if !error.is_partial_unmap() {
                 self.cancel_dual_retire();
             }

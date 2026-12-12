@@ -677,8 +677,10 @@ mod tests {
             let src_idx = 5_u64;
             let dst_idx = 12_u64;
             let want_scale = 2.5_f32;
-            fault_probe::write_u8(device, &stream, w_op.address() + src_idx, 1).unwrap();
+            fault_probe::write_u8(background, device, &stream, w_op.address() + src_idx, 1)
+                .unwrap();
             fault_probe::write_u32(
+                background,
                 device,
                 &stream,
                 s_op.address() + src_idx * 4,
