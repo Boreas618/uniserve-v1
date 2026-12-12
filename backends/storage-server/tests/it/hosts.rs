@@ -261,9 +261,8 @@ impl Peer {
         self.0.local_addr().unwrap().to_string()
     }
 
-    /// The next helper's connection, within the tests' patience: its hello welcomed, and the
-    /// transfer it submits accepted as the task `task` of that host's Transfer Server.
-    fn accept(&self, task: u64) -> Connection {
+    /// The remote host authenticates the deployment before accepting a transfer or stop acknowledgement.
+    fn connect(&self) -> Connection {
         let deadline = Instant::now() + crate::PATIENCE;
         let stream = loop {
             match self.0.accept() {
@@ -293,6 +292,34 @@ impl Peer {
         connection
             .send(&ServerMessage::Welcome(Welcome::Accepted))
             .unwrap();
+        connection
+    }
+
+    fn confirm(&self, task: u64, stopped: bool) {
+        let mut connection = self.connect();
+        let ClientMessage::Request {
+            id,
+            request:
+                protocol::Request::ConfirmStopped {
+                    kind: protocol::RemoteTaskKind::Transfer,
+                    task: Some(submitted),
+                    token: Some(_),
+                },
+        } = connection.recv(crate::PATIENCE).unwrap().unwrap()
+        else {
+            panic!("the peer received no request to confirm the lost transfer stopped");
+        };
+        assert_eq!(submitted, task);
+        connection
+            .send(&ServerMessage::Response {
+                id,
+                response: Response::TaskStopped { stopped },
+            })
+            .unwrap();
+    }
+
+    fn accept(&self, task: u64) -> Connection {
+        let mut connection = self.connect();
         let ClientMessage::Request {
             id,
             request: protocol::Request::Submit { .. },
@@ -417,6 +444,7 @@ fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
     let lost = writer.submit(crossing(0, written));
     drop(peer.accept(1));
     assert_eq!(writer.next(), (lost, Completion::Failed));
+    peer.confirm(1, false);
     assert!(copying(&here, lost), "the lost crossing's copy was let go");
 
     // The next crossing is given the receiving region's other units, not the lowest ones, which
@@ -433,6 +461,21 @@ fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
         cause: Cause::Position,
     };
     assert_eq!(writer.ask(crossing(0, written)), refused);
+
+    // The successor can reuse a destination written by a peer only after the peer confirms it has stopped.
+    peer.confirm(1, true);
+    let deadline = Instant::now() + crate::PATIENCE;
+    while copying(&here, lost) {
+        assert!(
+            Instant::now() < deadline,
+            "the confirmed crossing remained held"
+        );
+        std::thread::yield_now();
+    }
+    let again = writer.submit(crossing(0, written));
+    let mut third = peer.accept(3);
+    report_end(&mut third, 3, TaskStatus::Complete);
+    assert_eq!(writer.next(), (again, replicated(receiving, 0)));
 }
 
 /// A crossing whose copy that host's Transfer Server reports lost (it did not see the copy's
@@ -451,6 +494,7 @@ fn a_crossing_whose_copy_the_peer_reports_lost_keeps_its_destination_held() {
     };
     report_end(&mut first, 1, unseen);
     assert_eq!(writer.next(), (lost, Completion::Failed));
+    peer.confirm(1, false);
     assert!(copying(&here, lost), "the lost crossing's copy was let go");
 
     let next = writer.submit(crossing(1, written));

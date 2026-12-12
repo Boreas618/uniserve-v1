@@ -105,9 +105,32 @@ pub struct Server {
     /// this host's name for a deployment of one node): the node's buffer-pool traces are recorded
     /// under it.
     node: String,
+    /// Stable 128-bit identity of this Storage Server lineage (preserved across live switchovers)
+    /// stamped into Transfer Server `PeerReader` identities so peer lenders distinguish restarts.
+    server_id: [u8; 16],
     /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
     /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
     host_fd_closer: Option<HostFdCloser>,
+}
+
+/// Generates a 128-bit random Storage Server lineage identity from the kernel CSPRNG.
+fn generate_server_id() -> [u8; 16] {
+    let mut id = [0_u8; 16];
+    let mut filled = 0;
+    while filled < id.len() {
+        match rustix::rand::getrandom(&mut id[filled..], rustix::rand::GetRandomFlags::empty()) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(count) => filled += count,
+            Err(_) => {
+                let pid = u64::from(std::process::id());
+                let now = crate::timer::monotonic();
+                id[..8].copy_from_slice(&now.to_le_bytes());
+                id[8..].copy_from_slice(&pid.to_le_bytes());
+                break;
+            }
+        }
+    }
+    id
 }
 
 /// Background closer thread for retired host `memfd` descriptors so kernel `shmem_evict_inode`
@@ -184,9 +207,9 @@ impl Server {
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
             node,
+            server_id: generate_server_id(),
             host_fd_closer: None,
         };
-        server.count_all();
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
         server.traced(|_| serde_json::json!({ "kind": "start" }));
@@ -282,7 +305,7 @@ impl Server {
         self.shootdowns.configure(settings);
         self.kv_storage.configure(settings);
         self.transfers.process.configure(settings);
-        if let Some(transfer_server) = self.transfers.client {
+        if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
                 Event::Pace {
@@ -427,6 +450,10 @@ impl Server {
         if let Some(timer) = self.shootdowns.timer() {
             fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
         }
+        // Periodic quarantine stop-proof probes (`Request::ConfirmStopped`).
+        if let Some(timer) = self.sessions.quarantine_timer() {
+            fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
+        }
         // Replies from a switchover's successor wake the main loop directly via `link_fd()`.
         if let Some(switching) = &self.switching {
             fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
@@ -494,18 +521,21 @@ impl Server {
         // The Transfer Server's tasks its lost connection left end once its process exited.
         let running = self.transfers.process.pid();
         self.transfers.process.reap();
-        let lost = self.transfers.tasks.len();
+        let lost = self.transfers.in_flight.tasks.len();
         self.settle_lost_tasks();
         if running.is_some() && self.transfers.process.pid().is_none() {
             self.traced(|_| serde_json::json!({ "kind": "transfer_reaped" }));
             // A Transfer Server that exited before saying hello ends `transfers.starting()`: wake
             // any `ReclaimQueue` waiters suspended on startup measurement so they settle cleanly.
             self.on_any_gpu_space_freed();
-        } else if self.transfers.tasks.len() < lost {
+        } else if self.transfers.in_flight.tasks.len() < lost {
             self.traced(|_| serde_json::json!({ "kind": "tasks_settled" }));
         }
         self.start_children();
         self.take_notices();
+        if self.switching.is_none() {
+            self.sessions.probe_due_quarantined();
+        }
         self.drain_pending_pool_transfers();
         self.settle_lost();
         self.drain_freed_gpus();
@@ -562,9 +592,19 @@ impl Server {
         if let Some(child) = self.kv_storage.start_due(program) {
             started.push(child);
         }
+        let server_id = self.server_id;
+        let next_gen = &mut self.transfers.persistent;
         let process = &mut self.transfers.process;
         if let Some(child) = process.child()
-            && let Some(connection) = process.start_due(program)
+            && let Some(connection) = process.start_due_with(program, |launch| {
+                if let child::Launch::Transfer(options) = launch {
+                    let generation = next_gen.next_generation();
+                    options.reader = Some(::storage::protocol::PeerReader {
+                        server: server_id,
+                        generation,
+                    });
+                }
+            })
             && let (Some(pid), Some(pidfd)) = (process.pid(), process.pidfd())
         {
             started.push((child, connection, pid, Arc::clone(pidfd)));
@@ -582,7 +622,7 @@ impl Server {
         };
         match &client.role {
             Some(Role::Connector) if self.kv_storage.client() == Some(id) => self.connector_gone(),
-            Some(Role::Transfer) if self.transfers.client == Some(id) => {
+            Some(Role::Transfer) if self.transfers.client() == Some(id) => {
                 self.transfer_server_gone();
                 self.transfer_allocations_lost();
                 // The Transfer Server's reservations end with its connection.
@@ -647,7 +687,7 @@ impl Server {
         };
         let shadow_gpus: Vec<hlse_core::device_storage::LocationId> = self
             .store
-            .ledger
+            .ledger()
             .proc(id)
             .map(|st| {
                 st.reservations

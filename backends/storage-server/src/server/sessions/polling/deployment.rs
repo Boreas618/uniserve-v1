@@ -57,13 +57,6 @@ pub(in crate::server::sessions) enum Notice {
         number: u64,
         ok: bool,
     },
-    /// `parts` of the pool task `number` that run on another host were lost: their helper's
-    /// connection to that host failed while they may still copy there, so their end is never
-    /// heard here.
-    PartsLost {
-        number: u64,
-        parts: usize,
-    },
     PagesMoved {
         number: u64,
         parts: Vec<(Vec<usize>, Vec<bool>)>,
@@ -87,6 +80,10 @@ pub(in crate::server::sessions) enum Notice {
     HostRegionRetired {
         deployment: String,
         region: String,
+    },
+    /// The tail is free. The server must recheck the current ledger for surviving holders.
+    TailFreed {
+        deployment: String,
     },
     /// The helper thread asking another host's Storage Server for its retained weights and
     /// weights manifests ([`storage::protocol::Request::PeerWeights`]) finished.
@@ -205,6 +202,8 @@ pub(super) struct Deployment {
     /// once the pool states it retired, or forgotten once a session names it again
     /// ([`Pools::retire_region`]).
     retiring: BTreeSet<String>,
+    /// Each table can have one occupied tail waiting for its units to return. Keep the segment identity so a replacement tail is never mistaken for it.
+    blocked_tails: BTreeMap<String, Segment>,
     /// Live unit count of each active host-tier region by name, updated on `open` / `attach_host`
     /// and cleared once the host region retires so `Request::Segments` reports the region's live
     /// active units without requiring a redundant `AttachHost` RPC.
@@ -545,6 +544,7 @@ pub(in crate::server) struct Boundary {
     next: ClientId,
     queues: Vec<QueueState>,
     retiring: Vec<String>,
+    blocked_tails: Vec<(String, Segment)>,
     granted: Granters,
     seen: Seen,
     #[serde(default)]
@@ -675,6 +675,7 @@ impl Deployment {
             refused: 0,
             ledger: Ledger::new(),
             retiring: BTreeSet::new(),
+            blocked_tails: BTreeMap::new(),
             host_units: BTreeMap::new(),
             granted: BTreeMap::new(),
             seen: BTreeSet::new(),
@@ -2009,19 +2010,16 @@ impl Deployment {
             .fold(first, |end, &(_, units)| end.saturating_add(units));
         let named: BTreeSet<Segment> = run.iter().map(|&(segment, _)| segment).collect();
         let table = self.pool.segments_of(number);
-        let sees = Self::sees(&table, holders);
-        let in_way: Vec<Segment> = table
-            .iter()
-            .rev()
-            .filter(|&&(other, from, count)| {
+        self.reclaim_tail(
+            deployment,
+            region,
+            &table,
+            holders,
+            Some(epoch),
+            |other, from, count| {
                 named.contains(&other) || (from < end && first < from.saturating_add(count))
-            })
-            .map(|&(other, _, _)| other)
-            .filter(|&other| self.orphaned((region, sees), other, holders, Some(epoch)))
-            .collect();
-        for other in in_way {
-            self.reclaim_entry(deployment, region, other);
-        }
+            },
+        );
 
         let granted = self
             .pool
@@ -2039,6 +2037,7 @@ impl Deployment {
             }
         }
         granted?;
+        self.blocked_tails.remove(region);
         Ok(self.deliver(deployment))
     }
 
@@ -2058,6 +2057,7 @@ impl Deployment {
         let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
+            self.blocked_tails.remove(region);
             let entry = (region.to_owned(), segment);
             self.granted.remove(&entry);
             self.seen.remove(&entry);
@@ -2128,39 +2128,55 @@ impl Deployment {
         !granted_live && !holders.held_live(segment, except)
     }
 
-    /// Withdraws the entry `segment` of the region `region`'s table that nothing live holds
-    /// ([`Self::orphaned`]), and logs the outcome; a withdrawal the pool refuses (a session's
-    /// region still holds a unit of it) leaves the entry.
-    fn reclaim_entry(&mut self, deployment: &str, region: &str, segment: Segment) {
-        let granter = self.granted.get(&(region.to_owned(), segment)).copied();
-        match self.withdraw(deployment, region, segment, None) {
-            Ok(()) => tracing::info!(
+    /// Withdraw only a contiguous suffix of unowned segments. A live or occupied tail blocks
+    /// earlier withdrawals because a successor maps the remaining entries by their original unit numbers.
+    fn reclaim_tail(
+        &mut self,
+        deployment: &str,
+        region: &str,
+        table: &[(Segment, u32, u32)],
+        holders: &Holders<'_>,
+        except: Option<u64>,
+        eligible: impl Fn(Segment, u32, u32) -> bool,
+    ) {
+        let sees = Self::sees(table, holders);
+        for &(segment, first, units) in table.iter().rev() {
+            if !eligible(segment, first, units)
+                || !self.orphaned((region, sees), segment, holders, except)
+            {
+                break;
+            }
+            let granter = self.granted.get(&(region.to_owned(), segment)).copied();
+            if let Err(refusal) = self.withdraw(deployment, region, segment, None) {
+                self.blocked_tails.insert(region.to_owned(), segment);
+                let occupants = self
+                    .pool
+                    .region_number(region)
+                    .map(|number| self.pool.tail_occupants(number, segment));
+                tracing::warn!(
+                    ?occupants,
+                    deployment,
+                    region,
+                    epoch = segment.epoch,
+                    ordinal = segment.ordinal,
+                    ?granter,
+                    %refusal,
+                    "a table entry that nothing live holds stays in its memory space"
+                );
+                break;
+            }
+            tracing::info!(
                 deployment,
                 region,
                 epoch = segment.epoch,
                 ordinal = segment.ordinal,
                 ?granter,
                 "a table entry that nothing live holds left its memory space"
-            ),
-            Err(refusal) => tracing::warn!(
-                deployment,
-                region,
-                epoch = segment.epoch,
-                ordinal = segment.ordinal,
-                ?granter,
-                %refusal,
-                "a table entry that nothing live holds stays in its memory space"
-            ),
+            );
         }
     }
 
-    /// Withdraws from every memory space of this deployment's pool the entries that nothing live
-    /// holds ([`Self::orphaned`]), each table's last first. An engine withdraws its segments
-    /// before its ranks release them; one that ended without withdrawing them (its drain's
-    /// shrink stopped short, its update was abandoned mid-prepare, or it was lost) leaves them
-    /// in the table, where a later session of the layout would map memory nothing backs and be
-    /// refused its own grants over their units. An entry a live epoch granted or holds storage
-    /// for stays: a successor that maps a retired epoch's segment retains it.
+    /// Each table retires its own suffix independently of occupied tails in other regions.
     pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         // The pool numbers its regions from 0 without gaps; a number it gives no region names
         // none. Each region's table is read after the withdrawals of the regions before it, so a
@@ -2171,16 +2187,7 @@ impl Deployment {
                 return;
             }
             let table = self.pool.segments_of(number);
-            let sees = Self::sees(&table, holders);
-            let stale: Vec<Segment> = table
-                .iter()
-                .rev()
-                .map(|&(segment, _, _)| segment)
-                .filter(|&segment| self.orphaned((&region, sees), segment, holders, None))
-                .collect();
-            for segment in stale {
-                self.reclaim_entry(deployment, &region, segment);
-            }
+            self.reclaim_tail(deployment, &region, &table, holders, None, |_, _, _| true);
         }
     }
 
@@ -2432,6 +2439,17 @@ impl Deployment {
     /// retired and removes it from the retiring set.
     pub(super) fn take_retired(&mut self, deployment: &str) -> Vec<Notice> {
         let pool = &self.pool;
+        // Check after the pool has processed releases, as for host region retirement.
+        // Notify once when the tail clears. The main loop then scans with the current set of holders.
+        let mut freed = false;
+        self.blocked_tails.retain(|region, segment| {
+            let Some(number) = pool.region_number(region) else {
+                return false;
+            };
+            let ready = pool.tail_free(number, *segment);
+            freed |= ready;
+            !ready
+        });
         let done: Vec<String> = self
             .retiring
             .iter()
@@ -2450,6 +2468,9 @@ impl Deployment {
                     region,
                 }
             })
+            .chain(freed.then(|| Notice::TailFreed {
+                deployment: deployment.to_owned(),
+            }))
             .collect()
     }
 
@@ -2691,6 +2712,7 @@ impl Deployment {
             next: self.next,
             queues,
             retiring: self.retiring.iter().cloned().collect(),
+            blocked_tails: self.blocked_tails.clone().into_iter().collect(),
             granted: self
                 .granted
                 .iter()
@@ -2750,6 +2772,7 @@ impl Deployment {
         hosted.outstanding = held.outstanding;
         hosted.next = boundary.next;
         hosted.retiring = boundary.retiring.into_iter().collect();
+        hosted.blocked_tails = boundary.blocked_tails.into_iter().collect();
         hosted.granted = boundary.granted.into_iter().collect();
         hosted.seen = boundary.seen.into_iter().collect();
         hosted.session_class_tokens = boundary.session_class_tokens.into_iter().collect();

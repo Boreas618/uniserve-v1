@@ -84,7 +84,7 @@ impl Server {
         // longer name gives its number up.
         let named: BTreeSet<u8> = self
             .store
-            .ledger
+            .ledger()
             .deployment(deployment_id)
             .into_iter()
             .flat_map(|entry| &entry.named)
@@ -256,9 +256,9 @@ impl Server {
             // admitted whole as it was created: what it has yet to allocate counts here.
             unallocated: self
                 .store
-                .host_storages
+                .host_storages()
                 .iter()
-                .filter_map(|id| self.store.storages.get(id))
+                .filter_map(|id| self.store.storage(id))
                 .map(|storage| {
                     let allocated = rustix::fs::fstat(&storage.descriptor)
                         .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512));
@@ -315,9 +315,9 @@ impl Server {
             WindowOwner::TransferServer => super::reclaim::Caller::Host,
         };
         let current_limit = match owner {
-            WindowOwner::Proc(proc_id) => self.store.ledger.proc(proc_id).and_then(|st| {
+            WindowOwner::Proc(proc_id) => self.store.ledger().proc(proc_id).and_then(|st| {
                 self.store
-                    .ledger
+                    .ledger()
                     .quota(st.identity.deployment, location)
                     .limit
             }),
@@ -417,13 +417,13 @@ impl Server {
         };
         let dep_id = self
             .store
-            .ledger
+            .ledger()
             .proc(proc_id)
             .map(|st| st.identity.deployment);
         let effective_limit = match outside_limit {
             Some(0) => None,
             Some(cap) => Some(cap),
-            None => dep_id.and_then(|dep| self.store.ledger.outside_limit(dep, location)),
+            None => dep_id.and_then(|dep| self.store.ledger().outside_limit(dep, location)),
         }?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
         // Tightening `outside_limit` below existing outside usage is immediately refused by
@@ -431,7 +431,7 @@ impl Server {
         if let (Some(cap), Some(dep)) = (outside_limit.filter(|&c| c > 0), dep_id)
             && self
                 .store
-                .ledger
+                .ledger()
                 .outside_usage(dep, location)
                 .is_none_or(|used| used > cap)
         {
@@ -441,7 +441,7 @@ impl Server {
         // this single process already exceeds `effective_limit`, `DeviceStorage` will always
         // refuse with `Refusal::OutsideExceeded` regardless of other epochs' in-quota usage.
         let mut proc_outside: BTreeMap<hlse_core::device_storage::ItemId, u64> = BTreeMap::new();
-        if let Some(st) = self.store.ledger.proc(proc_id) {
+        if let Some(st) = self.store.ledger().proc(proc_id) {
             for &((loc, iid), bytes) in &st.reservations {
                 if loc == location && !hlse_core::device_storage::item_quota_class(iid).in_quota() {
                     proc_outside.insert(iid, bytes);
@@ -482,7 +482,7 @@ impl Server {
             let cur = match owner {
                 WindowOwner::Proc(proc_id) => self
                     .store
-                    .ledger
+                    .ledger()
                     .proc(proc_id)
                     .and_then(|st| {
                         st.reservations
@@ -493,7 +493,7 @@ impl Server {
                     .unwrap_or(0),
                 WindowOwner::TransferServer => self
                     .store
-                    .ledger
+                    .ledger()
                     .transfer_reservations()
                     .iter()
                     .find(|((loc, it), _)| *loc == location && *it == iid)
@@ -531,14 +531,14 @@ impl Server {
         let dep_id = match owner {
             WindowOwner::Proc(proc_id) => self
                 .store
-                .ledger
+                .ledger()
                 .proc(proc_id)
                 .map(|st| st.identity.deployment),
             WindowOwner::TransferServer => None,
         };
         if let (Some(dep_id), Some(cap)) = (dep_id, outside_limit) {
             let desired = (cap > 0).then_some(cap);
-            if self.store.ledger.outside_limit(dep_id, location) != desired {
+            if self.store.ledger().outside_limit(dep_id, location) != desired {
                 match self.take(Input::SetOutsideLimit {
                     deployment: dep_id,
                     gpu: location,
@@ -574,7 +574,7 @@ impl Server {
                 }
                 // The GPU's total as the last process that reserved on it stated it.
                 if total > 0 {
-                    self.store.totals.insert(gpu, total);
+                    self.store.record_total(gpu, total);
                 }
                 Ok(Handling::Response(
                     Response::Usage(Usage {
@@ -689,7 +689,7 @@ impl Server {
         let mut storages = Vec::with_capacity(grant.storages().len());
         let mut attachments = Vec::with_capacity(grant.storages().len());
         for (storage, _, _) in grant.storages() {
-            let Some(backing) = self.store.storages.get(storage) else {
+            let Some(backing) = self.store.storage(storage) else {
                 return Err(invalid(&format!("storage {storage} has no descriptor")));
             };
             index.insert(*storage, storages.len() as u32);
@@ -773,7 +773,7 @@ impl Server {
             if self.transfers.awaiting_measurement() {
                 return Ok(Handling::Wait);
             }
-            if self.transfers.client.is_none() {
+            if self.transfers.client().is_none() {
                 return Err(super::transfers::unavailable());
             }
             // Align to the GPU's exact VMM allocation granularity up front so shortfall calculation,
@@ -922,7 +922,7 @@ impl Server {
                 }
             }
             Location::Device { gpu } => {
-                let Some(transfer_server) = self.transfers.client else {
+                let Some(transfer_server) = self.transfers.client() else {
                     self.allocation_failed(allocate);
                     if self.transfers.starting() {
                         return Ok(Handling::Wait);
@@ -938,7 +938,7 @@ impl Server {
                     },
                     Vec::new(),
                 );
-                self.transfers.allocating.insert(
+                self.transfers.in_flight.allocating.insert(
                     allocate.storage(),
                     Pending {
                         alloc: PendingAlloc::Single { allocate, segment },
@@ -986,7 +986,7 @@ impl Server {
             if self.transfers.awaiting_measurement() {
                 return Ok(Handling::Wait);
             }
-            if self.transfers.client.is_none() {
+            if self.transfers.client().is_none() {
                 return Err(super::transfers::unavailable());
             }
             // Round every storage in the batch up to the GPU's exact VMM allocation granularity up
@@ -1158,7 +1158,7 @@ impl Server {
                     .handling)
             }
             Location::Device { gpu } => {
-                let Some(transfer_server) = self.transfers.client else {
+                let Some(transfer_server) = self.transfers.client() else {
                     self.allocation_batch_failed(allocate);
                     if self.transfers.starting() {
                         return Ok(Handling::Wait);
@@ -1176,7 +1176,7 @@ impl Server {
                     },
                     Vec::new(),
                 );
-                self.transfers.allocating.insert(
+                self.transfers.in_flight.allocating.insert(
                     first_storage,
                     Pending {
                         alloc: PendingAlloc::Batch {
@@ -1338,7 +1338,7 @@ impl Server {
         descriptor: Option<OwnedFd>,
     ) {
         if !matches!(
-            self.transfers.allocating.get(&storage),
+            self.transfers.in_flight.allocating.get(&storage),
             Some(Pending {
                 alloc: PendingAlloc::Single { .. },
                 ..
@@ -1355,7 +1355,7 @@ impl Server {
             request,
             gpu,
             settlement_retries,
-        }) = self.transfers.allocating.remove(&storage)
+        }) = self.transfers.in_flight.allocating.remove(&storage)
         else {
             return;
         };
@@ -1382,7 +1382,7 @@ impl Server {
             }
         };
         // A refused grant freed the storage; release any unretained fabric handle immediately.
-        if !self.store.storages.contains_key(&storage) {
+        if self.store.storage(&storage).is_none() {
             if fabric.is_some() {
                 let device_release = self.store.names.find_gpu(&gpu).map(|loc| (loc, bytes));
                 self.storage_released(storage, device_release);
@@ -1439,7 +1439,7 @@ impl Server {
         descriptors: Vec<OwnedFd>,
     ) {
         if !matches!(
-            self.transfers.allocating.get(&first_storage),
+            self.transfers.in_flight.allocating.get(&first_storage),
             Some(Pending {
                 alloc: PendingAlloc::Batch { .. },
                 ..
@@ -1458,7 +1458,7 @@ impl Server {
             request,
             gpu,
             settlement_retries,
-        }) = self.transfers.allocating.remove(&first_storage)
+        }) = self.transfers.in_flight.allocating.remove(&first_storage)
         else {
             return;
         };
@@ -1501,11 +1501,11 @@ impl Server {
         };
         let gpu_loc = self.store.names.find_gpu(&gpu);
         for &(storage, bytes, fabric) in storages {
-            if fabric.is_some() && !self.store.storages.contains_key(&storage) {
+            if fabric.is_some() && self.store.storage(&storage).is_none() {
                 self.storage_released(storage, gpu_loc.map(|loc| (loc, bytes)));
             }
         }
-        if !self.store.storages.contains_key(&first_storage) {
+        if self.store.storage(&first_storage).is_none() {
             // If settlement hit `QuotaExceeded` or `DeviceExceeded`, flush the rolled-back batch
             // headroom and re-enter `ReclaimQueue` with the exact observed VMM sizes so older
             // non-exhausted epochs reclaim space before retrying.
@@ -1557,9 +1557,21 @@ impl Server {
     /// The Transfer Server ended: every worker allocation (single or batch) it owed fails, and the
     /// request that waits for it learns why.
     pub(super) fn fail_worker_allocations(&mut self) {
-        let requests: Vec<u64> = self.transfers.allocating.keys().copied().collect();
+        let requests: Vec<u64> = self
+            .transfers
+            .in_flight
+            .allocating
+            .keys()
+            .copied()
+            .collect();
         for request in requests {
-            match self.transfers.allocating.get(&request).map(|p| &p.alloc) {
+            match self
+                .transfers
+                .in_flight
+                .allocating
+                .get(&request)
+                .map(|p| &p.alloc)
+            {
                 Some(PendingAlloc::Single { .. }) => self.worker_allocated(
                     request,
                     (0, None),
@@ -1661,11 +1673,11 @@ impl Server {
     /// Whether worker `id` is a worker of its deployment's current head, of an epoch the
     /// deployment holds: only such a worker reaches its deployment's sessions and host regions.
     pub(super) fn current(&self, id: ClientId) -> bool {
-        self.store.ledger.proc(id).is_some_and(|process| {
+        self.store.ledger().proc(id).is_some_and(|process| {
             process.claim > 0
                 && self
                     .store
-                    .ledger
+                    .ledger()
                     .deployment(process.identity.deployment)
                     .is_some_and(|entry| {
                         entry.claim == process.claim && entry.epochs.contains(&process.epoch)

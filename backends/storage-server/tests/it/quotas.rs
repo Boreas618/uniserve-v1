@@ -1851,7 +1851,7 @@ fn partial_reclaim_renotifies_exact_remaining_shortfall() {
 /// completes afterwards is answered as an exhausted one again.
 #[test]
 fn failed_reclaim_pass_refuses_the_waiting_request_with_its_cause() {
-    let server = with_stand_in();
+    let mut server = with_stand_in();
     let mut daemon = head(&server.socket);
     let claim = daemon
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
@@ -1922,8 +1922,9 @@ fn failed_reclaim_pass_refuses_the_waiting_request_with_its_cause() {
         other => panic!("expected the waiting request to be refused, got {other:?}"),
     }
 
-    // A larger request raises the demand, so the head is asked again; this pass completes and
-    // finds nothing to give back.
+    // The successor inherits the connected head and its last failed pass. The larger demand
+    // triggers another pass whose exhaustion must supersede that failure.
+    server.hand_over(Some(crate::server::stand_in_program()));
     let waiting = std::thread::spawn({
         let socket = server.socket.clone();
         move || {

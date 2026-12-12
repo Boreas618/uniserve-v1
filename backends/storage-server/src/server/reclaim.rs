@@ -22,6 +22,7 @@ use hlse_core::device_storage::{
 use hlse_core::machine::Machine as _;
 
 use super::ledger::{Answer, GPUS, Input, refused};
+use super::succession::{EmptyWitness, MustBeEmpty};
 use super::tensors::ReserveError;
 use super::{ClientId, Handling, Server};
 use crate::control::{invalid, resource};
@@ -546,6 +547,39 @@ pub(super) struct Coordinator {
     reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
 }
 
+/// Whole-struct persistent reclaim boundary serialized across live switchover.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct ReclaimBoundary {
+    pub(in crate::server) image: ReclaimImage,
+    pub(in crate::server) next_req: u64,
+    pub(in crate::server) in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
+    pub(in crate::server) transfer_reclaim_in_flight: BTreeSet<LocationId>,
+    // A head's last failure remains relevant until it reports another pass or disconnects.
+    reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
+}
+
+impl MustBeEmpty for Coordinator {
+    fn is_empty(&self) -> bool {
+        let Self {
+            queue,
+            next_req: _,
+            pending,
+            freed_gpus,
+            transfer_reclaim_in_flight: _,
+            transfer_pinned_transient,
+            in_flight_reclaim: _,
+            deferred_exhausted,
+            reclaim_failures: _,
+        } = self;
+        pending.is_empty()
+            && freed_gpus.is_empty()
+            && transfer_pinned_transient.is_none()
+            && deferred_exhausted.is_empty()
+            && queue.pending_len() == 0
+            && !(0..GPUS).any(|g| queue.window_holder(g).is_some())
+    }
+}
+
 impl Coordinator {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
@@ -561,33 +595,43 @@ impl Coordinator {
         })
     }
 
-    /// Snapshots the Verus-verified [`ReclaimQueue`] state (including live procs, measured GPU
-    /// overruns, reclaimable epochs, and standing reclaim demands) for lossless live handover.
-    pub(super) fn image(&self) -> ReclaimImage {
-        self.queue.image()
+    /// Captures the whole-struct [`ReclaimBoundary`] once transient reclaim state has been proved
+    /// empty (`_empty`).
+    pub(super) fn checkpoint_boundary(&self, _empty: &EmptyWitness<Self>) -> ReclaimBoundary {
+        let Self {
+            queue,
+            next_req,
+            pending: _,
+            freed_gpus: _,
+            transfer_reclaim_in_flight,
+            transfer_pinned_transient: _,
+            in_flight_reclaim,
+            deferred_exhausted: _,
+            reclaim_failures,
+        } = self;
+        ReclaimBoundary {
+            image: queue.image(),
+            next_req: *next_req,
+            in_flight_reclaim: in_flight_reclaim
+                .iter()
+                .map(|(&(loc, dep, epoch), &bytes)| (loc, dep, epoch, bytes))
+                .collect(),
+            transfer_reclaim_in_flight: transfer_reclaim_in_flight.clone(),
+            reclaim_failures: reclaim_failures.clone(),
+        }
     }
 
-    /// Snapshots active in-flight `Event::Reclaim` byte high-water marks per `(gpu, dep, epoch)`.
-    pub(super) fn in_flight_reclaim(&self) -> Vec<(LocationId, DeploymentId, u64, u64)> {
-        self.in_flight_reclaim
-            .iter()
-            .map(|(&(loc, dep, epoch), &bytes)| (loc, dep, epoch, bytes))
-            .collect()
-    }
-
-    /// Snapshots GPUs where a Transfer Server `TransferContext` reclaim is currently in flight.
-    pub(super) fn transfer_reclaim_in_flight(&self) -> BTreeSet<LocationId> {
-        self.transfer_reclaim_in_flight.clone()
-    }
-
-    /// Restores a [`Coordinator`] from a quiescent handover boundary's [`ReclaimImage`], failing
-    /// closed if the image violates [`ReclaimQueue::restore`]'s invariants or carries non-empty
-    /// windows/pending entries across the boundary.
-    pub(super) fn restore(
-        image: ReclaimImage,
-        in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
-        transfer_reclaim_in_flight: BTreeSet<LocationId>,
-    ) -> io::Result<Self> {
+    /// Restores a [`Coordinator`] from a quiescent switchover boundary's [`ReclaimBoundary`],
+    /// failing closed if the image violates [`ReclaimQueue::restore`]'s invariants or carries
+    /// non-empty windows/pending entries across the boundary.
+    pub(super) fn restore(boundary: ReclaimBoundary) -> io::Result<Self> {
+        let ReclaimBoundary {
+            image,
+            next_req,
+            in_flight_reclaim,
+            transfer_reclaim_in_flight,
+            reclaim_failures,
+        } = boundary;
         if !image.windows.is_empty() || !image.pending.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -602,7 +646,7 @@ impl Coordinator {
         })?;
         Ok(Self {
             queue,
-            next_req: 1,
+            next_req: next_req.max(1),
             pending: BTreeMap::new(),
             freed_gpus: BTreeSet::new(),
             transfer_reclaim_in_flight,
@@ -612,7 +656,7 @@ impl Coordinator {
                 .map(|(loc, dep, epoch, bytes)| ((loc, dep, epoch), bytes))
                 .collect(),
             deferred_exhausted: BTreeMap::new(),
-            reclaim_failures: BTreeMap::new(),
+            reclaim_failures,
         })
     }
 
@@ -702,12 +746,6 @@ impl Coordinator {
 
     pub(super) fn has_freed_gpus(&self) -> bool {
         !self.freed_gpus.is_empty()
-    }
-
-    pub(super) fn is_quiescent(&self) -> bool {
-        self.pending.is_empty()
-            && self.queue.pending_len() == 0
-            && !(0..GPUS).any(|g| self.queue.window_holder(g).is_some())
     }
 
     pub(super) fn overruns(&self) -> &[OverrunEntry] {
@@ -932,7 +970,11 @@ impl Server {
     /// Whether the Transfer Server is currently executing any device storage allocation on
     /// `location` (`gpu`) for a worker, weight restore, or tensor derivation.
     fn has_transfer_allocation_on(&self, location: LocationId, gpu: [u8; 16]) -> bool {
-        self.transfers.allocating.values().any(|p| p.gpu == gpu)
+        self.transfers
+            .in_flight
+            .allocating
+            .values()
+            .any(|p| p.gpu == gpu)
             || self.moves.has_allocating_on(location)
             || self.derives.has_allocating_on(location)
     }
@@ -958,7 +1000,7 @@ impl Server {
     /// - no active transfer task touching `gpu`, and
     /// - no queued or incoming Transfer Server `ReclaimQueue` operation on `location`.
     pub(super) fn transfer_context_releasable_on(&self, location: LocationId) -> bool {
-        if self.transfers.client.is_none() || self.transfer_context_bytes_on(location) == 0 {
+        if self.transfers.client().is_none() || self.transfer_context_bytes_on(location) == 0 {
             return false;
         }
         if self.reclaim.transfer_pinned_transient == Some(location) {
@@ -1020,7 +1062,7 @@ impl Server {
         if bytes == 0 {
             return;
         }
-        let Some(transfer_client) = self.transfers.client else {
+        let Some(transfer_client) = self.transfers.client() else {
             return;
         };
         if self.transfer_context_bytes_on(location) == 0 {
@@ -1056,7 +1098,7 @@ impl Server {
             }
             return false;
         }
-        let Some(transfer_client) = self.transfers.client else {
+        let Some(transfer_client) = self.transfers.client() else {
             return false;
         };
         let Some(gpu) = self.store.names.gpu(location) else {
@@ -1120,7 +1162,7 @@ impl Server {
     /// Scans all GPUs currently holding `StorageTag::TransferContext > 0` and requests release on
     /// any GPU whose non-`TransferContext` usage and transfer activity have dropped to zero.
     pub(super) fn release_idle_transfer_contexts(&mut self) {
-        if self.transfers.client.is_none() {
+        if self.transfers.client().is_none() {
             return;
         }
         let Some(item) = StorageTag::TransferContext.slot_id() else {
@@ -1128,7 +1170,7 @@ impl Server {
         };
         let mut locs: Vec<LocationId> = self
             .store
-            .ledger
+            .ledger()
             .transfer_reservations()
             .iter()
             .filter(|((_, it), bytes)| *it == item && *bytes > 0)
@@ -1632,14 +1674,14 @@ impl Server {
         }
         let gpus: Vec<[u8; 16]> = self
             .store
-            .totals
+            .totals()
             .keys()
             .copied()
             .filter(|gpu| {
                 let Some(loc) = self.store.names.find_gpu(gpu) else {
                     return false;
                 };
-                self.store.ledger.quota(dep_id, loc).limit.is_some()
+                self.store.ledger().quota(dep_id, loc).limit.is_some()
                     && self.reclaim.overrun_on(loc) == 0
                     && self.reclaim.queue.pending_on(loc).is_empty()
             })
@@ -2125,9 +2167,9 @@ impl Server {
     fn gpu_epoch_holders(&self, location: LocationId) -> BTreeSet<(DeploymentId, u64)> {
         let mut holders = BTreeSet::new();
         self.store
-            .tally
+            .tally()
             .extend_gpu_storage_epochs(location, &mut holders);
-        for (_, st) in self.store.ledger.list_procs() {
+        for (_, st) in self.store.ledger().list_procs() {
             if st.lifecycle == hlse_core::device_storage::ProcLifecycle::Connected
                 && st
                     .reservations
@@ -2137,7 +2179,7 @@ impl Server {
                 holders.insert((st.identity.deployment, st.epoch));
             }
         }
-        for ((dep, _, epoch), items) in self.store.ledger.list_lost() {
+        for ((dep, _, epoch), items) in self.store.ledger().list_lost() {
             if items
                 .iter()
                 .any(|((loc, _), bytes)| *loc == location && *bytes > 0)
@@ -2217,7 +2259,7 @@ impl Server {
             .copied()
             .filter(|&(dep, epoch)| {
                 self.store
-                    .tally
+                    .tally()
                     .epoch_holds_cache_segments(dep, location, epoch)
             })
             .collect();
@@ -2239,7 +2281,7 @@ impl Server {
         what: &str,
     ) -> (ErrorKind, String) {
         let overrun = self.reclaim.overrun_on(location);
-        let dev = self.store.ledger.device(location);
+        let dev = self.store.ledger().device(location);
         let device_deficit_for = |extra: u64| {
             dev.room.map_or(0, |room| {
                 let need = u128::from(dev.usage().unwrap_or(u64::MAX))
@@ -2254,7 +2296,7 @@ impl Server {
         match caller.deployment() {
             Some(dep) => {
                 let eff_limit = if check_quota {
-                    let q = self.store.ledger.quota(dep, location);
+                    let q = self.store.ledger().quota(dep, location);
                     match (q.limit, proposed_limit) {
                         (Some(existing), Some(proposed)) => Some(existing.min(proposed)),
                         (existing, proposed) => existing.or(proposed),
@@ -2266,7 +2308,7 @@ impl Server {
                     eff_limit.map_or(0, |limit| {
                         let used = self
                             .store
-                            .ledger
+                            .ledger()
                             .quota(dep, location)
                             .usage()
                             .unwrap_or(u64::MAX);
@@ -2301,11 +2343,11 @@ impl Server {
                         return None;
                     }
                     let mut worst: Option<(DeploymentId, u64, u64)> = None;
-                    for ((dep, loc, _), _) in self.store.ledger.list_limits() {
+                    for ((dep, loc, _), _) in self.store.ledger().list_limits() {
                         if *loc != location {
                             continue;
                         }
-                        let q = self.store.ledger.quota(*dep, location);
+                        let q = self.store.ledger().quota(*dep, location);
                         let Some(limit) = q.limit else {
                             continue;
                         };
@@ -2355,10 +2397,10 @@ impl Server {
             Some(dep) => {
                 let mut deficit =
                     self.store
-                        .ledger
+                        .ledger()
                         .shortfall(Some(dep), location, add_bytes, in_quota);
                 if in_quota && let Some(limit) = proposed_limit {
-                    let q = self.store.ledger.quota(dep, location);
+                    let q = self.store.ledger().quota(dep, location);
                     if let Some(used) = q.usage() {
                         let need = u128::from(used) + u128::from(add_bytes);
                         let extra = u64::try_from(need.saturating_sub(u128::from(limit)))
@@ -2369,18 +2411,18 @@ impl Server {
                 deficit
             }
             None => {
-                let mut worst = self.store.ledger.device(location).room.map_or(0, |room| {
+                let mut worst = self.store.ledger().device(location).room.map_or(0, |room| {
                     self.store
-                        .ledger
+                        .ledger()
                         .device(location)
                         .usage()
                         .unwrap_or(u64::MAX)
                         .saturating_add(add_bytes)
                         .saturating_sub(room)
                 });
-                for ((dep, loc, _), _) in self.store.ledger.list_limits() {
+                for ((dep, loc, _), _) in self.store.ledger().list_limits() {
                     if *loc == location {
-                        worst = worst.max(self.store.ledger.shortfall(
+                        worst = worst.max(self.store.ledger().shortfall(
                             Some(*dep),
                             location,
                             add_bytes,
@@ -2416,17 +2458,17 @@ impl Server {
         if releasing == 0 || add_bytes == 0 {
             return logical;
         }
-        let physical_room = self.store.ledger.device(location).room.or_else(|| {
+        let physical_room = self.store.ledger().device(location).room.or_else(|| {
             self.store
                 .names
                 .gpu(location)
-                .and_then(|gpu| self.store.totals.get(&gpu).copied())
+                .and_then(|gpu| self.store.totals().get(&gpu).copied())
                 .filter(|&total| total > 0)
         });
         let physical_room_deficit = physical_room.map_or(0, |room| {
             let need = self
                 .store
-                .ledger
+                .ledger()
                 .device(location)
                 .usage()
                 .unwrap_or(u64::MAX)
@@ -2500,7 +2542,7 @@ impl Server {
     pub(super) fn device_ledger_usage(&self, location: LocationId) -> u64 {
         let base = self
             .store
-            .ledger
+            .ledger()
             .device(location)
             .usage()
             .unwrap_or(u64::MAX);
@@ -2610,7 +2652,7 @@ impl Server {
         match owner {
             WindowOwner::Proc(proc_id) => self
                 .store
-                .ledger
+                .ledger()
                 .proc(proc_id)
                 .and_then(|proc_state| {
                     proc_state
@@ -2622,7 +2664,7 @@ impl Server {
                 .unwrap_or(0),
             WindowOwner::TransferServer => self
                 .store
-                .ledger
+                .ledger()
                 .transfer_reservations()
                 .iter()
                 .find(|((loc, it), _)| *loc == location && *it == item)
@@ -2633,13 +2675,13 @@ impl Server {
     fn available_headroom(&self, owner: WindowOwner, location: LocationId, item: ItemId) -> u64 {
         let mut avail = self
             .store
-            .ledger
+            .ledger()
             .device(location)
             .room
             .map_or(u64::MAX, |room| {
                 room.saturating_sub(
                     self.store
-                        .ledger
+                        .ledger()
                         .device(location)
                         .usage()
                         .unwrap_or(u64::MAX),
@@ -2648,10 +2690,10 @@ impl Server {
         if item_quota_class(item).in_quota() {
             match owner {
                 WindowOwner::Proc(proc_id) => {
-                    if let Some(proc_state) = self.store.ledger.proc(proc_id) {
+                    if let Some(proc_state) = self.store.ledger().proc(proc_id) {
                         let q = self
                             .store
-                            .ledger
+                            .ledger()
                             .quota(proc_state.identity.deployment, location);
                         if let Some(limit) = q.limit {
                             avail = avail.min(limit.saturating_sub(q.usage().unwrap_or(u64::MAX)));
@@ -2659,9 +2701,9 @@ impl Server {
                     }
                 }
                 WindowOwner::TransferServer => {
-                    for ((dep, loc, _), _) in self.store.ledger.list_limits() {
+                    for ((dep, loc, _), _) in self.store.ledger().list_limits() {
                         if *loc == location {
-                            let q = self.store.ledger.quota(*dep, location);
+                            let q = self.store.ledger().quota(*dep, location);
                             if let Some(limit) = q.limit {
                                 avail =
                                     avail.min(limit.saturating_sub(q.usage().unwrap_or(u64::MAX)));
@@ -2720,7 +2762,7 @@ impl Server {
             return BTreeSet::new();
         };
         let mut gpus = BTreeSet::new();
-        for (_, proc_state) in self.store.ledger.list_procs() {
+        for (_, proc_state) in self.store.ledger().list_procs() {
             if proc_state.identity.deployment == dep
                 && proc_state.epoch == *epoch
                 && proc_state.identity.generation == *generation
@@ -2731,7 +2773,7 @@ impl Server {
                     }
                 }
                 let mut scope_locs = BTreeSet::new();
-                self.store.tally.extend_scope_locations(
+                self.store.tally().extend_scope_locations(
                     dep,
                     proc_state.identity.scope,
                     *epoch,
@@ -2800,7 +2842,7 @@ impl Server {
 
     /// Returns the reclaim [`Caller`] for a connected worker `proc_id`.
     pub(super) fn proc_caller(&self, proc_id: ClientId) -> Caller {
-        match self.store.ledger.proc(proc_id) {
+        match self.store.ledger().proc(proc_id) {
             Some(st) if st.epoch > 0 => Caller::Epoch(st.identity.deployment, st.epoch),
             Some(st) => Caller::Deployment(st.identity.deployment),
             None => Caller::Host,
@@ -2857,7 +2899,7 @@ impl Server {
                 ReclaimOutput::WindowGranted { owner, tag, .. } => {
                     let client_id = match owner {
                         WindowOwner::Proc(pid) => Some(pid),
-                        WindowOwner::TransferServer => self.transfers.client,
+                        WindowOwner::TransferServer => self.transfers.client(),
                     };
                     if let Some(client_id) = client_id {
                         self.clear_client_held(client_id);

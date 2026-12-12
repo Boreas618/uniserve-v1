@@ -59,46 +59,70 @@ pub(super) struct Backing {
     pub(super) descriptor: OwnedFd,
 }
 
-/// Authoritative storage ledger, backing descriptors, interned names, quota tallies, GPU total
-/// capacities, and monotonic change version.
+/// Pre-validated ledger and backing snapshot prepared off the boundary pause window inside
+/// [`Store::prepare_restore`], carrying the ledger-derived [`quota::Tally`] and host index.
+pub(super) struct PreparedStore {
+    ledger: DeviceStorage,
+    names: Names,
+    storages: HashMap<StorageId, Backing>,
+    host_storages: BTreeSet<StorageId>,
+    totals: BTreeMap<[u8; 16], u64>,
+    tally: quota::Tally,
+}
+
+impl PreparedStore {
+    /// Extracts the backing descriptors back out if a newer pre-copy round supersedes this one.
+    pub(super) fn into_storages(self) -> HashMap<StorageId, Backing> {
+        self.storages
+    }
+}
+
+/// Authoritative storage ledger, backing descriptors, interned names, ledger-derived quota
+/// tallies, GPU total capacities, and monotonic change version.
+///
+/// All mutations to the ledger, backing table, or GPU totals flow through methods on [`Store`]
+/// so the derived [`quota::Tally`], host-storage index, weights cache, and change version can
+/// never drift from the authoritative ledger.
 pub(super) struct Store {
     /// The descriptor of every storage the server holds, with its record: the ledger's storages
     /// by the ledger's numbers, and the parts of host regions from [`PARTS`] on.
-    pub(super) storages: HashMap<StorageId, Backing>,
+    storages: HashMap<StorageId, Backing>,
     /// Subset of [`Self::storages`] located on the host (`Location::Host`), indexed for O(host)
     /// [`Server::host_storage`] accounting without scanning tens of thousands of GPU storages.
-    pub(super) host_storages: BTreeSet<StorageId>,
+    host_storages: BTreeSet<StorageId>,
     /// The number the next part of a host region takes.
-    pub(super) next_part: StorageId,
+    next_part: StorageId,
     /// The only record of the storage the server retains, its claims, epochs, writers, quotas,
     /// weight moves and session authority ([`DeviceStorage`]).
-    pub(super) ledger: DeviceStorage,
+    ledger: DeviceStorage,
     /// Monotonic counter incremented on every ledger, storage-table, or GPU-total mutation so a
     /// switchover's pre-copied ledger snapshot stays valid across the boundary without re-encoding.
-    pub(super) ledger_version: u64,
+    ledger_version: u64,
     /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
     pub(super) names: Names,
-    /// The storage part of every quota, kept as the ledger's storages change ([`quota::Tally`]).
-    pub(super) tally: quota::Tally,
+    /// The storage part of every quota, kept atomically synchronized with [`Self::ledger`] and
+    /// [`Self::storages`] ([`quota::Tally`]).
+    tally: quota::Tally,
     /// Each GPU's total storage, as the last process that reserved on it stated it.
-    pub(super) totals: BTreeMap<[u8; 16], u64>,
+    totals: BTreeMap<[u8; 16], u64>,
     /// Cached [`::storage::protocol::RetainedWeights`] per deployment keyed by
     /// [`Self::ledger_version`], cleared on every ledger or storage-table mutation so concurrent
     /// `Describe` / peer `Request::Weights` calls reuse one scan instead of rebuilding on every
     /// connection.
-    pub(super) weights_cache: HashMap<String, (u64, ::storage::protocol::RetainedWeights)>,
+    weights_cache: HashMap<String, (u64, ::storage::protocol::RetainedWeights)>,
 }
 
 impl Store {
-    /// Initializes an empty store with quota slots `0..GPUS`.
+    /// Initializes an empty store with quota slots `0..GPUS` and change tracking enabled from
+    /// birth so every subsequent ledger mutation updates the derived quota tally automatically.
     pub(super) fn new() -> Self {
+        let mut ledger = DeviceStorage::new((0..GPUS).collect());
+        ledger.track_changes();
         Self {
             storages: HashMap::new(),
             host_storages: BTreeSet::new(),
             next_part: PARTS,
-            // The location numbers below `GPUS` are the GPUs the quotas hold on, each given to
-            // a GPU's UUID as the server first sees it.
-            ledger: DeviceStorage::new((0..GPUS).collect()),
+            ledger,
             ledger_version: 0,
             names: Names::default(),
             tally: quota::Tally::default(),
@@ -107,21 +131,43 @@ impl Store {
         }
     }
 
-    /// Reconstructs store state restored across a live server switchover.
-    pub(super) fn from_parts(
-        storages: HashMap<StorageId, Backing>,
-        next_part: StorageId,
-        ledger: DeviceStorage,
+    /// Validates a switchover [`hlse_core::device_storage::Image`] and derives its [`quota::Tally`]
+    /// and host-storage index directly from the authoritative ledger inside [`Store`].
+    pub(super) fn prepare_restore(
+        image: hlse_core::device_storage::Image,
         names: Names,
-        tally: quota::Tally,
+        storages: HashMap<StorageId, Backing>,
         totals: BTreeMap<[u8; 16], u64>,
-    ) -> Self {
+    ) -> Option<PreparedStore> {
+        let mut ledger = DeviceStorage::restore(image)?;
+        let tally = quota::Tally::from_ledger(&ledger, &names, &storages);
+        ledger.track_changes();
         let host_storages = storages
             .iter()
             .filter_map(|(&id, backing)| {
                 matches!(backing.record.location, Location::Host { .. }).then_some(id)
             })
             .collect();
+        Some(PreparedStore {
+            ledger,
+            names,
+            storages,
+            host_storages,
+            totals,
+            tally,
+        })
+    }
+
+    /// Reconstructs live store state from a [`PreparedStore`] validated during pre-copy.
+    pub(super) fn from_prepared(prepared: PreparedStore, next_part: StorageId) -> Self {
+        let PreparedStore {
+            ledger,
+            names,
+            storages,
+            host_storages,
+            totals,
+            tally,
+        } = prepared;
         Self {
             storages,
             host_storages,
@@ -135,33 +181,119 @@ impl Store {
         }
     }
 
+    /// Read-only view of the authoritative storage ledger.
+    pub(super) fn ledger(&self) -> &DeviceStorage {
+        &self.ledger
+    }
+
+    /// Read-only view of all storage backings (ledger storages and host-region parts).
+    pub(super) fn storages(&self) -> &HashMap<StorageId, Backing> {
+        &self.storages
+    }
+
+    /// Read-only lookup of one storage backing.
+    pub(super) fn storage(&self, id: &StorageId) -> Option<&Backing> {
+        self.storages.get(id)
+    }
+
+    /// Read-only view of host-located storage ids.
+    pub(super) fn host_storages(&self) -> &BTreeSet<StorageId> {
+        &self.host_storages
+    }
+
+    /// Read-only view of the latest reported total capacity per GPU.
+    pub(super) fn totals(&self) -> &BTreeMap<[u8; 16], u64> {
+        &self.totals
+    }
+
+    /// Next host-region part storage id (`>= PARTS`).
+    pub(super) fn next_part(&self) -> StorageId {
+        self.next_part
+    }
+
+    /// Current monotonic change version covering ledger, storage-table, and GPU-total mutations.
+    pub(super) fn ledger_version(&self) -> u64 {
+        self.ledger_version
+    }
+
+    /// Read-only view of the ledger-derived quota and segment tally.
+    pub(super) fn tally(&self) -> &quota::Tally {
+        &self.tally
+    }
+
+    /// Shared handle to the ledger-derived KV cache segment holder index.
+    pub(super) fn segment_index(&self) -> Arc<std::sync::Mutex<super::holders::SegmentIndex>> {
+        self.tally.segment_index()
+    }
+
+    /// Returns cached retained weights for `deployment` if they match the current ledger version.
+    pub(super) fn cached_weights(
+        &self,
+        deployment: &str,
+    ) -> Option<&::storage::protocol::RetainedWeights> {
+        let (version, cached) = self.weights_cache.get(deployment)?;
+        (*version == self.ledger_version).then_some(cached)
+    }
+
+    /// Caches `weights` for `deployment` against the current ledger version.
+    pub(super) fn cache_weights(
+        &mut self,
+        deployment: &str,
+        weights: ::storage::protocol::RetainedWeights,
+    ) {
+        self.weights_cache
+            .insert(deployment.to_owned(), (self.ledger_version, weights));
+    }
+
+    /// Atomically applies `input` to the authoritative ledger, increments the change version,
+    /// clears derived weight caches, synchronizes the derived quota tally, and drains all outputs.
+    pub(super) fn apply(&mut self, input: Input) -> Vec<Output> {
+        self.note_change();
+        self.ledger.take(input);
+        self.tally
+            .sync_changes(&mut self.ledger, &self.names, &self.storages);
+        machine::drain(&mut self.ledger)
+    }
+
     /// Marks the ledger, storage table, or GPU totals changed since the last switchover snapshot.
-    pub(super) fn note_change(&mut self) {
+    fn note_change(&mut self) {
         self.ledger_version = self.ledger_version.wrapping_add(1);
         self.weights_cache.clear();
     }
 
-    /// Inserts `backing` under `storage`, keeping [`Self::host_storages`] synchronized.
+    /// Inserts `backing` under `storage`, keeping [`Self::host_storages`], [`Self::ledger_version`],
+    /// and the derived [`Self::tally`] synchronized atomically.
     pub(super) fn insert_backing(&mut self, storage: StorageId, backing: Backing) {
+        self.note_change();
         if matches!(backing.record.location, Location::Host { .. }) {
             self.host_storages.insert(storage);
         } else {
             self.host_storages.remove(&storage);
         }
         self.storages.insert(storage, backing);
+        if storage < PARTS {
+            self.tally
+                .recount(&self.ledger, &self.names, &self.storages, storage);
+        }
     }
 
-    /// Removes `storage` from [`Self::storages`] and [`Self::host_storages`].
+    /// Removes `storage` from [`Self::storages`] and [`Self::host_storages`], keeping
+    /// [`Self::ledger_version`] and [`Self::tally`] synchronized.
     pub(super) fn remove_backing(&mut self, storage: &StorageId) -> Option<Backing> {
+        let removed = self.storages.remove(storage)?;
         self.host_storages.remove(storage);
-        self.storages.remove(storage)
+        self.note_change();
+        if *storage < PARTS {
+            self.tally
+                .recount(&self.ledger, &self.names, &self.storages, *storage);
+        }
+        Some(removed)
     }
 
     /// Inserts a host-region part outside the ledger's storage namespace ([`PARTS`] and up).
     pub(super) fn alloc_part(&mut self, backing: Backing) -> StorageId {
         let storage = self.next_part;
         self.next_part += 1;
-        self.note_change();
         self.insert_backing(storage, backing);
         storage
     }
@@ -170,6 +302,20 @@ impl Store {
     pub(super) fn record_total(&mut self, gpu: [u8; 16], total: u64) {
         self.totals.insert(gpu, total);
         self.note_change();
+    }
+
+    /// Clears every exported fabric handle after a Transfer Server disconnects or restarts and
+    /// bumps the ledger version so any pre-copied snapshot refreshes.
+    pub(super) fn clear_fabric_handles(&mut self) {
+        let mut changed = false;
+        for backing in self.storages.values_mut() {
+            if backing.record.fabric.take().is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.note_change();
+        }
     }
 
     /// Resolves outbound storage attachments into borrowed descriptors in order.
@@ -183,6 +329,45 @@ impl Store {
                     .map(|entry| entry.descriptor.as_fd()),
             })
             .collect()
+    }
+
+    /// Exhaustive field classification for switchover pre-copy and boundary validation: returns the
+    /// ledger image, interned names, storage records, GPU totals, and next host-part id, proving
+    /// every field of [`Store`] is either carried or deterministically derived on restore.
+    #[expect(
+        clippy::type_complexity,
+        reason = "switchover ledger pre-copy unpacks Store's five carried components directly"
+    )]
+    pub(super) fn checkpoint_snapshot(
+        &self,
+    ) -> (
+        hlse_core::device_storage::Image,
+        Names,
+        Vec<(StorageId, StorageRecord)>,
+        Vec<([u8; 16], u64)>,
+        StorageId,
+    ) {
+        let Self {
+            storages,
+            host_storages: _,
+            next_part,
+            ledger,
+            ledger_version: _,
+            names,
+            tally: _,
+            totals,
+            weights_cache: _,
+        } = self;
+        (
+            ledger.image(),
+            names.clone(),
+            storages
+                .iter()
+                .map(|(id, backing)| (*id, backing.record))
+                .collect(),
+            totals.iter().map(|(gpu, bytes)| (*gpu, *bytes)).collect(),
+            *next_part,
+        )
     }
 }
 
@@ -616,15 +801,11 @@ impl Server {
     /// what is left for the request that fed it: its response, or the allocations and copies it
     /// performs itself ([`Answer`]).
     pub(super) fn take(&mut self, input: Input) -> Answer {
-        self.store.note_change();
         self.trace_input(&input);
-        self.store.ledger.take(input);
-        // The quotas' storages are recounted before any output is carried out: carrying one out
-        // may feed the ledger an input of its own, and answer from the quotas.
-        self.count_changes();
-        // Every output of this input is drained before any is carried out: carrying one out
-        // may feed the ledger an input of its own, whose outputs follow these.
-        let outputs = machine::drain(&mut self.store.ledger);
+        // Atomically advance the ledger, synchronize the derived quota tally, and drain every
+        // output before carrying any out (carrying one out may feed the ledger an input of its
+        // own, whose outputs follow these).
+        let outputs = self.store.apply(input);
         let mut answer = Answer::Taken;
         let mut moves = Vec::new();
         for output in outputs {
@@ -652,12 +833,11 @@ impl Server {
         }
     }
 
-    /// Keeps `backing` for the ledger's storage `storage` and counts the storage again: its
-    /// record states the KV cache segment it is for, which its quota entry names.
+    /// Keeps `backing` for the ledger's storage `storage`: [`Store::insert_backing`] atomically
+    /// updates the backing table, bumps `ledger_version`, and recounts the storage's quota entry
+    /// (including its KV cache segment tag).
     pub(super) fn back(&mut self, storage: StorageId, backing: Backing) {
-        self.store.note_change();
         self.store.insert_backing(storage, backing);
-        self.count(storage);
     }
 
     /// Takes an input that reports how an output ended, whose own answer is the ledger's alone:
@@ -715,10 +895,10 @@ impl Server {
     pub(super) fn segment_holders(&mut self, deployment: &str) -> SegmentHolders {
         let mut live = self.sessions.session_epochs(deployment);
         let deployment_id = self.store.names.deployment_id(deployment);
-        if let Some(state) = self.store.ledger.deployment(deployment_id) {
+        if let Some(state) = self.store.ledger().deployment(deployment_id) {
             live.extend(state.epochs.iter().copied());
         }
-        SegmentHolders::new(live, deployment_id, Arc::clone(&self.store.tally.segments))
+        SegmentHolders::new(live, deployment_id, self.store.segment_index())
     }
 
     /// Starts the fence of process `kill` names: it is killed with its process group, and its
@@ -740,7 +920,7 @@ impl Server {
     /// writes, holds in standby or wrote, and of the allocations it was granted and not put.
     fn gpus_held_by(&self, proc_id: ProcId) -> Vec<[u8; 16]> {
         let mut gpus = BTreeSet::new();
-        for ((_, location), tensor) in self.store.ledger.list_tensors() {
+        for ((_, location), tensor) in self.store.ledger().list_tensors() {
             let holds = tensor.writer == Some(proc_id)
                 || tensor.standby.contains(&proc_id)
                 || tensor.wrote.contains(&proc_id);
@@ -748,7 +928,7 @@ impl Server {
                 gpus.insert(gpu);
             }
         }
-        for (_, storage) in self.store.ledger.list_storages() {
+        for (_, storage) in self.store.ledger().list_storages() {
             let held = matches!(
                 storage.state,
                 StorageState::Allocating(StorageHolder::Proc(holder))
@@ -847,7 +1027,7 @@ impl Server {
     /// no connection and no ledger record names.
     pub(super) fn prune(&mut self) {
         self.report(Input::Prune);
-        self.connections.prune_peers(&self.store.ledger);
+        self.connections.prune_peers(self.store.ledger());
     }
 
     /// Sets the whole-device room of `gpu` to `bytes` (`Input::Calibrate`): accepted once per GPU
@@ -878,7 +1058,7 @@ impl Server {
     /// calibrated room, if the server has seen `gpu`.
     pub fn device_usage(&self, gpu: [u8; 16]) -> Option<hlse_core::device_storage::Device> {
         let location = self.store.names.find_gpu(&gpu)?;
-        Some(self.store.ledger.device(location))
+        Some(self.store.ledger().device(location))
     }
 
     /// Whether `token` is the claim token of `deployment`'s current claim: a worker's request
@@ -887,7 +1067,7 @@ impl Server {
         self.store
             .names
             .find_deployment(deployment)
-            .and_then(|id| self.store.ledger.deployment(id))
+            .and_then(|id| self.store.ledger().deployment(id))
             .is_some_and(|entry| entry.claim > 0 && entry.secret == token(claim))
     }
 
@@ -897,7 +1077,7 @@ impl Server {
     /// not know has no private epoch.
     pub(super) fn private_epoch(&self, deployment: DeploymentId, epoch: u64) -> bool {
         self.store
-            .ledger
+            .ledger()
             .deployment(deployment)
             .is_some_and(|entry| {
                 (entry.epochs.contains(&epoch) && !entry.published.contains(&epoch))
@@ -910,14 +1090,14 @@ impl Server {
         self.store
             .names
             .find_deployment(deployment)
-            .and_then(|id| self.store.ledger.deployment(id))
+            .and_then(|id| self.store.ledger().deployment(id))
             .is_some_and(|entry| entry.claim > 0 && entry.head == Some(head))
     }
 
     /// The deployment of the worker `id`, as the ledger knows it.
     pub(super) fn deployment_of_proc(&self, id: crate::ClientId) -> String {
         self.store
-            .ledger
+            .ledger()
             .proc(id)
             .map(|process| {
                 self.store
@@ -939,7 +1119,7 @@ impl Server {
         self.store
             .names
             .find_deployment(deployment)
-            .and_then(|id| self.store.ledger.deployment(id))
+            .and_then(|id| self.store.ledger().deployment(id))
             .is_some_and(|entry| {
                 entry.claim > 0 && entry.secret == token(claim) && entry.epochs.contains(&epoch)
             })
@@ -957,7 +1137,7 @@ impl Server {
             return Vec::new();
         };
         self.store
-            .ledger
+            .ledger()
             .copies(*key)
             .into_iter()
             .filter_map(|location| {
@@ -965,7 +1145,7 @@ impl Server {
                 if !at.is_empty() && !at.contains(&named) {
                     return None;
                 }
-                let tensor = self.store.ledger.tensor(*key, location)?;
+                let tensor = self.store.ledger().tensor(*key, location)?;
                 tensor
                     .retainers
                     .iter()
@@ -986,11 +1166,11 @@ impl Server {
     /// read-only.
     pub(super) fn holds_exclusive(&self, storage: StorageId) -> bool {
         self.store
-            .ledger
+            .ledger()
             .storage_tensors(storage)
             .any(|(key, location)| {
                 self.store
-                    .ledger
+                    .ledger()
                     .tensor(*key, *location)
                     .is_some_and(|tensor| tensor.access == TensorAccess::Private)
             })

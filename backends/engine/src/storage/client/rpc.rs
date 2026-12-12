@@ -322,6 +322,7 @@ impl StorageClient {
                 spans,
                 priority,
                 update,
+                token: None,
             })
             .map_err(|error| storage_error(what, error))?
             .0

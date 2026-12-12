@@ -906,25 +906,20 @@ proof fn lemma_remove_range_bytes(
     };
 }
 
-/// Removes `[offset, offset + bytes)` from `ranges` if a single range contains it whole.
-pub(crate) fn remove_range(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) -> (ok: bool)
+/// Return the free range covering the entire byte interval, using the same condition as withdrawal.
+pub(crate) fn covering_range(ranges: &Vec<(u64, u64)>, offset: u64, bytes: u64) -> (result: Option<usize>)
     requires
-        ranges_wf(old(ranges)@),
+        ranges_wf(ranges@),
         offset as int + bytes as int <= u64::MAX as int,
     ensures
-        ranges_wf(final(ranges)@),
-        ok <==> (bytes == 0 || exists|i: int| 0 <= i < old(ranges)@.len()
-            && (#[trigger] old(ranges)@[i]).0 <= offset
-            && old(ranges)@[i].0 as int + old(ranges)@[i].1 as int >= offset as int + bytes as int),
-        !ok ==> final(ranges)@ =~= old(ranges)@,
-        ok ==> ranges_byte_set(final(ranges)@) =~= ranges_byte_set(old(ranges)@).difference(byte_interval(offset as int, bytes as int)),
+        match result {
+            Some(idx) => idx < ranges@.len()
+                && ranges@[idx as int].0 <= offset
+                && ranges@[idx as int].0 as int + ranges@[idx as int].1 as int >= offset as int + bytes as int,
+            None => forall|k: int| 0 <= k < ranges@.len() ==>
+                !(ranges@[k].0 <= offset && ranges@[k].0 as int + ranges@[k].1 as int >= offset as int + bytes as int),
+        },
 {
-    if bytes == 0 {
-        proof {
-            assert(byte_interval(offset as int, 0) =~= ISet::empty());
-        }
-        return true;
-    }
     let end = offset + bytes;
     let mut found: Option<usize> = None;
     let mut i: usize = 0;
@@ -953,6 +948,30 @@ pub(crate) fn remove_range(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64
         }
         i = i + 1;
     }
+    found
+}
+
+/// Removes `[offset, offset + bytes)` from `ranges` if a single range contains it whole.
+pub(crate) fn remove_range(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) -> (ok: bool)
+    requires
+        ranges_wf(old(ranges)@),
+        offset as int + bytes as int <= u64::MAX as int,
+    ensures
+        ranges_wf(final(ranges)@),
+        ok <==> (bytes == 0 || exists|i: int| 0 <= i < old(ranges)@.len()
+            && (#[trigger] old(ranges)@[i]).0 <= offset
+            && old(ranges)@[i].0 as int + old(ranges)@[i].1 as int >= offset as int + bytes as int),
+        !ok ==> final(ranges)@ =~= old(ranges)@,
+        ok ==> ranges_byte_set(final(ranges)@) =~= ranges_byte_set(old(ranges)@).difference(byte_interval(offset as int, bytes as int)),
+{
+    if bytes == 0 {
+        proof {
+            assert(byte_interval(offset as int, 0) =~= ISet::empty());
+        }
+        return true;
+    }
+    let end = offset + bytes;
+    let found = covering_range(ranges, offset, bytes);
     let idx = match found {
         Some(idx) => idx,
         None => return false,

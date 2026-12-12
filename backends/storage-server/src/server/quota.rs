@@ -40,13 +40,13 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::{ErrorKind, Quota, Reservation, Scope, Segment, StorageTag};
 use hlse_core::device_storage::{
-    DeploymentId, ItemId, LocationId, ProcId, Refusal, ScopeId, StorageHolder, StorageId,
-    StorageState, TensorAccess, WindowOwner,
+    DeploymentId, DeviceStorage, ItemId, LocationId, OverrunEntry, ProcId, Refusal, ScopeId,
+    StorageHolder, StorageId, StorageState, TensorAccess, WindowOwner,
 };
 
 use super::Server;
 use super::holders::SegmentIndex;
-use super::ledger::refused;
+use super::ledger::{Backing, Names, Store, refused};
 use crate::ClientId;
 
 /// One entry of a quota's storages: its tag, the scope that alone holds it (`None` when several
@@ -74,7 +74,7 @@ pub(super) struct Tally {
     held: BTreeMap<ProcId, BTreeSet<StorageId>>,
     /// Who holds each segment's storage, from the storages counted here whose backing names a
     /// segment: shared with the buffer pools' thread, which reads it while the main loop waits.
-    pub(super) segments: Arc<Mutex<SegmentIndex>>,
+    segments: Arc<Mutex<SegmentIndex>>,
     /// Reference count of ledger storages retained or held by `(deployment, scope, epoch)` at each
     /// location: O(1) derived index rebuilt by [`Self::from_ledger`], used to match an engine
     /// head's worker scopes to the GPUs they actually occupy without scanning all storages/tensors.
@@ -260,11 +260,66 @@ impl Tally {
         })
     }
 
+    /// Shared handle to the ledger-derived segment holder index.
+    pub(super) fn segment_index(&self) -> Arc<Mutex<SegmentIndex>> {
+        Arc::clone(&self.segments)
+    }
+
+    /// Counts storage `id` where it stands now ([`place_in`]), or no more once the ledger released
+    /// it, skipping redundant remove/re-add churn when the storage's [`Place`] did not change.
+    pub(super) fn recount(
+        &mut self,
+        ledger: &DeviceStorage,
+        names: &Names,
+        storages: &HashMap<StorageId, Backing>,
+        id: StorageId,
+    ) {
+        if let Some(prev) = self.counted.get(&id)
+            && place_unchanged(ledger, storages, id, prev)
+        {
+            return;
+        }
+        let next = place_in(ledger, names, storages, id);
+        if self.counted.get(&id) == next.as_ref() {
+            return;
+        }
+        self.remove(id);
+        if let Some(place) = next {
+            self.add(id, place);
+        }
+    }
+
+    /// Synchronizes all storages touched since the last ledger transition plus any allocations
+    /// held by processes the ledger has since forgotten.
+    pub(super) fn sync_changes(
+        &mut self,
+        ledger: &mut DeviceStorage,
+        names: &Names,
+        storages: &HashMap<StorageId, Backing>,
+    ) {
+        let mut changed = ledger.take_changed();
+        for (proc_id, held_storages) in &self.held {
+            if ledger.proc(*proc_id).is_none() {
+                changed.extend(held_storages.iter().copied());
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if changed.len() > 1 {
+            changed.sort_unstable();
+            changed.dedup();
+        }
+        for id in changed {
+            self.recount(ledger, names, storages, id);
+        }
+    }
+
     /// Counts every storage of `ledger` afresh against `names` and `storages`.
     pub(super) fn from_ledger(
-        ledger: &hlse_core::device_storage::DeviceStorage,
-        names: &super::ledger::Names,
-        storages: &HashMap<StorageId, super::ledger::Backing>,
+        ledger: &DeviceStorage,
+        names: &Names,
+        storages: &HashMap<StorageId, Backing>,
     ) -> Self {
         let mut tally = Self::default();
         for (id, _) in ledger.list_storages() {
@@ -439,103 +494,29 @@ fn place_unchanged(
     })
 }
 
-impl Server {
-    /// Where storage `id` of the ledger is counted ([`place_in`]).
-    fn place(&self, id: StorageId) -> Option<Place> {
-        place_in(
-            &self.store.ledger,
-            &self.store.names,
-            &self.store.storages,
-            id,
-        )
-    }
-
-    /// Counts storage `id` where it stands now ([`Self::place`]), or no more once the ledger
-    /// released it, skipping redundant remove/re-add churn when the storage's [`Place`] did not
-    /// change.
-    pub(super) fn count(&mut self, id: StorageId) {
-        if let Some(prev) = self.store.tally.counted.get(&id)
-            && place_unchanged(&self.store.ledger, &self.store.storages, id, prev)
-        {
-            return;
-        }
-        let next = self.place(id);
-        if self.store.tally.counted.get(&id) == next.as_ref() {
-            return;
-        }
-        self.store.tally.remove(id);
-        if let Some(place) = next {
-            self.store.tally.add(id, place);
-        }
-    }
-
-    /// Recounts what the ledger's last inputs changed: each storage it noted
-    /// ([`DeviceStorage::take_changed`]), once however many of its tensors changed, and the
-    /// allocations of each process it forgot, which no longer count under that process's scope
-    /// and epoch.
-    ///
-    /// [`DeviceStorage::take_changed`]: hlse_core::device_storage::DeviceStorage::take_changed
-    pub(super) fn count_changes(&mut self) {
-        let mut changed = self.store.ledger.take_changed();
-        for (proc_id, storages) in &self.store.tally.held {
-            if self.store.ledger.proc(*proc_id).is_none() {
-                changed.extend(storages.iter().copied());
-            }
-        }
-        if changed.is_empty() {
-            return;
-        }
-        if changed.len() > 1 {
-            changed.sort_unstable();
-            changed.dedup();
-        }
-        for id in changed {
-            self.count(id);
-        }
-    }
-
-    /// Counts every storage of the ledger afresh and has the ledger note its changes from now
-    /// on: at the server's start, and once an exec restored the ledger from its image.
-    pub(super) fn count_all(&mut self) {
-        self.store.tally =
-            Tally::from_ledger(&self.store.ledger, &self.store.names, &self.store.storages);
-        self.store.ledger.track_changes();
-    }
-
-    /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
-    /// `None`), as the ledger counts them: each storage once, at the size its creator observed,
-    /// under its deployment, each process's reservation (the largest of its scope, epoch and
-    /// item, and of what a lost process of theirs left), and the Transfer Server's against every
-    /// quota of its GPU. A GPU only the Transfer Server uses has a quota of no deployment.
-    pub(super) fn quotas_of(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
-        self.quotas_for(None, gpus, deployment)
-    }
-
-    /// [`Self::quotas_of`] as the client `id` reads them.
-    pub(super) fn quotas_for(
+impl Store {
+    /// Derives the complete quota summary for `gpus` (all GPUs when empty) and `deployment` (all
+    /// deployments when `None`) directly from the authoritative ledger, its synchronized storage
+    /// tally, and the active driver-measured `overruns`.
+    pub(super) fn quotas(
         &self,
-        _id: Option<ClientId>,
         gpus: &[[u8; 16]],
         deployment: Option<&str>,
+        overruns: &[OverrunEntry],
+        host_link: impl Fn([u8; 16]) -> Option<u64>,
     ) -> Vec<Quota> {
-        self.quotas(gpus, deployment)
-    }
-
-    /// The quotas [`Self::quotas_of`] states.
-    fn quotas(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
         let selected_gpu = |location: LocationId| -> Option<[u8; 16]> {
-            let gpu = self.store.names.gpu(location)?;
+            let gpu = self.names.gpu(location)?;
             (gpus.is_empty() || gpus.contains(&gpu)).then_some(gpu)
         };
-        let selected_deployment = |id: DeploymentId| {
-            deployment.is_none_or(|name| name == self.store.names.deployment(id))
-        };
+        let selected_deployment =
+            |id: DeploymentId| deployment.is_none_or(|name| name == self.names.deployment(id));
         let mut usage: BTreeMap<(Option<DeploymentId>, LocationId), BTreeMap<Entry, u64>> =
             BTreeMap::new();
 
-        // Each storage once, under its owner, as the tally keeps them.
-        let owner = deployment.map(|name| self.store.names.find_deployment(name));
-        for (&(of, location), entries) in &self.store.tally.quotas {
+        // Each storage once, under its owner, as the ledger-owned tally keeps them.
+        let owner = deployment.map(|name| self.names.find_deployment(name));
+        for (&(of, location), entries) in &self.tally().quotas {
             if owner.is_some_and(|owner| owner != Some(of)) || selected_gpu(location).is_none() {
                 continue;
             }
@@ -556,7 +537,7 @@ impl Server {
             let counted = workers.entry(key).or_default();
             *counted = (*counted).max(bytes);
         };
-        for (_, process) in self.store.ledger.list_procs() {
+        for (_, process) in self.ledger().list_procs() {
             let identity = process.identity;
             for ((location, item), bytes) in &process.reservations {
                 largest(
@@ -571,7 +552,7 @@ impl Server {
                 );
             }
         }
-        for ((of, scope, epoch), items) in self.store.ledger.list_lost() {
+        for ((of, scope, epoch), items) in self.ledger().list_lost() {
             for ((location, item), bytes) in items {
                 largest((*of, *location, *scope, *epoch, *item), *bytes);
             }
@@ -580,10 +561,9 @@ impl Server {
             if !selected_deployment(of) || selected_gpu(location).is_none() {
                 continue;
             }
-            let (Some(tag), Some(scope)) = (
-                StorageTag::from_slot_id(item),
-                self.store.names.scope(scope),
-            ) else {
+            let (Some(tag), Some(scope)) =
+                (StorageTag::from_slot_id(item), self.names.scope(scope))
+            else {
                 continue;
             };
             *usage
@@ -595,7 +575,7 @@ impl Server {
 
         // A deployment that stated a limit for a GPU has a quota there even before it holds
         // anything.
-        for ((of, location, _), _) in self.store.ledger.list_limits() {
+        for ((of, location, _), _) in self.ledger().list_limits() {
             if selected_deployment(*of) && selected_gpu(*location).is_some() {
                 usage.entry((Some(*of), *location)).or_default();
             }
@@ -604,7 +584,7 @@ impl Server {
         // The Transfer Server's items count against every quota of their GPU; a GPU no
         // deployment uses has a quota of its own for them, which only a listing of every
         // deployment states.
-        let transfer = self.store.ledger.transfer_reservations();
+        let transfer = self.ledger().transfer_reservations();
         let transfer_gpus: BTreeSet<LocationId> = transfer
             .iter()
             .map(|((location, _), _)| *location)
@@ -633,7 +613,7 @@ impl Server {
 
         // Add exact physical driver-measured overrun bytes (when a driver op succeeded past soft
         // quota limit or startup room and awaits reclaim) so the reported ledger matches NVML.
-        for ov in self.reclaim.overruns() {
+        for ov in overruns {
             if ov.bytes == 0 || selected_gpu(ov.gpu).is_none() {
                 continue;
             }
@@ -642,14 +622,14 @@ impl Server {
             };
             match ov.owner {
                 WindowOwner::Proc(proc_id) => {
-                    let Some(process) = self.store.ledger.proc(proc_id) else {
+                    let Some(process) = self.ledger().proc(proc_id) else {
                         continue;
                     };
                     let identity = process.identity;
                     if !selected_deployment(identity.deployment) {
                         continue;
                     }
-                    let Some(scope) = self.store.names.scope(identity.scope) else {
+                    let Some(scope) = self.names.scope(identity.scope) else {
                         continue;
                     };
                     *usage
@@ -681,12 +661,12 @@ impl Server {
         usage
             .into_iter()
             .filter_map(|((holder, location), entries)| {
-                let gpu = self.store.names.gpu(location)?;
+                let gpu = self.names.gpu(location)?;
                 Some(Quota {
                     gpu,
-                    deployment: holder.map(|id| self.store.names.deployment(id).to_owned()),
-                    total: self.store.totals.get(&gpu).copied().unwrap_or(0),
-                    limit: holder.and_then(|id| self.store.ledger.quota(id, location).limit),
+                    deployment: holder.map(|id| self.names.deployment(id).to_owned()),
+                    total: self.totals().get(&gpu).copied().unwrap_or(0),
+                    limit: holder.and_then(|id| self.ledger().quota(id, location).limit),
                     reservations: entries
                         .into_iter()
                         .map(|((tag, scope, epochs, segment), bytes)| Reservation {
@@ -697,10 +677,31 @@ impl Server {
                             bytes,
                         })
                         .collect(),
-                    host_link_bytes_per_second: self.host_link(gpu),
+                    host_link_bytes_per_second: host_link(gpu),
                 })
             })
             .collect()
+    }
+}
+
+impl Server {
+    /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
+    /// `None`), derived directly by [`Store::quotas`].
+    pub(super) fn quotas_of(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
+        self.quotas_for(None, gpus, deployment)
+    }
+
+    /// [`Self::quotas_of`] as the client `id` reads them.
+    pub(super) fn quotas_for(
+        &self,
+        _id: Option<ClientId>,
+        gpus: &[[u8; 16]],
+        deployment: Option<&str>,
+    ) -> Vec<Quota> {
+        self.store
+            .quotas(gpus, deployment, self.reclaim.overruns(), |gpu| {
+                self.host_link(gpu)
+            })
     }
 
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
@@ -747,7 +748,7 @@ impl Server {
         let Some(gpu) = self.store.names.gpu(location) else {
             return refused(Refusal::DeviceExceeded, what);
         };
-        let device = self.store.ledger.device(location);
+        let device = self.store.ledger().device(location);
         let room = device
             .room
             .map_or_else(String::new, |room| format!(" of {room} bytes"));
