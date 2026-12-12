@@ -496,18 +496,18 @@ int attend(Call* call, cudaStream_t stream) {
     }
     case HLSE_SPARSE_SELECT_RADIX: {
         const int parts = int(call->radix_parts);
-        if (call->select_scratch == nullptr || parts <= 0)
-            return refuse(call, "sparse_layer: radix selection requires select_scratch and radix_parts > 0");
+        if (parts <= 0)
+            return refuse(call, "sparse_layer: radix selection requires radix_parts > 0");
         if (sharded) {
             CHECKED(radix::launch_select_range<true>(stream, scores, position, live, tokens, chosen,
-                as<uint32_t>(call->select_scratch), columns, row_start, chunk, parts));
+                columns, row_start, chunk, parts));
             CHECKED(launch(allgather_chosen_lamport_kernel, dim3(chunk), dim3(256), 0, stream, true,
                 true, position, live, tokens, chosen, as<uint8_t>(call->multicast),
                 as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
                 rows, chunk));
         } else {
             CHECKED(radix::launch_select_range<false>(stream, scores, position, live, tokens, chosen,
-                as<uint32_t>(call->select_scratch), columns, 0, rows, parts));
+                columns, 0, rows, parts));
         }
         break;
     }
