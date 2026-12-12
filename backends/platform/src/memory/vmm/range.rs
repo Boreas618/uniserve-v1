@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
 use super::handle::{OwnedAllocationHandle, Protection};
+use crate::Background;
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
@@ -70,11 +71,12 @@ impl VirtualRange {
     /// Creates a physical allocation owned by this range and returns its handle.
     pub(crate) fn create(
         &mut self,
+        background: &Background,
         bytes: usize,
         properties: &sys::CUmemAllocationProp,
     ) -> Result<u64> {
         let driver = driver()?;
-        let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
         let mut handle = 0;
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one handle
@@ -127,8 +129,13 @@ impl VirtualRange {
     /// Reserves `bytes` of addresses, aligned to `alignment`, without registering the whole
     /// reservation as a single permission-map region (for owners like [`super::DualMapping`] that
     /// register and authorize each segment's region individually).
-    pub(crate) fn reserve_untracked(&mut self, bytes: usize, alignment: usize) -> Result<()> {
-        let address = reserve_addresses(driver()?, bytes, alignment)?;
+    pub(crate) fn reserve_untracked(
+        &mut self,
+        background: &Background,
+        bytes: usize,
+        alignment: usize,
+    ) -> Result<()> {
+        let address = reserve_addresses(background, driver()?, bytes, alignment)?;
         self.address = address;
         self.reserved = bytes;
         Ok(())
@@ -166,19 +173,25 @@ impl VirtualRange {
     ///
     /// The driver's refusal; the permission map's refusal of addresses a held region covers,
     /// the reservation then being freed again by the range's drop.
-    pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
-        self.reserve_access(bytes, alignment, RegionAccess::ReadWrite)
+    pub(crate) fn reserve(
+        &mut self,
+        background: &Background,
+        bytes: usize,
+        alignment: usize,
+    ) -> Result<()> {
+        self.reserve_access(background, bytes, alignment, RegionAccess::ReadWrite)
     }
 
     /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
     /// the device's permission map carrying initial access permission `access`.
     pub(crate) fn reserve_access(
         &mut self,
+        background: &Background,
         bytes: usize,
         alignment: usize,
         access: RegionAccess,
     ) -> Result<()> {
-        self.reserve_untracked(bytes, alignment)?;
+        self.reserve_untracked(background, bytes, alignment)?;
         self.region = Some(Region::map(
             self.context.device(),
             self.address,
@@ -189,11 +202,17 @@ impl VirtualRange {
     }
 
     /// Maps the whole of `handle` (`bytes` long) at `offset` into the range.
-    pub(crate) fn map(&mut self, offset: usize, bytes: usize, handle: u64) -> Result<()> {
+    pub(crate) fn map(
+        &mut self,
+        background: &Background,
+        offset: usize,
+        bytes: usize,
+        handle: u64,
+    ) -> Result<()> {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _op = crate::driver_gate::enter_driver_op("cuMemMap");
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped so far.
                 unsafe { driver.mem_map(address, bytes, 0, handle, 0) },
@@ -229,12 +248,13 @@ impl VirtualRange {
     /// authorizing the rebind through this range's [`Region`] in the permission map first.
     pub(crate) fn rebind_access(
         &self,
+        background: &Background,
         quiet: &Quiet,
         devices: &[DeviceId],
         protection: Protection,
     ) -> Result<()> {
         self.rebind_with(quiet, region_access(protection), || {
-            self.grant(devices, protection)
+            self.grant(background, devices, protection)
         })
     }
 
@@ -250,6 +270,7 @@ impl VirtualRange {
     /// unusable.
     pub(crate) fn remap_from(
         &mut self,
+        background: &Background,
         source: &Self,
         source_base: u64,
         access: &[DeviceId],
@@ -260,7 +281,7 @@ impl VirtualRange {
             Error::invalid("a range that reserves no addresses has nothing to remap")
         })?;
         let replaced = region.rebind(quiet, region_access(protection), || {
-            self.replace(source, source_base, access, protection)
+            self.replace(background, source, source_base, access, protection)
         });
         self.region = Some(region);
         replaced
@@ -269,6 +290,7 @@ impl VirtualRange {
     /// [`Self::remap_from`]'s driver calls, once the permission map granted them.
     fn replace(
         &mut self,
+        background: &Background,
         source: &Self,
         source_base: u64,
         access: &[DeviceId],
@@ -283,7 +305,8 @@ impl VirtualRange {
         for &(address, bytes) in &source.mapped {
             let mut handle = 0;
             {
-                let _op = crate::driver_gate::enter_driver_op("cuMemRetainAllocationHandle");
+                let _op =
+                    crate::driver_gate::enter_driver_op(background, "cuMemRetainAllocationHandle");
                 driver.check(
                     // SAFETY: source owns a live mapping beginning at address.
                     unsafe {
@@ -306,7 +329,7 @@ impl VirtualRange {
         let mut unmap_err = None;
         for &(address, bytes, tag) in &spans {
             let status = {
-                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: this range owns the mapped segment `[address, address + bytes)` and all
                 // users drained it under `quiet`.
                 driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
@@ -327,9 +350,9 @@ impl VirtualRange {
         // Old references can retire asynchronously after the aliases vanished.
         std::mem::swap(&mut self.handles, &mut incoming.handles);
         for (offset, bytes, handle) in segments {
-            self.map(offset, bytes, handle)?;
+            self.map(background, offset, bytes, handle)?;
         }
-        self.grant(access, protection)
+        self.grant(background, access, protection)
     }
 
     /// Grants `protection` over the whole range to each device. A grant
@@ -340,13 +363,19 @@ impl VirtualRange {
     /// releasing `driver_gate` once per whole mapped span so foreground serving collectives
     /// preempt cleanly between distinct mappings without violating CUDA VMM's requirement
     /// (`cuda.h`: `cuMemSetAccess` must cover whole `cuMemCreate`/`cuMemMap` allocations).
-    pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
+    pub(crate) fn grant(
+        &self,
+        background: &Background,
+        devices: &[DeviceId],
+        protection: Protection,
+    ) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
         }
         let descriptors = build_access_descriptors(devices, protection)?;
         let driver = driver()?;
         grant_spans_with(
+            background,
             self.address,
             self.reserved,
             &self.mapped,
@@ -372,7 +401,7 @@ impl VirtualRange {
     /// and its handles) as one teardown that releases them in that order; `None` when it holds
     /// nothing, or when the process discards its releases for exit. The range holds nothing
     /// afterwards.
-    fn take_teardown(&mut self) -> Option<impl FnOnce() -> Result<()> + Send + 'static> {
+    fn take_teardown(&mut self) -> Option<impl FnOnce(&Background) -> Result<()> + Send + 'static> {
         let context = self.context.clone();
         let (address, reserved) = (self.address, self.reserved);
         let mapped = std::mem::take(&mut self.mapped);
@@ -410,7 +439,7 @@ impl VirtualRange {
             }
             return None;
         }
-        Some(move || {
+        Some(move |background: &Background| {
             if reclaim::discarding() {
                 return Ok(());
             }
@@ -426,7 +455,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { driver.mem_unmap(segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
@@ -435,7 +464,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { driver.mem_address_free(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
@@ -444,7 +473,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
+                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                     // SAFETY: each handle is one reference owned by this range.
                     let status = unsafe { driver.mem_release(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
@@ -471,9 +500,9 @@ impl VirtualRange {
     /// # Errors
     ///
     /// The driver's first refusal; every step runs whatever an earlier one reported.
-    pub(crate) fn release(mut self) -> Result<()> {
+    pub(crate) fn release(mut self, background: &Background) -> Result<()> {
         match self.take_teardown() {
-            Some(teardown) => reclaim::relaxed(teardown),
+            Some(teardown) => reclaim::relaxed(|| teardown(background)),
             None => Ok(()),
         }
     }
@@ -506,6 +535,7 @@ fn build_access_descriptors(
 /// releasing `driver_gate` around each individual span so foreground `collective_submit` steps
 /// preempt between distinct mappings without ever splitting a single `cuMemMap` allocation.
 fn grant_spans_with(
+    background: &Background,
     address: u64,
     reserved: usize,
     mapped: &[(u64, usize)],
@@ -515,13 +545,13 @@ fn grant_spans_with(
         if reserved == 0 {
             return Ok(());
         }
-        let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
         return apply(address, reserved);
     }
     let mut spans: Vec<(u64, usize)> = mapped.iter().copied().filter(|&(_, len)| len > 0).collect();
     spans.sort_unstable_by_key(|&(addr, _)| addr);
     for (addr, len) in spans {
-        let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
         apply(addr, len)?;
     }
     Ok(())
@@ -531,6 +561,7 @@ fn grant_spans_with(
 /// every device in `devices`, holding `driver_gate` only for that single `cuMemSetAccess` call.
 /// Runs with the mapping's context current.
 pub(super) fn grant_devices(
+    background: &Background,
     address: u64,
     bytes: usize,
     devices: &[DeviceId],
@@ -541,7 +572,7 @@ pub(super) fn grant_devices(
     }
     let descriptors = build_access_descriptors(devices, protection)?;
     let driver = driver()?;
-    let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+    let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
     driver.check(
         // SAFETY: the caller guarantees `[address, address + bytes)` is a complete `cuMemMap`
         // mapping and `descriptors` stays live for the call.
@@ -554,13 +585,14 @@ pub(super) fn grant_devices(
 /// (`CU_MEM_HANDLE_TYPE_NONE`), consuming no POSIX file descriptor.
 /// Runs with `device`'s primary context current.
 pub(super) fn create_local_allocation(
+    background: &Background,
     device: DeviceId,
     bytes: usize,
 ) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let properties =
         sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-    let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
+    let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
     let mut handle = 0;
     driver.check(
         // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.
@@ -576,168 +608,171 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::thread;
 
     use super::grant_spans_with;
     use crate::Error;
 
     #[test]
     fn grant_spans_preserves_whole_mapped_spans_without_splitting_and_short_circuits_on_error() {
-        let g = 2 * 1024 * 1024;
-        let seg_a = 0x2000_0000_u64;
-        let seg_b = 0x3000_0000_u64;
-        let seg_c = 0x4000_0000_u64;
-        // Pass unsorted multi-granularity `cuMemMap` spans plus a zero-length entry: each span
-        // must be granted intact (never sub-sliced into `g`-byte pieces) in ascending order.
-        let mapped = vec![(seg_c, 4 * g), (seg_a, 0), (seg_b, 3 * g), (seg_a, 2 * g)];
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let g = 2 * 1024 * 1024;
+            let seg_a = 0x2000_0000_u64;
+            let seg_b = 0x3000_0000_u64;
+            let seg_c = 0x4000_0000_u64;
+            // Pass unsorted multi-granularity `cuMemMap` spans plus a zero-length entry: each span
+            // must be granted intact (never sub-sliced into `g`-byte pieces) in ascending order.
+            let mapped = vec![(seg_c, 4 * g), (seg_a, 0), (seg_b, 3 * g), (seg_a, 2 * g)];
 
-        let mut visited = Vec::new();
-        grant_spans_with(0, 0, &mapped, |addr, len| {
-            visited.push((addr, len));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            visited,
-            vec![(seg_a, 2 * g), (seg_b, 3 * g), (seg_c, 4 * g)]
-        );
+            let mut visited = Vec::new();
+            grant_spans_with(background, 0, 0, &mapped, |addr, len| {
+                visited.push((addr, len));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                visited,
+                vec![(seg_a, 2 * g), (seg_b, 3 * g), (seg_c, 4 * g)]
+            );
 
-        // Error on span 2 (`seg_b`) must short-circuit immediately without touching `seg_c`, and
-        // leave `driver_gate` unlocked for subsequent foreground graph launches.
-        let mut attempted = Vec::new();
-        let err = grant_spans_with(0, 0, &mapped, |addr, len| {
-            attempted.push((addr, len));
-            if attempted.len() == 2 {
-                return Err(Error::invalid("injected cuMemSetAccess failure"));
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("injected cuMemSetAccess failure"));
-        assert_eq!(attempted, vec![(seg_a, 2 * g), (seg_b, 3 * g)]);
-        let _launch = crate::driver_gate::enter_graph_launch();
-        drop(_launch);
+            // Error on span 2 (`seg_b`) must short-circuit immediately without touching `seg_c`, and
+            // leave `driver_gate` unlocked for subsequent foreground graph launches.
+            let mut attempted = Vec::new();
+            let err = grant_spans_with(background, 0, 0, &mapped, |addr, len| {
+                attempted.push((addr, len));
+                if attempted.len() == 2 {
+                    return Err(Error::invalid("injected cuMemSetAccess failure"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected cuMemSetAccess failure"));
+            assert_eq!(attempted, vec![(seg_a, 2 * g), (seg_b, 3 * g)]);
+            let _launch = crate::driver_gate::enter_graph_launch();
+            drop(_launch);
 
-        // Empty `mapped` grants the whole `[address, address + reserved)` span when non-empty,
-        // and invokes nothing when `reserved == 0`.
-        let mut fallback = Vec::new();
-        grant_spans_with(seg_a, 4 * g, &[], |addr, len| {
-            fallback.push((addr, len));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(fallback, vec![(seg_a, 4 * g)]);
+            // Empty `mapped` grants the whole `[address, address + reserved)` span when non-empty,
+            // and invokes nothing when `reserved == 0`.
+            let mut fallback = Vec::new();
+            grant_spans_with(background, seg_a, 4 * g, &[], |addr, len| {
+                fallback.push((addr, len));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fallback, vec![(seg_a, 4 * g)]);
 
-        fallback.clear();
-        grant_spans_with(seg_a, 0, &[], |addr, len| {
-            fallback.push((addr, len));
-            Ok(())
+            fallback.clear();
+            grant_spans_with(background, seg_a, 0, &[], |addr, len| {
+                fallback.push((addr, len));
+                Ok(())
+            })
+            .unwrap();
+            assert!(fallback.is_empty());
         })
-        .unwrap();
-        assert!(fallback.is_empty());
     }
 
     #[test]
     fn grant_spans_releases_driver_gate_between_mapped_spans_so_graph_launch_preempts() {
-        let span_bytes = 8 * 1024 * 1024;
-        let base = 0x4000_0000_u64;
+        crate::background::run(crate::Admission::Immediate, |_background| {
+            let span_bytes = 8 * 1024 * 1024;
+            let base = 0x4000_0000_u64;
 
-        // Phase 1: prove `grant_spans_with` holds `driver_gate` with tag `cuMemSetAccess` while
-        // inside a span callback and releases it cleanly on exit.
-        let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
-        let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
-        let holder_check = thread::spawn(move || {
-            grant_spans_with(0, 0, &[(base, span_bytes)], |_, _| {
-                in_span_tx.send(()).unwrap();
-                release_span_rx.recv().unwrap();
-                Ok(())
-            })
-            .unwrap();
-        });
-        in_span_rx.recv().unwrap();
-        assert!(
-            crate::driver_gate::has_active_driver_holder("cuMemSetAccess"),
-            "expected cuMemSetAccess driver_gate holder during span"
-        );
-        release_span_tx.send(()).unwrap();
-        holder_check.join().unwrap();
-
-        // Phase 2: prove mutual exclusion (zero overlap) AND strict mid-operation preemption of
-        // foreground `enter_graph_launch` (Side A) between distinct `cuMemMap` spans of
-        // `grant_spans_with` (Side B) without any sleep/yield/park_timeout.
-        let in_span = Arc::new(AtomicUsize::new(0));
-        let in_launch = Arc::new(AtomicUsize::new(0));
-        let overlap = Arc::new(AtomicBool::new(false));
-        let spans_in_call = Arc::new(AtomicUsize::new(0));
-        let mid_call_preempted = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let span_count = 64usize;
-        let mapped: Vec<(u64, usize)> = (0..span_count)
-            .map(|i| (base + (i * span_bytes) as u64, span_bytes))
-            .collect();
-        let bg_in_span = Arc::clone(&in_span);
-        let bg_in_launch = Arc::clone(&in_launch);
-        let bg_overlap = Arc::clone(&overlap);
-        let bg_spans = Arc::clone(&spans_in_call);
-        let bg_stop = Arc::clone(&stop);
-
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let bg = thread::spawn(move || {
-            let mut signaled = false;
-            while !bg_stop.load(Ordering::Acquire) {
-                bg_spans.store(0, Ordering::Release);
-                grant_spans_with(0, 0, &mapped, |_, _| {
-                    bg_in_span.fetch_add(1, Ordering::AcqRel);
-                    if bg_in_launch.load(Ordering::Acquire) > 0 {
-                        bg_overlap.store(true, Ordering::Release);
-                    }
-                    let done_now = bg_spans.fetch_add(1, Ordering::AcqRel) + 1;
-                    if !signaled && done_now == 1 {
-                        signaled = true;
-                        ready_tx.send(()).unwrap();
-                    }
-                    bg_in_span.fetch_sub(1, Ordering::AcqRel);
+            // Phase 1: prove `grant_spans_with` holds `driver_gate` with tag `cuMemSetAccess` while
+            // inside a span callback and releases it cleanly on exit.
+            let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
+            let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
+            let holder_check = crate::background::spawn_immediate(move |background| {
+                grant_spans_with(background, 0, 0, &[(base, span_bytes)], |_, _| {
+                    in_span_tx.send(()).unwrap();
+                    release_span_rx.recv().unwrap();
                     Ok(())
                 })
                 .unwrap();
-            }
-        });
+            });
+            in_span_rx.recv().unwrap();
+            assert!(
+                crate::driver_gate::has_active_driver_holder("cuMemSetAccess"),
+                "expected cuMemSetAccess driver_gate holder during span"
+            );
+            release_span_tx.send(()).unwrap();
+            holder_check.join().unwrap();
 
-        ready_rx.recv().unwrap();
+            // Phase 2: prove mutual exclusion (zero overlap) AND strict mid-operation preemption of
+            // foreground `enter_graph_launch` (Side A) between distinct `cuMemMap` spans of
+            // `grant_spans_with` (Side B) without any sleep/yield/park_timeout.
+            let in_span = Arc::new(AtomicUsize::new(0));
+            let in_launch = Arc::new(AtomicUsize::new(0));
+            let overlap = Arc::new(AtomicBool::new(false));
+            let spans_in_call = Arc::new(AtomicUsize::new(0));
+            let mid_call_preempted = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
 
-        let mut launches = 0usize;
-        while !mid_call_preempted.load(Ordering::Acquire) || launches < 16 {
-            let _launch = crate::driver_gate::enter_graph_launch();
-            in_launch.fetch_add(1, Ordering::AcqRel);
-            if in_span.load(Ordering::Acquire) > 0 {
-                overlap.store(true, Ordering::Release);
-            }
-            let seen = spans_in_call.load(Ordering::Acquire);
-            if seen > 0 && seen < span_count {
-                // Foreground Side A acquired `driver_gate` strictly between mapped spans of an
-                // in-flight `grant_spans_with` call; while `_launch` is held, Side B must not
-                // advance past `seen`.
-                assert_eq!(
-                    spans_in_call.load(Ordering::Acquire),
-                    seen,
-                    "Side B advanced cuMemSetAccess while foreground graph launch held driver_gate"
-                );
-                mid_call_preempted.store(true, Ordering::Release);
-            }
-            in_launch.fetch_sub(1, Ordering::AcqRel);
-            launches += 1;
-        }
+            let span_count = 64usize;
+            let mapped: Vec<(u64, usize)> = (0..span_count)
+                .map(|i| (base + (i * span_bytes) as u64, span_bytes))
+                .collect();
+            let bg_in_span = Arc::clone(&in_span);
+            let bg_in_launch = Arc::clone(&in_launch);
+            let bg_overlap = Arc::clone(&overlap);
+            let bg_spans = Arc::clone(&spans_in_call);
+            let bg_stop = Arc::clone(&stop);
 
-        stop.store(true, Ordering::Release);
-        bg.join().unwrap();
-        assert!(
-            !overlap.load(Ordering::Acquire),
-            "cuMemSetAccess span overlapped foreground enter_graph_launch"
-        );
-        assert!(
-            mid_call_preempted.load(Ordering::Acquire),
-            "foreground enter_graph_launch never preempted between cuMemSetAccess spans"
-        );
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let bg = crate::background::spawn_immediate(move |background| {
+                let mut signaled = false;
+                while !bg_stop.load(Ordering::Acquire) {
+                    bg_spans.store(0, Ordering::Release);
+                    grant_spans_with(background, 0, 0, &mapped, |_, _| {
+                        bg_in_span.fetch_add(1, Ordering::AcqRel);
+                        if bg_in_launch.load(Ordering::Acquire) > 0 {
+                            bg_overlap.store(true, Ordering::Release);
+                        }
+                        let done_now = bg_spans.fetch_add(1, Ordering::AcqRel) + 1;
+                        if !signaled && done_now == 1 {
+                            signaled = true;
+                            ready_tx.send(()).unwrap();
+                        }
+                        bg_in_span.fetch_sub(1, Ordering::AcqRel);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            });
+
+            ready_rx.recv().unwrap();
+
+            let mut launches = 0usize;
+            while !mid_call_preempted.load(Ordering::Acquire) || launches < 16 {
+                let _launch = crate::driver_gate::enter_graph_launch();
+                in_launch.fetch_add(1, Ordering::AcqRel);
+                if in_span.load(Ordering::Acquire) > 0 {
+                    overlap.store(true, Ordering::Release);
+                }
+                let seen = spans_in_call.load(Ordering::Acquire);
+                if seen > 0 && seen < span_count {
+                    // Foreground Side A acquired `driver_gate` strictly between mapped spans of an
+                    // in-flight `grant_spans_with` call; while `_launch` is held, Side B must not
+                    // advance past `seen`.
+                    assert_eq!(
+                        spans_in_call.load(Ordering::Acquire),
+                        seen,
+                        "Side B advanced cuMemSetAccess while foreground graph launch held driver_gate"
+                    );
+                    mid_call_preempted.store(true, Ordering::Release);
+                }
+                in_launch.fetch_sub(1, Ordering::AcqRel);
+                launches += 1;
+            }
+
+            stop.store(true, Ordering::Release);
+            bg.join().unwrap();
+            assert!(
+                !overlap.load(Ordering::Acquire),
+                "cuMemSetAccess span overlapped foreground enter_graph_launch"
+            );
+            assert!(
+                mid_call_preempted.load(Ordering::Acquire),
+                "foreground enter_graph_launch never preempted between cuMemSetAccess spans"
+            );
+        })
     }
 }

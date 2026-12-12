@@ -12,6 +12,7 @@ use super::slab::SlabPool;
 use super::{
     CopyEngine, CopyPriority, CopyTicket, DeviceHealth, DeviceKind, DeviceRuntime, RuntimeConfig,
 };
+use crate::Background;
 use crate::driver::driver;
 use crate::memory::copy::COPY_BATCH_CAPACITY;
 use crate::memory::lease::{Access, Event, HeldLease};
@@ -57,19 +58,22 @@ pub(super) fn issue_ops_for_pitched<A: Access>(
     issue_ops
 }
 
-/// RAII guard that synchronizes every CUDA stream that already received asynchronous DMA in the
-/// current [`CudaCopyBackend::submit_chunks`] call if a later device or chunk fails before a
-/// [`CopyTicket`] can be returned. Prevents GPU use-after-free when the caller tears down source
-/// or destination buffers on error.
+/// RAII guard over one [`CudaCopyBackend::submit_batch`] call: it holds every operand lease the
+/// call submitted and every stream that already received asynchronous DMA. If a later device or
+/// chunk fails before a [`CopyTicket`] can be returned, its drop parks the leases behind a point
+/// recorded on each of those streams ([`reclaim::park`]), so no source or destination buffer is
+/// torn down while queued DMA still addresses it, and the failing thread waits for nothing.
 struct DrainOnError {
     streams: Vec<Stream>,
+    held: Vec<HeldLease>,
     armed: bool,
 }
 
 impl DrainOnError {
-    fn new() -> Self {
+    fn new(leases: usize) -> Self {
         Self {
             streams: Vec::new(),
+            held: Vec::with_capacity(leases),
             armed: true,
         }
     }
@@ -81,9 +85,11 @@ impl DrainOnError {
         }
     }
 
-    fn disarm(&mut self) {
+    /// The call returns its ticket: hands the leases over to it.
+    fn disarm(mut self) -> Vec<HeldLease> {
         self.armed = false;
         self.streams.clear();
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -92,8 +98,12 @@ impl Drop for DrainOnError {
         if !self.armed {
             return;
         }
-        for stream in &self.streams {
-            let _ = stream.synchronize();
+        let held = std::mem::take(&mut self.held);
+        let points: Result<Vec<Point>> = self.streams.iter().map(Point::record).collect();
+        match points {
+            Ok(points) => reclaim::park(points, held),
+            // No point records behind work a faulted stream holds: what it uses is kept.
+            Err(_) => reclaim::quarantine(held),
         }
     }
 }
@@ -166,7 +176,6 @@ impl CudaCopyBackend {
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
-        held_leases: &mut Vec<HeldLease>,
         drain: &mut DrainOnError,
     ) -> Result<Vec<Point>> {
         let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
@@ -214,12 +223,12 @@ impl CudaCopyBackend {
             // Hold every operand's lease before submitting DMA so `drain` (dropped before
             // `held_leases`) synchronizes any partial failure while all leases remain live.
             for op in same_linear.iter().chain(&same_strided) {
-                held_leases.push(op.source.clone().into_held());
-                held_leases.push(op.destination.clone().into_held());
+                drain.held.push(op.source.clone().into_held());
+                drain.held.push(op.destination.clone().into_held());
             }
             for (_, op) in peer_linear.iter().chain(&peer_strided) {
-                held_leases.push(op.source.clone().into_held());
-                held_leases.push(op.destination.clone().into_held());
+                drain.held.push(op.source.clone().into_held());
+                drain.held.push(op.destination.clone().into_held());
             }
 
             // Register `stream` before the first driver copy so any mid-batch or later-device
@@ -365,12 +374,9 @@ impl CudaCopyBackend {
         if ops.is_empty() {
             return Ok(CopyTicket::completed());
         }
-        // Declaration order is load-bearing: `drain` drops BEFORE `held_leases` on any error path
-        // so already-queued DMA synchronizes while every lease remains live.
-        let mut held_leases: Vec<HeldLease> = Vec::with_capacity(ops.len() * 2);
-        let mut drain = DrainOnError::new();
-        let points = self.submit_chunk(ops, priority, &mut held_leases, &mut drain)?;
-        drain.disarm();
+        let mut drain = DrainOnError::new(ops.len() * 2);
+        let points = self.submit_chunk(ops, priority, &mut drain)?;
+        let held_leases = drain.disarm();
         Ok(CopyTicket::from_event(Event::pending_erased(
             (),
             held_leases,
@@ -470,7 +476,7 @@ impl CudaRuntime {
     ///
     /// Fails with [`crate::Error::InvalidArgument`] when `config.devices` is empty, or if
     /// primary-context retention, peer-access enablement, or slab preallocation fails.
-    pub fn open(config: &RuntimeConfig) -> Result<Self> {
+    pub fn open(background: &Background, config: &RuntimeConfig) -> Result<Self> {
         let devices = normalize_cuda_devices(&config.devices)?;
         let mut contexts = BTreeMap::new();
         for &device in &devices {
@@ -482,7 +488,7 @@ impl CudaRuntime {
 
         let slabs = SlabPool::cuda(config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
-            slabs.preallocate(device, target_bytes)?;
+            slabs.preallocate(background, device, target_bytes)?;
         }
 
         let copies = CopyEngine::cuda(Arc::clone(&contexts));
@@ -564,8 +570,8 @@ impl DeviceRuntime for CudaRuntime {
         device.total_memory()
     }
 
-    fn granularity(&self, device: DeviceId) -> Result<usize> {
-        PhysicalAllocation::granularity(device)
+    fn granularity(&self, background: &Background, device: DeviceId) -> Result<usize> {
+        PhysicalAllocation::granularity(background, device)
     }
 
     fn slab_pool(&self) -> &SlabPool {
@@ -586,17 +592,17 @@ impl DeviceRuntime for CudaRuntime {
         enable_local_peer_access(&contexts)
     }
 
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&self, background: &Background) -> Result<()> {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         self.copies.clear();
         self.slabs.clear();
-        reclaim::flush()
+        reclaim::flush(background)
     }
 
-    unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>> {
-        let _ = self.shutdown();
+    unsafe fn reset_devices_on_exit(&self, background: &Background) -> Result<Vec<DeviceId>> {
+        let _ = self.shutdown(background);
         let _ = reclaim::discard();
         // SAFETY: forwarded from caller's contract that no active slot or device thread remains.
         unsafe { PrimaryContext::reset_all() }
@@ -609,15 +615,17 @@ mod tests {
 
     #[test]
     fn cuda_runtime_rejects_empty_device_list_for_eager_and_deferred_open() {
-        let empty = RuntimeConfig::default();
-        assert!(matches!(
-            CudaRuntime::open(&empty),
-            Err(crate::Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            CudaRuntime::open_deferred(&empty),
-            Err(crate::Error::InvalidArgument(_))
-        ));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let empty = RuntimeConfig::default();
+            assert!(matches!(
+                CudaRuntime::open(background, &empty),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                CudaRuntime::open_deferred(&empty),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+        })
     }
 
     #[test]

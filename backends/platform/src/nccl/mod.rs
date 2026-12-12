@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use ffi::{Handle, api};
 
+use crate::Background;
 use crate::sys::nccl as sys;
 use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream, lock};
 
@@ -210,7 +211,7 @@ impl CommLifecycle {
         self.check_status_with(status, raw, |handle| api.check_comm(status, call, handle))
     }
 
-    fn abort(&self) -> Result<()> {
+    fn abort(&self, background: &Background) -> Result<()> {
         let (released_context, device_for_settle, before_driver, res) = {
             let mut state = lock(&self.teardown);
             if !matches!(*state, TeardownState::Live(_)) {
@@ -258,6 +259,7 @@ impl CommLifecycle {
         // `MeasuredWindow` never blocks a concurrent worker thread checking `is_aborted`.
         let prior = crate::private::process_bytes(device_for_settle);
         if let Ok(window) = crate::private::MeasuredWindow::enter(
+            background,
             device_for_settle,
             crate::private::StorageTag::Process,
             prior,
@@ -290,8 +292,8 @@ impl std::fmt::Debug for AbortHandle {
 impl AbortHandle {
     /// Aborts the underlying communicator locally via `ncclCommAbort` without waiting on peers or
     /// acquiring the worker's collective-issue lock.
-    pub fn abort(&self) -> Result<()> {
-        self.lifecycle.abort()
+    pub fn abort(&self, background: &Background) -> Result<()> {
+        self.lifecycle.abort(background)
     }
 
     /// Whether [`Self::abort`] has already aborted this communicator.
@@ -363,7 +365,13 @@ pub struct Communicator {
 unsafe impl Send for Communicator {}
 
 impl Communicator {
-    fn init_nccl(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+    fn init_nccl(
+        background: &Background,
+        device: DeviceId,
+        size: i32,
+        rank: i32,
+        id: &UniqueId,
+    ) -> Result<Self> {
         if size <= 0 || !(0..size).contains(&rank) {
             return Err(Error::invalid(format!(
                 "rank {rank} is outside a communicator of {size} ranks"
@@ -393,6 +401,7 @@ impl Communicator {
         // in an active TP collective on the same GPUs.
         let prior_process = crate::private::process_bytes(device);
         let window = crate::private::MeasuredWindow::enter(
+            background,
             device,
             crate::private::StorageTag::Process,
             prior_process,
@@ -423,19 +432,27 @@ impl Communicator {
     /// [`SymmetricHeap`] sized to `bytes` (rounded up to allocation granularity); otherwise falls
     /// back transparently to standard NCCL.
     pub fn init(
+        background: &Background,
         device: DeviceId,
         size: i32,
         rank: i32,
         fabric_arena_bytes: Option<usize>,
         id: &UniqueId,
     ) -> Result<Self> {
-        let mut comm = Self::init_nccl(device, size, rank, id)?;
+        let mut comm = Self::init_nccl(background, device, size, rank, id)?;
         if size >= 2
             && let Some(arena_bytes) = fabric_arena_bytes.filter(|&b| b > 0)
         {
             let began = std::time::Instant::now();
-            comm.symmetric =
-                fabric::rendezvous_fabric_over_nccl(&comm, device, size, rank, arena_bytes, id);
+            comm.symmetric = fabric::rendezvous_fabric_over_nccl(
+                background,
+                &comm,
+                device,
+                size,
+                rank,
+                arena_bytes,
+                id,
+            );
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
@@ -450,6 +467,7 @@ impl Communicator {
     /// HBM allocated) so the caller can materialize the arena to exact profiled symmetric buffer
     /// demand via [`SymmetricHeap::materialize_fabric`]; when `Some(0)`, disables fabric multicast.
     pub fn init_with_exchange(
+        background: &Background,
         device: DeviceId,
         size: i32,
         rank: i32,
@@ -457,10 +475,11 @@ impl Communicator {
         fabric_arena_bytes: Option<usize>,
         id: &UniqueId,
     ) -> Result<Self> {
-        let mut comm = Self::init_nccl(device, size, rank, id)?;
+        let mut comm = Self::init_nccl(background, device, size, rank, id)?;
         if size >= 2 && fabric_arena_bytes != Some(0) {
             let began = std::time::Instant::now();
             comm.symmetric = fabric::rendezvous_fabric_with_exchange(
+                background,
                 device,
                 size,
                 rank,
@@ -481,11 +500,17 @@ impl Communicator {
     /// device supports NVSwitch multicast without requiring MNNVL fabric handles.
     /// Callers must only invoke this when all `size` ranks call it concurrently
     /// in the same process.
-    pub fn init_local(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
-        let mut comm = Self::init_nccl(device, size, rank, id)?;
+    pub fn init_local(
+        background: &Background,
+        device: DeviceId,
+        size: i32,
+        rank: i32,
+        id: &UniqueId,
+    ) -> Result<Self> {
+        let mut comm = Self::init_nccl(background, device, size, rank, id)?;
         if size >= 2 {
             let began = std::time::Instant::now();
-            comm.symmetric = multicast::rendezvous(device, size, rank, id);
+            comm.symmetric = multicast::rendezvous(background, device, size, rank, id);
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
@@ -821,7 +846,7 @@ impl Communicator {
     ///
     /// After `ncclCommDestroy` completes, settles `StorageTag::Process` via a post-barrier
     /// [`crate::private::MeasuredWindow`] (mirroring [`Self::init_nccl`]).
-    pub fn try_destroy(&mut self) -> Result<()> {
+    pub fn try_destroy(&mut self, background: &Background) -> Result<()> {
         let device = self.device();
         let (released_context, before_driver, res) = {
             let mut state = lock(&self.lifecycle.teardown);
@@ -833,13 +858,13 @@ impl Communicator {
                 return Ok(());
             }
             if let Some(symmetric) = &self.symmetric {
-                symmetric.require_idle()?;
+                symmetric.require_idle(background)?;
             }
             let api = api()?;
             let _guard = self.context.enter()?;
 
             drop(self.symmetric.take());
-            let _ = crate::reclaim::flush();
+            let _ = crate::reclaim::flush(background);
             let before_driver = crate::private::snapshot_driver(device);
             let prev = std::mem::replace(&mut *state, TeardownState::Destroyed);
             let raw = self.lifecycle.raw.swap(0, Ordering::AcqRel) as Handle;
@@ -859,6 +884,7 @@ impl Communicator {
         // holding `MeasuredWindow` cannot deadlock co-resident slots.
         let prior_process = crate::private::process_bytes(device);
         if let Ok(window) = crate::private::MeasuredWindow::enter(
+            background,
             device,
             crate::private::StorageTag::Process,
             prior_process,
@@ -873,12 +899,12 @@ impl Communicator {
     ///
     /// Always runs `ncclCommAbort` even when no accounting window can be opened so failed startup
     /// paths never leak ~1.45 GiB NCCL communicator allocations in a resident host process.
-    pub fn abort(mut self) -> Result<()> {
+    pub fn abort(mut self, background: &Background) -> Result<()> {
         // Release private VMM symmetric buffers and flush their deferred teardown into the
         // baseline before entering the measurement window and aborting the communicator.
         drop(self.symmetric.take());
-        let _ = crate::reclaim::flush();
-        self.lifecycle.abort()
+        let _ = crate::reclaim::flush(background);
+        self.lifecycle.abort(background)
     }
 }
 
@@ -1055,81 +1081,85 @@ mod tests {
     /// subsequent `live_raw` fails cleanly, and guarantees abort/destroy execute at most once.
     #[test]
     fn abort_handle_unblocks_blocked_worker_and_is_idempotent() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex, mpsc};
-        use std::time::Duration;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex, mpsc};
+            use std::time::Duration;
 
-        use super::{AbortHandle, CommLifecycle, TeardownState};
+            use super::{AbortHandle, CommLifecycle, TeardownState};
 
-        let abort_calls = Arc::new(AtomicUsize::new(0));
-        let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
-        let unblock_tx = Mutex::new(Some(unblock_tx));
-        let abort_calls_hook = Arc::clone(&abort_calls);
+            let abort_calls = Arc::new(AtomicUsize::new(0));
+            let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
+            let unblock_tx = Mutex::new(Some(unblock_tx));
+            let abort_calls_hook = Arc::clone(&abort_calls);
 
-        let lifecycle = Arc::new(CommLifecycle {
-            raw: std::sync::atomic::AtomicUsize::new(0x1234),
-            teardown: Mutex::new(TeardownState::Live(None)),
-            on_abort: Some(Box::new(move || {
-                abort_calls_hook.fetch_add(1, Ordering::AcqRel);
-                if let Some(tx) = crate::lock(&unblock_tx).take() {
-                    let _ = tx.send(());
-                }
-                Ok(())
-            })),
-        });
-        let handle = AbortHandle {
-            lifecycle: Arc::clone(&lifecycle),
-        };
+            let lifecycle = Arc::new(CommLifecycle {
+                raw: std::sync::atomic::AtomicUsize::new(0x1234),
+                teardown: Mutex::new(TeardownState::Live(None)),
+                on_abort: Some(Box::new(move || {
+                    abort_calls_hook.fetch_add(1, Ordering::AcqRel);
+                    if let Some(tx) = crate::lock(&unblock_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                })),
+            });
+            let handle = AbortHandle {
+                lifecycle: Arc::clone(&lifecycle),
+            };
 
-        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
-        let worker_lifecycle = Arc::clone(&lifecycle);
-        let worker = std::thread::spawn(move || {
-            assert!(worker_lifecycle.live_raw("ncclAllReduce").is_ok());
-            entered_tx.send(()).unwrap();
-            // Simulate a worker thread blocked inside a collective until `AbortHandle::abort`.
-            unblock_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("AbortHandle::abort must unblock the worker before join");
-            assert!(worker_lifecycle.is_aborted());
-            assert!(worker_lifecycle.live_raw("ncclAllReduce").is_err());
-        });
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let worker_lifecycle = Arc::clone(&lifecycle);
+            let worker = std::thread::spawn(move || {
+                assert!(worker_lifecycle.live_raw("ncclAllReduce").is_ok());
+                entered_tx.send(()).unwrap();
+                // Simulate a worker thread blocked inside a collective until `AbortHandle::abort`.
+                unblock_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("AbortHandle::abort must unblock the worker before join");
+                assert!(worker_lifecycle.is_aborted());
+                assert!(worker_lifecycle.live_raw("ncclAllReduce").is_err());
+            });
 
-        entered_rx.recv().unwrap();
-        assert!(!handle.is_closed());
-        handle.abort().unwrap();
-        assert!(handle.is_aborted());
-        assert!(handle.is_closed());
-        // A second abort is a clean no-op.
-        handle.abort().unwrap();
-        assert_eq!(abort_calls.load(Ordering::Acquire), 1);
+            entered_rx.recv().unwrap();
+            assert!(!handle.is_closed());
+            handle.abort(background).unwrap();
+            assert!(handle.is_aborted());
+            assert!(handle.is_closed());
+            // A second abort is a clean no-op.
+            handle.abort(background).unwrap();
+            assert_eq!(abort_calls.load(Ordering::Acquire), 1);
 
-        worker.join().unwrap();
+            worker.join().unwrap();
+        })
     }
 
     /// Once a communicator has already transitioned to `Destroyed`, calling
     /// [`super::AbortHandle::abort`] is a clean no-op and never invokes `ncclCommAbort`.
     #[test]
     fn abort_handle_after_destroy_is_noop() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex};
 
-        use super::{AbortHandle, CommLifecycle, TeardownState};
+            use super::{AbortHandle, CommLifecycle, TeardownState};
 
-        let abort_calls = Arc::new(AtomicUsize::new(0));
-        let abort_calls_hook = Arc::clone(&abort_calls);
-        let lifecycle = Arc::new(CommLifecycle {
-            raw: std::sync::atomic::AtomicUsize::new(0),
-            teardown: Mutex::new(TeardownState::Destroyed),
-            on_abort: Some(Box::new(move || {
-                abort_calls_hook.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            })),
-        });
-        let handle = AbortHandle { lifecycle };
-        handle.abort().unwrap();
-        assert!(!handle.is_aborted());
-        assert!(handle.is_closed());
-        assert_eq!(abort_calls.load(Ordering::Acquire), 0);
+            let abort_calls = Arc::new(AtomicUsize::new(0));
+            let abort_calls_hook = Arc::clone(&abort_calls);
+            let lifecycle = Arc::new(CommLifecycle {
+                raw: std::sync::atomic::AtomicUsize::new(0),
+                teardown: Mutex::new(TeardownState::Destroyed),
+                on_abort: Some(Box::new(move || {
+                    abort_calls_hook.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })),
+            });
+            let handle = AbortHandle { lifecycle };
+            handle.abort(background).unwrap();
+            assert!(!handle.is_aborted());
+            assert!(handle.is_closed());
+            assert_eq!(abort_calls.load(Ordering::Acquire), 0);
+        })
     }
 
     /// `CommLifecycle::check_status_with` must:
@@ -1139,40 +1169,41 @@ mod tests {
     /// 3. pass a null handle (never dereferencing `raw`) once `Aborted` or `Destroyed`.
     #[test]
     fn check_status_skips_raw_handle_after_abort_and_serializes_with_abort() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
 
-        use super::{AbortHandle, CommLifecycle, Handle, TeardownState, sys};
+            use super::{AbortHandle, CommLifecycle, Handle, TeardownState, sys};
 
-        let raw = 0x1234_usize as Handle;
-        let aborted = Arc::new(AtomicBool::new(false));
-        let aborted_hook = Arc::clone(&aborted);
-        let lifecycle = Arc::new(CommLifecycle {
-            raw: std::sync::atomic::AtomicUsize::new(raw as usize),
-            teardown: Mutex::new(TeardownState::Live(None)),
-            on_abort: Some(Box::new(move || {
-                aborted_hook.store(true, Ordering::Release);
-                Ok(())
-            })),
-        });
-
-        // 1. Fast path (`ncclSuccess`) does not acquire `teardown` and never invokes `check`.
-        {
-            let _held = crate::lock(&lifecycle.teardown);
-            let called = AtomicBool::new(false);
-            lifecycle
-                .check_status_with(sys::ncclSuccess, raw, |_| {
-                    called.store(true, Ordering::Release);
+            let raw = 0x1234_usize as Handle;
+            let aborted = Arc::new(AtomicBool::new(false));
+            let aborted_hook = Arc::clone(&aborted);
+            let lifecycle = Arc::new(CommLifecycle {
+                raw: std::sync::atomic::AtomicUsize::new(raw as usize),
+                teardown: Mutex::new(TeardownState::Live(None)),
+                on_abort: Some(Box::new(move || {
+                    aborted_hook.store(true, Ordering::Release);
                     Ok(())
-                })
-                .expect("ncclSuccess succeeds without locking");
-            assert!(!called.load(Ordering::Acquire));
-        }
+                })),
+            });
 
-        // 2. While `Live`, error inspection receives `raw` while holding `teardown`, preventing a
-        //    concurrent `AbortHandle::abort()` from freeing `raw` until inspection returns.
-        let mut observed_live_handle: Option<usize> = None;
-        lifecycle
+            // 1. Fast path (`ncclSuccess`) does not acquire `teardown` and never invokes `check`.
+            {
+                let _held = crate::lock(&lifecycle.teardown);
+                let called = AtomicBool::new(false);
+                lifecycle
+                    .check_status_with(sys::ncclSuccess, raw, |_| {
+                        called.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                    .expect("ncclSuccess succeeds without locking");
+                assert!(!called.load(Ordering::Acquire));
+            }
+
+            // 2. While `Live`, error inspection receives `raw` while holding `teardown`, preventing a
+            //    concurrent `AbortHandle::abort()` from freeing `raw` until inspection returns.
+            let mut observed_live_handle: Option<usize> = None;
+            lifecycle
             .check_status_with(sys::ncclSystemError, raw, |handle| {
                 observed_live_handle = Some(handle as usize);
                 assert!(
@@ -1183,41 +1214,42 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(observed_live_handle, Some(raw as usize));
+            assert_eq!(observed_live_handle, Some(raw as usize));
 
-        let abort_handle = AbortHandle {
-            lifecycle: Arc::clone(&lifecycle),
-        };
-        abort_handle.abort().unwrap();
-        assert!(aborted.load(Ordering::Acquire));
+            let abort_handle = AbortHandle {
+                lifecycle: Arc::clone(&lifecycle),
+            };
+            abort_handle.abort(background).unwrap();
+            assert!(aborted.load(Ordering::Acquire));
 
-        // 3. After `Aborted`, error inspection must receive NULL instead of the freed `raw`.
-        let mut observed_after_abort: Option<usize> = None;
-        lifecycle
-            .check_status_with(sys::ncclSystemError, raw, |handle| {
-                observed_after_abort = Some(handle as usize);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            observed_after_abort,
-            Some(0),
-            "check_status must pass null handle after abort instead of dereferencing freed raw"
-        );
+            // 3. After `Aborted`, error inspection must receive NULL instead of the freed `raw`.
+            let mut observed_after_abort: Option<usize> = None;
+            lifecycle
+                .check_status_with(sys::ncclSystemError, raw, |handle| {
+                    observed_after_abort = Some(handle as usize);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                observed_after_abort,
+                Some(0),
+                "check_status must pass null handle after abort instead of dereferencing freed raw"
+            );
 
-        // 4. After `Destroyed`, error inspection must likewise receive NULL.
-        let destroyed = CommLifecycle {
-            raw: std::sync::atomic::AtomicUsize::new(0),
-            teardown: Mutex::new(TeardownState::Destroyed),
-            on_abort: None,
-        };
-        let mut observed_after_destroy: Option<usize> = None;
-        destroyed
-            .check_status_with(sys::ncclSystemError, raw, |handle| {
-                observed_after_destroy = Some(handle as usize);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(observed_after_destroy, Some(0));
+            // 4. After `Destroyed`, error inspection must likewise receive NULL.
+            let destroyed = CommLifecycle {
+                raw: std::sync::atomic::AtomicUsize::new(0),
+                teardown: Mutex::new(TeardownState::Destroyed),
+                on_abort: None,
+            };
+            let mut observed_after_destroy: Option<usize> = None;
+            destroyed
+                .check_status_with(sys::ncclSystemError, raw, |handle| {
+                    observed_after_destroy = Some(handle as usize);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(observed_after_destroy, Some(0));
+        })
     }
 }

@@ -27,6 +27,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
+use crate::Background;
 use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, PinnedBuffer, Point, Result, Stream};
 
 /// The owner a lease shares.
@@ -602,8 +603,8 @@ impl sealed::EventState for Recording {
             Ok(point) => crate::reclaim::park(vec![point], leases),
             Err(_) => {
                 let stream = self.stream.clone();
-                crate::reclaim::defer(move || {
-                    let waited = stream.synchronize();
+                crate::reclaim::defer(move |background| {
+                    let waited = stream.synchronize(background);
                     // The leases return only once the work was observed ended; a failed wait
                     // leaves its end unknowable, and they are quarantined for the process's life.
                     if waited.is_err() {
@@ -1154,8 +1155,8 @@ impl Lender {
     /// # Errors
     ///
     /// [`crate::reclaim::flush`]'s: the reclaimer thread exited, or a deferred release failed.
-    pub fn idle(&self) -> Result<bool> {
-        crate::reclaim::flush()?;
+    pub fn idle(&self, background: &Background) -> Result<bool> {
+        crate::reclaim::flush(background)?;
         Ok(self.leases() == 0)
     }
 
@@ -1166,8 +1167,8 @@ impl Lender {
     /// # Errors
     ///
     /// As [`Lender::idle`].
-    pub fn drained(&self) -> Result<Option<Drained>> {
-        Ok(self.idle()?.then_some(Drained(())))
+    pub fn drained(&self, background: &Background) -> Result<Option<Drained>> {
+        Ok(self.idle(background)?.then_some(Drained(())))
     }
 
     /// As [`Lender::idle`], as the precondition of the release of `what`.
@@ -1175,8 +1176,8 @@ impl Lender {
     /// # Errors
     ///
     /// [`Error::Leased`] while a lease is held; as [`Lender::idle`].
-    pub fn require_idle(&self, what: &'static str) -> Result<()> {
-        match self.idle()? {
+    pub fn require_idle(&self, background: &Background, what: &'static str) -> Result<()> {
+        match self.idle(background)? {
             true => Ok(()),
             false => Err(Error::Leased {
                 what,
@@ -1251,17 +1252,19 @@ mod tests {
     /// A lender is idle once every lease it made was dropped.
     #[test]
     fn a_lender_is_idle_once_its_leases_are_gone() {
-        let lender = Lender::new();
-        let range = DeviceRange::new(DevicePtr::from_address(0x3000), 64);
-        // SAFETY: nothing reads the range; the test only checks the lender's count.
-        let lease = unsafe { lender.lease(range) };
-        let narrowed = lease.narrow(0x3000, 16).unwrap();
-        assert_eq!(lender.leases(), 2);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let lender = Lender::new();
+            let range = DeviceRange::new(DevicePtr::from_address(0x3000), 64);
+            // SAFETY: nothing reads the range; the test only checks the lender's count.
+            let lease = unsafe { lender.lease(range) };
+            let narrowed = lease.narrow(0x3000, 16).unwrap();
+            assert_eq!(lender.leases(), 2);
 
-        drop(lease);
-        assert_eq!(lender.leases(), 1);
-        drop(narrowed);
-        assert!(lender.idle().unwrap());
+            drop(lease);
+            assert_eq!(lender.leases(), 1);
+            drop(narrowed);
+            assert!(lender.idle(background).unwrap());
+        })
     }
 
     /// A lease of a symmetric buffer states it, and so does every lease narrowed or sliced from
@@ -1406,24 +1409,26 @@ mod tests {
     /// dropped and reclaimed; while any lease remains held, `drained()` returns `None`.
     #[test]
     fn drained_proof_is_minted_only_after_all_leases_drop() -> Result<()> {
-        let lender = Lender::new();
-        assert!(lender.drained()?.is_some());
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let lender = Lender::new();
+            assert!(lender.drained(background)?.is_some());
 
-        let range = DeviceRange::new(DevicePtr::from_address(0x4000), 128);
-        // SAFETY: synthetic address used strictly to verify Lender/Lease/Drained refcounting.
-        let lease_a = unsafe { lender.lease(range) };
-        let lease_b = lease_a.clone();
-        assert_eq!(lender.leases(), 2);
-        assert!(lender.drained()?.is_none());
+            let range = DeviceRange::new(DevicePtr::from_address(0x4000), 128);
+            // SAFETY: synthetic address used strictly to verify Lender/Lease/Drained refcounting.
+            let lease_a = unsafe { lender.lease(range) };
+            let lease_b = lease_a.clone();
+            assert_eq!(lender.leases(), 2);
+            assert!(lender.drained(background)?.is_none());
 
-        drop(lease_a);
-        assert_eq!(lender.leases(), 1);
-        assert!(lender.drained()?.is_none());
+            drop(lease_a);
+            assert_eq!(lender.leases(), 1);
+            assert!(lender.drained(background)?.is_none());
 
-        drop(lease_b);
-        assert_eq!(lender.leases(), 0);
-        assert!(lender.drained()?.is_some());
-        Ok(())
+            drop(lease_b);
+            assert_eq!(lender.leases(), 0);
+            assert!(lender.drained(background)?.is_some());
+            Ok(())
+        })
     }
 
     /// A reservation lease keeps its owner alive across clones and reservation narrowings, refuses

@@ -26,6 +26,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 pub use hlse_core::device_storage::{QuotaClass, StorageTag};
 
 use super::vmm::{Protection, VirtualRange};
+use crate::Background;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, DevicePtr, DeviceRange, Error, Lease, Nvml, PrimaryContext, Result, lock};
@@ -611,7 +612,7 @@ static RELEASE_DISPATCHER: LazyLock<ReleaseDispatcher> = LazyLock::new(ReleaseDi
 
 /// Waits until all negative private-accounting deltas already enqueued by
 /// [`PrivateReservation::drop`] have been delivered by the background `private-accounting` thread.
-pub fn flush_releases() {
+pub fn flush_releases(_background: &Background) {
     RELEASE_DISPATCHER.flush();
 }
 
@@ -818,8 +819,11 @@ impl Drop for DeviceWindow {
 /// Acquires the process-local exclusive device window lock on an explicit [`DeviceEntry`], keeping
 /// cross-thread drops and releases bound to the exact device state that created the resource.
 #[track_caller]
-pub(crate) fn lock_device_window_entry(entry: Arc<DeviceEntry>) -> DeviceWindow {
-    let (entry, rank_guard) = crate::driver_gate::enter_device_window(|| {
+pub(crate) fn lock_device_window_entry(
+    background: &Background,
+    entry: Arc<DeviceEntry>,
+) -> DeviceWindow {
+    let (entry, rank_guard) = crate::driver_gate::enter_device_window(background, || {
         let mut held = lock(&entry.window.0);
         while *held {
             held = entry
@@ -842,8 +846,8 @@ pub(crate) fn lock_device_window_entry(entry: Arc<DeviceEntry>) -> DeviceWindow 
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
 #[track_caller]
-pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
-    lock_device_window_entry(entry_for(device))
+pub fn lock_device_window(background: &Background, device: DeviceId) -> DeviceWindow {
+    lock_device_window_entry(background, entry_for(device))
 }
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
@@ -1163,7 +1167,11 @@ impl PrivateAllocation {
 /// Allocates `bytes` of 256-byte-aligned device memory from `device`'s private VMM region,
 /// pre-booking any new granularity-aligned segment in the registered ledger budget before calling
 /// `cuMemCreate`.
-pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
+pub fn allocate(
+    background: &Background,
+    device: DeviceId,
+    bytes: usize,
+) -> Result<PrivateAllocation> {
     if bytes == 0 {
         return Err(Error::invalid(
             "a private allocation needs a positive length",
@@ -1219,17 +1227,17 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
 
     let reservation = reserve(device, seg_bytes as u64, NvmlPresence::Counted)?;
     let (base, range) = {
-        let _window = lock_device_window(device);
+        let _window = lock_device_window(background, device);
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let mut range = VirtualRange::new(context);
         let prop = sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-        let handle = range.create(seg_bytes, &prop)?;
+        let handle = range.create(background, seg_bytes, &prop)?;
         // Physical pages now exist in the driver; count them against NVML immediately.
         reservation.mark_nvml_live();
-        range.reserve(seg_bytes, granularity)?;
-        range.map(0, seg_bytes, handle)?;
-        range.grant(&[device], Protection::ReadWrite)?;
+        range.reserve(background, seg_bytes, granularity)?;
+        range.map(background, 0, seg_bytes, handle)?;
+        range.grant(background, &[device], Protection::ReadWrite)?;
         let base = range.address();
         range.defer_private_reservation(reservation);
         (base, range)
@@ -1341,7 +1349,10 @@ fn snapshot_driver_for_test(device: DeviceId, raw_driver: u64) -> DriverSnapshot
 /// Dropping without calling [`Self::settle`] or [`Self::settle_total`] still flushes deferred
 /// releases, re-measures NVML, and invokes [`StorageAccounting::end_window`] so the Storage
 /// Server's cross-process window is never leaked on early error returns.
-pub struct MeasuredWindow {
+pub struct MeasuredWindow<'a> {
+    /// The capability of the thread that measures, with which an unsettled window settles
+    /// as it drops.
+    background: &'a Background,
     device: DeviceId,
     scope: Arc<ScopeEntry>,
     tag: StorageTag,
@@ -1353,11 +1364,16 @@ pub struct MeasuredWindow {
     _local: DeviceWindow,
 }
 
-impl MeasuredWindow {
+impl<'a> MeasuredWindow<'a> {
     /// Enters the exclusive measurement window for `device`, flushing deferred releases BEFORE
     /// entering the remote Storage Server window so queued `PrivateReservation::drop` charges
     /// cannot deadlock against `WindowBegin`.
-    pub fn enter(device: DeviceId, tag: StorageTag, prior_bytes: u64) -> Result<Self> {
+    pub fn enter(
+        background: &'a Background,
+        device: DeviceId,
+        tag: StorageTag,
+        prior_bytes: u64,
+    ) -> Result<Self> {
         let scope = active_scope_entry(device);
         let effective_tag = if scope.isolated {
             StorageTag::Sanitizer
@@ -1369,9 +1385,9 @@ impl MeasuredWindow {
         } else {
             prior_bytes
         };
-        let local = lock_device_window(device);
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let local = lock_device_window(background, device);
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let backend = lock(&scope.accounting).backend.clone();
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
@@ -1386,6 +1402,7 @@ impl MeasuredWindow {
 
         match before {
             Ok(before_driver) => Ok(Self {
+                background,
                 device,
                 scope,
                 tag: effective_tag,
@@ -1411,6 +1428,7 @@ impl MeasuredWindow {
     /// pure-CPU unit tests never invoke `cuDeviceGet` on hosts with visible GPUs.
     #[cfg(test)]
     fn enter_for_test(
+        background: &'a Background,
         device: DeviceId,
         tag: StorageTag,
         prior_bytes: u64,
@@ -1427,15 +1445,16 @@ impl MeasuredWindow {
         } else {
             prior_bytes
         };
-        let local = lock_device_window(device);
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let local = lock_device_window(background, device);
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let backend = lock(&scope.accounting).backend.clone();
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
         local.entry.active_windows.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
+            background,
             device,
             scope,
             tag: effective_tag,
@@ -1478,8 +1497,9 @@ impl MeasuredWindow {
     /// Flushes deferred releases, re-measures NVML, settles `prior_bytes + measured_delta` via
     /// [`StorageAccounting::end_window`], exits the window, and returns `(new_bytes, signed_delta)`.
     pub fn settle(mut self) -> Result<(u64, i64)> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let background = self.background;
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let after_driver = self.sample_for_scope()?;
         let delta = match (self.before_driver, after_driver) {
             (Some(before), Some(after)) => {
@@ -1503,8 +1523,9 @@ impl MeasuredWindow {
     /// Settles an explicit caller-measured `total_bytes` via [`StorageAccounting::end_window`] and
     /// exits the window cleanly.
     pub fn settle_total(mut self, total_bytes: u64) -> Result<()> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let background = self.background;
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         self.record_settled(total_bytes);
         self.settled = true;
         let result = if let Some(ref backend) = self.backend {
@@ -1632,8 +1653,9 @@ impl MeasuredWindow {
     /// `prior_bytes + (after_raw - before_raw)` so pre-existing unsettled serving/new-epoch driver
     /// memory is never attributed to the isolated scope.
     pub fn settle_observed(self) -> Result<(u64, i64)> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let background = self.background;
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let sampled = self.sample_for_scope()?;
         self.settle_observed_with(sampled)
     }
@@ -1649,8 +1671,9 @@ impl MeasuredWindow {
     /// serving records `net_delta` into `serving_driver_delta` and settles
     /// `raw_driver - isolated_driver_bytes`; an isolated scope settles `prior_bytes + net_delta`.
     pub fn settle_observed_since(self, before: Option<DriverSnapshot>) -> Result<(u64, i64)> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let background = self.background;
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let after_raw = sample_raw_driver_bytes(self.device)?;
         self.settle_observed_since_with(before, after_raw)
     }
@@ -1661,8 +1684,9 @@ impl MeasuredWindow {
     /// Propagates any NVML/driver query error directly instead of reporting `0` to the Storage
     /// Server; when NVML is absent on pure-CPU tests (`Ok(None)`), retains `self.prior_bytes`.
     pub fn settle_current(self) -> Result<u64> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let background = self.background;
+        let _ = crate::reclaim::flush(background);
+        flush_releases(background);
         let sampled = self.sample_for_scope()?;
         self.settle_current_with(sampled)
     }
@@ -1677,14 +1701,14 @@ impl MeasuredWindow {
     }
 }
 
-impl Drop for MeasuredWindow {
+impl Drop for MeasuredWindow<'_> {
     fn drop(&mut self) {
         if self.settled {
             return;
         }
         self.settled = true;
-        let _ = crate::reclaim::flush();
-        flush_releases();
+        let _ = crate::reclaim::flush(self.background);
+        flush_releases(self.background);
         let adjusted = match (self.before_driver, self.sample_for_scope()) {
             (Some(before), Ok(Some(after))) => {
                 let delta = (after as i128 - before as i128)
@@ -1704,8 +1728,12 @@ impl Drop for MeasuredWindow {
 
 /// Enters a brief [`StorageTag::Sanitizer`] [`MeasuredWindow`] on `device` and settles the exact
 /// conservation delta since `before` via [`MeasuredWindow::settle_observed_since`].
-pub fn settle_isolated_since(device: DeviceId, before: Option<DriverSnapshot>) -> Result<u64> {
-    let window = MeasuredWindow::enter(device, StorageTag::Sanitizer, 0)?;
+pub fn settle_isolated_since(
+    background: &Background,
+    device: DeviceId,
+    before: Option<DriverSnapshot>,
+) -> Result<u64> {
+    let window = MeasuredWindow::enter(background, device, StorageTag::Sanitizer, 0)?;
     let (settled, _) = window.settle_observed_since(before)?;
     Ok(settled)
 }
@@ -1718,15 +1746,19 @@ pub fn settle_isolated_since(device: DeviceId, before: Option<DriverSnapshot>) -
 /// already have been retained before registration (e.g., startup context preload), so subsequent
 /// delta measurements (`Communicator::init_nccl`, module loads, graph instantiation) add onto the
 /// true live driver baseline rather than zero.
-pub fn settle_initial_driver_bytes(device: DeviceId, tag: StorageTag) -> Result<u64> {
+pub fn settle_initial_driver_bytes(
+    background: &Background,
+    device: DeviceId,
+    tag: StorageTag,
+) -> Result<u64> {
     let scope = active_scope_entry(device);
     if scope.isolated {
-        let window = MeasuredWindow::enter(device, StorageTag::Sanitizer, 0)?;
+        let window = MeasuredWindow::enter(background, device, StorageTag::Sanitizer, 0)?;
         let initial = scope.driver_bytes.load(Ordering::Acquire);
         window.settle_total(initial)?;
         return Ok(initial);
     }
-    let window = MeasuredWindow::enter(device, tag, 0)?;
+    let window = MeasuredWindow::enter(background, device, tag, 0)?;
     let initial = sample_driver_bytes(device)?.unwrap_or(0);
     window.settle_total(initial)?;
     Ok(initial)
@@ -1736,7 +1768,7 @@ pub fn settle_initial_driver_bytes(device: DeviceId, tag: StorageTag) -> Result<
 /// (or [`StorageTag::Sanitizer`] when inside an isolated [`PrivateScope`]), settling the exact
 /// measured NVML delta into the active scope's driver total without reactive OOM retry loops.
 /// Returns `(output, positive_measured_delta_bytes)`.
-pub fn measure_process<T, F>(device: DeviceId, op: F) -> Result<(T, u64)>
+pub fn measure_process<T, F>(background: &Background, device: DeviceId, op: F) -> Result<(T, u64)>
 where
     F: FnOnce() -> Result<T>,
 {
@@ -1749,7 +1781,7 @@ where
     } else {
         (StorageTag::Process, process_bytes(device))
     };
-    let window = MeasuredWindow::enter(device, tag, prior)?;
+    let window = MeasuredWindow::enter(background, device, tag, prior)?;
     let value = op()?;
     let (_settled, delta) = window.settle_observed()?;
     let added = u64::try_from(delta).unwrap_or(0);
@@ -1861,116 +1893,122 @@ mod tests {
 
     #[test]
     fn private_reservation_prebooks_with_sequenced_deltas_and_releases_on_background_thread() {
-        let test_scope = TestDeviceScope::new();
-        let _entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let backend = Arc::new(MockAccounting::new(4096, Vec::new()));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let backend = Arc::new(MockAccounting::new(4096, Vec::new()));
 
-        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
-        assert!(is_registered(dev));
-        assert_eq!(reserved_bytes(dev), 0);
-        assert_eq!(nvml_counted_bytes(dev), 0);
+            let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+            assert!(is_registered(dev));
+            assert_eq!(reserved_bytes(dev), 0);
+            assert_eq!(nvml_counted_bytes(dev), 0);
 
-        let r1 = reserve(dev, 2048, NvmlPresence::Counted).unwrap();
-        assert_eq!(reserved_bytes(dev), 2048);
-        assert_eq!(backend.booked(), 2048);
-        assert_eq!(nvml_counted_bytes(dev), 0);
-        r1.mark_nvml_live();
-        assert_eq!(nvml_counted_bytes(dev), 2048);
+            let r1 = reserve(dev, 2048, NvmlPresence::Counted).unwrap();
+            assert_eq!(reserved_bytes(dev), 2048);
+            assert_eq!(backend.booked(), 2048);
+            assert_eq!(nvml_counted_bytes(dev), 0);
+            r1.mark_nvml_live();
+            assert_eq!(nvml_counted_bytes(dev), 2048);
 
-        let r2 = reserve(dev, 1024, NvmlPresence::Excluded).unwrap();
-        assert_eq!(reserved_bytes(dev), 3072);
-        assert_eq!(backend.booked(), 3072);
-        // Excluded does not add to `nvml_counted_bytes`.
-        r2.mark_nvml_live();
-        assert_eq!(nvml_counted_bytes(dev), 2048);
+            let r2 = reserve(dev, 1024, NvmlPresence::Excluded).unwrap();
+            assert_eq!(reserved_bytes(dev), 3072);
+            assert_eq!(backend.booked(), 3072);
+            // Excluded does not add to `nvml_counted_bytes`.
+            r2.mark_nvml_live();
+            assert_eq!(nvml_counted_bytes(dev), 2048);
 
-        // Exceeding limit fails BEFORE advancing `reserved_bytes` and returns typed Error::Quota.
-        let err = reserve(dev, 2048, NvmlPresence::Counted).unwrap_err();
-        assert!(err.is_quota());
-        assert_eq!(reserved_bytes(dev), 3072);
-        assert_eq!(backend.booked(), 3072);
+            // Exceeding limit fails BEFORE advancing `reserved_bytes` and returns typed Error::Quota.
+            let err = reserve(dev, 2048, NvmlPresence::Counted).unwrap_err();
+            assert!(err.is_quota());
+            assert_eq!(reserved_bytes(dev), 3072);
+            assert_eq!(backend.booked(), 3072);
 
-        drop(r1);
-        assert_eq!(reserved_bytes(dev), 1024);
-        assert_eq!(nvml_counted_bytes(dev), 0);
+            drop(r1);
+            assert_eq!(reserved_bytes(dev), 1024);
+            assert_eq!(nvml_counted_bytes(dev), 0);
 
-        drop(r2);
-        assert_eq!(reserved_bytes(dev), 0);
-        flush_releases();
-        assert_eq!(backend.booked(), 0);
+            drop(r2);
+            assert_eq!(reserved_bytes(dev), 0);
+            flush_releases(background);
+            assert_eq!(backend.booked(), 0);
 
-        let deltas = backend.deltas.lock().unwrap().clone();
-        assert_eq!(
-            deltas.iter().map(|&(_, d)| d).collect::<Vec<_>>(),
-            vec![2048, 1024, 2048, -2048, -1024]
-        );
-        // Sequence numbers must be strictly monotonic and unique.
-        assert!(deltas.windows(2).all(|w| w[0].0 < w[1].0));
+            let deltas = backend.deltas.lock().unwrap().clone();
+            assert_eq!(
+                deltas.iter().map(|&(_, d)| d).collect::<Vec<_>>(),
+                vec![2048, 1024, 2048, -2048, -1024]
+            );
+            // Sequence numbers must be strictly monotonic and unique.
+            assert!(deltas.windows(2).all(|w| w[0].0 < w[1].0));
 
-        // Replaying an already-applied seq is idempotent.
-        let first_seq = deltas[0].0;
-        backend.apply_delta(dev, first_seq, 2048).unwrap();
-        assert_eq!(backend.booked(), 0);
+            // Replaying an already-applied seq is idempotent.
+            let first_seq = deltas[0].0;
+            backend.apply_delta(dev, first_seq, 2048).unwrap();
+            assert_eq!(backend.booked(), 0);
+        })
     }
 
     #[test]
     fn private_reservation_add_nvml_live_clamps_and_reverts_exact_partial_bytes_on_drop() {
-        let test_scope = TestDeviceScope::new();
-        let _entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
-        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
+            let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
 
-        let partial = reserve(dev, 4096, NvmlPresence::Counted).unwrap();
-        partial.add_nvml_live(1024);
-        assert_eq!(nvml_counted_bytes(dev), 1024);
-        partial.add_nvml_live(512);
-        assert_eq!(nvml_counted_bytes(dev), 1536);
-        drop(partial);
-        assert_eq!(nvml_counted_bytes(dev), 0);
-        assert_eq!(reserved_bytes(dev), 0);
+            let partial = reserve(dev, 4096, NvmlPresence::Counted).unwrap();
+            partial.add_nvml_live(1024);
+            assert_eq!(nvml_counted_bytes(dev), 1024);
+            partial.add_nvml_live(512);
+            assert_eq!(nvml_counted_bytes(dev), 1536);
+            drop(partial);
+            assert_eq!(nvml_counted_bytes(dev), 0);
+            assert_eq!(reserved_bytes(dev), 0);
 
-        let full = reserve(dev, 2048, NvmlPresence::Counted).unwrap();
-        full.add_nvml_live(1024);
-        full.add_nvml_live(4096); // Clamped to remaining 1024.
-        assert_eq!(nvml_counted_bytes(dev), 2048);
-        full.mark_nvml_live(); // Idempotent once full.
-        assert_eq!(nvml_counted_bytes(dev), 2048);
-        drop(full);
-        assert_eq!(nvml_counted_bytes(dev), 0);
-        flush_releases();
-        assert_eq!(backend.booked(), 0);
+            let full = reserve(dev, 2048, NvmlPresence::Counted).unwrap();
+            full.add_nvml_live(1024);
+            full.add_nvml_live(4096); // Clamped to remaining 1024.
+            assert_eq!(nvml_counted_bytes(dev), 2048);
+            full.mark_nvml_live(); // Idempotent once full.
+            assert_eq!(nvml_counted_bytes(dev), 2048);
+            drop(full);
+            assert_eq!(nvml_counted_bytes(dev), 0);
+            flush_releases(background);
+            assert_eq!(backend.booked(), 0);
+        })
     }
 
     #[test]
     fn measure_process_settles_window_on_success_and_exits_cleanly_on_error() {
-        let test_scope = TestDeviceScope::new();
-        let _entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
-        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
-        set_process_bytes(dev, 500);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
+            let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+            set_process_bytes(dev, 500);
 
-        let err = measure_process::<u32, _>(dev, || {
-            Err(Error::Driver {
-                call: "cuGraphInstantiateWithParams",
-                code: sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
-                name: "CUDA_ERROR_OUT_OF_MEMORY",
-                message: "out of memory",
+            let err = measure_process::<u32, _>(background, dev, || {
+                Err(Error::Driver {
+                    call: "cuGraphInstantiateWithParams",
+                    code: sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
+                    name: "CUDA_ERROR_OUT_OF_MEMORY",
+                    message: "out of memory",
+                })
             })
-        })
-        .unwrap_err();
-        assert!(err.is_out_of_memory());
+            .unwrap_err();
+            assert!(err.is_out_of_memory());
 
-        let (out, added) = measure_process(dev, || Ok(42_u32)).unwrap();
-        assert_eq!(out, 42);
-        assert_eq!(added, 0);
-        assert_eq!(process_bytes(dev), 500);
-        assert_eq!(
-            *backend.events.lock().unwrap(),
-            vec!["begin", "end:Process:500", "begin", "end:Process:500"]
-        );
+            let (out, added) = measure_process(background, dev, || Ok(42_u32)).unwrap();
+            assert_eq!(out, 42);
+            assert_eq!(added, 0);
+            assert_eq!(process_bytes(dev), 500);
+            assert_eq!(
+                *backend.events.lock().unwrap(),
+                vec!["begin", "end:Process:500", "begin", "end:Process:500"]
+            );
+        })
     }
 
     /// Mock `StorageAccounting` that pauses a targeted delta (positive or negative) on a channel
@@ -2070,389 +2108,433 @@ mod tests {
 
     #[test]
     fn drop_never_blocks_when_release_rpc_is_stalled_and_delivers_on_worker_thread() {
-        let test_scope = TestDeviceScope::new();
-        let _entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let (backend, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(-1024, Ok(()));
-        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let (backend, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(-1024, Ok(()));
+            let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
 
-        let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
-        let dropper_tid = std::thread::current().id();
+            let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+            let dropper_tid = std::thread::current().id();
 
-        // Dropping `r1` MUST return immediately even though the backend blocks on `-1024`.
-        drop(r1);
-        assert_eq!(reserved_bytes(dev), 0);
+            // Dropping `r1` MUST return immediately even though the backend blocks on `-1024`.
+            drop(r1);
+            assert_eq!(reserved_bytes(dev), 0);
 
-        // Background worker thread has now entered the blocked `-1024` RPC.
-        entered_rx.recv().unwrap();
-        unblock_tx.send(()).unwrap();
-        flush_releases();
+            // Background worker thread has now entered the blocked `-1024` RPC.
+            entered_rx.recv().unwrap();
+            unblock_tx.send(()).unwrap();
+            flush_releases(background);
 
-        assert_eq!(backend.server_bytes(), 0);
-        let history = backend.history.lock().unwrap();
-        let release_entry = history.iter().find(|&&(_, d, _)| d == -1024).unwrap();
-        assert_ne!(
-            release_entry.2, dropper_tid,
-            "negative delta must be sent on the dedicated private-accounting thread, not inside Drop"
-        );
+            assert_eq!(backend.server_bytes(), 0);
+            let history = backend.history.lock().unwrap();
+            let release_entry = history.iter().find(|&&(_, d, _)| d == -1024).unwrap();
+            assert_ne!(
+                release_entry.2, dropper_tid,
+                "negative delta must be sent on the dedicated private-accounting thread, not inside Drop"
+            );
+        })
     }
 
     #[test]
     fn concurrent_drop_during_blocked_reserve_settles_exact_on_success_and_quota_refusal() {
-        let test_scope = TestDeviceScope::new();
-        let _entered = test_scope.enter();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
 
-        // Case 1: concurrent drop while raising reserve succeeds -> net total stays exact.
-        let dev_ok = DeviceId(0);
-        let (backend_ok, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(4096, Ok(()));
-        let _reg_ok = register(
-            dev_ok,
-            Arc::clone(&backend_ok) as Arc<dyn StorageAccounting>,
-        )
-        .unwrap();
+            // Case 1: concurrent drop while raising reserve succeeds -> net total stays exact.
+            let dev_ok = DeviceId(0);
+            let (backend_ok, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(4096, Ok(()));
+            let _reg_ok = register(
+                dev_ok,
+                Arc::clone(&backend_ok) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
 
-        let r1 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
-        let r2 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
-        let ok_scope = test_scope.clone();
-        let reserver = std::thread::spawn(move || {
-            let _entered = ok_scope.enter();
-            reserve(dev_ok, 4096, NvmlPresence::Counted)
-        });
-        entered_rx.recv().unwrap();
+            let r1 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
+            let r2 = reserve(dev_ok, 1024, NvmlPresence::Counted).unwrap();
+            let ok_scope = test_scope.clone();
+            let reserver = std::thread::spawn(move || {
+                let _entered = ok_scope.enter();
+                reserve(dev_ok, 4096, NvmlPresence::Counted)
+            });
+            entered_rx.recv().unwrap();
 
-        drop(r1);
-        assert_eq!(reserved_bytes(dev_ok), 1024);
-        flush_releases();
-        assert_eq!(backend_ok.server_bytes(), 1024);
+            drop(r1);
+            assert_eq!(reserved_bytes(dev_ok), 1024);
+            flush_releases(background);
+            assert_eq!(backend_ok.server_bytes(), 1024);
 
-        unblock_tx.send(()).unwrap();
-        let r3 = reserver.join().unwrap().unwrap();
-        assert_eq!(reserved_bytes(dev_ok), 5120);
-        assert_eq!(backend_ok.server_bytes(), 5120);
+            unblock_tx.send(()).unwrap();
+            let r3 = reserver.join().unwrap().unwrap();
+            assert_eq!(reserved_bytes(dev_ok), 5120);
+            assert_eq!(backend_ok.server_bytes(), 5120);
 
-        drop(r2);
-        drop(r3);
-        flush_releases();
-        assert_eq!(reserved_bytes(dev_ok), 0);
-        assert_eq!(backend_ok.server_bytes(), 0);
+            drop(r2);
+            drop(r3);
+            flush_releases(background);
+            assert_eq!(reserved_bytes(dev_ok), 0);
+            assert_eq!(backend_ok.server_bytes(), 0);
 
-        // Case 2: concurrent drop while raising reserve hits Error::Quota -> surviving bytes exact.
-        let dev_err = DeviceId(1);
-        let (backend_err, entered_rx, unblock_tx) =
-            BlockingDeltaAccounting::new(4096, Err(Error::Quota("device budget full".to_owned())));
-        let _reg_err = register(
-            dev_err,
-            Arc::clone(&backend_err) as Arc<dyn StorageAccounting>,
-        )
-        .unwrap();
+            // Case 2: concurrent drop while raising reserve hits Error::Quota -> surviving bytes exact.
+            let dev_err = DeviceId(1);
+            let (backend_err, entered_rx, unblock_tx) = BlockingDeltaAccounting::new(
+                4096,
+                Err(Error::Quota("device budget full".to_owned())),
+            );
+            let _reg_err = register(
+                dev_err,
+                Arc::clone(&backend_err) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
 
-        let a1 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
-        let a2 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
-        let err_scope = test_scope.clone();
-        let reserver = std::thread::spawn(move || {
-            let _entered = err_scope.enter();
-            reserve(dev_err, 4096, NvmlPresence::Counted)
-        });
-        entered_rx.recv().unwrap();
+            let a1 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
+            let a2 = reserve(dev_err, 1024, NvmlPresence::Counted).unwrap();
+            let err_scope = test_scope.clone();
+            let reserver = std::thread::spawn(move || {
+                let _entered = err_scope.enter();
+                reserve(dev_err, 4096, NvmlPresence::Counted)
+            });
+            entered_rx.recv().unwrap();
 
-        drop(a1);
-        flush_releases();
-        assert_eq!(reserved_bytes(dev_err), 1024);
-        assert_eq!(backend_err.server_bytes(), 1024);
+            drop(a1);
+            flush_releases(background);
+            assert_eq!(reserved_bytes(dev_err), 1024);
+            assert_eq!(backend_err.server_bytes(), 1024);
 
-        unblock_tx.send(()).unwrap();
-        let err = reserver.join().unwrap().unwrap_err();
-        assert!(err.is_quota());
-        assert_eq!(reserved_bytes(dev_err), 1024);
-        assert_eq!(backend_err.server_bytes(), 1024);
+            unblock_tx.send(()).unwrap();
+            let err = reserver.join().unwrap().unwrap_err();
+            assert!(err.is_quota());
+            assert_eq!(reserved_bytes(dev_err), 1024);
+            assert_eq!(backend_err.server_bytes(), 1024);
 
-        drop(a2);
-        flush_releases();
-        assert_eq!(reserved_bytes(dev_err), 0);
-        assert_eq!(backend_err.server_bytes(), 0);
+            drop(a2);
+            flush_releases(background);
+            assert_eq!(reserved_bytes(dev_err), 0);
+            assert_eq!(backend_err.server_bytes(), 0);
+        })
     }
 
     #[test]
     fn isolated_private_scope_separates_budget_and_routes_cross_thread_drops() {
-        let test_scope = TestDeviceScope::new();
-        let _test_entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let serving_backend = Arc::new(MockAccounting::new(100_000, vec![]));
-        let sanitizer_backend = Arc::new(MockAccounting::new(8_192, vec![]));
-        let _serving_reg = register(
-            dev,
-            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
-        )
-        .unwrap();
-
-        let serving_res = reserve(dev, 4_096, NvmlPresence::Counted).unwrap();
-        serving_res.mark_nvml_live();
-        assert_eq!(reserved_bytes(dev), 4_096);
-        assert_eq!(nvml_counted_bytes(dev), 4_096);
-
-        let scope = PrivateScope::new();
-        let sanitizer_res = {
-            let _entered = scope.enter();
-            assert!(!is_registered(dev));
-            let _san_reg = register(
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _test_entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let serving_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+            let sanitizer_backend = Arc::new(MockAccounting::new(8_192, vec![]));
+            let _serving_reg = register(
                 dev,
-                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
             )
             .unwrap();
-            assert!(is_registered(dev));
 
-            let res = reserve(dev, 6_144, NvmlPresence::Counted).unwrap();
-            res.mark_nvml_live();
-            assert_eq!(reserved_bytes(dev), 6_144);
+            let serving_res = reserve(dev, 4_096, NvmlPresence::Counted).unwrap();
+            serving_res.mark_nvml_live();
+            assert_eq!(reserved_bytes(dev), 4_096);
+            assert_eq!(nvml_counted_bytes(dev), 4_096);
+
+            let scope = PrivateScope::new();
+            let sanitizer_res = {
+                let _entered = scope.enter();
+                assert!(!is_registered(dev));
+                let _san_reg = register(
+                    dev,
+                    Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+                assert!(is_registered(dev));
+
+                let res = reserve(dev, 6_144, NvmlPresence::Counted).unwrap();
+                res.mark_nvml_live();
+                assert_eq!(reserved_bytes(dev), 6_144);
+                assert_eq!(scope.reserved_bytes(dev), 6_144);
+                // Physical NVML counter includes both serving and sanitizer VMM allocations.
+                assert_eq!(nvml_counted_bytes(dev), 10_240);
+
+                // Exceeding sanitizer's 8 KiB limit fails fast without touching serving's 100 KiB budget.
+                let over = reserve(dev, 4_096, NvmlPresence::Counted);
+                assert!(over.is_err());
+
+                // Settling driver bytes inside the isolated scope updates the scope and device
+                // `isolated_driver_bytes` without touching serving's `process_bytes`.
+                let window =
+                    MeasuredWindow::enter_for_test(background, dev, StorageTag::Process, 0, None)
+                        .unwrap();
+                window.settle_total(2_048).unwrap();
+                assert_eq!(scope.driver_bytes(dev), 2_048);
+                assert_eq!(scope.total_bytes(dev), 8_192);
+                assert_eq!(
+                    entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                    2_048
+                );
+                assert_eq!(process_bytes(dev), 0);
+
+                drop(_san_reg);
+                res
+            };
+
+            // Serving scope saw zero deltas from the sanitizer scope; sanitizer scope saw the
+            // accepted +6 KiB reservation and the rejected +4 KiB attempt, leaving 6 KiB booked.
+            assert_eq!(reserved_bytes(dev), 4_096);
             assert_eq!(scope.reserved_bytes(dev), 6_144);
-            // Physical NVML counter includes both serving and sanitizer VMM allocations.
-            assert_eq!(nvml_counted_bytes(dev), 10_240);
+            assert_eq!(
+                serving_backend
+                    .deltas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(_, delta)| delta)
+                    .collect::<Vec<_>>(),
+                vec![4_096]
+            );
+            assert_eq!(
+                sanitizer_backend
+                    .deltas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(_, delta)| delta)
+                    .collect::<Vec<_>>(),
+                vec![6_144, 4_096]
+            );
 
-            // Exceeding sanitizer's 8 KiB limit fails fast without touching serving's 100 KiB budget.
-            let over = reserve(dev, 4_096, NvmlPresence::Counted);
-            assert!(over.is_err());
+            // Dropping the sanitizer reservation on a different thread (simulating `cuda-reclaim`
+            // outside the scope) lowers the sanitizer scope's budget and `nvml_counted_bytes`,
+            // never touching serving's 4096 bytes.
+            std::thread::spawn(move || drop(sanitizer_res))
+                .join()
+                .unwrap();
+            assert_eq!(scope.reserved_bytes(dev), 0);
+            assert_eq!(reserved_bytes(dev), 4_096);
+            assert_eq!(nvml_counted_bytes(dev), 4_096);
 
-            // Settling driver bytes inside the isolated scope updates the scope and device
-            // `isolated_driver_bytes` without touching serving's `process_bytes`.
-            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
-            window.settle_total(2_048).unwrap();
-            assert_eq!(scope.driver_bytes(dev), 2_048);
-            assert_eq!(scope.total_bytes(dev), 8_192);
+            // Dropping the isolated scope clears any leftover `isolated_driver_bytes`.
+            drop(scope);
             assert_eq!(
                 entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                2_048
+                0
             );
-            assert_eq!(process_bytes(dev), 0);
 
-            drop(_san_reg);
-            res
-        };
-
-        // Serving scope saw zero deltas from the sanitizer scope; sanitizer scope saw the
-        // accepted +6 KiB reservation and the rejected +4 KiB attempt, leaving 6 KiB booked.
-        assert_eq!(reserved_bytes(dev), 4_096);
-        assert_eq!(scope.reserved_bytes(dev), 6_144);
-        assert_eq!(
-            serving_backend
-                .deltas
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|&(_, delta)| delta)
-                .collect::<Vec<_>>(),
-            vec![4_096]
-        );
-        assert_eq!(
-            sanitizer_backend
-                .deltas
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|&(_, delta)| delta)
-                .collect::<Vec<_>>(),
-            vec![6_144, 4_096]
-        );
-
-        // Dropping the sanitizer reservation on a different thread (simulating `cuda-reclaim`
-        // outside the scope) lowers the sanitizer scope's budget and `nvml_counted_bytes`,
-        // never touching serving's 4096 bytes.
-        std::thread::spawn(move || drop(sanitizer_res))
-            .join()
-            .unwrap();
-        assert_eq!(scope.reserved_bytes(dev), 0);
-        assert_eq!(reserved_bytes(dev), 4_096);
-        assert_eq!(nvml_counted_bytes(dev), 4_096);
-
-        // Dropping the isolated scope clears any leftover `isolated_driver_bytes`.
-        drop(scope);
-        assert_eq!(
-            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-            0
-        );
-
-        drop(serving_res);
-        assert_eq!(reserved_bytes(dev), 0);
-        assert_eq!(nvml_counted_bytes(dev), 0);
+            drop(serving_res);
+            assert_eq!(reserved_bytes(dev), 0);
+            assert_eq!(nvml_counted_bytes(dev), 0);
+        })
     }
 
     #[test]
     fn isolated_scope_conservation_delta_ignores_unsettled_serving_driver_memory() {
-        const MIB: u64 = 1024 * 1024;
-        let test_scope = TestDeviceScope::new();
-        let _test_entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
-        let sanitizer_a_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
-        let sanitizer_b_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            const MIB: u64 = 1024 * 1024;
+            let test_scope = TestDeviceScope::new();
+            let _test_entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+            let sanitizer_a_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+            let sanitizer_b_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
 
-        let _serving_reg = register(
-            dev,
-            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
-        )
-        .unwrap();
-        // Live serving settled 948 MiB (`entry.process_bytes`), while a co-resident new epoch
-        // accumulated 3,024 MiB of unsettled driver memory (`raw_driver = 3,972 MiB`, reproducing
-        // the `pd` overlapped EarlySanitizer failure).
-        set_process_bytes(dev, 948 * MIB);
-        let mut raw_driver = 3_972 * MIB;
-
-        let scope_a = PrivateScope::new();
-        let scope_b = PrivateScope::new();
-
-        // 1. In-window module load (+8 MiB) in isolated `scope_a` via `settle_observed_with`
-        //    and empty `settle_current_with`: MUST attribute ONLY +8 MiB (0 bytes of serving's
-        //    3,024 MiB unsettled memory!).
-        {
-            let _entered = scope_a.enter();
-            let _reg_a = register(
+            let _serving_reg = register(
                 dev,
-                Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
+                Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
             )
             .unwrap();
+            // Live serving settled 948 MiB (`entry.process_bytes`), while a co-resident new epoch
+            // accumulated 3,024 MiB of unsettled driver memory (`raw_driver = 3,972 MiB`, reproducing
+            // the `pd` overlapped EarlySanitizer failure).
+            set_process_bytes(dev, 948 * MIB);
+            let mut raw_driver = 3_972 * MIB;
 
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
-                    .unwrap();
-            raw_driver += 8 * MIB;
-            let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
-            assert_eq!(settled, 8 * MIB);
-            assert_eq!(delta, (8 * MIB) as i64);
-            assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
-            assert_eq!(
-                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                8 * MIB
-            );
-            assert_eq!(process_bytes(dev), 948 * MIB);
+            let scope_a = PrivateScope::new();
+            let scope_b = PrivateScope::new();
 
-            // Empty `settle_current_with` syncs `scope_a` without pulling in unsettled bytes.
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
-                    .unwrap();
-            let current = window.settle_current_with(Some(raw_driver)).unwrap();
-            assert_eq!(current, 8 * MIB);
-            assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
-        }
-
-        // 2. Out-of-window collective (`ncclCommInitRankConfig`, +1,450 MiB) in `scope_a`,
-        //    overlapping concurrently with:
-        //    (a) live serving sweeping its 3,024 MiB unsettled memory via `settle_warm` (no raw
-        //        growth, MUST NOT double-subtract from `scope_a`);
-        //    (b) live serving instantiating graphs (+200 MiB inside a serving `MeasuredWindow`,
-        //        MUST subtract cleanly via `serving_driver_delta`);
-        //    (c) sibling isolated `scope_b` allocating +300 MiB (MUST subtract via `total_isolated`);
-        //    (d) an inner nested `MeasuredWindow` inside `scope_a` allocating +80 MiB (MUST NOT
-        //        double-count!).
-        let snap_a = snapshot_driver_for_test(dev, raw_driver);
-
-        // (a) Serving sweeps unsettled memory (`before == after == 3,972 MiB`): `process_bytes`
-        //     jumps to 3,972 MiB while `serving_driver_delta` stays 0.
-        {
-            let before_serving =
-                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-            let window = MeasuredWindow::enter_for_test(
-                dev,
-                StorageTag::Process,
-                process_bytes(dev),
-                Some(before_serving),
-            )
-            .unwrap();
-            let (settled, delta) = window.settle_observed_with(Some(before_serving)).unwrap();
-            assert_eq!(settled, before_serving);
-            assert_eq!(delta, 0);
-        }
-
-        // (b) Serving instantiates graphs (+200 MiB inside a serving window).
-        {
-            let before_serving =
-                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-            let window = MeasuredWindow::enter_for_test(
-                dev,
-                StorageTag::Process,
-                process_bytes(dev),
-                Some(before_serving),
-            )
-            .unwrap();
-            raw_driver += 200 * MIB;
-            let after_serving =
-                raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-            let (_, delta) = window.settle_observed_with(Some(after_serving)).unwrap();
-            assert_eq!(delta, (200 * MIB) as i64);
-        }
-
-        // (c) Sibling `scope_b` allocates +300 MiB in-window.
-        {
-            let _entered = scope_b.enter();
-            let _reg_b = register(
-                dev,
-                Arc::clone(&sanitizer_b_backend) as Arc<dyn StorageAccounting>,
-            )
-            .unwrap();
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
-                    .unwrap();
-            raw_driver += 300 * MIB;
-            let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
-            assert_eq!(settled, 300 * MIB);
-            assert_eq!(delta, (300 * MIB) as i64);
-        }
-
-        // (d) Inner nested window inside `scope_a` adds +80 MiB, plus out-of-window NCCL +1,450 MiB.
-        {
-            let _entered = scope_a.enter();
-            let _reg_a = register(
-                dev,
-                Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
-            )
-            .unwrap();
-
-            let nested =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
-                    .unwrap();
-            raw_driver += 80 * MIB;
-            let (nested_settled, _) = nested.settle_observed_with(Some(raw_driver)).unwrap();
-            assert_eq!(nested_settled, 88 * MIB);
-
-            raw_driver += 1_450 * MIB;
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
-                    .unwrap();
-            let (settled, net_delta) = window
-                .settle_observed_since_with(Some(snap_a), Some(raw_driver))
+            // 1. In-window module load (+8 MiB) in isolated `scope_a` via `settle_observed_with`
+            //    and empty `settle_current_with`: MUST attribute ONLY +8 MiB (0 bytes of serving's
+            //    3,024 MiB unsettled memory!).
+            {
+                let _entered = scope_a.enter();
+                let _reg_a = register(
+                    dev,
+                    Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
+                )
                 .unwrap();
-            assert_eq!(net_delta, (1_450 * MIB) as i64);
-            assert_eq!(settled, (8 + 80 + 1_450) * MIB);
-            assert_eq!(scope_a.driver_bytes(dev), 1_538 * MIB);
-            assert_eq!(
-                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                (1_538 + 300) * MIB
-            );
 
-            // 3. Out-of-window `ncclCommDestroy` (-1,450 MiB) while sibling `scope_b` drops
-            //    (-300 MiB) concurrently: `scope_a` returns cleanly to 88 MiB!
-            let snap_destroy = snapshot_driver_for_test(dev, raw_driver);
-            raw_driver -= 300 * MIB;
-            drop(scope_b);
-            raw_driver -= 1_450 * MIB;
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
-                    .unwrap();
-            let (settled, destroy_delta) = window
-                .settle_observed_since_with(Some(snap_destroy), Some(raw_driver))
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Sanitizer,
+                    0,
+                    Some(raw_driver),
+                )
                 .unwrap();
-            assert_eq!(destroy_delta, -((1_450 * MIB) as i64));
-            assert_eq!(settled, 88 * MIB);
-            assert_eq!(scope_a.driver_bytes(dev), 88 * MIB);
+                raw_driver += 8 * MIB;
+                let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
+                assert_eq!(settled, 8 * MIB);
+                assert_eq!(delta, (8 * MIB) as i64);
+                assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
+                assert_eq!(
+                    entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                    8 * MIB
+                );
+                assert_eq!(process_bytes(dev), 948 * MIB);
+
+                // Empty `settle_current_with` syncs `scope_a` without pulling in unsettled bytes.
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Sanitizer,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                let current = window.settle_current_with(Some(raw_driver)).unwrap();
+                assert_eq!(current, 8 * MIB);
+                assert_eq!(scope_a.driver_bytes(dev), 8 * MIB);
+            }
+
+            // 2. Out-of-window collective (`ncclCommInitRankConfig`, +1,450 MiB) in `scope_a`,
+            //    overlapping concurrently with:
+            //    (a) live serving sweeping its 3,024 MiB unsettled memory via `settle_warm` (no raw
+            //        growth, MUST NOT double-subtract from `scope_a`);
+            //    (b) live serving instantiating graphs (+200 MiB inside a serving `MeasuredWindow`,
+            //        MUST subtract cleanly via `serving_driver_delta`);
+            //    (c) sibling isolated `scope_b` allocating +300 MiB (MUST subtract via `total_isolated`);
+            //    (d) an inner nested `MeasuredWindow` inside `scope_a` allocating +80 MiB (MUST NOT
+            //        double-count!).
+            let snap_a = snapshot_driver_for_test(dev, raw_driver);
+
+            // (a) Serving sweeps unsettled memory (`before == after == 3,972 MiB`): `process_bytes`
+            //     jumps to 3,972 MiB while `serving_driver_delta` stays 0.
+            {
+                let before_serving =
+                    raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    process_bytes(dev),
+                    Some(before_serving),
+                )
+                .unwrap();
+                let (settled, delta) = window.settle_observed_with(Some(before_serving)).unwrap();
+                assert_eq!(settled, before_serving);
+                assert_eq!(delta, 0);
+            }
+
+            // (b) Serving instantiates graphs (+200 MiB inside a serving window).
+            {
+                let before_serving =
+                    raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    process_bytes(dev),
+                    Some(before_serving),
+                )
+                .unwrap();
+                raw_driver += 200 * MIB;
+                let after_serving =
+                    raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+                let (_, delta) = window.settle_observed_with(Some(after_serving)).unwrap();
+                assert_eq!(delta, (200 * MIB) as i64);
+            }
+
+            // (c) Sibling `scope_b` allocates +300 MiB in-window.
+            {
+                let _entered = scope_b.enter();
+                let _reg_b = register(
+                    dev,
+                    Arc::clone(&sanitizer_b_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Sanitizer,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                raw_driver += 300 * MIB;
+                let (settled, delta) = window.settle_observed_with(Some(raw_driver)).unwrap();
+                assert_eq!(settled, 300 * MIB);
+                assert_eq!(delta, (300 * MIB) as i64);
+            }
+
+            // (d) Inner nested window inside `scope_a` adds +80 MiB, plus out-of-window NCCL +1,450 MiB.
+            {
+                let _entered = scope_a.enter();
+                let _reg_a = register(
+                    dev,
+                    Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+
+                let nested = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Sanitizer,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                raw_driver += 80 * MIB;
+                let (nested_settled, _) = nested.settle_observed_with(Some(raw_driver)).unwrap();
+                assert_eq!(nested_settled, 88 * MIB);
+
+                raw_driver += 1_450 * MIB;
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                let (settled, net_delta) = window
+                    .settle_observed_since_with(Some(snap_a), Some(raw_driver))
+                    .unwrap();
+                assert_eq!(net_delta, (1_450 * MIB) as i64);
+                assert_eq!(settled, (8 + 80 + 1_450) * MIB);
+                assert_eq!(scope_a.driver_bytes(dev), 1_538 * MIB);
+                assert_eq!(
+                    entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                    (1_538 + 300) * MIB
+                );
+
+                // 3. Out-of-window `ncclCommDestroy` (-1,450 MiB) while sibling `scope_b` drops
+                //    (-300 MiB) concurrently: `scope_a` returns cleanly to 88 MiB!
+                let snap_destroy = snapshot_driver_for_test(dev, raw_driver);
+                raw_driver -= 300 * MIB;
+                drop(scope_b);
+                raw_driver -= 1_450 * MIB;
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                let (settled, destroy_delta) = window
+                    .settle_observed_since_with(Some(snap_destroy), Some(raw_driver))
+                    .unwrap();
+                assert_eq!(destroy_delta, -((1_450 * MIB) as i64));
+                assert_eq!(settled, 88 * MIB);
+                assert_eq!(scope_a.driver_bytes(dev), 88 * MIB);
+                assert_eq!(
+                    entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                    88 * MIB
+                );
+            }
+
+            drop(scope_a);
             assert_eq!(
                 entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-                88 * MIB
+                0
             );
-        }
-
-        drop(scope_a);
-        assert_eq!(
-            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
-            0
-        );
+        })
     }
 
     /// A live serving out-of-window operation settled since a snapshot that a concurrent serving
@@ -2461,103 +2543,123 @@ mod tests {
     /// scope settling since an earlier snapshot keeps exactly its own bytes.
     #[test]
     fn serving_settle_since_subtracts_concurrent_serving_windows_and_conserves_driver_bytes() {
-        const MIB: u64 = 1024 * 1024;
-        let test_scope = TestDeviceScope::new();
-        let _test_entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
-        let sanitizer_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
-        let _serving_reg = register(
-            dev,
-            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
-        )
-        .unwrap();
-        set_process_bytes(dev, 1_000 * MIB);
-        let mut raw_driver = 1_000 * MIB;
-
-        // An isolated sanitizer scope holds 80 MiB settled in its own window.
-        let scope = PrivateScope::new();
-        {
-            let _entered = scope.enter();
-            let _reg = register(
+        crate::background::run(crate::Admission::Immediate, |background| {
+            const MIB: u64 = 1024 * 1024;
+            let test_scope = TestDeviceScope::new();
+            let _test_entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+            let sanitizer_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+            let _serving_reg = register(
                 dev,
-                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
             )
             .unwrap();
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
-                    .unwrap();
-            raw_driver += 80 * MIB;
-            let (settled, _) = window.settle_observed_with(Some(raw_driver)).unwrap();
-            assert_eq!(settled, 80 * MIB);
-        }
+            set_process_bytes(dev, 1_000 * MIB);
+            let mut raw_driver = 1_000 * MIB;
 
-        // Both an out-of-window serving operation (`Communicator::init_nccl` of a new epoch) and
-        // an out-of-window sanitizer operation snapshot the device before anything below.
-        let serving_snap = snapshot_driver_for_test(dev, raw_driver);
-        let sanitizer_snap = snapshot_driver_for_test(dev, raw_driver);
-        let serving_before = entry_for(dev).serving_driver_delta.load(Ordering::Acquire);
-        let isolated_before = entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-        let raw_before = raw_driver;
-
-        // A concurrent serving window (a cold bucket's graph capture) grows by 100 MiB.
-        {
-            let before = raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-            let window = MeasuredWindow::enter_for_test(
-                dev,
-                StorageTag::Process,
-                process_bytes(dev),
-                Some(before),
-            )
-            .unwrap();
-            raw_driver += 100 * MIB;
-            let after = raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
-            let (_, delta) = window.settle_observed_with(Some(after)).unwrap();
-            assert_eq!(delta, (100 * MIB) as i64);
-        }
-
-        // The out-of-window serving operation allocates 200 MiB and settles since its snapshot:
-        // only its own 200 MiB is its delta, not the window's 100 MiB again.
-        raw_driver += 200 * MIB;
-        {
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
-                    .unwrap();
-            let (settled, delta) = window
-                .settle_observed_since_with(Some(serving_snap), Some(raw_driver))
+            // An isolated sanitizer scope holds 80 MiB settled in its own window.
+            let scope = PrivateScope::new();
+            {
+                let _entered = scope.enter();
+                let _reg = register(
+                    dev,
+                    Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                )
                 .unwrap();
-            assert_eq!(delta, (200 * MIB) as i64);
-            assert_eq!(settled, raw_driver - 80 * MIB);
-        }
-        let serving_grown =
-            entry_for(dev).serving_driver_delta.load(Ordering::Acquire) - serving_before;
-        let isolated_grown =
-            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire) - isolated_before;
-        assert_eq!(serving_grown, (300 * MIB) as i64);
-        assert_eq!(
-            serving_grown + isolated_grown as i64,
-            (raw_driver - raw_before) as i64,
-            "serving and isolated growth must account for every raw driver byte exactly once"
-        );
-
-        // The sanitizer's out-of-window operation allocated nothing of its own: it settles since
-        // its snapshot to exactly its 80 MiB, not 80 - 100 MiB saturated to zero.
-        {
-            let _entered = scope.enter();
-            let _reg = register(
-                dev,
-                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
-            )
-            .unwrap();
-            let window =
-                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
-                    .unwrap();
-            let (settled, net_delta) = window
-                .settle_observed_since_with(Some(sanitizer_snap), Some(raw_driver))
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Sanitizer,
+                    0,
+                    Some(raw_driver),
+                )
                 .unwrap();
-            assert_eq!(net_delta, 0);
-            assert_eq!(settled, 80 * MIB);
-            assert_eq!(scope.driver_bytes(dev), 80 * MIB);
-        }
+                raw_driver += 80 * MIB;
+                let (settled, _) = window.settle_observed_with(Some(raw_driver)).unwrap();
+                assert_eq!(settled, 80 * MIB);
+            }
+
+            // Both an out-of-window serving operation (`Communicator::init_nccl` of a new epoch) and
+            // an out-of-window sanitizer operation snapshot the device before anything below.
+            let serving_snap = snapshot_driver_for_test(dev, raw_driver);
+            let sanitizer_snap = snapshot_driver_for_test(dev, raw_driver);
+            let serving_before = entry_for(dev).serving_driver_delta.load(Ordering::Acquire);
+            let isolated_before = entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let raw_before = raw_driver;
+
+            // A concurrent serving window (a cold bucket's graph capture) grows by 100 MiB.
+            {
+                let before =
+                    raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    process_bytes(dev),
+                    Some(before),
+                )
+                .unwrap();
+                raw_driver += 100 * MIB;
+                let after =
+                    raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+                let (_, delta) = window.settle_observed_with(Some(after)).unwrap();
+                assert_eq!(delta, (100 * MIB) as i64);
+            }
+
+            // The out-of-window serving operation allocates 200 MiB and settles since its snapshot:
+            // only its own 200 MiB is its delta, not the window's 100 MiB again.
+            raw_driver += 200 * MIB;
+            {
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                let (settled, delta) = window
+                    .settle_observed_since_with(Some(serving_snap), Some(raw_driver))
+                    .unwrap();
+                assert_eq!(delta, (200 * MIB) as i64);
+                assert_eq!(settled, raw_driver - 80 * MIB);
+            }
+            let serving_grown =
+                entry_for(dev).serving_driver_delta.load(Ordering::Acquire) - serving_before;
+            let isolated_grown =
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire) - isolated_before;
+            assert_eq!(serving_grown, (300 * MIB) as i64);
+            assert_eq!(
+                serving_grown + isolated_grown as i64,
+                (raw_driver - raw_before) as i64,
+                "serving and isolated growth must account for every raw driver byte exactly once"
+            );
+
+            // The sanitizer's out-of-window operation allocated nothing of its own: it settles since
+            // its snapshot to exactly its 80 MiB, not 80 - 100 MiB saturated to zero.
+            {
+                let _entered = scope.enter();
+                let _reg = register(
+                    dev,
+                    Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+                let window = MeasuredWindow::enter_for_test(
+                    background,
+                    dev,
+                    StorageTag::Process,
+                    0,
+                    Some(raw_driver),
+                )
+                .unwrap();
+                let (settled, net_delta) = window
+                    .settle_observed_since_with(Some(sanitizer_snap), Some(raw_driver))
+                    .unwrap();
+                assert_eq!(net_delta, 0);
+                assert_eq!(settled, 80 * MIB);
+                assert_eq!(scope.driver_bytes(dev), 80 * MIB);
+            }
+        })
     }
 }

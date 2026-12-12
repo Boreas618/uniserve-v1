@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::Background;
 use crate::driver::{driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
@@ -98,15 +99,18 @@ impl Drop for Slab {
         if reclaim::discarding() {
             return;
         }
-        let pointer = self.pointer.as_ptr();
-        let _ = in_context(context.raw(), |driver| {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
-            // SAFETY: `pointer` was allocated by `cuMemHostAlloc` in `context` and every
-            // `PinnedBuffer` holding an `Arc<Slab>` has already dropped.
-            driver.check(
-                unsafe { driver.mem_free_host(pointer.cast()) },
-                "cuMemFreeHost",
-            )
+        // `cuMemFreeHost` holds the driver's resource lock: it runs on the release thread.
+        let pointer = self.pointer.as_ptr() as usize;
+        reclaim::defer(move |background| {
+            in_context(context.raw(), |driver| {
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
+                // SAFETY: `pointer` was allocated by `cuMemHostAlloc` in `context` and every
+                // `PinnedBuffer` holding an `Arc<Slab>` has already dropped.
+                driver.check(
+                    unsafe { driver.mem_free_host(pointer as *mut std::ffi::c_void) },
+                    "cuMemFreeHost",
+                )
+            })
         });
     }
 }
@@ -156,14 +160,19 @@ fn prefer_numa_node(pointer: *mut u8, bytes: usize, node: u32) {
     }
 }
 
-fn allocate_cuda_slab(device: DeviceId, key: DomainKey, bytes: usize) -> Result<Arc<Slab>> {
+fn allocate_cuda_slab(
+    background: &Background,
+    device: DeviceId,
+    key: DomainKey,
+    bytes: usize,
+) -> Result<Arc<Slab>> {
     let context = PrimaryContext::retain(device)?;
     let _guard = context.enter()?;
     let driver = driver()?;
 
     let mut pointer = std::ptr::null_mut();
     {
-        let _gate = crate::driver_gate::enter_driver_op("cuMemHostAlloc");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
         driver.check(
             // SAFETY: the driver writes a newly allocated portable, device-mapped pinned host
             // pointer into `pointer`.
@@ -193,7 +202,7 @@ fn allocate_cuda_slab(device: DeviceId, key: DomainKey, bytes: usize) -> Result<
         },
         "cuMemHostGetDevicePointer_v2",
     ) {
-        let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
         // SAFETY: release the slab we just allocated before returning the error.
         let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
         return Err(error);
@@ -299,9 +308,11 @@ fn warm_pinned_in(
 /// Tracks per-device reservations under a per-domain warmup lock so concurrent ranks sharing a
 /// NUMA domain sum their reservations without TOCTOU over-allocation or under-provisioning, and
 /// repeated calls for the same device are idempotent.
-pub fn warm_pinned(device: DeviceId, bytes: usize) -> Result<()> {
+pub fn warm_pinned(background: &Background, device: DeviceId, bytes: usize) -> Result<()> {
     let key = domain_key(device);
-    warm_pinned_in(&DOMAINS, device, key, bytes, allocate_cuda_slab)
+    warm_pinned_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
+        allocate_cuda_slab(background, device, key, bytes)
+    })
 }
 
 /// Device-mapped page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across
@@ -344,7 +355,7 @@ impl PinnedBuffer {
 
     /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local slab
     /// pool.
-    pub fn new(device: DeviceId, bytes: usize) -> Result<Self> {
+    pub fn new(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
         if bytes == 0 {
             return Err(Error::invalid("allocation size must be positive"));
         }
@@ -377,7 +388,7 @@ impl PinnedBuffer {
         let geometric = total_bytes.checked_next_power_of_two().unwrap_or(floor);
         let slab_bytes = floor.max(geometric);
 
-        let slab = allocate_cuda_slab(device, key, slab_bytes)?;
+        let slab = allocate_cuda_slab(background, device, key, slab_bytes)?;
         let offset = slab
             .try_alloc(aligned)
             .ok_or_else(|| Error::invalid("fresh pinned slab did not satisfy its first slice"))?;
