@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::core::{Core, WRITER, nanos};
 use super::events::{Event, Kind};
-use super::stats::Instrument;
+use super::stats::{Instrument, Table};
 pub use proto::series::Window;
 
 /// The `stats` table, by metric name.
@@ -49,6 +49,30 @@ impl Stats {
         }
     }
 
+    /// The window of every series of each metric of `names` over the last `span`
+    /// ([`Series::window`]), in the order of `names`. The store is read once, so the windows
+    /// are of one state of the table.
+    pub(crate) fn windows(&self, names: &[String], span: Duration) -> Vec<Window> {
+        self.read(names, Range::last(&self.core, span))
+    }
+
+    /// The window of every series of each metric of `names` over the last `span` of completed
+    /// fine buckets ([`Series::completed`]), in the order of `names`. The store is read once,
+    /// so the windows are of one state of the table.
+    pub(crate) fn completed(&self, names: &[String], span: Duration) -> Vec<Window> {
+        self.read(names, Range::completed(&self.core, span))
+    }
+
+    /// One read of the store for the window over `range` of each metric of `names`.
+    fn read(&self, names: &[String], range: Range) -> Vec<Window> {
+        self.core.read_stats(range.now, |table| {
+            names
+                .iter()
+                .map(|name| self.series(name).fold(table, &range, None).window())
+                .collect()
+        })
+    }
+
     /// Returns `(current_generation, dirty_metrics)` for fine buckets within `span` written
     /// strictly after `since_generation`.
     pub(crate) fn dirty_since(
@@ -57,6 +81,80 @@ impl Stats {
         since_generation: u64,
     ) -> (u64, Vec<proto::request::wire::SeriesMetric>) {
         self.core.dirty_series_since(span, since_generation)
+    }
+}
+
+/// The buckets a reading admits, as of the time it reads the store.
+struct Range {
+    /// The time of the reading, in nanoseconds since the Unix epoch.
+    now: i64,
+    /// The earliest admitted bucket start.
+    start: i64,
+    /// The bucket start from which none is admitted; `None` admits every later bucket.
+    end: Option<i64>,
+    /// The duration the reading's windows cover.
+    span: Duration,
+}
+
+impl Range {
+    /// The buckets that start within the last `span`.
+    fn last(core: &Core, span: Duration) -> Self {
+        let now = nanos(core.now());
+        Self {
+            now,
+            start: now.saturating_sub(i64::try_from(span.as_nanos()).unwrap_or(i64::MAX)),
+            end: None,
+            span,
+        }
+    }
+
+    /// The last `span` of completed fine buckets: those strictly before the bucket in progress
+    /// `[floor(now, width), now]`. A non-zero `span` that is not a multiple of the fine bucket
+    /// width rounds up to whole buckets, so the range's duration is that of the buckets it
+    /// admits.
+    fn completed(core: &Core, span: Duration) -> Self {
+        let now = nanos(core.now());
+        let width = core.fine_width();
+        let end = super::stats::floor(now, width);
+        let span_ns = i64::try_from(span.as_nanos()).unwrap_or(i64::MAX);
+        let aligned = if span_ns == 0 {
+            0
+        } else {
+            let rem = span_ns.rem_euclid(width);
+            if rem == 0 {
+                span_ns
+            } else {
+                span_ns.saturating_add(width - rem)
+            }
+        };
+
+        Self {
+            now,
+            start: end.saturating_sub(aligned),
+            end: Some(end),
+            span: if aligned == span_ns {
+                span
+            } else {
+                Duration::from_nanos(u64::try_from(aligned).unwrap_or(u64::MAX))
+            },
+        }
+    }
+}
+
+/// The windows one pass over a selection's rows combined, by group, and the metric's
+/// instrument; `None` for a name the store holds no row of.
+struct Folded {
+    instrument: Option<Instrument>,
+    span: Duration,
+    windows: BTreeMap<String, Window>,
+}
+
+impl Folded {
+    /// The one window of a pass that no group split, empty when it admitted no row.
+    fn window(mut self) -> Window {
+        self.windows
+            .remove("")
+            .unwrap_or_else(|| Window::new(self.instrument, self.span))
     }
 }
 
@@ -90,10 +188,7 @@ impl Series {
     /// gauge over several label sets is their total, so a gauge that does
     /// not add up is selected down to one label set), histograms merge.
     pub fn window(&self, span: Duration) -> Window {
-        let (instrument, mut windows) = self.fold(span, None);
-        windows
-            .remove("")
-            .unwrap_or_else(|| Window::new(instrument, span))
+        self.read(Range::last(&self.core, span), None).window()
     }
 
     /// The selected series over the last `span` of completed fine buckets — every
@@ -105,31 +200,7 @@ impl Series {
     /// [`Self::window`] so a tick's phase within the second neither excludes the just-finished
     /// bucket while the current bucket is still empty nor overlaps two consecutive buckets.
     pub fn completed(&self, span: Duration) -> Window {
-        let now = nanos(self.core.now());
-        let width = self.core.fine_width();
-        let end = super::stats::floor(now, width);
-        let span_ns = i64::try_from(span.as_nanos()).unwrap_or(i64::MAX);
-        let aligned = if span_ns == 0 {
-            0
-        } else {
-            let rem = span_ns.rem_euclid(width);
-            if rem == 0 {
-                span_ns
-            } else {
-                span_ns.saturating_add(width - rem)
-            }
-        };
-        let start = end.saturating_sub(aligned);
-        let effective = if aligned == span_ns {
-            span
-        } else {
-            Duration::from_nanos(u64::try_from(aligned).unwrap_or(u64::MAX))
-        };
-
-        let (instrument, mut windows) = self.fold_range(now, start, Some(end), effective, None);
-        windows
-            .remove("")
-            .unwrap_or_else(|| Window::new(instrument, effective))
+        self.read(Range::completed(&self.core, span), None).window()
     }
 
     /// The selected series over the last `span` split by the values of
@@ -138,90 +209,80 @@ impl Series {
     /// without the label is in none, and a value is present only when a
     /// series carrying it has a bucket in the window.
     pub fn by(&self, span: Duration, key: &str) -> BTreeMap<String, Window> {
-        self.fold(span, Some(Group::Label(key))).1
+        self.read(Range::last(&self.core, span), Some(Group::Label(key)))
+            .windows
     }
 
     /// The selected series over the last `span`, one window per label set: each window combines
     /// the series of one set across revisions, keyed by the set as Prometheus writes it
     /// (`{kernel="kernel::gemm"}`, the empty string for a series of no label).
     pub fn each(&self, span: Duration) -> BTreeMap<String, Window> {
-        self.fold(span, Some(Group::Labels)).1
+        self.read(Range::last(&self.core, span), Some(Group::Labels))
+            .windows
     }
 
-    /// One pass over the selected rows of the last `span`, combining each
-    /// row into the window of its `group`, or into the one window `""` when
-    /// no group splits them.
-    fn fold(
-        &self,
-        span: Duration,
-        key: Option<Group<'_>>,
-    ) -> (Option<Instrument>, BTreeMap<String, Window>) {
-        let now = nanos(self.core.now());
-        let start = now.saturating_sub(i64::try_from(span.as_nanos()).unwrap_or(i64::MAX));
-        self.fold_range(now, start, None, span, key)
+    /// One read of the store for the selected rows of `range` ([`Self::fold`]).
+    fn read(&self, range: Range, key: Option<Group<'_>>) -> Folded {
+        self.core
+            .read_stats(range.now, |table| self.fold(table, &range, key))
     }
 
-    /// One pass over the selected rows with `start <= bucket.start` (and `< end` when `end` is
-    /// bounded), attributing them to windows of duration `span`.
-    fn fold_range(
-        &self,
-        now: i64,
-        start: i64,
-        end: Option<i64>,
-        span: Duration,
-        key: Option<Group<'_>>,
-    ) -> (Option<Instrument>, BTreeMap<String, Window>) {
-        let mut instrument = None;
-        let mut windows = BTreeMap::new();
-        let names = [self.name.clone()];
-        self.core.read_stats_named(Some(&names), now, |table| {
-            instrument = table.instrument(&self.name);
-            let Some(instrument) = instrument else {
+    /// One pass over the selected rows of `table` that `range` admits, combining each row into
+    /// the window of its group, or into the one window `""` when no group splits them.
+    fn fold(&self, table: &Table, range: &Range, key: Option<Group<'_>>) -> Folded {
+        let mut folded = Folded {
+            instrument: table.instrument(&self.name),
+            span: range.span,
+            windows: BTreeMap::new(),
+        };
+        let Some(instrument) = folded.instrument else {
+            return folded;
+        };
+
+        let mut folds: BTreeMap<String, Fold<'_>> = BTreeMap::new();
+        let names = std::slice::from_ref(&self.name);
+        table.rows(Some(names), range.now, |row| {
+            if row.bucket.start < range.start
+                || range.end.is_some_and(|end| row.bucket.start >= end)
+            {
                 return;
+            }
+            if self
+                .revision
+                .is_some_and(|revision| revision != row.revision)
+            {
+                return;
+            }
+            if !self
+                .labels
+                .iter()
+                .all(|(key, value)| row.labels.get(key) == Some(value))
+            {
+                return;
+            }
+            let group = match key {
+                None => String::new(),
+                Some(Group::Label(key)) => match row.labels.get(key) {
+                    Some(value) => value.clone(),
+                    None => return,
+                },
+                Some(Group::Labels) => labelled(row.labels),
             };
 
-            let mut folds: BTreeMap<String, Fold<'_>> = BTreeMap::new();
-            table.rows(Some(&names), now, |row| {
-                if row.bucket.start < start || end.is_some_and(|end| row.bucket.start >= end) {
-                    return;
-                }
-                if self
-                    .revision
-                    .is_some_and(|revision| revision != row.revision)
-                {
-                    return;
-                }
-                if !self
-                    .labels
-                    .iter()
-                    .all(|(key, value)| row.labels.get(key) == Some(value))
-                {
-                    return;
-                }
-                let group = match key {
-                    None => String::new(),
-                    Some(Group::Label(key)) => match row.labels.get(key) {
-                        Some(value) => value.clone(),
-                        None => return,
-                    },
-                    Some(Group::Labels) => labelled(row.labels),
-                };
-
-                folds
-                    .entry(group)
-                    .or_insert_with(|| Fold {
-                        window: Window::new(Some(instrument), span),
-                        gauge: None,
-                    })
-                    .add(&row, instrument);
-            });
-            windows = folds
-                .into_iter()
-                .map(|(group, fold)| (group, fold.finish()))
-                .collect();
+            folds
+                .entry(group)
+                .or_insert_with(|| Fold {
+                    window: Window::new(Some(instrument), range.span),
+                    gauge: None,
+                })
+                .add(&row, instrument);
         });
+        folded.windows = folds
+            .into_iter()
+            .map(|(group, fold)| (group, fold.finish()))
+            .collect();
 
-        (instrument, windows)
+        folded
     }
 }
 
