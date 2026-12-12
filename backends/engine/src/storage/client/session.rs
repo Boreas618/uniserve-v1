@@ -51,7 +51,7 @@ impl StorageClient {
     ///
     /// A session open already; the server's refusal of the layout; a response that does not state
     /// every region and scheduler of the layout, or a queue pair that cannot be mapped.
-    pub fn open(&self, mut layout: Open) -> anyhow::Result<Vec<QueuePair>> {
+    pub fn open(&self, layout: Open) -> anyhow::Result<Vec<QueuePair>> {
         if self
             .inner
             .session
@@ -65,40 +65,50 @@ impl StorageClient {
             );
         }
 
-        let schedulers = layout.schedulers.len();
-        let offered = layout.versions();
         let (opened, descriptors) = match self
             .inner
             .transport
             .request(&Request::Open(layout.clone()))
             .with_context(|| format!("opening epoch {}'s session", layout.epoch))?
         {
-            (Response::Opened(opened), descriptors) => {
-                if let Some(offered) = offered {
-                    opened
-                        .agreed(offered)
-                        .map_err(storage::Error::Protocol)
-                        .with_context(|| format!("opening epoch {}'s session", layout.epoch))?;
-                }
-                let count = descriptors.len();
-                if count != schedulers * QueueDescriptors::COUNT
-                    || opened.registers.len() != schedulers
-                {
-                    bail!(
-                        "{schedulers} schedulers were responded to with {count} descriptors of \
-                         queue pairs"
-                    );
-                }
-                let mut descriptors = descriptors.into_iter();
-                let pairs: Vec<QueueDescriptors> =
-                    std::iter::from_fn(|| QueueDescriptors::take(&mut descriptors)).collect();
-                (opened, pairs)
-            }
+            (Response::Opened(opened), descriptors) => (opened, descriptors),
             (other, _) => {
                 return Err(anyhow::Error::new(unexpected_response("open", &other))
                     .context(format!("opening epoch {}'s session", layout.epoch)));
             }
         };
+        // From Opened onward the server owns a session, even when this process
+        // cannot map its queues. Do not leave it waiting for a resident PID.
+        match self.map_session(layout, opened, descriptors) {
+            Ok(pairs) => Ok(pairs),
+            Err(error) => match self.request_close() {
+                Ok(()) => Err(error),
+                Err(close) => Err(error.context(format!(
+                    "closing the session after opening its queues failed: {close:#}"
+                ))),
+            },
+        }
+    }
+
+    fn map_session(
+        &self,
+        mut layout: Open,
+        opened: Opened,
+        descriptors: Vec<OwnedFd>,
+    ) -> anyhow::Result<Vec<QueuePair>> {
+        if let Some(offered) = layout.versions() {
+            opened
+                .agreed(offered)
+                .map_err(storage::Error::Protocol)
+                .with_context(|| format!("opening epoch {}'s session", layout.epoch))?;
+        }
+        let schedulers = layout.schedulers.len();
+        let count = descriptors.len();
+        if count != schedulers * QueueDescriptors::COUNT || opened.registers.len() != schedulers {
+            bail!(
+                "{schedulers} schedulers were responded to with {count} descriptors of queue pairs"
+            );
+        }
         if opened.regions.len() != layout.regions.len()
             || opened.segments.len() != layout.regions.len()
             || opened.limits.len() != layout.regions.len()
@@ -123,8 +133,8 @@ impl StorageClient {
 
         // The engine's end of each queue pair: the scheduler writes its submission queue and
         // reads its completion queue.
-        let pairs = descriptors
-            .into_iter()
+        let mut descriptors = descriptors.into_iter();
+        let pairs = std::iter::from_fn(|| QueueDescriptors::take(&mut descriptors))
             .map(|descriptors| {
                 QueuePair::open(descriptors, true).context("mapping a scheduler's queue pair")
             })
@@ -234,6 +244,16 @@ impl StorageClient {
             bail!("the session with the buffer pool is not open");
         }
 
+        self.request_close()?;
+        *self
+            .inner
+            .session
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
+    }
+
+    fn request_close(&self) -> anyhow::Result<()> {
         match self
             .inner
             .transport
@@ -241,18 +261,10 @@ impl StorageClient {
             .context("closing the session with the buffer pool")?
             .0
         {
-            Response::Closed => {}
-            other => {
-                return Err(anyhow::Error::new(unexpected_response("close", &other))
-                    .context("closing the session with the buffer pool"));
-            }
+            Response::Closed => Ok(()),
+            other => Err(anyhow::Error::new(unexpected_response("close", &other))
+                .context("closing the session with the buffer pool")),
         }
-        *self
-            .inner
-            .session
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        Ok(())
     }
 
     /// Opens a transfer session over every GPU of this host the deployment holds storage on, and

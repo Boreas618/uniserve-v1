@@ -582,6 +582,66 @@ pub(crate) type Loading = (
     JoinHandle<Result<(String, Option<String>)>>,
 );
 
+/// The connection stays alive until the engine takes the session or all the
+/// rank, worker and peer resources of a failed start have been dropped.
+struct Startup<'a> {
+    storage: &'a StorageLaunch,
+    head: Option<StorageClient>,
+}
+
+impl Startup<'_> {
+    fn connect(&mut self, launch: &EngineArgs) -> Result<StorageClient> {
+        let head = StorageClient::connect_head(
+            Path::new(&self.storage.socket),
+            &launch.deployment,
+            launch.epoch,
+            launch.engine,
+            self.storage.claim,
+            crate::process::control::host::EpochContext::current().storage_context(),
+        )?;
+        self.head = Some(head.clone());
+        Ok(head)
+    }
+
+    fn run(
+        storage: &StorageLaunch,
+        remotes: &[Arc<Remote>],
+        start: impl FnOnce(&mut Startup<'_>) -> Result<Engine>,
+    ) -> Result<Engine> {
+        let mut startup = Startup {
+            storage,
+            head: None,
+        };
+        let error = match start(&mut startup) {
+            Ok(engine) => return Ok(engine),
+            Err(error) => error,
+        };
+
+        let reason = format!("{error:#}");
+        for remote in remotes {
+            remote.abort_start(reason.clone());
+        }
+        if let Some(head) = startup.head
+            && head.session().is_some()
+        {
+            // A resident process may serve a sibling epoch indefinitely. Explicitly
+            // end this session once every deferred unmap has succeeded. On failure
+            // the server still has to follow the process until its mappings vanish.
+            if let Err(reclaim) = platform::reclaim::flush() {
+                return Err(error.context(format!(
+                    "releasing device mappings after startup failed: {reclaim:#}"
+                )));
+            }
+            if let Err(close) = head.close() {
+                return Err(error.context(format!(
+                    "ending the storage session after startup failed: {close:#}"
+                )));
+            }
+        }
+        Err(error)
+    }
+}
+
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
 /// pool, the workers and the schedulers (module documentation). Its ranks' storage is at the
 /// Storage Server the daemon's claim responded with (`storage`), their kernels are compiled
@@ -730,7 +790,7 @@ pub(crate) fn start(
         .iter()
         .map(|(_, remote)| Arc::clone(remote))
         .collect();
-    let result = (|| -> Result<Engine> {
+    Startup::run(storage, &peer_remotes, |startup| {
         progress.stage("loading_ranks");
 
         // Step 9 + 10 of each rank: stage/compile kernels on the host concurrently with weight
@@ -826,7 +886,7 @@ pub(crate) fn start(
         if let Some(channel) = upstream {
             return start_peer(
                 launch,
-                storage,
+                startup,
                 (&model_runner, ranks),
                 (channel, numerics),
                 liveness,
@@ -842,14 +902,7 @@ pub(crate) fn start(
         // region an earlier epoch named keeps that epoch's numbering. The session is this engine's,
         // named by its launch generation: a standby opens its own beside the serving engine's, of the
         // same epoch, and maps the regions both name.
-        let head = StorageClient::connect_head(
-            Path::new(&storage.socket),
-            &launch.deployment,
-            launch.epoch,
-            launch.engine,
-            storage.claim,
-            crate::process::control::host::EpochContext::current().storage_context(),
-        )?;
+        let head = startup.connect(launch)?;
         // An epoch update's target holds the transfer contexts of its own and its predecessor's GPUs
         // from here, its weights loaded, until its predecessor's storage is retired: they start
         // while it prepares, not at the switch's first import (`epoch::Transfers`).
@@ -1043,8 +1096,8 @@ pub(crate) fn start(
         // (`epoch::promote`), the KV regions growing into the granted segments and a media group's
         // regions shrinking to the slots it kept. A target of the serving epoch's layout names the
         // serving engine's regions, which so keep the serving epoch's sizes while the target prepares
-        // and after an update abandoned before its switch: the target's process then ends unpromoted,
-        // and the Storage Server closes its session once the process has exited.
+        // and after an update abandoned before its switch. The abandoned target closes its own
+        // session even when its process continues serving the predecessor.
         // A lend of this host's schedulers names this host's Storage Server, at which an importing
         // replica of another host borrows it.
         progress.stage("starting_schedulers");
@@ -1102,14 +1155,7 @@ pub(crate) fn start(
         }
         engine.peers.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
         Ok(engine)
-    })();
-    if let Err(error) = &result {
-        let reason = format!("{error:#}");
-        for remote in &peer_remotes {
-            remote.abort_start(reason.clone());
-        }
-    }
-    result
+    })
 }
 
 /// Whether a device region of the session `open` (as the buffer pool responded to it, `opened`)

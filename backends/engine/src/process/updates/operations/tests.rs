@@ -48,7 +48,7 @@ pub(in crate::process) fn segment(ordinal: u32) -> (storage::Segment, u32, u32) 
 /// and the slot rows of group [`GROUP`]; the class of stored trajectories takes from no region.
 /// Epoch 1's ranks created the four segments of `kv` before it opened; a later epoch of the same
 /// layout states none, and maps those the Storage Server holds.
-fn layout(epoch: u64) -> Open {
+pub(in crate::process) fn layout(epoch: u64) -> Open {
     let segments = if epoch == 1 {
         (0..KV_UNITS / SEGMENT_UNITS).map(segment).collect()
     } else {

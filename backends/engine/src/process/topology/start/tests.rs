@@ -58,6 +58,87 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
     }
 }
 
+/// A failed target and its predecessor share a PID. Waiting for the PID to
+/// exit would prevent the next server from ever taking over the live session.
+#[test]
+fn a_quota_refusal_during_start_allows_handover_with_the_predecessor_still_serving() {
+    use crate::process::updates::operations::tests::layout as session_layout;
+    use storage::protocol::{ErrorKind, StorageTag};
+    use storage::{ClaimClient, Claimant, Client, Role, Scope};
+
+    let mut server = StorageServer::start();
+    let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let scopes = vec![scope.clone()];
+    let claim = daemon
+        .claim(Claimant::Head, 1, scopes.clone(), vec![])
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let serving = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        claim.0,
+        Default::default(),
+    )
+    .unwrap();
+    let _queues = serving.open(session_layout(1)).unwrap();
+
+    let mut target = launch();
+    target.epoch = 2;
+    let claim = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), vec![])
+        .unwrap();
+    let storage = StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: target.epoch,
+        standby: false,
+        standby_storage: Default::default(),
+    };
+    let mut worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope,
+            generation: target.engine,
+            claim,
+            epoch: target.epoch,
+        },
+    )
+    .unwrap();
+    let error = super::Startup::run(&storage, &[], |startup| {
+        let head = startup.connect(&target)?;
+        let _queues = head.open(session_layout(target.epoch))?;
+        worker.reserve([1; 16], 1000, Some(700), vec![(StorageTag::Process, 701)])?;
+        anyhow::bail!("the server accepted a reservation above the deployment limit")
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(
+            error.downcast_ref::<storage::Error>(),
+            Some(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                ..
+            })
+        ),
+        "{error:#}"
+    );
+    worker.close().unwrap();
+    daemon.claim(Claimant::Head, 1, scopes, vec![2]).unwrap();
+
+    server.hand_over();
+    serving.close().unwrap();
+}
+
 /// The modules of the built-in schedule alone: the source tree's built-in packages' module and no
 /// deployment's, with the device slice of the built-in packages a test states, which no meta
 /// start's numerics depend on beyond keying its blocks.
