@@ -272,6 +272,12 @@ impl CancelSignal {
         self.wake_fd.as_ref().map(OwnedFd::as_raw_fd)
     }
 
+    /// The `eventfd` of [`Self::wake_fd`], borrowed for a wait that also watches a socket
+    /// (`service::Connection::wait_or`).
+    pub(crate) fn wake(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.wake_fd.as_ref().map(std::os::fd::AsFd::as_fd)
+    }
+
     /// Cloneable [`service::Cancellation`] handle linked to this signal, so `builder::Jobs` and
     /// `builder::child::Child` subprocesses cancel immediately when [`Self::trigger`] fires.
     pub(crate) fn cancellation(&self) -> Option<service::Cancellation> {
