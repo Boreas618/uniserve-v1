@@ -603,6 +603,9 @@ pub(crate) struct AdoptedService {
     pub(crate) storage: Option<storage_server::Storage>,
     pub(crate) previous: Option<PreviousImage>,
     pub(crate) window: VersionWindow,
+    /// Whose the restored listeners' socket files are: the predecessor's until this process
+    /// serves in its place.
+    pub(crate) inheritance: ::service::Inheritance,
 }
 
 impl Daemon {
@@ -813,6 +816,8 @@ impl Daemon {
                         storage,
                         previous: None,
                         window: VersionWindow::new(),
+                        // This process resumes the service it checkpointed itself.
+                        inheritance: ::service::Inheritance::owned(),
                     },
                     updater,
                     None,

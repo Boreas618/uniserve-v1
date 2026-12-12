@@ -1588,9 +1588,15 @@ fn restore_member(
             .transpose()
             .context("duplicating the previous member executable for supervision"),
     );
+    let inheritance = predecessor.inheritance().clone();
     let command = predecessor.require(
-        crate::connections::command::Listener::restore(command, &mut fds, &deployment)
-            .context("restoring the member command socket"),
+        crate::connections::command::Listener::restore(
+            command,
+            &mut fds,
+            &deployment,
+            &inheritance,
+        )
+        .context("restoring the member command socket"),
     );
     let mut state = predecessor.require(supervision::MemberState::restore(
         host,
@@ -1816,6 +1822,7 @@ fn restore_ingress_handles(
     deployment: &str,
     moved: Option<Listener>,
     fds: &mut FdTable,
+    inheritance: &service::Inheritance,
 ) -> anyhow::Result<RestoredIngress> {
     let IngressState {
         listener,
@@ -1827,10 +1834,11 @@ fn restore_ingress_handles(
         jobs,
     } = ingress;
     let jobs = restore_jobs(jobs, Some(fds))?;
-    let listener = restore_client_listener(listener, moved, fds)?;
-    let admin = Listener::restore(admin, fds, &()).context("restoring the admin socket")?;
-    let command = crate::connections::command::Listener::restore(command, fds, deployment)
-        .context("restoring the command's socket")?;
+    let listener = restore_client_listener(listener, moved, fds, inheritance)?;
+    let admin = Listener::restore(admin, fds, inheritance).context("restoring the admin socket")?;
+    let command =
+        crate::connections::command::Listener::restore(command, fds, deployment, inheritance)
+            .context("restoring the command's socket")?;
     let commanded = commanded.map(|slot| fds.take(slot)).transpose()?;
     Ok(RestoredIngress {
         listener,
@@ -1930,11 +1938,13 @@ async fn restore(
         &window,
         &mut fds,
     ));
+    let inheritance = predecessor.inheritance().clone();
     let restored_ingress = predecessor.require(restore_ingress_handles(
         ingress,
         &deployment,
         moved,
         &mut fds,
+        &inheritance,
     ));
 
     // A leader that leads several nodes from now on serves its process socket on its address,
@@ -1961,6 +1971,7 @@ async fn restore(
             processes.clone(),
             leader_host.clone(),
             deployment.clone(),
+            &inheritance,
         ))
         .with_window(window.clone());
 
@@ -2012,6 +2023,7 @@ async fn restore(
                 storage,
                 previous: supervisor_previous,
                 window,
+                inheritance,
             },
             config.service.admin.node_lease,
             network,
@@ -2117,9 +2129,10 @@ fn restore_client_listener(
     listener: ListenerSnapshot,
     moved: Option<Listener>,
     fds: &mut FdTable,
+    inheritance: &service::Inheritance,
 ) -> anyhow::Result<Listener> {
     let restored =
-        Listener::restore(listener, fds, &()).context("restoring the client listener")?;
+        Listener::restore(listener, fds, inheritance).context("restoring the client listener")?;
     Ok(moved.unwrap_or(restored))
 }
 
