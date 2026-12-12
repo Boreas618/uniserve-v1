@@ -52,7 +52,7 @@ impl KvStorage {
     /// The segments of dual-arena region `region`'s own handles that its peer subregion maps,
     /// with the peer's region number: `(peer, [(epoch, ordinal, peer slot)])`, lowest slot first;
     /// `None` outside `"always"` dual-arena mode or for a region that is not the arena's.
-    pub(crate) fn lent_segments(&self, region: u8) -> Option<(u8, Vec<(u64, u32, u32)>)> {
+    pub(crate) fn lent_segments(&self, region: u8) -> Option<info::LentHandles> {
         let regions = self.regions.as_ref()?;
         let arena_ro = regions.arena_ro?;
         let (subregion, peer_region) = if region == regions.arena {

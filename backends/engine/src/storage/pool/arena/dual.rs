@@ -587,7 +587,10 @@ impl Arena {
     /// `None` outside `"always"` dual-arena mode. A withdrawal of one of these segments meets the
     /// other subregion's units in that slot, so a release of `sub`'s tail first has those units
     /// leave.
-    pub(crate) fn lent_segments(&self, sub: Subregion) -> Option<Vec<(u64, u32, u32)>> {
+    pub(crate) fn lent_segments(
+        &self,
+        sub: Subregion,
+    ) -> Option<Vec<super::super::info::LentHandle>> {
         let segments = self.device.as_ref()?.segments.as_ref()?;
         let dual = segments.dual.as_ref()?;
         let peer_slots = match sub {
