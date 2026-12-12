@@ -2773,16 +2773,28 @@ impl Deployment {
             .acted(deployment, || Input::ReleaseBorrows(peer, lend));
     }
 
-    /// Ends the lend of `session`'s owner `owner`, or the transfer of that lend to its importer
-    /// ([`BufferPool::return_lend`]).
+    /// Ends the lend of `session`'s owner `owner`, or the transfer of that lend to its importer,
+    /// through [`Machine::take`].
     pub(super) fn give_back(&mut self, deployment: &str, session: ClientId, owner: OwnerId) {
-        self.pool.return_lend(session, owner);
+        let input = if self.pool.has_transfer(session, owner) {
+            PoolInput::ReturnTransfer {
+                client: session,
+                owner,
+            }
+        } else {
+            PoolInput::GiveBack {
+                client: session,
+                owner,
+            }
+        };
+        Machine::take(&mut self.pool, input);
+        let _ = self.pool.next_response();
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
     }
 
     /// Transfers to the session of epoch `to` every lend of the session of epoch `from` that lies
-    /// in host memory as a whole and that nothing reads yet ([`BufferPool::transfer_lend`]).
+    /// in host memory as a whole and that nothing reads yet, through [`Machine::take`].
     /// Returns the owners whose lends were transferred.
     pub(super) fn transfer_host_lends(
         &mut self,
@@ -2796,7 +2808,15 @@ impl Deployment {
         };
         let mut moved = Vec::new();
         for owner in self.pool.lent_owners(lender) {
-            if self.pool.transfer_lend(lender, owner, importer) {
+            Machine::take(
+                &mut self.pool,
+                PoolInput::TransferLend {
+                    client: lender,
+                    owner,
+                    to: importer,
+                },
+            );
+            if matches!(self.pool.next_response(), Some(Output::Changed(true))) {
                 self.watch
                     .acted(deployment, || Input::TransferLend(lender, owner, importer));
                 moved.push(owner);
