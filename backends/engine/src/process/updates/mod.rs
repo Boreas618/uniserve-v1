@@ -369,7 +369,7 @@ impl EpochLoop {
     fn load_modules(
         &mut self,
         generation: u64,
-        job: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        job: generation::BoundaryJob,
         reply: Sender<Result<()>>,
     ) {
         if let Some(reason) = self.lifecycle.boundary_refusal() {

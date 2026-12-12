@@ -142,7 +142,7 @@ pub(super) fn prepare_generation(
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
-    let boundary = move |job: Box<dyn FnOnce(&Background) -> Result<()> + Send>| -> Result<()> {
+    let boundary = move |job: generation::BoundaryJob| -> Result<()> {
         if alone {
             return service::logging::timed("load", || job(background));
         }
