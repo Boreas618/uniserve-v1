@@ -2073,6 +2073,19 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
+            // No resumption that would map cached blocks past a bound its group's regions keep
+            // free of new mappings ([`Scheduler::bound_skips_prefix_read`]: a yielding bound,
+            // whose holders past it give way, or one under a deployment allocator that compacts
+            // no tail page). A resumption maps the deepest cached prefix of the request's record
+            // unless the request skips reading the prefix cache, which its arrival fixed: resumed
+            // under such a bound, a request that gave way for it would map the blocks past it
+            // again, hold the bound's tail and give way at the bound's next yield, and the tail
+            // would never empty. It waits for the bound to end; the allocator places a resumed
+            // request's new pages within the bound ([`Scheduler::resume_fits`] asks its room).
+            if self.bound_skips_prefix_read(home) && self.reads_prefix_cache(id) {
+                blocked_groups.insert(home);
+                continue;
+            }
             let waiting_record = self.waiting_record(id);
             let spare = match self.spare_positions(home) {
                 Ok(positions) => positions,
@@ -2245,6 +2258,16 @@ impl Scheduler {
             .iter()
             .zip(&fits)
             .all(|(room, fit)| fit.now >= room.enough)
+    }
+
+    /// Whether request `request`'s admissions read the prefix cache: its arrival did not fix it
+    /// to skip reading it (`NewRequest::skip_reading_prefix_cache`), so each admission, a
+    /// resumption's included, maps the deepest cached prefix of its record.
+    fn reads_prefix_cache(&self, request: RequestId) -> bool {
+        self.serving
+            .slot(request)
+            .and_then(|slot| self.serving.contexts().requests().get(slot))
+            .is_some_and(|context| !context.skip_reading_prefix_cache)
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.

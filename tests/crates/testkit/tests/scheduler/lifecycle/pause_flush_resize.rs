@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message};
+use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message, Reservations};
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
@@ -1116,6 +1116,82 @@ fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_ti
     for page in placed(&mut harness, skip) {
         assert!(page.offset + page.bytes <= bytes, "{page:?} past {bytes}");
     }
+}
+
+/// Requests that give way for a reclaim bound stay preempted until the bound ends. A reclaim
+/// bound states the published blocks past it, and those stay cached on the device until the
+/// shrink takes them; a resumption maps the deepest cached prefix of a request's record, so a
+/// request resumed under the bound would map the bound's tail again, hold it, and keep the
+/// region from ever reaching the bound. Two requests that publish nothing hold the arena's low
+/// units while two more are placed past unit 32 and end, so the room below the bound is free;
+/// the two past it give way once, the bound is reached, and each then resumes and runs to its
+/// end.
+#[test]
+fn requests_that_give_way_for_a_reclaim_bound_resume_only_once_it_ends() {
+    let mut harness = Deployment::tokens().host(256).kv_units(64).build();
+    let fillers: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 60, 8);
+            request.cache.write = false;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(60, |harness| {
+        fillers.iter().all(|id| !harness.tokens(*id).is_empty())
+    });
+    let ids: Vec<_> = (3..=4u64)
+        .map(|id| harness.submit(token(id, 40, 24)))
+        .collect();
+    harness.run_until(400, |harness| {
+        fillers.iter().all(|id| harness.terminal(*id).is_some())
+            && ids.iter().all(|id| harness.tokens(*id).len() >= 2)
+    });
+    // The published blocks of the two requests, all past unit 32: the tail the bound states.
+    let tail: Vec<Key> = ids
+        .iter()
+        .flat_map(|id| harness.committed(harness.owner(*id, A).unwrap()))
+        .collect();
+    let units = 32;
+
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    let deadline = harness.now() + Duration::from_secs(600);
+    harness.apply(Message::Bound(
+        kv,
+        units,
+        Some(deadline),
+        BoundMode::Reclaim {
+            yields: Some(tail.into()),
+            reservations: Reservations::default(),
+        },
+        reply,
+    ));
+    harness.run_until(400, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}: {}", harness.summary()),
+    }
+
+    harness.settle(800);
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{:?} {}",
+            harness.events(*id),
+            harness.summary()
+        );
+    }
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert!(
+        preempted <= ids.len() as u64,
+        "{preempted} preemptions: {}",
+        harness.summary()
+    );
 }
 
 /// A yielding bound of a region without a host tier keeps the request past it running, as its
