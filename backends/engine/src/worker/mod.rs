@@ -772,6 +772,10 @@ pub(crate) enum Job {
     Execute {
         batch: Arc<ScheduleOutput>,
         sequence: Option<u64>,
+        /// The position of the last of the group's table jobs the batch reads the tables behind
+        /// ([`queue`], "Two lanes"): the worker takes the batch once it applied that job, and the
+        /// batch starts the copies and carries the moves queued up to it.
+        tables: u64,
         guard: Option<PassGuard>,
         prepare: Option<PrepareTicket>,
     },
@@ -798,16 +802,25 @@ pub(crate) enum Job {
         wait: Option<PassGate>,
     },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
-    /// device block tables under `slot` ([`PageTable::map`]).
+    /// device block tables under `slot` ([`PageTable::map`]), as the group's table job number
+    /// `position`.
     Map {
+        position: u64,
         slot: u32,
         id: RequestId,
         request: Option<Request>,
         completion: Completion,
     },
     /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
-    /// stamped with the number of the last job the rank launched.
-    Stamp(Vec<Request>),
+    /// stamped with the number of the last job the rank launched, as the group's table job number
+    /// `position`. The worker applies them once it launched the batch numbered `after`, the last
+    /// the group handed before them: every batch that may read the entries they take away
+    /// launched, so the stamp covers it.
+    Stamp {
+        position: u64,
+        after: u64,
+        requests: Vec<Request>,
+    },
     /// Complete a [`Job::Stamp`] after its state-ring settle event finished on the device off the
     /// worker thread (`Thread::stamp_lander`).
     FinishStamp {
@@ -879,6 +892,19 @@ pub(crate) enum Job {
         /// only reads or builds host state does not, so the steps in flight keep the device busy.
         quiesce: bool,
     },
+    /// Settle the failure `error` of a job of the rank, the group's job numbered `sequence` when
+    /// it is a numbered one: once the device has passed everything the rank issued, report each
+    /// of `copies`, which started with the job, given up with a `Finish` stamped `stamp`, and the
+    /// moves the job carried as carried out, and end the job's number. A failed job's turn
+    /// leaves its settlement to this remainder, taken in the lane of table jobs, whose jobs hold
+    /// the capability a wait for the device requires ([`queue::Background`]); the job's
+    /// submission completes with it.
+    Settle {
+        sequence: Option<u64>,
+        stamp: u64,
+        error: Box<Error>,
+        copies: Vec<(RequestId, bool)>,
+    },
 }
 
 impl Job {
@@ -888,6 +914,20 @@ impl Job {
             Self::Execute { batch, .. } | Self::Resume { batch, .. } => Some(batch),
             _ => None,
         }
+    }
+
+    /// Whether the job keeps the rank's device block tables: it is taken in the queue's lane of
+    /// table jobs ([`queue`], "Two lanes").
+    fn keeps_tables(&self) -> bool {
+        matches!(
+            self,
+            Self::Map { .. }
+                | Self::Stamp { .. }
+                | Self::FinishStamp { .. }
+                | Self::AttachHostRegions { .. }
+                | Self::DetachHostRegions(_)
+                | Self::Settle { .. }
+        )
     }
 
     /// Whether the job runs a runner's forwards, whose time the worker counts: a batch with
@@ -916,7 +956,7 @@ impl Job {
             Self::Resume { .. } => c"hlse.worker.resume",
             Self::Pass { .. } => c"hlse.worker.pass",
             Self::Map { .. } => c"hlse.worker.map",
-            Self::Stamp(_) => c"hlse.worker.stamp",
+            Self::Stamp { .. } => c"hlse.worker.stamp",
             Self::FinishStamp { .. } => c"hlse.worker.finish_stamp",
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
@@ -931,6 +971,7 @@ impl Job {
             Self::Rollback(_) => c"hlse.worker.rollback",
             Self::SanitizerSlot(_) => c"hlse.worker.sanitizer_slot",
             Self::Control { .. } => c"hlse.worker.control",
+            Self::Settle { .. } => c"hlse.worker.settle",
         }
     }
 }
@@ -958,7 +999,7 @@ impl std::fmt::Display for Job {
                 "mapping the completion of request {} into the block tables",
                 id.0
             ),
-            Self::Stamp(requests) => write!(
+            Self::Stamp { requests, .. } => write!(
                 formatter,
                 "applying and stamping {} requests",
                 requests.len()
@@ -1023,6 +1064,20 @@ impl std::fmt::Display for Job {
                 write!(formatter, "executing sanitizer slot {}", ticket.token)
             }
             Self::Control { label, .. } => formatter.write_str(label),
+            Self::Settle {
+                sequence, copies, ..
+            } => match sequence {
+                Some(sequence) => write!(
+                    formatter,
+                    "settling the failure of job {sequence} and its {} copies",
+                    copies.len()
+                ),
+                None => write!(
+                    formatter,
+                    "settling the failure of an unnumbered job and its {} copies",
+                    copies.len()
+                ),
+            },
         }
     }
 }
@@ -1484,13 +1539,15 @@ impl Worker {
         sequence: u64,
         batch: impl Into<Arc<ScheduleOutput>>,
     ) -> Result<Submission> {
-        self.submit_prepared(sequence, batch, None, None)
+        self.submit_prepared((sequence, 0), batch, None, None)
     }
 
-    /// Submits `batch` with an optional [`PassGuard`] and cross-host [`PrepareTicket`].
+    /// Submits `batch`, the group's job number `sequence`, which reads the tables behind the
+    /// group's table job numbered `tables` ([`Job::Execute`]), with an optional [`PassGuard`]
+    /// and cross-host [`PrepareTicket`].
     pub(crate) fn submit_prepared(
         &self,
-        sequence: u64,
+        (sequence, tables): (u64, u64),
         batch: impl Into<Arc<ScheduleOutput>>,
         guard: Option<PassGuard>,
         prepare: Option<PrepareTicket>,
@@ -1498,6 +1555,7 @@ impl Worker {
         self.queue.submit(Job::Execute {
             batch: batch.into(),
             sequence: Some(sequence),
+            tables,
             guard,
             prepare,
         })
@@ -1529,26 +1587,31 @@ impl Worker {
         self.queue.submit(Job::Execute {
             batch: Arc::new(batch),
             sequence: None,
+            tables: 0,
             guard: None,
             prepare: None,
         })
     }
 
     /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
-    /// the rank's device block tables under `slot` ([`PageTable::map`]): every job submitted
-    /// after it sees what it gives. The submission fails when the tables refuse the pair.
+    /// the rank's device block tables under `slot` ([`PageTable::map`]), as the group's table
+    /// job numbered `position`: every table job submitted after it, and every batch that reads
+    /// the tables at or behind it, sees what it gives. The submission fails when the tables
+    /// refuse the pair.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
     pub(crate) fn map(
         &self,
+        position: u64,
         slot: u32,
         id: RequestId,
         request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         self.queue.submit(Job::Map {
+            position,
             slot,
             id,
             request,
@@ -1557,15 +1620,24 @@ impl Worker {
     }
 
     /// Submits the application of `requests` to the rank's device block tables
-    /// ([`PageTable::apply_request`]); the submission completes with them, each with the group's
-    /// stamp as this rank states it: the number of the last job it launched before it applied
-    /// them.
+    /// ([`PageTable::apply_request`]), as the group's table job numbered `position`; the
+    /// submission completes with them, each with the group's stamp as this rank states it: the
+    /// number of the last job it launched before it applied them, which is at least `after`, the
+    /// last batch the group handed before them ([`Job::Stamp`]).
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn stamp(&self, requests: Vec<Request>) -> Result<Submission> {
-        self.queue.submit(Job::Stamp(requests))
+    pub(crate) fn stamp(
+        &self,
+        (position, after): (u64, u64),
+        requests: Vec<Request>,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Stamp {
+            position,
+            after,
+            requests,
+        })
     }
 
     /// Registers temporary switch-time host regions on the rank's [`PageTable`].

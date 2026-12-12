@@ -14,7 +14,7 @@ use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
-use super::queue::{Entry, ParkKey, Queue};
+use super::queue::{Background, Entry, ParkKey, Progress, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
@@ -157,6 +157,43 @@ struct Ended {
     detached: bool,
 }
 
+/// What a failed turn leaves to settle: the error, and the copies that started with the job,
+/// whose result is unknown until the device passed what the rank issued ([`Job::Settle`]).
+struct Failure {
+    error: Error,
+    copies: Vec<(RequestId, bool)>,
+}
+
+impl From<Error> for Failure {
+    /// A failure with no copies started.
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            copies: Vec::new(),
+        }
+    }
+}
+
+impl From<platform::Error> for Failure {
+    /// A device failure with no copies started.
+    fn from(error: platform::Error) -> Self {
+        Self::from(Error::from(error))
+    }
+}
+
+/// The capability the queue handed with a job that is not a batch's turn ([`Background`]),
+/// which a wait for the device requires.
+///
+/// # Errors
+///
+/// None handed: the job was taken as a batch's turn, which waits for no device work beyond its
+/// own.
+fn handed(background: Option<&Background>) -> Result<&Background> {
+    background.ok_or_else(|| {
+        Error::Invariant("a job that waits for the device was taken as a batch's turn".to_owned())
+    })
+}
+
 impl Ended {
     /// The value of a job that is no numbered job, or of one whose end the rank states otherwise.
     fn value(value: (BatchOutput, Vec<Request>)) -> Self {
@@ -273,13 +310,22 @@ impl Thread {
         };
         service::span::label(label);
 
-        while let Some(Entry {
-            job,
-            submission,
-            submitted,
-            number,
-        }) = self.queue.next()
-        {
+        // The worker states how far it came in each lane with every job it takes: a batch waits
+        // for the table job it reads the tables behind, and requests to stamp for the batch they
+        // are stamped behind ([`Queue`], "Two lanes").
+        while let Some((
+            Entry {
+                job,
+                submission,
+                submitted,
+                number,
+                behind,
+            },
+            background,
+        )) = self.queue.next(Progress {
+            applied: self.tables.position(),
+            launched: self.numbered.launched(),
+        }) {
             if let Some(sticky) = &self.sticky {
                 // Nothing is issued to an unusable context, and the job fails with the sticky
                 // error instead of a launch error that would hide it.
@@ -323,6 +369,7 @@ impl Thread {
                 job,
                 &submission,
                 started.saturating_duration_since(submitted),
+                background,
             );
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -354,6 +401,7 @@ impl Thread {
                         submission,
                         submitted,
                         number,
+                        behind,
                     };
 
                     match waits {
@@ -494,12 +542,16 @@ impl Thread {
     /// when it ended, or the job's remainder, which goes back to the tail of the queue.
     ///
     /// The ended sequence is stated before the job's submission completes, so the group's
-    /// `completed` covers a batch before its output is read.
+    /// `completed` covers a batch before its output is read. A job that failed is settled by its
+    /// remainder in the lane of table jobs ([`Job::Settle`]): the turn that failed waits for no
+    /// device work beyond its own, and `background` is what the queue handed with the job, none
+    /// with a batch's turn.
     fn turn(
         &mut self,
         job: Job,
         submission: &Arc<SubmissionState>,
         queued: Duration,
+        background: Option<Background>,
     ) -> Result<Turn> {
         // The number of a numbered job, whether this turn is its first, and the step id of any
         // forward batch so an error before `Graphs::replay` wakes peer ranks immediately.
@@ -524,12 +576,12 @@ impl Thread {
         let is_batch = matches!(job, Job::Execute { .. } | Job::Resume { .. });
         let turn = {
             // The device work this turn issues belongs to the job's number, in the memory trace.
-            // Drop the scope as soon as `perform` finishes so `end`, `end_failed`, and
-            // between-batches counter reads run outside any batch scope.
+            // Drop the scope as soon as `perform` finishes so `end` and between-batches counter
+            // reads run outside any batch scope.
             let _traced = sequence.map(|sequence| {
                 platform::trace::batch(self.watermark.trace_rank(self.rank), sequence)
             });
-            self.perform(job, submission, queued)
+            self.perform(job, submission, queued, background.as_ref())
         };
         if turn.is_err() {
             // Wake peer TP or expert-union ranks waiting at the collective launch barrier for this
@@ -560,19 +612,52 @@ impl Thread {
                 None => {
                     // Every numbered job that succeeds states its observed end; one that does
                     // not is ended as a failure is, once the device passed what it issued.
-                    self.end_failed(sequence);
-                    Err(Error::Invariant(format!(
+                    let error = Error::Invariant(format!(
                         "job {sequence} ended without the observed end of its device work"
-                    )))
+                    ));
+                    self.settlement(Failure::from(error), Some(sequence))
                 }
             },
-            (Err(error), sequence) => {
-                if let Some(sequence) = sequence {
-                    self.end_failed(sequence);
-                }
-                Err(error)
-            }
+            (Err(failure), sequence) => self.settlement(failure, sequence),
         }
+    }
+
+    /// What follows `failure` of a job, the group's job numbered `sequence` when it is a numbered
+    /// one: its settlement in the lane of table jobs ([`Job::Settle`]) when the job's number, the
+    /// copies that started with it or the moves it carried wait for the device's progress;
+    /// otherwise, or when the device's context holds a sticky error and its progress can never
+    /// be observed, the failure itself. A job left unsettled stays open: the group's completed
+    /// word stays below it, and its copies and moves stay unreported.
+    fn settlement(&mut self, failure: Failure, sequence: Option<u64>) -> Result<Turn> {
+        let carries = sequence.is_some_and(|sequence| self.moved.contains_key(&sequence));
+        if sequence.is_none() && failure.copies.is_empty() && !carries {
+            return Err(failure.error);
+        }
+        if let Some(sticky) = &self.sticky {
+            tracing::error!(
+                device = ?self.device,
+                ?sequence,
+                %sticky,
+                copies = failure.copies.len(),
+                "a failed job's device work cannot be awaited; it stays open and the copies that \
+                 started with it are not reported"
+            );
+            return Err(failure.error);
+        }
+
+        // The failure states the work it failed in, which its settlement no longer is. A `Finish`
+        // that gives a copy up is stamped with the job's number, or for an expert join with the
+        // last number the rank launched before it failed.
+        let error = match self.queue.turn() {
+            Some(activity) => Error::in_flight(activity, failure.error),
+            None => failure.error,
+        };
+        Ok(Turn::Continue(Job::Settle {
+            sequence,
+            stamp: sequence.unwrap_or(self.numbered.launched()),
+            error: Box::new(error),
+            copies: failure.copies,
+        }))
     }
 
     /// The rank launched the group's job number `sequence`. The group hands its ranks its numbers
@@ -605,40 +690,27 @@ impl Thread {
         }
     }
 
-    /// The group's job number `sequence` failed. It ends only once the device has passed
-    /// everything the rank issued ([`Thread::quiesce`]), which is the observation of its end;
-    /// while that is unknown it stays open, and nothing after it counts as ended.
-    fn end_failed(&mut self, sequence: u64) {
-        match self.quiesce() {
-            Ok(quiet) => self.end(quiet.map(|()| sequence)),
-            Err(error) => tracing::error!(
-                device = ?self.device,
-                sequence,
-                %error,
-                "a failed job's device work cannot be awaited; the group's completed word stays \
-                 below it"
-            ),
-        }
-    }
-
     /// Performs one turn of `job`, which waited `queued` in the queue: the job's value when it
     /// ended, with the observed end of a numbered job's device work, or the job's remainder,
-    /// which goes back to the tail of the queue.
+    /// which goes back to the tail of the queue. `background` is what the queue handed with the
+    /// job ([`Background`]); a batch's turn gets none and passes none on.
     fn perform(
         &mut self,
         job: Job,
         submission: &Arc<SubmissionState>,
         queued: Duration,
-    ) -> Result<ControlFlow<Ended, Job>> {
+        background: Option<&Background>,
+    ) -> std::result::Result<ControlFlow<Ended, Job>, Failure> {
         let done = ControlFlow::Break(Ended::value((BatchOutput::default(), Vec::new())));
 
         match job {
             Job::Execute {
                 batch,
                 sequence,
+                tables,
                 guard,
                 prepare,
-            } => self.execute(batch, sequence, queued, guard, prepare),
+            } => self.execute(batch, (sequence, tables), queued, guard, prepare),
             Job::Resume {
                 batch,
                 sequence,
@@ -675,15 +747,22 @@ impl Thread {
                 }))
             }
             Job::Map {
+                position,
                 slot,
                 id,
                 request,
                 completion,
             } => {
+                self.tables.advance(position);
                 self.tables.map(slot, id, request.as_ref(), &completion)?;
                 Ok(done)
             }
-            Job::Stamp(requests) => self.stamp(requests),
+            Job::Stamp {
+                position, requests, ..
+            } => {
+                self.tables.advance(position);
+                Ok(self.stamp(requests)?)
+            }
             Job::FinishStamp {
                 id: _,
                 requests,
@@ -767,11 +846,25 @@ impl Thread {
                     // so no GPU table entry keeps naming an arena unit that is about to be
                     // unmapped; the observation of the device covers the writes.
                     let written = self.write_tables()?;
-                    self.quiesce()?;
+                    self.quiesce(handed(background)?)?;
                     written.wait()?;
                 }
                 operation(&mut self.runners)?;
                 Ok(done)
+            }
+            Job::Settle {
+                sequence,
+                stamp,
+                error,
+                copies,
+            } => {
+                let background = handed(background)?;
+                Err(Failure::from(self.settle(
+                    background,
+                    (sequence, stamp),
+                    *error,
+                    copies,
+                )))
             }
         }
     }
@@ -938,30 +1031,33 @@ impl Thread {
 
     /// Executes `batch`, numbered `sequence` unless it is an expert join, through the runner that
     /// serves its phase: the tables' changes go to every runner first, and the queued copies the
-    /// copy budget admits start with a numbered batch every rank of the group runs. Returns the
+    /// copy budget admits start with a numbered batch every rank of the group runs. The batch
+    /// reads the tables behind the group's table job numbered `tables`, which the rank applied:
+    /// it carries the moves and starts the copies queued up to that job, the same on every rank
+    /// whatever later table job a rank applied already. Returns the
     /// output and the stamped `Finish` of each copy that ran, or, when the runner started the
     /// batch's host work ([`Runner::start`]), the batch's remainder, which waits for that work.
     /// A batch with no rows and a host batch mark no step: their runner runs no forward.
     ///
     /// # Errors
     ///
-    /// What fails the batch. A runner's failure after copies started with the batch carries
-    /// their `Finish { ok: false }` ([`Thread::failed`]).
+    /// What fails the batch, with the copies that started with it, whose `Finish { ok: false }`
+    /// its settlement carries ([`Thread::settle`]).
     fn execute(
         &mut self,
         batch: Arc<ScheduleOutput>,
-        sequence: Option<u64>,
+        (sequence, tables): (Option<u64>, u64),
         queued: Duration,
         guard: Option<PassGuard>,
         mut prepare: Option<super::PrepareTicket>,
-    ) -> Result<ControlFlow<Ended, Job>> {
+    ) -> std::result::Result<ControlFlow<Ended, Job>, Failure> {
         let index = match self.runner_of(&batch.function) {
             Ok(index) => index,
             Err(error) => {
                 if let Some(ticket) = prepare.take() {
                     ticket.fail(error.to_string());
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let step = batch.id.0;
@@ -972,7 +1068,7 @@ impl Thread {
                 if let Some(ticket) = prepare.take() {
                     ticket.fail(error.to_string());
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
 
@@ -989,7 +1085,7 @@ impl Thread {
         if let Some(sequence) = sequence
             && !is_alone
         {
-            self.carry_moves((sequence, batch.copy_budget));
+            self.carry_moves((sequence, batch.copy_budget), tables);
         }
         let writing = service::span::now();
         // The table writes and resets every runner issued on its stream end with the batch,
@@ -1000,7 +1096,7 @@ impl Thread {
                 if let Some(ticket) = prepare.take() {
                     ticket.fail(error.to_string());
                 }
-                return Err(self.failed(error, sequence, Vec::new()));
+                return Err(Failure::from(error));
             }
         };
         service::span::interval(
@@ -1027,9 +1123,8 @@ impl Thread {
         if let Some(ticket) = prepare.take() {
             if let Err(error) = self.runners[index].prepare_batch(&batch, &self.tables) {
                 ticket.fail(error.to_string());
-                let err = self.failed(error, sequence, Vec::new());
                 drop(written);
-                return Err(err);
+                return Err(Failure::from(error));
             }
             let gate = ticket.report_prepared();
             if let super::PrepareOutcome::Abort(reason) = self.queue.wait_prepare(&gate) {
@@ -1040,14 +1135,13 @@ impl Thread {
                         batch.id.0
                     ),
                 };
-                let err = self.failed(abort, sequence, Vec::new());
                 drop(written);
-                return Err(err);
+                return Err(Failure::from(abort));
             }
         }
 
         let mut copies = if sequence.is_some() && !is_alone {
-            self.start_copies(index, batch.copy_budget, written)
+            self.start_copies(index, (batch.copy_budget, tables), written)
         } else {
             Started::written(written)
         };
@@ -1098,7 +1192,12 @@ impl Thread {
                         step,
                     }));
                 }
-                Err(error) => return Err(self.failed(error, Some(sequence), copies.copies)),
+                Err(error) => {
+                    return Err(Failure {
+                        error,
+                        copies: copies.copies,
+                    });
+                }
             }
         }
 
@@ -1122,7 +1221,8 @@ impl Thread {
     /// # Errors
     ///
     /// The runner's failure, or a wait for the copies, the writes or the moves that failed,
-    /// carrying the copies' `Finish { ok: false }` ([`Thread::failed`]).
+    /// with the copies, whose `Finish { ok: false }` the batch's settlement carries
+    /// ([`Thread::settle`]).
     fn ended(
         &mut self,
         batch: &ScheduleOutput,
@@ -1130,7 +1230,7 @@ impl Thread {
         output: Result<Event<Completed, BatchOutput>>,
         started: Started,
         (queued, turned): (Duration, Instant),
-    ) -> Result<Ended> {
+    ) -> std::result::Result<Ended, Failure> {
         let Started {
             copies,
             copied,
@@ -1159,7 +1259,7 @@ impl Thread {
         });
         let (mut output, end) = match output {
             Ok(ended) => ended,
-            Err(error) => return Err(self.failed(error, Some(sequence), copies)),
+            Err(error) => return Err(Failure { error, copies }),
         };
 
         // The batch ended, and the copies and moves with it.
@@ -1270,56 +1370,67 @@ impl Thread {
         Ok(finished)
     }
 
-    /// The failure of a batch, numbered `sequence` when it is a numbered one, whose runner failed
-    /// with `error` after `copies` started with it.
+    /// Settles `error`, the failure of a job of the rank, the group's job numbered `sequence` when
+    /// it is a numbered one, after `copies` started with it ([`Job::Settle`]).
     ///
-    /// Once the device has passed everything the rank issued, their copies and the copies of
-    /// the moves carried with the batch included ([`Thread::quiesce`]), each copy is reported
-    /// failed: its result is unknown, and the scheduler learns it with the batch instead of at
-    /// its bound. The failure then carries their `Finish { ok: false }`, stamped with this batch,
-    /// and the moves' `Moved` ([`Error::Copies`]). While the device's progress is unknown it
-    /// carries none: the batch stays open, the group's `completed` stays below it, and whatever
-    /// later gives the copies up is covered by a stamp no lower than the batch's.
-    fn failed(
+    /// Once the device has passed everything the rank issued, the copies and the copies of the
+    /// moves carried with the job included ([`Thread::quiesce`]), each copy is reported failed:
+    /// its result is unknown, and the scheduler learns it with the job instead of at its bound.
+    /// The failure then carries their `Finish { ok: false }`, stamped `stamp`, and the moves'
+    /// `Moved` ([`Error::Copies`]), and the job's number ends. While the device's progress is
+    /// unknown it carries none: the job stays open, the group's `completed` stays below it, and
+    /// whatever later gives the copies up is covered by a stamp no lower than the job's.
+    fn settle(
         &mut self,
+        background: &Background,
+        (sequence, stamp): (Option<u64>, u64),
         error: Error,
-        sequence: Option<u64>,
         copies: Vec<(RequestId, bool)>,
     ) -> Error {
-        let carries = sequence.is_some_and(|sequence| self.moved.contains_key(&sequence));
-        if copies.is_empty() && !carries {
-            return error;
-        }
-        // The moves stay the batch's until the device passed their copies: a batch whose device
-        // work cannot be observed keeps them, and their pending work is quarantined.
-        if let Err(unsettled) = self.quiesce() {
-            tracing::error!(
-                device = ?self.device,
-                %unsettled,
-                copies = copies.len(),
-                "a failed batch's device work cannot be awaited; the copies that started with it \
-                 are not reported"
-            );
-            return error;
-        }
-
-        // Applying a `Finish` that gives a copy up cannot be refused.
-        let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
-        match self.finish(given_up, sequence.unwrap_or(self.numbered.launched())) {
-            Ok(mut finished) => {
-                // The device ran each move's copy (`quiesce`): its entries name the new place, and
-                // it is reported as carried out.
-                let carried = sequence
-                    .and_then(|sequence| self.moved.remove(&sequence))
-                    .unwrap_or_default();
-                finished.extend(carried.moved);
-                Error::Copies {
-                    error: Box::new(error),
-                    finished,
-                }
+        // The moves stay the job's until the device passed their copies: a job whose device work
+        // cannot be observed keeps them, and their pending work is quarantined.
+        let quiet = match self.quiesce(background) {
+            Ok(quiet) => quiet,
+            Err(unsettled) => {
+                tracing::error!(
+                    device = ?self.device,
+                    ?sequence,
+                    %unsettled,
+                    copies = copies.len(),
+                    "a failed job's device work cannot be awaited; it stays open and the copies \
+                     that started with it are not reported"
+                );
+                return error;
             }
-            Err(_) => error,
+        };
+
+        let carries = sequence.is_some_and(|sequence| self.moved.contains_key(&sequence));
+        let error = if copies.is_empty() && !carries {
+            error
+        } else {
+            // Applying a `Finish` that gives a copy up cannot be refused.
+            let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
+            match self.finish(given_up, stamp) {
+                Ok(mut finished) => {
+                    // The device ran each move's copy (`quiesce`): its entries name the new
+                    // place, and it is reported as carried out.
+                    let carried = sequence
+                        .and_then(|sequence| self.moved.remove(&sequence))
+                        .unwrap_or_default();
+                    finished.extend(carried.moved);
+                    Error::Copies {
+                        error: Box::new(error),
+                        finished,
+                    }
+                }
+                Err(_) => error,
+            }
+        };
+
+        if let Some(sequence) = sequence {
+            self.end(quiet.map(|()| sequence));
         }
+        error
     }
 
     /// Hands every runner the tables' changes since they were last written, and returns the
@@ -1351,7 +1462,8 @@ impl Thread {
     }
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
-    /// moves of pages the buffer pool asked for that the batch's copy budget `budget` admits
+    /// moves of pages the buffer pool asked for that the group's table jobs up to `through`
+    /// queued and the batch's copy budget `budget` admits
     /// ([`PageTable::start_moves`]): the one runner whose memory holds both places
     /// ([`Thread::mover`]) copies each page on its stream, behind every batch launched before and
     /// ahead of this one, and the tables repoint every entry that names the page, which the table
@@ -1359,12 +1471,12 @@ impl Thread {
     /// it, and the batch ends only once the device ran the copies ([`Carried`]), whatever device
     /// work the batch itself runs. A move whose copy no runner issues, or whose places the rank
     /// holds one of alone, is reported not carried out, and its entries keep the page they name.
-    fn carry_moves(&mut self, (sequence, budget): (u64, u64)) {
-        if !self.tables.has_moves() {
+    fn carry_moves(&mut self, (sequence, budget): (u64, u64), through: u64) {
+        if !self.tables.has_moves(through) {
             return;
         }
         let group = self.tables.group();
-        let moves = self.tables.start_moves(budget);
+        let moves = self.tables.start_moves(budget, through);
 
         // The copies of the moves whose places the rank's memory holds, on the runner that maps
         // the arena they lie in.
@@ -1420,15 +1532,23 @@ impl Thread {
     }
 
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
-    /// that the batch's copy budget `budget` admits, each on the runner whose memory holds it
+    /// that the group's table jobs up to `through` queued and the batch's copy budget `budget`
+    /// admits, each on the runner whose memory holds it
     /// ([`Thread::copier`]). Returns the copies with whether each was issued and the pending work
     /// of those issued, with `written`, the table writes before the batch: a copy its runner
     /// cannot issue, or that no runner maps, is reported failed, and the batch still runs.
-    fn start_copies(&mut self, index: usize, budget: u64, written: Event<Pending>) -> Started {
-        // The queue's order and each copy's bytes over the group are the same on every rank, so
-        // every rank starts the same copies with this batch.
-        let admitted = admitted(self.tables.queued_copies().map(|(_, bytes)| bytes), budget);
-        let copies: Vec<BlockCopy> = std::iter::from_fn(|| self.tables.start_copy())
+    fn start_copies(
+        &mut self,
+        index: usize,
+        (budget, through): (u64, u64),
+        written: Event<Pending>,
+    ) -> Started {
+        // The queue's order, each copy's bytes over the group and the table job the batch reads
+        // the tables behind are the same on every rank, so every rank starts the same copies
+        // with this batch.
+        let queued = self.tables.queued_copies(through).map(|(_, bytes)| bytes);
+        let admitted = admitted(queued, budget);
+        let copies: Vec<BlockCopy> = std::iter::from_fn(|| self.tables.start_copy(through))
             .take(admitted)
             .collect();
 
@@ -2818,7 +2938,7 @@ impl Thread {
     /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
     /// moves' pending work stays with its batches, and what it holds is never released before
     /// its points are observed.
-    fn quiesce(&mut self) -> Result<Event<Completed>> {
+    fn quiesce(&mut self, _background: &Background) -> Result<Event<Completed>> {
         if let Some(device) = self.device {
             platform::quiesce(device)?;
         }

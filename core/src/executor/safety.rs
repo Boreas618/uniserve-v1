@@ -17,7 +17,7 @@ pub ghost struct PoolGroup {
     /// The positions whose release was handed and not yet taken by the pool.
     pub releasing: Set<Position>,
     /// The stamped releases submitted to the pool: `(position, unit, stamp, index of the stamp's
-    /// job in the log)`.
+    /// job among the table jobs)`.
     pub pending: Set<(Position, Unit, BatchSeq, int)>,
 }
 
@@ -53,9 +53,17 @@ pub open spec fn spec_x4_isolated(s: PoolGroup) -> bool {
         }
 }
 
+/// Whether `job` is the release of `position`, holding `unit`.
+pub open spec fn spec_stamps(job: TableJob, p: Position, u: Unit) -> bool {
+    match job {
+        TableJob::Stamp { position, unit, .. } => position == p && unit == u,
+        _ => false,
+    }
+}
+
 /// The pool-coupled invariant of `KvExecutor.tla`.
 pub open spec fn spec_pool_inv(s: PoolGroup) -> bool {
-    let jobs = s.group.jobs;
+    let tables = s.group.tables;
     &&& spec_group_inv(s.group)
     // The pool's free and owned units are disjoint, and no unit is owned twice.
     &&& forall|p: Position| s.owner.dom().contains(p) ==> !s.free.contains(s.owner[p])
@@ -64,19 +72,20 @@ pub open spec fn spec_pool_inv(s: PoolGroup) -> bool {
             s.owner[p1] != s.owner[p2]
     // Releasing positions are owned.
     &&& forall|p: Position| s.releasing.contains(p) ==> s.owner.dom().contains(p)
-    // Every submitted release came from a stamp job every rank passed, of an owned releasing
-    // position, stamped with the batches before its job, and no map of the position follows it.
+    // Every submitted release came from a stamp job every rank applied, of an owned releasing
+    // position, stamped at or above the stamp every rank gave it (their largest), and no map of
+    // the position follows it.
     &&& forall|q: (Position, Unit, BatchSeq, int)| s.pending.contains(q) ==> {
         let (p, u, st, ji) = q;
-        &&& 0 <= ji < jobs.len()
+        &&& 0 <= ji < tables.len()
         &&& s.releasing.contains(p)
         &&& s.owner.dom().contains(p) && s.owner[p] == u
-        &&& st as int == spec_batches_before(jobs, ji)
-        &&& jobs[ji] == (Job::Stamp { position: p, unit: u })
-        &&& forall|r: int| 0 <= r < s.group.ranks.len() ==> s.group.at[r] > ji
-        &&& forall|j: int| ji < j < jobs.len() ==>
-            match #[trigger] jobs[j] {
-                Job::Map { position, .. } => position != p,
+        &&& spec_stamps(tables[ji], p, u)
+        &&& forall|r: int| 0 <= r < s.group.ranks.len() ==> s.group.applied[r] > ji
+            && s.group.stamps[r][ji] <= st
+        &&& forall|j: int| ji < j < tables.len() ==>
+            match #[trigger] tables[j] {
+                TableJob::Map { position, .. } => position != p,
                 _ => true,
             }
     }
@@ -86,26 +95,26 @@ pub open spec fn spec_pool_inv(s: PoolGroup) -> bool {
     &&& spec_x4_isolated(s)
 }
 
-/// If `jobs[ji]` stamps `p` and no map of `p` follows it before `k`, the table replayed to `k`
-/// does not map `p`.
-proof fn lemma_replay_absent_after_stamp(jobs: Seq<Job>, ji: int, k: int, p: Position)
+/// If `tables[ji]` stamps `p` and no map of `p` follows it before `k`, the table replayed to
+/// `k` does not map `p`.
+proof fn lemma_replay_absent_after_stamp(tables: Seq<TableJob>, ji: int, k: int, p: Position)
     requires
-        0 <= ji < k <= jobs.len(),
-        match jobs[ji] {
-            Job::Stamp { position, .. } => position == p,
+        0 <= ji < k <= tables.len(),
+        match tables[ji] {
+            TableJob::Stamp { position, .. } => position == p,
             _ => false,
         },
         forall|j: int| ji < j < k ==>
-            match #[trigger] jobs[j] {
-                Job::Map { position, .. } => position != p,
+            match #[trigger] tables[j] {
+                TableJob::Map { position, .. } => position != p,
                 _ => true,
             },
     ensures
-        !spec_replay_table(jobs, k).dom().contains(p),
+        !spec_replay_table(tables, k).dom().contains(p),
     decreases k - ji,
 {
     if k > ji + 1 {
-        lemma_replay_absent_after_stamp(jobs, ji, k - 1, p);
+        lemma_replay_absent_after_stamp(tables, ji, k - 1, p);
     }
 }
 
@@ -130,14 +139,14 @@ pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, Bat
 {
     let (p, u, st, ji) = q;
     let g = pre.group;
-    let jobs = g.jobs;
+    let tables = g.tables;
     assert(spec_x1_mapped(post)) by {
         assert forall|r: int, pos: Position|
             0 <= r < g.ranks.len() && #[trigger] spec_table(g, r).dom().contains(pos) implies
                 post.owner.dom().contains(pos) && post.owner[pos] == spec_table(g, r)[pos] by {
             if pos == p {
                 assert(spec_rank_inv(g, r));
-                lemma_replay_absent_after_stamp(jobs, ji, g.at[r], p);
+                lemma_replay_absent_after_stamp(tables, ji, g.applied[r], p);
                 assert(false);
             }
         };
@@ -165,47 +174,54 @@ pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, Bat
     };
 }
 
-/// A rank taking stamp job `ji` (its next job) stamps the release with the batches before it
-/// ([`lemma_stamp`]), which is at or above every running batch, on any rank, that reads the
-/// released entry, provided no map of the position follows the stamp: X2 for the release the
-/// stamps merge into.
-pub proof fn lemma_stamped(g: Group, ji: int, p: Position, u: Unit)
+/// A rank that applied stamp job `ji` stamped the release at or above every batch still running
+/// on it that reads the released entry, provided no map of the position follows the stamp: such
+/// a batch read its table before the rank applied the release, when the rank had launched it
+/// already ([`spec_stamped_inv`]). The release's stamp over the ranks ([`merge`]) is their
+/// largest, so X2 holds of the release the stamps merge into.
+pub proof fn lemma_stamped(g: Group, r: int, ji: int, p: Position, u: Unit)
     requires
         spec_group_inv(g),
-        0 <= ji < g.jobs.len(),
-        g.jobs[ji] == (Job::Stamp { position: p, unit: u }),
-        forall|j: int| ji < j < g.jobs.len() ==>
-            match #[trigger] g.jobs[j] {
-                Job::Map { position, .. } => position != p,
+        0 <= r < g.ranks.len(),
+        0 <= ji < g.applied[r],
+        spec_stamps(g.tables[ji], p, u),
+        forall|j: int| ji < j < g.tables.len() ==>
+            match #[trigger] g.tables[j] {
+                TableJob::Map { position, .. } => position != p,
                 _ => true,
             },
     ensures
-        forall|r: int, n: BatchSeq|
-            0 <= r < g.ranks.len()
-            && #[trigger] g.reads[r].dom().contains(n)
+        forall|n: BatchSeq|
+            #[trigger] g.reads[r].dom().contains(n)
             && g.reads[r][n].dom().contains(p)
             && g.reads[r][n][p] == u ==>
-                n <= spec_batches_before(g.jobs, ji),
+                n <= g.stamps[r][ji],
 {
-    let jobs = g.jobs;
-    assert forall|r: int, n: BatchSeq|
-        0 <= r < g.ranks.len()
-        && #[trigger] g.reads[r].dom().contains(n)
+    let tables = g.tables;
+    assert(spec_rank_inv(g, r));
+    assert(spec_launched_inv(g, r));
+    assert(spec_stamped_inv(g, r));
+    assert forall|n: BatchSeq|
+        #[trigger] g.reads[r].dom().contains(n)
         && g.reads[r][n].dom().contains(p)
-        && g.reads[r][n][p] == u implies n <= spec_batches_before(jobs, ji) by {
-        assert(spec_rank_inv(g, r));
-        let bj = choose|bj: int|
-            0 <= bj < g.at[r]
-            && jobs[bj] == (Job::Batch { seq: n })
-            && g.reads[r][n] == spec_replay_table(jobs, bj);
-        if bj > ji {
-            lemma_replay_absent_after_stamp(jobs, ji, bj, p);
+        && g.reads[r][n][p] == u implies n <= g.stamps[r][ji] by {
+        assert(g.read_at[r].dom().contains(n));
+        let at = g.read_at[r][n];
+        assert(g.reads[r][n] == spec_replay_table(tables, at));
+        if at > ji {
+            // A batch that read behind the release finds no entry of the position.
+            assert(at <= g.applied[r] <= tables.len());
+            lemma_replay_absent_after_stamp(tables, ji, at, p);
             assert(false);
         } else {
-            assert(bj != ji);
-            assert(n as int == spec_batches_before(jobs, bj) + 1);
-            assert(spec_batches_before(jobs, bj + 1) == spec_batches_before(jobs, bj) + 1);
-            lemma_batches_before_mono(jobs, bj + 1, ji);
+            assert(match tables[ji] {
+                TableJob::Stamp { after, .. } => if g.read_at[r][n] <= ji {
+                    n <= g.stamps[r][ji]
+                } else {
+                    n > after
+                },
+                _ => true,
+            });
         }
     };
 }

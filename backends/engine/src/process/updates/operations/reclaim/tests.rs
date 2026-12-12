@@ -2025,7 +2025,10 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         tables
             .map(u32::MAX, RequestId(1), Some(&store), &stored)
             .unwrap();
-        let (queued, bytes) = tables.queued_copies().next().expect("queued D2H store");
+        let (queued, bytes) = tables
+            .queued_copies(u64::MAX)
+            .next()
+            .expect("queued D2H store");
         assert_eq!(
             bytes, 4096,
             "peer rank ({host}, part {part}) must NOT silently skip D2H copy"

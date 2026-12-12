@@ -16,19 +16,22 @@ Sizes ==
     /\ MaxBatch \in Nat
     /\ MaxJobs \in Nat
 
-AllJobs ==
-    [k : {"map"}, p : Positions, u : Units, id : {0}]
-    \cup [k : {"stamp"}, p : Positions, u : Units, id : Nat \ {0}]
-    \cup [k : {"batch"}, n : Nat \ {0}, p : {None}, u : {None}, id : {0}]
+(* A table job: a completion to map, or a request to stamp, which names   *)
+(* the last batch handed before it (`after`).                              *)
+TableJobs ==
+    [k : {"map"}, p : Positions, u : Units, id : {0}, after : {0}]
+    \cup [k : {"stamp"}, p : Positions, u : Units, id : Nat \ {0}, after : Nat]
 
 ExecTypeInv ==
     /\ free \subseteq Units
     /\ owner \in [Positions -> Units \cup {None}]
     /\ pending \subseteq [p : Positions, u : Units, s : Nat]
-    /\ jobs \in Seq(AllJobs)
-    /\ Len(jobs) <= MaxJobs
+    /\ tables \in Seq(TableJobs)
+    /\ needs \in Seq(Nat)
+    /\ Len(needs) = nbatch
+    /\ Len(tables) + nbatch <= MaxJobs
     /\ nbatch \in 0..MaxBatch
-    /\ at \in [Ranks -> 0..Len(jobs)]
+    /\ applied \in [Ranks -> 0..Len(tables)]
     /\ tbl \in [Ranks -> [Positions -> Units \cup {None}]]
     /\ launched \in [Ranks -> 0..nbatch]
     /\ done \in [Ranks -> 0..nbatch]
@@ -51,15 +54,10 @@ PoolInv ==
     /\ \A p1, p2 \in Positions : p1 # p2 /\ owner[p1] # None => owner[p1] # owner[p2]
     /\ \A p \in releasing : owner[p] # None
 
-(* Batch numbers strictly increase along `jobs`; each rank's `launched`,   *)
-(* `running`, `done`, `ended` and the group's `word` stay ordered.         *)
+(* Each rank's `launched`, `running`, `done`, `ended` and the group's      *)
+(* `word` stay ordered.                                                    *)
 BatchOrderInv ==
-    /\ \A i \in 1..Len(jobs) : jobs[i].k = "batch" => jobs[i].n \in 1..nbatch
-    /\ \A i, j \in 1..Len(jobs) :
-          jobs[i].k = "batch" /\ jobs[j].k = "batch" /\ i < j => jobs[i].n < jobs[j].n
-    /\ \A r \in Ranks :
-          /\ \A i \in 1..at[r] : jobs[i].k = "batch" => jobs[i].n <= launched[r]
-          /\ \A i \in (at[r] + 1)..Len(jobs) : jobs[i].k = "batch" => jobs[i].n > launched[r]
+    \A r \in Ranks :
           /\ \A b \in running[r] : b.n > done[r] /\ b.n <= launched[r]
           /\ \A b1, b2 \in running[r] : b1.n = b2.n => b1 = b2
           /\ done[r] <= launched[r]
@@ -70,45 +68,45 @@ BatchOrderInv ==
 (* exactly once `r` has taken that job; only an active release can remain  *)
 (* unsent.                                                                 *)
 StampIdInv ==
-    /\ \A i \in 1..Len(jobs) : jobs[i].k = "stamp" => jobs[i].id \in 1..Len(stamps)
-    /\ \A i, j \in 1..Len(jobs) :
-          jobs[i].k = "stamp" /\ jobs[j].k = "stamp" /\ jobs[i].id = jobs[j].id => i = j
+    /\ \A i \in 1..Len(tables) : tables[i].k = "stamp" => tables[i].id \in 1..Len(stamps)
+    /\ \A i, j \in 1..Len(tables) :
+          tables[i].k = "stamp" /\ tables[j].k = "stamp" /\ tables[i].id = tables[j].id => i = j
     /\ \A id \in 1..Len(stamps) :
-          \E i \in 1..Len(jobs) : jobs[i].k = "stamp" /\ jobs[i].id = id
-    /\ \A i \in 1..Len(jobs) : jobs[i].k = "stamp" =>
-          \A r \in Ranks : stamps[jobs[i].id][r] >= 0 <=> i <= at[r]
-    /\ \A i \in 1..Len(jobs) : jobs[i].k = "stamp" /\ jobs[i].id \notin sent =>
-          /\ jobs[i].p \in releasing
-          /\ jobs[i].u = owner[jobs[i].p]
-          /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # jobs[i].p
+          \E i \in 1..Len(tables) : tables[i].k = "stamp" /\ tables[i].id = id
+    /\ \A i \in 1..Len(tables) : tables[i].k = "stamp" =>
+          \A r \in Ranks : stamps[tables[i].id][r] >= 0 <=> i <= applied[r]
+    /\ \A i \in 1..Len(tables) : tables[i].k = "stamp" /\ tables[i].id \notin sent =>
+          /\ tables[i].p \in releasing
+          /\ tables[i].u = owner[tables[i].p]
+          /\ \A m \in (i + 1)..Len(tables) : tables[m].p # tables[i].p
 
-(* Per-position alignment between `owner`, `releasing`, `jobs` and every   *)
+(* Per-position alignment between `owner`, `releasing`, `tables` and every   *)
 (* rank's device block table `tbl`.                                        *)
 PosFree(p) ==
     \A r \in Ranks :
         /\ tbl[r][p] = None
-        /\ \A m \in (at[r] + 1)..Len(jobs) : jobs[m].p # p
+        /\ \A m \in (applied[r] + 1)..Len(tables) : tables[m].p # p
 
 PosHeld(p) ==
     \A r \in Ranks :
         /\ tbl[r][p] \in {None, owner[p]}
-        /\ \A m \in (at[r] + 1)..Len(jobs) :
-              /\ (jobs[m].k = "map" /\ jobs[m].p = p => jobs[m].u = owner[p])
-              /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = p)
+        /\ \A m \in (applied[r] + 1)..Len(tables) :
+              /\ (tables[m].k = "map" /\ tables[m].p = p => tables[m].u = owner[p])
+              /\ ~(tables[m].k = "stamp" /\ tables[m].p = p)
 
 PosReleasing(p) ==
-    \E i \in 1..Len(jobs) :
-        /\ jobs[i].k = "stamp" /\ jobs[i].p = p /\ jobs[i].u = owner[p]
-        /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # p
+    \E i \in 1..Len(tables) :
+        /\ tables[i].k = "stamp" /\ tables[i].p = p /\ tables[i].u = owner[p]
+        /\ \A m \in (i + 1)..Len(tables) : tables[m].p # p
         /\ \A r \in Ranks :
-              /\ at[r] < i =>
+              /\ applied[r] < i =>
                     /\ tbl[r][p] \in {None, owner[p]}
-                    /\ \A m \in (at[r] + 1)..(i - 1) :
-                          /\ (jobs[m].k = "map" /\ jobs[m].p = p => jobs[m].u = owner[p])
-                          /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = p)
-              /\ at[r] >= i =>
+                    /\ \A m \in (applied[r] + 1)..(i - 1) :
+                          /\ (tables[m].k = "map" /\ tables[m].p = p => tables[m].u = owner[p])
+                          /\ ~(tables[m].k = "stamp" /\ tables[m].p = p)
+              /\ applied[r] >= i =>
                     /\ tbl[r][p] = None
-                    /\ \A b \in running[r] : <<p, owner[p]>> \in b.reads => b.n <= stamps[jobs[i].id][r]
+                    /\ \A b \in running[r] : <<p, owner[p]>> \in b.reads => b.n <= stamps[tables[i].id][r]
 
 TableInv ==
     \A p \in Positions :
@@ -123,11 +121,11 @@ PendingInv ==
     /\ \A q \in pending :
           /\ q.p \in releasing
           /\ q.u = owner[q.p]
-          /\ \E i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-                /\ jobs[i].id \in sent
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-                /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
+          /\ \E i \in 1..Len(tables) :
+                /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+                /\ tables[i].id \in sent
+                /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+                /\ \A r \in Ranks : applied[r] >= i /\ stamps[tables[i].id][r] <= q.s
     /\ \A q1, q2 \in pending : q1.p = q2.p => q1 = q2
 
 ExecIndInv ==

@@ -34,10 +34,13 @@
 //!
 //! Every order of the scheduler's submissions, and every order in which the two ranks end their
 //! batches, with each other and with the submissions: the peer lags when its rank ends a batch after
-//! this node's, and its report reaches the node only then. Each rank takes the group's jobs in the
-//! order they were passed, so two interleavings that differ only in when a rank ended a batch
-//! relative to a submission that does not wait for `completed` show every rank the same tables at
-//! every batch and the same `completed` at every end. The search keeps one interleaving of each
+//! this node's, and its report reaches the node only then. A rank takes its table jobs in the order
+//! they were passed and its batches in theirs, and a batch only once it applied the last table job
+//! it reads the tables behind; every batch of the recordings has a row on each slot that keeps
+//! entries, so it reads the tables behind every completion and stamp passed before it, and a
+//! stamp passed before it is applied before it runs. Two interleavings that differ only in when a
+//! rank ended a batch relative to a submission that does not wait for `completed` therefore show
+//! every rank the same tables at every batch and the same `completed` at every end. The search keeps one interleaving of each
 //! such class (a depth-first search with sleep sets) and replays each against a new group; each
 //! test states how many its recording has.
 //!
@@ -80,7 +83,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape};
+use engine::batch::{BatchId, BatchOutput, Columns, Row, ScheduleOutput, Shape};
 use engine::executor::Route;
 use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
@@ -1444,9 +1447,26 @@ fn stamped(request: &Request, stamps: Stamps) -> Request {
     request
 }
 
-/// The group's batch numbered `number`: one row of one request, which no forward reads. A batch
-/// with a request is one a runner may serve in two turns (`Runner::start`).
+/// The group's batch numbered `number`: one row of one request on each slot that keeps entries,
+/// which no forward reads. Its rows make it read every owner's entries, so a rank runs it behind
+/// every completion and stamp passed before it (module documentation, "The interleavings"). A
+/// batch with requests is one a runner may serve in two turns (`Runner::start`).
 fn batch(number: u64) -> ScheduleOutput {
+    let mut columns = Columns::default();
+    let mut requests = Vec::with_capacity(SLOTS.len());
+    for (row, slot) in (0u32..).zip(SLOTS) {
+        columns.rows.calls.push(Row {
+            slot,
+            function: Cow::Borrowed("decode"),
+            cache_group: 0,
+            rows: row..row + 1,
+        });
+        requests.push(proto::request::RequestId(
+            number * SLOTS.len() as u64 + u64::from(row),
+        ));
+    }
+    let rows = SLOTS.len() as u32;
+
     ScheduleOutput {
         id: BatchId(number),
         group: GROUP,
@@ -1455,9 +1475,9 @@ fn batch(number: u64) -> ScheduleOutput {
         schedule: 1,
         revision: 0,
         copy_budget: 0,
-        shape: Shape::step("decode", engine::batch::StepMode::DECODE_GREEDY, 1, 1),
-        requests: vec![proto::request::RequestId(number)],
-        columns: Columns::default(),
+        shape: Shape::step("decode", engine::batch::StepMode::DECODE_GREEDY, rows, rows),
+        requests,
+        columns,
         media: Vec::new(),
         new_slots: Vec::new(),
     }

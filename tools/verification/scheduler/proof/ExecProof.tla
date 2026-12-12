@@ -4,7 +4,9 @@
 (* buffer pool model's assumptions A1 to A4):                              *)
 (*     Spec => []Safety   (Mapped, Stamped, Completed, Isolated)           *)
 (*     Spec => Rising     ([][word' >= word]_vars)                         *)
-(* under `Design` (no hazard switched on) and `Sizes`.                     *)
+(* under `Design` (no hazard switched on) and `Sizes`, for ranks that      *)
+(* apply their table jobs (`Apply`) and launch their batches (`Launch`)    *)
+(* interleaved in any order.                                               *)
 (***************************************************************************)
 EXTENDS ExecInductive, SequenceTheorems, NaturalsInduction, TLAPS
 
@@ -63,7 +65,7 @@ THEOREM ExecInitInv == Init => ExecIndInv
   <1> SUFFICES ASSUME Init PROVE ExecIndInv OBVIOUS
   <1> USE ExecAssumptions DEF Init, Design, Sizes
   <1>1. ExecTypeInv
-    BY EmptySeq DEF ExecTypeInv, AllJobs
+    BY EmptySeq DEF ExecTypeInv, TableJobs
   <1>2. PoolInv
     BY DEF PoolInv
   <1>3. BatchOrderInv
@@ -89,12 +91,12 @@ THEOREM ExecInvSafe == ExecIndInv => Safety
       BY <2>1, <2>2 DEF ExecIndInv, TableInv, PosHeld
     <2>3. CASE p \in releasing
       <3>1. PosReleasing(p) BY <2>3 DEF ExecIndInv, TableInv
-      <3>2. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = p /\ jobs[i].u = owner[p]
-              /\ at[r] < i => tbl[r][p] \in {None, owner[p]}
-              /\ at[r] >= i => tbl[r][p] = None
+      <3>2. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = p /\ tables[i].u = owner[p]
+              /\ applied[r] < i => tbl[r][p] \in {None, owner[p]}
+              /\ applied[r] >= i => tbl[r][p] = None
         BY <3>1 DEF PosReleasing
-      <3>3. at[r] \in 0..Len(jobs) BY DEF ExecIndInv, ExecTypeInv
+      <3>3. applied[r] \in 0..Len(tables) BY DEF ExecIndInv, ExecTypeInv
       <3> QED BY <3>2, <3>3
     <2> QED BY <2>2, <2>3
   <1>2. Stamped
@@ -106,25 +108,25 @@ THEOREM ExecInvSafe == ExecIndInv => Safety
       BY DEF ExecIndInv, ExecTypeInv
     <2>2. q.p \in releasing /\ q.u = owner[q.p]
       BY DEF ExecIndInv, PendingInv
-    <2>3. PICK i \in 1..Len(jobs) :
-            /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-            /\ (\A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p)
-            /\ at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
+    <2>3. PICK i \in 1..Len(tables) :
+            /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+            /\ (\A m \in (i + 1)..Len(tables) : tables[m].p # q.p)
+            /\ applied[r] >= i /\ stamps[tables[i].id][r] <= q.s
       BY DEF ExecIndInv, PendingInv
     <2>4. PosReleasing(q.p)
       BY <2>1, <2>2 DEF ExecIndInv, TableInv
-    <2>5. PICK j \in 1..Len(jobs) :
-            /\ jobs[j].k = "stamp" /\ jobs[j].p = q.p /\ jobs[j].u = owner[q.p]
-            /\ (\A m \in (j + 1)..Len(jobs) : jobs[m].p # q.p)
-            /\ (at[r] >= j => \A bx \in running[r] : <<q.p, owner[q.p]>> \in bx.reads => bx.n <= stamps[jobs[j].id][r])
+    <2>5. PICK j \in 1..Len(tables) :
+            /\ tables[j].k = "stamp" /\ tables[j].p = q.p /\ tables[j].u = owner[q.p]
+            /\ (\A m \in (j + 1)..Len(tables) : tables[m].p # q.p)
+            /\ (applied[r] >= j => \A bx \in running[r] : <<q.p, owner[q.p]>> \in bx.reads => bx.n <= stamps[tables[j].id][r])
       BY <2>4 DEF PosReleasing
     <2>6. i = j
       <3>1. ~(i < j) BY <2>3, <2>5
       <3>2. ~(j < i) BY <2>3, <2>5
       <3> QED BY <3>1, <3>2
-    <2>7. b.n <= stamps[jobs[i].id][r]
+    <2>7. b.n <= stamps[tables[i].id][r]
       BY <2>2, <2>3, <2>5, <2>6
-    <2>8. stamps[jobs[i].id][r] \in {-1} \cup (0..nbatch) /\ b.n \in 1..launched[r] /\ nbatch \in Nat
+    <2>8. stamps[tables[i].id][r] \in {-1} \cup (0..nbatch) /\ b.n \in 1..launched[r] /\ nbatch \in Nat
       BY <2>3, <2>1, ElementOfSeq DEF ExecIndInv, ExecTypeInv, StampIdInv
     <2> QED BY <2>3, <2>7, <2>8, <2>1
   <1>3. Completed
@@ -146,15 +148,15 @@ LEMMA StepAllocate ==
   ASSUME ExecIndInv, NEW p \in Positions, NEW u \in Units, Allocate(p, u)
   PROVE  ExecIndInv'
   <1> USE ExecAssumptions DEF Design, Sizes, Allocate, Room, Hand
-  <1> DEFINE j == [k |-> "map", p |-> p, u |-> u, id |-> 0]
-  <1>0. /\ j \in AllJobs /\ jobs \in Seq(AllJobs) /\ Len(jobs) \in Nat
+  <1> DEFINE j == [k |-> "map", p |-> p, u |-> u, id |-> 0, after |-> 0]
+  <1>0. /\ j \in TableJobs /\ tables \in Seq(TableJobs) /\ Len(tables) \in Nat
         /\ owner \in [Positions -> Units \cup {None}]
         /\ \A px \in Positions : owner'[px] = IF px = p THEN u ELSE owner[px]
-    BY DEF ExecIndInv, ExecTypeInv, AllJobs, LenProperties
-  <1>a. /\ jobs' \in Seq(AllJobs)
-        /\ Len(jobs') = Len(jobs) + 1
-        /\ \A m \in 1..Len(jobs) : jobs'[m] = jobs[m]
-        /\ jobs'[Len(jobs) + 1] = j
+    BY DEF ExecIndInv, ExecTypeInv, TableJobs, LenProperties
+  <1>a. /\ tables' \in Seq(TableJobs)
+        /\ Len(tables') = Len(tables) + 1
+        /\ \A m \in 1..Len(tables) : tables'[m] = tables[m]
+        /\ tables'[Len(tables) + 1] = j
     BY <1>0, AppendProperties
   <1>1. ExecTypeInv'
     BY <1>0, <1>a DEF ExecIndInv, ExecTypeInv
@@ -168,27 +170,13 @@ LEMMA StepAllocate ==
       BY <1>0, <2>1 DEF ExecIndInv, PoolInv, ExecTypeInv
     <2> QED BY <2>2, <2>3, <2>4 DEF PoolInv
   <1>3. BatchOrderInv'
-    <2>1. \A m \in 1..Len(jobs') : jobs'[m].k = "batch" => m \in 1..Len(jobs) /\ jobs'[m] = jobs[m]
-      BY <1>0, <1>a
-    <2>2. \A i \in 1..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n \in 1..nbatch'
-      BY <2>1 DEF ExecIndInv, BatchOrderInv
-    <2>3. \A i, k \in 1..Len(jobs') :
-            jobs'[i].k = "batch" /\ jobs'[k].k = "batch" /\ i < k => jobs'[i].n < jobs'[k].n
-      BY <2>1 DEF ExecIndInv, BatchOrderInv
-    <2>4. \A r \in Ranks :
-            /\ \A i \in 1..at'[r] : jobs'[i].k = "batch" => jobs'[i].n <= launched'[r]
-            /\ \A i \in (at'[r] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched'[r]
-            /\ \A b \in running'[r] : b.n > done'[r] /\ b.n <= launched'[r]
-            /\ \A b1, b2 \in running'[r] : b1.n = b2.n => b1 = b2
-            /\ done'[r] <= launched'[r] /\ ended'[r] <= done'[r] /\ word' <= ended'[r]
-      BY <2>1, <1>0, <1>a DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-    <2> QED BY <2>2, <2>3, <2>4 DEF BatchOrderInv
+    BY DEF ExecIndInv, BatchOrderInv
   <1>4. StampIdInv'
-    <2>1. \A m \in 1..Len(jobs') : jobs'[m].k = "stamp" => m \in 1..Len(jobs) /\ jobs'[m] = jobs[m]
+    <2>1. \A m \in 1..Len(tables') : tables'[m].k = "stamp" => m \in 1..Len(tables) /\ tables'[m] = tables[m]
       BY <1>0, <1>a
-    <2>2. \A i \in 1..Len(jobs) : jobs[i].k = "stamp" /\ jobs[i].id \notin sent =>
-            jobs[i].p \in Positions /\ jobs[i].p # p /\ jobs[i].p \in releasing /\ jobs[i].u = owner'[jobs[i].p]
-      BY <1>0, ElementOfSeq DEF ExecIndInv, StampIdInv, PoolInv, ExecTypeInv, AllJobs
+    <2>2. \A i \in 1..Len(tables) : tables[i].k = "stamp" /\ tables[i].id \notin sent =>
+            tables[i].p \in Positions /\ tables[i].p # p /\ tables[i].p \in releasing /\ tables[i].u = owner'[tables[i].p]
+      BY <1>0, ElementOfSeq DEF ExecIndInv, StampIdInv, PoolInv, ExecTypeInv, TableJobs
     <2> QED BY <2>1, <2>2, <1>0, <1>a DEF ExecIndInv, StampIdInv, ExecTypeInv
   <1>5. TableInv'
     <2> SUFFICES ASSUME NEW px \in Positions
@@ -204,13 +192,13 @@ LEMMA StepAllocate ==
       <3>3. PosHeld(px)'
         <4> SUFFICES ASSUME NEW r \in Ranks
                      PROVE  /\ tbl'[r][px] \in {None, owner'[px]}
-                            /\ \A m \in (at'[r] + 1)..Len(jobs') :
-                                  /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                                  /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
+                            /\ \A m \in (applied'[r] + 1)..Len(tables') :
+                                  /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                                  /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
           BY DEF PosHeld
         <4>1. tbl'[r][px] = None BY <2>1, <3>2 DEF PosFree
-        <4>2. \A m \in (at[r] + 1)..Len(jobs) : jobs[m].p # p BY <3>2 DEF PosFree
-        <4>3. at[r] \in 0..Len(jobs) BY DEF ExecIndInv, ExecTypeInv
+        <4>2. \A m \in (applied[r] + 1)..Len(tables) : tables[m].p # p BY <3>2 DEF PosFree
+        <4>3. applied[r] \in 0..Len(tables) BY DEF ExecIndInv, ExecTypeInv
         <4> QED BY <1>0, <2>1, <3>1, <4>1, <4>2, <4>3, <1>a
       <3> QED BY <3>1, <3>3
     <2>2. CASE px # p
@@ -224,31 +212,31 @@ LEMMA StepAllocate ==
       <3>5. px \in releasing' => PosReleasing(px)'
         <4> SUFFICES ASSUME px \in releasing' PROVE PosReleasing(px)' OBVIOUS
         <4>1. PosReleasing(px) BY <3>1 DEF ExecIndInv, TableInv
-        <4>2. PICK i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
+        <4>2. PICK i \in 1..Len(tables) :
+                /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+                /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
                 /\ \A r \in Ranks :
-                      /\ at[r] < i =>
+                      /\ applied[r] < i =>
                             /\ tbl[r][px] \in {None, owner[px]}
-                            /\ \A m \in (at[r] + 1)..(i - 1) :
-                                  /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                  /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                      /\ at[r] >= i =>
+                            /\ \A m \in (applied[r] + 1)..(i - 1) :
+                                  /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                  /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                      /\ applied[r] >= i =>
                             /\ tbl[r][px] = None
-                            /\ \A b \in running[r] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][r]
+                            /\ \A b \in running[r] : <<px, owner[px]>> \in b.reads => b.n <= stamps[tables[i].id][r]
           BY <4>1 DEF PosReleasing
-        <4>3. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] BY <1>0, <1>a
-        <4>4. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # px
+        <4>3. i \in 1..Len(tables') /\ tables'[i] = tables[i] BY <1>0, <1>a
+        <4>4. \A m \in (i + 1)..Len(tables') : tables'[m].p # px
           BY <1>0, <4>2, <3>2, <1>a
         <4>5. \A r \in Ranks :
-                /\ at'[r] < i =>
+                /\ applied'[r] < i =>
                       /\ tbl'[r][px] \in {None, owner'[px]}
-                      /\ \A m \in (at'[r] + 1)..(i - 1) :
-                            /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                            /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-                /\ at'[r] >= i =>
+                      /\ \A m \in (applied'[r] + 1)..(i - 1) :
+                            /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                            /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
+                /\ applied'[r] >= i =>
                       /\ tbl'[r][px] = None
-                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][r]
+                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[tables'[i].id][r]
           BY <1>0, <4>2, <4>3, <3>1, <1>a DEF ExecIndInv, ExecTypeInv
         <4> QED BY <4>2, <4>3, <4>4, <4>5, <3>1 DEF PosReleasing
       <3> QED BY <3>3, <3>4, <3>5
@@ -259,30 +247,30 @@ LEMMA StepAllocate ==
     <2>2. \A q \in pending' :
             /\ q.p \in releasing'
             /\ q.u = owner'[q.p]
-            /\ \E i \in 1..Len(jobs') :
-                  /\ jobs'[i].k = "stamp" /\ jobs'[i].p = q.p /\ jobs'[i].u = q.u
-                  /\ jobs'[i].id \in sent'
-                  /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p
-                  /\ \A r \in Ranks : at'[r] >= i /\ stamps'[jobs'[i].id][r] <= q.s
+            /\ \E i \in 1..Len(tables') :
+                  /\ tables'[i].k = "stamp" /\ tables'[i].p = q.p /\ tables'[i].u = q.u
+                  /\ tables'[i].id \in sent'
+                  /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p
+                  /\ \A r \in Ranks : applied'[r] >= i /\ stamps'[tables'[i].id][r] <= q.s
       <3> SUFFICES ASSUME NEW q \in pending PROVE
             /\ q.p \in releasing'
             /\ q.u = owner'[q.p]
-            /\ \E i \in 1..Len(jobs') :
-                  /\ jobs'[i].k = "stamp" /\ jobs'[i].p = q.p /\ jobs'[i].u = q.u
-                  /\ jobs'[i].id \in sent'
-                  /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p
-                  /\ \A r \in Ranks : at'[r] >= i /\ stamps'[jobs'[i].id][r] <= q.s
+            /\ \E i \in 1..Len(tables') :
+                  /\ tables'[i].k = "stamp" /\ tables'[i].p = q.p /\ tables'[i].u = q.u
+                  /\ tables'[i].id \in sent'
+                  /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p
+                  /\ \A r \in Ranks : applied'[r] >= i /\ stamps'[tables'[i].id][r] <= q.s
         OBVIOUS
       <3>1. q.p \in Positions /\ q.p # p /\ owner'[q.p] = owner[q.p] BY <1>0, <2>1
       <3>2. q.p \in releasing /\ q.u = owner[q.p] BY DEF ExecIndInv, PendingInv
-      <3>3. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-              /\ jobs[i].id \in sent
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-              /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
+      <3>3. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+              /\ tables[i].id \in sent
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+              /\ \A r \in Ranks : applied[r] >= i /\ stamps[tables[i].id][r] <= q.s
         BY DEF ExecIndInv, PendingInv
-      <3>4. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] BY <1>0, <1>a
-      <3>5. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p BY <1>0, <3>1, <3>3, <1>a
+      <3>4. i \in 1..Len(tables') /\ tables'[i] = tables[i] BY <1>0, <1>a
+      <3>5. \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p BY <1>0, <3>1, <3>3, <1>a
       <3> QED BY <3>1, <3>2, <3>3, <3>4, <3>5
     <2> QED BY <2>2 DEF ExecIndInv, PendingInv
   <1>7. Isolated'
@@ -300,18 +288,18 @@ LEMMA StepRelease ==
   PROVE  ExecIndInv'
   <1> USE ExecAssumptions DEF Design, Sizes, Release, Room, Hand
   <1> DEFINE nid == Len(stamps) + 1
-             j == [k |-> "stamp", p |-> p, u |-> owner[p], id |-> nid]
+             j == [k |-> "stamp", p |-> p, u |-> owner[p], id |-> nid, after |-> nbatch]
              ns == [r \in Ranks |-> -1]
-  <1>0. /\ jobs \in Seq(AllJobs) /\ Len(jobs) \in Nat
+  <1>0. /\ tables \in Seq(TableJobs) /\ Len(tables) \in Nat /\ nbatch \in Nat
         /\ stamps \in Seq([Ranks -> {-1} \cup (0..nbatch)]) /\ Len(stamps) \in Nat
         /\ owner[p] \in Units
-        /\ j \in AllJobs
+        /\ j \in TableJobs
         /\ ns \in [Ranks -> {-1} \cup (0..nbatch)]
-    BY DEF ExecIndInv, ExecTypeInv, AllJobs, LenProperties
-  <1>a. /\ jobs' \in Seq(AllJobs)
-        /\ Len(jobs') = Len(jobs) + 1
-        /\ \A m \in 1..Len(jobs) : jobs'[m] = jobs[m]
-        /\ jobs'[Len(jobs) + 1] = j
+    BY DEF ExecIndInv, ExecTypeInv, TableJobs, LenProperties
+  <1>a. /\ tables' \in Seq(TableJobs)
+        /\ Len(tables') = Len(tables) + 1
+        /\ \A m \in 1..Len(tables) : tables'[m] = tables[m]
+        /\ tables'[Len(tables) + 1] = j
     BY <1>0, AppendProperties
   <1>b. /\ stamps' \in Seq([Ranks -> {-1} \cup (0..nbatch)])
         /\ Len(stamps') = Len(stamps) + 1
@@ -335,10 +323,11 @@ LEMMA StepRelease ==
                 /\ b.n \in 1..launched'[r]
                 /\ b.reads \subseteq Positions \X Units
       BY DEF ExecIndInv, ExecTypeInv
-    <2>3. jobs' \in Seq(AllJobs) /\ Len(jobs') <= MaxJobs
-      BY <1>0, <1>a
-    <2>4. at' \in [Ranks -> 0..Len(jobs')]
-      <3>1. at \in [Ranks -> 0..Len(jobs)] BY DEF ExecIndInv, ExecTypeInv
+    <2>3. /\ tables' \in Seq(TableJobs) /\ Len(tables') + nbatch' <= MaxJobs
+          /\ needs' \in Seq(Nat) /\ Len(needs') = nbatch'
+      BY <1>0, <1>a DEF ExecIndInv, ExecTypeInv
+    <2>4. applied' \in [Ranks -> 0..Len(tables')]
+      <3>1. applied \in [Ranks -> 0..Len(tables)] BY DEF ExecIndInv, ExecTypeInv
       <3> QED BY <3>1, <1>0, <1>a
     <2>5. /\ stamps' \in Seq([Ranks -> {-1} \cup (0..nbatch')])
           /\ releasing' \subseteq Positions
@@ -350,64 +339,50 @@ LEMMA StepRelease ==
   <1>2. PoolInv'
     BY DEF ExecIndInv, PoolInv
   <1>3. BatchOrderInv'
-    <2>1. \A m \in 1..Len(jobs') : jobs'[m].k = "batch" => m \in 1..Len(jobs) /\ jobs'[m] = jobs[m]
-      BY <1>0, <1>a
-    <2>2. \A i \in 1..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n \in 1..nbatch'
-      BY <2>1 DEF ExecIndInv, BatchOrderInv
-    <2>3. \A i, k \in 1..Len(jobs') :
-            jobs'[i].k = "batch" /\ jobs'[k].k = "batch" /\ i < k => jobs'[i].n < jobs'[k].n
-      BY <2>1 DEF ExecIndInv, BatchOrderInv
-    <2>4. \A r \in Ranks :
-            /\ \A i \in 1..at'[r] : jobs'[i].k = "batch" => jobs'[i].n <= launched'[r]
-            /\ \A i \in (at'[r] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched'[r]
-            /\ \A b \in running'[r] : b.n > done'[r] /\ b.n <= launched'[r]
-            /\ \A b1, b2 \in running'[r] : b1.n = b2.n => b1 = b2
-            /\ done'[r] <= launched'[r] /\ ended'[r] <= done'[r] /\ word' <= ended'[r]
-      BY <2>1, <1>0, <1>a DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-    <2> QED BY <2>2, <2>3, <2>4 DEF BatchOrderInv
+    BY DEF ExecIndInv, BatchOrderInv
   <1>4. StampIdInv'
-    <2>1. \A i \in 1..Len(jobs') : jobs'[i].k = "stamp" => jobs'[i].id \in 1..Len(stamps')
+    <2>1. \A i \in 1..Len(tables') : tables'[i].k = "stamp" => tables'[i].id \in 1..Len(stamps')
       BY <1>a, <1>b, <1>0 DEF ExecIndInv, StampIdInv
-    <2>2. \A i, k \in 1..Len(jobs') :
-            jobs'[i].k = "stamp" /\ jobs'[k].k = "stamp" /\ jobs'[i].id = jobs'[k].id => i = k
+    <2>2. \A i, k \in 1..Len(tables') :
+            tables'[i].k = "stamp" /\ tables'[k].k = "stamp" /\ tables'[i].id = tables'[k].id => i = k
       BY <1>a, <1>b, <1>0 DEF ExecIndInv, StampIdInv
-    <2>3. \A id \in 1..Len(stamps') : \E i \in 1..Len(jobs') : jobs'[i].k = "stamp" /\ jobs'[i].id = id
-      <3> SUFFICES ASSUME NEW id \in 1..Len(stamps') PROVE \E i \in 1..Len(jobs') : jobs'[i].k = "stamp" /\ jobs'[i].id = id OBVIOUS
+    <2>3. \A id \in 1..Len(stamps') : \E i \in 1..Len(tables') : tables'[i].k = "stamp" /\ tables'[i].id = id
+      <3> SUFFICES ASSUME NEW id \in 1..Len(stamps') PROVE \E i \in 1..Len(tables') : tables'[i].k = "stamp" /\ tables'[i].id = id OBVIOUS
       <3>1. CASE id = nid
-        <4>1. Len(jobs) + 1 \in 1..Len(jobs') /\ jobs'[Len(jobs) + 1].k = "stamp" /\ jobs'[Len(jobs) + 1].id = nid
+        <4>1. Len(tables) + 1 \in 1..Len(tables') /\ tables'[Len(tables) + 1].k = "stamp" /\ tables'[Len(tables) + 1].id = nid
           BY <1>a, <1>0
         <4> QED BY <3>1, <4>1
       <3>2. CASE id \in 1..Len(stamps)
-        <4>1. PICK i \in 1..Len(jobs) : jobs[i].k = "stamp" /\ jobs[i].id = id
+        <4>1. PICK i \in 1..Len(tables) : tables[i].k = "stamp" /\ tables[i].id = id
           BY <3>2 DEF ExecIndInv, StampIdInv
         <4> QED BY <4>1, <1>a, <1>0
       <3> QED BY <3>1, <3>2, <1>b, <1>0
-    <2>4. \A i \in 1..Len(jobs') : jobs'[i].k = "stamp" =>
-            \A r \in Ranks : stamps'[jobs'[i].id][r] >= 0 <=> i <= at'[r]
-      <3> SUFFICES ASSUME NEW i \in 1..Len(jobs'), jobs'[i].k = "stamp", NEW r \in Ranks
-                   PROVE  stamps'[jobs'[i].id][r] >= 0 <=> i <= at[r] OBVIOUS
-      <3>1. at[r] \in 0..Len(jobs) BY DEF ExecIndInv, ExecTypeInv
-      <3>2. CASE i = Len(jobs) + 1
+    <2>4. \A i \in 1..Len(tables') : tables'[i].k = "stamp" =>
+            \A r \in Ranks : stamps'[tables'[i].id][r] >= 0 <=> i <= applied'[r]
+      <3> SUFFICES ASSUME NEW i \in 1..Len(tables'), tables'[i].k = "stamp", NEW r \in Ranks
+                   PROVE  stamps'[tables'[i].id][r] >= 0 <=> i <= applied[r] OBVIOUS
+      <3>1. applied[r] \in 0..Len(tables) BY DEF ExecIndInv, ExecTypeInv
+      <3>2. CASE i = Len(tables) + 1
         BY <3>2, <3>1, <1>a, <1>b, <1>0
-      <3>3. CASE i \in 1..Len(jobs)
-        <4>1. jobs[i].id \in 1..Len(stamps) BY <3>3, <1>a DEF ExecIndInv, StampIdInv
+      <3>3. CASE i \in 1..Len(tables)
+        <4>1. tables[i].id \in 1..Len(stamps) BY <3>3, <1>a DEF ExecIndInv, StampIdInv
         <4> QED BY <3>3, <4>1, <1>a, <1>b DEF ExecIndInv, StampIdInv
       <3> QED BY <3>2, <3>3, <1>a, <1>0
-    <2>5. \A i \in 1..Len(jobs') : jobs'[i].k = "stamp" /\ jobs'[i].id \notin sent' =>
-            /\ jobs'[i].p \in releasing'
-            /\ jobs'[i].u = owner'[jobs'[i].p]
-            /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # jobs'[i].p
-      <3> SUFFICES ASSUME NEW i \in 1..Len(jobs'), jobs'[i].k = "stamp", jobs'[i].id \notin sent
-                   PROVE  /\ jobs'[i].p \in releasing'
-                          /\ jobs'[i].u = owner[jobs'[i].p]
-                          /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # jobs'[i].p OBVIOUS
-      <3>1. CASE i = Len(jobs) + 1
+    <2>5. \A i \in 1..Len(tables') : tables'[i].k = "stamp" /\ tables'[i].id \notin sent' =>
+            /\ tables'[i].p \in releasing'
+            /\ tables'[i].u = owner'[tables'[i].p]
+            /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # tables'[i].p
+      <3> SUFFICES ASSUME NEW i \in 1..Len(tables'), tables'[i].k = "stamp", tables'[i].id \notin sent
+                   PROVE  /\ tables'[i].p \in releasing'
+                          /\ tables'[i].u = owner[tables'[i].p]
+                          /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # tables'[i].p OBVIOUS
+      <3>1. CASE i = Len(tables) + 1
         BY <3>1, <1>a, <1>0
-      <3>2. CASE i \in 1..Len(jobs)
-        <4>1. jobs[i].p \in releasing /\ jobs[i].u = owner[jobs[i].p]
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # jobs[i].p
+      <3>2. CASE i \in 1..Len(tables)
+        <4>1. tables[i].p \in releasing /\ tables[i].u = owner[tables[i].p]
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # tables[i].p
           BY <3>2, <1>a DEF ExecIndInv, StampIdInv
-        <4>2. jobs[i].p # p BY <4>1
+        <4>2. tables[i].p # p BY <4>1
         <4> QED BY <3>2, <4>1, <4>2, <1>a, <1>0
       <3> QED BY <3>1, <3>2, <1>a, <1>0
     <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF StampIdInv
@@ -421,22 +396,22 @@ LEMMA StepRelease ==
       <3>1. owner'[px] # None /\ px \in releasing' BY <2>1
       <3>2. PosHeld(p) BY DEF ExecIndInv, TableInv
       <3>3. PosReleasing(px)'
-        <4> DEFINE i == Len(jobs) + 1
-        <4>1. i \in 1..Len(jobs') /\ jobs'[i].k = "stamp" /\ jobs'[i].p = px /\ jobs'[i].u = owner'[px]
+        <4> DEFINE i == Len(tables) + 1
+        <4>1. i \in 1..Len(tables') /\ tables'[i].k = "stamp" /\ tables'[i].p = px /\ tables'[i].u = owner'[px]
           BY <2>1, <1>a, <1>0
-        <4>2. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # px
+        <4>2. \A m \in (i + 1)..Len(tables') : tables'[m].p # px
           BY <1>a, <1>0
-        <4>3. \A r \in Ranks : at'[r] < i
+        <4>3. \A r \in Ranks : applied'[r] < i
           BY <1>0 DEF ExecIndInv, ExecTypeInv
         <4>4. \A r \in Ranks :
-                /\ at'[r] < i =>
+                /\ applied'[r] < i =>
                       /\ tbl'[r][px] \in {None, owner'[px]}
-                      /\ \A m \in (at'[r] + 1)..(i - 1) :
-                            /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                            /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-                /\ at'[r] >= i =>
+                      /\ \A m \in (applied'[r] + 1)..(i - 1) :
+                            /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                            /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
+                /\ applied'[r] >= i =>
                       /\ tbl'[r][px] = None
-                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][r]
+                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[tables'[i].id][r]
           BY <2>1, <3>2, <4>3, <1>a, <1>0 DEF PosHeld, ExecIndInv, ExecTypeInv
         <4> QED BY <4>1, <4>2, <4>4 DEF PosReleasing
       <3> QED BY <3>1, <3>3
@@ -449,33 +424,33 @@ LEMMA StepRelease ==
       <3>4. px \in releasing' => PosReleasing(px)'
         <4> SUFFICES ASSUME px \in releasing' PROVE PosReleasing(px)' OBVIOUS
         <4>1. PosReleasing(px) BY <3>1 DEF ExecIndInv, TableInv
-        <4>2. PICK i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
+        <4>2. PICK i \in 1..Len(tables) :
+                /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+                /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
                 /\ \A r \in Ranks :
-                      /\ at[r] < i =>
+                      /\ applied[r] < i =>
                             /\ tbl[r][px] \in {None, owner[px]}
-                            /\ \A m \in (at[r] + 1)..(i - 1) :
-                                  /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                  /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                      /\ at[r] >= i =>
+                            /\ \A m \in (applied[r] + 1)..(i - 1) :
+                                  /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                  /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                      /\ applied[r] >= i =>
                             /\ tbl[r][px] = None
-                            /\ \A b \in running[r] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][r]
+                            /\ \A b \in running[r] : <<px, owner[px]>> \in b.reads => b.n <= stamps[tables[i].id][r]
           BY <4>1 DEF PosReleasing
-        <4>3. jobs[i].id \in 1..Len(stamps) BY <4>2 DEF ExecIndInv, StampIdInv
-        <4>4. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] /\ stamps'[jobs[i].id] = stamps[jobs[i].id]
+        <4>3. tables[i].id \in 1..Len(stamps) BY <4>2 DEF ExecIndInv, StampIdInv
+        <4>4. i \in 1..Len(tables') /\ tables'[i] = tables[i] /\ stamps'[tables[i].id] = stamps[tables[i].id]
           BY <1>0, <4>3, <1>a, <1>b
-        <4>5. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # px
+        <4>5. \A m \in (i + 1)..Len(tables') : tables'[m].p # px
           BY <1>0, <4>2, <3>1, <1>a
         <4>6. \A r \in Ranks :
-                /\ at'[r] < i =>
+                /\ applied'[r] < i =>
                       /\ tbl'[r][px] \in {None, owner'[px]}
-                      /\ \A m \in (at'[r] + 1)..(i - 1) :
-                            /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                            /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-                /\ at'[r] >= i =>
+                      /\ \A m \in (applied'[r] + 1)..(i - 1) :
+                            /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                            /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
+                /\ applied'[r] >= i =>
                       /\ tbl'[r][px] = None
-                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][r]
+                      /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[tables'[i].id][r]
           BY <1>0, <4>2, <4>4, <1>a DEF ExecIndInv, ExecTypeInv
         <4> QED BY <4>2, <4>4, <4>5, <4>6 DEF PosReleasing
       <3> QED BY <3>2, <3>3, <3>4
@@ -483,47 +458,45 @@ LEMMA StepRelease ==
   <1>6. PendingInv'
     <2>1. \A q \in pending' :
             /\ q.p \in releasing' /\ q.u = owner'[q.p]
-            /\ \E i \in 1..Len(jobs') :
-                  /\ jobs'[i].k = "stamp" /\ jobs'[i].p = q.p /\ jobs'[i].u = q.u
-                  /\ jobs'[i].id \in sent'
-                  /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p
-                  /\ \A r \in Ranks : at'[r] >= i /\ stamps'[jobs'[i].id][r] <= q.s
+            /\ \E i \in 1..Len(tables') :
+                  /\ tables'[i].k = "stamp" /\ tables'[i].p = q.p /\ tables'[i].u = q.u
+                  /\ tables'[i].id \in sent'
+                  /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p
+                  /\ \A r \in Ranks : applied'[r] >= i /\ stamps'[tables'[i].id][r] <= q.s
       <3> SUFFICES ASSUME NEW q \in pending PROVE
             /\ q.p \in releasing' /\ q.u = owner[q.p]
-            /\ \E i \in 1..Len(jobs') :
-                  /\ jobs'[i].k = "stamp" /\ jobs'[i].p = q.p /\ jobs'[i].u = q.u
-                  /\ jobs'[i].id \in sent
-                  /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p
-                  /\ \A r \in Ranks : at[r] >= i /\ stamps'[jobs'[i].id][r] <= q.s OBVIOUS
+            /\ \E i \in 1..Len(tables') :
+                  /\ tables'[i].k = "stamp" /\ tables'[i].p = q.p /\ tables'[i].u = q.u
+                  /\ tables'[i].id \in sent
+                  /\ \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p
+                  /\ \A r \in Ranks : applied[r] >= i /\ stamps'[tables'[i].id][r] <= q.s OBVIOUS
       <3>1. q.p \in releasing /\ q.u = owner[q.p] /\ q.p # p BY DEF ExecIndInv, PendingInv
-      <3>2. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-              /\ jobs[i].id \in sent
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-              /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
+      <3>2. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+              /\ tables[i].id \in sent
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+              /\ \A r \in Ranks : applied[r] >= i /\ stamps[tables[i].id][r] <= q.s
         BY DEF ExecIndInv, PendingInv
-      <3>3. jobs[i].id \in 1..Len(stamps) BY <3>2 DEF ExecIndInv, StampIdInv
-      <3>4. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] /\ stamps'[jobs[i].id] = stamps[jobs[i].id]
+      <3>3. tables[i].id \in 1..Len(stamps) BY <3>2 DEF ExecIndInv, StampIdInv
+      <3>4. i \in 1..Len(tables') /\ tables'[i] = tables[i] /\ stamps'[tables[i].id] = stamps[tables[i].id]
         BY <1>0, <3>3, <1>a, <1>b
-      <3>5. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p BY <1>0, <3>1, <3>2, <1>a
+      <3>5. \A m \in (i + 1)..Len(tables') : tables'[m].p # q.p BY <1>0, <3>1, <3>2, <1>a
       <3> QED BY <3>1, <3>2, <3>4, <3>5
     <2> QED BY <2>1 DEF ExecIndInv, PendingInv
   <1>7. Isolated'
     BY DEF ExecIndInv, Isolated
   <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF ExecIndInv
 
+(* A batch handed changes no table job and no rank: only the batch count  *)
+(* and the table jobs each batch reads the tables behind.                  *)
 LEMMA StepBatch ==
-  ASSUME ExecIndInv, Batch
+  ASSUME ExecIndInv, NEW need \in 0..Len(tables), Batch(need)
   PROVE  ExecIndInv'
-  <1> USE ExecAssumptions DEF Design, Sizes, Batch, Room, Hand
-  <1> DEFINE j == [k |-> "batch", n |-> nbatch + 1, p |-> None, u |-> None, id |-> 0]
-  <1>0. /\ jobs \in Seq(AllJobs) /\ Len(jobs) \in Nat /\ nbatch \in 0..MaxBatch
-        /\ j \in AllJobs
-    BY DEF ExecIndInv, ExecTypeInv, AllJobs, LenProperties
-  <1>a. /\ jobs' \in Seq(AllJobs)
-        /\ Len(jobs') = Len(jobs) + 1
-        /\ \A m \in 1..Len(jobs) : jobs'[m] = jobs[m]
-        /\ jobs'[Len(jobs) + 1] = j
+  <1> USE ExecAssumptions DEF Design, Sizes, Batch, Room
+  <1>0. /\ nbatch \in 0..MaxBatch /\ needs \in Seq(Nat) /\ Len(needs) = nbatch
+        /\ need \in Nat /\ Len(tables) \in Nat
+    BY DEF ExecIndInv, ExecTypeInv
+  <1>a. needs' \in Seq(Nat) /\ Len(needs') = nbatch'
     BY <1>0, AppendProperties
   <1>1. ExecTypeInv'
     <2>1. nbatch' \in 0..MaxBatch /\ 0..nbatch \subseteq 0..nbatch'
@@ -532,144 +505,41 @@ LEMMA StepBatch ==
       <3>1. [Ranks -> {-1} \cup (0..nbatch)] \subseteq [Ranks -> {-1} \cup (0..nbatch')]
         BY <2>1
       <3> QED BY <3>1, SeqMonotonic DEF ExecIndInv, ExecTypeInv
-    <2> QED BY <1>a, <2>1, <2>2 DEF ExecIndInv, ExecTypeInv
-  <1>2. PoolInv'
-    BY DEF ExecIndInv, PoolInv
-  <1>3. BatchOrderInv'
-    <2>1. \A i \in 1..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n \in 1..nbatch'
-      BY <1>a, <1>0 DEF ExecIndInv, BatchOrderInv
-    <2>2. \A i, k \in 1..Len(jobs') :
-            jobs'[i].k = "batch" /\ jobs'[k].k = "batch" /\ i < k => jobs'[i].n < jobs'[k].n
-      BY <1>a, <1>0 DEF ExecIndInv, BatchOrderInv
-    <2>3. \A r \in Ranks :
-            /\ \A i \in 1..at'[r] : jobs'[i].k = "batch" => jobs'[i].n <= launched'[r]
-            /\ \A i \in (at'[r] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched'[r]
-            /\ \A b \in running'[r] : b.n > done'[r] /\ b.n <= launched'[r]
-            /\ \A b1, b2 \in running'[r] : b1.n = b2.n => b1 = b2
-            /\ done'[r] <= launched'[r] /\ ended'[r] <= done'[r] /\ word' <= ended'[r]
-      <3> SUFFICES ASSUME NEW r \in Ranks PROVE
-            /\ \A i \in 1..at[r] : jobs'[i].k = "batch" => jobs'[i].n <= launched[r]
-            /\ \A i \in (at[r] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched[r]
-            /\ \A b \in running[r] : b.n > done[r] /\ b.n <= launched[r]
-            /\ \A b1, b2 \in running[r] : b1.n = b2.n => b1 = b2
-            /\ done[r] <= launched[r] /\ ended[r] <= done[r] /\ word <= ended[r]
-        OBVIOUS
-      <3>1. at[r] \in 0..Len(jobs) /\ launched[r] \in 0..nbatch BY DEF ExecIndInv, ExecTypeInv
-      <3>2. \A i \in 1..at[r] : jobs'[i].k = "batch" => jobs'[i].n <= launched[r]
-        BY <3>1, <1>0, <1>a DEF ExecIndInv, BatchOrderInv
-      <3>3. \A i \in (at[r] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched[r]
-        BY <3>1, <1>0, <1>a DEF ExecIndInv, BatchOrderInv
-      <3> QED BY <3>2, <3>3 DEF ExecIndInv, BatchOrderInv
-    <2> QED BY <2>1, <2>2, <2>3 DEF BatchOrderInv
-  <1>4. StampIdInv'
-    <2>1. \A m \in 1..Len(jobs') : jobs'[m].k = "stamp" => m \in 1..Len(jobs) /\ jobs'[m] = jobs[m]
-      BY <1>0, <1>a
-    <2>2. \A p \in Positions : j.p # p
-      OBVIOUS
-    <2> QED BY <2>1, <2>2, <1>0, <1>a DEF ExecIndInv, StampIdInv, ExecTypeInv
-  <1>5. TableInv'
-    <2> SUFFICES ASSUME NEW px \in Positions
-                 PROVE  /\ (owner'[px] = None => PosFree(px)')
-                        /\ (owner'[px] # None /\ px \notin releasing' => PosHeld(px)')
-                        /\ (px \in releasing' => PosReleasing(px)')
-      BY DEF TableInv
-    <2>0. j.p # px OBVIOUS
-    <2>1. owner'[px] = None => PosFree(px)'
-      BY <1>0, <2>0, <1>a DEF ExecIndInv, TableInv, PosFree, ExecTypeInv
-    <2>2. owner'[px] # None /\ px \notin releasing' => PosHeld(px)'
-      \* By rank and by job: the batch job appended names no position.
-      <3> SUFFICES ASSUME owner[px] # None, px \notin releasing, NEW r \in Ranks
-                   PROVE  /\ tbl[r][px] \in {None, owner[px]}
-                          /\ \A m \in (at[r] + 1)..Len(jobs') :
-                                /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner[px])
-                                /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-        BY DEF PosHeld
-      <3>1. PosHeld(px) BY DEF ExecIndInv, TableInv
-      <3>2. at[r] \in 0..Len(jobs) BY DEF ExecIndInv, ExecTypeInv
-      <3>3. ASSUME NEW m \in (at[r] + 1)..Len(jobs')
-            PROVE  /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner[px])
-                   /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-        <4>1. CASE m \in 1..Len(jobs)
-          <5>1. jobs'[m] = jobs[m] /\ m \in (at[r] + 1)..Len(jobs) BY <4>1, <1>0, <1>a, <3>2
-          <5> QED BY <3>1, <5>1 DEF PosHeld
-        <4>2. CASE m = Len(jobs) + 1
-          BY <4>2, <1>a, <2>0
-        <4> QED BY <1>0, <1>a, <3>2, <4>1, <4>2
-      <3> QED BY <3>1, <3>3 DEF PosHeld
-    <2>3. px \in releasing' => PosReleasing(px)'
-      <3> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
-      <3>1. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
-              /\ \A r \in Ranks :
-                    /\ at[r] < i =>
-                          /\ tbl[r][px] \in {None, owner[px]}
-                          /\ \A m \in (at[r] + 1)..(i - 1) :
-                                /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                    /\ at[r] >= i =>
-                          /\ tbl[r][px] = None
-                          /\ \A b \in running[r] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][r]
-        BY DEF ExecIndInv, TableInv, PosReleasing
-      <3>2. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] BY <1>0, <1>a
-      <3>3. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # px BY <1>0, <3>1, <2>0, <1>a
-      <3>4. \A r \in Ranks :
-              /\ at'[r] < i =>
-                    /\ tbl'[r][px] \in {None, owner'[px]}
-                    /\ \A m \in (at'[r] + 1)..(i - 1) :
-                          /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                          /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-              /\ at'[r] >= i =>
-                    /\ tbl'[r][px] = None
-                    /\ \A b \in running'[r] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][r]
-        BY <1>0, <3>1, <3>2, <1>a DEF ExecIndInv, ExecTypeInv
-      <3> QED BY <3>1, <3>2, <3>3, <3>4 DEF PosReleasing
-    <2> QED BY <2>1, <2>2, <2>3
-  <1>6. PendingInv'
-    <2> SUFFICES ASSUME NEW q \in pending PROVE
-          /\ q.p \in releasing /\ q.u = owner[q.p]
-          /\ \E i \in 1..Len(jobs') :
-                /\ jobs'[i].k = "stamp" /\ jobs'[i].p = q.p /\ jobs'[i].u = q.u
-                /\ jobs'[i].id \in sent
-                /\ \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p
-                /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs'[i].id][r] <= q.s
-      BY DEF ExecIndInv, PendingInv
-    <2>1. q.p \in releasing /\ q.u = owner[q.p] /\ q.p \in Positions
-      BY DEF ExecIndInv, PendingInv, ExecTypeInv
-    <2>2. PICK i \in 1..Len(jobs) :
-            /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-            /\ jobs[i].id \in sent
-            /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-            /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
-      BY DEF ExecIndInv, PendingInv
-    <2>3. i \in 1..Len(jobs') /\ jobs'[i] = jobs[i] BY <1>0, <1>a
-    <2>4. \A m \in (i + 1)..Len(jobs') : jobs'[m].p # q.p BY <1>0, <2>1, <2>2, <1>a
-    <2> QED BY <2>1, <2>2, <2>3, <2>4
-  <1>7. Isolated'
-    BY DEF ExecIndInv, Isolated
-  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF ExecIndInv
+    <2>3. Len(tables') + nbatch' <= MaxJobs
+      BY <1>0
+    <2>4. /\ launched \in [Ranks -> 0..nbatch'] /\ done \in [Ranks -> 0..nbatch']
+          /\ ended \in [Ranks -> 0..nbatch'] /\ word \in 0..nbatch'
+      BY <2>1 DEF ExecIndInv, ExecTypeInv
+    <2> QED BY <1>a, <2>1, <2>2, <2>3, <2>4 DEF ExecIndInv, ExecTypeInv
+  <1>2. PoolInv' /\ BatchOrderInv' /\ Isolated'
+    BY DEF ExecIndInv, PoolInv, BatchOrderInv, Isolated
+  <1>3. StampIdInv' /\ PendingInv'
+    BY DEF ExecIndInv, StampIdInv, PendingInv
+  <1>4. TableInv'
+    BY DEF ExecIndInv, TableInv, PosFree, PosHeld, PosReleasing
+  <1> QED BY <1>1, <1>2, <1>3, <1>4 DEF ExecIndInv
 
 LEMMA StepSubmit ==
-  ASSUME ExecIndInv, NEW i \in 1..Len(jobs), Submit(i)
+  ASSUME ExecIndInv, NEW i \in 1..Len(tables), Submit(i)
   PROVE  ExecIndInv'
   <1> USE ExecAssumptions DEF Design, Sizes, Submit
-  <1> DEFINE id == jobs[i].id
+  <1> DEFINE id == tables[i].id
              S == {stamps[id][r] : r \in Ranks}
-             qn == [p |-> jobs[i].p, u |-> jobs[i].u, s |-> Max(S)]
-  <1>0. /\ jobs[i] \in AllJobs /\ jobs[i].p \in Positions /\ jobs[i].u \in Units
+             qn == [p |-> tables[i].p, u |-> tables[i].u, s |-> Max(S)]
+  <1>0. /\ tables[i] \in TableJobs /\ tables[i].p \in Positions /\ tables[i].u \in Units
         /\ id \in 1..Len(stamps) /\ nbatch \in Nat
         /\ stamps[id] \in [Ranks -> {-1} \cup (0..nbatch)]
-    BY ElementOfSeq DEF ExecIndInv, ExecTypeInv, AllJobs, StampIdInv
+    BY ElementOfSeq DEF ExecIndInv, ExecTypeInv, TableJobs, StampIdInv
   <1>a. S \subseteq 0..nbatch /\ S # {}
     BY <1>0
   <1>b. Max(S) \in S /\ \A y \in S : y <= Max(S)
     BY <1>a, <1>0, MaxNatProp
   <1>c. Max(S) \in 0..nbatch /\ \A r \in Ranks : stamps[id][r] <= Max(S)
     BY <1>a, <1>b
-  <1>d. jobs[i].p \in releasing /\ jobs[i].u = owner[jobs[i].p]
-        /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # jobs[i].p
+  <1>d. tables[i].p \in releasing /\ tables[i].u = owner[tables[i].p]
+        /\ \A m \in (i + 1)..Len(tables) : tables[m].p # tables[i].p
     BY DEF ExecIndInv, StampIdInv
-  <1>e. \A r \in Ranks : at[r] >= i
+  <1>e. \A r \in Ranks : applied[r] >= i
     BY DEF ExecIndInv, StampIdInv
   <1>1. ExecTypeInv'
     BY <1>0, <1>c DEF ExecIndInv, ExecTypeInv
@@ -678,12 +548,12 @@ LEMMA StepSubmit ==
   <1>3. StampIdInv'
     BY DEF ExecIndInv, StampIdInv
   <1>4. PendingInv'
-    <2>1. \A q \in pending : q.p # jobs[i].p
-      <3> SUFFICES ASSUME NEW q \in pending, q.p = jobs[i].p PROVE FALSE OBVIOUS
-      <3>1. PICK k \in 1..Len(jobs) :
-              /\ jobs[k].k = "stamp" /\ jobs[k].p = q.p
-              /\ jobs[k].id \in sent
-              /\ \A m \in (k + 1)..Len(jobs) : jobs[m].p # q.p
+    <2>1. \A q \in pending : q.p # tables[i].p
+      <3> SUFFICES ASSUME NEW q \in pending, q.p = tables[i].p PROVE FALSE OBVIOUS
+      <3>1. PICK k \in 1..Len(tables) :
+              /\ tables[k].k = "stamp" /\ tables[k].p = q.p
+              /\ tables[k].id \in sent
+              /\ \A m \in (k + 1)..Len(tables) : tables[m].p # q.p
         BY DEF ExecIndInv, PendingInv
       <3>2. k = i
         <4>1. ~(k < i) BY <3>1
@@ -691,11 +561,11 @@ LEMMA StepSubmit ==
         <4> QED BY <4>1, <4>2
       <3> QED BY <3>1, <3>2
     <2>2. qn.p \in releasing /\ qn.u = owner[qn.p]
-          /\ \E k \in 1..Len(jobs) :
-                /\ jobs[k].k = "stamp" /\ jobs[k].p = qn.p /\ jobs[k].u = qn.u
-                /\ jobs[k].id \in sent'
-                /\ \A m \in (k + 1)..Len(jobs) : jobs[m].p # qn.p
-                /\ \A r \in Ranks : at[r] >= k /\ stamps[jobs[k].id][r] <= qn.s
+          /\ \E k \in 1..Len(tables) :
+                /\ tables[k].k = "stamp" /\ tables[k].p = qn.p /\ tables[k].u = qn.u
+                /\ tables[k].id \in sent'
+                /\ \A m \in (k + 1)..Len(tables) : tables[m].p # qn.p
+                /\ \A r \in Ranks : applied[r] >= k /\ stamps[tables[k].id][r] <= qn.s
       BY <1>c, <1>d, <1>e
     <2> QED BY <2>1, <2>2 DEF ExecIndInv, PendingInv
   <1> QED BY <1>1, <1>2, <1>3, <1>4 DEF ExecIndInv
@@ -708,20 +578,20 @@ LEMMA StepTake ==
         /\ owner \in [Positions -> Units \cup {None}]
         /\ \A px \in Positions : owner'[px] = IF px = q.p THEN None ELSE owner[px]
     BY DEF ExecIndInv, ExecTypeInv, PendingInv
-  <1>a. PICK i \in 1..Len(jobs) :
-          /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-          /\ jobs[i].id \in sent
-          /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-          /\ \A r \in Ranks : at[r] >= i /\ stamps[jobs[i].id][r] <= q.s
+  <1>a. PICK i \in 1..Len(tables) :
+          /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+          /\ tables[i].id \in sent
+          /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+          /\ \A r \in Ranks : applied[r] >= i /\ stamps[tables[i].id][r] <= q.s
     BY DEF ExecIndInv, PendingInv
   <1>b. PosReleasing(q.p)
     BY <1>0 DEF ExecIndInv, TableInv
-  <1>c. PICK j \in 1..Len(jobs) :
-          /\ jobs[j].k = "stamp" /\ jobs[j].p = q.p /\ jobs[j].u = owner[q.p]
-          /\ \A m \in (j + 1)..Len(jobs) : jobs[m].p # q.p
-          /\ \A r \in Ranks : at[r] >= j =>
+  <1>c. PICK j \in 1..Len(tables) :
+          /\ tables[j].k = "stamp" /\ tables[j].p = q.p /\ tables[j].u = owner[q.p]
+          /\ \A m \in (j + 1)..Len(tables) : tables[m].p # q.p
+          /\ \A r \in Ranks : applied[r] >= j =>
                 /\ tbl[r][q.p] = None
-                /\ \A b \in running[r] : <<q.p, owner[q.p]>> \in b.reads => b.n <= stamps[jobs[j].id][r]
+                /\ \A b \in running[r] : <<q.p, owner[q.p]>> \in b.reads => b.n <= stamps[tables[j].id][r]
     BY <1>b DEF PosReleasing
   <1>d. i = j
     <2>1. ~(i < j) BY <1>a, <1>c
@@ -740,14 +610,14 @@ LEMMA StepTake ==
   <1>3. BatchOrderInv'
     BY DEF ExecIndInv, BatchOrderInv
   <1>4. StampIdInv'
-    <2>1. \A m \in 1..Len(jobs) : jobs[m].k = "stamp" /\ jobs[m].id \notin sent =>
-            jobs[m].p \in Positions /\ jobs[m].p # q.p /\ owner'[jobs[m].p] = owner[jobs[m].p]
-      <3> SUFFICES ASSUME NEW m \in 1..Len(jobs), jobs[m].k = "stamp", jobs[m].id \notin sent
-                   PROVE  jobs[m].p \in Positions /\ jobs[m].p # q.p /\ owner'[jobs[m].p] = owner[jobs[m].p] OBVIOUS
-      <3>1. jobs[m].p \in Positions BY ElementOfSeq DEF ExecIndInv, ExecTypeInv, AllJobs
-      <3>2. jobs[m].p # q.p
-        <4> SUFFICES ASSUME jobs[m].p = q.p PROVE FALSE OBVIOUS
-        <4>1. \A k \in (m + 1)..Len(jobs) : jobs[k].p # q.p BY DEF ExecIndInv, StampIdInv
+    <2>1. \A m \in 1..Len(tables) : tables[m].k = "stamp" /\ tables[m].id \notin sent =>
+            tables[m].p \in Positions /\ tables[m].p # q.p /\ owner'[tables[m].p] = owner[tables[m].p]
+      <3> SUFFICES ASSUME NEW m \in 1..Len(tables), tables[m].k = "stamp", tables[m].id \notin sent
+                   PROVE  tables[m].p \in Positions /\ tables[m].p # q.p /\ owner'[tables[m].p] = owner[tables[m].p] OBVIOUS
+      <3>1. tables[m].p \in Positions BY ElementOfSeq DEF ExecIndInv, ExecTypeInv, TableJobs
+      <3>2. tables[m].p # q.p
+        <4> SUFFICES ASSUME tables[m].p = q.p PROVE FALSE OBVIOUS
+        <4>1. \A k \in (m + 1)..Len(tables) : tables[k].p # q.p BY DEF ExecIndInv, StampIdInv
         <4>2. m = i
           <5>1. ~(m < i) BY <4>1, <1>a
           <5>2. ~(i < m) BY <1>a
@@ -788,11 +658,11 @@ LEMMA StepTake ==
       <3> QED BY <3>1, <3>2
     <2>3. <<q.p, q.u>> \notin b.reads
       <3> SUFFICES ASSUME <<q.p, q.u>> \in b.reads PROVE FALSE OBVIOUS
-      <3>1. b.n <= stamps[jobs[i].id][r]
+      <3>1. b.n <= stamps[tables[i].id][r]
         BY <1>0, <1>a, <1>c, <1>d
-      <3>2. stamps[jobs[i].id][r] <= q.s /\ word >= q.s
+      <3>2. stamps[tables[i].id][r] <= q.s /\ word >= q.s
         BY <1>a
-      <3>3. stamps[jobs[i].id][r] \in {-1} \cup (0..nbatch) /\ nbatch \in Nat /\ word \in Nat /\ b.n \in Nat
+      <3>3. stamps[tables[i].id][r] \in {-1} \cup (0..nbatch) /\ nbatch \in Nat /\ word \in Nat /\ b.n \in Nat
         BY <1>a, ElementOfSeq DEF ExecIndInv, ExecTypeInv, StampIdInv
       <3> QED BY <2>2, <3>1, <3>2, <3>3, <1>0
     <2>4. e[1] # q.p
@@ -807,140 +677,40 @@ LEMMA StepTake ==
     <2> QED BY <1>0, <2>1, <2>4, <2>5
   <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF ExecIndInv
 
-LEMMA StepRank ==
-  ASSUME ExecIndInv, NEW r \in Ranks, Step(r)
+(* A rank applies its next table job: a map writes the entry the pool     *)
+(* allocated, and a request to stamp removes the entry and takes the last  *)
+(* batch the rank launched, which is at or above every batch on its stream *)
+(* that read the entry. The batch the request names (`after`) is not       *)
+(* needed for X1 to X4: it makes the batches handed before the request     *)
+(* read the entry (X5, `Visible`, checked by TLC).                         *)
+LEMMA StepApply ==
+  ASSUME ExecIndInv, NEW r \in Ranks, Apply(r)
   PROVE  ExecIndInv'
-  <1> USE ExecAssumptions DEF Design, Sizes, Step, On
-  <1> DEFINE idx == at[r] + 1
-             j == jobs[idx]
-  <1>0. /\ at \in [Ranks -> 0..Len(jobs)]
-        /\ at[r] \in 0..Len(jobs) /\ idx \in 1..Len(jobs) /\ j \in AllJobs
-        /\ Len(jobs) \in Nat /\ nbatch \in Nat
-        /\ \A rx \in Ranks : at'[rx] = IF rx = r THEN idx ELSE at[rx]
+  <1> USE ExecAssumptions DEF Design, Sizes, Apply, On
+  <1> DEFINE idx == applied[r] + 1
+             j == tables[idx]
+  <1>0. /\ applied \in [Ranks -> 0..Len(tables)]
+        /\ applied[r] \in 0..Len(tables) /\ idx \in 1..Len(tables) /\ j \in TableJobs
+        /\ Len(tables) \in Nat /\ nbatch \in Nat
+        /\ \A rx \in Ranks : applied'[rx] = IF rx = r THEN idx ELSE applied[rx]
     BY ElementOfSeq DEF ExecIndInv, ExecTypeInv, LenProperties
-  <1>1. CASE j.k = "batch"
-    <2> DEFINE bnew == [n |-> j.n, reads |-> {<<p, tbl[r][p]>> : p \in {x \in Positions : tbl[r][x] # None}}]
-    <2>a. /\ j.n \in 1..nbatch /\ j.n > launched[r] /\ launched[r] \in 0..nbatch
-          /\ launched \in [Ranks -> 0..nbatch]
-          /\ DOMAIN running = Ranks
-          /\ \A rx \in Ranks : launched'[rx] = IF rx = r THEN j.n ELSE launched[rx]
-          /\ \A rx \in Ranks : running'[rx] = IF rx = r THEN running[r] \cup {bnew} ELSE running[rx]
-      BY <1>1, <1>0 DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-    <2>b. \A rx \in Ranks, p \in Positions : tbl[rx][p] # None => owner[p] = tbl[rx][p] /\ tbl[rx][p] \in Units
-      <3> SUFFICES ASSUME NEW rx \in Ranks, NEW p \in Positions, tbl[rx][p] # None
-                   PROVE  owner[p] = tbl[rx][p] /\ tbl[rx][p] \in Units OBVIOUS
-      <3>1. owner[p] = tbl[rx][p]
-        BY ExecInvSafe DEF Safety, Mapped
-      <3>2. tbl[rx][p] \in Units \cup {None} BY DEF ExecIndInv, ExecTypeInv
-      <3> QED BY <3>1, <3>2
-    <2>1. ExecTypeInv'
-      <3>1. bnew.n \in 1..launched'[r] /\ bnew.reads \subseteq Positions \X Units
-        BY <1>1, <2>a, <2>b
-      <3>2. \A b \in running[r] : b.n \in 1..launched'[r]
-        BY <1>1, <2>a DEF ExecIndInv, ExecTypeInv
-      <3>3. DOMAIN running' = Ranks /\ running' = [rx \in Ranks |-> running'[rx]]
-        BY <1>1, <2>a DEF ExecIndInv, ExecTypeInv
-      <3>4. \A rx \in Ranks : \A b \in running'[rx] :
-              b = [n |-> b.n, reads |-> b.reads] /\ b.n \in 1..launched'[rx] /\ b.reads \subseteq Positions \X Units
-        BY <1>1, <2>a, <3>1, <3>2 DEF ExecIndInv, ExecTypeInv
-      <3> QED BY <1>1, <1>0, <2>a, <3>3, <3>4 DEF ExecIndInv, ExecTypeInv
-    <2>2. PoolInv'
-      BY <1>1 DEF ExecIndInv, PoolInv
-    <2>3. BatchOrderInv'
-      <3>1. \A i \in 1..at'[r] : jobs[i].k = "batch" => jobs[i].n <= launched'[r]
-        BY <1>1, <1>0, <2>a DEF ExecIndInv, BatchOrderInv
-      <3>2. \A i \in (at'[r] + 1)..Len(jobs) : jobs[i].k = "batch" => jobs[i].n > launched'[r]
-        BY <1>1, <1>0, <2>a DEF ExecIndInv, BatchOrderInv
-      <3>3. \A b \in running'[r] : b.n > done'[r] /\ b.n <= launched'[r]
-        BY <1>1, <2>a DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-      <3>4. \A b1, b2 \in running'[r] : b1.n = b2.n => b1 = b2
-        BY <1>1, <2>a DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-      <3>5. done'[r] <= launched'[r]
-        BY <1>1, <2>a DEF ExecIndInv, BatchOrderInv, ExecTypeInv
-      <3> QED BY <1>1, <1>0, <2>a, <3>1, <3>2, <3>3, <3>4, <3>5 DEF ExecIndInv, BatchOrderInv
-    <2>4. StampIdInv'
-      <3>1. \A i \in 1..Len(jobs) : jobs[i].k = "stamp" => i # idx
-        BY <1>1
-      <3>2. \A i \in 1..Len(jobs) : jobs[i].k = "stamp" => \A rx \in Ranks : (i <= at'[rx] <=> i <= at[rx])
-        BY <3>1, <1>0
-      <3> QED BY <1>1, <3>2 DEF ExecIndInv, StampIdInv
-    <2>5. TableInv'
-      <3> SUFFICES ASSUME NEW px \in Positions
-                   PROVE  /\ (owner[px] = None => PosFree(px)')
-                          /\ (owner[px] # None /\ px \notin releasing => PosHeld(px)')
-                          /\ (px \in releasing => PosReleasing(px)')
-        BY <1>1 DEF TableInv
-      <3>1. owner[px] = None => PosFree(px)'
-        BY <1>1, <1>0 DEF ExecIndInv, TableInv, PosFree
-      <3>2. owner[px] # None /\ px \notin releasing => PosHeld(px)'
-        BY <1>1, <1>0 DEF ExecIndInv, TableInv, PosHeld
-      <3>3. px \in releasing => PosReleasing(px)'
-        <4> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
-        <4>1. PICK i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
-                /\ \A rx \in Ranks :
-                      /\ at[rx] < i =>
-                            /\ tbl[rx][px] \in {None, owner[px]}
-                            /\ \A m \in (at[rx] + 1)..(i - 1) :
-                                  /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                  /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                      /\ at[rx] >= i =>
-                            /\ tbl[rx][px] = None
-                            /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][rx]
-          BY DEF ExecIndInv, TableInv, PosReleasing
-        <4>2. i # idx BY <1>1, <4>1
-        <4>3. (at'[r] < i <=> at[r] < i) /\ (at'[r] >= i <=> at[r] >= i) BY <4>2, <1>0
-        <4>4. at'[r] >= i => <<px, owner[px]>> \notin bnew.reads
-          <5> SUFFICES ASSUME at'[r] >= i PROVE <<px, owner[px]>> \notin bnew.reads OBVIOUS
-          <5>1. tbl[r][px] = None BY <4>1, <4>3
-          <5> QED BY <5>1
-        <4>5. \A rx \in Ranks :
-                /\ at'[rx] < i =>
-                      /\ tbl'[rx][px] \in {None, owner'[px]}
-                      /\ \A m \in (at'[rx] + 1)..(i - 1) :
-                            /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                            /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-                /\ at'[rx] >= i =>
-                      /\ tbl'[rx][px] = None
-                      /\ \A b \in running'[rx] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][rx]
-          BY <1>1, <2>a, <4>1, <4>3, <4>4, <1>0
-        <4> QED BY <4>1, <4>5 DEF PosReleasing
-      <3> QED BY <3>1, <3>2, <3>3
-    <2>6. PendingInv'
-      BY <1>1, <1>0 DEF ExecIndInv, PendingInv
-    <2>7. Isolated'
-      <3> SUFFICES ASSUME NEW rx \in Ranks, NEW b \in running'[rx], NEW e \in b.reads
-                   PROVE  e[2] \notin free /\ owner[e[1]] = e[2]
-        BY <1>1 DEF Isolated
-      <3>1. CASE rx = r /\ b = bnew
-        <4>1. PICK px \in Positions : tbl[r][px] # None /\ e = <<px, tbl[r][px]>>
-          BY <3>1
-        <4>2. owner[px] = tbl[r][px] /\ owner[px] # None BY <4>1, <2>b
-        <4>3. owner[px] \notin free BY <4>2 DEF ExecIndInv, PoolInv
-        <4> QED BY <4>1, <4>2, <4>3
-      <3>2. CASE ~(rx = r /\ b = bnew)
-        <4>1. b \in running[rx] BY <3>2, <2>a
-        <4> QED BY <4>1 DEF ExecIndInv, Isolated
-      <3> QED BY <3>1, <3>2
-    <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF ExecIndInv
   <1>2. CASE j.k = "map"
     <2>a. /\ j.p \in Positions /\ j.u \in Units
           /\ tbl \in [Ranks -> [Positions -> Units \cup {None}]]
           /\ \A rx \in Ranks, px \in Positions :
                 tbl'[rx][px] = IF rx = r /\ px = j.p THEN j.u ELSE tbl[rx][px]
-      BY <1>2, <1>0 DEF AllJobs, ExecIndInv, ExecTypeInv
+      BY <1>2, <1>0 DEF TableJobs, ExecIndInv, ExecTypeInv
     <2>b. owner[j.p] = j.u
       <3>1. owner[j.p] # None
         BY <1>2, <1>0, <2>a DEF ExecIndInv, TableInv, PosFree
       <3>2. CASE j.p \notin releasing
         BY <3>1, <3>2, <1>2, <1>0, <2>a DEF ExecIndInv, TableInv, PosHeld
       <3>3. CASE j.p \in releasing
-        <4>1. PICK i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = j.p /\ jobs[i].u = owner[j.p]
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # j.p
-                /\ at[r] < i => \A m \in (at[r] + 1)..(i - 1) :
-                                   jobs[m].k = "map" /\ jobs[m].p = j.p => jobs[m].u = owner[j.p]
+        <4>1. PICK i \in 1..Len(tables) :
+                /\ tables[i].k = "stamp" /\ tables[i].p = j.p /\ tables[i].u = owner[j.p]
+                /\ \A m \in (i + 1)..Len(tables) : tables[m].p # j.p
+                /\ applied[r] < i => \A m \in (applied[r] + 1)..(i - 1) :
+                                   tables[m].k = "map" /\ tables[m].p = j.p => tables[m].u = owner[j.p]
           BY <3>3, <2>a DEF ExecIndInv, TableInv, PosReleasing
         <4>2. idx < i
           <5>1. idx # i BY <1>2, <4>1
@@ -949,16 +719,15 @@ LEMMA StepRank ==
         <4> QED BY <4>1, <4>2, <1>2, <1>0
       <3> QED BY <3>2, <3>3
     <2>1. ExecTypeInv'
-      <3>1. at' \in [Ranks -> 0..Len(jobs)] BY <1>0
+      <3>1. applied' \in [Ranks -> 0..Len(tables)] BY <1>0
       <3>2. tbl' \in [Ranks -> [Positions -> Units \cup {None}]] BY <1>2, <2>a
       <3> QED BY <1>2, <3>1, <3>2 DEF ExecIndInv, ExecTypeInv
     <2>2. PoolInv' /\ Isolated'
       BY <1>2 DEF ExecIndInv, PoolInv, Isolated
     <2>3. BatchOrderInv'
-      <3>1. \A i \in 1..Len(jobs) : jobs[i].k = "batch" => i # idx BY <1>2
-      <3> QED BY <1>2, <3>1, <1>0 DEF ExecIndInv, BatchOrderInv
+      BY <1>2 DEF ExecIndInv, BatchOrderInv
     <2>4. StampIdInv'
-      <3>1. \A i \in 1..Len(jobs) : jobs[i].k = "stamp" => i # idx BY <1>2
+      <3>1. \A i \in 1..Len(tables) : tables[i].k = "stamp" => i # idx BY <1>2
       <3> QED BY <1>2, <3>1, <1>0 DEF ExecIndInv, StampIdInv
     <2>5. TableInv'
       <3> SUFFICES ASSUME NEW px \in Positions
@@ -974,32 +743,32 @@ LEMMA StepRank ==
         BY <1>2, <2>a, <2>b, <1>0 DEF ExecIndInv, TableInv, PosHeld
       <3>3. px \in releasing => PosReleasing(px)'
         <4> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
-        <4>1. PICK i \in 1..Len(jobs) :
-                /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-                /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
+        <4>1. PICK i \in 1..Len(tables) :
+                /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+                /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
                 /\ \A rx \in Ranks :
-                      /\ at[rx] < i =>
+                      /\ applied[rx] < i =>
                             /\ tbl[rx][px] \in {None, owner[px]}
-                            /\ \A m \in (at[rx] + 1)..(i - 1) :
-                                  /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                  /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                      /\ at[rx] >= i =>
+                            /\ \A m \in (applied[rx] + 1)..(i - 1) :
+                                  /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                  /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                      /\ applied[rx] >= i =>
                             /\ tbl[rx][px] = None
-                            /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][rx]
+                            /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[tables[i].id][rx]
           BY DEF ExecIndInv, TableInv, PosReleasing
         <4>2. i # idx BY <1>2, <4>1
-        <4>3. (at'[r] < i <=> at[r] < i) /\ (at'[r] >= i <=> at[r] >= i) BY <4>2, <1>0
+        <4>3. (applied'[r] < i <=> applied[r] < i) /\ (applied'[r] >= i <=> applied[r] >= i) BY <4>2, <1>0
         <4>4. px = j.p => idx < i
           BY <4>1, <4>2, <1>0
         <4>5. \A rx \in Ranks :
-                /\ at'[rx] < i =>
+                /\ applied'[rx] < i =>
                       /\ tbl'[rx][px] \in {None, owner'[px]}
-                      /\ \A m \in (at'[rx] + 1)..(i - 1) :
-                            /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner'[px])
-                            /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
-                /\ at'[rx] >= i =>
+                      /\ \A m \in (applied'[rx] + 1)..(i - 1) :
+                            /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                            /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
+                /\ applied'[rx] >= i =>
                       /\ tbl'[rx][px] = None
-                      /\ \A b \in running'[rx] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[jobs'[i].id][rx]
+                      /\ \A b \in running'[rx] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[tables'[i].id][rx]
           BY <1>2, <2>a, <4>1, <4>3, <4>4, <2>b, <1>0
         <4> QED BY <4>1, <4>5 DEF PosReleasing
       <3> QED BY <3>1, <3>2, <3>3
@@ -1011,25 +780,25 @@ LEMMA StepRank ==
           /\ tbl \in [Ranks -> [Positions -> Units \cup {None}]]
           /\ \A rx \in Ranks, px \in Positions :
                 tbl'[rx][px] = IF rx = r /\ px = j.p THEN None ELSE tbl[rx][px]
-      BY <1>3, <1>0 DEF AllJobs, ExecIndInv, StampIdInv, ExecTypeInv
+      BY <1>3, <1>0 DEF TableJobs, ExecIndInv, StampIdInv, ExecTypeInv
     <2>b. j.p \in releasing
       <3>1. owner[j.p] # None
         BY <1>3, <1>0, <2>a DEF ExecIndInv, TableInv, PosFree
       <3>2. j.p \in releasing
         BY <3>1, <1>3, <1>0, <2>a DEF ExecIndInv, TableInv, PosHeld
       <3> QED BY <3>2
-    <2>c. PICK i0 \in 1..Len(jobs) :
-            /\ jobs[i0].k = "stamp" /\ jobs[i0].p = j.p /\ jobs[i0].u = owner[j.p]
-            /\ \A m \in (i0 + 1)..Len(jobs) : jobs[m].p # j.p
+    <2>c. PICK i0 \in 1..Len(tables) :
+            /\ tables[i0].k = "stamp" /\ tables[i0].p = j.p /\ tables[i0].u = owner[j.p]
+            /\ \A m \in (i0 + 1)..Len(tables) : tables[m].p # j.p
             /\ \A rx \in Ranks :
-                  /\ at[rx] < i0 =>
+                  /\ applied[rx] < i0 =>
                         /\ tbl[rx][j.p] \in {None, owner[j.p]}
-                        /\ \A m \in (at[rx] + 1)..(i0 - 1) :
-                              /\ (jobs[m].k = "map" /\ jobs[m].p = j.p => jobs[m].u = owner[j.p])
-                              /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = j.p)
-                  /\ at[rx] >= i0 =>
+                        /\ \A m \in (applied[rx] + 1)..(i0 - 1) :
+                              /\ (tables[m].k = "map" /\ tables[m].p = j.p => tables[m].u = owner[j.p])
+                              /\ ~(tables[m].k = "stamp" /\ tables[m].p = j.p)
+                  /\ applied[rx] >= i0 =>
                         /\ tbl[rx][j.p] = None
-                        /\ \A b \in running[rx] : <<j.p, owner[j.p]>> \in b.reads => b.n <= stamps[jobs[i0].id][rx]
+                        /\ \A b \in running[rx] : <<j.p, owner[j.p]>> \in b.reads => b.n <= stamps[tables[i0].id][rx]
       BY <2>b, <2>a DEF ExecIndInv, TableInv, PosReleasing
     <2>d. i0 = idx
       <3>1. ~(idx > i0) BY <2>c, <1>0
@@ -1058,22 +827,21 @@ LEMMA StepRank ==
     <2>2. PoolInv' /\ Isolated'
       BY <1>3 DEF ExecIndInv, PoolInv, Isolated
     <2>3. BatchOrderInv'
-      <3>1. \A i \in 1..Len(jobs) : jobs[i].k = "batch" => i # idx BY <1>3
-      <3> QED BY <1>3, <3>1, <1>0 DEF ExecIndInv, BatchOrderInv
+      BY <1>3 DEF ExecIndInv, BatchOrderInv
     <2>4. StampIdInv'
-      <3>1. \A i \in 1..Len(jobs) : jobs[i].k = "stamp" =>
-              \A rx \in Ranks : stamps'[jobs[i].id][rx] >= 0 <=> i <= at'[rx]
-        <4> SUFFICES ASSUME NEW i \in 1..Len(jobs), jobs[i].k = "stamp", NEW rx \in Ranks
-                     PROVE  stamps'[jobs[i].id][rx] >= 0 <=> i <= at'[rx] OBVIOUS
+      <3>1. \A i \in 1..Len(tables) : tables[i].k = "stamp" =>
+              \A rx \in Ranks : stamps'[tables[i].id][rx] >= 0 <=> i <= applied'[rx]
+        <4> SUFFICES ASSUME NEW i \in 1..Len(tables), tables[i].k = "stamp", NEW rx \in Ranks
+                     PROVE  stamps'[tables[i].id][rx] >= 0 <=> i <= applied'[rx] OBVIOUS
         <4>1. CASE i = idx /\ rx = r
           BY <4>1, <2>a, <2>e, <1>0
         <4>2. CASE i = idx /\ rx # r
           BY <4>2, <2>a, <2>e, <1>0 DEF ExecIndInv, StampIdInv
         <4>3. CASE i # idx
-          <5>1. jobs[i].id \in 1..Len(stamps) /\ jobs[i].id # j.id
+          <5>1. tables[i].id \in 1..Len(stamps) /\ tables[i].id # j.id
             BY <4>3, <1>3, <1>0 DEF ExecIndInv, StampIdInv
-          <5>2. stamps'[jobs[i].id] = stamps[jobs[i].id] BY <5>1, <2>e
-          <5>3. i <= at'[rx] <=> i <= at[rx] BY <4>3, <1>0
+          <5>2. stamps'[tables[i].id] = stamps[tables[i].id] BY <5>1, <2>e
+          <5>3. i <= applied'[rx] <=> i <= applied[rx] BY <4>3, <1>0
           <5> QED BY <5>2, <5>3 DEF ExecIndInv, StampIdInv
         <4> QED BY <4>1, <4>2, <4>3
       <3> QED BY <1>3, <2>e, <3>1 DEF ExecIndInv, StampIdInv
@@ -1094,54 +862,54 @@ LEMMA StepRank ==
       <3>3. px \in releasing => PosReleasing(px)'
         <4> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
         <4>1. CASE px = j.p
-          <5>1. at'[r] = i0 /\ tbl'[r][px] = None
+          <5>1. applied'[r] = i0 /\ tbl'[r][px] = None
             BY <4>1, <2>d, <2>a, <1>0
-          <5>2. stamps'[jobs[i0].id][r] = launched[r]
+          <5>2. stamps'[tables[i0].id][r] = launched[r]
             BY <2>d, <2>e
           <5>3. \A b \in running[r] : b.n <= launched[r]
             BY DEF ExecIndInv, BatchOrderInv
-          <5>4. \A rx \in Ranks : rx # r => stamps'[jobs[i0].id][rx] = stamps[jobs[i0].id][rx]
+          <5>4. \A rx \in Ranks : rx # r => stamps'[tables[i0].id][rx] = stamps[tables[i0].id][rx]
             BY <2>d, <2>e
           <5>5. \A rx \in Ranks :
-                  /\ at'[rx] < i0 =>
+                  /\ applied'[rx] < i0 =>
                         /\ tbl'[rx][px] \in {None, owner[px]}
-                        /\ \A m \in (at'[rx] + 1)..(i0 - 1) :
-                              /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                              /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                  /\ at'[rx] >= i0 =>
+                        /\ \A m \in (applied'[rx] + 1)..(i0 - 1) :
+                              /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                              /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                  /\ applied'[rx] >= i0 =>
                         /\ tbl'[rx][px] = None
-                        /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps'[jobs[i0].id][rx]
+                        /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps'[tables[i0].id][rx]
             BY <4>1, <2>a, <2>c, <5>1, <5>2, <5>3, <5>4, <1>0
           <5> QED BY <4>1, <1>3, <2>c, <5>5 DEF PosReleasing
         <4>2. CASE px # j.p
-          <5>1. PICK i \in 1..Len(jobs) :
-                  /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-                  /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
+          <5>1. PICK i \in 1..Len(tables) :
+                  /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+                  /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
                   /\ \A rx \in Ranks :
-                        /\ at[rx] < i =>
+                        /\ applied[rx] < i =>
                               /\ tbl[rx][px] \in {None, owner[px]}
-                              /\ \A m \in (at[rx] + 1)..(i - 1) :
-                                    /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                    /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                        /\ at[rx] >= i =>
+                              /\ \A m \in (applied[rx] + 1)..(i - 1) :
+                                    /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                    /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                        /\ applied[rx] >= i =>
                               /\ tbl[rx][px] = None
-                              /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[jobs[i].id][rx]
+                              /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[tables[i].id][rx]
             BY DEF ExecIndInv, TableInv, PosReleasing
-          <5>2. i # idx /\ jobs[i].id \in 1..Len(stamps) /\ jobs[i].id # j.id
+          <5>2. i # idx /\ tables[i].id \in 1..Len(stamps) /\ tables[i].id # j.id
             BY <4>2, <5>1, <1>3, <1>0 DEF ExecIndInv, StampIdInv
-          <5>3. stamps'[jobs[i].id] = stamps[jobs[i].id]
+          <5>3. stamps'[tables[i].id] = stamps[tables[i].id]
             BY <5>2, <2>e
-          <5>4. (at'[r] < i <=> at[r] < i) /\ (at'[r] >= i <=> at[r] >= i)
+          <5>4. (applied'[r] < i <=> applied[r] < i) /\ (applied'[r] >= i <=> applied[r] >= i)
             BY <5>2, <1>0
           <5>5. \A rx \in Ranks :
-                  /\ at'[rx] < i =>
+                  /\ applied'[rx] < i =>
                         /\ tbl'[rx][px] \in {None, owner[px]}
-                        /\ \A m \in (at'[rx] + 1)..(i - 1) :
-                              /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                              /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                  /\ at'[rx] >= i =>
+                        /\ \A m \in (applied'[rx] + 1)..(i - 1) :
+                              /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                              /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                  /\ applied'[rx] >= i =>
                         /\ tbl'[rx][px] = None
-                        /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps'[jobs[i].id][rx]
+                        /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps'[tables[i].id][rx]
             BY <4>2, <2>a, <5>1, <5>3, <5>4, <1>0
           <5> QED BY <1>3, <5>1, <5>5 DEF PosReleasing
         <4> QED BY <4>1, <4>2
@@ -1149,28 +917,145 @@ LEMMA StepRank ==
     <2>6. PendingInv'
       <3> SUFFICES ASSUME NEW q \in pending PROVE
             /\ q.p \in releasing /\ q.u = owner[q.p]
-            /\ \E i \in 1..Len(jobs) :
-                  /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-                  /\ jobs[i].id \in sent
-                  /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-                  /\ \A rx \in Ranks : at'[rx] >= i /\ stamps'[jobs[i].id][rx] <= q.s
+            /\ \E i \in 1..Len(tables) :
+                  /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+                  /\ tables[i].id \in sent
+                  /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+                  /\ \A rx \in Ranks : applied'[rx] >= i /\ stamps'[tables[i].id][rx] <= q.s
         BY <1>3 DEF ExecIndInv, PendingInv
       <3>1. q.p \in releasing /\ q.u = owner[q.p] BY DEF ExecIndInv, PendingInv
-      <3>2. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = q.p /\ jobs[i].u = q.u
-              /\ jobs[i].id \in sent
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # q.p
-              /\ \A rx \in Ranks : at[rx] >= i /\ stamps[jobs[i].id][rx] <= q.s
+      <3>2. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = q.p /\ tables[i].u = q.u
+              /\ tables[i].id \in sent
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # q.p
+              /\ \A rx \in Ranks : applied[rx] >= i /\ stamps[tables[i].id][rx] <= q.s
         BY DEF ExecIndInv, PendingInv
       <3>3. i # idx BY <3>2, <1>0
-      <3>4. jobs[i].id \in 1..Len(stamps) /\ jobs[i].id # j.id
+      <3>4. tables[i].id \in 1..Len(stamps) /\ tables[i].id # j.id
         BY <3>3, <3>2, <1>3, <1>0 DEF ExecIndInv, StampIdInv
-      <3>5. stamps'[jobs[i].id] = stamps[jobs[i].id]
+      <3>5. stamps'[tables[i].id] = stamps[tables[i].id]
         BY <3>4, <2>e
-      <3>6. \A rx \in Ranks : at'[rx] >= i BY <3>2, <1>0
+      <3>6. \A rx \in Ranks : applied'[rx] >= i BY <3>2, <1>0
       <3> QED BY <3>1, <3>2, <3>5, <3>6
     <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF ExecIndInv
-  <1> QED BY <1>1, <1>2, <1>3, <1>0 DEF AllJobs
+  <1> QED BY <1>2, <1>3, <1>0 DEF TableJobs
+
+(* A rank launches its next batch, which reads its table's entries: each  *)
+(* names the unit the pool holds for the position, and an entry a request  *)
+(* removed is not read.                                                    *)
+LEMMA StepLaunch ==
+  ASSUME ExecIndInv, NEW r \in Ranks, Launch(r)
+  PROVE  ExecIndInv'
+  <1> USE ExecAssumptions DEF Design, Sizes, Launch, On
+  <1> DEFINE n == launched[r] + 1
+             bnew == [n |-> n, reads |-> {<<p, tbl[r][p]>> : p \in {x \in Positions : tbl[r][x] # None}}]
+  <1>a. /\ nbatch \in Nat /\ launched[r] \in 0..nbatch /\ n \in 1..nbatch /\ n > launched[r]
+        /\ launched \in [Ranks -> 0..nbatch]
+        /\ DOMAIN running = Ranks
+        /\ \A rx \in Ranks : launched'[rx] = IF rx = r THEN n ELSE launched[rx]
+        /\ \A rx \in Ranks : running'[rx] = IF rx = r THEN running[r] \cup {bnew} ELSE running[rx]
+    BY DEF ExecIndInv, ExecTypeInv
+  <1>b. \A rx \in Ranks, p \in Positions : tbl[rx][p] # None => owner[p] = tbl[rx][p] /\ tbl[rx][p] \in Units
+    <2> SUFFICES ASSUME NEW rx \in Ranks, NEW p \in Positions, tbl[rx][p] # None
+                 PROVE  owner[p] = tbl[rx][p] /\ tbl[rx][p] \in Units OBVIOUS
+    <2>1. owner[p] = tbl[rx][p]
+      BY ExecInvSafe DEF Safety, Mapped
+    <2>2. tbl[rx][p] \in Units \cup {None} BY DEF ExecIndInv, ExecTypeInv
+    <2> QED BY <2>1, <2>2
+  <1>1. ExecTypeInv'
+    <2>1. bnew.n \in 1..launched'[r] /\ bnew.reads \subseteq Positions \X Units
+      BY <1>a, <1>b
+    <2>2. \A b \in running[r] : b.n \in 1..launched'[r]
+      BY <1>a DEF ExecIndInv, ExecTypeInv
+    <2>3. DOMAIN running' = Ranks /\ running' = [rx \in Ranks |-> running'[rx]]
+      BY <1>a DEF ExecIndInv, ExecTypeInv
+    <2>4. \A rx \in Ranks : \A b \in running'[rx] :
+            b = [n |-> b.n, reads |-> b.reads] /\ b.n \in 1..launched'[rx] /\ b.reads \subseteq Positions \X Units
+      BY <1>a, <2>1, <2>2 DEF ExecIndInv, ExecTypeInv
+    <2>5. launched' \in [Ranks -> 0..nbatch']
+      BY <1>a
+    <2> QED BY <1>a, <2>3, <2>4, <2>5 DEF ExecIndInv, ExecTypeInv
+  <1>2. PoolInv' /\ StampIdInv' /\ PendingInv'
+    BY DEF ExecIndInv, PoolInv, StampIdInv, PendingInv
+  <1>3. BatchOrderInv'
+    <2> SUFFICES ASSUME NEW rx \in Ranks
+                 PROVE  /\ \A b \in running'[rx] : b.n > done[rx] /\ b.n <= launched'[rx]
+                        /\ \A b1, b2 \in running'[rx] : b1.n = b2.n => b1 = b2
+                        /\ done[rx] <= launched'[rx]
+                        /\ ended[rx] <= done[rx]
+                        /\ word <= ended[rx]
+      BY DEF BatchOrderInv
+    <2>1. /\ \A b \in running[rx] : b.n > done[rx] /\ b.n <= launched[rx]
+          /\ \A b1, b2 \in running[rx] : b1.n = b2.n => b1 = b2
+          /\ done[rx] <= launched[rx] /\ ended[rx] <= done[rx] /\ word <= ended[rx]
+      BY DEF ExecIndInv, BatchOrderInv
+    <2>2. done[rx] \in Nat /\ \A b \in running[rx] : b.n \in Nat
+      BY DEF ExecIndInv, ExecTypeInv
+    <2>3. CASE rx = r
+      <3>1. running'[r] = running[r] \cup {bnew} /\ launched'[r] = n BY <1>a
+      <3>2. bnew.n > done[r] /\ bnew.n <= n BY <1>a, <2>1, <2>2, <2>3
+      <3>3. \A b \in running[r] : b.n < bnew.n BY <1>a, <2>1, <2>2, <2>3
+      <3>4. \A b \in running[r] : b.n <= n BY <1>a, <2>1, <2>2, <2>3
+      <3> QED BY <2>1, <2>3, <3>1, <3>2, <3>3, <3>4, <1>a, <2>2
+    <2>4. CASE rx # r
+      BY <1>a, <2>1, <2>4
+    <2> QED BY <2>3, <2>4
+  <1>4. TableInv'
+    <2> SUFFICES ASSUME NEW px \in Positions
+                 PROVE  /\ (owner[px] = None => PosFree(px)')
+                        /\ (owner[px] # None /\ px \notin releasing => PosHeld(px)')
+                        /\ (px \in releasing => PosReleasing(px)')
+      BY DEF TableInv
+    <2>1. owner[px] = None => PosFree(px)'
+      BY DEF ExecIndInv, TableInv, PosFree
+    <2>2. owner[px] # None /\ px \notin releasing => PosHeld(px)'
+      BY DEF ExecIndInv, TableInv, PosHeld
+    <2>3. px \in releasing => PosReleasing(px)'
+      <3> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
+      <3>1. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
+              /\ \A rx \in Ranks :
+                    /\ applied[rx] < i =>
+                          /\ tbl[rx][px] \in {None, owner[px]}
+                          /\ \A m \in (applied[rx] + 1)..(i - 1) :
+                                /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                    /\ applied[rx] >= i =>
+                          /\ tbl[rx][px] = None
+                          /\ \A b \in running[rx] : <<px, owner[px]>> \in b.reads => b.n <= stamps[tables[i].id][rx]
+        BY DEF ExecIndInv, TableInv, PosReleasing
+      <3>2. applied[r] >= i => <<px, owner[px]>> \notin bnew.reads
+        <4> SUFFICES ASSUME applied[r] >= i PROVE <<px, owner[px]>> \notin bnew.reads OBVIOUS
+        <4>1. tbl[r][px] = None BY <3>1
+        <4> QED BY <4>1
+      <3>3. \A rx \in Ranks :
+              /\ applied'[rx] < i =>
+                    /\ tbl'[rx][px] \in {None, owner'[px]}
+                    /\ \A m \in (applied'[rx] + 1)..(i - 1) :
+                          /\ (tables'[m].k = "map" /\ tables'[m].p = px => tables'[m].u = owner'[px])
+                          /\ ~(tables'[m].k = "stamp" /\ tables'[m].p = px)
+              /\ applied'[rx] >= i =>
+                    /\ tbl'[rx][px] = None
+                    /\ \A b \in running'[rx] : <<px, owner'[px]>> \in b.reads => b.n <= stamps'[tables'[i].id][rx]
+        BY <1>a, <3>1, <3>2
+      <3> QED BY <3>1, <3>3 DEF PosReleasing
+    <2> QED BY <2>1, <2>2, <2>3
+  <1>5. Isolated'
+    <2> SUFFICES ASSUME NEW rx \in Ranks, NEW b \in running'[rx], NEW e \in b.reads
+                 PROVE  e[2] \notin free /\ owner[e[1]] = e[2]
+      BY DEF Isolated
+    <2>1. CASE rx = r /\ b = bnew
+      <3>1. PICK px \in Positions : tbl[r][px] # None /\ e = <<px, tbl[r][px]>>
+        BY <2>1
+      <3>2. owner[px] = tbl[r][px] /\ owner[px] # None BY <3>1, <1>b
+      <3>3. owner[px] \notin free BY <3>2 DEF ExecIndInv, PoolInv
+      <3> QED BY <3>1, <3>2, <3>3
+    <2>2. CASE ~(rx = r /\ b = bnew)
+      <3>1. b \in running[rx] BY <2>2, <1>a
+      <3> QED BY <3>1 DEF ExecIndInv, Isolated
+    <2> QED BY <2>1, <2>2
+  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF ExecIndInv
 
 (* A batch that ends in any order keeps the order: the rank states d at or *)
 (* above what it stated before and below every batch still open.          *)
@@ -1187,7 +1072,7 @@ LEMMA StepDeviceEnd ==
         /\ done' = [done EXCEPT ![r] = d]
         /\ d \in done[r]..launched[r]
         /\ \A y \in running'[r] : y.n > d
-        /\ UNCHANGED <<free, owner, pending, jobs, nbatch, at, tbl, launched, ended, stamps,
+        /\ UNCHANGED <<free, owner, pending, tables, needs, nbatch, applied, tbl, launched, ended, stamps,
                        releasing, sent, word>>
     BY DEF DeviceEnd
   <1>d. /\ DOMAIN running' = Ranks /\ running' = [rx \in Ranks |-> running'[rx]]
@@ -1213,16 +1098,12 @@ LEMMA StepDeviceEnd ==
       <3>2. ended[r] \in Nat /\ done[r] \in Nat BY <1>0
       <3> QED BY <3>1, <3>2, <1>b
     <2>3. \A rx \in Ranks :
-            /\ \A i \in 1..at'[rx] : jobs'[i].k = "batch" => jobs'[i].n <= launched'[rx]
-            /\ \A i \in (at'[rx] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched'[rx]
             /\ \A bx \in running'[rx] : bx.n > done'[rx] /\ bx.n <= launched'[rx]
             /\ \A b1, b2 \in running'[rx] : b1.n = b2.n => b1 = b2
             /\ done'[rx] <= launched'[rx]
             /\ ended'[rx] <= done'[rx]
             /\ word' <= ended'[rx]
       <3> SUFFICES ASSUME NEW rx \in Ranks PROVE
-            /\ \A i \in 1..at[rx] : jobs[i].k = "batch" => jobs[i].n <= launched[rx]
-            /\ \A i \in (at[rx] + 1)..Len(jobs) : jobs[i].k = "batch" => jobs[i].n > launched[rx]
             /\ \A bx \in running'[rx] : bx.n > done'[rx] /\ bx.n <= launched[rx]
             /\ \A b1, b2 \in running'[rx] : b1.n = b2.n => b1 = b2
             /\ done'[rx] <= launched[rx]
@@ -1252,18 +1133,18 @@ LEMMA StepDeviceEnd ==
       BY <1>c DEF ExecIndInv, TableInv, PosHeld
     <2>3. px \in releasing => PosReleasing(px)'
       <3> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
-      <3>1. PICK i \in 1..Len(jobs) :
-              /\ jobs[i].k = "stamp" /\ jobs[i].p = px /\ jobs[i].u = owner[px]
-              /\ \A m \in (i + 1)..Len(jobs) : jobs[m].p # px
+      <3>1. PICK i \in 1..Len(tables) :
+              /\ tables[i].k = "stamp" /\ tables[i].p = px /\ tables[i].u = owner[px]
+              /\ \A m \in (i + 1)..Len(tables) : tables[m].p # px
               /\ \A rx \in Ranks :
-                    /\ at[rx] < i =>
+                    /\ applied[rx] < i =>
                           /\ tbl[rx][px] \in {None, owner[px]}
-                          /\ \A m \in (at[rx] + 1)..(i - 1) :
-                                /\ (jobs[m].k = "map" /\ jobs[m].p = px => jobs[m].u = owner[px])
-                                /\ ~(jobs[m].k = "stamp" /\ jobs[m].p = px)
-                    /\ at[rx] >= i =>
+                          /\ \A m \in (applied[rx] + 1)..(i - 1) :
+                                /\ (tables[m].k = "map" /\ tables[m].p = px => tables[m].u = owner[px])
+                                /\ ~(tables[m].k = "stamp" /\ tables[m].p = px)
+                    /\ applied[rx] >= i =>
                           /\ tbl[rx][px] = None
-                          /\ \A bx \in running[rx] : <<px, owner[px]>> \in bx.reads => bx.n <= stamps[jobs[i].id][rx]
+                          /\ \A bx \in running[rx] : <<px, owner[px]>> \in bx.reads => bx.n <= stamps[tables[i].id][rx]
         BY DEF ExecIndInv, TableInv, PosReleasing
       <3>2. \A rx \in Ranks : running'[rx] \subseteq running[rx] BY <1>d
       <3> QED BY <3>1, <3>2, <1>c DEF PosReleasing
@@ -1310,26 +1191,29 @@ THEOREM ExecStep == ExecIndInv /\ [Next]_vars => ExecIndInv'
     BY <1>1, StepAllocate
   <1>2. CASE \E p \in Positions : Release(p)
     BY <1>2, StepRelease
-  <1>3. CASE Batch
+  <1>3. CASE \E need \in 0..Len(tables) : Batch(need)
     BY <1>3, StepBatch
-  <1>4. CASE \E i \in 1..Len(jobs) : Submit(i)
+  <1>4. CASE \E i \in 1..Len(tables) : Submit(i)
     BY <1>4, StepSubmit
   <1>5. CASE \E q \in pending : Take(q)
     BY <1>5, StepTake
   <1>6. CASE \E r \in Ranks :
-                \/ Step(r)
+                \/ Apply(r)
+                \/ Launch(r)
                 \/ Report(r)
                 \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
     <2>1. PICK r \in Ranks :
-                \/ Step(r)
+                \/ Apply(r)
+                \/ Launch(r)
                 \/ Report(r)
                 \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
       BY <1>6
-    <2>2. CASE Step(r) BY <2>2, StepRank
+    <2>2. CASE Apply(r) BY <2>2, StepApply
+    <2>5. CASE Launch(r) BY <2>5, StepLaunch
     <2>3. CASE Report(r) BY <2>3, StepReport
     <2>4. CASE \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
       BY <2>4, StepDeviceEnd
-    <2> QED BY <2>1, <2>2, <2>3, <2>4
+    <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5
   <1>7. CASE UNCHANGED vars
     BY <1>7, ExecStutter
   <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
@@ -1356,16 +1240,17 @@ LEMMA ExecWordRises == ExecIndInv /\ [Next]_vars => [WordRises]_vars
     BY <1>1, <1>0 DEF Allocate
   <1>2. CASE \E p \in Positions : Release(p)
     BY <1>2, <1>0 DEF Release
-  <1>3. CASE Batch
+  <1>3. CASE \E need \in 0..Len(tables) : Batch(need)
     BY <1>3, <1>0 DEF Batch
-  <1>4. CASE \E i \in 1..Len(jobs) : Submit(i)
+  <1>4. CASE \E i \in 1..Len(tables) : Submit(i)
     BY <1>4, <1>0 DEF Submit
   <1>5. CASE \E q \in pending : Take(q)
     BY <1>5, <1>0 DEF Take
   <1>6. CASE \E r \in Ranks :
-                \/ Step(r)
+                \/ Apply(r)
+                \/ Launch(r)
                 \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
-    BY <1>6, <1>0 DEF Step, DeviceEnd
+    BY <1>6, <1>0 DEF Apply, Launch, DeviceEnd
   <1>7. CASE \E r \in Ranks : Report(r)
     <2>1. PICK r \in Ranks : Report(r) BY <1>7
     <2> DEFINE e == [ended EXCEPT ![r] = IF done[r] > @ THEN done[r] ELSE @]
