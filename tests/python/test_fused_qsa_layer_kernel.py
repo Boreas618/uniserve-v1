@@ -4,13 +4,18 @@ The module (`packages/models/qwen4-exp/kernels/qsa`) runs one step of a
 decoder layer of indexed sparse attention and a sparse MoE over four hyper-
 connected streams at four tensor-parallel ranks
 (`qwen4_exp::fused::ops::SparseLayer`).
-These checks build it as its build module states it (the `hlse_compile.cuda`
-calls are recorded and compiled here by nvcc against the compile environment's
-CUTLASS), launch its stages in the order the package's kernel sequences them
-(`src/qsa.rs`), with PyTorch's GEMM where the package calls the runtime's and
-the cache write of the runtime's `kv_write` (rows rounded into a BF16 cache, or
-quantized into an E4M3 cache by each block's growing scale), and hold the
-results to the layer's float32 definition.
+These checks build it as its build module states it, from the files the
+package's module description names (`SOURCE` in `src/kernels/qsa/mod.rs`,
+staged under the names it gives them; the `hlse_compile.cuda` calls are
+recorded and compiled here by nvcc against the compile environment's
+CUTLASS). They launch its stages by the codes its header states
+(`sparse_layer.h`) in the order the package's kernel sequences them
+(`src/kernels/qsa/mod.rs`), with PyTorch's GEMM where the package calls the
+runtime's and the cache write of the runtime's `kv_write` (rows rounded into a
+BF16 cache, or quantized into an E4M3 cache by each block's growing scale).
+The routed experts are handed to the module in the layout the model registers
+them in (`held_experts`), and the results are held to the layer's float32
+definition.
 
 The definition and the bounds are the uploaded challenge's (`reference.py`,
 relative L2 with a row allowed five times the bound): the streams 2%, the next
@@ -30,7 +35,10 @@ import ctypes
 import functools
 import hashlib
 import importlib.util
+import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +65,15 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-KERNELS = ROOT / "packages" / "models" / "qwen4-exp" / "kernels" / "qsa"
+PACKAGE = ROOT / "packages" / "models" / "qwen4-exp"
+#: The package's kernel sources, which its module description names files of.
+KERNELS = PACKAGE / "kernels"
+#: The package's description of the module (`SOURCE`, `Source::Cuda`): each
+#: file its build directory holds, by the name its includes and build module
+#: use, and the package file it is.
+MODULE_SOURCE = PACKAGE / "src" / "kernels" / "qsa" / "mod.rs"
+#: The header that states the call structure and the stage codes.
+HEADER = KERNELS / "qsa" / "sparse_layer.h"
 ABI = (
     ROOT
     / "backends"
@@ -89,26 +105,46 @@ INPUT_SCALE = 8.0 / (FP4_MAX * E4M3_MAX)
 INTERMEDIATE_SCALE = 16.0 / (FP4_MAX * E4M3_MAX)
 LAMPORT_BYTES = 3 * 256 * 4 * HIDDEN * 2
 
-STAGES = {
-    "pack_first": 1,
-    "pack_second": 2,
-    "pack_dense": 3,
-    "pack_stream_gates": 4,
-    "pack_scales": 5,
-    "hyper_norm": 6,
-    "hyper_low": 7,
-    "hyper_mix": 8,
-    "project": 9,
-    "prepare": 10,
-    "attend": 11,
-    "output": 12,
-    "experts": 13,
-    "combine": 14,
-}
-
 
 # --- The module
 # -----------------------------------------------------------------------------
+
+
+@functools.cache
+def stages() -> dict[str, int]:
+    """The code of each stage, by its name, as the module's header states it.
+
+    `HLSE_SPARSE_PACK_DENSE = 1` of `enum hlse_sparse_layer_stage` is the
+    stage `pack_dense`; a launch names a stage and carries its code.
+    """
+    text = HEADER.read_text()
+    found = re.search(
+        r"enum hlse_sparse_layer_stage[^{]*\{(.*?)\};", text, re.S
+    )
+    assert found is not None, f"{HEADER} states no stage enumeration"
+    codes = re.findall(r"HLSE_SPARSE_([A-Z_]+)\s*=\s*(\d+)", found[1])
+    assert codes, f"{HEADER} names no stage"
+    return {name.lower(): int(code) for name, code in codes}
+
+
+def module_files() -> dict[str, Path]:
+    """The module's files as the package's description names them.
+
+    Each file by the name the module's build directory holds it under (which
+    its includes and its build module name it by), mapped to the package file
+    it is: the description stages, for example, `kernels/swiglu.cuh` beside
+    the `qsa/` sources as `swiglu.cuh`.
+    """
+    text = MODULE_SOURCE.read_text()
+    found = re.search(
+        r"const SOURCE: Source = Source::Cuda \{(.*?)\n\};", text, re.S
+    )
+    assert found is not None, f"{MODULE_SOURCE} states no module SOURCE"
+    files = re.findall(
+        r'kernel_file!\(\s*"([^"]+)",\s*"([^"]+)"\s*\)', found[1]
+    )
+    assert files, "the module SOURCE names no files"
+    return {name: KERNELS / path for name, path in files}
 
 
 def _cutlass() -> Path:
@@ -124,8 +160,11 @@ def _cutlass() -> Path:
     return found[0]
 
 
-def _recorded_build() -> tuple[list, list, dict]:
-    """The build module's units, libraries and metadata, its calls recorded."""
+def _recorded_build(package: Path) -> tuple[list, list, dict]:
+    """The build module's units, libraries and metadata, its calls recorded.
+
+    `package` is the directory the module's files are staged in.
+    """
     recorded: dict = {}
 
     @dataclass
@@ -140,25 +179,22 @@ def _recorded_build() -> tuple[list, list, dict]:
         recorded["units"] = units
         recorded["libraries"] = list(libraries)
 
-    cuda = types.SimpleNamespace(Unit=Unit, native=native)
-    fetch = types.SimpleNamespace(
+    compile_helper = types.ModuleType("hlse_compile")
+    compile_helper.cuda = types.SimpleNamespace(Unit=Unit, native=native)
+    compile_helper.fetch = types.SimpleNamespace(
         installed=lambda distribution, path: _cutlass()
     )
-    package = types.ModuleType("hlse_compile")
-    package.cuda, package.fetch = cuda, fetch
-    output = (
-        Path(os.environ.get("TMPDIR", "/tmp")) / f"qsa-metadata-{os.getpid()}"
-    )
-    output.mkdir(parents=True, exist_ok=True)
+    output = package / "metadata"
+    output.mkdir(exist_ok=True)
     shape = {"ranks": WORLD, "heads": HEADS, "columns": EXPERT_COLUMNS}
     request = types.SimpleNamespace(
-        package=KERNELS, output=output, field=shape.__getitem__
+        package=package, output=output, field=shape.__getitem__
     )
     saved = sys.modules.get("hlse_compile")
-    sys.modules["hlse_compile"] = package
+    sys.modules["hlse_compile"] = compile_helper
     try:
         spec = importlib.util.spec_from_file_location(
-            "sparse_layer_build", KERNELS / "sparse_layer_build.py"
+            "sparse_layer_build", package / "build.py"
         )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -168,8 +204,6 @@ def _recorded_build() -> tuple[list, list, dict]:
             del sys.modules["hlse_compile"]
         else:
             sys.modules["hlse_compile"] = saved
-    import json
-
     metadata = json.loads((output / "metadata.json").read_text())
     return recorded["units"], recorded["libraries"], metadata
 
@@ -180,13 +214,21 @@ class Module:
     def __init__(self, directory: Path):
         from torch.utils.cpp_extension import CUDA_HOME
 
-        units, libraries, metadata = _recorded_build()
-        self.fields = list(metadata["signature"])
+        # The module's files staged under the names the package gives them,
+        # in a directory named by their contents, as the compile base stages
+        # a module's sources.
+        files = module_files()
         digest = hashlib.sha256()
-        for path in sorted(KERNELS.rglob("*")):
-            if path.is_file():
-                digest.update(path.name.encode() + path.read_bytes())
-        library = directory / f"module-{digest.hexdigest()[:16]}.so"
+        for name, path in sorted(files.items()):
+            digest.update(name.encode() + b"\0" + path.read_bytes())
+        key = digest.hexdigest()[:16]
+        package = directory / f"sources-{key}"
+        for name, path in files.items():
+            (package / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, package / name)
+        units, libraries, metadata = _recorded_build(package)
+        self.fields = list(metadata["signature"])
+        library = directory / f"module-{key}.so"
         nvcc = str(Path(CUDA_HOME) / "bin" / "nvcc")
         if not library.exists():
             objects, jobs = [], []
@@ -263,7 +305,7 @@ class Module:
 
     def launch(self, stage: str, stream, **values) -> None:
         call = self.Call()
-        call.stage = STAGES[stage]
+        call.stage = stages()[stage]
         for name, value in values.items():
             assert name in self.fields, name
             if isinstance(value, torch.Tensor):
@@ -975,89 +1017,157 @@ def reference(step: Step) -> dict:
 
 # --- The routed experts as the serving model holds them
 # --------------------------------------------------------
-
-# Rows of one expert matrix as `Nvfp4FusedMoe` holds them: padded to a
-# multiple of 128 and, within each 32-row block, row r at (r % 4) * 8 + r / 4
-# (`Rows::Shuffled`); block scales in 128 x 4 tiles (`Tiles::Swizzled`). The
-# module's expert pack gathers the routed experts from that layout.
-HELD_UP_GATE_ROWS = 384
-HELD_DOWN_BYTES = (
-    96  # bytes of E2M1 pairs a down row: 160 channels padded to 192
-)
-HELD_DOWN_SCALES = 12
-
-
-def _shuffled(rows: torch.Tensor) -> torch.Tensor:
-    return (rows // 32) * 32 + (rows & 3) * 8 + ((rows & 31) >> 2)
+#
+# The model registers each rank's routed experts once, in the layouts the
+# sparse layer's products read (`Projection::up_gate` and `Projection::down`
+# of a full-attention layer, `src/layer.rs`), and every step hands the module
+# the four stacks (`ExpertWeights`, `kernels/qsa/fp4.h`). The functions below
+# state those layouts as `backends/weights/src/layout.rs` arranges a
+# row-major matrix into them: a row order, zero padding of the rows and
+# columns to whole multiples, then a tiling of the padded matrix. Positions
+# count stored elements: E2M1 pairs (one byte each) or E4M3 block scales.
 
 
-def _swizzled(
-    rows: torch.Tensor, cols: torch.Tensor, padded_cols: int
-) -> torch.Tensor:
-    """Offsets of scale (row, col) in an expert's swizzled scale matrix."""
+def interleaved_rows(rows: int, block: int, device) -> torch.Tensor:
+    """The held row of each row of a stacked pair (`Rows::Interleaved`).
+
+    The stack's first half (an expert's up rows) takes the odd blocks of
+    `block` rows and its second half (the gate rows) the even ones, so the
+    held rows run gate, up, gate, up, ... in blocks of `block`.
+    """
+    row = torch.arange(rows, device=device)
+    half = rows // 2
+    within = row % half
     return (
-        (rows // 128) * (128 * padded_cols)
-        + (rows & 31) * 16
-        + ((rows & 127) >> 5) * 4
-        + (cols >> 2) * 512
-        + (cols & 3)
+        2 * (within // block) + (row < half).long()
+    ) * block + within % block
+
+
+def xor_tiles(
+    row: torch.Tensor,
+    column: torch.Tensor,
+    rows: int,
+    columns: int,
+    height: int = 128,
+    width: int = 16,
+    period: int = 4,
+) -> torch.Tensor:
+    """Where `Tiles::Xor` holds element (`row`, `column`) of a padded matrix.
+
+    `rows` x `columns` are the padded extents. Each band of `height` rows
+    holds its columns in pairs of `width`-element runs, pair after pair, and
+    every `period` rows swap the two runs of a pair.
+    """
+    top = row // height * height
+    band = (rows - top).clamp(max=height)
+    pair = 2 * width
+    lane = ((column // width) & 1) ^ (((row - top) // period) & 1)
+    return (
+        top * columns
+        + (column // pair * band + row - top) * pair
+        + lane * width
+        + column % width
     )
+
+
+def swizzled_tiles(
+    row: torch.Tensor, column: torch.Tensor, columns: int
+) -> torch.Tensor:
+    """Where `Tiles::Swizzled` holds block scale (`row`, `column`).
+
+    The 128 x 4 atoms of the block-scaled MMA, row tile by row tile, each
+    atom's rows 32 apart interleaved in groups of four bytes.
+    """
+    atom = (row // 128) * -(-columns // 4) + column // 4
+    return atom * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + column % 4
+
+
+def arranged(stack, held_rows, position, held_shape) -> torch.Tensor:
+    """Each matrix of `stack` `[experts, rows, columns]` in its held layout.
+
+    Element (r, c) of a matrix lies at `position(held_rows[r], c)` of a
+    matrix of `held_shape` whose other elements (the layout's padding) are
+    zero.
+    """
+    experts, rows, columns = stack.shape
+    device = stack.device
+    at = position(
+        held_rows[:, None], torch.arange(columns, device=device)[None, :]
+    ).flatten()
+    held = torch.zeros(
+        experts,
+        held_shape[0] * held_shape[1],
+        dtype=torch.uint8,
+        device=device,
+    )
+    held[:, at] = stack.view(torch.uint8).flatten(1)
+    return held.view(experts, *held_shape)
 
 
 def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
-    """A rank's routed experts in `Nvfp4FusedMoe`'s held layout.
+    """A rank's routed experts in the layouts the module reads them in.
 
-    `UP_GATE` [E][384][H/2]: up row i at held row shuffled(2 i), gate row i
-    at shuffled(2 i + 1); `UP_GATE_SCALES` [E][384][H/16] swizzled;
-    `DOWN` [E][H][96]: row r at shuffled(r);
-    `DOWN_SCALES` [E][H][12] swizzled. Padding rows and columns are zero.
+    The one place this test states the experts' layout (`Projection` of a
+    full-attention layer, `src/layer.rs`), from the rank's generated shards:
+    `w13` `[E][2 ED][H / 2]` E2M1 pairs (each expert's ED gate rows, then its
+    ED up rows) with `w13_sf` `[E][2 ED][H / 16]` E4M3 block scales, and `w2`
+    `[E][H][ED / 2]` with `w2_sf` `[E][H][ED / 16]`. The model stacks an
+    expert's up rows before its gate rows (`experts.rs`'s `UP_GATE`), then:
+
+    - `up_gate` `[E][2 ED padded to 128][H / 2]`: rows interleaved in blocks
+      of 16, padded with zero rows, in `Tiles::Xor` of 128 rows, runs of 16
+      and a period of 4;
+    - `up_gate_scales` `[E][2 ED padded to 128][H / 16]`: the same row order
+      in 128 x 4 atoms (`Tiles::Swizzled`);
+    - `down` `[E][H][ED / 2 padded to 32]`: stored rows, zero columns, in the
+      same `Tiles::Xor`;
+    - `down_scales` `[E][H][ED / 16 padded to 4]`: `Tiles::Swizzled`.
+
+    Returns the four stacks, the scales as E4M3.
     """
     device = w["w13"].device
-    idx = torch.arange(EXPERT_COLUMNS, device=device)
-    # The generated w13 holds the gate rows 0..159, then the up rows 160..319.
-    source = torch.cat((idx + EXPERT_COLUMNS, idx))
-    held = _shuffled(torch.cat((2 * idx, 2 * idx + 1)))
-
-    up_gate = torch.zeros(
-        EXPERTS,
-        HELD_UP_GATE_ROWS,
-        HIDDEN // 2,
-        dtype=torch.uint8,
-        device=device,
-    )
-    up_gate[:, held] = w["w13"][:, source]
-    cols13 = torch.arange(HIDDEN // 16, device=device)
-    up_gate_scales = torch.zeros(
-        EXPERTS,
-        HELD_UP_GATE_ROWS * (HIDDEN // 16),
-        dtype=torch.uint8,
-        device=device,
-    )
-    at13 = _swizzled(held[:, None], cols13[None, :], HIDDEN // 16).flatten()
-    up_gate_scales[:, at13] = (
-        w["w13_sf"].view(torch.uint8)[:, source].flatten(1)
+    ed = EXPERT_COLUMNS
+    gate, up = slice(0, ed), slice(ed, 2 * ed)
+    up_gate = torch.cat((w["w13"][:, up], w["w13"][:, gate]), dim=1)
+    up_gate_scales = torch.cat(
+        (w["w13_sf"][:, up], w["w13_sf"][:, gate]), dim=1
     )
 
-    rows = _shuffled(torch.arange(HIDDEN, device=device))
-    down = torch.zeros(
-        EXPERTS, HIDDEN, HELD_DOWN_BYTES, dtype=torch.uint8, device=device
-    )
-    down[:, rows, : EXPERT_COLUMNS // 2] = w["w2"]
-    cols2 = torch.arange(EXPERT_COLUMNS // 16, device=device)
-    down_scales = torch.zeros(
-        EXPERTS, HIDDEN * HELD_DOWN_SCALES, dtype=torch.uint8, device=device
-    )
-    at2 = _swizzled(rows[:, None], cols2[None, :], HELD_DOWN_SCALES).flatten()
-    down_scales[:, at2] = w["w2_sf"].view(torch.uint8).flatten(1)
-    return (
+    stacked_rows = interleaved_rows(2 * ed, 16, device)
+    held_rows = -(-2 * ed // 128) * 128
+    values = arranged(
         up_gate,
-        up_gate_scales.view(EXPERTS, HELD_UP_GATE_ROWS, HIDDEN // 16).view(
-            torch.float8_e4m3fn
-        ),
+        stacked_rows,
+        lambda row, column: xor_tiles(row, column, held_rows, HIDDEN // 2),
+        (held_rows, HIDDEN // 2),
+    )
+    value_scales = arranged(
+        up_gate_scales,
+        stacked_rows,
+        lambda row, column: swizzled_tiles(row, column, HIDDEN // 16),
+        (held_rows, HIDDEN // 16),
+    )
+
+    stored_rows = torch.arange(HIDDEN, device=device)
+    down_bytes = -(-(ed // 2) // 32) * 32
+    down_scales = -(-(ed // 16) // 4) * 4
+    down = arranged(
+        w["w2"],
+        stored_rows,
+        lambda row, column: xor_tiles(row, column, HIDDEN, down_bytes),
+        (HIDDEN, down_bytes),
+    )
+    down_scale_tiles = arranged(
+        w["w2_sf"],
+        stored_rows,
+        lambda row, column: swizzled_tiles(row, column, ed // 16),
+        (HIDDEN, down_scales),
+    )
+    return (
+        values,
+        value_scales.view(torch.float8_e4m3fn),
         down,
-        down_scales.view(EXPERTS, HIDDEN, HELD_DOWN_SCALES).view(
-            torch.float8_e4m3fn
-        ),
+        down_scale_tiles.view(torch.float8_e4m3fn),
     )
 
 
@@ -1066,7 +1176,7 @@ def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
 
 
 class Rank:
-    """One rank's packed weights, step tensors and stream."""
+    """One rank's weights as the module reads them, and its stream."""
 
     def __init__(self, module: Module, rank: int):
         self.rank, self.device = rank, f"cuda:{rank}"
@@ -1131,47 +1241,9 @@ class Rank:
                     pack_tiles=out,
                 )
                 self.tiles[name] = out
-            self.first_tiles = torch.empty(
-                EXPERTS * 3 * 10 * 18432, dtype=torch.uint8, device=self.device
-            )
-            self.first_stream = torch.empty(
-                EXPERTS * 3 * 184320, dtype=torch.uint8, device=self.device
-            )
-            self.second_tiles = torch.empty(
-                EXPERTS * 20 * 13824, dtype=torch.uint8, device=self.device
-            )
-            up_gate, up_gate_scales, down, down_scales = held_experts(w)
-            segments = -(-EXPERT_COLUMNS // 64)
-            padded = segments * 64
-            first_scratch = EXPERTS * (
-                2 * EXPERT_COLUMNS * HIDDEN // 2
-                + (128 * segments) * HIDDEN // 16
-            )
-            second_scratch = EXPERTS * (
-                HIDDEN * padded // 2 + HIDDEN * padded // 16
-            )
-            pack_scratch = torch.empty(
-                max(first_scratch, second_scratch),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            module.launch(
-                "pack_second",
-                self.stream,
-                pack_source=down,
-                pack_scales=down_scales,
-                pack_tiles=self.second_tiles,
-                pack_scratch=pack_scratch,
-            )
-            module.launch(
-                "pack_first",
-                self.stream,
-                pack_source=up_gate,
-                pack_scales=up_gate_scales,
-                pack_tiles=self.first_tiles,
-                pack_stream=self.first_stream,
-                pack_scratch=pack_scratch,
-            )
+            # The routed experts as the model registers them, which every
+            # step's expert products read in place.
+            self.experts = held_experts(w)
             self.first_scales = torch.empty(
                 EXPERTS + 2, dtype=torch.float32, device=self.device
             )
@@ -1368,14 +1440,11 @@ def run(
     buffer: Symmetric,
     step: Step,
     bound: list[Bound],
-    only: int | None = None,
 ) -> list[dict]:
     """The package's sequence of the module's stages, on every rank.
 
     Each stage is launched on every rank before the next, so a rank waiting in
-    a collective never holds back the host; `only` instead launches every stage
-    of that one rank, for a graph capture of its step, and leaves its stream
-    unsynchronized.
+    a collective never holds back the host.
     """
     tokens = step.tokens
     rows = max(tokens, 4)
@@ -1383,8 +1452,6 @@ def run(
 
     def each(function):
         for r, rank in enumerate(ranks):
-            if only is not None and r != only:
-                continue
             torch.cuda.set_device(r)
             with torch.cuda.stream(rank.stream):
                 function(r, rank, states[r])
@@ -1727,9 +1794,10 @@ def run(
             block_input=x,
             gate_tiles=rank.tiles["gate"],
             fuse_router=int(rows in (4, 32)),
-            first_tiles=rank.first_tiles,
-            first_stream=rank.first_stream,
-            second_tiles=rank.second_tiles,
+            up_gate=rank.experts[0],
+            up_gate_scales=rank.experts[1],
+            down=rank.experts[2],
+            down_scales=rank.experts[3],
             first_scales=rank.first_scales,
             second_scales=rank.second_scales,
             **t,
@@ -1769,8 +1837,6 @@ def run(
         combine,
     ):
         each(stage)
-    if only is not None:
-        return states
     for r in range(WORLD):
         torch.cuda.synchronize(r)
     return [
