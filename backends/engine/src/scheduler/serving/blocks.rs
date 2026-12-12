@@ -2194,8 +2194,9 @@ impl Scheduler {
                     }
                     None => continue,
                 };
-                let expanded = self.expand_for_import_shortage(&needs, &in_flight);
-                let any_expanding = needs.keys().any(|&arena| self.arenas.is_expanding(arena));
+                if self.expand_for_import_shortage(&needs, &in_flight) {
+                    continue;
+                }
                 let cross_repr = !is_move
                     && self.requests.get(&req_id).is_some_and(|entry| {
                         entry
@@ -2204,8 +2205,7 @@ impl Scheduler {
                             .as_ref()
                             .is_some_and(|lend| lend.root != Some(self.lend_root(index)))
                     });
-                let probe_dedup =
-                    !expanded && !any_expanding && local_import && cross_repr && zero_in_flight;
+                let probe_dedup = local_import && cross_repr && zero_in_flight;
                 if !probe_dedup {
                     if !is_move {
                         if !short_handoff_groups.contains(&index) {
@@ -2429,7 +2429,8 @@ impl Scheduler {
     /// Asks the verified [`DualExpandPolicy`] to expand any dual-arena mutable partner (`rw`)
     /// whose remaining free bytes fall short of an import's `needs`, whether from `free_pool` or
     /// by shifting segments across the frontier from `ro` when `ro` holds more than its 1-segment
-    /// floor. Returns `true` if any `Output::ExpandArena` was emitted.
+    /// floor. Returns `true` while an expansion for any required arena is
+    /// outstanding, including one requested by a concurrent handoff.
     fn expand_for_import_shortage(
         &mut self,
         needs: &HashMap<u32, u64>,
@@ -2467,13 +2468,10 @@ impl Scheduler {
                 }
             }
         }
-        let mut emitted = false;
         for (rw, deficit) in deficits {
-            if self.request_arena_expansion(rw, deficit, false, 0) {
-                emitted = true;
-            }
+            self.request_arena_expansion(rw, deficit, false, 0);
         }
-        emitted
+        needs.keys().any(|&arena| self.arenas.is_expanding(arena))
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
@@ -2565,12 +2563,14 @@ impl Scheduler {
         {
             transfer.shortage_wait = true;
         }
-        // Abandon speculative streaming followers on this group FIRST so follow holders never
-        // starve real handoffs or group moves.
-        self.abandon_followers_on_group(index);
-        self.expand_for_import_shortage(&needs, &in_flight);
         if !is_move {
             self.take(Input::DeferShortage { request: req_id });
+        }
+        if self.expand_for_import_shortage(&needs, &in_flight) {
+            return;
+        }
+        self.abandon_followers_on_group(index);
+        if !is_move {
             self.yield_non_continuations_for_imports(index);
         }
         self.reclaim_unheld_for_import(index, &needs, &in_flight, true);
