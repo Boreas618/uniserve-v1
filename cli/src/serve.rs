@@ -283,7 +283,7 @@ fn print_record(record: &Record) {
     if let Some(rows) = record.calibration_rows {
         println!(
             "hlse: the sanitizer admitted the change: {}",
-            proto::replay::calibration_statement(rows)
+            proto::replay::calibration_statement(rows, rows)
         );
     }
     if let Some(reason) = &record.reason {

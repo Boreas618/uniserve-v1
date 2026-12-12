@@ -60,11 +60,18 @@ pub(crate) struct CalibrationBaseline {
     /// that did not record it.
     #[serde(default)]
     pub(crate) bisections: usize,
-    /// Real requests in the widest real batch the calibration split: the rows a
-    /// verdict states its bound was calibrated on ([`proto::replay::calibration_statement`]).
-    /// Zero in a reference published by a build that did not record it.
+    /// Real requests (distinct real rows) in the widest real batch the calibration split: the
+    /// rows a verdict states its bound was calibrated on
+    /// ([`proto::replay::calibration_statement`]). Zero in a reference published by a build that
+    /// did not record it.
     #[serde(default)]
     pub(crate) requests: usize,
+    /// Rows the widest batch placed its real requests in: `requests` itself, or the design width
+    /// when fewer real requests were each placed more than once
+    /// ([`super::replay::CalibratedPlan::build`]). Zero in a reference published by a build that
+    /// did not record it.
+    #[serde(default)]
+    pub(crate) placements: usize,
     pub(crate) non_finite_rows: usize,
 }
 
@@ -83,6 +90,9 @@ pub(crate) struct GateMetrics {
     /// ([`CalibrationBaseline::requests`]); zero when no calibration ran, as for a candidate that
     /// matched its reference exactly.
     pub(crate) calibration_requests: usize,
+    /// Rows the bounds' calibration placed those requests in
+    /// ([`CalibrationBaseline::placements`]); zero when no calibration ran.
+    pub(crate) calibration_placements: usize,
     /// Effective upper bound applied to `d_max`: `min(alpha * max(eps_nat_max, 1e-4), 0.25)`.
     pub(crate) max_bound: f64,
     /// Effective upper bound applied to `d_mean`: `min(alpha * max(eps_nat_mean, 1e-4), 0.25)`.
@@ -117,8 +127,12 @@ impl GateMetrics {
     /// How the verdict states the rows its bounds were calibrated on
     /// ([`proto::replay::calibration_statement`]), or `None` when no calibration ran.
     pub(crate) fn calibration(&self) -> Option<String> {
-        (self.calibration_requests > 0)
-            .then(|| proto::replay::calibration_statement(self.calibration_requests as u64))
+        (self.calibration_requests > 0).then(|| {
+            proto::replay::calibration_statement(
+                self.calibration_requests as u64,
+                self.calibration_placements as u64,
+            )
+        })
     }
 }
 
@@ -675,6 +689,7 @@ impl GateTally {
         batches: usize,
         bisections: usize,
         requests: usize,
+        placements: usize,
     ) -> CalibrationBaseline {
         let rows = self.js.len();
         let incomplete =
@@ -695,6 +710,7 @@ impl GateTally {
             batches,
             bisections,
             requests,
+            placements,
             non_finite_rows: self.non_finite_rows,
         }
     }
@@ -731,6 +747,7 @@ impl GateTally {
             eps_nat_max: calibration.eps_nat_max,
             eps_nat_mean: calibration.eps_nat_mean,
             calibration_requests: calibration.requests,
+            calibration_placements: calibration.placements,
             max_bound,
             mean_bound,
             l_inf: self.l_inf,
