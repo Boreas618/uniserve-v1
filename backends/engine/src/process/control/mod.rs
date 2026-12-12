@@ -2390,8 +2390,16 @@ mod tests {
             }
         };
 
-        // 1. First stage transition emits `Starting { stage: "meeting_peers" }`.
-        let first = recv_starting(&mut daemon);
+        // 1. First stage transition emits `Starting { stage: "meeting_peers" }`. A periodic
+        //    heartbeat may reach the daemon before it: the heartbeat's period counts from the
+        //    epoch loop's construction, not from the start thread's first report, so a slow start
+        //    thread lets one fire while startup is still in the stage it began in, `"starting"`.
+        let first = loop {
+            let state = recv_starting(&mut daemon);
+            if state.stage != "starting" {
+                break state;
+            }
+        };
         assert_eq!(first.stage, "meeting_peers");
 
         // 2. Advance to `"loading_ranks"` and confirm both the transition frame and a subsequent
