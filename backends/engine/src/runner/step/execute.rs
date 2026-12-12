@@ -794,6 +794,14 @@ impl Runner for ModelRunner {
         graphs.host_staging(0) + slots + graphs.outputs_bytes()
     }
 
+    /// The encodes of the batch's image blocks ([`stage::ContentState::staging`]).
+    fn batch_staging(&self, batch: &ScheduleOutput) -> Result<u64> {
+        match &self.active.content {
+            Some(content) => content.staging(&self.active.model, &self.active.graphs, batch),
+            None => Ok(0),
+        }
+    }
+
     fn serves(&self, shape: &BatchShape) -> bool {
         lock(&self.active.policy).serves(shape)
     }
