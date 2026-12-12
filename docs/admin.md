@@ -6,7 +6,7 @@ A deployment changes one way: `hlse serve <address>` run again while the package
 
 | Endpoint | What it does | Response |
 | --- | --- | --- |
-| `GET /admin/query?q=SQL` | Runs one read-only statement (`SELECT`, `SHOW TABLES`, `SHOW COLUMNS FROM <table>`) over the tables `stats` and `events` ([Observation](#observation)) | `200` with a JSON array of row objects; `400` (`sql_error`, `invalid_query`) for a statement that does not parse, names another table or is not read-only; `500` (`snapshot_error`) when the store could not be read |
+| `GET /admin/query?q=SQL` | Runs one read-only statement (`SELECT`, `SHOW TABLES`, `SHOW COLUMNS FROM <table>`) over the tables `stats` and `events` ([Observation](#observation)) | `200` with a JSON array of row objects; `400` (`sql_error`, `invalid_query`) for a statement that does not parse, names another table or is not read-only; `500` (`snapshot_error`) when the store could not be read; `507` (`result_too_large`) for a result that does not fit in the memory of the query handler's instance, which a narrower `WHERE`, a `LIMIT` or fewer columns avoids (an `ORDER BY ... LIMIT n` holds only `n` rows however many it ranks) |
 | `POST /admin/query` | The same, for a long statement: `q` in the URL, a form-encoded body field `q`, a JSON body `{"q": "..."}`, or the statement as the raw body | As `GET`; another method is answered `405` |
 | `GET` or `POST /admin/query` with `Accept: text/event-stream` | Follows `events` with a statement that reads `events` alone | A server-sent event stream ([Observation](#observation)) |
 

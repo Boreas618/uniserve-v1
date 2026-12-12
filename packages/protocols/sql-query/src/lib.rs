@@ -109,6 +109,44 @@ fn rows_response(rows: Rows) -> http::Response {
         .body(rows.into_json_array())
 }
 
+/// The response refusing a statement for `error`: `400` for a statement that is wrong, `500` for
+/// rows the store could not read, `507` for a result beyond the instance's memory.
+fn query_error_response(error: QueryError) -> http::Response {
+    match error {
+        QueryError::Query(error) => error_response(400, "sql_error", error),
+        QueryError::Storage(failure) => error_response(500, "snapshot_error", failure),
+        QueryError::Capacity(error) => error_response(507, "result_too_large", error),
+    }
+}
+
+/// The HTTP/1.1 bytes of the `200` response whose body is `rows` as a JSON array of objects,
+/// assembled in the array's own buffer: the head moves in front of the body instead of the body
+/// being copied after the head, so the instance holds the result's bytes once while it replies,
+/// not twice. A buffer that cannot take the head refuses the result as one beyond the instance's
+/// memory ([`QueryError::Capacity`]).
+fn rows_reply(rows: Rows) -> Vec<u8> {
+    let count = rows.len();
+    let mut bytes = rows.into_json_array();
+    let body = bytes.len();
+    let head = http::Response::new(200)
+        .header("content-type", "application/json")
+        .header("content-length", body.to_string())
+        .to_http1_bytes();
+
+    if bytes.try_reserve_exact(head.len()).is_err() {
+        drop(bytes);
+        let refusal = QueryError::Capacity(format!(
+            "the response of {count} rows ({body} bytes of JSON) does not fit in the memory of \
+             the query handler's instance; select fewer rows with WHERE or LIMIT, or fewer columns"
+        ));
+        return query_error_response(refusal).to_http1_bytes();
+    }
+    bytes.resize(body + head.len(), 0);
+    bytes.copy_within(..body, head.len());
+    bytes[..head.len()].copy_from_slice(&head);
+    bytes
+}
+
 /// Whether `req` asks for its rows as server-sent events (HTML Living Standard, "Server-sent
 /// events"), the media type `text/event-stream`.
 fn wants_event_stream(req: &http::Request) -> bool {
@@ -211,9 +249,12 @@ impl SqlQuery {
             Ok(sql) => sql,
             Err(resp) => return resp,
         };
-        let rows = match execute(&sql, tables) {
+        let rows = match parser::parse(&sql)
+            .map_err(QueryError::Query)
+            .and_then(|stmt| execute_statement(&stmt, tables))
+        {
             Ok(rows) => rows,
-            Err(error) => return error_response(400, "sql_error", error),
+            Err(error) => return query_error_response(error),
         };
         rows_response(rows)
     }
@@ -416,23 +457,17 @@ impl Handler for SqlQuery {
             return Ok(Some((consumed, request)));
         }
 
-        let response = match extract_sql(&req) {
-            Err(resp) => resp,
+        let reply = match extract_sql(&req) {
+            Err(resp) => resp.to_http1_bytes(),
             Ok(sql) => match parser::parse(&sql) {
-                Err(error) => error_response(400, "sql_error", error),
-                Ok(stmt) => {
-                    let observation = Observation::default();
-                    match execute_statement(&stmt, &observation) {
-                        Ok(rows) => rows_response(rows),
-                        Err(QueryError::Storage(failure)) => {
-                            error_response(500, "snapshot_error", failure)
-                        }
-                        Err(QueryError::Query(error)) => error_response(400, "sql_error", error),
-                    }
-                }
+                Err(error) => error_response(400, "sql_error", error).to_http1_bytes(),
+                Ok(stmt) => match execute_statement(&stmt, &Observation::default()) {
+                    Ok(rows) => rows_reply(rows),
+                    Err(error) => query_error_response(error).to_http1_bytes(),
+                },
             },
         };
-        Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
+        Ok(Some((consumed, Request::reply(reply))))
     }
 
     /// A reply's bytes, or a subscription's response to the batch of events the base hands the
@@ -1142,6 +1177,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none, vec![json!({"n": 0, "total": null})]);
+    }
+
+    /// An ordered statement's `LIMIT k` answers the first `k` rows of its whole order, ties in
+    /// the order the rows were read, whatever `k` is: none, one, fewer than the rows, more.
+    #[test]
+    fn a_limit_answers_the_first_rows_of_the_whole_order() {
+        // Many ties: 5_000 events over 7 replicas and 3 kinds of stage.
+        let events: Vec<EventRow> = (0..5_000u64)
+            .map(|id| EventRow {
+                id,
+                time: i64::try_from((id * 7_919) % 1_000).unwrap(),
+                kind: "span".to_owned(),
+                labels: BTreeMap::from([("replica".to_owned(), (id % 7).to_string())]),
+                fields: BTreeMap::from([(
+                    "stage".to_owned(),
+                    ["a", "b", "c"][(id % 3) as usize].to_owned(),
+                )]),
+                revision: 1,
+            })
+            .collect();
+        let snapshot = batch(events);
+
+        for order in [
+            "time DESC",
+            "labels['replica'], time",
+            "fields['stage'] DESC",
+            "2 DESC, 1",
+        ] {
+            let whole = execute(
+                &format!("SELECT id, time FROM events WHERE kind = 'span' ORDER BY {order}"),
+                &snapshot,
+            )
+            .unwrap();
+            assert_eq!(whole.len(), 5_000);
+            for limit in [0, 1, 3, 999, 5_000, 6_000] {
+                let limited = execute(
+                    &format!(
+                        "SELECT id, time FROM events WHERE kind = 'span' ORDER BY {order} \
+                         LIMIT {limit}"
+                    ),
+                    &snapshot,
+                )
+                .unwrap();
+                assert_eq!(
+                    limited,
+                    whole[..limit.min(whole.len())],
+                    "{order} LIMIT {limit}"
+                );
+            }
+        }
     }
 
     #[test]

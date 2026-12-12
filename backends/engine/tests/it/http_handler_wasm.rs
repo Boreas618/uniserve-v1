@@ -188,63 +188,68 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
     }
 }
 
-/// The spans a decode point at 64 concurrent requests leaves in the observation store over the
-/// minute a profile reads (`/admin/query` over `events`, the rows of `kind = 'span'` whose `end`
-/// lies in the point's window), answered whole by the `sql-query` handler inside its instance's
-/// memory (`registry::Budget::MODEL`): about a million rows, some 170 MB of JSON. Half are a
-/// daemon's spans of a request, half a worker rank's spans of a batch, as the server records them.
-#[test]
-fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
-    /// The spans in the statement's window, and the spans before it, which it filters out.
-    const IN_WINDOW: u64 = 1_000_000;
-    const BEFORE: u64 = 50_000;
-    /// The window's first nanosecond (CLOCK_REALTIME), and each span's length.
-    const FROM: u64 = 1_796_418_934_000_000_000;
-    const SPAN_NS: u64 = 2_500_000;
+/// The window's first nanosecond (CLOCK_REALTIME) of the spans [`spans_host`] lends, and each
+/// span's length.
+const FROM: u64 = 1_796_418_934_000_000_000;
+const SPAN_NS: u64 = 2_500_000;
 
-    /// The `events` row of span `index`, ending `SPAN_NS` after it starts, in the batch schema
-    /// the daemon's cursor reads (`proto::FETCH_MAX_BYTES`).
-    fn span(index: u64) -> String {
-        let start = FROM - BEFORE * 1_000 + index * 1_000;
-        let end = start + SPAN_NS;
-        if index.is_multiple_of(2) {
-            format!(
-                r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"daemon"}},"fields":{{"end":"{end}","request":"{}","stage":"send","start":"{start}"}},"revision":1}}"#,
-                21_081_964_413_000 + index % 64
-            )
-        } else {
-            format!(
-                r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"worker","rank":"{}","scheduler":"0"}},"fields":{{"batch":"{}","end":"{end}","stage":"prepare","start":"{start}"}},"revision":1}}"#,
-                index % 4,
-                index / 8
-            )
-        }
+/// The `events` row of span `index` of the spans [`spans_host`] lends, `before` of which precede
+/// the window [`FROM`] starts, one every microsecond, each ending `SPAN_NS` after it starts, in the
+/// batch schema the daemon's cursor reads (`proto::FETCH_MAX_BYTES`). Even spans are a daemon's
+/// spans of a request, odd ones a worker rank's spans of a batch, as the server records them.
+fn span(index: u64, before: u64) -> String {
+    let start = FROM - before * 1_000 + index * 1_000;
+    let end = start + SPAN_NS;
+    if index.is_multiple_of(2) {
+        format!(
+            r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"daemon"}},"fields":{{"end":"{end}","request":"{}","stage":"send","start":"{start}"}},"revision":1}}"#,
+            21_081_964_413_000 + index % 64
+        )
+    } else {
+        format!(
+            r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"worker","rank":"{}","scheduler":"0"}},"fields":{{"batch":"{}","end":"{end}","stage":"prepare","start":"{start}"}},"revision":1}}"#,
+            index % 4,
+            index / 8
+        )
     }
+}
 
-    // The daemon's side of each cursor: the next rows from where the cursor stopped, a message of
-    // rows at most, then none.
-    let positions = std::sync::Mutex::new(std::collections::HashMap::<u32, u64>::new());
+/// A handler host over `hlse-builtins` whose observation store holds spans in its `events` table
+/// ([`span`]), and where each of the cursors the statement being answered declared stands.
+struct Spans {
+    host: HandlerHost,
+    /// The next span of each cursor, by the number the handler gave it.
+    positions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, u64>>>,
+}
+
+/// A host whose store holds `total` spans, `before` of them ahead of the window [`FROM`] starts.
+/// Each cursor the `sql-query` handler declares reads them from the first, a message of rows at a
+/// time, as the daemon's cursors do.
+fn spans_host(total: u64, before: u64) -> Spans {
+    let positions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, u64>>> =
+        std::sync::Arc::default();
+    let cursors = std::sync::Arc::clone(&positions);
     let fetch = move |table: &str, cursor: u32, _kinds: &[String]| {
         assert_eq!(table, "events");
-        let mut positions = positions.lock().unwrap();
-        let next = positions.entry(cursor).or_insert(0);
+        let mut cursors = cursors.lock().unwrap();
+        let next = cursors.entry(cursor).or_insert(0);
         let mut batch = String::from("[");
         let mut rows = 0;
-        while *next < BEFORE + IN_WINDOW
+        while *next < total
             && rows < proto::FETCH_MAX_ROWS
             && batch.len() + 512 < proto::FETCH_MAX_BYTES
         {
             if rows > 0 {
                 batch.push(',');
             }
-            batch.push_str(&span(*next));
+            batch.push_str(&span(*next, before));
             *next += 1;
             rows += 1;
         }
         batch.push(']');
         Ok(batch.into_bytes())
     };
-    let mut host = HandlerHost::new(
+    let host = HandlerHost::new(
         registry::tree_builtins().expect("the built-in packages build"),
         None,
         "/",
@@ -254,6 +259,55 @@ fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
         },
     )
     .expect("instantiate HandlerHost over hlse-builtins");
+    Spans { host, positions }
+}
+
+/// The status and the body of the response of the host of `spans` to the `/admin/query`
+/// statement `sql`, sent over the admin listener. The statement's cursors are its own: the
+/// daemon's cursors end with the exchange that declared them.
+fn query(spans: &mut Spans, sql: &str) -> (u16, Vec<u8>) {
+    spans.positions.lock().unwrap().clear();
+    let host = &mut spans.host;
+    let request = format!(
+        "POST /admin/query HTTP/1.1\r\nHost: admin\r\nContent-Length: {}\r\n\r\n{sql}",
+        sql.len()
+    );
+    let bytes = match host
+        .accept(request.as_bytes())
+        .expect("accept /admin/query")
+    {
+        AcceptedFrame::Reply { bytes, .. } => bytes,
+        other => panic!("expected /admin/query reply, got {other:?}"),
+    };
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a response head");
+    let head = std::str::from_utf8(&bytes[..split]).unwrap();
+    let status = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("a status line: {head}"));
+    (status, bytes[split + 4..].to_vec())
+}
+
+/// The rows of a `200` response's body, a JSON array of objects.
+fn rows(status: u16, body: &[u8]) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(body));
+    serde_json::from_slice(body).expect("a JSON array of rows")
+}
+
+/// The spans a decode point at 64 concurrent requests leaves in the observation store over the
+/// minute a profile reads (`/admin/query` over `events`, the rows of `kind = 'span'` whose `end`
+/// lies in the point's window), answered whole by the `sql-query` handler inside its instance's
+/// memory (`registry::Budget::MODEL`): about a million rows, some 170 MB of JSON.
+#[test]
+fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
+    /// The spans in the statement's window, and the spans before it, which it filters out.
+    const IN_WINDOW: u64 = 1_000_000;
+    const BEFORE: u64 = 50_000;
+    let mut host = spans_host(BEFORE + IN_WINDOW, BEFORE);
 
     // The statement a profile of the point sends (`tools/profile`'s span query).
     // The window ends at the last span's end.
@@ -266,26 +320,8 @@ fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
          AND CAST(fields['end'] AS BIGINT) >= {} AND CAST(fields['end'] AS BIGINT) <= {to}",
         FROM + SPAN_NS
     );
-    let request = format!(
-        "POST /admin/query HTTP/1.1\r\nHost: admin\r\nContent-Length: {}\r\n\r\n{sql}",
-        sql.len()
-    );
-    let bytes = match host
-        .accept(request.as_bytes())
-        .expect("accept /admin/query")
-    {
-        AcceptedFrame::Reply { bytes, .. } => bytes,
-        other => panic!("expected /admin/query reply, got {other:?}"),
-    };
-
-    let split = bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("a response head");
-    let head = std::str::from_utf8(&bytes[..split]).unwrap();
-    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    let rows: Vec<serde_json::Map<String, serde_json::Value>> =
-        serde_json::from_slice(&bytes[split + 4..]).expect("a JSON array of rows");
+    let (status, body) = query(&mut host, &sql);
+    let rows = rows(status, &body);
     assert_eq!(rows.len() as u64, IN_WINDOW);
 
     // The first row is the window's first span, a daemon's; the last its last, a worker's.
@@ -298,4 +334,79 @@ fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
     assert_eq!(last["process"], "worker");
     assert_eq!(last["rank"], ((BEFORE + IN_WINDOW - 1) % 4).to_string());
     assert_eq!(last["end"], to.to_string());
+}
+
+/// The latest spans of a store holding more spans than the handler's instance could hold rendered
+/// at once (`SELECT * ... ORDER BY time DESC LIMIT 3`, the first statement an operator sends after
+/// a load) are answered in the memory of the rows the statement keeps, and the same host answers
+/// the statements after it.
+#[test]
+fn the_latest_spans_are_answered_without_holding_every_span() {
+    /// More spans than fit the instance's memory (`registry::Budget::MODEL`) as `SELECT *` rows:
+    /// some 280 bytes of JSON each.
+    const TOTAL: u64 = 4_000_000;
+    let mut host = spans_host(TOTAL, 0);
+
+    let (status, body) = query(
+        &mut host,
+        "SELECT * FROM events WHERE kind = 'span' ORDER BY time DESC LIMIT 3",
+    );
+    let latest = rows(status, &body);
+    let ids: Vec<u64> = latest
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![TOTAL - 1, TOTAL - 2, TOTAL - 3]);
+    assert_eq!(latest[0]["fields"]["stage"], "prepare");
+
+    // Ties keep the order the rows were read in, as a stable sort does: every daemon span of
+    // the request `21081964413000` ranks by its `request` alone.
+    let (status, body) = query(
+        &mut host,
+        "SELECT id FROM events WHERE kind = 'span' AND fields['request'] IS NOT NULL \
+         ORDER BY fields['request'] LIMIT 2",
+    );
+    let ids: Vec<u64> = rows(status, &body)
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![0, 64]);
+
+    let (status, body) = query(
+        &mut host,
+        "SELECT kind, count(*) AS n FROM events GROUP BY 1",
+    );
+    assert_eq!(
+        rows(status, &body),
+        vec![
+            serde_json::json!({"kind": "span", "n": TOTAL})
+                .as_object()
+                .unwrap()
+                .clone()
+        ]
+    );
+}
+
+/// A statement whose result does not fit the memory of the handler's instance is answered with an
+/// error that says so, never by ending the instance, and the same host answers the statements
+/// after it, as it does after a statement that fails.
+#[test]
+fn a_result_beyond_the_instance_s_memory_is_refused_and_the_host_serves_on() {
+    const TOTAL: u64 = 4_000_000;
+    let mut host = spans_host(TOTAL, 0);
+
+    let (status, body) = query(&mut host, "SELECT * FROM events WHERE kind = 'span'");
+    assert_eq!(status, 507, "{}", String::from_utf8_lossy(&body));
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("an error document");
+    assert_eq!(error["error"]["code"], "result_too_large");
+
+    let (status, body) = query(&mut host, "SELECT no_such_function(kind) AS k FROM events");
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+
+    let (status, body) = query(
+        &mut host,
+        "SELECT id FROM events WHERE kind = 'span' ORDER BY id DESC LIMIT 1",
+    );
+    let latest = rows(status, &body);
+    assert_eq!(latest[0]["id"], TOTAL - 1);
 }
