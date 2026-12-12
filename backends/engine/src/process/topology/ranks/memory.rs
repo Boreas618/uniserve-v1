@@ -655,8 +655,9 @@ pub(crate) fn first_units(
 ///
 /// The Storage Server's, NVML's or the driver's refusal, or a quota that states no limit.
 /// Applies the rank's own `share` ceiling to `planner`'s immediate (`now`) and post-drain
-/// (`alone`) budgets. `private` is the epoch's own private storage on the device, which stays the
-/// epoch's whether or not older epochs of the process drain, so it counts against both.
+/// (`alone`) budgets. `private` is the private storage booked under the epoch on the device,
+/// which stays the epoch's whether or not older epochs of the process drain, so it counts against
+/// both.
 fn rank_unreserved_budget(
     planner: CapacityPlanner,
     total: u64,
@@ -677,9 +678,10 @@ pub(crate) fn unreserved(
     device: DeviceId,
     share: f64,
 ) -> Result<(u64, u64)> {
-    // Exact driver/context/module bytes plus the epoch's own booked private VMM bytes
-    // (`Item::Private`, read in the epoch's serving private scope), along with any co-resident
-    // retiring predecessor driver footprint in this same OS process.
+    // Exact driver/context/module bytes plus the private VMM bytes booked under this epoch
+    // (`Item::Private`, read in its serving private scope, which also books the storage of the
+    // process's threads that run in no scope while the epoch is the newest), along with any
+    // co-resident retiring predecessor driver footprint in this same OS process.
     let nvml = platform::Nvml::init().context("opening NVML")?;
     let process = CapacityPlanner::process_bytes(&nvml, device)?;
     let private = platform::private::reserved_bytes(device);
