@@ -385,6 +385,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        raising: Mutex::new(()),
         predecessor: Mutex::new(PredecessorTracking::default()),
     };
 
@@ -533,6 +534,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        raising: Mutex::new(()),
         predecessor: Mutex::new(PredecessorTracking::default()),
     });
     let pguard =
@@ -709,6 +711,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
         ledger: Mutex::new(DeltaLedger::default()),
+        raising: Mutex::new(()),
         predecessor: Mutex::new(PredecessorTracking::default()),
     });
 
@@ -928,6 +931,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
             window_holder: Mutex::new(None),
             platform_guard: Mutex::new(None),
             ledger: Mutex::new(DeltaLedger::default()),
+            raising: Mutex::new(()),
             predecessor: Mutex::new(PredecessorTracking::default()),
         });
 
