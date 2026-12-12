@@ -111,7 +111,7 @@ pub(in crate::process) fn layout(epoch: u64) -> Open {
 
 /// The head of an engine of `epoch` (its launch generation too) at `server`, under the
 /// deployment's claim of the epoch, which the test makes as the engine's daemon would.
-fn head(server: &StorageServer, epoch: u64) -> StorageClient {
+pub(super) fn head(server: &StorageServer, epoch: u64) -> StorageClient {
     StorageClient::connect_head(
         &server.socket,
         DEPLOYMENT,
@@ -400,7 +400,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
     drop(watch);
 }
 
-fn two_region_dual_open(epoch: u64) -> Open {
+pub(super) fn two_region_dual_open(epoch: u64) -> Open {
     let make_segs = || {
         (0..KV_UNITS / SEGMENT_UNITS)
             .map(|ordinal| {
@@ -671,7 +671,9 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         &binding,
         &switch_host,
         gpu,
-        u64::from(SEGMENT_UNITS) * UNIT_BYTES,
+        // The first retained region can return at most KV_UNITS minus its
+        // floor. This demand requires a second region under the same deadline.
+        u64::from(KV_UNITS) * UNIT_BYTES,
         Some(Duration::from_millis(300)),
     )
     .unwrap();
@@ -692,144 +694,6 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     assert!(
         elapsed2 >= Duration::from_millis(250) && elapsed2 < Duration::from_millis(520),
         "Pass 2 must respect ONE shared 300 ms wait budget across both retained regions (took {elapsed2:?})"
-    );
-}
-
-/// When retained read-only prefix cache (`kv ro`) has running requests pinning lower segments
-/// (`past_running > 0`) AND an unpinned cached tail strictly above `running_reach`, Pass 1 must
-/// harvest `kv ro`'s unpinned tail FIRST instead of squeezing writable workspace (`kv rw`) or
-/// stalling on Pass 2.
-#[test]
-fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw() {
-    use std::time::{Duration, Instant};
-
-    let server = StorageServer::start();
-    let client = head(&server, 1);
-    let layout = two_region_dual_open(1);
-    let mut pairs = client.open(layout).unwrap();
-    let mut pair = pairs.remove(0);
-    let (_, opened) = client.session().unwrap();
-    let rw_num = opened.regions[0].0;
-    let ro_num = opened.regions[1].0;
-    let head = client;
-    let config = testkit::serving::launch().engine_config;
-    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
-    let gpu = [0x66_u8; 16];
-
-    // `kv ro` has 4 segments (64 units, reserved=1 -> 63 addressable units): running requests pin
-    // units <= 31 (`running_reach = 31`), while segments 2..4 (units 32..64, 32 units = 2 segments)
-    // hold only unpinned cached blocks (`reach = 63`). `kv rw` has an empty tail (`reach = 15`).
-    // Requesting 2 segments must harvest `kv ro` segments 2..4 and leave `kv rw` untouched.
-    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
-    let rw_bounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let rw_bounds_bg = Arc::clone(&rw_bounds);
-    let handler = std::thread::spawn(move || {
-        let mut next_id = 1_u64;
-        let mut record = Vec::new();
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                Message::InspectTail(region, kept, reply) => {
-                    let state = if region == ro_num {
-                        crate::scheduler::TailState {
-                            reach: KV_UNITS - 1,
-                            running_reach: 2 * SEGMENT_UNITS - 1,
-                            past_unowned: usize::from(kept < KV_UNITS - 1),
-                            past_running: usize::from(kept < 2 * SEGMENT_UNITS - 1),
-                            tail_by_class: Vec::new(),
-                            hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
-                            pending_demand: 0,
-                        }
-                    } else {
-                        crate::scheduler::TailState {
-                            reach: SEGMENT_UNITS - 1,
-                            running_reach: 0,
-                            past_unowned: 0,
-                            past_running: 0,
-                            tail_by_class: Vec::new(),
-                            hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
-                            pending_demand: 0,
-                        }
-                    };
-                    let _ = reply.send(state);
-                }
-                Message::DemoteUnheld(_, _, reply) => {
-                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
-                }
-                Message::Bound(region, kept, _, _, reply) => {
-                    if region == rw_num {
-                        rw_bounds_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    record.clear();
-                    runtime::Request::SetTarget {
-                        arena: u32::from(region),
-                        bytes: u64::from(kept) * UNIT_BYTES,
-                    }
-                    .encode(runtime::RequestId(next_id), &mut record);
-                    next_id += 1;
-                    assert!(pair.submit(&record).unwrap());
-                    let reached = loop {
-                        let seen = pair.signals();
-                        record.clear();
-                        if pair.next_completion(&mut record).unwrap() {
-                            let (_, completion) = runtime::Completion::decode(&record).unwrap();
-                            if let runtime::Completion::Resized { bytes } = completion {
-                                break u32::try_from(bytes / UNIT_BYTES).unwrap();
-                            }
-                        } else {
-                            assert!(
-                                pair.wait(
-                                    storage::Interest::RECORDS,
-                                    seen,
-                                    Some(Duration::from_secs(5)),
-                                )
-                                .unwrap()
-                            );
-                        }
-                    };
-                    let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
-                }
-                _ => {}
-            }
-        }
-        pair
-    });
-
-    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_deadline(
-        std::slice::from_ref(&tx),
-        &head,
-        &binding,
-        &switch_host,
-        gpu,
-        u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(30)),
-    )
-    .unwrap();
-    let elapsed = started.elapsed();
-    drop(tx);
-    let _pair = handler.join().unwrap();
-
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "Pass 1 must harvest kv_ro unpinned tail immediately (took {elapsed:?})"
-    );
-    assert_eq!(
-        rw_bounds.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "kv_rw must not be bounded or squeezed when kv_ro's unpinned tail meets demand"
-    );
-    assert_eq!(
-        head.session().unwrap().1.segments[1].len(),
-        2,
-        "kv_ro must release its 2 unpinned tail segments above running_reach"
-    );
-    assert_eq!(
-        head.session().unwrap().1.segments[0].len(),
-        4,
-        "kv_rw must remain at all 4 segments"
     );
 }
 

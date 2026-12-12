@@ -97,8 +97,8 @@ use requests::RequestRegistry;
 use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
-    BatchFailure, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor, ExpandFlightId,
-    FailureSource, GraphLimits, ModelCheckpoint, Output, TailState, ceilings,
+    BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
+    ExpandFlightId, FailureSource, GraphLimits, ModelCheckpoint, Output, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -228,7 +228,7 @@ pub enum Message {
     /// version (`u64`) so stale out-of-order RPC receipts cannot overwrite newer counts.
     RegionSessions(u8, u32, u64),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past.
-    Bound(u8, u32, Option<Instant>, bool, Sender<Bounded>),
+    Bound(u8, u32, Option<Instant>, BoundMode, Sender<Bounded>),
     /// Store to the host tier the cached blocks the shrink to `units` evicts that have no host
     /// copy; reply with the blocks demoted once every store issued ended.
     Demote(u8, u32, Sender<u32>),
@@ -240,10 +240,19 @@ pub enum Message {
     /// Inspects occupancy past `units` on device region `region` (by number) using the
     /// scheduler's own allocator and published block catalogue.
     InspectTail(u8, u32, Sender<TailState>),
-    /// Reclaims superseded checkpoints and sub-block tails, and stores unheld published cached
-    /// blocks (`holder_count == 0`) covering unowned occupancy past `units` on device region
-    /// `region` to the host tier (or all unheld blocks on `region` when `units == 0`).
-    DemoteUnheld(u8, u32, Sender<DemotedUnheld>),
+    /// Identifies physical pages that extend beyond a proposed segment boundary.
+    TailPages(u8, u32, Sender<storage::protocol::TailPages>),
+    /// Counts the complete, recoverable blocks that require host storage.
+    TailDemand(
+        std::sync::Arc<[storage::protocol::CachedBlock]>,
+        Sender<Vec<u32>>,
+    ),
+    /// Rechecks the selected blocks before releasing or copying them.
+    DemoteUnheld(
+        u8,
+        std::sync::Arc<[storage::protocol::CachedBlock]>,
+        Sender<DemotedUnheld>,
+    ),
     /// Enables switch-time temporary host offload/load for the given context classes.
     AttachHost(Vec<u8>, Option<u64>, Sender<()>),
     /// Disables switch-time temporary host offload/load for the given context classes once a
@@ -333,6 +342,8 @@ impl Message {
             Self::PrecopyDemand(..) => "PrecopyDemand",
             Self::Precopy(..) => "Precopy",
             Self::InspectTail(..) => "InspectTail",
+            Self::TailPages(..) => "TailPages",
+            Self::TailDemand(..) => "TailDemand",
             Self::DemoteUnheld(..) => "DemoteUnheld",
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
@@ -1083,8 +1094,8 @@ impl Scheduler {
                 self.end_bounds(Some(u32::from(region)));
                 self.resize(region, units, reply);
             }
-            Message::Bound(region, units, deadline, yields, reply) => {
-                self.bound(region, units, deadline, yields, reply);
+            Message::Bound(region, units, deadline, mode, reply) => {
+                self.bound(region, units, deadline, mode, reply);
             }
             Message::Growing(region, units) => {
                 let arena = u32::from(region);
@@ -1146,8 +1157,29 @@ impl Scheduler {
             Message::InspectTail(region, units, reply) => {
                 self.inspect_tail(region, units, reply);
             }
-            Message::DemoteUnheld(region, units, reply) => {
-                self.demote_unheld(region, units, reply);
+            Message::TailPages(region, units, reply) => {
+                let arena = u32::from(region);
+                let end = u64::from(units).saturating_mul(self.part(arena));
+                let _ = reply.send(storage::protocol::TailPages {
+                    arena,
+                    groups: self.groups.iter().map(WorkerGroup::id).collect(),
+                    offsets: self.allocator.tail_offsets(arena, end),
+                });
+            }
+            Message::TailDemand(blocks, reply) => {
+                let (_, live) = self.region_unheld_tail_candidates(&blocks);
+                let mut counts = Vec::new();
+                for candidate in live {
+                    let class = usize::from(candidate.class);
+                    if class >= counts.len() {
+                        counts.resize(class + 1, 0u32);
+                    }
+                    counts[class] = counts[class].saturating_add(1);
+                }
+                let _ = reply.send(counts);
+            }
+            Message::DemoteUnheld(region, blocks, reply) => {
+                self.demote_unheld(region, &blocks, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
                 self.tier.attach_switch_host(classes, bps);

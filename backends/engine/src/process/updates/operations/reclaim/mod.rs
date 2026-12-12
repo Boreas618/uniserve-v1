@@ -13,11 +13,10 @@
 //!    (`past_running == 0`). Unheld cached tail blocks are demoted into the permanent host tier
 //!    when `host_tier = true`, or into an on-demand switch-time host region (`Request::AttachHost`
 //!    + `Message::AttachHost`) when `host_tier = false`.
-//! 2. **Concurrent non-preempting wait**: if pinned regions (`past_running > 0`) remain and
-//!    released bytes are still below `bytes`, submits `Message::Bound(..., yields = false)` across
-//!    all eligible pinned candidates concurrently and awaits their replies alongside an
-//!    event-driven cancellation channel (`crossbeam_channel::Select`), releasing whichever region
-//!    clears first and cancelling the rest once `bytes` is met or `Event::LiftReclaim` arrives.
+//! 2. **Pinned tails**: when unheld regions cannot cover the remaining deficit, save the
+//!    required holders' published blocks on the host before letting their requests yield.
+//!    Stop selecting regions once their tails cover the deficit. A storage lift cancels the
+//!    bounds, and a host that cannot preserve the blocks refuses the switch.
 //!
 //!    A pass ends in one of three ways, which its report keeps apart ([`Reclaimed`]): it freed
 //!    bytes, or what remains is held now by running requests or by handles the peer subregion
@@ -54,7 +53,7 @@ use self::peer_return::{
 use self::state::{GroupClaim, wait_workers_idle};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
-use crate::scheduler::{Bounded, Message};
+use crate::scheduler::{BoundMode, Bounded, Message};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
@@ -172,6 +171,8 @@ pub(super) struct ReleaseTally {
     /// Whether a region's tail was left in place because its peer subregion maps handles of it
     /// now: such a tail is in use, so the pass does not end exhausted because of it.
     pub(super) borrowed: bool,
+    /// Minimum additional host bytes for a single releasable segment.
+    pub(super) host_shortfall: Option<u64>,
 }
 
 /// Parameters shared by every region-tail withdrawal/release inside one reclaim run.
@@ -251,7 +252,13 @@ fn ask_bound_event_driven(
     };
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     if inbox
-        .send(Message::Bound(region, kept, deadline, false, reply_tx))
+        .send(Message::Bound(
+            region,
+            kept,
+            deadline,
+            BoundMode::Reclaim { yields: false },
+            reply_tx,
+        ))
         .is_err()
     {
         lock(switch_host).unregister_cancel_waiter(waiter_id);
@@ -552,17 +559,42 @@ fn reclaim_gpu_inner(
         wait,
         matching_regions,
     );
-    let reported_peers = if let Some(gid) = active_group {
-        lock(switch_host).finish_group(gid)
-    } else if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
-        Vec::new()
-    } else {
-        vec![gpu]
+    finish_pass(
+        head,
+        binding,
+        switch_host,
+        (gpu, bytes, start_lift_epoch, active_group),
+        outcome,
+    )
+}
+
+/// Releases region ownership before reporting to storage. The server can issue another
+/// demand synchronously with a report, so its next worker must be free to claim the region.
+fn finish_pass(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<ReclaimState>,
+    (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
+    outcome: Result<Option<ReclaimOutcome>>,
+) -> Result<()> {
+    let (reported_peers, interrupted) = {
+        let mut state = lock(switch_host);
+        if let Some(gid) = active_group {
+            let interrupted = state.is_group_cancelled(gid);
+            (state.finish_group(gid), interrupted)
+        } else if state.is_reclaim_cancelled(gpu, start_lift_epoch) {
+            (Vec::new(), true)
+        } else {
+            (vec![gpu], false)
+        }
     };
 
     let (reclaimed, credited_peers) = match outcome {
-        Ok(Some(ended)) => ended,
-        Ok(None) => return Ok(()),
+        Ok(Some(ended)) if !interrupted => ended,
+        // A resize can end a bound without a storage lift. A new demand
+        // can also join after the old worker woke. Release the server's
+        // in-flight notification for each live demand in either case.
+        Ok(_) => (Reclaimed::Freed { bytes: 0 }, BTreeSet::new()),
         Err(error) => {
             // The pass served the demands of every GPU of its group. The caller reports the
             // failure for `gpu`; the siblings hear of it here, so no request waiting on one of
@@ -582,7 +614,7 @@ fn reclaim_gpu_inner(
             return Err(error);
         }
     };
-    if reported_peers.is_empty() {
+    if reported_peers.is_empty() && credited_peers.is_empty() {
         return Ok(());
     }
     let exhausted = reclaimed.exhausted();
@@ -634,7 +666,7 @@ type MatchingRegion = (
 /// Reclaim pass outcome: what the pass ended with and the peer GPUs its releases credited.
 type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 
-/// Executes immediate unpinned tail harvest and concurrent non-preempting wait across pinned
+/// Harvests unpinned tails first and then preserves the blocks needed to yield pinned
 /// candidates for an already-claimed region group, returning `Some((reclaimed,
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
@@ -1130,19 +1162,23 @@ fn reclaim_claimed_regions(
                         running_reach_bytes,
                         unpinned_kept_bytes,
                     ) {
-                        if candidate.retained
-                            && let Some(unpinned_state) =
-                                inspect_candidate_tail(inbox, &candidate, unpinned_kept)?
-                            && !offload_tail_unheld(
-                                &release_ctx,
-                                inbox,
-                                candidate.number,
-                                unpinned_kept,
-                                &unpinned_state,
-                            )?
-                        {
-                            return Ok(None);
-                        }
+                        let state = inspect_candidate_tail(inbox, &candidate, unpinned_kept)?;
+                        let Some((pos, unpinned_kept)) = offload_tail_unheld(
+                            &release_ctx,
+                            inbox,
+                            &candidate,
+                            (pos, unpinned_kept),
+                            state.as_ref(),
+                            &mut tally,
+                        )?
+                        else {
+                            if had_retained {
+                                retained_unpinned_remaining =
+                                    retained_unpinned_remaining.saturating_sub(1);
+                                retained_releasable = retained_releasable.saturating_sub(1);
+                            }
+                            continue;
+                        };
                         let outcome = release_ctx.ask_bound(
                             inbox,
                             candidate.scheduler,
@@ -1257,11 +1293,21 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        if let Some(ref state) = tail
-            && !offload_tail_unheld(&release_ctx, inbox, candidate.number, kept, state)?
-        {
-            return Ok(None);
-        }
+        let Some((first, kept)) = offload_tail_unheld(
+            &release_ctx,
+            inbox,
+            &candidate,
+            (first, kept),
+            tail.as_ref(),
+            &mut tally,
+        )?
+        else {
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
+            continue;
+        };
 
         let outcome =
             release_ctx.ask_bound(inbox, candidate.scheduler, candidate.number, kept, deadline)?;
@@ -1343,9 +1389,9 @@ fn reclaim_claimed_regions(
         }
     }
 
-    // Stage 2: submit non-preempting `Message::Bound` concurrently across all remaining pinned
-    // candidates and `select!` across their replies and event-driven cancellation, releasing
-    // whichever region drains first without serial per-region slicing.
+    // Stage 2 only needs the tails that cover the remaining deficit. A
+    // pinned request may generate indefinitely, so preserve it on the host
+    // before giving up the pages that block this switch.
     if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
         type BoundEntry = (
             ReclaimCandidate,
@@ -1389,11 +1435,12 @@ fn reclaim_claimed_regions(
             schedulers,
             entries: Vec::with_capacity(pinned.len()),
         };
+        let mut promised = 0u64;
         for mut candidate in pinned {
             if is_cancelled() {
                 return Ok(None);
             }
-            let remaining = bytes.saturating_sub(freed_bytes);
+            let remaining = bytes.saturating_sub(freed_bytes).saturating_sub(promised);
             if remaining == 0 {
                 break;
             }
@@ -1427,7 +1474,7 @@ fn reclaim_claimed_regions(
                 )?;
                 freed_bytes = freed_bytes.saturating_add(parked_released);
             }
-            let remaining = bytes.saturating_sub(freed_bytes);
+            let remaining = bytes.saturating_sub(freed_bytes).saturating_sub(promised);
             if remaining == 0 {
                 break;
             }
@@ -1456,10 +1503,21 @@ fn reclaim_claimed_regions(
                 }
                 continue;
             }
-            if let Some(ref state) = tail
-                && !offload_tail_unheld(&release_ctx, inbox, candidate.number, kept, state)?
-            {
-                return Ok(None);
+            let Some((first, kept)) = offload_tail_unheld(
+                &release_ctx,
+                inbox,
+                &candidate,
+                (first, kept),
+                tail.as_ref(),
+                &mut tally,
+            )?
+            else {
+                continue;
+            };
+            let yields = tail.as_ref().is_some_and(|state| state.past_running > 0);
+            for &(_, _, units) in &candidate.table[first..] {
+                promised =
+                    promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));
             }
             let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
             inbox
@@ -1467,7 +1525,7 @@ fn reclaim_claimed_regions(
                     candidate.number,
                     kept,
                     deadline,
-                    false,
+                    BoundMode::Reclaim { yields },
                     reply_tx,
                 ))
                 .map_err(|_| stopped(candidate.scheduler))?;
@@ -1562,7 +1620,12 @@ fn reclaim_claimed_regions(
                         cancelled = true;
                         break;
                     }
-                    Some(Bounded::Unkept { .. }) => {}
+                    Some(Bounded::Unkept { requests }) => {
+                        anyhow::bail!(
+                            "the host could not preserve the KV of {requests} requests blocking region {}",
+                            candidate.number
+                        );
+                    }
                 }
             }
             drop(_cancel_guard);
@@ -1579,6 +1642,13 @@ fn reclaim_claimed_regions(
     // A pass that freed nothing ends exhausted only when nothing is merely held: no running
     // request pins an unshared tail, and no tail was left because its peer subregion maps it.
     let held_now = (held_by_running && any_unshared) || tally.borrowed;
+    if freed_bytes == 0
+        && let Some(missing) = tally.host_shortfall
+    {
+        anyhow::bail!(
+            "preserving the smallest releasable cache tail requires {missing} additional host bytes"
+        );
+    }
     let reclaimed = if freed_bytes == 0 && !held_now {
         Reclaimed::Exhausted
     } else {

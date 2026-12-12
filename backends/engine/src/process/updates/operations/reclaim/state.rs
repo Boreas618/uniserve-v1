@@ -13,6 +13,9 @@ struct ActiveGroup {
     regions: Vec<u8>,
     /// Coalesced GPUs owned by this pass -> `start_lift_epoch` captured when each GPU joined.
     peers: BTreeMap<[u8; 16], u64>,
+    /// All original demands were lifted before a new request joined this pass.
+    /// The owner may already be unwinding and cannot serve the new request.
+    interrupted: bool,
     /// Maximum reclaim byte demand across all GPUs coalesced into this group.
     demand_bytes: u64,
 }
@@ -45,6 +48,8 @@ pub(super) struct AttachedSwitchHost {
     pub(super) class: u8,
     pub(super) name: String,
     pub(super) region_number: u8,
+    /// Units requested by this session, excluding the other sessions
+    /// that share its host mapping.
     pub(super) active_units: u32,
     pub(super) limit_units: u32,
     pub(super) unit_bytes: u64,
@@ -375,10 +380,11 @@ impl ReclaimState {
         let Some(group) = self.active_groups.get(&gid) else {
             return true;
         };
-        group
-            .peers
-            .iter()
-            .all(|(&peer_gpu, &peer_epoch)| self.is_reclaim_cancelled(peer_gpu, peer_epoch))
+        group.interrupted
+            || group
+                .peers
+                .iter()
+                .all(|(&peer_gpu, &peer_epoch)| self.is_reclaim_cancelled(peer_gpu, peer_epoch))
     }
 
     /// Current maximum reclaim byte demand across all GPUs coalesced into active group `gid`.
@@ -407,11 +413,15 @@ impl ReclaimState {
         if self.is_reclaim_cancelled(gpu, start_lift_epoch) {
             return GroupClaim::Cancelled;
         }
-        if let Some(existing_gid) = regions
+        let owner = regions
             .iter()
-            .find_map(|r| self.in_flight_regions.get(r).copied())
-            && let Some(group) = self.active_groups.get_mut(&existing_gid)
+            .find_map(|r| self.in_flight_regions.get(r).copied());
+        if let Some((gid, interrupted)) = owner.map(|gid| (gid, self.is_group_cancelled(gid)))
+            && let Some(group) = self.active_groups.get_mut(&gid)
         {
+            // The lift may already have woken the old worker. Register the
+            // outstanding report without reactivating its cancelled bound.
+            group.interrupted = interrupted;
             group.peers.insert(gpu, start_lift_epoch);
             group.demand_bytes = group.demand_bytes.max(bytes);
             return GroupClaim::Coalesced;
@@ -444,6 +454,7 @@ impl ReclaimState {
             gid,
             ActiveGroup {
                 regions: claimed_regions,
+                interrupted: false,
                 peers,
                 demand_bytes: max_bytes,
             },

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use engine::batch::ScheduleOutput;
-use engine::scheduler::{Message, Output};
+use engine::scheduler::{BoundMode, Bounded, Message, Output};
 use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::Key;
@@ -540,6 +540,21 @@ fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
         !replied_within(&mut harness, &replied, 20),
         "the drain was responded to while its lend stood"
     );
+
+    // The borrower needs room to import the lend. It cannot return it
+    // before receiving the answer to this reclaim.
+    let (reply, held) = crossbeam_channel::bounded(1);
+    let region = harness.region("kv-0");
+    harness.apply(Message::Bound(
+        region,
+        0,
+        None,
+        BoundMode::Reclaim { yields: false },
+        reply,
+    ));
+    harness.run_until(20, |_| !held.is_empty());
+    assert!(matches!(held.try_recv(), Ok(Bounded::Held { units, .. }) if units > 0));
+    assert!(replied.is_empty());
 
     assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
     assert!(replied_within(&mut harness, &replied, 20));
@@ -1656,6 +1671,61 @@ fn failed_lent_drain_import_does_not_credit_prefix_cache_hits() {
     assert_eq!(hits, 0);
     assert_eq!(recomputed, u64::from(lend.tokens));
     assert_eq!(failed_imports, 1);
+}
+
+/// Two landed continuations fill the target. Growth depends on the
+/// remaining lend being returned, so the target has to run or release
+/// an existing holder before that third import can land.
+#[test]
+fn a_full_target_advances_its_continuations_before_the_source_can_give_back_memory() {
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .devices("host")
+        .encoding([1; 32])
+        .kv_units(64)
+        .no_lease()
+        .build();
+    let mut continuations = Vec::new();
+    for id in 1..=3 {
+        let mut request = token(id, 4 * BLOCK - 1, BLOCK as usize + 2);
+        request.transfer = true;
+        let lent = src.submit(request.clone());
+        src.run_until(80, |src| src.terminal(lent).is_some());
+        let Some(Event::Migratable {
+            lend: Some(lend), ..
+        }) = src.terminal(lent)
+        else {
+            panic!("the predecessor did not lend {id}: {:?}", src.events(lent));
+        };
+        request.generated_token_ids = src.tokens(lent);
+        request.lend = Some(lend);
+        request.transfer = false;
+        continuations.push(request);
+    }
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .devices("host")
+            .encoding([2; 32])
+            .kv_units(8)
+            .kv_limit(64)
+            .no_lease(),
+    );
+    let kv = dst.region("kv-dst-0");
+    dst.apply(Message::Growing(kv, Some(64)));
+    let ids: Vec<_> = continuations
+        .into_iter()
+        .map(|request| dst.submit(request))
+        .collect();
+    dst.run_until(600, |h| ids.iter().all(|id| h.terminal(*id).is_some()));
+    for id in ids {
+        assert!(
+            dst.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            dst.events(id)
+        );
+    }
+    assert_eq!(dst.failure(), None);
 }
 
 /// An epoch update's target admits each continuation once, however many are admitted together.

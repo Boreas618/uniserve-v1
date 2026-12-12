@@ -291,6 +291,11 @@ pub(in crate::server) struct HostRegionRecord {
     pub(in crate::server) retiring: bool,
     /// Local rank parts created on this host (`Request::HostPart`), indexed by part index.
     pub(in crate::server) parts: BTreeMap<u32, Part>,
+    /// Local heads reserve disjoint space in the same active prefix.
+    /// The engine's list of region names also includes steady and
+    /// remote attachments, neither of which allocates a share here.
+    #[serde(default)]
+    reservations: BTreeMap<PoolSession, u32>,
 }
 
 /// Identity of one lost remote transfer or connector-pages part needed to query explicit peer stop
@@ -1155,6 +1160,7 @@ impl Sessions {
                     part_bytes: region.part_bytes,
                     retiring: false,
                     parts: BTreeMap::new(),
+                    reservations: BTreeMap::new(),
                 },
             );
         }
@@ -1332,6 +1338,29 @@ impl Sessions {
         Ok(Handling::Response(Response::Withdrawn, Vec::new()))
     }
 
+    /// Only the session's own head may resolve its device pages.
+    pub(super) fn cached_blocks(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        pages: storage::protocol::TailPages,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let session = self
+            .persistent
+            .engines
+            .get(&engine)
+            .ok_or_else(|| invalid("the engine holds no open session"))?
+            .pool;
+        let named = deployment.to_owned();
+        let blocks = self
+            .thread
+            .call(move |pools| pools.cached_blocks(&named, session, pages))
+            .map_err(resource)?
+            .map_err(|reason| invalid(&reason))?;
+        Ok(Handling::ok(Response::Cached { blocks }))
+    }
+
     /// See [`Request::Segments`], from the local head `id` of `epoch` of `deployment`.
     pub(super) fn segments(
         &mut self,
@@ -1377,13 +1406,33 @@ impl Sessions {
         else {
             return Err(invalid("the engine holds no open session"));
         };
-        let (named, payload) = (deployment.to_owned(), attach.clone());
+        let (named, mut payload) = (deployment.to_owned(), attach.clone());
+        let key = (deployment.to_owned(), attach.region.name.clone());
+        // Every local head stores different blocks in the same region.
+        // A repeated attach replaces that session's demand. A remote
+        // part already carries the active prefix reported by its head.
+        let local = !attach.parts.is_empty();
+        let mut others = 0u32;
+        if local && let Some(record) = self.persistent.host_regions.get(&key) {
+            for (peer, units) in &record.reservations {
+                if *peer != pool {
+                    others = others.checked_add(*units).ok_or_else(|| {
+                        invalid("shared host reservations exceed the region's unit numbering")
+                    })?;
+                }
+            }
+            let requested = others.checked_add(attach.region.units).ok_or_else(|| {
+                invalid("the requested host prefix exceeds the region's unit numbering")
+            })?;
+            let limit = record.limit;
+            payload.region.units = requested.min(limit.saturating_sub(attach.region.reserved));
+            payload.region.limit = limit;
+        }
         let (region, units, pool_limit) = self
             .thread
             .call(move |pools| pools.attach_host(&named, pool, &payload))
             .map_err(resource)?
             .map_err(|refusal| invalid(&refusal))?;
-        let key = (deployment.to_owned(), attach.region.name.clone());
         // On a head session (`!attach.parts.is_empty()`), this host's `BufferPool` allocates up to
         // `pool_limit` (`regions[region].span().1`, preserved across retire+reopen even when a
         // later caller states a smaller `attach.region.limit`). On a cross-node peer host-only
@@ -1396,7 +1445,7 @@ impl Sessions {
         } else {
             attach.region.limit
         };
-        let effective_limit = match self.persistent.host_regions.entry(key.clone()) {
+        let record = match self.persistent.host_regions.entry(key.clone()) {
             std::collections::btree_map::Entry::Occupied(mut occupied) => {
                 let record = occupied.get_mut();
                 record.retiring = false;
@@ -1405,19 +1454,22 @@ impl Sessions {
                 if record.parts.is_empty() && authoritative_limit > record.limit {
                     record.limit = authoritative_limit;
                 }
-                record.limit
+                occupied.into_mut()
             }
-            std::collections::btree_map::Entry::Vacant(vacant) => {
-                vacant.insert(HostRegionRecord {
-                    limit: authoritative_limit,
-                    unit_bytes: attach.region.unit_bytes,
-                    part_bytes: attach.region.part_bytes,
-                    retiring: false,
-                    parts: BTreeMap::new(),
-                });
-                authoritative_limit
-            }
+            std::collections::btree_map::Entry::Vacant(vacant) => vacant.insert(HostRegionRecord {
+                limit: authoritative_limit,
+                unit_bytes: attach.region.unit_bytes,
+                part_bytes: attach.region.part_bytes,
+                retiring: false,
+                parts: BTreeMap::new(),
+                reservations: BTreeMap::new(),
+            }),
         };
+        if local {
+            let reserved = attach.region.units.min(units.saturating_sub(others));
+            record.reservations.insert(pool, reserved);
+        }
+        let effective_limit = record.limit;
         self.persistent
             .region_part_bytes
             .insert(key.clone(), attach.region.part_bytes);
@@ -1464,6 +1516,13 @@ impl Sessions {
         if let Some(session) = self.persistent.engines.get_mut(&engine) {
             session.host_regions.retain(|name| name != region);
         }
+        if let Some(record) = self
+            .persistent
+            .host_regions
+            .get_mut(&(deployment.to_owned(), region.to_owned()))
+        {
+            record.reservations.remove(&pool);
+        }
         let released = if unnamed {
             if retired {
                 self.release_region(deployment, region)
@@ -1501,6 +1560,9 @@ impl Sessions {
                     of == deployment && other.host_regions.contains(&region)
                 });
             let held = (deployment.clone(), region);
+            if let Some(record) = self.persistent.host_regions.get_mut(&held) {
+                record.reservations.remove(&pool);
+            }
             let is_retiring = self
                 .persistent
                 .host_regions
