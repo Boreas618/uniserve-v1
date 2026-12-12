@@ -1679,8 +1679,9 @@ impl WeightBinding {
                 package,
                 built,
             } => {
-                // The scheduler node's modules are installed rather than built here: a peer's host
-                // need not hold the target's source before the update that copies it.
+                // The scheduler node's modules are installed rather than built again here. The
+                // ranks' meta open reads the target's kernel sources by digest from this host,
+                // which the leader had hold them before it asked the question.
                 crate::modules::installed(&builtins, Some(&built.0))?;
                 if let Some(package) = package.as_ref() {
                     crate::modules::installed(package, built.1.as_ref())?;
