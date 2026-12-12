@@ -1990,3 +1990,290 @@ fn read_only_half_takes_no_writable_segment_while_a_preempted_request_waits_for_
     );
     assert_eq!(harness.failure(), None);
 }
+
+/// Drives dual-arena `Output::ExpandArena` requests using the production donor-shrink contract:
+/// shrinking `kv_ro` uses `BoundMode::Compact` (below-bound eviction + tail compaction before
+/// giving up on pinned tail pages), while shrinking `kv_rw` inspects the tail and shrinks only
+/// unpinned tail segments.
+struct ExpandThread {
+    rw: u8,
+    ro: u8,
+    rw_mapped: u32,
+    ro_mapped: u32,
+    rw_to_ro: usize,
+    ro_to_rw: usize,
+    seen: usize,
+    log: Vec<String>,
+}
+
+impl ExpandThread {
+    fn expand(&mut self, harness: &mut Harness) {
+        let pending: Vec<_> = harness.outputs()[self.seen..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                    flight_id,
+                } => Some((*target, *donor, *units, *flight_id)),
+                _ => None,
+            })
+            .collect();
+        self.seen = harness.outputs().len();
+        for (target, donor, units, flight_id) in pending {
+            let current = if donor == self.rw {
+                self.rw_mapped
+            } else {
+                self.ro_mapped
+            };
+            let cancel = |harness: &mut Harness| {
+                harness.apply(Message::CancelExpand {
+                    target,
+                    flight_id,
+                    free_units: None,
+                    donor_pinned: true,
+                });
+            };
+            if current <= 1 {
+                self.log
+                    .push(format!("floor target={target} donor={donor}"));
+                cancel(harness);
+                continue;
+            }
+            let bound = current.saturating_sub(units).max(1);
+            let (kept, resized) = if donor == self.ro {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Bound(
+                    donor,
+                    bound,
+                    None,
+                    engine::scheduler::BoundMode::Compact,
+                    tx,
+                ));
+                harness.run_until(400, |_| !rx.is_empty());
+                match rx.try_recv().expect("compact bound replied") {
+                    Bounded::Reached(reached) => (reached.max(bound).min(current), true),
+                    Bounded::Held { reach, .. } => {
+                        let partial = reach.max(bound).min(current);
+                        if partial < current {
+                            let (rtx, rrx) = bounded(1);
+                            harness.apply(Message::Resize(donor, partial, rtx));
+                            harness.run_until(20, |_| !rrx.is_empty());
+                            let reached = rrx.try_recv().unwrap();
+                            (reached.max(bound).min(current), true)
+                        } else {
+                            (current, false)
+                        }
+                    }
+                    Bounded::Ended(_) | Bounded::Unkept { .. } | Bounded::Short { .. } => {
+                        (current, false)
+                    }
+                }
+            } else {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::InspectTail(donor, bound, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let tail = rx.try_recv().unwrap();
+                let achievable = bound.max(tail.running_reach).min(current);
+                if achievable >= current {
+                    self.log.push(format!(
+                        "inspect-pinned target={target} donor={donor} current={current} bound={bound} {tail:?}"
+                    ));
+                    cancel(harness);
+                    continue;
+                }
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(donor, achievable, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let reached = rx.try_recv().unwrap();
+                (reached.max(bound).min(current), true)
+            };
+            let freed = current - kept;
+            if freed == 0 {
+                self.log.push(format!(
+                    "pinned target={target} donor={donor} current={current} bound={bound} kept={kept}"
+                ));
+                if resized {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(donor, current, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                }
+                cancel(harness);
+                continue;
+            }
+            if donor == self.rw {
+                self.rw_mapped = kept;
+                self.ro_mapped += freed;
+                self.rw_to_ro += 1;
+            } else {
+                self.ro_mapped = kept;
+                self.rw_mapped += freed;
+                self.ro_to_rw += 1;
+            }
+            let target_now = if target == self.rw {
+                self.rw_mapped
+            } else {
+                self.ro_mapped
+            };
+            let (tx, rx) = bounded(1);
+            harness.apply(Message::Resize(target, target_now, tx));
+            harness.run_until(20, |_| !rx.is_empty());
+            let _ = rx.try_recv();
+            self.log.push(format!(
+                "shifted target={target} donor={donor} freed={freed} rw={} ro={}",
+                self.rw_mapped, self.ro_mapped
+            ));
+        }
+    }
+}
+
+/// After an epoch succession commits with the read-only half grown almost to the whole pool and
+/// holding cached blocks whose tail is pinned by a running request, the read-only donor must evict
+/// unheld cached blocks below the bound and compact held tail pages below it (`BoundMode::Compact`)
+/// so segments return to the writable half and the running request finishes cleanly rather than
+/// hitting capacity.
+#[test]
+fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half() {
+    let pool = 24u32;
+    let mut serving = Deployment::tokens()
+        .private_writable()
+        .kv_units(pool - 1)
+        .dual_arena(1)
+        .kv_limit(pool)
+        .lease(Duration::from_secs(600))
+        .build();
+    let rw = serving.region("kv-0-e1");
+    let ro = serving.region("kv-0-ro");
+    serving.apply(Message::PoolCapacity(rw, pool, 1));
+    let mut thread = ExpandThread {
+        rw,
+        ro,
+        rw_mapped: pool - 1,
+        ro_mapped: 1,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: serving.outputs().len(),
+        log: Vec::new(),
+    };
+    let request = sharing(1, 1, 8, 60);
+    let id = serving.submit(request.clone());
+    for _ in 0..400 {
+        serving.step();
+        thread.expand(&mut serving);
+        if serving.tokens(id).len() >= 24 {
+            break;
+        }
+    }
+    let replied = serving.drain_lending(serving.now());
+    for _ in 0..200 {
+        serving.step();
+        thread.expand(&mut serving);
+        if serving.terminal(id).is_some() {
+            break;
+        }
+    }
+    let Some(Event::Migratable {
+        lend: Some(lend), ..
+    }) = serving.terminal(id)
+    else {
+        panic!("not lent: {:?}", serving.events(id));
+    };
+    let generated = serving.tokens(id);
+    let _ = replied;
+    thread.log.push(format!(
+        "epoch 1 lent {} tokens rw={} ro={}",
+        generated.len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+
+    let ro_now = thread.ro_mapped;
+    let mut target = serving.beside(
+        Deployment::tokens()
+            .private_writable()
+            .kv_units(pool - ro_now)
+            .dual_arena(ro_now)
+            .kv_limit(pool)
+            .lease(Duration::from_secs(600)),
+    );
+    let rw = target.region("kv-0-e2");
+    target.apply(Message::PoolCapacity(rw, pool, 1));
+    thread.rw = rw;
+    thread.rw_mapped = pool - ro_now;
+    thread.seen = target.outputs().len();
+    let mut continuation = request.clone();
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: continuation.request_id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    continuation.generated_token_ids = generated.clone();
+    let continued = target.submit(continuation);
+    let mut committed = false;
+    for _ in 0..4000 {
+        target.step();
+        thread.expand(&mut target);
+        if !committed && target.tokens(continued).len() >= 8 {
+            target.commit();
+            committed = true;
+        }
+        if target.terminal(continued).is_some() && target.held() == 0 {
+            break;
+        }
+    }
+    let mut tokens = generated.clone();
+    tokens.extend(target.tokens(continued));
+    thread.log.push(format!(
+        "epoch 2 continuation: {:?} tokens={} rw={} ro={}",
+        target.terminal(continued),
+        tokens.len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+
+    let ro_to_rw_before_reference = thread.ro_to_rw;
+    let mut ro_peak = thread.ro_mapped;
+    let reference = sharing(3, 1, 8, 60);
+    target.sample(reference.request_id, &tokens);
+    let id = target.submit(reference);
+    for _ in 0..4000 {
+        target.step();
+        thread.expand(&mut target);
+        ro_peak = ro_peak.max(thread.ro_mapped);
+        if target.terminal(id).is_some() && target.held() == 0 {
+            break;
+        }
+    }
+    thread.log.push(format!(
+        "epoch 2 reference: {:?} tokens={} rw={} ro={}",
+        target.terminal(id),
+        target.tokens(id).len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+    assert!(
+        target.finished_with(id, FinishReason::MaxTokens),
+        "reference request after epoch succession must finish with MaxTokens, got {:?} (tokens={}, rw={}, ro={}):\n{}",
+        target.terminal(id),
+        target.tokens(id).len(),
+        thread.rw_mapped,
+        thread.ro_mapped,
+        thread.log.join("\n")
+    );
+    assert_eq!(
+        target.tokens(id).len(),
+        60,
+        "reference request must generate all 60 tokens:\n{}",
+        thread.log.join("\n")
+    );
+    assert!(
+        thread.ro_to_rw > ro_to_rw_before_reference && thread.ro_mapped < ro_peak,
+        "read-only donor must return segments to writable half (ro_peak={ro_peak}, ro_after={}, ro_to_rw_delta={}):\n{}",
+        thread.ro_mapped,
+        thread.ro_to_rw - ro_to_rw_before_reference,
+        thread.log.join("\n")
+    );
+    assert_eq!(target.failure(), None);
+}

@@ -322,6 +322,10 @@ pub enum BoundMode {
         yields: Option<Arc<[Key]>>,
         reservations: Reservations,
     },
+    /// A donor arena shrink that evicts unheld cached blocks below the bound and compacts
+    /// movable held tail pages below it without preempting running requests. Answers
+    /// [`Bounded::Held`] as soon as neither eviction nor compaction can make further progress.
+    Compact,
 }
 
 impl BoundMode {
@@ -342,7 +346,7 @@ impl BoundMode {
             Self::Reclaim {
                 yields: Some(tail), ..
             } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } => None,
+            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } | Self::Compact => None,
         }
     }
 
@@ -351,7 +355,7 @@ impl BoundMode {
     pub(in crate::scheduler) fn reservations(&self) -> Option<&Reservations> {
         match self {
             Self::Reclaim { reservations, .. } => Some(reservations),
-            Self::Wait | Self::Yield => None,
+            Self::Wait | Self::Yield | Self::Compact => None,
         }
     }
 }

@@ -1483,6 +1483,7 @@ impl Scheduler {
         self.advance_demote_unheld();
         self.reply_to_demote();
         self.flush_evicts();
+        self.advance_compact_bounds(halted);
         self.pair.flush(self.executor.as_ref());
         if let Err(error) = self.pair.post() {
             self.fail(error);
