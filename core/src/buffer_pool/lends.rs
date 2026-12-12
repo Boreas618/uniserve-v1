@@ -221,9 +221,9 @@ pub const REVOKING: u64 = 0x8000_0000_0000_0000;
 
 /// The bit of a borrow's holder that names a session of this pool rather than a connection: the
 /// borrow `(TRANSFERRED | to, client, owner)` holds the blocks of a lend transferred to session
-/// `to` ([`BufferPool::transfer_lend`]). A connection's number never reaches this bit, and a
-/// borrow, a return or a disconnection by a peer that does is refused, so only the pool makes or
-/// ends such a borrow.
+/// `to` ([`BufferPool::transfer_lend`]). A connection's number never reaches this bit: a borrow
+/// by a peer that does is refused, a disconnection of one ends nothing, and only the transfer's
+/// own end ([`BufferPool::return_lend`], [`BufferPool::end_transfers_to`]) returns such a borrow.
 pub(crate) const TRANSFERRED: u64 = 0x4000_0000_0000_0000;
 
 /// A borrow whose connection closed, which the pool asks its backend to revoke: whatever may
@@ -1658,6 +1658,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            res.is_some() ==> final(self).handoffs.borrows.dom_spec().contains((peer, client, owner)),
     {
         if peer >= REVOKING {
             return None;
@@ -1792,6 +1793,7 @@ impl BufferPool {
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     self._ghost_priv@ == old(self)._ghost_priv@,
                     self._ghost_commit@ == old(self)._ghost_commit@,
+                    self.handoffs.borrows.dom_spec().contains((peer, client, owner)),
                     entry_held == old(self)._ghost_held@,
                     entry_commit == old(self)._ghost_commit@,
                     forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
@@ -1916,6 +1918,16 @@ impl BufferPool {
         owners
     }
 
+    /// Whether the lend of `client`'s `owner` stands transferred to the session `to`: the newest
+    /// transfer record names the lender and `to`, and the borrow of `to` that the record names
+    /// holds the lend's blocks.
+    pub open(crate) spec fn transfer_stands(&self, client: ClientId, owner: OwnerId, to: ClientId) -> bool {
+        &&& self.handoffs.borrows.dom_spec().contains((TRANSFERRED | (to as u64), client, owner))
+        &&& self.handoffs.transfers@.len() > 0
+        &&& self.handoffs.transfers@.last().0 == (client, owner)
+        &&& self.handoffs.transfers@.last().1.to == to
+    }
+
     /// Transfers the lend of the owner `owner` of `client` to the session `to` that imports it.
     ///
     /// The lend lies in host memory as a whole (its owner was swapped out, `Request::SwapOut`),
@@ -1935,6 +1947,11 @@ impl BufferPool {
     /// reads it yet (no import, follow, borrow or swap copy, [`Self::lend_read`]), every block it
     /// names lies in a host region, no transfer of a lend by the same name stands, and `to` is
     /// another open session.
+    ///
+    /// A transfer leaves its record and its borrow together: the record names the lender and
+    /// the importing session, and the borrow it names holds the blocks (the postcondition);
+    /// [`Self::end_transfer`] removes the record and releases that borrow together, and no other
+    /// handler releases a borrow of a session ([`TRANSFERRED`]), whose holder no connection is.
     pub fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
         requires
             old(self).inv(),
@@ -1944,6 +1961,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            moved ==> final(self).transfer_stands(client, owner, to),
     {
         if to == client || !self.topology.sessions.contains_key(&to) {
             return false;
@@ -1974,12 +1992,13 @@ impl BufferPool {
             i = i + 1;
         }
         // The borrow holds the blocks in the order `lent_blocks` states them, the order of
-        // `positions`: the pool is unchanged between the two readings.
+        // `positions`: the pool is unchanged between the two readings. The lend ends once the
+        // borrow holds its blocks, so that none of them is released between the two.
         if self.hold_lend(TRANSFERRED | (to as u64), client, owner).is_none() {
             return false;
         }
-        self.transfers_insert((client, owner), Transfer { to, positions });
         let _ = self.give_back(client, owner);
+        self.transfers_insert((client, owner), Transfer { to, positions });
         true
     }
 
@@ -2024,7 +2043,7 @@ impl BufferPool {
         {
             let block_id = held[i];
             // A borrowed block is live while the borrow holds it; the check states it here.
-            if (block_id as usize) >= self.store.blocks.len() || self.store.blocks[block_id as usize].is_none() {
+            if block_id >= self.store.blocks.len() || self.store.blocks[block_id].is_none() {
                 return None;
             }
             let (class, at, shareable) = transfer.positions[i];
@@ -2135,7 +2154,9 @@ impl BufferPool {
             super::borrower_gone_frame(*old(self), *final(self)),
     {
         let mut asked: Vec<Revoke> = Vec::new();
-        if peer >= REVOKING {
+        // A holder with the transfer bit is a session of this pool, never a connection that
+        // closes: its borrows end with its transfers alone.
+        if peer >= REVOKING || peer & TRANSFERRED != 0 {
             return asked;
         }
         self.remove_peer_follows_for_peer(peer);
