@@ -21,7 +21,7 @@ configs = [
   "MC_Core", "MC_Copies", "MC_Handoff", "MC_Trial", "MC_TrialTiers", "MC_Resize",
   "MC_Tiers", "MC_Loss", "MC_LossCopies", "MC_Finality", "MC_FinalityCross",
   "MC_Cross", "MC_HostParts", "MC_HostSplit", "MC_RegionMemory", "MC_CapTail",
-  "MC_ResizeOrder", "MC_ImportDedup", "MC_ReclaimReserve", "MC_Swap", "MC_SwapTake",
+  "MC_ResizeOrder", "MC_ImportDedup", "MC_ReclaimReserve", "MC_Swap", "MC_SwapTake", "MC_Covers",
   { label = "MC_SwapLive", module = "MC_Swap", config = "MC_SwapLive" },
   { label = "MC_ArenaLeaseCarry", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry" },
   { label = "MC_CapTailLive", module = "MC_CapTail", config = "MC_CapTailLive" },
@@ -100,6 +100,7 @@ witnesses = [
   { module = "MC_ReclaimReserve", names = ["NoReservedStore", "NoContention"] },
   { module = "MC_Swap", names = ["NeverSwapped", "NeverTransferred", "NeverImportedFromTransfer"] },
   { module = "MC_SwapTake", names = ["NeverSwapped", "NeverTaken"] },
+  { module = "MC_Covers", names = ["NeverHalves", "NeverDoubles"] },
 ]
 
 [suite.parts.liveness]

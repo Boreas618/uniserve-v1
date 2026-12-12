@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Bidirectional TLC -> Rust cross-check driver for `buffer-pool` (`KvCore.tla`).
 
-Generates genuine TLC `-simulate` behaviours across all 10 `KvCore.tla` configs
+Generates genuine TLC `-simulate` behaviours across all 11 `KvCore.tla` configs
 (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`,
-`MC_Loss`, `MC_Cross`, and the handover through host memory, `MC_Swap` and
-`MC_SwapTake`), compiles a Rust driver directly against the shipped
+`MC_Loss`, `MC_Cross`, the handover through host memory, `MC_Swap` and
+`MC_SwapTake`, and the import between block sizes, `MC_Covers`), compiles a Rust driver directly against the shipped
 Verus-verified `core/src/buffer_pool/` (WITHOUT `serde`), feeds every
 TLC action step-by-step into `hlse_core::buffer_pool::BufferPool`, and at
 every settled step/burst asserts:
@@ -51,7 +51,7 @@ import cargo_driver  # noqa: E402
 import tlc_sim  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# All 10 `KvCore.tla` configurations and their static layout metadata
+# All 11 `KvCore.tla` configurations and their static layout metadata
 # ---------------------------------------------------------------------------
 
 ALL_CONFIGS: tuple[str, ...] = (
@@ -65,6 +65,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Cross",
     "MC_Swap",
     "MC_SwapTake",
+    "MC_Covers",
 )
 
 CONFIG_META: dict[str, dict[str, Any]] = {
@@ -305,6 +306,38 @@ CONFIG_META: dict[str, dict[str, Any]] = {
         "keys": ["k1"],
         "positions": ["p1"],
         "readers": {},
+    },
+    # Two epochs whose KV blocks cover different numbers of request positions: a block of e1
+    # covers two, a block of e2 one; an owner of either imports from a lend of the other.
+    "MC_Covers": {
+        "epochs": ["e1", "e2"],
+        "trial": [],
+        "groups": [
+            {"name": "ga", "epoch": "e1", "memory": "ga", "region": "kv", "parts": ["hp"]},
+            {"name": "gb", "epoch": "e2", "memory": "gb", "region": "kv", "parts": ["hp"]},
+        ],
+        "owners": [
+            {"name": "o1", "epoch": "e1"},
+            {"name": "o2", "epoch": "e2"},
+        ],
+        "kv_regions": [
+            {
+                "name": "kv",
+                "units": ["u1", "u2", "u3"],
+                "chunks": [0, 1, 2],
+                "init": ["u1", "u2", "u3"],
+            },
+        ],
+        "slots": [
+            {"name": "sa", "group": "ga", "init": True},
+            {"name": "sb", "group": "gb", "init": True},
+        ],
+        "host_units": [],
+        "host_init": [],
+        "keys": [],
+        "positions": ["p1", "p2"],
+        "readers": {},
+        "block_positions": {"e1": 2, "e2": 1},
     },
 }
 
@@ -667,7 +700,7 @@ def main() -> int:
         "configs",
         nargs="*",
         default=[],
-        help=f"MC_* configs to cross-check (default: all 10: {', '.join(ALL_CONFIGS)}).",
+        help=f"MC_* configs to cross-check (default: all 11: {', '.join(ALL_CONFIGS)}).",
     )
     ap.add_argument("--num", type=int, default=20, help="TLC traces per config (default: 20).")
     ap.add_argument("--depth", type=int, default=30, help="Max steps per trace (default: 30).")

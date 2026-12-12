@@ -52,6 +52,17 @@ struct ConfigMeta {
     keys: Vec<String>,
     positions: Vec<String>,
     readers: BTreeMap<String, BTreeSet<String>>,
+    /// The request positions one KV block of each epoch's layout covers (`Class::positions`):
+    /// the configuration's `Covers` pairs the blocks of two epochs by them. One for an epoch the
+    /// configuration does not state.
+    block_positions: BTreeMap<String, u32>,
+}
+
+impl ConfigMeta {
+    /// The request positions one KV block of epoch `epoch` covers.
+    fn block_positions(&self, epoch: &str) -> u32 {
+        self.block_positions.get(epoch).copied().unwrap_or(1)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +323,13 @@ impl Driver {
                 readers.insert(k.clone(), s);
             }
         }
+        let mut block_positions = BTreeMap::new();
+        if let Some(JsonValue::Obj(entries)) = cfg_j.try_get("block_positions") {
+            for (epoch, positions) in entries {
+                let positions = u32::try_from(positions.as_u64()).expect("block positions fit u32");
+                block_positions.insert(epoch.clone(), positions);
+            }
+        }
 
         let mut pool = BufferPool::new((HUGE_DEADLINE, HUGE_DEADLINE));
 
@@ -463,7 +481,9 @@ impl Driver {
                 host: host_index.map(|h| (h, 1)),
                 tensors: [0u8; 32],
                 encoding: [0u8; 32],
-                context: Some(Context::Appended { positions: 1 }),
+                context: Some(Context::Appended {
+                    positions: block_positions.get(ep).copied().unwrap_or(1),
+                }),
                 pages: vec![(UNIT_BYTES, UNIT_BYTES)],
             };
             // `KvCore.tla` models R4 private duplicate retention on duplicate commits rather than
@@ -567,6 +587,7 @@ impl Driver {
             keys,
             positions,
             readers,
+            block_positions,
         };
 
         Self {
@@ -906,8 +927,10 @@ impl Driver {
                 let oid = self.tla_owner_to_rust[o];
                 let at = pos_index(&self.cfg, p);
 
-                // `Grow` of the owner's KV context through the position: one block, whose page
-                // the allocator places at the unit the model took (`Obtain`: a free one).
+                // `Grow` of the owner's KV context through the position's last request position:
+                // one block, whose page the allocator places at the unit the model took
+                // (`Obtain`: a free one).
+                let through = (at + 1) * self.cfg.block_positions(&gm.epoch);
                 let stamp = self.pool.group_completed(gm.client, gm.gid).unwrap_or(0) + 1;
                 self.take_request(
                     q,
@@ -915,7 +938,7 @@ impl Driver {
                     Request::Grow {
                         group: gm.gid,
                         stamp,
-                        items: vec![(oid, vec![(0, at + 1)])],
+                        items: vec![(oid, vec![(0, through)])],
                     },
                 );
                 let tla_u = post.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str().to_owned();
@@ -927,7 +950,7 @@ impl Driver {
                     rid,
                     Completion::Place {
                         owner: oid,
-                        through: at + 1,
+                        through,
                         blocks: vec![(0, at, vec![page])],
                     },
                 ));

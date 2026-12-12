@@ -1659,6 +1659,7 @@ def check(job):
         "Units": "<- TraceUnits", "Slots": "<- TraceSlots", "HostUnits": "<- TraceHostUnits",
         "Keys": "<- TraceKeys", "Owners": "<- TraceOwners", "Groups": "<- TraceGroups",
         "Positions": "<- TracePositions", "Epochs": "<- TraceEpochs", "Handoffs": "= TRUE",
+        "Covers": "<- SamePositions",
         "Stamping": "<- TraceGroups", "SlotGroup": "<- TraceSlotGroup",
         "GroupEpoch": "<- TraceGroupEpoch", "OwnerEpoch": "<- TraceOwnerEpoch",
         "GroupMemory": "<- TraceGroupMemory", "UnitRegion": "<- TraceUnitRegion",

@@ -90,7 +90,15 @@ CONSTANTS
     Readers,     \* [Groups -> SUBSET Groups]: the groups that read the class an owner of
                  \* the group holds, in a memory of their own
     \* @type: Bool;
-    Handoffs     \* whether the control plane lends owners and imports blocks from lends
+    Handoffs,    \* whether the control plane lends owners and imports blocks from lends
+    \* @type: <<Str, Str>> -> (Str -> Set(Str));
+    Covers       \* [Epochs \X Epochs -> [Positions -> SUBSET Positions]]: the positions of
+                 \* a lender's table, of the second epoch, whose blocks an importing block at a
+                 \* position of the first epoch's table reads: those that hold the request
+                 \* positions it covers, as each epoch's layout states the positions of a block
+                 \* (`storage::covering`); the position itself when both state the same. A
+                 \* position past a request's last one holds no block to read and is not
+                 \* stated (`BufferPool::lent_reads`)
 
 VARIABLES
     \* The buffer pool.
@@ -197,6 +205,12 @@ OwnSession(o, e) == "H7" \in Hazards \/ OwnerEpoch[o] = e
 Memories == {GroupMemory[g] : g \in Groups}
 AllParts == [g \in Groups |-> HostParts]
 NoReaders == [g \in Groups |-> {}]
+(* Every epoch's blocks cover as many request positions: an importing      *)
+(* block reads the lent block at its own position.                         *)
+SamePositions == [x \in Epochs \X Epochs |-> [p \in Positions |-> {p}]]
+(* The positions of lender l's table whose blocks the block of owner o at  *)
+(* position p reads in an import (`BufferPool::lent_reads`).               *)
+LentAt(o, l, p) == Covers[<<OwnerEpoch[o], OwnerEpoch[l]>>][p]
 (* Whether a configuration has groups that read in another memory: only    *)
 (* then does the control plane issue crossings.                            *)
 Crosses == \E g \in Groups : Readers[g] # {}
@@ -1126,11 +1140,14 @@ Revoked(t) ==
                    member, valid, vis, plane>>
 
 (* `Import`: the blocks of owner o at the positions ps are new private     *)
-(* blocks that a task of the Transfer Server writes from the blocks at the *)
-(* same positions of the lend of owner l, a lend of this pool whose blocks *)
-(* the task holds (R9), or with l = NONE from a lend of another host's    *)
-(* pool, which that pool's server lends (`Borrow` there). A lend of this   *)
-(* pool must stand and hold every position, or the import fails at once.   *)
+(* blocks that a task of the Transfer Server writes from the blocks of the *)
+(* lend of owner l that hold the same request positions (`LentAt`: the    *)
+(* block at the same position when both layouts' blocks cover as many     *)
+(* positions, else half of one or several), a lend of this pool whose      *)
+(* blocks the task holds (R9), or with l = NONE from a lend of another     *)
+(* host's pool, which that pool's server lends (`Borrow` there). A lend of *)
+(* this pool must stand and hold every position read, or the import fails  *)
+(* at once.                                                                *)
 (* R1: the positions are free and the owner takes no other request until   *)
 (* the task ends. All or none of the blocks are taken, each a free unit of *)
 (* the owner's region or, once the region has none free, an evictable one, *)
@@ -1145,13 +1162,16 @@ Import(o, ps, l) ==
                    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
     /\ l # NONE => /\ ps # {}
                    /\ \E t \in tasks : /\ t.kind = "lend" /\ t.o = l
-                                       /\ \A p \in ps : table[l][p] # Empty \/ HostAt(t, p)
+                                       /\ \A p \in ps : /\ LentAt(o, l, p) # {}
+                                                       /\ \A q \in LentAt(o, l, p) :
+                                                            table[l][q] # Empty \/ HostAt(t, q)
                    /\ ~Swapping(l)
     /\ \E w \in [ps -> RegionUnits(o)] :
          LET lend == CHOOSE t \in tasks : t.kind = "lend" /\ t.o = l
-             source(p) == IF table[l][p] # Empty THEN table[l][p].u ELSE HostBlock(lend, p)
+             source(q) == IF table[l][q] # Empty THEN table[l][q].u ELSE HostBlock(lend, q)
              taken == {w[p] : p \in ps}
-             reads == IF l = NONE THEN {} ELSE {source(p) : p \in ps}
+             reads == IF l = NONE THEN {}
+                      ELSE {source(q) : q \in UNION {LentAt(o, l, p) : p \in ps}}
          IN /\ \A p, q \in ps : p # q => w[p] # w[q]
             /\ taken \subseteq free
             /\ cache' = cache
@@ -1183,7 +1203,9 @@ ImportReturn(o, l) ==
 
 (* Streaming follow (`Request::Import { follow: true }`): reads only       *)
 (* committed (`shared`) blocks of running (non-moving) owner l (or remote  *)
-(* l = NONE) into free positions ps of owner o. Uses the same `import`     *)
+(* l = NONE) into free positions ps of owner o, each from every committed  *)
+(* block of l that holds its request positions (`LentAt`); a position some *)
+(* of whose lent blocks are not committed waits. Uses the same `import`    *)
 (* task lifecycle (`ImportEnd`, `ImportLost`, `LostEnd`), holding its      *)
 (* source and destination units until `ImportEnd` (R9) and leaving zero    *)
 (* block references once ended or cancelled.                               *)
@@ -1195,10 +1217,13 @@ Follow(o, ps, l) ==
                    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
     /\ l # NONE => /\ ostate[l] = "live"
                    /\ ~Moving(l)
-                   /\ \A p \in ps : table[l][p] # Empty /\ table[l][p].k = "shared"
+                   /\ \A p \in ps : /\ LentAt(o, l, p) # {}
+                                   /\ \A q \in LentAt(o, l, p) :
+                                        table[l][q] # Empty /\ table[l][q].k = "shared"
     /\ \E w \in [ps -> RegionUnits(o)] :
          LET taken == {w[p] : p \in ps}
-             reads == IF l = NONE THEN {} ELSE {table[l][p].u : p \in ps}
+             reads == IF l = NONE THEN {}
+                      ELSE {table[l][q].u : q \in UNION {LentAt(o, l, p) : p \in ps}}
          IN /\ \A p, q \in ps : p # q => w[p] # w[q]
             /\ taken \subseteq free
             /\ cache' = cache
@@ -1344,8 +1369,9 @@ Transfer(o, e) ==
     /\ UNCHANGED <<ogroup, cache, hcache, deferred, copies, ncopy, valid, vis, trial, member, plane>>
 
 (* An import by the name of a transferred lend's owner l: owner o of the   *)
-(* importing session reads the host blocks at positions ps from the       *)
-(* borrow that holds them, into new private blocks, as `Import` does.     *)
+(* importing session reads, for positions ps, the host blocks the borrow   *)
+(* holds at the positions that hold their request positions (`LentAt`),    *)
+(* into new private blocks, as `Import` does.                              *)
 TransferImport(o, ps, l) ==
     /\ Handoffs
     /\ ps # {}
@@ -1354,10 +1380,10 @@ TransferImport(o, ps, l) ==
                    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
     /\ \E b \in tasks :
          /\ b.kind = "borrow" /\ b.o = l /\ b.to = OwnerEpoch[o]
-         /\ \A p \in ps : HostAt(b, p)
+         /\ \A p \in ps : LentAt(o, l, p) # {} /\ \A q \in LentAt(o, l, p) : HostAt(b, q)
          /\ \E w \in [ps -> RegionUnits(o)] :
               LET taken == {w[p] : p \in ps}
-                  reads == {HostBlock(b, p) : p \in ps}
+                  reads == {HostBlock(b, q) : q \in UNION {LentAt(o, l, p) : p \in ps}}
               IN /\ \A p, q \in ps : p # q => w[p] # w[q]
                  /\ taken \subseteq free
                  /\ cache' = cache

@@ -44,6 +44,7 @@ ConstInit ==
     /\ GroupParts = [g \in {"g1", "g2", "g3"} |-> IF g = "g2" THEN {"pa", "pb"} ELSE {"pa"}]
     /\ Readers = [g \in {"g1", "g2", "g3"} |-> IF g = "g1" THEN {"g2"} ELSE {}]
     /\ Handoffs = TRUE
+    /\ Covers = [x \in {"e1", "e2"} \X {"e1", "e2"} |-> [p \in {"p1"} |-> {p}]]
 
 (* Any state that satisfies IndInv, with collections of at most three      *)
 (* elements.                                                               *)
