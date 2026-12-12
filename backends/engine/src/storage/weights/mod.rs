@@ -80,14 +80,13 @@ mod layout;
 mod publish;
 mod tables;
 
-use platform::Background;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
+use platform::{Background, DeviceId, HandleType, Protection, Quiet, Stream};
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::protocol::Sharing;
