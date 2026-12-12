@@ -9,6 +9,7 @@ use proto::config::{ParallelConfig, WorkerGroupConfig, WorkerGroupId, WorkerRank
 
 use super::ask;
 use super::{by_host, drain, promote, release, state_growth};
+use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::process::updates::operations::tests::{
     KV_UNITS, Node, SEGMENT_UNITS, UNIT_BYTES, segment,
 };
@@ -17,6 +18,54 @@ use testkit::LONG;
 
 /// The epoch whose sessions read what the buffer pool holds, beside the engines of each case.
 const READER: u64 = 9;
+
+#[test]
+fn cancelling_an_epoch_releases_outstanding_resize_waits_and_preserves_ready_replies() {
+    let signal = std::sync::Arc::new(CancelSignal::new().unwrap());
+    let mut context = EpochContext::default();
+    context.cancel = Some(std::sync::Arc::clone(&signal));
+    let _entered = context.enter();
+
+    // Keep both senders live. Only cancellation can end these outstanding waits.
+    let (ready, waiting) = crossbeam_channel::unbounded();
+    let (done, results) = crossbeam_channel::unbounded();
+    std::thread::scope(|scope| {
+        for region in [0, 1] {
+            let context = context.clone();
+            let ready = ready.clone();
+            let done = done.clone();
+            scope.spawn(move || {
+                let _entered = context.enter();
+                let (sender, reply) = crossbeam_channel::bounded(1);
+                ready.send(sender).unwrap();
+                done.send(super::reached(vec![(0, region, reply)])).unwrap();
+            });
+        }
+        let _first = waiting.recv_timeout(LONG).unwrap();
+        let _second = waiting.recv_timeout(LONG).unwrap();
+        signal.trigger();
+        for _ in 0..2 {
+            let error = results.recv_timeout(LONG).unwrap().unwrap_err();
+            assert!(error.to_string().contains("cancelled"), "{error:#}");
+        }
+    });
+
+    // A reply or disconnect already visible to the caller has its own outcome.
+    let (sender, reply) = crossbeam_channel::bounded(1);
+    sender.send(KV_UNITS).unwrap();
+    assert_eq!(
+        super::reached(vec![(0, 1, reply)]).unwrap(),
+        [(1, KV_UNITS)]
+    );
+
+    let (sender, reply) = crossbeam_channel::bounded(1);
+    drop(sender);
+    let stopped = super::reached(vec![(0, 1, reply)]).unwrap_err();
+    assert!(
+        stopped.to_string().contains("scheduler 0 has stopped"),
+        "{stopped:#}"
+    );
+}
 
 #[test]
 fn a_drain_with_no_request_replies_at_once() {
