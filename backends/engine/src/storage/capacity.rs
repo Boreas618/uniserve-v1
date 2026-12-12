@@ -197,24 +197,17 @@ impl CapacityPlanner {
         bytes.max(1).next_multiple_of(granularity.max(1))
     }
 
-    /// Pure accounting calculation for [`Self::process_bytes`]: subtracts VMM physical allocations
-    /// (`platform::created_bytes`, covering segments, slabs, device allocations, and graph pools)
-    /// and private VMM pages (`platform::private::nvml_counted_bytes`) from NVML process usage.
-    pub(crate) const fn process_bytes_from(nvml_process: u64, retained: u64, private: u64) -> u64 {
-        nvml_process
-            .saturating_sub(retained)
-            .saturating_sub(private)
-    }
-
-    /// The device bytes this process holds on `device` beside its VMM pools, its private VMM
+    /// The device bytes live serving holds on `device` beside its VMM pools, its private VMM
     /// allocations, and the storages the Storage Server retains: its CUDA context, its loaded
     /// modules, its instantiated CUDA graphs, and its NCCL communicators.
     ///
-    /// The figure is NVML's usage of the process, less every `cuMemCreate` physical allocation the
+    /// The figure is NVML's usage of the process less every `cuMemCreate` physical allocation the
     /// process holds (`platform::created_bytes`, including Storage Server segments, slab pools,
-    /// device allocations, and every rank's `VirtualPool`/`GraphPool`), and less the live physical
-    /// pages booked in the private VMM ledger (`platform::private::nvml_counted_bytes`). The
-    /// figure is the process's whole on the device, however many ranks it holds there.
+    /// device allocations, and every rank's `VirtualPool`/`GraphPool`), the live physical pages
+    /// booked in the private VMM ledger (`platform::private::nvml_counted_bytes`), and the driver
+    /// bytes a colocated sanitizer settled in its isolated scope, which it books under
+    /// `StorageTag::Sanitizer` outside the quota (`platform::private::serving_driver_bytes`). The
+    /// figure is serving's whole on the device, however many ranks it holds there.
     ///
     /// The caller measures after everything the process maps outside its pools exists, and waits
     /// for its streams first, so the figure counts the work it issued.
@@ -231,9 +224,7 @@ impl CapacityPlanner {
             error => Error::Cuda(error),
         })?;
 
-        let retained = platform::created_bytes(device);
-        let private = platform::private::nvml_counted_bytes(device);
-        Ok(Self::process_bytes_from(process, retained, private))
+        Ok(platform::private::serving_driver_bytes(device, process))
     }
 
     /// The bytes of a GPU's quota a starting rank of `scope` and `epoch` may divide.
@@ -853,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_from_quota_computes_immediate_and_alone_budgets_and_process_bytes() {
+    fn planner_from_quota_computes_immediate_and_alone_budgets() {
         let first = scope(0);
         let quota = quota(
             70 * GIB,
@@ -877,10 +868,6 @@ mod tests {
         let room = Room::of(&quota, 30 * GIB, 2);
         assert!(room.holds(12 * GIB, 0));
         assert!(!room.holds(12 * GIB + 1, 0));
-        assert_eq!(
-            CapacityPlanner::process_bytes_from(50 * GIB, 25 * GIB, 3 * GIB),
-            22 * GIB
-        );
     }
 
     #[test]
