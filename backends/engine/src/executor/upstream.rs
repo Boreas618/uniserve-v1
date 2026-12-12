@@ -269,14 +269,17 @@ impl Upstream {
     /// generation cancellation / link-disconnect events through `hooks`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
-    /// Three responder/worker threads beside the link: the link, which owns the connection and
+    /// Four responder/worker threads beside the link: the link, which owns the connection and
     /// hands every job to the ranks in the order it arrived; the responder, which waits for each
     /// batch and generation lifecycle job in that order (each worker takes its jobs in that order)
     /// and gives its response to the link, with the group's ended sequence as this process knows
     /// it then; the table responder, which waits for [`MainProcessRequest::Stamp`] and
     /// [`MainProcessRequest::Map`] in arrival order without waiting behind an in-flight batch
-    /// whose device work still runs; and the operations thread, which runs the data plane's
-    /// operations one at a time in the order they arrived. Readiness and cold-graph coordination
+    /// whose device work still runs; the copy responder, which waits in arrival order for the
+    /// stamps that end copies (those that carry a `Finish`, which a rank applies only once the
+    /// copy ended on its device: `crate::worker`, "Copies"), so a long copy holds back no other
+    /// table job's response; and the operations thread, which runs the data plane's operations
+    /// one at a time in the order they arrived. Readiness and cold-graph coordination
     /// requests ([`MainProcessRequest::Ready`], [`MainProcessRequest::ColdReady`],
     /// [`MainProcessRequest::StageCold`], [`MainProcessRequest::InstallCold`]) settle directly via
     /// atomic completion-event callbacks without any blocking responder thread or retained
@@ -305,12 +308,13 @@ impl Upstream {
             }
         }
         let mut spawned = Spawned {
-            threads: Vec::with_capacity(3),
+            threads: Vec::with_capacity(4),
         };
 
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (tables, tabled) = crossbeam_channel::unbounded::<Awaited>();
+        let (copies, copying) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
         let link_lost = Arc::new(AtomicBool::new(false));
@@ -326,6 +330,12 @@ impl Upstream {
         spawned.threads.push(respond(
             "peer-tables",
             tabled,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?);
+        spawned.threads.push(respond(
+            "peer-copies",
+            copying,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?);
@@ -373,6 +383,7 @@ impl Upstream {
                     let lanes = DispatchLanes {
                         waiting: &waiting,
                         tables: &tables,
+                        copies: &copies,
                         operations: &operations,
                         responses: &outbound,
                         wake: &outbound_wake,
@@ -585,6 +596,8 @@ fn respond_event_driven(
 struct DispatchLanes<'a> {
     waiting: &'a Sender<Awaited>,
     tables: &'a Sender<Awaited>,
+    /// The stamps that end copies ([`Upstream::serve`]).
+    copies: &'a Sender<Awaited>,
     operations: &'a Sender<Operation>,
     responses: &'a Sender<FromPeer>,
     wake: &'a service::Wake,
@@ -606,6 +619,7 @@ fn upstream_link(
     let DispatchLanes {
         waiting,
         tables,
+        copies,
         operations,
         responses,
         wake,
@@ -745,14 +759,22 @@ fn upstream_link(
                     // device (`Runner::start`), matching `WorkerExecutor`'s dedicated stamp waiter
                     // so `Commit`/`Release` stamps and subsequent `Grow`s never stall behind an
                     // active GPU batch in `waiting`.
-                    match messages::decode_requests(&requests)
+                    // A stamp that ends copies completes only once the copies ended on the ranks'
+                    // devices: it is answered on its own lane.
+                    let stamped = messages::decode_requests(&requests)
                         .map_err(|error| {
                             Error::transport_source("reading the requests of a stamp", error)
                         })
-                        .and_then(|requests| route.stamp(group, requests))
-                    {
-                        Ok(submission) => {
-                            if tables.send((id, Some(group), submission)).is_err() {
+                        .and_then(|requests| {
+                            let ends_copies = requests
+                                .iter()
+                                .any(|request| matches!(request, Request::Finish { .. }));
+                            let lane = if ends_copies { copies } else { tables };
+                            Ok((lane, route.stamp(group, requests)?))
+                        });
+                    match stamped {
+                        Ok((lane, submission)) => {
+                            if lane.send((id, Some(group), submission)).is_err() {
                                 failed = Some("the peer's table responder ended".into());
                                 break;
                             }
