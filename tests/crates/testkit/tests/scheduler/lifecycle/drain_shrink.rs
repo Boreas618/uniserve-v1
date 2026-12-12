@@ -800,6 +800,58 @@ fn a_lend_whose_import_the_pool_refuses_is_returned_and_its_request_recomputes()
     );
 }
 
+/// A continuation cancelled while it takes its lend's committed blocks in place never reaches
+/// its import. The lend still stands then, and the continuation is the one that answers it: it
+/// gives the lend back before it is forgotten, so the predecessor's drain, which has no lease to
+/// end a lend by, is responded to.
+#[test]
+fn a_continuation_cancelled_while_it_takes_its_lend_s_blocks_returns_the_lend() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut first = Deployment::tokens().no_lease().build();
+    let request = token(1, PROMPT, BUDGET);
+    let id = first.submit(request.clone());
+    first.run_until(40, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+
+    let mut target = first.beside(Deployment::tokens().no_lease());
+    target
+        .pool
+        .withhold(|request, _| matches!(request, Request::Take { .. }));
+    let mut continuation = request;
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    continuation.generated_token_ids = generated;
+    target.submit(continuation);
+    target.run_until(40, |harness| harness.pool.withheld() > 0);
+    target.apply(Message::Cancel(id, FinishReason::Cancelled));
+    target.pool.release();
+    assert!(target.finished_with(id, FinishReason::Cancelled));
+    // The pool's answers to the takes and to what follows them reach the scheduler.
+    target.run(20);
+
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after its lend's continuation was cancelled: {}",
+        first.summary()
+    );
+}
+
 /// The running requests of a lending drain (to an epoch of another layout, which gives the
 /// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
 /// each on the owner it held before the drain: none is preempted, ended early or lent.
