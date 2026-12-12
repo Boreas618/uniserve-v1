@@ -49,6 +49,22 @@ impl KvStorage {
         self.arena.dual_layout(subregion, peer_region)
     }
 
+    /// The segments of dual-arena region `region`'s own handles that its peer subregion maps,
+    /// with the peer's region number: `(peer, [(epoch, ordinal, peer slot)])`, lowest slot first;
+    /// `None` outside `"always"` dual-arena mode or for a region that is not the arena's.
+    pub(crate) fn lent_segments(&self, region: u8) -> Option<(u8, Vec<(u64, u32, u32)>)> {
+        let regions = self.regions.as_ref()?;
+        let arena_ro = regions.arena_ro?;
+        let (subregion, peer_region) = if region == regions.arena {
+            (Subregion::Mutable, arena_ro)
+        } else if region == arena_ro {
+            (Subregion::Immutable, regions.arena)
+        } else {
+            return None;
+        };
+        Some((peer_region, self.arena.lent_segments(subregion)?))
+    }
+
     /// Phase 1 (non-blocking) of a two-phase dual-arena park driven by [`hlse_core::DualPool`].
     pub(crate) fn begin_park_segments(&mut self, region: u8, count: u32) -> Result<()> {
         let subregion = self

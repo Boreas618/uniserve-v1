@@ -214,6 +214,52 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     Ok(regions)
 }
 
+/// The segments of `region` that the writable half of its dual arena maps now, after the
+/// writable half gave back, without waiting on any request, the ones it maps past the pages its
+/// running requests hold (the dual arena's peer return, `epoch::return_peer_borrowed_tail`). Empty
+/// for a region that is no dual arena's read-only half.
+fn lent_to_peer(parts: &Parts<'_>, region: &Region) -> Result<BTreeSet<storage::Segment>> {
+    let mut held = parts.binding.restructuring();
+    let Some(info) = parts.binding.dual_layout(&region.groups, region.number)? else {
+        return Ok(BTreeSet::new());
+    };
+    if info.peer_borrowed > 0 {
+        let never = || false;
+        let target = epoch::PeerReturnTarget {
+            index: region.index,
+            region: region.number,
+            reserved: region.reserved,
+            unsegmented: false,
+            name: &region.name,
+            scheduler: region.scheduler,
+            part_bytes: region.part_bytes,
+            groups: &region.groups,
+            info,
+        };
+        let options = epoch::PeerReturnOptions {
+            protect_writable: true,
+            restore_writable_headroom: true,
+            allow_partial_park: true,
+            is_cancelled: &never,
+            wait: epoch::TailWait::Immediate,
+        };
+        let _ = epoch::return_peer_borrowed_tail(
+            parts.schedulers,
+            parts.head,
+            parts.binding,
+            &mut held,
+            &target,
+            options,
+        )?;
+    }
+    let lent = parts
+        .binding
+        .lent_segments(&region.groups, region.number)?
+        .map(|(_, lent)| lent.into_iter().map(|(segment, _)| segment).collect())
+        .unwrap_or_default();
+    Ok(lent)
+}
+
 /// Asks `inbox` and waits for its one reply.
 fn ask_one<T>(
     inbox: &Sender<Message>,
@@ -305,9 +351,12 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         .count();
     plan.objects.drain(..released);
 
-    // What each region still has to give below the objects already planned.
+    // What each region still has to give below the objects already planned. A segment of a dual
+    // arena's read-only half that the writable half maps is not this region's to give: the
+    // region's part of the plan ends above it.
     let mut listed: u64 = plan.objects.iter().map(|object| object.bytes).sum();
     let mut queues: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut lent_cut: BTreeSet<u8> = BTreeSet::new();
     for (at, region) in regions.iter().enumerate() {
         let planned_floor = plan
             .objects
@@ -316,7 +365,15 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .map(|object| object.segment)
             .min()
             .unwrap_or(region.table.len());
-        let candidates: Vec<usize> = (region.tail_start.max(1)..planned_floor).rev().collect();
+        let lent = lent_to_peer(parts, region)?;
+        let mut candidates: Vec<usize> = Vec::new();
+        for segment in (region.tail_start.max(1)..planned_floor).rev() {
+            if lent.contains(&region.table[segment].0) {
+                lent_cut.insert(region.number);
+                break;
+            }
+            candidates.push(segment);
+        }
         if !candidates.is_empty() {
             queues.push((at, candidates));
         }
@@ -444,7 +501,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // region is held by an owner no hand over releases, which only the epoch's retirement does.
     // A region whose next segment a foreign owner holds gives nothing more before the epoch
     // retires: no hand over releases that owner.
-    let blocked: BTreeSet<u8> = cursors
+    let mut blocked: BTreeSet<u8> = cursors
         .iter()
         .filter(|(at, _, next)| {
             next.is_some_and(|segment| {
@@ -455,6 +512,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         })
         .map(|(at, _, _)| regions[*at].number)
         .collect();
+    // A region whose next segment the writable half of its dual arena maps gives nothing more
+    // through this plan: no hand over moves the writable half's units off it.
+    blocked.extend(lent_cut.iter().copied());
     let complete = regions.iter().all(|region| {
         let floor = region.tail_start.max(1);
         blocked.contains(&region.number)
@@ -577,6 +637,23 @@ fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) 
     let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
 
     let _held = parts.binding.restructuring();
+    // A planned segment gains no unit of the writable half while the plan stands only as long as
+    // the writable half borrows no parked handle of it; one it borrowed since is named here.
+    if let Some((_, lent)) = parts.binding.lent_segments(&region.groups, region.number)?
+        && let Some((segment, slot)) = lent.iter().find(|(segment, _)| {
+            region.table[from..]
+                .iter()
+                .any(|&(planned, _, _)| planned == *segment)
+        })
+    {
+        bail!(
+            "segment {}/{} of region {} that the release names is mapped by slot {slot} of the \
+             writable half of its dual arena",
+            segment.epoch,
+            segment.ordinal,
+            region.number
+        );
+    }
     // What the release starts from: the units the bound reached, and, for a dual arena, how many
     // of this half's handles the other half maps, which a withdrawal of their segments meets.
     let before = parts.binding.dual_layout(&region.groups, region.number)?;
