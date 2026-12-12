@@ -4054,3 +4054,80 @@ fn a_successor_refuses_a_boundary_whose_open_questions_its_pool_does_not_hold() 
         "the successor refused the boundary for another reason: {refusal}"
     );
 }
+
+/// A step that ends while the ledger's allocator answers another question leaves the step's
+/// `migrate` pending until that question closes. A handover whose snapshot falls between the
+/// step's end and the answer reaches a successor whose pool asks the pending `migrate` as the
+/// predecessor's did once the answer came: the successor takes the boundary over, and the
+/// allocator's answer to that `migrate` reaches it.
+#[test]
+fn a_migrate_pending_at_the_snapshot_is_asked_alike_in_the_successor() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    let allocate = engine.question();
+
+    // The group's batch ends while the `allocate` is open: the step's `migrate` waits for it.
+    engine.complete(1);
+    settle(&mut hosted, 20);
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    // The answer closes the `allocate`, and the pool asks the pending `migrate`.
+    engine.submit(
+        3,
+        Request::Reply {
+            question: allocate,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(2), Completion::Place { .. })
+    ));
+    let migrate = match engine.completion() {
+        (
+            RequestId(0),
+            Completion::Upcall {
+                question,
+                migrate: true,
+                ..
+            },
+        ) => question,
+        other => panic!("the pool asked no migrate: {other:?}"),
+    };
+
+    let mut successor = hand_over(&mut hosted, &snapshot).unwrap();
+    engine.submit(
+        4,
+        Request::Reply {
+            question: migrate,
+            offsets: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 40);
+    assert_eq!(successor.refused, 0);
+    assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
