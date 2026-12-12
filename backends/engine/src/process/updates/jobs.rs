@@ -526,7 +526,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 }
             }
         },
-        move |outcome: Result<GrowStep>, proc: &mut EpochLoop, background| match outcome {
+        move |outcome: Result<GrowStep>, proc: &mut EpochLoop, _| match outcome {
             Ok(GrowStep {
                 predecessor_retired,
                 next: Some(mut next),

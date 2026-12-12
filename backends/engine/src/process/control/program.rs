@@ -12,7 +12,6 @@ use super::reports::starting;
 use crate::executor::messages::RankOperation;
 use crate::process::ingress::{handlers, router};
 use crate::process::updates::generation;
-use platform::Background;
 
 /// What a program's modules take, as `EpochLoop::apply_program` classifies them: a swap at the
 /// next step boundary of the program prepared beside serving, or a generation with the modules

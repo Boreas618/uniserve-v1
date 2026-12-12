@@ -98,9 +98,7 @@ impl EpochLoop {
         );
         match kind {
             command::Kind::Prepare(prepare) => self.prepare(background, prepare),
-            command::Kind::Switch(switch) => {
-                self.switch(background, switch.generation, switch.update)
-            }
+            command::Kind::Switch(switch) => self.switch(switch.generation, switch.update),
             command::Kind::Commit(commit) => self.commit(background, commit.update),
             command::Kind::Rollback(rollback) => {
                 let reason = if rollback.reason.is_empty() {
@@ -134,7 +132,7 @@ impl EpochLoop {
                     Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
                 }
             }
-            command::Kind::Drain(drain) => self.drain(background, drain),
+            command::Kind::Drain(drain) => self.drain(drain),
             command::Kind::Promote(promote) => {
                 self.requests.recompute = promote.recompute;
                 let serving = lifecycle::serving(self.launch.engine, self.generations.generation);
@@ -193,7 +191,7 @@ impl EpochLoop {
                     next = prepare.update,
                     "a newer update's prepare discards the generation an ended update left"
                 );
-                self.discard(background, stale);
+                self.discard(stale);
             }
             Some(lifecycle::Stale::Commit) => {
                 tracing::warn!(
@@ -361,9 +359,7 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
             move |background| prepare_generation(background, inputs),
-            move |result, proc: &mut EpochLoop, background| {
-                proc.prepared(background, generation, updating, result)
-            },
+            move |result, proc: &mut EpochLoop, _| proc.prepared(generation, updating, result),
         ));
     }
 
@@ -641,7 +637,6 @@ impl EpochLoop {
 
     pub(super) fn prepared(
         &mut self,
-        background: &Background,
         generation: u64,
         update: u64,
         prepared: Result<(Prepared, Vec<String>)>,
@@ -649,13 +644,13 @@ impl EpochLoop {
         // A preparation of an update the engine no longer prepares for (rolled back, and the
         // same generation number prepared again for another) answers nothing.
         if update != self.generations.updating {
-            return self.discard(background, generation);
+            return self.discard(generation);
         }
         match prepared {
             Ok((prepared, uncompared)) => {
                 if !lifecycle::prepared(&mut self.generations.update, generation) {
                     // A rollback or a drain discarded the update while it was prepared.
-                    return self.discard(background, generation);
+                    return self.discard(generation);
                 }
                 let opens = prepared.opens;
                 self.generations.prepared = Some(prepared);
@@ -673,7 +668,7 @@ impl EpochLoop {
             }
             Err(error) => {
                 lifecycle::prepare_ended(&mut self.generations.update, generation);
-                self.discard(background, generation);
+                self.discard(generation);
                 self.report(lifecycle::prepare_failed(format!("{error:#}")));
             }
         }
@@ -681,7 +676,7 @@ impl EpochLoop {
 
     /// Discards `generation`, prepared or being prepared, on the operations thread, and grows the
     /// KV cache back into the room its preparation took and its reclaim gives back.
-    pub(super) fn discard(&mut self, background: &Background, generation: u64) {
+    pub(super) fn discard(&mut self, generation: u64) {
         self.generations.prepared = None;
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.discard(generation);
@@ -718,7 +713,7 @@ impl EpochLoop {
     /// scheduler, its hottest group of buckets as every rank captured them, then its kernels
     /// whole, the previous generation kept; `Switched` is reported then, which begins the trial,
     /// and the other groups switch during the trial ([`generation::Switching`]).
-    fn switch(&mut self, background: &Background, generation: u64, update: u64) {
+    fn switch(&mut self, generation: u64, update: u64) {
         if let Err(report) =
             lifecycle::switch(self.lifecycle, &mut self.generations.update, generation)
         {
@@ -743,7 +738,7 @@ impl EpochLoop {
         } = prepared;
         self.generations.trial_sources = sources;
         if engine.peers.upstream.is_some() {
-            return self.switched(background, generation, (shaped, numerics), Ok(None));
+            return self.switched(generation, (shaped, numerics), Ok(None));
         }
         let kept_numerics = engine.schedulers.numerics;
         let schedulers = engine.inboxes();
@@ -783,13 +778,8 @@ impl EpochLoop {
                     (kept_numerics, numerics),
                 )
             },
-            move |result, proc: &mut EpochLoop, background| {
-                proc.switched(
-                    background,
-                    generation,
-                    (shaped.map(|s| *s), numerics),
-                    result,
-                );
+            move |result, proc: &mut EpochLoop, _| {
+                proc.switched(generation, (shaped.map(|s| *s), numerics), result);
             },
         ));
     }
@@ -798,7 +788,6 @@ impl EpochLoop {
     /// ones and of kernels that compute with `numerics`, ended: on trial once it switched.
     pub(super) fn switched(
         &mut self,
-        background: &Background,
         generation: u64,
         (shaped, numerics): (Option<Shaped>, Numerics),
         switched: Result<Option<generation::Switching>>,
@@ -810,7 +799,7 @@ impl EpochLoop {
                     let reason = format!("the switch to generation {generation} failed: {error:#}");
                     self.report(lifecycle::rolled_back(reason));
                 }
-                return self.discard(background, generation);
+                return self.discard(generation);
             }
         };
 
@@ -1065,7 +1054,7 @@ impl EpochLoop {
         reason: String,
     ) {
         if !executed {
-            self.discard(background, generation);
+            self.discard(generation);
             return self.report(lifecycle::rolled_back(reason));
         }
         let Some(engine) = self.engine.as_ref() else {

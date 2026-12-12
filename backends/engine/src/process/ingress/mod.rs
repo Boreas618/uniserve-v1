@@ -1027,7 +1027,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             lane,
-            move |background| {
+            move |_| {
                 let result = (|| -> Result<Option<wire::operated::Reports>> {
                     // The request is the pooled thread's while it handles it: a service its packages
                     // call meanwhile (the media a processor reads) records its stages under the

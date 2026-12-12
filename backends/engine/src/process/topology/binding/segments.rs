@@ -192,7 +192,7 @@ impl WeightBinding {
             let cache = rank.cache.as_ref().map(Arc::clone);
             let gauge = self.kv_gauge(index);
 
-            Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
+            Box::new(move |_, _: &mut [Box<dyn Runner>]| {
                 let Some(cache) = cache else {
                     return Ok((index, None, None));
                 };
@@ -2386,7 +2386,7 @@ impl WeightBinding {
             "draining worker streams before releasing idle step pages",
             |index, rank| {
                 let cache = rank.cache.as_ref().map(Arc::clone);
-                Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
+                Box::new(move |_, _: &mut [Box<dyn Runner>]| {
                     let Some(cache) = cache else {
                         return Ok((index, None, Vec::new()));
                     };

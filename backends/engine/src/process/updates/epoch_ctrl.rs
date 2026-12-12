@@ -32,7 +32,6 @@ use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
 use crate::process::topology::start::Engine;
-use platform::Background;
 
 /// Outcome of a refused cross-epoch sanitizer succession check.
 ///
@@ -157,7 +156,7 @@ impl EpochLoop {
     /// actively reclaiming disjoint regions), then, for an engine that serves, queues KV regrow
     /// and temporary host detach on the serial operations thread. An engine that starts, is
     /// parked or drains keeps the growth for its promotion.
-    fn on_lift_reclaim(&mut self, background: &Background, gpu: [u8; 16]) {
+    fn on_lift_reclaim(&mut self, gpu: [u8; 16]) {
         let (lift_gen, cancelled_regions, all_clear) =
             lock(&self.storage.switch_host).clear_pending_with_regions(gpu);
         let Some(engine) = self.engine.as_ref() else {
@@ -221,7 +220,7 @@ impl EpochLoop {
                     false
                 }
             },
-            |should_grow, proc, background| {
+            |should_grow, proc, _| {
                 if should_grow {
                     proc.close_switch_hosts();
                     proc.request_grow(GrowTrigger::ReclaimLifted);
@@ -231,7 +230,7 @@ impl EpochLoop {
     }
 
     /// The start ended: the engine is installed, and parks or opens admission.
-    pub(in crate::process) fn started(&mut self, background: &Background, started: Result<Engine>) {
+    pub(in crate::process) fn started(&mut self, started: Result<Engine>) {
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
         let mut engine = match started {
@@ -255,13 +254,13 @@ impl EpochLoop {
         self.storage.relist_predecessor = engine.transition.relist_predecessor.take();
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
-            match operations::reclaim::ReclaimWatch::start(head, move |background, signal| {
-                let _ = control.post(move |proc, background| match signal {
+            match operations::reclaim::ReclaimWatch::start(head, move |_, signal| {
+                let _ = control.post(move |proc, _| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         proc.on_reclaim(gpu, bytes);
                     }
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
-                        proc.on_lift_reclaim(background, gpu);
+                        proc.on_lift_reclaim(gpu);
                     }
                 });
             }) {
@@ -290,8 +289,7 @@ impl EpochLoop {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control
-                            .post(move |proc, background| proc.on_lift_reclaim(background, gpu));
+                        let _ = control.post(move |proc, _| proc.on_lift_reclaim(gpu));
                     }
                 });
             }
@@ -400,7 +398,7 @@ impl EpochLoop {
         // second serial sanitizer pass.
         if let Some((sanitizer, succession)) = early_sanitized {
             self.sanitizer.handle = Some(sanitizer);
-            return self.sanitized(background, Ok(Some(succession)));
+            return self.sanitized(Ok(Some(succession)));
         }
 
         // Create the lightweight on-demand sanitizer handle pinned to Gen 0 `self.generations.options`.
@@ -418,7 +416,7 @@ impl EpochLoop {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |_| sanitizer.succeed(predecessor).map(Some),
-                |sanitized, proc: &mut EpochLoop, background| proc.sanitized(background, sanitized),
+                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(sanitized),
             ));
         }
         if let Some(predecessor) = predecessor
@@ -431,7 +429,7 @@ impl EpochLoop {
                 "epoch {predecessor}: the engine runs no sanitizer to compare with it in"
             )];
         }
-        self.start_ended(background);
+        self.start_ended();
     }
 
     /// Handles the outcome of an epoch update target's sanitizer comparison against its
@@ -441,7 +439,6 @@ impl EpochLoop {
     /// [`sanitizer::Sanitizer::verify`] on demand.
     pub(in crate::process) fn sanitized(
         &mut self,
-        background: &Background,
         sanitized: Result<Option<sanitizer::Succession>>,
     ) {
         let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
@@ -485,7 +482,7 @@ impl EpochLoop {
                     lifecycle::fault(proto::process::FaultKind::Start, reason, None),
                 );
             }
-            self.start_ended(background);
+            self.start_ended();
         }
     }
 
@@ -565,7 +562,7 @@ impl EpochLoop {
     }
 
     /// The start ended, the shadow sandbox with it: the engine parks, or opens admission.
-    pub(super) fn start_ended(&mut self, background: &Background) {
+    pub(super) fn start_ended(&mut self) {
         if !self.launch.parked() {
             return self.open_admission();
         }
@@ -712,18 +709,11 @@ impl EpochLoop {
                 }
                 opened
             },
-            move |opened, proc: &mut EpochLoop, background| {
-                proc.opened(background, promote_gen, opened)
-            },
+            move |opened, proc: &mut EpochLoop, _| proc.opened(promote_gen, opened),
         ));
     }
 
-    pub(super) fn opened(
-        &mut self,
-        background: &Background,
-        promote_gen: u64,
-        opened: Result<epoch::Opening>,
-    ) {
+    pub(super) fn opened(&mut self, promote_gen: u64, opened: Result<epoch::Opening>) {
         if self.storage.promote_gen != promote_gen {
             return;
         }
@@ -870,7 +860,6 @@ impl EpochLoop {
     /// call.
     pub(in crate::process) fn expand_arena(
         &mut self,
-        background: &Background,
         scheduler: usize,
         target: u8,
         donor: u8,
@@ -946,7 +935,7 @@ impl EpochLoop {
     /// that pauses the schedulers, whose `Resume` would end it; a thread of its own then awaits
     /// every scheduler's reply and queues the drain's end on the operations thread, behind the
     /// releases of the `Shrunk`s that preceded it.
-    pub(super) fn drain(&mut self, background: &Background, drain: proto::process::Drain) {
+    pub(super) fn drain(&mut self, drain: proto::process::Drain) {
         let overtaking_promote = self.storage.promoting
             && matches!(self.lifecycle, Lifecycle::Parked | Lifecycle::Draining);
         if overtaking_promote {
@@ -963,7 +952,7 @@ impl EpochLoop {
         self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
         let drain_gen = self.storage.drain_gen;
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.generations.update) {
-            self.discard(background, generation);
+            self.discard(generation);
             let reason =
                 format!("the engine drained before generation {generation} was switched to");
             self.report(lifecycle::rolled_back(reason));
@@ -1040,7 +1029,7 @@ impl EpochLoop {
                 };
                 (replies, idle_replies, parked_result)
             },
-            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop, background| {
+            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop, _| {
                 match parked_result {
                     Ok(parked_freed) => {
                         for (devices, bytes) in parked_freed {
@@ -1064,7 +1053,7 @@ impl EpochLoop {
                         );
                     }
                 }
-                proc.draining(background, epoch, drain_gen, replies, idle_replies);
+                proc.draining(epoch, drain_gen, replies, idle_replies);
             },
         ));
     }
@@ -1101,7 +1090,6 @@ impl EpochLoop {
     /// without schedulers (a peer) releases nothing here.
     pub(super) fn draining(
         &mut self,
-        background: &Background,
         epoch: u64,
         drain_gen: u64,
         replies: Result<Vec<Receiver<()>>>,
@@ -1121,9 +1109,9 @@ impl EpochLoop {
             }
         };
         if let Some(idle) = idle_replies.filter(|waiters| !waiters.is_empty()) {
-            self.await_drain(background, epoch, drain_gen, DrainPoint::Idle, idle);
+            self.await_drain(epoch, drain_gen, DrainPoint::Idle, idle);
         }
-        self.await_drain(background, epoch, drain_gen, DrainPoint::Finished, replies);
+        self.await_drain(epoch, drain_gen, DrainPoint::Finished, replies);
     }
 
     fn draining_now(&self, generation: u64) -> bool {
@@ -1134,7 +1122,6 @@ impl EpochLoop {
 
     fn await_drain(
         &mut self,
-        background: &Background,
         epoch: u64,
         drain_gen: u64,
         point: DrainPoint,
@@ -1272,7 +1259,7 @@ impl EpochLoop {
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
     /// withdrawn and released on the operations thread on every rank that maps it, the peers'
     /// included, and the daemon is told once per host whose devices gave memory back.
-    pub(in crate::process) fn shrunk(&mut self, background: &Background, region: u8, units: u32) {
+    pub(in crate::process) fn shrunk(&mut self, region: u8, units: u32) {
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self
             .engine
@@ -1443,12 +1430,7 @@ impl EpochLoop {
 
     /// Shrinks KV tail segments if `PrepareExperts` reported pending allocations, then starts
     /// experts on every rank.
-    pub(in crate::process) fn start_experts(
-        &mut self,
-        background: &Background,
-        front: usize,
-        id: u64,
-    ) {
+    pub(in crate::process) fn start_experts(&mut self, front: usize, id: u64) {
         let devices = std::mem::take(&mut self.storage.prepared_experts);
         if devices.values().any(|&bytes| bytes > 0)
             && let Ok((schedulers, head, binding)) = self.segment_parts()
@@ -1467,13 +1449,13 @@ impl EpochLoop {
                         wait,
                     )
                 },
-                move |result, proc: &mut EpochLoop, background| match result {
-                    Ok(()) => proc.on_ranks(background, front, id, Ok(RankOperation::StartExperts)),
+                move |result, proc: &mut EpochLoop, _| match result {
+                    Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
                     Err(error) => proc.operated(front, id, Err(error)),
                 },
             ));
         } else {
-            self.on_ranks(background, front, id, Ok(RankOperation::StartExperts));
+            self.on_ranks(front, id, Ok(RankOperation::StartExperts));
         }
     }
 }

@@ -1388,18 +1388,16 @@ impl WeightBinding {
         // without calling CUDA, NVML, or Storage Server RPCs.
         let planned = self.each("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
-            Box::new(
-                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                    let mut per_runner = Vec::new();
-                    for (runner_index, runner) in runners.iter().enumerate() {
-                        let items = runner.graphs().plan_instantiate()?;
-                        if !items.is_empty() {
-                            per_runner.push((runner_index, items));
-                        }
+            Box::new(move |_, runners: &mut [Box<dyn Runner>]| {
+                let mut per_runner = Vec::new();
+                for (runner_index, runner) in runners.iter().enumerate() {
+                    let items = runner.graphs().plan_instantiate()?;
+                    if !items.is_empty() {
+                        per_runner.push((runner_index, items));
                     }
-                    Ok((number, device, per_runner))
-                },
-            )
+                }
+                Ok((number, device, per_runner))
+            })
         })?;
 
         if planned
@@ -1443,16 +1441,14 @@ impl WeightBinding {
         let ready: Vec<Mutex<Option<_>>> = ready.into_iter().map(|v| Mutex::new(Some(v))).collect();
         self.each("installing instantiated warm-up graphs", |index, _| {
             let done = lock(&ready[index]).take().unwrap_or_default();
-            Box::new(
-                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                    for (runner_index, items) in done {
-                        if let Some(runner) = runners.get(runner_index) {
-                            runner.graphs().install_instantiated(items);
-                        }
+            Box::new(move |_, runners: &mut [Box<dyn Runner>]| {
+                for (runner_index, items) in done {
+                    if let Some(runner) = runners.get(runner_index) {
+                        runner.graphs().install_instantiated(items);
                     }
-                    Ok(())
-                },
-            )
+                }
+                Ok(())
+            })
         })?;
         Ok(())
     }
