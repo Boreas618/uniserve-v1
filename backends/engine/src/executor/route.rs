@@ -20,8 +20,19 @@
 //!   states the numbers it has ended to the group's [`Watermark`], whose smallest over the ranks
 //!   is the group's `completed`.
 //! - **One order.** A group's jobs are passed under one lock, so every rank's queue holds them in
-//!   the same order: the order their collectives need, and the order in which a completion
-//!   mapped before a batch is seen by that batch on every rank.
+//!   the same order: the order their collectives need.
+//! - **Table positions.** The completions to map and the requests to stamp are the group's
+//!   table jobs, which the group numbers from 1 in the order it hands them
+//!   ([`TableOrder`]). A batch is handed with the position of the last table job it reads the
+//!   tables behind: the last that gave or took entries of a slot its rows run on, the last
+//!   requests stamped, and the last copy or move queued, which a batch starts and carries. A
+//!   rank runs the batch once it applied that job, and the batch starts the copies and carries
+//!   the moves queued up to it, so every rank runs a batch over the same entries of its rows and
+//!   with the same copies and moves, while table jobs the batch does not read (a `Freed`,
+//!   another slot's pages) are applied before or after it as each rank finds time. Requests to
+//!   stamp are handed with the number of the last batch handed before them, and a rank applies
+//!   them once it launched that batch, so every batch that may read the entries they take away
+//!   launched first and their stamp covers it (`crate::worker::queue`, "Two lanes").
 //! - **Generations.** A generation's switch, the switch of some of its buckets ahead of the
 //!   others, its commit and its rollback reach every rank of every group, this node's workers
 //!   and once each peer link, under every group's lock: each rank takes them between the same
@@ -48,7 +59,7 @@
 //!   call of a media request ([`crate::batch::MediaRow::record`]) is no host work: every rank of
 //!   the group takes it, and the ranks of the block that computes its function compute it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -454,9 +465,64 @@ impl Drop for Route {
     }
 }
 
+/// The positions of one worker group's table jobs (module documentation, "Table positions"),
+/// kept under the lock that orders the group's jobs. A process whose ranks take the jobs
+/// another process handed numbers them in the order they arrive, which is the order they were
+/// handed in, so every process of a group states the same positions.
+#[derive(Default)]
+struct TableOrder {
+    /// The position of the last table job handed.
+    last: u64,
+    /// By slot, the position of the last table job that gave entries under the slot.
+    slots: HashMap<u32, u64>,
+    /// The position of the last table job every later batch reads the tables behind: requests
+    /// stamped, which take entries away from the slots of their owners, or a copy or a move
+    /// queued, which a later batch starts or carries.
+    every: u64,
+}
+
+impl TableOrder {
+    /// Numbers the map of `completion` under `slot` and returns its position.
+    fn map(&mut self, slot: u32, completion: &Completion) -> u64 {
+        self.last += 1;
+
+        match completion {
+            // No batch reads what a `Freed` changes: the translations of places pages left.
+            Completion::Freed { .. } => {}
+            Completion::Copy { .. } | Completion::Move { .. } => self.every = self.last,
+            _ => {
+                self.slots.insert(slot, self.last);
+            }
+        }
+        self.last
+    }
+
+    /// Numbers requests to stamp and returns their position.
+    fn stamp(&mut self) -> u64 {
+        self.last += 1;
+        self.every = self.last;
+        self.last
+    }
+
+    /// The position of the last table job handed that `batch` reads the tables behind.
+    fn behind(&self, batch: &ScheduleOutput) -> u64 {
+        let rows = batch.columns.rows.calls.iter().map(|call| call.slot);
+        let restores = batch.columns.state_copies.iter().map(|copy| copy.slot);
+        let media = batch.media.iter().map(|row| row.slot);
+        let started = batch.new_slots.iter().map(|slot| slot.slot);
+
+        rows.chain(restores)
+            .chain(media)
+            .chain(started)
+            .filter_map(|slot| self.slots.get(&slot).copied())
+            .fold(self.every, u64::max)
+    }
+}
+
 /// Serialized sequencing state of one worker group.
 struct GroupOrder {
     sequencer: Sequencer,
+    tables: TableOrder,
     /// Set once a fan-out fails after already dispatching to at least one rank; subsequent
     /// operations fail fast instead of deadlocking collectives on diverged rank sequence numbers.
     faulted: Option<String>,
@@ -466,6 +532,7 @@ impl GroupOrder {
     fn new() -> Self {
         Self {
             sequencer: Sequencer::new(),
+            tables: TableOrder::default(),
             faulted: None,
         }
     }
@@ -1661,8 +1728,9 @@ impl Route {
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
     /// block tables of every rank of `group`, under `slot`: the slot row of the request's owner on
     /// the group, or for a group that reads a class it does not write, the slot of the request's
-    /// own owner there. Every job passed to the group after it sees its entries. The submission
-    /// fails when a rank's tables refuse the pair.
+    /// own owner there. Every table job passed to the group after it, and every batch passed
+    /// after it whose rows run on the slot, sees its entries (module documentation, "Table
+    /// positions"). The submission fails when a rank's tables refuse the pair.
     ///
     /// # Errors
     ///
@@ -1678,6 +1746,7 @@ impl Route {
         let route = self.group(group)?;
         let mut order = lock(&route.next);
         order.ensure_healthy(group)?;
+        let position = order.tables.map(slot, &completion);
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
@@ -1694,7 +1763,7 @@ impl Route {
             }
         }
         for worker in &route.workers {
-            match worker.map(slot, id, request.clone(), completion.clone()) {
+            match worker.map(position, slot, id, request.clone(), completion.clone()) {
                 Ok(part) => parts.push(part),
                 Err(error) => {
                     if !parts.is_empty() {
@@ -1728,6 +1797,8 @@ impl Route {
         let route = self.group(group)?;
         let mut order = lock(&route.next);
         order.ensure_healthy(group)?;
+        // Every batch handed so far may read the entries the requests take away.
+        let behind = (order.tables.stamp(), order.sequencer.last());
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
@@ -1744,7 +1815,7 @@ impl Route {
             }
         }
         for worker in &route.workers {
-            match worker.stamp(requests.clone()) {
+            match worker.stamp(behind, requests.clone()) {
                 Ok(part) => parts.push(part),
                 Err(error) => {
                     if !parts.is_empty() {
@@ -2199,6 +2270,7 @@ impl Group {
         order: &mut GroupOrder,
     ) -> Result<Submission> {
         let host = self.host_work(&batch, named, pass)?;
+        let tables = order.tables.behind(&batch);
 
         // Which peer links run the batch: none for a batch one rank here runs alone; for host
         // work, every link when each process runs its own part, otherwise the first link and
@@ -2363,7 +2435,7 @@ impl Group {
                 } else {
                     None
                 };
-                worker.submit_prepared(sequence, Arc::clone(&own), guard, ticket)
+                worker.submit_prepared((sequence, tables), Arc::clone(&own), guard, ticket)
             } else {
                 worker.pass_guarded(sequence, pass_gate.clone())
             };
@@ -2443,4 +2515,97 @@ fn route_refusal(group: &Group, function: &str) -> Error {
          the group serve {served:?}",
         group.watermark.group().0
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use storage::runtime::{Location, Page};
+
+    use super::*;
+    use crate::batch::{BatchId, Columns, Row, Shape};
+
+    /// A decode batch whose calls run on `slots`, one row each.
+    fn batch(slots: &[u32]) -> ScheduleOutput {
+        let mut columns = Columns::default();
+        for (row, slot) in (0u32..).zip(slots) {
+            columns.rows.calls.push(Row {
+                slot: *slot,
+                function: Cow::Borrowed("decode"),
+                cache_group: 0,
+                rows: row..row + 1,
+            });
+        }
+
+        ScheduleOutput {
+            id: BatchId(1),
+            group: GroupId(0),
+            function: Cow::Borrowed("decode"),
+            kernels: 0,
+            schedule: 0,
+            revision: 0,
+            copy_budget: 0,
+            shape: Shape::decode(u32::try_from(slots.len()).unwrap(), true),
+            requests: Vec::new(),
+            columns,
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        }
+    }
+
+    fn page(offset: u64) -> Page {
+        Page {
+            arena: 0,
+            offset,
+            bytes: 4096,
+        }
+    }
+
+    #[test]
+    fn a_batch_reads_the_tables_behind_the_jobs_of_its_slots_and_no_freed_page() {
+        let mut order = TableOrder::default();
+        let placed = Completion::Attached { slot: 3 };
+
+        assert_eq!(order.map(3, &placed), 1);
+        assert_eq!(order.map(4, &Completion::Attached { slot: 4 }), 2);
+        for expected in 3..=6 {
+            let freed = Completion::Freed {
+                pages: vec![page(expected * 4096)],
+            };
+            assert_eq!(order.map(u32::MAX, &freed), expected);
+        }
+
+        // Each batch waits for the last job of its own slots, whatever was handed since.
+        assert_eq!(order.behind(&batch(&[3])), 1);
+        assert_eq!(order.behind(&batch(&[4])), 2);
+        assert_eq!(order.behind(&batch(&[3, 4])), 2);
+        assert_eq!(order.behind(&batch(&[9])), 0);
+    }
+
+    #[test]
+    fn every_batch_reads_the_tables_behind_the_last_stamp_copy_and_move() {
+        let mut order = TableOrder::default();
+        assert_eq!(order.map(3, &Completion::Attached { slot: 3 }), 1);
+
+        // Requests stamped take entries away: every later batch runs behind them.
+        assert_eq!(order.stamp(), 2);
+        assert_eq!(order.behind(&batch(&[9])), 2);
+
+        // A move is carried by a later batch, whichever slots its rows run on.
+        let moved = Completion::Move {
+            id: 1,
+            page: page(0),
+            to: Location::Page(page(4096)),
+            after: Vec::new(),
+        };
+        assert_eq!(order.map(u32::MAX, &moved), 3);
+        assert_eq!(order.behind(&batch(&[])), 3);
+
+        let freed = Completion::Freed {
+            pages: vec![page(0)],
+        };
+        assert_eq!(order.map(u32::MAX, &freed), 4);
+        assert_eq!(order.behind(&batch(&[3])), 3);
+    }
 }

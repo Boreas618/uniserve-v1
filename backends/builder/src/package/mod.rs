@@ -103,7 +103,13 @@ pub fn builtins_with_config(
     sysroot: &Path,
     config: &proto::config::BuilderConfig,
 ) -> anyhow::Result<proto::config::Package> {
-    let directory = sysroot.join(crate::sysroot::BUILTINS);
+    // The copy names every file by its canonical path, so the package is named by its canonical
+    // directory: a sysroot reached through a symbolic link (an installation prefix that passes
+    // through one) names the same files as the directory it links to.
+    let named = sysroot.join(crate::sysroot::BUILTINS);
+    let directory = named
+        .canonicalize()
+        .with_context(|| format!("resolving the built-in packages at {}", named.display()))?;
     let Read {
         digest,
         files,
@@ -348,7 +354,6 @@ fn states_dependencies(table: &toml::Table) -> bool {
 /// the lockfile of `sysroot` holds ([`seed_lock`]).
 fn resolve_path_graph(
     directory: &Path,
-    base: &Path,
     sysroot: &Path,
     policy: LockPolicy,
     config: &proto::config::BuilderConfig,
@@ -388,7 +393,7 @@ fn resolve_path_graph(
         kind: Option<String>,
     }
 
-    let root_manifest_path = base.join(MANIFEST);
+    let root_manifest_path = directory.join(MANIFEST);
     let (_, root_manifest) = manifest_at(&root_manifest_path)?
         .with_context(|| format!("reading {}: no such file", root_manifest_path.display()))?;
     ensure!(
@@ -396,14 +401,18 @@ fn resolve_path_graph(
         "the manifest is a virtual workspace, not a package"
     );
     if !root_manifest.dependencies {
-        return Ok((workspace_root(base), vec![base.to_path_buf()], false));
+        return Ok((
+            workspace_root(directory),
+            vec![directory.to_path_buf()],
+            false,
+        ));
     }
 
     // The graph resolved before stands while the lockfile and every manifest it read hold what
     // they held then ([`index::Graph`]): an edit of options or of sources leaves it. Each is
     // checked by its stat and its manifest's facts, so a graph that stands costs a stat per
     // manifest, on several threads, and parses nothing.
-    if let Some(entry) = index::graph(base)
+    if let Some(entry) = index::graph(directory)
         && lockfile_digest(&entry.workspace_root.join(LOCKFILE))? == entry.lockfile_hash
         && service::fork_join(&entry.manifests, |(path, expected)| {
             manifest_at(path)
@@ -417,7 +426,7 @@ fn resolve_path_graph(
         return Ok((entry.workspace_root, entry.directories, entry.interface));
     }
 
-    let root = workspace_root(base);
+    let root = workspace_root(directory);
     let lockfile = root.join(LOCKFILE);
     // Run strictly read-only `--locked` first whenever `Cargo.lock` exists. Only update
     // `Cargo.lock` when the caller explicitly requested `LockPolicy::UpdateIfStale` AND the
@@ -528,7 +537,7 @@ fn resolve_path_graph(
         .collect::<anyhow::Result<Vec<_>>>()?;
     let lockfile_hash = lockfile_digest(&metadata.workspace_root.join(LOCKFILE))?;
     index::keep_graph(
-        base,
+        directory,
         index::Graph {
             workspace_root: metadata.workspace_root.clone(),
             lockfile_hash,
@@ -790,10 +799,12 @@ impl Content {
 /// packages belong to that is no package of them, and the toolchain and cargo configuration files
 /// cargo and rustup read in the root package's directory and its parents, each the same way. A
 /// manifest is covered without the deployment's options ([`bare_manifest`]). The files are
-/// returned by their absolute paths, the root package's under `directory`: a node of the
+/// returned by their canonical paths, as cargo states them, and `directory` must be canonical
+/// itself (`std::fs::canonicalize`), so the root package's files lie under it: a node of the
 /// deployment writes them at those paths under its copy of the source (`service::source_copy`)
-/// and builds the module there. A package outside the sysroot `sysroot`'s workspace that cargo
-/// resolves is resolved with the sysroot's registry versions ([`seed_lock`]).
+/// and builds the module there, each file at its place relative to every other. A package
+/// outside the sysroot `sysroot`'s workspace that cargo resolves is resolved with the sysroot's
+/// registry versions ([`seed_lock`]).
 ///
 /// A file's SHA-256 is the index's when its `stat` is the one the index recorded ([`index`]), so
 /// reading a package again reads only the files that changed and the manifests; the bytes of
@@ -813,6 +824,11 @@ impl Content {
 /// from.
 /// Strictly read-only package source inspection (`LockPolicy::ReadOnly`): never creates or
 /// rewrites `Cargo.lock` in the package's source tree.
+///
+/// # Errors
+///
+/// Fails when `directory` is not a canonical path, and when the package cannot be resolved or
+/// read.
 pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     source_with_policy(
         directory,
@@ -859,19 +875,22 @@ pub fn source_with_policy(
         File(u64, [u8; 32]),
     }
 
-    // Cargo states canonical manifest paths. The root package's files are named by their place
-    // in it, so copies of one source at two places have one digest, and returned under
-    // `directory` as the deployment names it; a file outside it by its own path.
-    let base = directory
-        .canonicalize()
-        .unwrap_or_else(|_| directory.to_path_buf());
+    // Cargo states canonical paths: of every package's manifest and of the workspace a package
+    // inherits from. Every file of the copy is named by its canonical path, the root package's
+    // too, so each file keeps its place relative to every other, and a root package reached
+    // through a symbolic link (an installation prefix, `HLSE_SYSROOT` or a deployment's directory
+    // that passes through one) still lies in the workspace its manifest inherits from. The digest
+    // names files relative to their covered root ([`cover_root`]), so copies of one source at two
+    // places still have one digest.
+    ensure!(
+        directory.canonicalize().ok().as_deref() == Some(directory),
+        "the package directory {} is not a canonical path: a package's copy names each file by \
+         its canonical path, and the caller names the package by its canonical directory",
+        directory.display()
+    );
     let (workspace_root, directories, module) = service::logging::timed("resolve", || {
-        resolve_path_graph(directory, &base, sysroot, policy, config)
+        resolve_path_graph(directory, sysroot, policy, config)
     })?;
-    let placed = |file: &Path| match file.strip_prefix(&base) {
-        Ok(inside) => directory.join(inside),
-        Err(_) => file.to_path_buf(),
-    };
 
     // Every path package listed, then every file of them digested, each on several threads: a
     // read of a package again costs a stat per file and per directory, each a round trip of a
@@ -919,10 +938,9 @@ pub fn source_with_policy(
     let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
     if let Some((length, digest)) = index::digest_if_present(&lockfile)? {
-        let placed_path = placed(&lockfile);
-        covered_paths.push((placed_path.clone(), (length, digest)));
+        covered_paths.push((lockfile.clone(), (length, digest)));
         source.insert(
-            placed_path,
+            lockfile.clone(),
             Content::File {
                 path: lockfile,
                 digest,
@@ -933,7 +951,6 @@ pub fn source_with_policy(
     for (&(package, path), digested) in files.iter().zip(digested) {
         let root = &directories[package];
         let file = root.join(path);
-        let placed_path = placed(&file);
         let digest = match digested {
             Digested::Kernel(digest) => {
                 let kernel = path.strip_prefix(KERNELS).unwrap_or(path);
@@ -941,15 +958,15 @@ pub fn source_with_policy(
                 continue;
             }
             Digested::Manifest(digest, length, bare) => {
-                covered_paths.push((placed_path.clone(), (length, bare)));
+                covered_paths.push((file.clone(), (length, bare)));
                 digest
             }
             Digested::File(length, digest) => {
-                covered_paths.push((placed_path.clone(), (length, digest)));
+                covered_paths.push((file.clone(), (length, digest)));
                 digest
             }
         };
-        source.insert(placed_path, Content::File { path: file, digest });
+        source.insert(file.clone(), Content::File { path: file, digest });
     }
     for (root, held) in directories.iter().zip(held) {
         if held.is_empty() {
@@ -971,9 +988,9 @@ pub fn source_with_policy(
             .collect::<anyhow::Result<Vec<Option<PathBuf>>>>()?
             .into_iter()
             .flatten()
-            .filter(|manifest| !source.contains_key(&placed(manifest)))
+            .filter(|manifest| !source.contains_key(manifest))
             .collect();
-    for ancestor in base.ancestors() {
+    for ancestor in directory.ancestors() {
         for name in ["rust-toolchain.toml", ".cargo/config.toml"] {
             let file = ancestor.join(name);
             if file.is_file() {
@@ -982,7 +999,6 @@ pub fn source_with_policy(
         }
     }
     for file in beside {
-        let placed_path = placed(&file);
         let content = if file.file_name() == Some(MANIFEST.as_ref()) {
             // The copy holds the workspace of its own packages, which its digest covers.
             let bytes =
@@ -991,7 +1007,7 @@ pub fn source_with_policy(
                 .with_context(|| format!("reading {}", file.display()))?;
             let bare =
                 bare_manifest(&copied).with_context(|| format!("reading {}", file.display()))?;
-            covered_paths.push((placed_path.clone(), (bare.len() as u64, sha256(&bare))));
+            covered_paths.push((file.clone(), (bare.len() as u64, sha256(&bare))));
             Content::Workspace {
                 path: file.clone(),
                 digest: sha256(&bytes),
@@ -999,13 +1015,13 @@ pub fn source_with_policy(
             }
         } else {
             let (length, digest) = index::digest(&file)?;
-            covered_paths.push((placed_path.clone(), (length, digest)));
+            covered_paths.push((file.clone(), (length, digest)));
             Content::File {
                 path: file.clone(),
                 digest,
             }
         };
-        source.insert(placed_path, content);
+        source.insert(file, content);
     }
 
     let cover = cover_root(directory, |path| source.contains_key(path));
@@ -1398,7 +1414,29 @@ mod tests {
     /// holds, and every one of them resolves offline.
     #[test]
     fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
-        let builtins = builtins(checkout()).unwrap();
+        loads_as_a_workspace(&builtins(checkout()).unwrap());
+    }
+
+    /// A sysroot reached through a symbolic link (an installation prefix that passes through
+    /// one) reads the built-in packages it links to: the same source, whose copy keeps the root
+    /// package inside the workspace it inherits from, so cargo loads the copy on its own.
+    #[test]
+    fn a_sysroot_behind_a_symbolic_link_reads_the_packages_it_links_to() {
+        let links = tempfile::tempdir().unwrap();
+        let sysroot = links.path().join("share-hlse");
+        std::os::unix::fs::symlink(checkout(), &sysroot).unwrap();
+
+        let linked = builtins(&sysroot).unwrap();
+        let direct = builtins(checkout()).unwrap();
+        assert_eq!(linked.digest, direct.digest);
+        assert_eq!(linked.directory, direct.directory);
+        loads_as_a_workspace(&linked);
+    }
+
+    /// Writes the copy of `builtins`' source into a scratch directory by its files' paths and
+    /// loads the root package there with `cargo metadata`, which fails when the copy does not
+    /// hold the root package inside its workspace.
+    fn loads_as_a_workspace(builtins: &proto::config::Package) {
         let placed = tempfile::tempdir().unwrap();
         let directory = Path::new(&builtins.directory);
         for (path, bytes) in copy::read(&builtins.digest, directory).unwrap() {
@@ -1408,6 +1446,7 @@ mod tests {
         }
         let directory = copy::relative(&builtins.directory).unwrap();
         let copy = placed.path().join(directory);
+        assert!(copy.join(MANIFEST).is_file());
         let lockfile = workspace_root(&copy).join(LOCKFILE);
         metadata(
             &copy,

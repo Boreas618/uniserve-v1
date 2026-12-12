@@ -7895,8 +7895,9 @@ impl arena::Move {
 impl BufferPool {
     /// The tokens of every question the ledgers have open and every move they have in flight
     /// ([`arena::Arenas::outstanding`]), for a backend that resumes the pool from an image
-    /// ([`BufferPool::resume`]).
-    pub(crate) fn outstanding(&self) -> Vec<Output> {
+    /// ([`BufferPool::resume`]), and for a handover that holds a successor's pool to its
+    /// predecessor's.
+    pub fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
         for (name, ledger) in self.paging.ledgers.iter() {
             let tag_arena = self.upcall_arena(*name, ledger.lessee(), ledger.first_arena());
@@ -7916,5 +7917,17 @@ impl BufferPool {
             }
         }
         outstanding
+    }
+}
+
+impl BufferPool {
+    /// The queue pair that holds the lease of the ledger holding arena region `arena`, if such a
+    /// ledger exists: the lessee whose allocator the ledger asks from now on. A backend reads it
+    /// after a `Request::Lease { arena }` to learn whether the lease passed
+    /// (the pool leaves the lessee as it was when it refuses the lease).
+    pub fn lessee_of(&self, arena: u32) -> Option<QueueId> {
+        let region = u8::try_from(arena).ok()?;
+        let index = self.arena_ledger(region)?;
+        Some(self.paging.ledgers.val_at(index).lessee())
     }
 }

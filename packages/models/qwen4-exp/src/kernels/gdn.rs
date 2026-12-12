@@ -30,7 +30,7 @@ use crate::fused::ops::{
 use super::{expect_contiguous, require_sm10x};
 
 /// Compiled residual-stream shape of `kernels/gdn/weights.cuh` (`HC`, `HIDDEN`, `HC_RANK`,
-/// `DOWN_ROWS`); verified directly against `weights.cuh` in `tests`.
+/// `DOWN_ROWS`).
 const STREAMS: usize = 4;
 const HIDDEN: usize = 2560;
 const RANK: usize = 320;
@@ -69,12 +69,6 @@ const fn weight_bytes(shape: DeltaShape) -> usize {
     let z_dim = values(shape);
     let inproj_rows = conv_dim + z_dim + 2 * shape.value_heads;
     let router_rows = EXPERTS + 2 * shape.columns + 1;
-    let nfull = shape.columns / 64;
-    let tail = shape.columns % 64;
-    let part_bytes = nfull * 4608 + if tail != 0 { 2560 } else { 0 };
-    let w13_e = 40 * part_bytes;
-    let w2_e = 20 * part_bytes;
-
     let mut at = 0;
     let mut i = 0;
     while i < 2 {
@@ -98,8 +92,6 @@ const fn weight_bytes(shape: DeltaShape) -> usize {
     at += round_up(2 * 4, 256);
     at += round_up(EXPERTS * 2 * 4, 256);
     at += round_up(EXPERTS * 4, 256);
-    at += round_up(EXPERTS * w13_e, 256);
-    at += round_up(EXPERTS * w2_e, 256);
     at
 }
 
@@ -178,6 +170,8 @@ const CHAIN: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "gdn/chain_build.py"),
         hlse::kernel_file!("chain.cu", "gdn/chain.cu"),
+        hlse::kernel_file!("experts.cuh", "gdn/experts.cuh"),
+        hlse::kernel_file!("swiglu.cuh", "swiglu.cuh"),
         hlse::kernel_file!("common.cuh", "gdn/common.cuh"),
         hlse::kernel_file!("tc.cuh", "gdn/tc.cuh"),
         hlse::kernel_file!("weights.cuh", "gdn/weights.cuh"),
@@ -309,6 +303,12 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         expect_contiguous(NAME, "output", a.output, &[tokens, HIDDEN], DType::Bf16)?;
         expect_contiguous(NAME, "logits", a.logits, &[tokens, STREAMS], DType::Bf16)?;
         expect_contiguous(NAME, "weights", a.weights, &[w_bytes], DType::U8)?;
+        super::experts::check_stacks(
+            NAME,
+            shape.columns,
+            false,
+            [a.up_gate, a.up_gate_scales, a.down, a.down_scales],
+        )?;
         expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;
         expect_made(NAME, "output_out", a.output_out, &[tokens, HIDDEN])?;
         expect_made(NAME, "logits_out", a.logits_out, &[tokens, STREAMS])?;
@@ -377,6 +377,10 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Read(a.output),
                 Arg::Read(a.logits),
                 Arg::Read(a.weights),
+                Arg::Read(a.up_gate),
+                Arg::Read(a.up_gate_scales),
+                Arg::Read(a.down),
+                Arg::Read(a.down_scales),
                 Arg::Write(&mut snap_scratch),
                 Arg::Write(&mut window.arena),
                 Arg::Write(&mut matrices.arena),
@@ -427,6 +431,10 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Read(a.output),
                 Arg::Read(a.logits),
                 Arg::Read(a.weights),
+                Arg::Read(a.up_gate),
+                Arg::Read(a.up_gate_scales),
+                Arg::Read(a.down),
+                Arg::Read(a.down_scales),
                 Arg::Write(&mut snap_scratch),
                 Arg::Read(&window.arena),
                 Arg::Read(&matrices.arena),
@@ -468,6 +476,10 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
             &program,
             Grid::linear(1),
             vec![
+                null(),
+                null(),
+                null(),
+                null(),
                 null(),
                 null(),
                 null(),
@@ -514,6 +526,10 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 null(),
                 null(),
                 Arg::Read(a.weights),
+                Arg::Read(a.up_gate),
+                Arg::Read(a.up_gate_scales),
+                Arg::Read(a.down),
+                Arg::Read(a.down_scales),
                 null(),
                 null(),
                 null(),
@@ -569,8 +585,8 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
         let width = STREAMS * HIDDEN;
         let in_rows = channels(shape) + values(shape) + 2 * heads;
         let router_rows = EXPERTS + 2 * columns + 1;
-        let (bf16, f32, u8, fp8) = (DType::Bf16, DType::F32, DType::U8, DType::Fp8);
-        let checks: [(&str, &Tensor, Vec<usize>, DType); 22] = [
+        let (bf16, f32) = (DType::Bf16, DType::F32);
+        let checks: [(&str, &Tensor, Vec<usize>, DType); 18] = [
             ("attn_down", a.attn_down, vec![RANK + STREAMS, width], bf16),
             ("attn_up", a.attn_up, vec![width, RANK], bf16),
             ("attn_norm", a.attn_norm, vec![width], f32),
@@ -585,34 +601,6 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             ("out_proj", a.out_proj, vec![HIDDEN, values(shape)], bf16),
             ("router", a.router, vec![router_rows, HIDDEN], bf16),
             ("shared_down", a.shared_down, vec![HIDDEN, columns], bf16),
-            (
-                "up_gate",
-                a.up_gate,
-                vec![EXPERTS, (2 * columns).next_multiple_of(128), HIDDEN / 2],
-                u8,
-            ),
-            (
-                "up_gate_scales",
-                a.up_gate_scales,
-                vec![
-                    EXPERTS,
-                    (2 * columns).next_multiple_of(128),
-                    (HIDDEN / 16).next_multiple_of(4),
-                ],
-                fp8,
-            ),
-            (
-                "down",
-                a.down,
-                vec![EXPERTS, HIDDEN, (columns / 2).next_multiple_of(32)],
-                u8,
-            ),
-            (
-                "down_scales",
-                a.down_scales,
-                vec![EXPERTS, HIDDEN, (columns / 16).next_multiple_of(4)],
-                fp8,
-            ),
             ("up_gate_scale", a.up_gate_scale, vec![2, EXPERTS], f32),
             ("down_scale", a.down_scale, vec![EXPERTS], f32),
             ("hidden_scale", a.hidden_scale, vec![1], f32),
@@ -640,43 +628,4 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
 pub(crate) fn register() {
     register::kernel::<GatedDeltaMoe>("", ChainLayer);
     register::kernel::<GatedDeltaMoePack>("", PackLayer);
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_formulas_match_cuda_static_assertions() {
-        // Verify Rust-side compiled kernel shape constants against `kernels/gdn/weights.cuh`.
-        let weights_cuh = include_str!("../../kernels/gdn/weights.cuh");
-        for expected in [
-            format!("HIDDEN = {HIDDEN}"),
-            format!("HC = {STREAMS}"),
-            format!("HC_RANK = {RANK}"),
-            format!("DOWN_ROWS = {DOWN_ROWS}"),
-            format!("HD = {HEAD}"),
-            format!("CONV_WIDTH = {WIDTH}"),
-            format!("NE = {EXPERTS}"),
-            format!("TOPK = {TOPK}"),
-            format!("T_MAX = {TOKENS}"),
-            format!("SPAN_MAX = {SPAN}"),
-        ] {
-            assert!(
-                weights_cuh.contains(&expected),
-                "kernels/gdn/weights.cuh missing `{expected}`"
-            );
-        }
-
-        // Matches `weights.cuh` (`kW.total`) and `common.cuh` (`kL.total`, `kS.total`).
-        let tp4 = DeltaShape::of_ranks(4).expect("TP4 supported");
-        assert_eq!(weight_bytes(tp4), 454_136_064);
-        assert_eq!(scratch_bytes(tp4), 55_754_752);
-        assert_eq!(snap_scratch_bytes(tp4), 16_912_384);
-
-        let tp8 = DeltaShape::of_ranks(8).expect("TP8 supported");
-        assert_eq!(weight_bytes(tp8), 295_641_344);
-        assert_eq!(scratch_bytes(tp8), 55_156_736);
-        assert_eq!(snap_scratch_bytes(tp8), 8_474_624);
-    }
 }

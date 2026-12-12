@@ -19,6 +19,12 @@
 //!   boundary from being placed.
 //! - The tokens of what the pool asked its queue pairs' allocators are kept ([`Held`]): they are
 //!   in the snapshot's image, and the replay takes what the logged inputs asked and answered.
+//!   The thread and the replay change the pool and the tokens by the same functions ([`take`],
+//!   [`grant`], [`withdraw`]), so a logged input changes the successor's pool as it changed the
+//!   predecessor's: a request that passes a lease displaces the previous lessee's questions in
+//!   both. Which questions were displaced before the snapshot is no state of the pool, so the
+//!   boundary passes it. A replayed `Open`, grant or withdrawal answers as the predecessor's pool
+//!   answered it, or the replay fails and no successor serves the pool.
 //! - What the pool's inputs caused outside the pool happened once, in the predecessor: the
 //!   completions written to the queue pairs' rings, the tasks started and stopped, the host
 //!   regions it retired. The replay discards them ([`discard_effects`]).
@@ -33,6 +39,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
 
+use storage::protocol::Segment;
 use storage::runtime::{Completion, Request};
 
 use super::outstanding::Outstanding;
@@ -60,6 +67,61 @@ impl Held {
                 self.asked.push_back(stated);
             }
         }
+    }
+}
+
+/// The pool takes `input` as the buffer pool's thread gives it, and the tokens of what the pool
+/// asked its allocators follow it: a `Request::Lease { arena }` that passed the lease of the ledger
+/// holding `arena` to its queue pair displaces the questions the other queue pairs held for that
+/// arena ([`Outstanding::clear_other_lessee_questions`]), since the ledger withdrew them
+/// (`Arenas::lease`). The thread and the replay take every request through this function.
+pub(crate) fn take(pool: &mut BufferPool, outstanding: &mut Outstanding, input: PoolInput) {
+    let lease = match &input {
+        PoolInput::Request {
+            queue,
+            request: Request::Lease { arena },
+            ..
+        } => Some((*queue, *arena)),
+        _ => None,
+    };
+    Machine::take(pool, input);
+    // The pool refuses a lease without changing its lessee, so the lessee it states now tells
+    // whether the lease passed.
+    if let Some((queue, arena)) = lease
+        && pool.lessee_of(arena) == Some(queue)
+    {
+        outstanding.clear_other_lessee_questions(queue, arena);
+    }
+}
+
+/// Grants the region named `region` the run `run` from unit `first` on behalf of epoch
+/// `by_epoch` ([`BufferPool::grant_segments`]), as the thread grants it and a replay acts on its
+/// record: the pool's response, or a refusal for a region the pool does not name.
+pub(crate) fn grant(
+    pool: &mut BufferPool,
+    region: &str,
+    first: u32,
+    run: &[(Segment, u32)],
+    by_epoch: Option<u64>,
+) -> Result<(), String> {
+    match pool.region_number(region) {
+        Some(number) => pool.grant_segments(number, first, run, by_epoch),
+        None => Err(format!("no region {region}")),
+    }
+}
+
+/// Withdraws `segment` from the region named `region` on behalf of epoch `by_epoch`
+/// ([`BufferPool::withdraw_segment`]), as the thread withdraws it and a replay acts on its record:
+/// the pool's response, or a refusal for a region the pool does not name.
+pub(crate) fn withdraw(
+    pool: &mut BufferPool,
+    region: &str,
+    segment: Segment,
+    by_epoch: Option<u64>,
+) -> Result<(), String> {
+    match pool.region_number(region) {
+        Some(number) => pool.withdraw_segment(number, segment, by_epoch),
+        None => Err(format!("no region {region}")),
     }
 }
 
@@ -124,8 +186,9 @@ fn act(
                     Machine::take(pool, reply);
                 }
             }
-            Ok((id, request)) => Machine::take(
+            Ok((id, request)) => take(
                 pool,
+                &mut held.outstanding,
                 PoolInput::Request {
                     queue: *queue,
                     id,
@@ -160,20 +223,11 @@ fn act(
         Input::ReleaseHolds(holder) => {
             pool.release_holds(*holder);
         }
-        // The server records a grant or a withdrawal only of a region the pool names.
-        Input::Grant(region, first, run, _) => {
-            let response = match pool.region_number(region) {
-                Some(number) => pool.grant_segments(number, *first, run),
-                None => Err(format!("no region {region}")),
-            };
-            return Ok(Some(response));
+        Input::Grant(region, first, run, by_epoch, _) => {
+            return Ok(Some(grant(pool, region, *first, run, *by_epoch)));
         }
-        Input::Withdraw(region, segment, _) => {
-            let response = match pool.region_number(region) {
-                Some(number) => pool.withdraw_segment(number, *segment),
-                None => Err(format!("no region {region}")),
-            };
-            return Ok(Some(response));
+        Input::Withdraw(region, segment, by_epoch, _) => {
+            return Ok(Some(withdraw(pool, region, *segment, *by_epoch)));
         }
         Input::Borrow(peer, client, owner) => {
             pool.borrow(*peer, *client, *owner);
@@ -341,7 +395,9 @@ pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, H
 ///
 /// # Errors
 ///
-/// Fails on a record that does not read as an input, and where [`apply`] fails.
+/// Fails on a record that does not read as an input, where [`apply`] fails, and where the pool
+/// answers an `Open`, a grant or a withdrawal otherwise than the predecessor's pool answered it:
+/// the two pools differ from that input on.
 pub(crate) fn replay(
     pool: &mut BufferPool,
     held: &mut Held,
@@ -351,8 +407,16 @@ pub(crate) fn replay(
     for (at, kind, body) in frames(records)? {
         let input = Input::decode(kind, body)
             .map_err(|error| format!("the logged input at byte {at}: {error}"))?;
-        apply(pool, held, &input)
+        let response = apply(pool, held, &input)
             .map_err(|error| format!("the logged input at byte {at}: {error}"))?;
+        if let (Some(recorded), Some(replayed)) = (input.response(), &response)
+            && recorded != replayed
+        {
+            return Err(format!(
+                "the logged input at byte {at}: the predecessor's pool answered {recorded:?}, \
+                 the replayed pool {replayed:?}"
+            ));
+        }
         discard_effects(pool, held);
         replayed += 1;
     }

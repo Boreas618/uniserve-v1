@@ -496,7 +496,6 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
         past_unowned: 0,
         past_running,
         hosted_by_class: Vec::new(),
-        resident_by_class: Vec::new(),
         pending_demand: 0,
     };
 
@@ -1375,7 +1374,6 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         past_unowned: 0,
                         past_running: 0,
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -2033,7 +2031,6 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         past_unowned: 0,
                         past_running,
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -2473,7 +2470,6 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         past_unowned: 0,
                         past_running: 0,
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -2929,7 +2925,6 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                         past_unowned: 0,
                         past_running,
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }

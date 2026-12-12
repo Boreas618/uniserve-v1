@@ -79,7 +79,7 @@ impl Group {
             block,
             dtype,
         )?;
-        wait_unless_captured(stream)
+        self.meet_launched(stream)
     }
 
     /// Issues, on `stream`, the send of this rank's `elements` elements at `block(rank)` to every
@@ -110,7 +110,7 @@ impl Group {
                 Ok(())
             })?;
         }
-        wait_unless_captured(stream)
+        self.meet_launched(stream)
     }
 }
 
@@ -338,9 +338,10 @@ pub fn symmetric_ranks() -> Option<u64> {
 }
 
 /// Issues `launch`, a kernel that meets the other ranks of the current axis on the device, as
-/// the axis's collectives are issued: under a launching context after the group's members on
-/// the host meet (outside a capture), the stream then waited for unless it is being captured,
-/// so no device waits on a peer whose thread has not reached the launch; under a meta context
+/// the axis's collectives are issued: under a launching context outside a capture between two
+/// rounds of the group's host meeting ([`Meeting`]), so no device waits on a peer whose thread
+/// has not reached the launch and no rank goes on past it before every peer issued it; under a
+/// meta context
 /// `launch` records the call and issues nothing, and under a planning one it plans the call.
 ///
 /// # Errors
@@ -355,7 +356,7 @@ pub fn issue(launch: impl FnOnce() -> Result<()>) -> Result<()> {
     let group = group(&context, "a collective kernel")?;
     meet(&group, stream)?;
     microbatch::ordered(Collective::Single, launch)?;
-    wait_unless_captured(stream)
+    group.meet_launched(stream)
 }
 
 /// Sums every rank's `x` into every rank's `x`, in place.
@@ -391,7 +392,7 @@ pub fn all_reduce(x: &Tensor) -> Result<()> {
             ReduceOp::Sum,
         )?)
     })?;
-    wait_unless_captured(stream)
+    group.meet_launched(stream)
 }
 
 /// Gathers every rank's `send` into `recv`, in rank order.
@@ -423,7 +424,7 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
             .communicator()
             .all_gather(stream, &sent, &received, count, dtype)?)
     })?;
-    wait_unless_captured(stream)
+    group.meet_launched(stream)
 }
 
 /// Exchanges equal blocks with every rank: block `j` of `send` goes to rank `j`, and block `j`
@@ -580,7 +581,7 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
             .communicator()
             .broadcast(stream, &buffer, &buffer, count, dtype, root_rank)?)
     })?;
-    wait_unless_captured(stream)?;
+    group.meet_launched(stream)?;
     Ok(result)
 }
 
@@ -602,27 +603,6 @@ pub fn finish(started: usize) -> Result<()> {
     group.wait_started(stream, started)
 }
 
-/// Waits for what the context's stream issued so far, when it is not being captured.
-///
-/// A module calls this after a launch that waits on its device for the other ranks of the
-/// group. Such a launch holds its device until they arrive, and the first use of a kernel takes
-/// a lock of the whole process and waits for its device to drain. The ranks of a host are
-/// threads of one process, so a rank that went on past such a launch can hold that lock for a
-/// kernel that needs its peers, while the peers queue on the lock in front of the same launch. A
-/// captured forward runs no kernel and a replay finds every kernel ready, so only an eager
-/// forward is held back; the collectives of this module wait in the same way themselves. Under
-/// a meta context, and with no context installed, there is nothing to wait for.
-///
-/// # Errors
-///
-/// [`Error::Platform`] when the stream cannot be queried or waited for.
-pub fn settle() -> Result<()> {
-    match context::installed() {
-        Some(context) => context.stream().map_or(Ok(()), wait_unless_captured),
-        None => Ok(()),
-    }
-}
-
 /// One launch of the expert exchange over the context's transport.
 ///
 /// `args` states the launch's tensors and leaves its transport unset: the context's is used
@@ -632,14 +612,14 @@ pub fn settle() -> Result<()> {
 ///
 /// An exchange launch waits on its device for the same launch of every rank of the expert
 /// group. Under a context that launches outside a capture, the group's ranks in this process
-/// therefore meet first ([`Context::set_exchange`]), and the stream is waited for afterwards
-/// ([`settle`]).
+/// therefore meet before it and again once each issued it ([`Context::set_exchange`],
+/// [`Meeting`]).
 ///
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::Collective`] when a context that launches holds no transport
-/// or the meeting ended; the transport's refusal; [`Error::Platform`] when the stream cannot be
-/// waited for.
+/// or the meeting ended; the transport's refusal; [`Error::Platform`] when the stream's capture
+/// status cannot be read.
 pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
@@ -648,20 +628,27 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
         (state.exchange, state.meet.clone())
     };
 
-    if let Some(stream) = context.stream() {
-        if transport.is_none() {
-            return Err(misuse(
-                "expert_exchange",
-                "an exchange runs over the expert group's transport, and the context holds none",
-            ));
+    // A captured launch holds no device, so a capturing rank meets no one, as a group's
+    // collectives do not (`Group::meet_host`).
+    let meeting = match context.stream() {
+        Some(stream) => {
+            if transport.is_none() {
+                return Err(misuse(
+                    "expert_exchange",
+                    "an exchange runs over the expert group's transport, and the context holds \
+                     none",
+                ));
+            }
+            if stream.capture_status()? == CaptureStatus::None {
+                meeting
+            } else {
+                None
+            }
         }
-        // A captured launch holds no device, so a capturing rank meets no one, as a group's
-        // collectives do not (`Group::meet_host`).
-        if let Some(meeting) = meeting
-            && stream.capture_status()? == CaptureStatus::None
-        {
-            meeting.meet()?;
-        }
+        None => None,
+    };
+    if let Some(meeting) = &meeting {
+        meeting.meet()?;
     }
 
     // A dispatch lends its part the transport's regions until its combine returns them.
@@ -672,7 +659,10 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     microbatch::ordered(collective, || {
         crate::moe::exchange::launch(&ExchangeArgs { transport, ..args })
     })?;
-    settle()
+    match &meeting {
+        Some(meeting) => meeting.meet(),
+        None => Ok(()),
+    }
 }
 
 /// Meets the other members of `group` on the host before a collective launch on `stream`.
@@ -856,29 +846,6 @@ fn exchange(send: &Operand, recv: &Operand, ranks: u64) -> Result<(usize, usize,
     Ok((count / ranks, byte_count(send, count, "all_to_all")?, dtype))
 }
 
-/// Waits for a collective issued outside a capture, so the forward goes on with none in flight.
-///
-/// NCCL's kernel spins on its device until every member reaches the collective. The first
-/// `cuKernelSetAttribute` of a kernel, which cuBLASLt issues inside a first `cublasLtMatmul` and
-/// a native launch inside `cudaFuncSetAttribute`, takes a lock of the whole process and then
-/// waits for its device to drain. Every rank of a host is a thread of one process, so a rank
-/// that went on past a collective and reached such a call holds that lock for a kernel that
-/// needs its peers, while the peers queue on the lock in front of the same collective. The first
-/// eager forward of a bucket is where those first calls happen, and the forwards of a group's
-/// ranks are not in step, because a rank's rows of each modality are its own.
-///
-/// This wait keeps a rank from going on past a collective in flight. The group's meeting
-/// ([`Meeting`]) keeps a rank from launching one before its peers in the process reached it.
-///
-/// A collective inside a capture runs in a replay, by which time every kernel is ready, so it is
-/// not waited for.
-fn wait_unless_captured(stream: &Stream) -> Result<()> {
-    if stream.capture_status()? == CaptureStatus::None {
-        stream.synchronize()?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use tensor::{DType, Device, Tensor};
@@ -891,8 +858,8 @@ mod tests {
     use crate::moe::exchange::{Mode, TransportShape};
 
     use super::{
-        Meeting, all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle,
-        split, start_all_to_all, start_gather_rows,
+        Meeting, all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, split,
+        start_all_to_all, start_gather_rows,
     };
     use crate::{Context, Error, meta_at, operand};
 
@@ -916,7 +883,6 @@ mod tests {
             }
         ));
         assert_eq!(split(), None);
-        settle().unwrap();
     }
 
     #[test]
@@ -942,7 +908,6 @@ mod tests {
 
         let started = start_all_to_all(&buffer(DType::I32, 12), &buffer(DType::I32, 12)).unwrap();
         finish(started).unwrap();
-        settle().unwrap();
     }
 
     #[test]

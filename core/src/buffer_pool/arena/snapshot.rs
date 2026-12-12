@@ -62,6 +62,12 @@ pub(crate) struct LedgerSnapshot {
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
+    /// Whether a step-end `Advance` arrived while a question other than `migrate` was open, so
+    /// that the next question to close opens the step's `migrate` ahead of the waiting publishes
+    /// (`Arenas::pending_migrate`): a pool restored from the image asks what the imaged pool
+    /// would have asked. An image of format 21 states none.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub pending_migrate: bool,
 }
 
 /// A question as a ledger's state compares it: each list by its values.
@@ -711,7 +717,7 @@ impl Arenas {
             question,
             pending,
             pending_publishes,
-            pending_migrate: false,
+            pending_migrate: image.pending_migrate,
             fresh: image.fresh,
             next_id: image.next_id,
             refusals: image.refusals,
@@ -1253,6 +1259,7 @@ impl Arenas {
             fresh: self.fresh,
             next_id: self.next_id,
             refusals: self.refusals,
+            pending_migrate: self.pending_migrate,
         })
     }
 

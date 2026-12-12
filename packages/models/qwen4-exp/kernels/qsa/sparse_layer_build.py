@@ -80,7 +80,6 @@ FIELDS = [
     ("top_indices", "*u8"),
     ("top_width", "i64"),
     ("chosen", "*u8"),
-    ("select_scratch", "*u8"),
     ("select_mode", "i64"),
     ("shard_attend", "i64"),
     ("radix_parts", "i64"),
@@ -121,9 +120,10 @@ FIELDS = [
     ("shared_mid", "*u8"),
     ("quantized", "*u8"),
     ("quantized_scales", "*u8"),
-    ("first_tiles", "*u8"),
-    ("first_stream", "*u8"),
-    ("second_tiles", "*u8"),
+    ("up_gate", "*u8"),
+    ("up_gate_scales", "*u8"),
+    ("down", "*u8"),
+    ("down_scales", "*u8"),
     ("first_scales", "*u8"),
     ("second_scales", "*u8"),
     ("expert_partials", "*u8"),
@@ -135,8 +135,6 @@ FIELDS = [
     ("pack_output", "*u8"),
     ("pack_output_scales", "*u8"),
     ("pack_tiles", "*u8"),
-    ("pack_stream", "*u8"),
-    ("pack_scratch", "*u8"),
     ("pack_input_scale", "*u8"),
     ("pack_intermediate_scale", "*u8"),
     ("pack_rows", "i64"),
@@ -155,6 +153,7 @@ def compile(request):
     # One rank shape for all three units, which share the layouts of the
     # experts' packed products (`shape.h`).
     definitions = {
+        "QSA_PREFILL": 0,
         "QSA_RANKS": int(request.field("ranks")),
         "QSA_HEADS": int(request.field("heads")),
         "QSA_EXPERT_COLUMNS": int(request.field("columns")),

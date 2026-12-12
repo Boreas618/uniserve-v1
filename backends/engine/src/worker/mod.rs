@@ -244,7 +244,10 @@ pub(crate) struct Reshape {
     /// loaded or released, or opened in another deployment module; `None` for shapes of the
     /// serving model.
     pub(crate) model: Option<crate::runner::model::Model>,
-    pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64)>,
+    /// Per runner: the region its shape computes in (`None` for the runner's own), and the bytes
+    /// of a replay's host values, of its planning region and of its native calls' device state
+    /// (`crate::runner::PrepareSpec::Shape`).
+    pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64, u64)>,
     /// Precomputed bucket profiles from [`Worker::measure`] per runner, adopted onto each
     /// reshaped runner's graphs so capture avoids redundant meta-forward examinations.
     pub(crate) profiles: Vec<Option<crate::runner::graphs::Profiles>>,
@@ -299,6 +302,55 @@ pub(crate) struct Replacement {
 /// The generation a profile run of a generation keys its modules under: `serving`, the
 /// generation a runner serves, with `sources`, the kernel sources of the generation's packages,
 /// when they are stated.
+/// What a runner's region holds now, which a shape measured for it is set against
+/// ([`Measured`]): the region's bytes, its base address and the bytes of its call state.
+#[derive(Clone, Copy)]
+struct Held {
+    region: u64,
+    region_base: u64,
+    state: u64,
+}
+
+/// What `graphs`, a runner's serving graphs, hold now ([`Held`]).
+fn held(graphs: &crate::runner::graphs::Graphs) -> Held {
+    Held {
+        region: graphs.region_bytes(),
+        region_base: graphs.region_base(),
+        state: graphs.state_bytes(),
+    }
+}
+
+/// The shape a runner's `measure` states, by the profile run of its forward on the calling thread
+/// ([`Worker::measure`], [`Worker::size`]), set against what the runner's region holds now;
+/// `None` for a runner whose computation no option shapes.
+///
+/// # Errors
+///
+/// What the profile run refuses.
+fn measured(measure: Option<(crate::runner::Measure, Held)>) -> Result<Option<Measured>> {
+    let Some((measure, held)) = measure else {
+        return Ok(None);
+    };
+    let instance = &*measure.instance;
+    let graphs = instance.graphs();
+    graphs.profile_run(instance)?;
+
+    let peak = graphs.peak();
+    let captured = instance.buckets();
+    let planning = graphs.planning_peak(&captured);
+
+    Ok(Some(Measured {
+        keys: graphs.keys(),
+        profiles: graphs.profiles(),
+        peak,
+        values: graphs.input_peak(),
+        planning,
+        region: held.region,
+        region_base: held.region_base,
+        held_state: held.state,
+    }))
+}
+
 fn keyed(
     serving: Arc<Generation>,
     sources: Option<&Arc<ops::compute::Sources>>,
@@ -393,9 +445,27 @@ pub(crate) struct Measured {
     pub(crate) planning: u64,
     /// The bytes of the runner's region now: a shape whose peak it holds computes in it.
     pub(crate) region: u64,
+    /// The bytes of device state the runner's region holds now (`Graphs::state_bytes`): a shape
+    /// whose calls keep more computes in a region of its own, whatever its peak.
+    pub(crate) held_state: u64,
     /// The base device address of the runner's region now, identifying its entry in the rank's
     /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
     pub(crate) region_base: u64,
+}
+
+impl Measured {
+    /// Whether the shape needs a region of its own rather than its runner's region now. A shape
+    /// that computes in its runner's region takes the block of call state at the region's start
+    /// as it stands (`Graphs::over`): its input tensors and allocations follow that block rather
+    /// than one of its own size. A shape whose calls keep more state than the block holds, or
+    /// whose forwards do not fit after it, needs a region of its own.
+    pub(crate) fn needs_region(&self) -> bool {
+        let align = ops::allocator::ALIGNMENT;
+        let state = self.profiles.state();
+        let in_place =
+            self.peak - state.next_multiple_of(align) + self.held_state.next_multiple_of(align);
+        state > self.held_state || in_place > self.region
+    }
 }
 
 /// A control operation: what the worker calls with its runners at a batch boundary, with
@@ -702,6 +772,10 @@ pub(crate) enum Job {
     Execute {
         batch: Arc<ScheduleOutput>,
         sequence: Option<u64>,
+        /// The position of the last of the group's table jobs the batch reads the tables behind
+        /// ([`queue`], "Two lanes"): the worker takes the batch once it applied that job, and the
+        /// batch starts the copies and carries the moves queued up to it.
+        tables: u64,
         guard: Option<PassGuard>,
         prepare: Option<PrepareTicket>,
     },
@@ -728,16 +802,25 @@ pub(crate) enum Job {
         wait: Option<PassGate>,
     },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
-    /// device block tables under `slot` ([`PageTable::map`]).
+    /// device block tables under `slot` ([`PageTable::map`]), as the group's table job number
+    /// `position`.
     Map {
+        position: u64,
         slot: u32,
         id: RequestId,
         request: Option<Request>,
         completion: Completion,
     },
     /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
-    /// stamped with the number of the last job the rank launched.
-    Stamp(Vec<Request>),
+    /// stamped with the number of the last job the rank launched, as the group's table job number
+    /// `position`. The worker applies them once it launched the batch numbered `after`, the last
+    /// the group handed before them: every batch that may read the entries they take away
+    /// launched, so the stamp covers it.
+    Stamp {
+        position: u64,
+        after: u64,
+        requests: Vec<Request>,
+    },
     /// Complete a [`Job::Stamp`] after its state-ring settle event finished on the device off the
     /// worker thread (`Thread::stamp_lander`).
     FinishStamp {
@@ -809,6 +892,19 @@ pub(crate) enum Job {
         /// only reads or builds host state does not, so the steps in flight keep the device busy.
         quiesce: bool,
     },
+    /// Settle the failure `error` of a job of the rank, the group's job numbered `sequence` when
+    /// it is a numbered one: once the device has passed everything the rank issued, report each
+    /// of `copies`, which started with the job, given up with a `Finish` stamped `stamp`, and the
+    /// moves the job carried as carried out, and end the job's number. A failed job's turn
+    /// leaves its settlement to this remainder, taken in the lane of table jobs, whose jobs hold
+    /// the capability a wait for the device requires ([`queue::Background`]); the job's
+    /// submission completes with it.
+    Settle {
+        sequence: Option<u64>,
+        stamp: u64,
+        error: Box<Error>,
+        copies: Vec<(RequestId, bool)>,
+    },
 }
 
 impl Job {
@@ -818,6 +914,20 @@ impl Job {
             Self::Execute { batch, .. } | Self::Resume { batch, .. } => Some(batch),
             _ => None,
         }
+    }
+
+    /// Whether the job keeps the rank's device block tables: it is taken in the queue's lane of
+    /// table jobs ([`queue`], "Two lanes").
+    fn keeps_tables(&self) -> bool {
+        matches!(
+            self,
+            Self::Map { .. }
+                | Self::Stamp { .. }
+                | Self::FinishStamp { .. }
+                | Self::AttachHostRegions { .. }
+                | Self::DetachHostRegions(_)
+                | Self::Settle { .. }
+        )
     }
 
     /// Whether the job runs a runner's forwards, whose time the worker counts: a batch with
@@ -846,7 +956,7 @@ impl Job {
             Self::Resume { .. } => c"hlse.worker.resume",
             Self::Pass { .. } => c"hlse.worker.pass",
             Self::Map { .. } => c"hlse.worker.map",
-            Self::Stamp(_) => c"hlse.worker.stamp",
+            Self::Stamp { .. } => c"hlse.worker.stamp",
             Self::FinishStamp { .. } => c"hlse.worker.finish_stamp",
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
@@ -861,6 +971,7 @@ impl Job {
             Self::Rollback(_) => c"hlse.worker.rollback",
             Self::SanitizerSlot(_) => c"hlse.worker.sanitizer_slot",
             Self::Control { .. } => c"hlse.worker.control",
+            Self::Settle { .. } => c"hlse.worker.settle",
         }
     }
 }
@@ -888,7 +999,7 @@ impl std::fmt::Display for Job {
                 "mapping the completion of request {} into the block tables",
                 id.0
             ),
-            Self::Stamp(requests) => write!(
+            Self::Stamp { requests, .. } => write!(
                 formatter,
                 "applying and stamping {} requests",
                 requests.len()
@@ -953,6 +1064,20 @@ impl std::fmt::Display for Job {
                 write!(formatter, "executing sanitizer slot {}", ticket.token)
             }
             Self::Control { label, .. } => formatter.write_str(label),
+            Self::Settle {
+                sequence, copies, ..
+            } => match sequence {
+                Some(sequence) => write!(
+                    formatter,
+                    "settling the failure of job {sequence} and its {} copies",
+                    copies.len()
+                ),
+                None => write!(
+                    formatter,
+                    "settling the failure of an unnumbered job and its {} copies",
+                    copies.len()
+                ),
+            },
         }
     }
 }
@@ -1414,13 +1539,15 @@ impl Worker {
         sequence: u64,
         batch: impl Into<Arc<ScheduleOutput>>,
     ) -> Result<Submission> {
-        self.submit_prepared(sequence, batch, None, None)
+        self.submit_prepared((sequence, 0), batch, None, None)
     }
 
-    /// Submits `batch` with an optional [`PassGuard`] and cross-host [`PrepareTicket`].
+    /// Submits `batch`, the group's job number `sequence`, which reads the tables behind the
+    /// group's table job numbered `tables` ([`Job::Execute`]), with an optional [`PassGuard`]
+    /// and cross-host [`PrepareTicket`].
     pub(crate) fn submit_prepared(
         &self,
-        sequence: u64,
+        (sequence, tables): (u64, u64),
         batch: impl Into<Arc<ScheduleOutput>>,
         guard: Option<PassGuard>,
         prepare: Option<PrepareTicket>,
@@ -1428,6 +1555,7 @@ impl Worker {
         self.queue.submit(Job::Execute {
             batch: batch.into(),
             sequence: Some(sequence),
+            tables,
             guard,
             prepare,
         })
@@ -1459,26 +1587,31 @@ impl Worker {
         self.queue.submit(Job::Execute {
             batch: Arc::new(batch),
             sequence: None,
+            tables: 0,
             guard: None,
             prepare: None,
         })
     }
 
     /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
-    /// the rank's device block tables under `slot` ([`PageTable::map`]): every job submitted
-    /// after it sees what it gives. The submission fails when the tables refuse the pair.
+    /// the rank's device block tables under `slot` ([`PageTable::map`]), as the group's table
+    /// job numbered `position`: every table job submitted after it, and every batch that reads
+    /// the tables at or behind it, sees what it gives. The submission fails when the tables
+    /// refuse the pair.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
     pub(crate) fn map(
         &self,
+        position: u64,
         slot: u32,
         id: RequestId,
         request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         self.queue.submit(Job::Map {
+            position,
             slot,
             id,
             request,
@@ -1487,15 +1620,24 @@ impl Worker {
     }
 
     /// Submits the application of `requests` to the rank's device block tables
-    /// ([`PageTable::apply_request`]); the submission completes with them, each with the group's
-    /// stamp as this rank states it: the number of the last job it launched before it applied
-    /// them.
+    /// ([`PageTable::apply_request`]), as the group's table job numbered `position`; the
+    /// submission completes with them, each with the group's stamp as this rank states it: the
+    /// number of the last job it launched before it applied them, which is at least `after`, the
+    /// last batch the group handed before them ([`Job::Stamp`]).
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn stamp(&self, requests: Vec<Request>) -> Result<Submission> {
-        self.queue.submit(Job::Stamp(requests))
+    pub(crate) fn stamp(
+        &self,
+        (position, after): (u64, u64),
+        requests: Vec<Request>,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Stamp {
+            position,
+            after,
+            requests,
+        })
     }
 
     /// Registers temporary switch-time host regions on the rank's [`PageTable`].
@@ -1629,36 +1771,58 @@ impl Worker {
                     let kernels = keyed(graphs.kernels(), sources.as_ref());
                     Ok(runner
                         .measure(&asked, model.as_ref(), &kernels)?
-                        .map(|measure| (measure, (graphs.region_bytes(), graphs.region_base()))))
+                        .map(|measure| (measure, held(graphs))))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
 
-        measures
-            .into_iter()
-            .map(|measured| {
-                let Some((measure, (region, region_base))) = measured else {
-                    return Ok(None);
-                };
-                let instance = &*measure.instance;
-                let graphs = instance.graphs();
-                graphs.profile_run(instance)?;
+        measures.into_iter().map(measured).collect()
+    }
 
-                let peak = graphs.peak();
-                let captured = instance.buckets();
-                let planning = graphs.planning_peak(&captured);
+    /// Each runner's shape under `options` as [`Worker::measure`] states it, sized once
+    /// `kernels`, the generation the shapes launch, holds every module they name loaded on the
+    /// device (`Runner::size`): its profile run asks each native call's plan entry for the
+    /// workspace and the device state it takes, so the shape's peak, the region it is given and
+    /// the call state that region holds are exact. The worker thread builds the forwards; the
+    /// profile runs on the calling thread, with the device's context current, as a plan entry
+    /// reads its device from the runtime. Nothing is allocated and nothing is launched. A work
+    /// thread's call, never the control thread's. `model` is the model the generation loads for
+    /// the shapes (`None` for the serving one).
+    ///
+    /// # Errors
+    ///
+    /// Options a runner cannot serve in place, a profile run or a plan entry that fails, the
+    /// device's context, or the close of the queue.
+    pub(crate) fn size(
+        &self,
+        options: &GraphOptions,
+        model: Option<crate::runner::model::Model>,
+        kernels: Arc<Generation>,
+    ) -> Result<Vec<Option<Measured>>> {
+        let asked = options.clone();
+        let measures = self.call("sizing the runners' shapes", move |runners| {
+            runners
+                .iter()
+                .map(|runner| {
+                    Ok(runner
+                        .size(&asked, model.as_ref(), &kernels)?
+                        .map(|measure| (measure, held(runner.graphs()))))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
-                Ok(Some(Measured {
-                    keys: graphs.keys(),
-                    profiles: graphs.profiles(),
-                    peak,
-                    values: graphs.input_peak(),
-                    planning,
-                    region,
-                    region_base,
-                }))
-            })
-            .collect()
+        let context = self
+            .device
+            .map(platform::PrimaryContext::retain)
+            .transpose()
+            .map_err(|error| Error::transport_source("retaining the device's context", error))?;
+        let _current = context
+            .as_ref()
+            .map(platform::PrimaryContext::enter)
+            .transpose()
+            .map_err(|error| Error::transport_source("entering the device's context", error))?;
+
+        measures.into_iter().map(measured).collect()
     }
 
     /// A submission that completes once the result of every bucket of `keys` (every bucket the

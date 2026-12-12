@@ -1561,12 +1561,6 @@ def run(
         top_indices = torch.empty(
             2, rows, top_width, dtype=torch.int32, device=dev
         )
-        # The radix selector's exchange (`radix::row_words` in `select.cuh`,
-        # sized in `src/qsa.rs`): two alternating 4096-bin histograms and two
-        # counts per block, up to 16 blocks per row.
-        scratch = torch.empty(
-            rows * 16 * (2 * 4096 + 2), dtype=torch.int32, device=dev
-        )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
         # Host-planned sharding, top-k selector mode, radix parts, and attention
         # splits matching `packages/kernels/fused-layers/src/qsa.rs`.
@@ -1622,7 +1616,6 @@ def run(
             top_indices=top_indices,
             top_width=top_width,
             chosen=chosen,
-            select_scratch=scratch,
             select_mode=select_mode,
             shard_attend=int(shard),
             radix_parts=parts,
@@ -1652,7 +1645,6 @@ def run(
                 scores,
                 top_scores,
                 top_indices,
-                scratch,
                 chosen,
                 partial,
                 lse,

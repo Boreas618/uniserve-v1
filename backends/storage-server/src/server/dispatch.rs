@@ -635,7 +635,9 @@ impl Server {
                     return Err(invalid("a session's host region is attached on its host"));
                 }
                 self.session_claim(deployment, epoch, claim)?;
-                self.sessions.attach_host(id, (deployment, epoch), attach)
+                let room = self.host_storage().map_err(resource)?.room();
+                self.sessions
+                    .attach_host(id, (deployment, epoch), attach, room)
             }
             Request::DetachHost { region } => {
                 if !local {

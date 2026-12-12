@@ -1,17 +1,21 @@
 // TLC -> Rust: behaviours of `KvExecutor.tla` (`MC_Executor`) drive the executor's parties
 // (`hlse_core::executor::{Sequencer, Rank, merge, Word}`) the way the engine runs them: the
-// route draws a batch's number from the `Sequencer`, each rank's worker thread launches and ends
-// its numbered jobs on its `Rank` and stamps a release with the rank's last launched batch, a
-// release's stamps over the ranks fold through `merge`, and each rank's ended number is reported
-// to the `Word`.
+// route draws a batch's number from the `Sequencer`, each rank's worker thread launches its
+// batches in the order of their numbers and ends them on its `Rank`, applies the table jobs in
+// their order and stamps a release with the rank's last launched batch, a release's stamps over
+// the ranks fold through `merge`, and each rank's ended number is reported to the `Word`. A rank
+// launches a batch once it applied the table jobs the batch reads the tables behind, and applies
+// a release once it launched the last batch handed before the release (`worker::queue`, "Two
+// lanes"); the driver checks both of the steps the model takes.
 //
-// The parties keep only their own facts, so what exists only in the model (the job log, how far
-// each rank took it, each rank's device table, the entries each running batch reads, the stamps
-// of each release per rank) is kept here, in the driver, exactly as `KvExecutor.tla` states it.
-// After every step the parties' values are compared with the model's state: the sequencer's last
-// number with `nbatch`, each rank's last launched with `launched`, each rank's ended number with
-// the largest `done` the model allows (and `done` at or below it), each release's merged stamp
-// with the stamp `Submit` puts in `pending`, and the word with `word`.
+// The parties keep only their own facts, so what exists only in the model (the table jobs, the
+// table jobs each batch reads the tables behind, how far each rank applied them, each rank's
+// device table, the entries each running batch reads, the stamps of each release per rank) is
+// kept here, in the driver, exactly as `KvExecutor.tla` states it. After every step the parties'
+// values are compared with the model's state: the sequencer's last number with `nbatch`, each
+// rank's last launched with `launched`, each rank's ended number with the largest `done` the
+// model allows (and `done` at or below it), each release's merged stamp with the stamp `Submit`
+// puts in `pending`, and the word with `word`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,12 +25,12 @@ use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge
 /// A stamp job's index in the model's `stamps` sequence (from 1).
 type StampId = u64;
 
-/// One job of the group's log: every rank takes them in this order.
+/// One of the group's table jobs: every rank applies them in this order. A release names the
+/// last batch handed before it (`after`).
 #[derive(Clone, Copy, Debug)]
-enum Job {
+enum TableJob {
     Map { position: Position, unit: Unit },
-    Stamp { id: StampId, position: Position, unit: Unit },
-    Batch { seq: BatchSeq },
+    Stamp { id: StampId, position: Position, unit: Unit, after: BatchSeq },
 }
 
 /// The entries one batch reads, ascending by position.
@@ -37,9 +41,13 @@ struct Group {
     sequencer: Sequencer,
     ranks: Vec<Rank>,
     word: Word,
-    jobs: Vec<Job>,
-    /// Per rank, how many jobs of the log it took (`at`).
-    at: Vec<usize>,
+    /// The table jobs handed, in order (`tables` of the model).
+    log: Vec<TableJob>,
+    /// Per batch handed, by its number from 1, the table jobs it reads the tables behind
+    /// (`needs`).
+    needs: Vec<usize>,
+    /// Per rank, how many table jobs it applied (`applied`).
+    applied: Vec<usize>,
     /// Per rank, its device block table (`tbl`).
     tables: Vec<BTreeMap<Position, Unit>>,
     /// Per rank, its batches still open with the entries each read at its launch (`running`).
@@ -58,8 +66,9 @@ impl Group {
             sequencer: Sequencer::new(),
             ranks: (0..ranks).map(|_| Rank::new()).collect(),
             word: Word::new(ranks),
-            jobs: Vec::new(),
-            at: vec![0; ranks],
+            log: Vec::new(),
+            needs: Vec::new(),
+            applied: vec![0; ranks],
             tables: vec![BTreeMap::new(); ranks],
             running: vec![BTreeMap::new(); ranks],
             stamps: BTreeMap::new(),
@@ -68,28 +77,40 @@ impl Group {
         }
     }
 
-    /// Rank `r` takes its next job (`Step(r)`); returns the release it completed, if its stamp
-    /// was the last one missing.
-    fn step(&mut self, r: usize, ctx: &str) -> Option<StampId> {
-        let job = self.jobs[self.at[r]];
-        self.at[r] += 1;
+    /// Rank `r` launches its next batch (`Launch(r)`), once it applied the table jobs the batch
+    /// reads the tables behind; the batch reads the rank's table.
+    fn launch(&mut self, r: usize, ctx: &str) {
+        let seq = self.ranks[r].launched() + 1;
+        let need = self.needs[usize::try_from(seq).unwrap() - 1];
+        assert!(
+            self.applied[r] >= need,
+            "{ctx}: rank {r} launched batch {seq} having applied {} of the {need} table jobs it reads behind",
+            self.applied[r]
+        );
+        assert!(self.ranks[r].launch(seq), "{ctx}: rank {r} refused the launch of {seq}");
+        let reads: Reads = self.tables[r].iter().map(|(&p, &u)| (p, u)).collect();
+        self.running[r].insert(seq, reads);
+    }
+
+    /// Rank `r` applies its next table job (`Apply(r)`); returns the release it completed, if its
+    /// stamp was the last one missing.
+    fn apply(&mut self, r: usize, ctx: &str) -> Option<StampId> {
+        let job = self.log[self.applied[r]];
+        self.applied[r] += 1;
 
         match job {
-            Job::Batch { seq } => {
-                assert!(self.ranks[r].launch(seq), "{ctx}: rank {r} refused the launch of {seq}");
-                let reads: Reads = self.tables[r].iter().map(|(&p, &u)| (p, u)).collect();
-                self.running[r].insert(seq, reads);
-                None
-            }
-            Job::Map { position, unit } => {
+            TableJob::Map { position, unit } => {
                 self.tables[r].insert(position, unit);
                 None
             }
-            Job::Stamp { id, position, unit } => {
-                // The worker thread stamps a release with the last batch its rank launched.
+            TableJob::Stamp { id, position, unit, after } => {
+                // The worker thread applies a release once it launched the last batch handed
+                // before it, and stamps it with the last batch its rank launched.
+                let launched = self.ranks[r].launched();
+                assert!(launched >= after, "{ctx}: rank {r} stamped release {id} at {launched}, before batch {after}");
                 self.tables[r].remove(&position);
                 let rank_stamps = self.stamps.get_mut(&id).expect("stamp job without its slot");
-                rank_stamps[r] = Some(self.ranks[r].launched());
+                rank_stamps[r] = Some(launched);
 
                 if rank_stamps.iter().any(Option::is_none) {
                     return None;
@@ -124,7 +145,7 @@ struct Names {
 
 impl Names {
     fn of(init: &JsonValue) -> Self {
-        let mut ranks: Vec<String> = init.get("at").as_tla_fn().into_iter().map(|(k, _)| k).collect();
+        let mut ranks: Vec<String> = init.get("applied").as_tla_fn().into_iter().map(|(k, _)| k).collect();
         ranks.sort();
         let mut positions: Vec<String> = init.get("owner").as_tla_fn().into_iter().map(|(k, _)| k).collect();
         positions.sort();
@@ -155,12 +176,14 @@ fn assert_matches(g: &Group, st: &JsonValue, names: &Names, ctx: &str) {
     assert_eq!(g.sequencer.last(), st.get("nbatch").as_u64(), "{ctx}: Sequencer::last vs nbatch");
     assert_eq!(g.word.word(), st.get("word").as_u64(), "{ctx}: Word::word vs word");
     assert_eq!(g.word.reporters(), names.ranks.len(), "{ctx}: Word::reporters");
-    assert_eq!(g.jobs.len(), st.get("jobs").as_arr().len(), "{ctx}: jobs");
+    assert_eq!(g.log.len(), st.get("tables").as_arr().len(), "{ctx}: tables");
+    let needs: Vec<usize> = st.get("needs").as_arr().iter().map(JsonValue::as_usize).collect();
+    assert_eq!(g.needs, needs, "{ctx}: needs");
 
     for (r, r_name) in names.ranks.iter().enumerate() {
         let rank = &g.ranks[r];
         let done = st.get("done").tla_fn_get(r_name).as_u64();
-        assert_eq!(g.at[r], st.get("at").tla_fn_get(r_name).as_usize(), "{ctx}: at[{r_name}]");
+        assert_eq!(g.applied[r], st.get("applied").tla_fn_get(r_name).as_usize(), "{ctx}: applied[{r_name}]");
         assert_eq!(rank.launched(), st.get("launched").tla_fn_get(r_name).as_u64(), "{ctx}: Rank::launched vs launched[{r_name}]");
 
         // `Rank::end` states the largest number the model allows, so the model's `done` lies at
@@ -217,12 +240,18 @@ fn classify(act: &str, pre: &JsonValue, post: &JsonValue, names: &Names) -> &'st
         "Allocate" => return "Allocate",
         "Release" => return "Release",
         "Batch" => return "Batch",
-        "Step" => return "Step",
+        "Apply" => return "Apply",
+        "Launch" => return "Launch",
         "Report" => return "Report",
         _ => {}
     }
     let changed = |var: &str| names.ranks.iter().any(|r| pre.get(var).tla_fn_get(r) != post.get(var).tla_fn_get(r));
-    if changed("running") {
+    if post.get("nbatch").as_u64() > pre.get("nbatch").as_u64() {
+        // `Batch(need)` lies under a quantifier over the table jobs handed.
+        "Batch"
+    } else if changed("running") && changed("launched") {
+        "Launch"
+    } else if changed("running") {
         "DeviceEnd"
     } else if pre.get("sent").as_tla_set().len() < post.get("sent").as_tla_set().len() {
         "Submit"
@@ -284,23 +313,30 @@ impl TraceReplay for ExecutorReplay {
             "Allocate" => {
                 let position = names.position_ids[args[0].as_str()];
                 let unit = names.unit_ids[args[1].as_str()];
-                g.jobs.push(Job::Map { position, unit });
+                g.log.push(TableJob::Map { position, unit });
             }
             "Release" => {
                 let p_name = args[0].as_str();
                 let position = names.position_ids[p_name];
                 let unit = names.unit_ids[pre.get("owner").tla_fn_get(p_name).as_str()];
                 let id = (g.stamps.len() + 1) as StampId;
-                g.jobs.push(Job::Stamp { id, position, unit });
+                let after = g.sequencer.last();
+                g.log.push(TableJob::Stamp { id, position, unit, after });
                 g.stamps.insert(id, vec![None; names.ranks.len()]);
             }
             "Batch" => {
-                let seq = g.sequencer.hand().unwrap_or_else(|| panic!("{ctx}: the sequencer's numbers are spent"));
-                g.jobs.push(Job::Batch { seq });
+                // The batch reads the tables behind the table jobs the model states for it.
+                g.sequencer.hand().unwrap_or_else(|| panic!("{ctx}: the sequencer's numbers are spent"));
+                let needs = post.get("needs").as_arr();
+                g.needs.push(needs[needs.len() - 1].as_usize());
             }
-            "Step" => {
+            "Launch" => {
                 let r = names.rank(args[0].as_str());
-                if g.step(r, &ctx).is_some() {
+                g.launch(r, &ctx);
+            }
+            "Apply" => {
+                let r = names.rank(args[0].as_str());
+                if g.apply(r, &ctx).is_some() {
                     self.merged_releases += 1;
                 }
             }

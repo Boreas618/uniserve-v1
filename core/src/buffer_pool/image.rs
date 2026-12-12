@@ -49,7 +49,11 @@ use super::{
 /// record kinds `36..=40`, retiring legacy unbudgeted kinds `2/3/11/29/31`) with the snapshot
 /// format so cross-version live handovers are refused cleanly during `Message::Versions`
 /// negotiation rather than misinterpreting `Message::Log` frames.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 21);
+///
+/// Format 22 states each ledger's pending step-end `migrate` (`LedgerSnapshot::pending_migrate`),
+/// which a format-21 image leaves out: a pool restored from such an image asks no step-end
+/// `migrate` the imaged pool had pending.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 22);
 
 verus! {
 
@@ -1954,6 +1958,14 @@ impl BufferPool {
         if raw_memories.len() > Memories::CAPACITY {
             return Err("the snapshot numbers more memories than a pool".to_owned());
         }
+        if raw_spaces.len() > super::topology::SPACES {
+            return Err("the snapshot numbers more memory spaces than a pool".to_owned());
+        }
+        if raw_quota.len() != raw_spaces.len() || raw_segments.len() != raw_spaces.len() {
+            return Err(
+                "the snapshot's memory spaces, quotas and segment tables differ in number".to_owned(),
+            );
+        }
         let num_blocks = raw_blocks.len();
 
         // Reset derived holder counts (`cached`, `owned`, `refs`) before `recount()`.
@@ -2331,6 +2343,7 @@ impl BufferPool {
         proof {
             reveal(super::pending_maintenance_wf);
             reveal(super::dirty_ledgers_wf);
+            reveal(super::topology::spaces_numbered);
             assert(pool.state() == snap_state);
             assert(pool.struct_inv());
             assert(super::ghost_held_empty_map(pool._ghost_held@));
@@ -2810,14 +2823,35 @@ impl BufferPool {
 
     /// Reconstructs a pool from its [`Snapshot`] for a backend that goes on from the one that
     /// made it ([`Self::from_snapshot`]), with the tokens of every question its ledgers have open
-    /// and every move they have in flight ([`Arenas::outstanding`]).
+    /// and every move they have in flight ([`Arenas::outstanding`]). A snapshot whose space
+    /// tables end at different numbers states no name, quota or segment for the numbers past a
+    /// table's end ([`Snapshot::number_every_space`]).
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::from_snapshot`] does.
-    pub fn resume(snapshot: Snapshot) -> Result<(Self, Vec<Output>), String> {
+    /// Fails as [`Self::from_snapshot`] does, among others for a snapshot that numbers more
+    /// memory spaces than a pool (one whose numbers ran past a byte).
+    pub fn resume(mut snapshot: Snapshot) -> Result<(Self, Vec<Output>), String> {
+        snapshot.number_every_space();
         let pool = Self::from_snapshot(snapshot)?;
         let outstanding = pool.outstanding();
         Ok((pool, outstanding))
+    }
+}
+
+impl Snapshot {
+    /// Gives every space number of the snapshot an entry in each of its three space tables: a
+    /// number past a table's end has no name, no free quota and no segment. A pool's own
+    /// snapshot has three equally long tables; an image a predecessor build made may end its
+    /// quota and segment tables at the last number that had memory or segments.
+    fn number_every_space(&mut self) {
+        let numbers = self
+            .spaces
+            .len()
+            .max(self.quota.len())
+            .max(self.segments.len());
+        self.spaces.resize_with(numbers, String::new);
+        self.quota.resize_with(numbers, Vec::new);
+        self.segments.resize_with(numbers, Vec::new);
     }
 }
