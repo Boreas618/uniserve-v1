@@ -71,8 +71,8 @@ impl EpochLoop {
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
             Lane::Detached("reclaim"),
-            move |_| {
-                let result = operations::reclaim::reclaim_queued_gpu(
+            move |background| {
+                let result = operations::reclaim::reclaim_queued_gpu(background, 
                     &schedulers,
                     &head,
                     &binding,
@@ -104,7 +104,7 @@ impl EpochLoop {
                 }
                 result
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, _| {
                 if let Err(error) = result
                     && crate::error::has_partial_unmap(&error)
                 {
@@ -140,7 +140,7 @@ impl EpochLoop {
             move |_| {
                 operations::reclaim::close_switch_hosts(&schedulers, &head, &binding, &switch_host)
             },
-            |result, _proc: &mut EpochLoop| {
+            |result, _proc: &mut EpochLoop, _| {
                 if let Err(error) = result {
                     tracing::warn!(
                         %error,
@@ -219,7 +219,7 @@ impl EpochLoop {
                     false
                 }
             },
-            |should_grow, proc| {
+            |should_grow, proc, _| {
                 if should_grow {
                     proc.close_switch_hosts();
                     proc.request_grow(GrowTrigger::ReclaimLifted);
@@ -254,7 +254,7 @@ impl EpochLoop {
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
             match operations::reclaim::ReclaimWatch::start(head, move |background, signal| {
-                let _ = control.post(move |proc| match signal {
+                let _ = control.post(move |proc, _| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         proc.on_reclaim(gpu, bytes);
                     }
@@ -282,13 +282,13 @@ impl EpochLoop {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc| proc.on_reclaim(gpu, bytes));
+                        let _ = control.post(move |proc, _| proc.on_reclaim(gpu, bytes));
                     }
                     crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc| proc.on_lift_reclaim(gpu));
+                        let _ = control.post(move |proc, _| proc.on_lift_reclaim(gpu));
                     }
                 });
             }
@@ -415,7 +415,7 @@ impl EpochLoop {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |_| sanitizer.succeed(predecessor).map(Some),
-                |sanitized, proc: &mut EpochLoop| proc.sanitized(sanitized),
+                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(sanitized),
             ));
         }
         if let Some(predecessor) = predecessor
@@ -561,7 +561,7 @@ impl EpochLoop {
     }
 
     /// The start ended, the shadow sandbox with it: the engine parks, or opens admission.
-    pub(super) fn start_ended(&mut self) {
+    pub(super) fn start_ended(&mut self, background: &Background) {
         if !self.launch.parked() {
             return self.open_admission();
         }
@@ -574,7 +574,7 @@ impl EpochLoop {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |_| binding.suspend_graphs(),
-                |suspended, proc: &mut EpochLoop| match suspended {
+                |suspended, proc: &mut EpochLoop, _| match suspended {
                     Ok(()) => proc.park(),
                     Err(error) => {
                         let reason = format!("suspending the graph storage: {error}");
@@ -599,8 +599,8 @@ impl EpochLoop {
             let epoch = self.launch.epoch;
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| epoch::ready_promotion(&schedulers, &head, &binding, epoch),
-                |readied, proc: &mut EpochLoop| proc.readied(readied),
+                move |background| epoch::ready_promotion(background, &schedulers, &head, &binding, epoch),
+                |readied, proc: &mut EpochLoop, _| proc.readied(readied),
             ));
         }
         self.park();
@@ -687,10 +687,10 @@ impl EpochLoop {
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| {
+            move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
-                let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
-                let opened = epoch::promote(&schedulers, head.as_ref(), &binding, readied);
+                let queued_ms = promoted.elapsed().as_secs_f64(background) * 1e3;
+                let opened = epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
                     tracing::info!(
                         queued_ms,
@@ -705,7 +705,7 @@ impl EpochLoop {
                 }
                 opened
             },
-            move |opened, proc: &mut EpochLoop| proc.opened(promote_gen, opened),
+            move |opened, proc: &mut EpochLoop, background| proc.opened(background, promote_gen, opened),
         ));
     }
 
@@ -780,8 +780,8 @@ impl EpochLoop {
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| settle_retired_predecessor(background, &schedulers, &binding, predecessor),
-                move |retired, proc| {
+                move |background| settle_retired_predecessor(background, &schedulers, &binding, predecessor),
+                move |retired, proc, _| {
                     if retired && proc.storage.relist_predecessor == Some(predecessor) {
                         proc.storage.relist_predecessor = None;
                     }
@@ -879,7 +879,7 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |background| {
+            move |_| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
                 epoch::expand_arena(
                     &inbox,
@@ -894,7 +894,7 @@ impl EpochLoop {
                     },
                 )
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, _| {
                 if let Err(error) = result {
                     if crate::error::has_partial_unmap(&error) {
                         let reason = format!(
@@ -1022,7 +1022,7 @@ impl EpochLoop {
                 };
                 (replies, idle_replies, parked_result)
             },
-            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop| {
+            move |(replies, idle_replies, background| {
                 match parked_result {
                     Ok(parked_freed) => {
                         for (devices, bytes) in parked_freed {
@@ -1125,8 +1125,8 @@ impl EpochLoop {
             Lane::Detached("work"),
             // A resume drops the senders without acknowledging. A stopped scheduler
             // reports its failure through its outputs. Neither event confirms idle.
-            move |background| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
-            move |confirmed, proc: &mut EpochLoop| {
+            move |background, background| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
+            move |confirmed, proc: &mut EpochLoop, background| {
                 if !proc.draining_now(drain_gen) {
                     return;
                 }
@@ -1149,7 +1149,7 @@ impl EpochLoop {
                 // already dispatched finishes before the first resumed step.
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
+                    move |background, background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
                     move |released, proc: &mut EpochLoop| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
@@ -1219,7 +1219,7 @@ impl EpochLoop {
                         &switch_host,
                     )
                 },
-                move |detached: Result<()>, proc: &mut EpochLoop| {
+                move |detached: Result<()>, proc: &mut EpochLoop, _| {
                     // The session is still open here, so a refusal is a failure of the detach
                     // itself; the regions it left attached retire with the session.
                     if let Err(error) = detached {
@@ -1266,7 +1266,7 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Serial,
             move |_| epoch::release(&schedulers, &head, &binding, region, units),
-            move |released, proc: &mut EpochLoop| match released {
+            move |released, proc: &mut EpochLoop, _| match released {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
                 Ok((devices, bytes)) => {
@@ -1305,7 +1305,7 @@ impl EpochLoop {
     /// (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and `ResizeCache { Grow }`),
     /// serializing rounds on `Lane::Serial` and preventing concurrent growth paths from
     /// interleaving or bypassing update/reclaim guards.
-    pub(in crate::process) fn request_grow(&mut self, trigger: GrowTrigger) {
+    pub(in crate::process) fn request_grow(&mut self, background: &Background, trigger: GrowTrigger) {
         let waiter = match trigger {
             GrowTrigger::Operated { front, id } => {
                 if let Some(refusal) = self.lifecycle.boundary_refusal() {
@@ -1393,9 +1393,9 @@ impl EpochLoop {
         let grow_retrigger = Arc::clone(&self.storage.growth.retrigger);
         let transfers = self
             .engine
-            .as_ref()
+            .as_ref(background)
             .map(|engine| Arc::clone(&engine.transition.transfers));
-        dispatch_grow_round(
+        dispatch_grow_round(background, 
             self,
             GrowState {
                 schedulers,
@@ -1439,7 +1439,7 @@ impl EpochLoop {
                         wait,
                     )
                 },
-                move |result, proc: &mut EpochLoop| match result {
+                move |result, proc: &mut EpochLoop, _| match result {
                     Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
                     Err(error) => proc.operated(front, id, Err(error)),
                 },
@@ -1628,8 +1628,8 @@ mod tests {
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed_tx.send(());
             },
         ));
@@ -1798,8 +1798,8 @@ mod tests {
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed_tx.send(());
             },
         ));
@@ -2144,8 +2144,8 @@ mod tests {
         let (flushed, flush) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed.send(());
             },
         ));
@@ -2235,8 +2235,8 @@ mod tests {
             let (flushed, flush) = crossbeam_channel::bounded(1);
             main.dispatch(FnJob::new(
                 Lane::Serial,
-                || (),
-                move |(), _| {
+                |_| (),
+                move |(), _, _| {
                     let _ = flushed.send(());
                 },
             ));

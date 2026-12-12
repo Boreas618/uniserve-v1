@@ -884,7 +884,7 @@ impl EpochLoop {
                         );
                         (config, lowered)
                     },
-                    move |(config, result), proc| {
+                    move |(config, result), _| {
                         // A relaunch of this process's ranks divides the shares it serves with.
                         if result.is_ok() {
                             proc.launch.engine_config = *config;

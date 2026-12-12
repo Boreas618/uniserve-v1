@@ -424,7 +424,7 @@ pub(crate) fn settle_warm(
     arena: Option<u64>,
 ) -> Result<()> {
     binding
-        .instantiate_graphs()
+        .instantiate_graphs(background)
         .context("instantiating the warm-up's graphs")?;
     binding
         .reserve_serving(background)

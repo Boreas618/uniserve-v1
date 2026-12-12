@@ -1027,7 +1027,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             lane,
-            move |_| {
+            move |background| {
                 let result = (|| -> Result<Option<wire::operated::Reports>> {
                     // The request is the pooled thread's while it handles it: a service its packages
                     // call meanwhile (the media a processor reads) records its stages under the
@@ -1504,7 +1504,7 @@ impl EpochLoop {
                 let id = reply_to.load(Ordering::Acquire);
                 (id, result)
             },
-            move |(id, result), proc| proc.operated(front, id, result),
+            move |(id, result), _| proc.operated(front, id, result),
         ));
     }
 
@@ -1861,7 +1861,7 @@ fn ask_daemon_fetch(
     let (answer, answered) = crossbeam_channel::bounded(1);
     // Registered before the ask is sent, so an answer that arrives at once finds it.
     service::lock(fetches).insert(asked, (front, answer));
-    let sent = control.post(move |proc| {
+    let sent = control.post(move |proc, _| {
         proc.operated(front, asked, Ok(Some(report)));
     });
     if !sent {

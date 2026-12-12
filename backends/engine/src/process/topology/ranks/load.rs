@@ -357,7 +357,7 @@ impl LoadedRank {
 
         let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
         let partitionings = self.model_runner.partitionings(&text.block_axes);
-        let (reached, state) = size_sanitizer_workspaces(
+        let (reached, state) = size_sanitizer_workspaces(background, 
             &self.model_runner,
             (&text.model, &text.config, &text.cache),
             (device, &self.kernels),
@@ -1689,7 +1689,7 @@ fn load_rank(
                 // its one member.
                 let beside = match &union {
                     Some(_) => Vec::new(),
-                    None => profile_instances(
+                    None => profile_instances(background, 
                         &model_runner,
                         profilers.saturating_sub(1),
                         (&layout, &experts),
@@ -1724,7 +1724,7 @@ fn load_rank(
         // serving. A shadow rank computes its own probe steps alone.
         let widest = match backing {
             Backing::Sanitizer { .. } => None,
-            Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(
+            Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(background, 
                 &model_runner,
                 (&meta, &layout),
                 &unserved,
@@ -2683,7 +2683,7 @@ fn plan_load(
 /// launching kernels, and the device state the calls keep (`Profiles::state`), which the
 /// sanitizer runner's region holds at its start.
 fn size_sanitizer_workspaces(
-    model_runner: &ModelRunner,
+    background: &Background, model_runner: &ModelRunner,
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
         &StepConfig,
@@ -2928,7 +2928,7 @@ pub(super) fn widest_runner(model_runner: &ModelRunner) -> Option<ModelRunner> {
 ///
 /// What the runner or a forward refuses.
 fn widest_peaks(
-    model_runner: &ModelRunner,
+    background: &Background, model_runner: &ModelRunner,
     (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
     unserved: &Arc<Generation>,
     (device, group, union): (DeviceId, Option<&Arc<ops::Group>>, Option<&UnionMember>),
@@ -2985,7 +2985,7 @@ fn widest_peaks(
 }
 
 fn profile_instances(
-    model_runner: &ModelRunner,
+    background: &Background, model_runner: &ModelRunner,
     count: usize,
     (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
     (unserved, inputs): (&Arc<Generation>, u64),

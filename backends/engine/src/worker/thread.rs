@@ -830,7 +830,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Capture { profile } => {
-                self.capture(background, profile)?;
+                self.capture(handed(background)?, profile)?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -867,7 +867,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Commit(number) => {
-                if self.commit(number, submission)? {
+                if self.commit(background, number, submission)? {
                     Ok(ControlFlow::Break(Ended::detached()))
                 } else {
                     Ok(done)
@@ -2033,10 +2033,10 @@ impl Thread {
         // the capture thread transitions promptly to `next` without pausing new cold captures on the
         // live serving epoch between `Prepare` and `Commit`.
         self.capturer()?.cancel_background_older_than(number);
-        self.prepare_inner(next, change)
+        self.prepare_inner(background, next, change)
     }
 
-    fn prepare_inner(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare_inner(&mut self, background: &Background, next: &Arc<Generation>, change: Change) -> Result<()> {
         let number = next.number();
         let serving = self.serving()?;
 
@@ -2758,7 +2758,7 @@ impl Thread {
     ///
     /// Returns `Ok(true)` when `submission` was detached for asynchronous completion on the
     /// capture thread, or `Ok(false)` when no renewal or teardown was required.
-    fn commit(&mut self, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
+    fn commit(&mut self, background: &Background, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
         let mut committed = Ok(());
         let mut renew = Vec::new();
         let mut retired = Vec::new();
