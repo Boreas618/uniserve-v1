@@ -585,9 +585,10 @@ pub struct WorkerConfig {
     #[serde(with = "values::optional_duration")]
     #[reload(step)]
     pub report_period: Option<Duration>,
-    /// Optional per-step byte cap summed over a worker group's ranks for copies started alongside
-    /// a forward batch; a larger copy starts alone. When unset (`None`), the runtime derives the
-    /// copy budget dynamically from measured transfer bandwidth and step cadence.
+    /// Optional byte cap, summed over a worker group's ranks, on the page moves one batch carries
+    /// (a larger move starts alone) and on the host-tier stores a group has in flight; unset
+    /// (`None`) is no cap. The block copies between device and host memory start with the next
+    /// batch whatever their size, and a batch's output never waits for them.
     #[serde(with = "values::optional_bytes")]
     #[reload(step)]
     pub copy_budget: Option<u64>,

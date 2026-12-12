@@ -764,9 +764,8 @@ pub trait Runner: Forward {
     /// with the same batch; it performs other jobs in between, the next batch's start
     /// included, so a device runner issues the next step behind this one on its stream.
     ///
-    /// `copies` is the pending work of the copies that started with the batch: a runner that
-    /// starts work takes it, observes it on the thread that lands the batch, and joins its end
-    /// into the end [`Runner::execute`] returns; one that starts none leaves it to the worker.
+    /// The block copies that started with the batch are no part of its work: the worker observes
+    /// their end apart from the batch's (`crate::worker`, "Copies").
     ///
     /// # Errors
     ///
@@ -776,10 +775,9 @@ pub trait Runner: Forward {
         &mut self,
         batch: &std::sync::Arc<ScheduleOutput>,
         tables: &PageTable,
-        copies: &mut Option<Event<Pending>>,
         resume: Waker,
     ) -> Result<bool> {
-        let _ = (batch, tables, copies, resume);
+        let _ = (batch, tables, resume);
         Ok(false)
     }
 
@@ -848,11 +846,11 @@ pub trait Runner: Forward {
     }
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the
-    /// rank's copy stream, each from its first run to its second, ahead of the batch the
-    /// worker runs next, whose end covers them. Returns the pending work of every copy issued,
+    /// rank's copy stream, each from its first run to its second, beside the batch the worker
+    /// runs next, whose end does not wait for them. Returns the pending work of every copy issued,
     /// whose value states whether all of `copies` were: when one could not be issued, the worker
-    /// reports every one of `copies` failed (`Finish { ok: false }`) and still runs the batch,
-    /// whose end covers whatever was issued.
+    /// reports every one of `copies` failed (`Finish { ok: false }`) once whatever was issued
+    /// ended.
     ///
     /// The default refuses every copy: a runner that maps no region is passed none.
     fn copy(&mut self, copies: &[BlockCopy]) -> Event<Pending, Result<()>> {

@@ -1086,7 +1086,8 @@ impl Scheduler {
             group,
             function: function.clone(),
             // Stamped as every batch is (`Scheduler::seal`): the worker runs it under the
-            // generation it serves, and starts what the copy budget admits.
+            // generation it serves, starts the queued copies and carries the moves the copy
+            // budget admits.
             kernels: self.policy.generations.kernels(),
             schedule: self.policy.generations.schedule(),
             revision: self.policy.budget.revision,

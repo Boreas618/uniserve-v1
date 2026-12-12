@@ -15,7 +15,7 @@
 //! | [`PageTable::apply_request`] | `Release`, `Detach`, and `Lend` remove entries; `Commit` and `Replicate` make entries read-only and clear any pending reset; failed unstarted copies are dropped. |
 //! | [`PageTable::pages`], [`PageTable::writable`] | Single authoritative source for kernel addresses and write checks. |
 //! | [`PageTable::pending`], [`PageTable::mark_written`] | Borrowed dirty entries pending device sync until every runner succeeds; failed writes remain pending whole for retry. |
-//! | [`PageTable::queued_copies`], [`PageTable::start_copy`] | Each copy starts once with the batch that takes it. |
+//! | [`PageTable::start_copy`] | Each copy starts once with the batch that takes it. |
 //! | [`PageTable::start_moves`], [`PageTable::moved`] | Repoints entries and queued copies only once the move's copy was issued, keeping the old place's translation ([`Translations`]) until `Freed`. |
 
 mod storage;
@@ -497,8 +497,8 @@ impl PageTable {
     }
 
     /// Copies no batch has started that the group's table jobs up to `through` queued, oldest
-    /// first, with their total moved bytes. A batch reads the tables behind the same job on
-    /// every rank, so every rank counts the same copies for it, whatever later job it applied.
+    /// first, with their total moved bytes.
+    #[cfg(test)]
     pub(crate) fn queued_copies(
         &self,
         through: u64,
