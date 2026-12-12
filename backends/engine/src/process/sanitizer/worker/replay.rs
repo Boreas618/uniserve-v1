@@ -782,70 +782,139 @@ fn capture_shadow_buckets(
 
     let cancel = peers.cancel_signal();
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
-    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
+    let targets: Vec<_> = ranks
+        .iter_mut()
+        .map(
+            |rank| match candidate_iter.as_mut().and_then(Iterator::next) {
+                Some(candidate) => {
+                    let kernels = Arc::clone(&candidate.kernels);
+                    match candidate.replacement.as_ref() {
+                        Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
+                        None => (Arc::clone(&rank.runner), kernels),
+                    }
+                }
+                None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
+            },
+        )
+        .collect();
+
+    // Phase 1: plan every uncached bucket across all local ranks before any rank opens a stream
+    // capture. Kernel `hlse_plan` entries call `cudaFuncSetAttribute`, which acquires a
+    // process-wide CUDA driver lock that deadlocks against an open stream capture on another
+    // thread in the same process.
+    let planned_per_rank: Vec<(BTreeSet<usize>, Vec<usize>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
             .enumerate()
-            .map(|(index, rank)| {
-                let candidate = candidate_iter.as_mut().and_then(Iterator::next);
+            .map(|(index, (runner_arc, kernels))| {
+                let runner_arc = Arc::clone(runner_arc);
+                let kernels = Arc::clone(kernels);
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
                 spawn_rank(scope, index, move || {
-                    let (runner_arc, kernels) = match candidate {
-                        Some(candidate) => {
-                            let kernels = Arc::clone(&candidate.kernels);
-                            match candidate.replacement.as_ref() {
-                                Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
-                                None => (Arc::clone(&rank.runner), kernels),
-                            }
-                        }
-                        None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
-                    };
                     let runner = service::lock(&runner_arc);
                     let graphs = Forward::graphs(&*runner);
-                    let mut captured = BTreeSet::new();
+                    let mut cached = BTreeSet::new();
+                    let mut planned = Vec::new();
                     for &bucket_idx in wanted {
                         if cancel.is_cancelled() {
                             break;
                         }
                         let bucket = &plan.buckets[bucket_idx];
                         if graphs.has_shadow_graph(bucket, kernels.number()) {
-                            captured.insert(bucket_idx);
+                            cached.insert(bucket_idx);
                             continue;
                         }
-                        // The capture records the native calls' launches, not their host work:
-                        // the bucket is planned first, as a serving bucket is before its capture.
-                        let captured_bucket = graphs
-                            .plan_shadow_bucket(&*runner, bucket, &kernels, || {
-                                runner.shadow_forward(bucket).map(drop)
-                            })
-                            .and_then(|_| {
-                                graphs.capture_shadow_bucket(
-                                    &*runner,
-                                    bucket,
-                                    Arc::clone(&kernels),
-                                    |block| runner.idle_inputs(bucket, block),
-                                    || runner.shadow_forward(bucket),
-                                )
-                            });
-                        match captured_bucket {
-                            Ok(()) => {
-                                captured.insert(bucket_idx);
-                            }
+                        match graphs.plan_shadow_bucket(&*runner, bucket, &kernels, || {
+                            runner.shadow_forward(bucket).map(drop)
+                        }) {
+                            Ok(_) => planned.push(bucket_idx),
                             Err(error) => {
                                 tracing::info!(
                                     rank = index,
                                     %bucket,
                                     generation = kernels.number(),
                                     %error,
-                                    "sanitizer bucket graph capture skipped; using eager replay"
+                                    "sanitizer bucket graph planning skipped; using eager replay"
                                 );
                             }
                         }
                     }
-                    captured
+                    (cached, planned)
                 })
             })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, spawned)| {
+                let handle = spawned
+                    .with_context(|| format!("starting sanitizer rank {index}'s plan thread"))?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    peers
+        .check_cancelled()
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    // Only capture buckets that every local rank either already cached or planned cleanly.
+    let mut local_ready: BTreeSet<usize> = wanted.iter().copied().collect();
+    for (cached, planned) in &planned_per_rank {
+        local_ready.retain(|idx| cached.contains(idx) || planned.contains(idx));
+    }
+
+    // Phase 2: now that all local ranks have completed `hlse_plan`, capture and instantiate the
+    // planned buckets in parallel.
+    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .zip(planned_per_rank)
+            .enumerate()
+            .map(
+                |(index, ((runner_arc, kernels), (mut captured, planned)))| {
+                    let runner_arc = Arc::clone(runner_arc);
+                    let kernels = Arc::clone(kernels);
+                    let local_ready = &local_ready;
+                    let cancel = Arc::clone(cancel);
+                    spawn_rank(scope, index, move || {
+                        let runner = service::lock(&runner_arc);
+                        let graphs = Forward::graphs(&*runner);
+                        for bucket_idx in planned {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if !local_ready.contains(&bucket_idx) {
+                                continue;
+                            }
+                            let bucket = &plan.buckets[bucket_idx];
+                            match graphs.capture_shadow_bucket(
+                                &*runner,
+                                bucket,
+                                Arc::clone(&kernels),
+                                |block| runner.idle_inputs(bucket, block),
+                                || runner.shadow_forward(bucket),
+                            ) {
+                                Ok(()) => {
+                                    captured.insert(bucket_idx);
+                                }
+                                Err(error) => {
+                                    tracing::info!(
+                                        rank = index,
+                                        %bucket,
+                                        generation = kernels.number(),
+                                        %error,
+                                        "sanitizer bucket graph capture skipped; using eager replay"
+                                    );
+                                }
+                            }
+                        }
+                        captured
+                    })
+                },
+            )
             .collect();
         handles
             .into_iter()
