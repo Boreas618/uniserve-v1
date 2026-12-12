@@ -1099,8 +1099,12 @@ pub(in crate::process::updates) enum TailBound {
     },
     /// A drain, lift, or cancellation ended the bound before completion.
     Ended { units: u32 },
-    /// A yielding bound could not offload running requests' pages to the host tier.
-    Unkept { requests: usize },
+    /// A yielding bound could not offload running requests' pages to the host tier, for the
+    /// reason `failure` states.
+    Unkept {
+        requests: usize,
+        failure: scheduler::KeepFailure,
+    },
 }
 
 /// Shrinks `region`'s tail toward `target_segs` (from `current_segs`, with `seg_units` per
@@ -1233,7 +1237,9 @@ pub(in crate::process::updates) fn bound_region_tail(
                     })
                 }
                 Some(scheduler::Bounded::Ended(units)) => Ok(TailBound::Ended { units }),
-                Some(scheduler::Bounded::Unkept { requests }) => Ok(TailBound::Unkept { requests }),
+                Some(scheduler::Bounded::Unkept { requests, failure }) => {
+                    Ok(TailBound::Unkept { requests, failure })
+                }
             }
         }
     }
@@ -1301,8 +1307,12 @@ pub(in crate::process::updates) enum PeerTailReturn {
     },
     /// A drain, lift, or cancellation ended the peer bound before completion.
     Ended { units: u32 },
-    /// A yielding bound could not offload peer requests' pages to the host tier.
-    Unkept { requests: usize },
+    /// A yielding bound could not offload peer requests' pages to the host tier, for the reason
+    /// `failure` states.
+    Unkept {
+        requests: usize,
+        failure: scheduler::KeepFailure,
+    },
     /// Cancelled via `options.is_cancelled`.
     Cancelled,
 }
@@ -1529,7 +1539,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             })
         }
         TailBound::Ended { units } => Ok(PeerTailReturn::Ended { units }),
-        TailBound::Unkept { requests } => Ok(PeerTailReturn::Unkept { requests }),
+        TailBound::Unkept { requests, failure } => Ok(PeerTailReturn::Unkept { requests, failure }),
     }
 }
 

@@ -81,7 +81,7 @@ use storage::runtime::{self, OwnerId};
 
 use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
-use super::super::types::{BoundMode, Bounded, TailState};
+use super::super::types::{BoundMode, Bounded, KeepFailure, TailState};
 
 /// A bound the scheduler waits for its region to reach.
 pub(in crate::scheduler) struct Bound {
@@ -124,9 +124,9 @@ pub(in crate::scheduler) struct Bound {
     /// Newly-unheld keys from `held_at_start` currently being stored to host before `Resize`.
     offloading: HashSet<Key>,
     /// While the requests holding pages past the bound are to give way (a yielding bound), the
-    /// host-tier stores they wait for, and whether one of them failed; `None` for a bound that
-    /// waits for its requests, and once they gave way.
-    keeping: Option<(HashSet<Key>, bool)>,
+    /// host-tier stores they wait for, and why the first of them that did not keep its block
+    /// failed; `None` for a bound that waits for its requests, and once they gave way.
+    keeping: Option<(HashSet<Key>, Option<KeepFailure>)>,
     /// Running requests marked to yield specifically for this bound once its host stores landed;
     /// owned by this `Bound` so ending, expiring, reaching, or unkeeping the bound clears them
     /// automatically without leaking stale marks into `exec.yielding`.
@@ -559,7 +559,7 @@ impl Scheduler {
             return;
         }
         if !self.tier.stores_any() {
-            self.unkept(arena, holders.len());
+            self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
         let tail = bound.mode.yielded_tail().map(tail_keys);
@@ -568,12 +568,15 @@ impl Scheduler {
             .values()
             .any(|(_, class)| !self.tier.stores_class(*class))
         {
-            self.unkept(arena, holders.len());
+            self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
-        let Some(keys) = self.store_for_yield(blocks) else {
-            self.unkept(arena, holders.len());
-            return;
+        let keys = match self.store_for_yield(blocks) {
+            Ok(keys) => keys,
+            Err(key) => {
+                self.unkept(arena, holders.len(), KeepFailure::Unstored { key });
+                return;
+            }
         };
         if let Some(bound) = self
             .arenas
@@ -581,7 +584,7 @@ impl Scheduler {
             .iter_mut()
             .find(|bound| bound.arena == arena)
         {
-            bound.keeping = Some((keys, false));
+            bound.keeping = Some((keys, None));
         }
         self.yield_kept();
     }
@@ -623,17 +626,23 @@ impl Scheduler {
         holders
     }
 
-    /// The host-tier store of `key` ended, `failed` or with the host holding its copy: updates
-    /// both yielding bounds waiting on `keeping` and non-yielding bounds waiting on pre-resize
-    /// `offloading`, returning `true` when any bound's pre-resize offload set just drained to
-    /// empty so the caller re-runs [`Self::approach_bounds`].
-    pub(in crate::scheduler) fn bounds_stored(&mut self, key: &Key, failed: bool) -> bool {
+    /// The host-tier store of `key` ended, with the host holding its copy (`failure` is `None`)
+    /// or not for the reason `failure` states: updates both yielding bounds waiting on
+    /// `keeping`, which keep the first such reason, and non-yielding bounds waiting on
+    /// pre-resize `offloading`, returning `true` when any bound's pre-resize offload set just
+    /// drained to empty so the caller re-runs [`Self::approach_bounds`].
+    pub(in crate::scheduler) fn bounds_stored(
+        &mut self,
+        key: &Key,
+        failure: Option<KeepFailure>,
+    ) -> bool {
         let mut offload_drained = false;
         for bound in &mut self.arenas.bounds {
-            if let Some((keys, failure)) = bound.keeping.as_mut()
+            if let Some((keys, first)) = bound.keeping.as_mut()
                 && keys.remove(key)
+                && first.is_none()
             {
-                *failure |= failed;
+                first.clone_from(&failure);
             }
             if bound.offloading.remove(key) && bound.offloading.is_empty() {
                 offload_drained = true;
@@ -649,24 +658,28 @@ impl Scheduler {
         let running = self.running_owners();
         let mut unkept = Vec::new();
         for index in 0..self.arenas.bounds.len() {
-            let Some((keys, failed)) = &self.arenas.bounds[index].keeping else {
+            let Some((keys, failure)) = &self.arenas.bounds[index].keeping else {
                 continue;
             };
             if !keys.is_empty() {
                 continue;
             }
-            let failed = *failed;
+            let failure = failure.clone();
             let holders = self.holders(&self.arenas.bounds[index], &running);
             self.arenas.bounds[index].keeping = None;
-            if failed {
-                unkept.push((self.arenas.bounds[index].arena, holders.len()));
+            if let Some(failure) = failure {
+                unkept.push((self.arenas.bounds[index].arena, holders.len(), failure));
                 continue;
             }
             if holders
                 .iter()
                 .any(|id| !self.arenas.bounds[index].mapping.contains(id))
             {
-                unkept.push((self.arenas.bounds[index].arena, holders.len()));
+                unkept.push((
+                    self.arenas.bounds[index].arena,
+                    holders.len(),
+                    KeepFailure::Arrived,
+                ));
                 continue;
             }
             tracing::info!(
@@ -676,8 +689,8 @@ impl Scheduler {
             );
             self.arenas.bounds[index].yielding.extend(holders);
         }
-        for (arena, requests) in unkept {
-            self.unkept(arena, requests);
+        for (arena, requests, failure) in unkept {
+            self.unkept(arena, requests, failure);
         }
     }
 
@@ -733,8 +746,8 @@ impl Scheduler {
     }
 
     /// Ends the bound of `arena` as unkept ([`Bounded::Unkept`]): `requests` running requests hold
-    /// pages past it and the host tier cannot keep their KV.
-    fn unkept(&mut self, arena: u32, requests: usize) {
+    /// pages past it and the host tier cannot keep their KV, for the reason `failure` states.
+    fn unkept(&mut self, arena: u32, requests: usize, failure: KeepFailure) {
         let Some(position) = self
             .arenas
             .bounds
@@ -749,7 +762,7 @@ impl Scheduler {
         self.release_bound_yielding(bound.yielding);
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
-            let _ = reply.send(Bounded::Unkept { requests });
+            let _ = reply.send(Bounded::Unkept { requests, failure });
         }
     }
 

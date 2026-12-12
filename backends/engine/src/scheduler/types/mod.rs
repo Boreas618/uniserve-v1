@@ -287,8 +287,93 @@ impl BoundMode {
     }
 }
 
+/// Why the host tier does not hold the copy of a block that a host-tier store was to make, as
+/// the scheduler learned it from the buffer pool's answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreLoss {
+    /// The pool answered the `Store` that named the block with this completion instead of a
+    /// copy: a refusal, or `Shortage` when the host region had too few free units for the
+    /// blocks the `Store` named.
+    Answered(runtime::Completion),
+    /// The pool started the copy, and its `Finish` was answered with this completion instead of
+    /// `Stored`.
+    Copied(runtime::Completion),
+    /// The pool copied nothing for the block: it held no device copy of the block to read, or
+    /// its host copy already exists or is being filled by another store.
+    Skipped,
+    /// The host tier of the block's class was detached while the store was in flight.
+    Detached,
+    /// The store never reached the pool: the block's class takes no more stores, or an earlier
+    /// store of the same group and class failed, so the rest of that bucket was dropped.
+    Dropped,
+}
+
+impl fmt::Display for StoreLoss {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answered(completion) => {
+                write!(
+                    formatter,
+                    "the buffer pool answered its store with {completion:?}"
+                )
+            }
+            Self::Copied(completion) => {
+                write!(
+                    formatter,
+                    "the buffer pool ended its copy with {completion:?}"
+                )
+            }
+            Self::Skipped => write!(
+                formatter,
+                "the buffer pool copied nothing: it held no device copy to read, or a host copy \
+                 already exists or is being filled"
+            ),
+            Self::Detached => write!(formatter, "its class's host tier was detached mid-store"),
+            Self::Dropped => write!(
+                formatter,
+                "its store was dropped before it reached the buffer pool: the class takes no \
+                 more stores, or an earlier store of the same group and class failed"
+            ),
+        }
+    }
+}
+
+/// Why a demotion of a reclaim tail (`Message::DemoteUnheld`) or a yielding bound could not
+/// keep every block it was to keep on the host: the first cause the scheduler met.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeepFailure {
+    /// The host tier does not hold block `key`'s copy, for the reason `loss` states.
+    Store { key: Key, loss: StoreLoss },
+    /// The class of a block to keep has no host tier that takes stores.
+    NoHostTier,
+    /// The scheduler's machine issued no store for block `key`, whose copy the host needs.
+    Unstored { key: Key },
+    /// A later demotion of the same region replaced this one before it ended.
+    Superseded,
+    /// A request that did not hold a place when the bound began holds pages past it.
+    Arrived,
+}
+
+impl fmt::Display for KeepFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store { key, loss } => write!(formatter, "block {key:?}: {loss}"),
+            Self::NoHostTier => write!(
+                formatter,
+                "the class of a block to keep has no host tier that takes stores"
+            ),
+            Self::Unstored { key } => write!(formatter, "no store was issued for block {key:?}"),
+            Self::Superseded => write!(formatter, "a later demotion of the region replaced it"),
+            Self::Arrived => write!(
+                formatter,
+                "a request admitted after the bound began holds pages past it"
+            ),
+        }
+    }
+}
+
 /// How a `Message::Bound` ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bounded {
     /// A `Resized` stated that the region holds no more than the bound: the units it holds.
     Reached(u32),
@@ -304,9 +389,12 @@ pub enum Bounded {
     /// the region holds.
     Ended(u32),
     /// A yielding bound's requests could not give way, the region left at the quota it holds:
-    /// this many running requests hold pages past the bound, and the host tier cannot keep their
-    /// KV (none serves the region's classes, or a store of their blocks failed).
-    Unkept { requests: usize },
+    /// this many running requests hold pages past the bound, and `failure` states the first
+    /// reason their KV could not be kept on the host.
+    Unkept {
+        requests: usize,
+        failure: KeepFailure,
+    },
 }
 
 /// Snapshot of occupancy past a proposed unit bound on one device region (`Message::InspectTail`).
@@ -336,8 +424,9 @@ pub struct TailState {
 /// Outcome of one tail-bounded `Message::DemoteUnheld` offload pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DemotedUnheld {
-    /// Some live blocks could not be preserved. The caller must leave the device region mapped.
-    pub failed: bool,
+    /// Why some live block could not be preserved, the first cause met; `None` when every block
+    /// was kept. With a failure the caller must leave the device region mapped.
+    pub unkept: Option<KeepFailure>,
     /// Total unheld cached blocks stored to the host tier in this pass.
     pub blocks: u32,
     /// Total device bytes stored to the host tier in this pass.

@@ -1633,9 +1633,10 @@ fn reclaim_claimed_regions(
                         cancelled = true;
                         break;
                     }
-                    Some(Bounded::Unkept { requests }) => {
+                    Some(Bounded::Unkept { requests, failure }) => {
                         anyhow::bail!(
-                            "the host could not preserve the KV of {requests} requests blocking region {}",
+                            "the host could not preserve the KV of {requests} requests blocking \
+                             region {}: {failure}",
                             candidate.number
                         );
                     }
