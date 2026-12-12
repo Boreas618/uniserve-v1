@@ -11,7 +11,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow};
-use tokio::sync::Notify;
 
 /// Default host-RAM byte ceiling of the in-memory replay ring (64 MiB, exact byte accounting).
 pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 64 << 20;
@@ -302,7 +301,6 @@ pub struct ReplayBuffer {
     waiters: AtomicUsize,
     state: Mutex<RingState>,
     non_empty: Condvar,
-    async_notify: Notify,
 }
 
 impl Default for ReplayBuffer {
@@ -332,14 +330,7 @@ impl ReplayBuffer {
             waiters: AtomicUsize::new(0),
             state: Mutex::new(state),
             non_empty: Condvar::new(),
-            async_notify: Notify::new(),
         }
-    }
-
-    /// Returns an async future that resolves whenever new real traffic is recorded into the ring
-    /// (zero polling for steady-state async `GoldenRef` pre-publishing).
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.async_notify.notified()
     }
 
     /// Lock-free recording epoch (`0` when recording is disabled, non-zero when enabled).
@@ -429,7 +420,6 @@ impl ReplayBuffer {
         if notify {
             self.non_empty.notify_all();
         }
-        self.async_notify.notify_waiters();
         Some(seq)
     }
 
@@ -463,7 +453,6 @@ impl ReplayBuffer {
         if notify {
             self.non_empty.notify_all();
         }
-        self.async_notify.notify_waiters();
         committed
     }
 
@@ -471,8 +460,7 @@ impl ReplayBuffer {
     ///
     /// Performs zero token copies on the hot path; follow-up tokens are read directly from the
     /// referenced WAL log when [`Self::snapshot`] materializes selected rows. Skips condvar
-    /// signaling when no thread is waiting in [`Self::wait_for_matching`], while waking any async
-    /// [`Self::notified`] listener (such as steady-state `GoldenRef` pre-publishing).
+    /// signaling when no thread is waiting in [`Self::wait_for_matching`].
     pub fn record_request_ref(&self, row: WalRowRef) -> Option<u64> {
         if !self.is_recording() {
             return None;
@@ -494,7 +482,6 @@ impl ReplayBuffer {
         if notify {
             self.non_empty.notify_all();
         }
-        self.async_notify.notify_waiters();
         committed
     }
 
@@ -541,9 +528,6 @@ impl ReplayBuffer {
         drop(state);
         if notify {
             self.non_empty.notify_all();
-        }
-        if flushed {
-            self.async_notify.notify_waiters();
         }
     }
 
@@ -613,25 +597,12 @@ impl ReplayBuffer {
         self.snapshot_locked(&mut state, filter)
     }
 
-    /// Non-flushing snapshot for steady-state background `GoldenRef` pre-publishing: inspects only
-    /// already-committed ring batches and returns only full calibration batches
-    /// (`rows >= TARGET_CALIBRATION_ROWS`) so speculative pre-publishing never prematurely flushes
-    /// coalescing staged rows and never pins an epoch onto a degraded `B == 1` (`halves == 1`)
-    /// baseline while concurrent traffic is arriving.
-    pub fn snapshot_calibrated(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
-        if filter.max_batches == 0 || filter.max_total_tokens == 0 {
-            return Vec::new();
-        }
-        let state = self.lock();
-        select_committed(&state.batches, filter, TARGET_CALIBRATION_ROWS)
-    }
-
     fn snapshot_locked(&self, state: &mut RingState, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
         self.flush_locked(state);
-        select_committed(&state.batches, filter, 1)
+        select_committed(&state.batches, filter)
     }
 
     fn flush_locked(&self, state: &mut RingState) -> bool {
@@ -865,14 +836,8 @@ fn windowed_row_budget(filter: &ReplayFilter, target_rows: usize) -> usize {
     (per_batch.min(filter.max_total_tokens) / target_rows.max(1)).max(1)
 }
 
-/// Selects the highest-priority committed batches from `batches` matching `filter` with at least
-/// `min_rows` rows per batch (`1` for on-demand snapshots, [`TARGET_CALIBRATION_ROWS`] for
-/// non-flushing background pre-publishing).
-fn select_committed(
-    batches: &VecDeque<RecordedBatch>,
-    filter: &ReplayFilter,
-    min_rows: usize,
-) -> Vec<ReplayBatch> {
+/// Selects the highest-priority committed batches from `batches` matching `filter`.
+fn select_committed(batches: &VecDeque<RecordedBatch>, filter: &ReplayFilter) -> Vec<ReplayBatch> {
     // Single priority pass over newest-first real batches; keep only the highest non-empty
     // class (verbatim multi-row > windowed multi-row > verbatim single-row > windowed
     // single-row), preferring full calibration rows (`>= TARGET_CALIBRATION_ROWS`) then newest.
@@ -893,12 +858,11 @@ fn select_committed(
                 total > 0 && filter.max_row_tokens.is_none_or(|cap| total <= cap)
             })
             .collect();
-        if eligible.len() < min_rows {
+        if eligible.is_empty() {
             continue;
         }
 
-        let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter, min_rows)
-        else {
+        let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter) else {
             continue;
         };
         if class < best_class {
@@ -946,18 +910,18 @@ fn select_committed(
     selected
 }
 
-/// Builds the highest-class candidate from one batch's `eligible` rows with at least `min_rows`:
-/// - class 3: verbatim multi-row (`>= max(2, min_rows)` rows fitting inside `filter.max_total_tokens`),
-/// - class 2: windowed multi-row (when `eligible` cannot fit `>= max(2, min_rows)` verbatim),
-/// - class 1: verbatim single-row (only when `min_rows <= 1`),
-/// - class 0: windowed single-row (only when `min_rows <= 1`).
+/// Builds the highest-class candidate from one batch's `eligible` rows:
+/// - class 3: verbatim multi-row (two or more rows fitting inside `filter.max_total_tokens`),
+/// - class 2: windowed multi-row (when `eligible` cannot fit two rows verbatim),
+/// - class 1: verbatim single-row,
+/// - class 0: windowed single-row.
 fn select_candidate(
     seq: u64,
     eligible: &[&RecordedRow],
     filter: &ReplayFilter,
-    min_rows: usize,
 ) -> Option<(u8, ReplayBatch)> {
-    let min_multi = min_rows.max(2);
+    // A multi-row batch exercises multi-row tiling; a single row is the fallback.
+    let min_multi = 2;
     let mut verbatim_refs = Vec::new();
     let mut verbatim_tokens = 0usize;
     for &row in eligible {
@@ -984,9 +948,6 @@ fn select_candidate(
         && windowed.rows.len() >= min_multi
     {
         return Some((2, windowed));
-    }
-    if min_rows > 1 {
-        return None;
     }
     if !verbatim_refs.is_empty() {
         return Some((
@@ -1392,63 +1353,6 @@ mod tests {
         assert_eq!(single[0].total_tokens(), 5000);
     }
 
-    #[tokio::test]
-    async fn notified_wakes_immediately_on_record_batch_and_record_request_step() {
-        struct SliceSource(Vec<u32>);
-        impl TokenRangeSource for SliceSource {
-            fn total_len(&self) -> usize {
-                self.0.len()
-            }
-            fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
-                let end = start.saturating_add(len).min(self.0.len());
-                if start < end {
-                    out.extend_from_slice(&self.0[start..end]);
-                }
-            }
-        }
-
-        let buf = Arc::new(ReplayBuffer::default());
-        let woken = buf.notified();
-        tokio::pin!(woken);
-        woken.as_mut().enable();
-
-        let writer = Arc::clone(&buf);
-        let producer = tokio::spawn(async move {
-            writer
-                .record_batch(vec![row(1, &[10, 20], &[30], ReplayKind::Decode)])
-                .expect("batch recorded");
-        });
-        tokio::time::timeout(Duration::from_millis(200), woken)
-            .await
-            .expect("notified must wake immediately on record_batch");
-        producer.await.unwrap();
-
-        let woken_step = buf.notified();
-        tokio::pin!(woken_step);
-        woken_step.as_mut().enable();
-        buf.record_request_step(row(2, &[11, 22], &[33], ReplayKind::Prefill));
-        tokio::time::timeout(Duration::from_millis(200), woken_step)
-            .await
-            .expect("notified must wake immediately on record_request_step");
-
-        let woken_ref = buf.notified();
-        tokio::pin!(woken_ref);
-        woken_ref.as_mut().enable();
-        buf.record_request_ref(WalRowRef {
-            request_id: 3,
-            source: Arc::new(SliceSource(vec![100, 101, 102])),
-            prefix_len: 0,
-            step_start: 0,
-            step_len: 3,
-            seed: None,
-            kind: ReplayKind::Prefill,
-            has_multimodal: false,
-        });
-        tokio::time::timeout(Duration::from_millis(200), woken_ref)
-            .await
-            .expect("notified must wake immediately on record_request_ref");
-    }
-
     #[test]
     fn disabled_recording_skips_all_records_and_releases_host_ram_until_temporary_guard() {
         let buf = Arc::new(ReplayBuffer::with_recording(
@@ -1666,96 +1570,5 @@ mod tests {
         buf.set_recording(false);
         assert!(buf.is_empty());
         assert_eq!(buf.used_bytes(), 0);
-    }
-
-    #[test]
-    fn snapshot_calibrated_does_not_prematurely_flush_or_select_under_target_rows() {
-        let buf = ReplayBuffer::default();
-        let filter = ReplayFilter::default();
-
-        // Recording request 1's prefill stages 1 row; `snapshot_calibrated` must neither flush it
-        // nor emit a degraded `B == 1` batch while concurrent requests are arriving.
-        buf.record_request_step(row(1, &[], &[10, 11, 12], ReplayKind::Prefill));
-        assert!(buf.snapshot_calibrated(&filter).is_empty());
-
-        // Requests 2..=4 arrive and coalesce into the exact same staged prefill batch because
-        // `snapshot_calibrated` did not prematurely flush row 1.
-        for req_id in 2..=4_u64 {
-            buf.record_request_step(row(
-                req_id,
-                &[],
-                &[10 + req_id as u32, 20, 30],
-                ReplayKind::Prefill,
-            ));
-        }
-        assert!(
-            buf.snapshot_calibrated(&filter).is_empty(),
-            "staged rows are not prematurely flushed by snapshot_calibrated"
-        );
-
-        // A committed batch smaller than `TARGET_CALIBRATION_ROWS` (e.g. 2 rows) is also skipped
-        // by speculative pre-publishing while on-demand `snapshot()` still accepts it.
-        buf.record_batch(vec![
-            row(10, &[1, 2], &[3], ReplayKind::Decode),
-            row(11, &[4, 5], &[6], ReplayKind::Decode),
-        ]);
-        assert!(buf.snapshot_calibrated(&filter).is_empty());
-
-        // Once concurrent decode step 2 commits a `>= TARGET_CALIBRATION_ROWS` batch naturally,
-        // `snapshot_calibrated` immediately returns it (and preserves the coalesced 4-row staged
-        // prefill until an explicit flush / on-demand snapshot).
-        for req_id in 1..=4_u64 {
-            buf.record_request_step(row(
-                req_id,
-                &[10 + req_id as u32, 20, 30],
-                &[40 + req_id as u32],
-                ReplayKind::Decode,
-            ));
-        }
-        // Step 2 of request 1 naturally commits the 4-row decode batch.
-        buf.record_request_step(row(1, &[11, 20, 30, 41], &[51], ReplayKind::Decode));
-
-        let calibrated = buf.snapshot_calibrated(&filter);
-        assert_eq!(calibrated.len(), 1);
-        assert_eq!(calibrated[0].rows.len(), TARGET_CALIBRATION_ROWS);
-
-        // On-demand `snapshot()` flushes the untouched 4-row coalesced prefill batch intact (not
-        // chopped into `1 + 3` by earlier `snapshot_calibrated` calls).
-        let on_demand = buf.snapshot(&filter);
-        assert!(
-            on_demand
-                .iter()
-                .any(|batch| batch.rows.len() == TARGET_CALIBRATION_ROWS
-                    && batch.rows[0].kind == ReplayKind::Prefill),
-            "coalesced 4-row staged prefill must remain intact: {on_demand:?}"
-        );
-    }
-
-    #[test]
-    fn snapshot_calibrated_windows_oversized_four_row_batch_when_verbatim_fits_fewer() {
-        let buf = ReplayBuffer::default();
-        // 4 concurrent 600-token rows (2400 total > 2048): verbatim fits only 3 rows (< 4), so
-        // `snapshot_calibrated` must select a 4-row windowed batch rather than returning empty.
-        let rows: Vec<ReplayRow> = (1..=4_u64)
-            .map(|id| {
-                row(
-                    id,
-                    &vec![id as u32; 599],
-                    &[id as u32 + 100],
-                    ReplayKind::Decode,
-                )
-            })
-            .collect();
-        buf.record_batch(rows).unwrap();
-
-        let filter = ReplayFilter {
-            max_total_tokens: 2048,
-            max_batches: 1,
-            ..ReplayFilter::default()
-        };
-        let calibrated = buf.snapshot_calibrated(&filter);
-        assert_eq!(calibrated.len(), 1);
-        assert_eq!(calibrated[0].rows.len(), TARGET_CALIBRATION_ROWS);
-        assert!(calibrated[0].total_tokens() <= filter.max_total_tokens);
     }
 }

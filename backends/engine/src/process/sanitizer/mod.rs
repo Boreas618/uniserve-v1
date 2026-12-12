@@ -16,10 +16,11 @@
 //!   serving `GraphSubmit`), isolates per-session streams (`StreamScope`), kernel sources
 //!   (`SourceScope`), and VMM/NVML accounting (`PrivateScope` -> `StorageTag::Sanitizer`), and
 //!   performs scoped orderly teardown without ever resetting live primary contexts.
-//! - **Steady-state async `GoldenRef` pre-publishing & isomorphic skip**: Pre-publishes Gen 0
-//!   `GoldenRef` + `B/2` self-calibration asynchronously when real traffic arrives so subsequent
-//!   `HoldSanitizer` returns immediately; cryptographically skips redundant GPU replay when
-//!   weights, format, parallel layout, kernels, and numerical options are identical.
+//! - **No work outside an update & isomorphic skip**: A serving epoch computes its Gen 0
+//!   `GoldenRef` and `B/2` self-calibration inside the first update's preparation (`hold` of an
+//!   epoch update, the session of a generation's `verify`) and nothing while it only serves;
+//!   cryptographically skips redundant GPU replay when weights, format, parallel layout, kernels,
+//!   and numerical options are identical.
 //! - **Full-chain cancellation & independent timeout**: Every wait and agreement obeys
 //!   [`CancelSignal`] (aborting in milliseconds on disconnect/discard/close) and is bounded
 //!   strictly by `sanitizer_config.timeout` (detached from `builder_config.timeout`).
@@ -45,7 +46,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -201,7 +201,6 @@ struct SanitizerState {
     active_kind: Option<RunKind>,
     active_cancel: Option<Arc<CancelSignal>>,
     active_generation: Option<u64>,
-    pre_publishing: bool,
     cancel_non_publish: bool,
     closing: bool,
 }
@@ -230,8 +229,6 @@ pub(crate) struct Sanitizer {
     /// Optional parent epoch [`CancelSignal`] captured at construction so epoch shutdown /
     /// disconnect cascades automatically into every in-process sanitizer run.
     epoch_cancel: Option<Arc<CancelSignal>>,
-    /// Background steady-state async `GoldenRef` pre-publisher thread handle (joined on `close`).
-    pre_publish_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Sanitizer {
@@ -299,7 +296,6 @@ impl Sanitizer {
                 active_kind: None,
                 active_cancel: None,
                 active_generation: None,
-                pre_publishing: false,
                 cancel_non_publish: false,
                 closing: false,
             }),
@@ -310,7 +306,6 @@ impl Sanitizer {
             last_batches: Mutex::new(Vec::new()),
             verified_option_digests: Mutex::new(verified_option_digests),
             epoch_cancel: EpochContext::current().cancel,
-            pre_publish_thread: Mutex::new(None),
         })
     }
 
@@ -409,85 +404,11 @@ impl Sanitizer {
         }
     }
 
-    /// Triggers non-blocking steady-state asynchronous Gen 0 `GoldenRef` pre-publishing on real
-    /// `ReplayBuffer` traffic so subsequent hot-update `HoldSanitizer` returns immediately with
-    /// zero GPU wait.
-    ///
-    /// No-op when disabled, already published, already pre-publishing, held, closing, or `batches`
-    /// is empty.
-    pub(crate) fn pre_publish(self: &Arc<Self>, batches: Vec<ReplayBatch>) {
-        if batches.is_empty() || self.has_published() {
-            return;
-        }
-        let settings = self.settings();
-        if !settings.enabled || settings.validate().is_err() {
-            return;
-        }
-        {
-            let mut last = service::lock(&self.last_batches);
-            if last.is_empty() {
-                *last = batches.clone();
-            }
-        }
-        {
-            let mut state = service::lock(&self.core);
-            if state.closing
-                || state.pre_publishing
-                || state.machine.is_closed()
-                || state.machine.is_held()
-                || state.machine.child_live()
-                || state.machine.has_published()
-            {
-                return;
-            }
-            state.pre_publishing = true;
-        }
-
-        // Reap any previously finished background pre-publish handle before spawning.
-        if let Some(prev) = service::lock(&self.pre_publish_thread).take() {
-            let _ = prev.join();
-        }
-
-        let sanitizer = Arc::clone(self);
-        let slot_ctx = EpochContext::current();
-        match std::thread::Builder::new()
-            .name("sanitizer-prepublish".to_owned())
-            .spawn(move || {
-                struct ClearPrePublishing<'a>(&'a Sanitizer);
-                impl Drop for ClearPrePublishing<'_> {
-                    fn drop(&mut self) {
-                        service::lock(&self.0.core).pre_publishing = false;
-                        self.0.changed.notify_all();
-                    }
-                }
-                let _clear = ClearPrePublishing(&sanitizer);
-                let _ctx = slot_ctx.enter();
-                // Non-blocking `try_lock(&run_lock)`: if another sanitizer run (`verify`/`succeed`/
-                // `hold`) already owns `run_lock`, exit immediately and clear `pre_publishing` so
-                // a concurrent `hold()` never blocks behind an in-flight verification.
-                if let Err(error) = sanitizer.publish_reference_inner(batches, true) {
-                    tracing::info!(
-                        error = %format!("{error:#}"),
-                        "steady-state async GoldenRef pre-publish skipped or failed"
-                    );
-                }
-            }) {
-            Ok(handle) => {
-                *service::lock(&self.pre_publish_thread) = Some(handle);
-            }
-            Err(error) => {
-                service::lock(&self.core).pre_publishing = false;
-                self.changed.notify_all();
-                tracing::warn!(%error, "spawning steady-state GoldenRef pre-publisher failed");
-            }
-        }
-    }
-
     /// Holds the sanitizer paused (`HoldSanitizer { held: true }`): immediately cancels any active
-    /// non-`Publish` run (`Verify` or `Succeed`), awaits any in-flight steady-state async
-    /// pre-publish, publishes Gen 0 `GoldenRef` once on `replay_batches` only if not yet published
-    /// (instant `< 1 ms` when already pre-published), transitions [`SanitizerMachine`] into
-    /// `Held`, and cancels/drains any other active run immediately.
+    /// non-`Publish` run (`Verify` or `Succeed`), publishes Gen 0 `GoldenRef` once on
+    /// `replay_batches` if the epoch has not published one (an earlier update of the epoch did
+    /// otherwise, and nothing is computed), transitions [`SanitizerMachine`] into `Held`, and
+    /// cancels/drains any other active run immediately.
     pub(crate) fn hold(self: &Arc<Self>, replay_batches: Vec<ReplayBatch>) {
         struct HoldCancelGuard<'a>(&'a Sanitizer);
         impl Drop for HoldCancelGuard<'_> {
@@ -500,9 +421,8 @@ impl Sanitizer {
         let _hold_cancel = HoldCancelGuard(self);
         let wait_bound = self.settings().timeout;
 
-        // Cancel any active non-Publish run immediately BEFORE waiting on `pre_publishing` or
-        // acquiring `run_lock` for `publish_reference`, so `hold()` never stalls behind `verify`
-        // or `succeed`.
+        // Cancel any active non-Publish run immediately BEFORE acquiring `run_lock` for
+        // `publish_reference`, so `hold()` never stalls behind `verify` or `succeed`.
         let non_publish_cancel = {
             let mut state = service::lock(&self.core);
             state.cancel_non_publish = true;
@@ -519,17 +439,6 @@ impl Sanitizer {
             cancel.trigger();
         }
 
-        // Reuse any in-flight steady-state async pre-publish instead of aborting and redoing it.
-        // Because `pre_publish` uses `try_lock(&self.run_lock)`, it clears `pre_publishing`
-        // immediately whenever another run holds `run_lock`.
-        {
-            let state = service::lock(&self.core);
-            if state.pre_publishing {
-                let _ = self
-                    .changed
-                    .wait_timeout_while(state, wait_bound, |s| s.pre_publishing && !s.closing);
-            }
-        }
         if !replay_batches.is_empty()
             && !self.has_published()
             && let Err(error) = self.publish_reference(replay_batches)
@@ -606,7 +515,7 @@ impl Sanitizer {
         self.golden.clone()
     }
 
-    /// Admits no further run or pre-publish and cancels the active one, waiting for nothing.
+    /// Admits no further run and cancels the active one, waiting for nothing.
     fn cancel_runs(&self) {
         let cancel_to_trigger = {
             let mut state = service::lock(&self.core);
@@ -620,8 +529,8 @@ impl Sanitizer {
         }
     }
 
-    /// Cancels any active in-process sanitizer run or steady-state pre-publisher and admits no
-    /// further one, without waiting for either to unwind or joining any thread.
+    /// Cancels any active in-process sanitizer run and admits no further one, without waiting for
+    /// it to unwind or joining any thread.
     ///
     /// For an epoch that ends on a sticky device fault: a sanitizer thread may then wait for a
     /// device kernel that never completes, so [`Self::close`] could wait for it without end. The
@@ -631,19 +540,17 @@ impl Sanitizer {
         self.cancel_runs();
     }
 
-    /// Closes the handle, cancelling any active in-process sanitizer run or steady-state
-    /// pre-publisher immediately and waiting cleanly for scoped teardown to complete.
+    /// Closes the handle, cancelling any active in-process sanitizer run immediately and waiting
+    /// cleanly for scoped teardown to complete.
     pub(crate) fn close(&self) {
         let wait_bound = self.settings().timeout;
         self.cancel_runs();
         {
             let mut state = service::lock(&self.core);
-            if state.machine.child_live() || state.pre_publishing {
+            if state.machine.child_live() {
                 let (waited, _) = self
                     .changed
-                    .wait_timeout_while(state, wait_bound, |s| {
-                        s.machine.child_live() || s.pre_publishing
-                    })
+                    .wait_timeout_while(state, wait_bound, |s| s.machine.child_live())
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state = waited;
             }
@@ -655,12 +562,6 @@ impl Sanitizer {
             let _ = hlse_core::machine::drain(&mut state.machine);
             self.changed.notify_all();
         }
-        let handle = service::lock(&self.pre_publish_thread).take();
-        if let Some(handle) = handle
-            && handle.thread().id() != std::thread::current().id()
-        {
-            let _ = handle.join();
-        }
     }
 
     /// Whether this epoch's pinned Gen 0 `GoldenRef` reference has already been published on the
@@ -669,8 +570,8 @@ impl Sanitizer {
         service::lock(&self.core).machine.has_published()
     }
 
-    /// Marks this handle as already published (used in pure-CPU behavioral tests exercising
-    /// steady-state pre-publish fast paths).
+    /// Marks this handle as already published, as an earlier update of the epoch leaves it (used
+    /// in pure-CPU behavioral tests of what a later update's `hold` does).
     #[cfg(test)]
     pub(crate) fn mark_published_for_test(&self) {
         let _ = self.step(SanitizerInput::BeginRun {
@@ -735,14 +636,6 @@ impl Sanitizer {
     /// immediately by orderly in-process teardown) if this epoch has not yet published a reference
     /// for cross-epoch comparison. No-op in `< 1 us` if already published.
     pub(crate) fn publish_reference(self: &Arc<Self>, batches: Vec<ReplayBatch>) -> Result<()> {
-        self.publish_reference_inner(batches, false)
-    }
-
-    fn publish_reference_inner(
-        self: &Arc<Self>,
-        batches: Vec<ReplayBatch>,
-        non_blocking: bool,
-    ) -> Result<()> {
         if self.has_published() || batches.is_empty() {
             return Ok(());
         }
@@ -753,15 +646,7 @@ impl Sanitizer {
         if let Err(reason) = settings.validate() {
             bail!("{reason}");
         }
-        let _run_guard = if non_blocking {
-            match self.run_lock.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            }
-        } else {
-            service::lock(&self.run_lock)
-        };
+        let _run_guard = service::lock(&self.run_lock);
         if self.has_published() {
             return Ok(());
         }
