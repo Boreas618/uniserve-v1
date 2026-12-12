@@ -1,7 +1,6 @@
 //! Peer-node epoch startup, world rendezvous (`meet`), rank warmup, weight-binding construction,
 //! and per-epoch probe/marker instrumentation shared with [`super::start`].
 
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -11,8 +10,8 @@ use hlse_core::updater::FIRST_GENERATION;
 use proto::config::{DeviceKind, EngineArgs, SchedulerConfig, Tuning, WorkerGroupConfig};
 use storage::runtime::GroupId;
 
-use super::Engine;
 use super::planes::{EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane};
+use super::{Engine, Startup};
 use crate::batch::{Generations, Numerics};
 use crate::executor::Route;
 use crate::executor::messages::{FromPeer, MainProcessResponse};
@@ -31,7 +30,6 @@ use crate::process::updates::generation::PeerModules;
 use crate::process::updates::operations;
 use crate::profiling::counters::Counters;
 use crate::scheduler::ceilings;
-use crate::storage::client::{StorageClient, StorageLaunch};
 use crate::worker::Worker;
 use crate::worker::completion::Status;
 
@@ -52,7 +50,7 @@ use crate::worker::completion::Status;
 /// As [`start`]'s steps, or a session that does not arrive.
 pub(super) fn start_peer(
     launch: &EngineArgs,
-    storage: &StorageLaunch,
+    startup: &mut Startup<'_>,
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
     (mut channel, numerics): (service::Connection, Numerics),
     liveness: Arc<Liveness>,
@@ -64,22 +62,14 @@ pub(super) fn start_peer(
     ),
     progress: &StartProgress,
 ) -> Result<Engine> {
+    let storage = startup.storage;
     progress.stage("awaiting_session");
     let (id, open, opened) =
         crate::executor::peers::session(&mut channel, Some(liveness.cancel().as_ref()))?;
 
     let prepared = (|| -> Result<_> {
         progress.stage("opening_session");
-        // The parts of the session's host regions lie on this host, created by its Storage Server,
-        // which follows the epoch's processes for the session's close as for any session.
-        let hosts = StorageClient::connect_head(
-            Path::new(&storage.socket),
-            &launch.deployment,
-            launch.epoch,
-            launch.engine,
-            storage.claim,
-            crate::process::control::host::EpochContext::current().storage_context(),
-        )?;
+        let hosts = startup.connect(launch)?;
         hosts.open_hosts(&open)?;
 
         // What attaches to the graphs precedes opening ranks and spawning workers, as on the

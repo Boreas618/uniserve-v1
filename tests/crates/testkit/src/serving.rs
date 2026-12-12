@@ -202,11 +202,7 @@ impl StorageServer {
         };
         let lock = starting.finish(&readiness).unwrap();
         let control = Arc::new(storage_server::Control::new().unwrap());
-        let serving = Arc::clone(&control);
-        let thread = std::thread::spawn(move || {
-            // The socket's lock is held for as long as the server serves.
-            server.run(&serving, &lock).unwrap();
-        });
+        let thread = Self::run(server, lock, Arc::clone(&control));
 
         Self {
             socket,
@@ -216,6 +212,44 @@ impl StorageServer {
             daemon: std::sync::Mutex::new(None),
             _directory: directory,
         }
+    }
+
+    #[expect(clippy::unwrap_used, reason = "server errors fail the owning test")]
+    fn run(
+        mut server: storage_server::Server,
+        lock: service::host::SocketLock,
+        control: Arc<storage_server::Control>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if server.run(&control, &lock).unwrap() {
+                // The successor now owns the socket and its readiness record.
+                drop(lock.disarm());
+            }
+        })
+    }
+
+    /// Transfers a host-only server to a new thread without reconnecting its clients.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either server fails or the original cannot reach a handover boundary.
+    #[expect(clippy::unwrap_used, reason = "handover errors fail the owning test")]
+    pub fn hand_over(&mut self) {
+        let (channel, incoming) = std::os::unix::net::UnixStream::pair().unwrap();
+        let successor = std::thread::spawn(move || {
+            storage_server::Server::succeed(incoming, NODE.to_owned(), None)
+        });
+        let (outcome, result) = std::sync::mpsc::channel();
+        self.control.switch_to(storage_server::Switchover {
+            channel,
+            settings: None,
+            outcome,
+        });
+        result.recv_timeout(LONG).unwrap().unwrap();
+        self.thread.take().unwrap().join().unwrap();
+        let storage_server::Succession { server, lock, .. } = successor.join().unwrap().unwrap();
+        self.control = Arc::new(storage_server::Control::new().unwrap());
+        self.thread = Some(Self::run(server, lock, Arc::clone(&self.control)));
     }
 
     /// Claims `epoch` of [`DEPLOYMENT`] at the server as its daemon does, naming no scope, and
