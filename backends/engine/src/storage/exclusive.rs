@@ -205,6 +205,10 @@ pub trait ExclusiveStorage {
     /// Unmaps and releases the mapped parts `segments`, and drops the retained Storage Server keys
     /// for BOTH `segments` and `key_parts` (whose CUDA handles were already released from the
     /// parked free pool without touching any mapped VA slot) in a single retention update.
+    ///
+    /// The keys are dropped once the handles of `segments` are back at the driver. The caller
+    /// has awaited the return of the handles of `key_parts`
+    /// ([`crate::storage::allocation::await_returned`]) before it calls this.
     fn release_segments_with_keys(
         &self,
         config: &SegmentedConfig<'_>,
@@ -347,7 +351,9 @@ impl ExclusiveStorage for LocalStorage {
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
-        storage.release_segments(segments)
+        // No Storage Server hears of a process-local give-back, so nothing waits for the
+        // handles' return to the driver.
+        storage.release_segments(segments).map(drop)
     }
 
     fn restore_segments(

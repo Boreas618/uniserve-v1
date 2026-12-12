@@ -51,16 +51,30 @@ impl ReleasedSegments {
     /// Extracts detached physical handles on the calling thread (zero CUDA driver calls) and
     /// queues `cuMemRelease` + private-reservation teardown asynchronously onto `cuda-reclaim`.
     ///
-    /// Returns the synchronous unmap status; any asynchronous `cuMemRelease` failure is recorded
-    /// explicitly in `reclaim` and surfaced by [`reclaim::flush`].
-    pub fn release(mut self) -> Result<()> {
+    /// Returns the [`reclaim::Completion`] the release thread signals once every `cuMemRelease`
+    /// of this batch ran (at once when the batch holds no uniquely owned handle): a caller that
+    /// states the release to the Storage Server waits on it first, so the driver has the storage
+    /// back before anyone is granted it. A caller that drops the completion leaves an
+    /// asynchronous `cuMemRelease` failure to [`reclaim::flush`].
+    ///
+    /// # Errors
+    ///
+    /// The synchronous unmap status. The handles that were unmapped are queued for release all
+    /// the same.
+    pub fn release(mut self) -> Result<reclaim::Completion> {
         self.defer_release()
     }
 
-    fn defer_release(&mut self) -> Result<()> {
-        self.defer_release_with(|raw_handles, reservations| {
-            reclaim::defer(move || release_handles_on_reclaimer(raw_handles, reservations));
-        })
+    fn defer_release(&mut self) -> Result<reclaim::Completion> {
+        let mut released = reclaim::Completion::done();
+
+        let unmapped = self.defer_release_with(|raw_handles, reservations| {
+            released = reclaim::defer_observed(move || {
+                release_handles_on_reclaimer(raw_handles, reservations)
+            });
+        });
+
+        unmapped.map(|()| released)
     }
 
     fn defer_release_with(
