@@ -267,7 +267,7 @@ impl EpochLoop {
         // The schedulers serve the modules of the generation's packages: the ones its graph
         // options state, or the serving ones.
         let stated = stated_graphs.as_ref().unwrap_or(&self.generations.options);
-        let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
+        let (builtins, package) = (Arc::clone(&stated.builtins), stated.package.clone());
         let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
         let serving_options = self.generations.options.clone();
         let serving_numerics = engine.schedulers.numerics;
@@ -486,7 +486,7 @@ impl EpochLoop {
     /// once an epoch update's switch began (`Controller::target_lost`), responding with
     /// `TargetLostStated`.
     pub(in crate::process) fn read_target_lost(&mut self, front: usize, id: u64) {
-        let builtins = self.generations.options.builtins.clone();
+        let builtins = Arc::clone(&self.generations.options.builtins);
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
         let version = slot.version();
@@ -527,7 +527,7 @@ impl EpochLoop {
         req: wire::TuneControllers,
     ) {
         let id = req.id;
-        let builtins = self.generations.options.builtins.clone();
+        let builtins = Arc::clone(&self.generations.options.builtins);
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
         let version = slot.version();
