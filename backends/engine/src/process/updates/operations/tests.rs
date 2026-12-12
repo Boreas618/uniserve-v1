@@ -1672,10 +1672,10 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
     );
 }
 
-/// Regression test (Bug X-3): when writable `kv_rw` holds borrowed `kv_ro` handles at or below its
-/// live `running_reach`, switch reclaim MUST NOT issue `Message::Bound(kv_rw, ...)` or stall for
-/// the Pass 2 wait budget (`NoStarveWriteArena`). It must defer promptly with `exhausted = false`
-/// so active decode keeps running unstarved until `running_reach` drops below `peer_borrowed_floor`.
+/// When writable `kv_rw` holds borrowed `kv_ro` handles at or below its live `running_reach`,
+/// a reclaim pass never bounds `kv_rw` (`NoStarveWriteArena`), and since only running requests
+/// hold what is left, it ends at once as exhausted: the Storage Server refuses the demand with the
+/// exact shortfall instead of asking the head again while decode goes on.
 #[test]
 fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borrowed_handles() {
     use std::time::{Duration, Instant};
@@ -1952,10 +1952,10 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
             op,
             DataOperation::ReportReclaimed {
                 gpu: reported_gpu,
-                exhausted: false,
+                exhausted: true,
             } if *reported_gpu == gpu
         )),
-        "expected non-exhausted ReportReclaimed(gpu, false), got {ops:?}"
+        "expected exhausted ReportReclaimed(gpu, true), got {ops:?}"
     );
 }
 
