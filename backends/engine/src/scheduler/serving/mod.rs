@@ -1255,13 +1255,30 @@ impl Scheduler {
     }
 
     /// Submits any granted reclaim keys queued by [`Scheduler::reclaimed`] in ring-sized `Evict`
-    /// batches.
+    /// batches: maintenance keys on the cold lane, every other key (a shortage reclaim, whose
+    /// freed pages a waiting `Grow` is retried on) on the hot lane.
     pub(super) fn flush_evicts(&mut self) {
         if self.blocks.evicts.pending_evicts.is_empty() {
             return;
         }
         let keys = std::mem::take(&mut self.blocks.evicts.pending_evicts);
-        self.submit_evicts(keys);
+        let marked = &self.blocks.evicts.maintenance;
+        let (maintenance, online): (Vec<storage::Key>, Vec<storage::Key>) =
+            keys.into_iter().partition(|key| marked.contains(key));
+        // A mark whose key never became pending (a reclaim the machine refused, or a block that
+        // vanished or waits behind its store) is dropped with the rest, so a later reclaim of the
+        // same key is classified afresh.
+        self.blocks.evicts.maintenance.clear();
+        self.pair.submit_maintenance_evicts(maintenance);
+        self.submit_evicts(online);
+    }
+
+    /// Marks `block`'s coming reclaim as maintenance, before its `Input::Reclaim` or
+    /// `Input::Demote` is taken: [`Scheduler::flush_evicts`] submits its eviction on the cold lane.
+    pub(in crate::scheduler) fn reclaim_for_maintenance(&mut self, block: usize) {
+        if let Some(key) = self.blocks.catalogue.key_of(block) {
+            self.blocks.evicts.maintenance.insert(key);
+        }
     }
 
     /// Re-submits keys the buffer pool kept while an in-flight batch held their releasing stamp.

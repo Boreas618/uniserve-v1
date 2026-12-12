@@ -226,6 +226,11 @@ impl Scheduler {
             match &effective_end {
                 StoreEnd::Held => {
                     self.note_cache_key(hlse_core::key::Key(key.0));
+                    // A `DemoteUnheld` demotion's store ended: taking it reclaims the device copy,
+                    // a maintenance eviction.
+                    if demotes && store_block_demoted_unheld {
+                        self.reclaim_for_maintenance(block);
+                    }
                     self.take(store.stored());
                     // A store issued before its class's host region closed ends in the region:
                     // the close waits for this block to leave it as well.
@@ -276,6 +281,7 @@ impl Scheduler {
                             // so `Input::Demote { block: target_block }` synchronously demotes
                             // only this region's device copy without touching unrelated regions'
                             // write-through blocks.
+                            self.reclaim_for_maintenance(target_block);
                             self.take(Input::Demote {
                                 block: target_block,
                             });
@@ -662,10 +668,12 @@ impl Scheduler {
             any_inputs = true;
             let mut issued = HashSet::new();
             for block in reclaims_batch {
+                self.reclaim_for_maintenance(block);
                 self.take(Input::Reclaim { block });
             }
             for (block, key) in demotes_batch {
                 self.tier.offered.insert(key);
+                self.reclaim_for_maintenance(block);
                 self.take(Input::Demote { block });
             }
             self.perform_into(Some(&mut issued));
