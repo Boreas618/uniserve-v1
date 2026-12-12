@@ -620,7 +620,10 @@ impl StorageAccounting for DeviceAccounting {
 /// raise therefore asks for room as the epoch itself: the Storage Server reclaims for it only from
 /// epochs older than it, and refuses it at once when none can give the bytes, instead of reclaiming
 /// from the epoch on behalf of a newer epoch's name. Measurement windows settle the process's
-/// driver memory, which no epoch owns alone, through the device's [`DeviceAccounting`].
+/// driver memory, which no epoch owns alone, through the device's [`DeviceAccounting`]: the
+/// platform opens the windows of a serving scope on the process default scope's backend, which is
+/// that [`DeviceAccounting`], so a thread of a retiring epoch still settles the process's figure
+/// after this backend is unregistered. The window methods below name the same owner.
 pub(super) struct EpochPrivate {
     pub(super) slot: Arc<ServingAccounting>,
     pub(super) hub: Arc<DeviceAccounting>,
