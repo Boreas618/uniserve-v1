@@ -620,7 +620,7 @@ impl WeightBinding {
         // preparation keys its open.
         let serving_kernels =
             rank.worker()?
-                .call("reading the generation the rank serves", |runners| {
+                .call("reading the generation the rank serves", |_, runners| {
                     runners
                         .first()
                         .map(|runner| runner.graphs().kernels())

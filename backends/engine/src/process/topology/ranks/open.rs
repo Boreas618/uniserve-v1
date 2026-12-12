@@ -74,7 +74,7 @@ pub(crate) fn open_ranks(
 
 /// [`open_ranks`] with explicit epoch-owned range `markers` and metric `store`.
 pub(crate) fn open_ranks_with(
-    ranks: &mut [LoadedRank],
+    background: &Background, ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
@@ -127,7 +127,7 @@ pub(crate) fn open_ranks_with(
     ) {
         Ok(opened) => opened,
         Err(error) => {
-            cleanup_failed_open(ranks);
+            cleanup_failed_open(background, ranks);
             return Err(error);
         }
     };

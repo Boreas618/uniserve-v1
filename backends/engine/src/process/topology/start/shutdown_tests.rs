@@ -369,7 +369,7 @@ fn peer_close_has_unique_worker_ownership_and_joins_before_closing_upstream_sock
     // strong refs to `worker`.
     let weak_worker = Arc::downgrade(&worker);
     let strong_before_upstream = Arc::strong_count(&worker);
-    let operate: Operate = Box::new(move |_op| {
+    let operate: Operate = Box::new(move |_, _op| {
         let _upgraded = weak_worker.upgrade().ok_or_else(|| {
             crate::executor::messages::MainProcessResponseError::non_fatal("peer worker closed")
         })?;

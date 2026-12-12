@@ -389,42 +389,50 @@ impl Drop for LoadedRank {
             .drain(..)
             .map(|(_, _, group)| group)
             .collect();
-        abort_unshared_groups(group, block_axes);
+        let owned = unshared_groups(group, block_axes);
 
         // Release weights and retained primary context before dropping `private`
         // (`AccountingGuard`) so weight/communicator releases settle while this slot's
         // accounting hook is still live, and detach `private` before `client` disconnects.
-        drop(self.store.take());
-        drop(self._context.take());
-        drop(self.private.take());
+        let store = self.store.take();
+        let context = self._context.take();
+        let private = self.private.take();
+        if owned.is_empty() {
+            drop((store, context, private));
+            return;
+        }
+        // A startup that failed before a worker took its communicators aborts them: an abort
+        // releases device storage, which only a thread with a capability may do, so the release
+        // thread does it, and drops what must follow it in the same order.
+        let client = self.client.take();
+        platform::reclaim::defer(move |background| {
+            abort_groups(background, owned);
+            drop((store, context, private, client));
+            Ok(())
+        });
     }
 }
 
-/// Aborts every `ops::Group` in `group` and `block_axes` whose sole remaining owner is the caller
+/// Every `ops::Group` in `group` and `block_axes` whose sole remaining owner is the caller
 /// (meaning startup failed or cancelled before a worker thread took ownership).
 ///
 /// On the normal success path, spawned workers already hold their own `Arc<ops::Group>` references
-/// so `Arc::into_inner` returns `None` and this function performs zero CUDA or reclaim calls.
-fn abort_unshared_groups(
-    background: &Background,
+/// so `Arc::try_unwrap` fails and none is returned.
+fn unshared_groups(
     group: Option<Arc<ops::Group>>,
     block_axes: Vec<Arc<ops::Group>>,
-) {
-    let mut owned = Vec::new();
-    if let Some(group) = group
-        && let Ok(group) = Arc::try_unwrap(group)
-    {
-        owned.push(group);
-    }
-    for group in block_axes {
-        if let Ok(group) = Arc::try_unwrap(group) {
-            owned.push(group);
-        }
-    }
-    if owned.is_empty() {
-        return;
-    }
-    let _ = platform::reclaim::flush(background);
+) -> Vec<ops::Group> {
+    group
+        .into_iter()
+        .chain(block_axes)
+        .filter_map(|group| Arc::try_unwrap(group).ok())
+        .collect()
+}
+
+/// Aborts `owned`, the communicators of a startup that failed before a worker took them, on the
+/// release thread ([`platform::reclaim::defer`]): every release queued before ran already, and
+/// what an abort defers runs inside it.
+fn abort_groups(background: &Background, owned: Vec<ops::Group>) {
     for group in owned {
         if let Err(error) = group.abort(background) {
             tracing::warn!(
@@ -433,7 +441,6 @@ fn abort_unshared_groups(
             );
         }
     }
-    let _ = platform::reclaim::flush(background);
 }
 
 /// Per-block axis communicators formed for a rank placed by blocks.
@@ -472,7 +479,14 @@ impl Drop for RankGroupsGuard {
             .drain(..)
             .map(|(_, _, group)| group)
             .collect();
-        abort_unshared_groups(group, block_axes);
+        let owned = unshared_groups(group, block_axes);
+        if !owned.is_empty() {
+            // An abort releases device storage, which only a thread with a capability may do.
+            platform::reclaim::defer(move |background| {
+                abort_groups(background, owned);
+                Ok(())
+            });
+        }
     }
 }
 
@@ -683,12 +697,12 @@ impl WeightsLoadedHook {
 }
 
 pub(crate) fn load_ranks(
-    model_runners: Vec<ModelRunner>,
+    background: &Background, model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
     meeting: Meeting,
 ) -> Result<Vec<LoadedRank>> {
-    load_ranks_with_hook(model_runners, backing, launch, meeting, None)
+    load_ranks_with_hook(background, model_runners, backing, launch, meeting, None)
 }
 
 /// [`load_ranks`] with an optional one-shot `on_weights_loaded` hook invoked once every local
@@ -798,11 +812,13 @@ pub(crate) fn load_ranks_with_hook(
             let weights_loaded = weights_loaded.clone();
             let rank = model_runner.rank();
             let slot_ctx = crate::process::control::host::EpochContext::current();
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-load-{index}"))
-                .spawn_scoped(scope, move || {
+            let handle = background
+                .spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-load-{index}")),
+                    scope,
+                    move |background| {
                     let _ctx = slot_ctx.enter();
-                    load_rank(
+                    load_rank(background,
                         model_runner,
                         host,
                         union,
@@ -811,7 +827,8 @@ pub(crate) fn load_ranks_with_hook(
                         (index, host_share),
                         weights_loaded,
                     )
-                })
+                },
+                )
                 .context("starting a rank's load")?;
             handles.push((rank, handle));
         }
@@ -1420,7 +1437,7 @@ fn load_rank(
                 Some(collective) => {
                     let idx = collective.member.map(|(index, _)| index);
                     let members = idx.and_then(|i| collective.groups.get(i).cloned());
-                    groups_guard.group = group_over(
+                    groups_guard.group = group_over(background, 
                         &host,
                         device,
                         runtime,
@@ -1448,7 +1465,7 @@ fn load_rank(
             for kind in model_runner.block_collectives()? {
                 let idx = kind.collective.member.map(|(index, _)| index);
                 let members = idx.and_then(|i| kind.collective.groups.get(i).cloned());
-                let formed = group_over(
+                let formed = group_over(background, 
                     &host,
                     device,
                     runtime,
@@ -1910,7 +1927,7 @@ fn load_rank(
                     )
                     .context("entering measurement window for sanitizer rank kernel load")?;
                     let modules = compiler
-                        .finish_load(prepared)
+                        .finish_load(background, prepared)
                         .context("loading the sanitizer rank's kernels")?;
                     let _ = window
                         .settle()
@@ -1918,7 +1935,7 @@ fn load_rank(
                     modules
                 }
                 (Some(compiler), Some(prepared)) => compiler
-                    .finish_load(prepared)
+                    .finish_load(background, prepared)
                     .context("reusing the sanitizer rank's cached kernels")?,
                 _ => Vec::new(),
             };
@@ -2206,7 +2223,7 @@ fn load_rank(
             let mut load_error: Option<anyhow::Error> = None;
             let (modules, _modules_bytes) =
                 platform::private::measure_process(background, device, || {
-                    match compiler.finish_load_ref(&prepared) {
+                    match compiler.finish_load_ref(background, &prepared) {
                         Ok(modules) => Ok(modules),
                         Err(error) => {
                             load_error = Some(error);
@@ -2224,7 +2241,7 @@ fn load_rank(
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
-            .finish_load(prepared)
+            .finish_load(background, prepared)
             .context("reusing the rank's cached kernels")?,
         _ => Vec::new(),
     };
@@ -2282,7 +2299,7 @@ fn load_rank(
     let partitionings = model_runner.partitionings(&groups_guard.block_axes);
     let planning = if computes_tokens {
         let profiled = peaks.graph;
-        let pass = plan_load(
+        let pass = plan_load(background, 
             &model_runner,
             (&model, &meta_config, &meta_cache),
             (device, &kernels),
@@ -2398,7 +2415,7 @@ fn load_rank(
     regions.push(("expert transport", transport));
     check_slot_alive()?;
     let (slots, (units, first)) =
-        model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions)?;
+        model_runner.divide(background, &client, device, &host, model.as_ref(), &layout, &regions)?;
     let replaces = host
         .all_reduce_min(&[i64::from(!replaces_local)])
         .context("agreeing whether the ranks replace processes of their epoch")?[0]
@@ -2420,7 +2437,7 @@ fn load_rank(
     // refuses rather than growing the process beside what the division counted.
     let planning = match planning {
         Some(held) if reslotted => {
-            let pass = plan_load(
+            let pass = plan_load(background, 
                 &model_runner,
                 (&model, &meta_config, &meta_cache),
                 (device, &kernels),
@@ -2446,7 +2463,7 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
-    let unit = model_runner.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
+    let unit = model_runner.segment_granularity(background, device, client.runtime().map(|r| r.as_ref()))?;
     let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,
@@ -3088,7 +3105,7 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 /// `meet` is where the group's ranks in this process meet before each collective launch outside
 /// a capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
 pub(crate) fn group_over(
-    host: &HostGroup,
+    background: &Background, host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
@@ -3096,7 +3113,7 @@ pub(crate) fn group_over(
     meet: Option<Arc<ops::collective::Meeting>>,
     least_priority: bool,
 ) -> Result<Option<Arc<ops::Group>>> {
-    let communicator = communicator_over(host, device, runtime, collective, communicates)?;
+    let communicator = communicator_over(background, host, device, runtime, collective, communicates)?;
 
     communicator
         .map(|communicator| {
@@ -3261,7 +3278,7 @@ fn communicator_over(
                 let _ = comm.abort(background);
             },
             request_reclaim: &|attempt| {
-                let quantum = nccl_reclaim_quantum(device, runtime);
+                let quantum = nccl_reclaim_quantum(background, device, runtime);
                 tracing::warn!(
                     device = device.0,
                     attempt,

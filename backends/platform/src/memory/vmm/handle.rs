@@ -412,6 +412,7 @@ pub(super) fn import_descriptors(
                 .chunks(chunk)
                 .map(|slice| {
                     background.spawn_scoped(
+                        std::thread::Builder::new(),
                         scope,
                         move |background| -> Vec<Result<OwnedAllocationHandle>> {
                             let ctx = match PrimaryContext::retain(device) {
@@ -440,6 +441,13 @@ pub(super) fn import_descriptors(
                 .collect();
             let mut out = Vec::with_capacity(descriptors.len());
             for handle in handles {
+                let handle = match handle {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        out.push(Err(Error::invalid(format!("starting a thread: {error}"))));
+                        continue;
+                    }
+                };
                 match handle.join() {
                     Ok(part) => out.extend(part),
                     Err(_) => out.push(Err(Error::invalid(

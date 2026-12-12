@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::thread::Builder;
 
 use super::UniqueId;
 use super::rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, LocalRendezvous, Participant};
@@ -658,55 +659,67 @@ impl MulticastBuffer {
                 .zip(&dev_handles)
                 .map(|(&device, &dev_handle)| {
                     let extents = &extents;
-                    background.spawn_scoped(scope, move |background| -> Result<DeviceAllocs> {
-                        let mut allocs = Vec::with_capacity(extents.len());
-                        let mut retained_ctx: Option<PrimaryContext> = None;
-                        for &bytes in extents {
-                            let reservation =
-                                private::reserve(device, bytes as u64, NvmlPresence::Counted)?;
-                            let _window = private::lock_device_window(background, device);
-                            let context = match &retained_ctx {
-                                Some(ctx) => ctx.clone(),
-                                None => {
-                                    let ctx = PrimaryContext::retain(device)?;
-                                    retained_ctx = Some(ctx.clone());
-                                    ctx
+                    background.spawn_scoped(
+                        Builder::new(),
+                        scope,
+                        move |background| -> Result<DeviceAllocs> {
+                            let mut allocs = Vec::with_capacity(extents.len());
+                            let mut retained_ctx: Option<PrimaryContext> = None;
+                            for &bytes in extents {
+                                let reservation =
+                                    private::reserve(device, bytes as u64, NvmlPresence::Counted)?;
+                                let _window = private::lock_device_window(background, device);
+                                let context = match &retained_ctx {
+                                    Some(ctx) => ctx.clone(),
+                                    None => {
+                                        let ctx = PrimaryContext::retain(device)?;
+                                        retained_ctx = Some(ctx.clone());
+                                        ctx
+                                    }
+                                };
+                                let _guard = context.enter()?;
+                                let alloc_prop = sys::CUmemAllocationProp::device(
+                                    dev_handle,
+                                    sys::CU_MEM_HANDLE_TYPE_NONE,
+                                );
+                                let mut phys_handle = 0u64;
+                                {
+                                    let _gate = crate::driver_gate::enter_driver_op(
+                                        background,
+                                        "cuMemCreate",
+                                    );
+                                    driver.check(
+                                        // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
+                                        unsafe {
+                                            driver.mem_create(
+                                                &mut phys_handle,
+                                                bytes,
+                                                &alloc_prop,
+                                                0,
+                                            )
+                                        },
+                                        "cuMemCreate",
+                                    )?;
                                 }
-                            };
-                            let _guard = context.enter()?;
-                            let alloc_prop = sys::CUmemAllocationProp::device(
-                                dev_handle,
-                                sys::CU_MEM_HANDLE_TYPE_NONE,
-                            );
-                            let mut phys_handle = 0u64;
-                            {
-                                let _gate =
-                                    crate::driver_gate::enter_driver_op(background, "cuMemCreate");
-                                driver.check(
-                                    // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
-                                    unsafe {
-                                        driver.mem_create(&mut phys_handle, bytes, &alloc_prop, 0)
-                                    },
-                                    "cuMemCreate",
-                                )?;
+                                // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively here.
+                                let owned = unsafe { OwnedAllocationHandle::from_raw(phys_handle) };
+                                reservation.mark_nvml_live();
+                                allocs.push((owned, reservation));
                             }
-                            // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively here.
-                            let owned = unsafe { OwnedAllocationHandle::from_raw(phys_handle) };
-                            reservation.mark_nvml_live();
-                            allocs.push((owned, reservation));
-                        }
-                        let context = match retained_ctx {
-                            Some(ctx) => ctx,
-                            None => PrimaryContext::retain(device)?,
-                        };
-                        Ok((context, dev_handle, allocs))
-                    })
+                            let context = match retained_ctx {
+                                Some(ctx) => ctx,
+                                None => PrimaryContext::retain(device)?,
+                            };
+                            Ok((context, dev_handle, allocs))
+                        },
+                    )
                 })
                 .collect();
             handles
                 .into_iter()
                 .map(|handle| {
                     handle
+                        .map_err(|error| Error::invalid(format!("starting a thread: {error}")))?
                         .join()
                         .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
                 })
@@ -813,53 +826,58 @@ impl MulticastBuffer {
                 .map(|(rank, ((mc_view_slot, uc_slots), device))| {
                     let team_access = &team_access;
                     let entry_plan = &entry_plan;
-                    background.spawn_scoped(scope, move |background| -> Result<()> {
-                        let (context, dev_handle, _) = &entry_plan[0].slices[rank];
-                        let _guard = context.enter()?;
+                    background.spawn_scoped(
+                        Builder::new(),
+                        scope,
+                        move |background| -> Result<()> {
+                            let (context, dev_handle, _) = &entry_plan[0].slices[rank];
+                            let _guard = context.enter()?;
 
-                        // Map the shared multicast object once per device at offset 0 across
-                        // `[0, total_bytes)` (matching `SharedMulticast::teardown` and
-                        // `StagingMulticast::drop` 1:1 per CUDA 13 `cuda.h:12900,13046`).
-                        let access = sys::CUmemAccessDesc::device(
-                            *dev_handle,
-                            sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
-                        );
-                        let mc_addr =
-                            ReservedAddress::reserve(background, driver, total_bytes, gran)?;
-                        map_and_grant(
-                            background,
-                            driver,
-                            mc_addr.address(),
-                            total_bytes,
-                            mc_handle,
-                            std::slice::from_ref(&access),
-                        )?;
-                        *mc_view_slot = Some((context.clone(), mc_addr.into_raw()));
-
-                        // Map each entry's whole unicast physical allocation at offset 0 into its
-                        // team range (matching `MulticastBuffer::drop` 1:1) and fill it.
-                        for (entry_idx, plan) in entry_plan.iter().enumerate() {
-                            let phys_handle = plan.slices[rank].2;
-                            let uc_addr = plan.team + (rank * plan.bytes) as u64;
+                            // Map the shared multicast object once per device at offset 0 across
+                            // `[0, total_bytes)` (matching `SharedMulticast::teardown` and
+                            // `StagingMulticast::drop` 1:1 per CUDA 13 `cuda.h:12900,13046`).
+                            let access = sys::CUmemAccessDesc::device(
+                                *dev_handle,
+                                sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                            );
+                            let mc_addr =
+                                ReservedAddress::reserve(background, driver, total_bytes, gran)?;
                             map_and_grant(
                                 background,
                                 driver,
-                                uc_addr,
-                                plan.bytes,
-                                phys_handle,
-                                team_access,
+                                mc_addr.address(),
+                                total_bytes,
+                                mc_handle,
+                                std::slice::from_ref(&access),
                             )?;
-                            uc_slots[entry_idx] = uc_addr;
-                            fill_device_memory(uc_addr, plan.bytes, plan.fill, device)?;
-                        }
-                        Ok(())
-                    })
+                            *mc_view_slot = Some((context.clone(), mc_addr.into_raw()));
+
+                            // Map each entry's whole unicast physical allocation at offset 0 into its
+                            // team range (matching `MulticastBuffer::drop` 1:1) and fill it.
+                            for (entry_idx, plan) in entry_plan.iter().enumerate() {
+                                let phys_handle = plan.slices[rank].2;
+                                let uc_addr = plan.team + (rank * plan.bytes) as u64;
+                                map_and_grant(
+                                    background,
+                                    driver,
+                                    uc_addr,
+                                    plan.bytes,
+                                    phys_handle,
+                                    team_access,
+                                )?;
+                                uc_slots[entry_idx] = uc_addr;
+                                fill_device_memory(uc_addr, plan.bytes, plan.fill, device)?;
+                            }
+                            Ok(())
+                        },
+                    )
                 })
                 .collect();
             handles
                 .into_iter()
                 .map(|handle| {
                     handle
+                        .map_err(|error| Error::invalid(format!("starting a thread: {error}")))?
                         .join()
                         .map_err(|_| Error::invalid("multicast mapping thread panicked"))?
                 })

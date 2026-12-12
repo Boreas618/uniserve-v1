@@ -168,9 +168,9 @@ impl ExecutionPlane {
     /// Aborts every NCCL communicator owned by this epoch's workers locally (`ncclCommAbort`)
     /// before joining worker threads, unblocking any rank stuck inside a collective with a lost
     /// or unresponsive peer.
-    pub(crate) fn abort_communicators(&self) {
+    pub(crate) fn abort_communicators(&self, background: &Background) {
         for worker in &self.workers {
-            worker.abort_communicators();
+            worker.abort_communicators(background);
         }
     }
 

@@ -19,6 +19,7 @@ use crate::process::updates::epoch::{
 };
 use crate::scheduler::Message;
 use crate::storage::pool::info::DualLayout;
+use platform::Background;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
 /// segments so `DualExpandPolicy` always sees exact live free capacity relative to the buffer
@@ -283,7 +284,7 @@ pub(super) fn release_parked_owned_tail(
 /// reclaimable now: the refusal is recorded in `tally`, the pass leaves the region alone
 /// ([`ReclaimCandidate::leave`]) and goes on with the other regions, and `Ok(0)` is returned.
 pub(super) fn release_region_tail(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     (release_from, bounded_mapped): (usize, u32),
@@ -358,12 +359,12 @@ pub(super) fn release_region_tail(
         }
         // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
         // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
-        let _ = ctx.binding.release_free_slabs_for_gpu(ctx.gpu, u64::MAX);
+        let _ = ctx.binding.release_free_slabs_for_gpu(background, ctx.gpu, u64::MAX);
         for &touched_gpu in &candidate.touched_gpus {
             if touched_gpu != ctx.gpu {
                 let _ = ctx
                     .binding
-                    .release_free_slabs_for_gpu(touched_gpu, u64::MAX);
+                    .release_free_slabs_for_gpu(background, touched_gpu, u64::MAX);
             }
         }
         ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;

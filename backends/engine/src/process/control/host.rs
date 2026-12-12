@@ -833,13 +833,14 @@ impl EpochContext {
         }
     }
 
-    /// Spawns `work` inside `scope` with a capability of its own, admitted as this epoch's
-    /// background threads are ([`Self::admission`]), while inheriting this [`EpochContext`]: the
-    /// thread of a loader, a rank's opening or any other background work of the epoch, which
-    /// maps, registers and waits for devices.
+    /// Spawns `work` inside `scope` with a capability of its own, whose driver calls enter the
+    /// gate as `admission` states (the epoch's own is [`Self::admission`]), while inheriting this
+    /// [`EpochContext`]: the thread of a loader, a rank's opening or any other background work of
+    /// the epoch, which maps, registers and waits for devices.
     pub(crate) fn spawn_background_scoped<'scope, 'env, F, T>(
         &self,
         scope: &'scope std::thread::Scope<'scope, 'env>,
+        admission: platform::Admission,
         work: F,
     ) -> std::thread::ScopedJoinHandle<'scope, T>
     where
@@ -847,7 +848,6 @@ impl EpochContext {
         T: Send + 'scope,
     {
         let ctx = self.clone();
-        let admission = self.admission();
         // A capability exists only on a thread the platform starts for it: the scoped thread
         // waits for that one, which runs the work inside this context.
         scope.spawn(move || {
@@ -1158,9 +1158,12 @@ fn resolve_host_devices(
 /// the exact same non-empty device list (never an empty `RuntimeConfig::default()`) so
 /// `load_ranks` Step 1 can reclaim via `MeasuredWindow` while symmetric P2P access is enabled
 /// across every configured device as contexts are retained.
-pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRuntime>> {
+pub(crate) fn open_host_runtime(
+    background: &Background,
+    launch: &EngineArgs,
+) -> Result<Arc<dyn DeviceRuntime>> {
     let kind = runtime_device_kind(launch);
-    let devices = resolve_host_devices(kind, launch)?;
+    let devices = resolve_host_devices(background, kind, launch)?;
     let config = RuntimeConfig {
         devices,
         slab_bytes: None,
@@ -1339,13 +1342,16 @@ impl Process {
         ) -> Result<Epoch>,
     {
         let greeted = greet_control(host_control, initial_launch.engine)?;
-        Self::run_with_greeted_control(
-            runtime,
-            initial_launch,
-            greeted,
-            install_sigterm,
-            spawn_epoch,
-        )
+        platform::background::run(platform::Admission::Immediate, |background| {
+            Self::run_with_greeted_control(
+                background,
+                runtime,
+                initial_launch,
+                greeted,
+                install_sigterm,
+                spawn_epoch,
+            )
+        })
     }
 
     /// Runs the resident [`Process`] event loop over a pre-greeted `--host-control` channel and
@@ -1771,6 +1777,7 @@ impl Process {
     /// Runs a session using a custom runtime opener so tests can observe that `HostHello` is
     /// delivered on `--host-control` strictly before device runtime initialization begins.
     fn run_session_with<R, F>(
+        background: &Background,
         initial_launch: EngineArgs,
         host_control: Option<Connection>,
         install_sigterm: bool,
@@ -1778,7 +1785,7 @@ impl Process {
         spawn_epoch: F,
     ) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)>
     where
-        R: FnOnce(&EngineArgs) -> Result<Arc<dyn DeviceRuntime>>,
+        R: FnOnce(&Background, &EngineArgs) -> Result<Arc<dyn DeviceRuntime>>,
         F: FnMut(
             SpawnPayload,
             Arc<dyn DeviceRuntime>,
@@ -1791,7 +1798,7 @@ impl Process {
         let mut greeted = greet_control(host_control, initial_launch.engine)
             .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))?;
 
-        let runtime = match open_runtime(&initial_launch) {
+        let runtime = match open_runtime(background, &initial_launch) {
             Ok(runtime) => runtime,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -1812,6 +1819,7 @@ impl Process {
         };
 
         Self::run_with_greeted_control(
+            background,
             runtime,
             initial_launch,
             greeted,
@@ -1842,53 +1850,74 @@ impl Process {
         // Every media probe of the process holds to the deployment's bound, whichever request asks.
         crate::package::media::configure_probes(&initial_launch.engine_config.media);
 
-        Self::run_session_with(
-            initial_launch,
-            host_control,
-            true,
-            open_host_runtime,
-            |payload, runtime, source_scope, done_tx| {
-                let (launch, req_conn, proc_conn) = payload.into_parts();
-                let engine = launch.engine;
-                let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
-                let epoch_inbox = inbox_tx.clone();
-                let cancel = Arc::new(
-                    CancelSignal::new()
-                        .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
+        // The process's control thread holds the capability of the process's background work:
+        // it opens the device runtime and retires it, and it serves no online step. It runs on
+        // the thread the platform starts for it, which this thread waits for.
+        platform::background::run(platform::Admission::Immediate, |background| {
+            Self::run_session_with(
+                background,
+                initial_launch,
+                host_control,
+                true,
+                open_host_runtime,
+                Self::spawn_epoch,
+            )
+        })
+    }
+
+    /// Starts the thread of the epoch `payload` launches, which loads, prepares and serves the
+    /// epoch. Its driver calls enter the gate in the slack of the predecessor's online steps
+    /// while the epoch prepares beside a predecessor that still serves
+    /// ([`EpochContext::admission`]).
+    fn spawn_epoch(
+        payload: SpawnPayload,
+        runtime: Arc<dyn DeviceRuntime>,
+        source_scope: ops::SourceScope,
+        done_tx: Sender<EpochExit>,
+    ) -> Result<Epoch> {
+        let (launch, req_conn, proc_conn) = payload.into_parts();
+        let engine = launch.engine;
+        let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+        let epoch_inbox = inbox_tx.clone();
+        let cancel = Arc::new(
+            CancelSignal::new()
+                .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
+        );
+        let epoch_cancel = Arc::clone(&cancel);
+        let mut ctx = EpochContext::current().with_checkpoint_scope();
+        ctx.source_scope = Some(source_scope);
+        ctx.stream_scope = Some(platform::StreamScope::new());
+        ctx.runtime = Some(runtime);
+        ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
+        ctx.cancel = Some(Arc::clone(&epoch_cancel));
+        // An update's target loads, maps and captures beside the predecessor that still
+        // serves from this process: its driver calls yield to the predecessor's steps.
+        ctx.step_slack = launch
+            .predecessor
+            .is_some()
+            .then(platform::step_slack::StepSlack::new);
+        let admission = ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name(format!("epoch-{engine}")),
+            admission,
+            move |background| {
+                let done = super::run_epoch(
+                    background,
+                    launch,
+                    (req_conn, proc_conn),
+                    ctx,
+                    (inbox_tx, inbox_rx),
+                    epoch_cancel,
                 );
-                let epoch_cancel = Arc::clone(&cancel);
-                let mut ctx = EpochContext::current().with_checkpoint_scope();
-                ctx.source_scope = Some(source_scope);
-                ctx.stream_scope = Some(platform::StreamScope::new());
-                ctx.runtime = Some(runtime);
-                ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
-                ctx.cancel = Some(Arc::clone(&epoch_cancel));
-                // An update's target loads, maps and captures beside the predecessor that still
-                // serves from this process: its driver calls yield to the predecessor's steps.
-                ctx.step_slack = launch
-                    .predecessor
-                    .is_some()
-                    .then(platform::step_slack::StepSlack::new);
-                let thread = std::thread::Builder::new()
-                    .name(format!("epoch-{engine}"))
-                    .spawn(move || {
-                        let done = super::run_epoch(
-                            launch,
-                            (req_conn, proc_conn),
-                            ctx,
-                            (inbox_tx, inbox_rx),
-                            epoch_cancel,
-                        );
-                        let _ = done_tx.send(done);
-                    })
-                    .with_context(|| format!("spawning epoch {engine} thread"))?;
-                Ok(Epoch {
-                    inbox: epoch_inbox,
-                    cancel,
-                    thread,
-                })
+                let _ = done_tx.send(done);
             },
         )
+        .with_context(|| format!("spawning epoch {engine} thread"))?;
+        Ok(Epoch {
+            inbox: epoch_inbox,
+            cancel,
+            thread,
+        })
     }
 }
 

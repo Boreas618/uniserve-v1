@@ -172,8 +172,7 @@ impl QuotaLedger {
     /// allocations, and Storage Server storages. Returns `true` when new reservations were
     /// established (false if already reserved or rankless).
     pub(super) fn reserve_here(
-        &self,
-        background: &Background,
+        &self, background: &Background,
         ranks: &[BoundRank],
         each: impl FnOnce(&str, &dyn Fn(usize, &BoundRank) -> Work<u64>) -> Result<Vec<u64>>,
     ) -> Result<bool> {
@@ -189,7 +188,7 @@ impl QuotaLedger {
                 let nvml = Arc::clone(&nvml);
                 let device = rank.device;
 
-                Box::new(move |_: &mut [Box<dyn Runner>]| {
+                Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
                     let _ = platform::reclaim::flush(background);
                     measure(&nvml, device)
                 })
@@ -222,7 +221,7 @@ impl QuotaLedger {
                 "the serving rank settles its process's exact device storage"
             );
             if reservation.process > 0 || !platform::private::is_registered(rank.device) {
-                Self::reserve_device_process(rank, reservation.process)?;
+                Self::reserve_device_process(background, rank, reservation.process)?;
             }
         }
 
@@ -302,7 +301,7 @@ impl QuotaLedger {
             } else {
                 let measured = measure(&nvml, device)?;
                 if measured < reservation.process {
-                    Self::reserve_device_process(&ranks[index], measured)?;
+                    Self::reserve_device_process(background, &ranks[index], measured)?;
                     reservation.process = measured;
                     reservation.warm = reservation.warm.min(measured);
                 }

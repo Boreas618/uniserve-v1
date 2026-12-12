@@ -472,7 +472,8 @@ impl Measured {
 /// A control operation: what the worker calls with its runners at a batch boundary, with
 /// nothing in flight on the device. The runners are in the order the worker was given them,
 /// so `RunnerId(index)` names `runners[index]`.
-pub(crate) type Operation = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<()> + Send>;
+pub(crate) type Operation =
+    Box<dyn FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<()> + Send>;
 
 /// Completion gate shared between local workers of a multi-rank group when a job runs on a
 /// subset of local ranks while sibling ranks pass it (for example `encode_image` running on rank
@@ -1371,13 +1372,19 @@ impl Worker {
             None => "worker-host".to_owned(),
         };
         let slot_ctx = crate::process::control::host::EpochContext::current();
-        let thread = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || {
+        // The worker thread holds a capability and lends it only to the jobs between its batches
+        // ([`queue::Queue::next`]); its driver calls are admitted as its epoch's background
+        // threads' are.
+        let admission = slot_ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name(name),
+            admission,
+            move |background| {
                 let _ctx = slot_ctx.enter();
-                state.run()
-            })
-            .map_err(|error| Error::transport_source("starting a worker thread", error))?;
+                state.run(background)
+            },
+        )
+        .map_err(|error| Error::transport_source("starting a worker thread", error))?;
 
         Ok(Self {
             device,
@@ -1704,7 +1711,7 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Profiled>>> {
         let asked = model.clone();
-        let made = self.call("making the instances of another model", move |runners| {
+        let made = self.call("making the instances of another model", move |_, runners| {
             runners
                 .iter()
                 .map(|runner| {
@@ -1764,7 +1771,7 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("measuring the runners' shapes", move |runners| {
+        let measures = self.call("measuring the runners' shapes", move |_, runners| {
             runners
                 .iter()
                 .map(|runner| {
@@ -1801,7 +1808,7 @@ impl Worker {
         kernels: Arc<Generation>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("sizing the runners' shapes", move |runners| {
+        let measures = self.call("sizing the runners' shapes", move |_, runners| {
             runners
                 .iter()
                 .map(|runner| {
@@ -1965,7 +1972,7 @@ impl Worker {
         &self,
         shapes: Vec<crate::batch::Shape>,
     ) -> Result<Vec<crate::batch::Shape>> {
-        self.call("reading the shapes the runners serve", move |runners| {
+        self.call("reading the shapes the runners serve", move |_, runners| {
             Ok(shapes
                 .into_iter()
                 .filter(|shape| {
@@ -1999,14 +2006,14 @@ impl Worker {
     pub(crate) fn call<T: Send + 'static>(
         &self,
         label: impl Into<String>,
-        operation: impl FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (value, produced) = crossbeam_channel::bounded(1);
         let submission = self.queue.submit(Job::Control {
             label: label.into(),
-            operation: Box::new(move |runners| {
+            operation: Box::new(move |background, runners| {
                 // A caller that stopped waiting has nothing to be told.
-                let _ = value.send(operation(runners)?);
+                let _ = value.send(operation(background, runners)?);
                 Ok(())
             }),
             quiesce: false,

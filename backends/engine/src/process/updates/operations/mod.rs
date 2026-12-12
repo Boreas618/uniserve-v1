@@ -45,6 +45,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{BoundMode, Bounded, Message};
 use crate::storage::client::StorageClient;
 use crate::worker::Worker;
+use platform::Background;
 
 /// Puts the engine to sleep (`asleep = true`, `docs/admin.md`, Operations): every scheduler drains
 /// at once with its device memory given back, as a drain to another layout does (token requests
@@ -588,8 +589,9 @@ pub(crate) fn operator(
         Option<Arc<crate::probes::Probing>>,
     ),
 ) -> Operate {
-    Box::new(move |operation| {
+    Box::new(move |background, operation| {
         operate(
+            background,
             (&binding, &workers),
             (&peer_modules, &sanitizer, &hosts, &*tuning),
             (&nvtx_ranges, &kernel_records, probing.as_deref()),
@@ -617,7 +619,7 @@ pub(crate) fn operator(
 ///
 /// What the operation fails with.
 fn operate(
-    (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
+    background: &Background, (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
     (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
         &SanitizerMember,
@@ -633,7 +635,7 @@ fn operate(
 ) -> Result<OperatedReply> {
     use DataOperation as Operation;
 
-    let operation = match binding.run_data_operation(operation)? {
+    let operation = match binding.run_data_operation(background, operation)? {
         Ok(reply) => return Ok(reply),
         Err(remaining) => remaining,
     };
@@ -661,7 +663,7 @@ fn operate(
                         .ok_or_else(|| anyhow::anyhow!("peer worker closed before reclaim"))
                 })
                 .collect::<Result<_>>()?;
-            super::generation::reclaim_local(&live_workers, binding)?;
+            super::generation::reclaim_local(background, &live_workers, binding)?;
             OperatedReply::Unit
         }
         Operation::StartSanitizerMember(start) => {

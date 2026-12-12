@@ -1027,8 +1027,8 @@ impl Compiler {
     /// # Errors
     ///
     /// A module the device refuses to load.
-    pub(crate) fn finish_load(&self, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
-        self.finish_load_ref(&prepared)
+    pub(crate) fn finish_load(&self, background: &Background, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
+        self.finish_load_ref(background, &prepared)
     }
 
     /// Borrowing counterpart of [`Self::finish_load`], usable inside retry loops (such as OOM

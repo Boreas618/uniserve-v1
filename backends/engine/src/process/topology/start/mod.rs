@@ -503,7 +503,7 @@ impl Engine {
     /// The first failure: a scheduler or a worker thread that panicked, a leaked worker strong
     /// reference, the session's end, or a context's reset. Every step runs whatever an earlier one
     /// returned.
-    pub fn close(self, mut forward: impl FnMut(usize, Output)) -> Result<()> {
+    pub fn close(self, background: &Background, mut forward: impl FnMut(usize, Output)) -> Result<()> {
         let Self {
             schedulers,
             execution,
@@ -555,7 +555,7 @@ impl Engine {
         let local_asymmetric = queues.any_in_flight
             && (queues.cancelled_execute || peer_closed_early || unrequested_peer_close);
         if peer_lost || upstream_lost || multi_host_active || local_asymmetric {
-            execution.abort_communicators();
+            execution.abort_communicators(background);
         }
         execution.finish_close_queues();
         peers.join_upstream_responders();
@@ -571,7 +571,7 @@ impl Engine {
 
         // 8. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
         //    and reset CUDA primary contexts on standalone engines.
-        result = result.and(storage_teardown.finish(streams_released, peer_hosts));
+        result = result.and(storage_teardown.finish(background, streams_released, peer_hosts));
 
         // 9. Peer's last step: closing the upstream connection signals close completion to the
         //    scheduler node.
@@ -670,7 +670,7 @@ impl Startup<'_> {
 /// failed its start or whose link was lost; and segments the ranks of one region created
 /// differently, here and on peers.
 pub(crate) fn start(
-    launch: &EngineArgs,
+    background: &Background, launch: &EngineArgs,
     storage: &crate::storage::client::StorageLaunch,
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
@@ -798,7 +798,7 @@ pub(crate) fn start(
         .iter()
         .map(|(_, remote)| Arc::clone(remote))
         .collect();
-    Startup::run(storage, &peer_remotes, |startup| {
+    Startup::run(background, storage, &peer_remotes, |startup| {
         progress.stage("loading_ranks");
 
         // Step 9 + 10 of each rank: stage/compile kernels on the host concurrently with weight
@@ -855,7 +855,7 @@ pub(crate) fn start(
         } else {
             None
         };
-        let mut ranks = load_ranks_with_hook(
+        let mut ranks = load_ranks_with_hook(background, 
             model_runner.ranks()?,
             backing,
             launch,
@@ -942,7 +942,7 @@ pub(crate) fn start(
             (None, None)
         };
         let host_parts = crate::process::control::host::EpochContext::current().shared_host_parts();
-        let mut created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
+        let mut created = open_ranks_with(background, &mut ranks, &open, &opened, markers.as_ref(), &store)?;
         bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);

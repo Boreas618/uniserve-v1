@@ -216,7 +216,7 @@ fn submit_prepare(
 /// Executes [`ReadyToPrepare`] on the local workers inside a quiescent batch boundary, recording
 /// the instant module loading completed in `loaded_at`.
 fn run_local_prepare(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     generation: u64,
     compiler: Option<&'static crate::modules::kernels::Compiler>,
     ready: ReadyToPrepare,
@@ -231,7 +231,7 @@ fn run_local_prepare(
             sources,
             recapture,
         } => {
-            let installed = finish_prepared(compiler, prepared)?;
+            let installed = finish_prepared(background, compiler, prepared)?;
             *lock(loaded_at) = Some(Instant::now());
             let nexts = build_nexts(&held, installed, &superseded, generation, sources.as_ref());
             let changes = build_in_place_changes(workers.len(), plan, recapture);
@@ -290,7 +290,7 @@ fn run_local_prepare(
 /// not prepare the generation: what was prepared is given back on every device, and serving is
 /// untouched.
 pub(crate) fn kernels(
-    workers: &[Arc<Worker>],
+    background: &Background, workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
@@ -397,7 +397,7 @@ pub(crate) fn kernels(
                     generation,
                     Box::new(move || {
                         let _slot_guard = stage_ctx.enter();
-                        let loaded = finish_prepared(compiler, prepared)?;
+                        let loaded = finish_prepared(background, compiler, prepared)?;
                         let _ = tx.send(loaded);
                         Ok(())
                     }),
@@ -430,14 +430,14 @@ pub(crate) fn kernels(
                                     .load_peer_modules(generation)
                                     .map_err(anyhow::Error::from)
                             });
-                            let local = finish_prepared(compiler, prepared);
+                            let local = finish_prepared(background, compiler, prepared);
                             let peers = peers
                                 .join()
                                 .map_err(|_| anyhow!("loading peer modules panicked"))?;
                             peers?;
                             local
                         })?,
-                        None => finish_prepared(compiler, prepared)?,
+                        None => finish_prepared(background, compiler, prepared)?,
                     };
                     let _ = tx.send(loaded);
                     Ok(())
@@ -474,7 +474,7 @@ pub(crate) fn kernels(
             // All modules for this reshaped generation are already cached in memory; resolve them
             // and open models/regions off-boundary before joining Phase 2's quiescent boundary.
             let prepared_shapes = (|| -> Result<(Vec<Arc<ops::Generation>>, Vec<Change>)> {
-                let installed = finish_prepared(compiler, prepared)?;
+                let installed = finish_prepared(background, compiler, prepared)?;
                 let nexts =
                     build_nexts(&held, installed, &superseded, generation, sources.as_ref());
                 let models = binding
@@ -563,7 +563,7 @@ pub(crate) fn kernels(
     let local_ctx = slot_ctx.clone();
     let run_prepare: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || {
         let _slot_guard = local_ctx.enter();
-        run_local_prepare(&local_workers, generation, compiler, ready, &local_loaded)
+        run_local_prepare(background, &local_workers, generation, compiler, ready, &local_loaded)
     });
 
     let prepared_result = if let Some(peer_modules) = peer_modules {
@@ -1070,10 +1070,11 @@ fn finish_prepared(
     let Some(compiler) = compiler else {
         return Ok(vec![Vec::new(); prepared.len()]);
     };
-    let finish_one = |device: platform::DeviceId,
+    let finish_one = |background: &Background,
+                      device: platform::DeviceId,
                       staged: crate::modules::kernels::PreparedModules| {
         if !staged.needs_load() {
-            return compiler.finish_load(staged).with_context(|| {
+            return compiler.finish_load(background, staged).with_context(|| {
                 format!("loading the generation's modules on device {}", device.0)
             });
         }
@@ -1091,7 +1092,7 @@ fn finish_prepared(
             )
         })?;
         let loaded = compiler
-            .finish_load(staged)
+            .finish_load(background, staged)
             .with_context(|| format!("loading the generation's modules on device {}", device.0))?;
         let _ = window.settle().with_context(|| {
             format!(
@@ -1105,14 +1106,44 @@ fn finish_prepared(
         return prepared
             .into_iter()
             .map(|entry| match entry {
-                Some((device, staged)) => finish_one(device, staged),
+                Some((device, staged)) => finish_one(background, device, staged),
                 None => Ok(Vec::new()),
             })
             .collect();
     }
-    map_in_slot(prepared, "loading modules", |_rank, entry| match entry {
-        Some((device, staged)) => finish_one(device, staged),
-        None => Ok(Vec::new()),
+    // Each device loads on a thread of its own, with a capability of its own admitted as this
+    // thread's is, inside this thread's epoch context.
+    let slot_ctx = crate::process::control::host::EpochContext::current();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .into_iter()
+            .enumerate()
+            .map(|(rank, entry)| {
+                let slot_ctx = slot_ctx.clone();
+                let finish_one = &finish_one;
+                let handle = background.spawn_scoped(
+                    std::thread::Builder::new(),
+                    scope,
+                    move |background| {
+                        let _ctx = slot_ctx.enter();
+                        match entry {
+                            Some((device, staged)) => finish_one(background, device, staged),
+                            None => Ok(Vec::new()),
+                        }
+                    },
+                );
+                (rank, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(rank, handle)| {
+                handle
+                    .map_err(|error| anyhow!("starting the module load of worker {rank}: {error}"))?
+                    .join()
+                    .map_err(|_| anyhow!("loading modules for worker {rank} panicked"))?
+            })
+            .collect()
     })
 }
 
@@ -1310,7 +1341,7 @@ fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<BTreeSet<LaunchRecord>>>>
     workers
         .iter()
         .map(|worker| {
-            let launched = worker.call("reading the kernels the rank launches", |runners| {
+            let launched = worker.call("reading the kernels the rank launches", |_, runners| {
                 Ok(runners
                     .iter()
                     .map(|runner| runner.graphs().keys())
@@ -1463,7 +1494,7 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
     workers
         .iter()
         .map(|worker| {
-            let kernels = worker.call("reading the generation the rank serves", |runners| {
+            let kernels = worker.call("reading the generation the rank serves", |_, runners| {
                 runners
                     .first()
                     .map(|runner| runner.graphs().kernels())

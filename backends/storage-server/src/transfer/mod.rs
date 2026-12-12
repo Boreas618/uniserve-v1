@@ -1988,17 +1988,26 @@ impl TransferServer {
                 } else {
                     std::thread::scope(|scope| {
                         for (_, batch) in by_device {
-                            background.spawn_scoped(scope, move |background| {
-                                for (storage, allocation) in batch {
-                                    if let Err(error) = allocation.release(background) {
-                                        tracing::warn!(
-                                            storage,
-                                            %error,
-                                            "releasing a freed storage's creating handle failed"
-                                        );
+                            let spawned = background.spawn_scoped(
+                                std::thread::Builder::new(),
+                                scope,
+                                move |background| {
+                                    for (storage, allocation) in batch {
+                                        if let Err(error) = allocation.release(background) {
+                                            tracing::warn!(
+                                                storage,
+                                                %error,
+                                                "releasing a freed storage's creating handle failed"
+                                            );
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
+                            // A thread the system refuses drops its batch: the allocations'
+                            // releases go to the release thread, which the flush below waits for.
+                            if let Err(error) = spawned {
+                                tracing::warn!(%error, "a per-device release thread did not start");
+                            }
                         }
                     });
                 }

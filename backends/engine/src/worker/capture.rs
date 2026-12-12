@@ -727,7 +727,7 @@ fn drain_priority(
 /// `CaptureCoordinator::flush_drains` confirms zero leases remain.
 #[expect(clippy::too_many_arguments)]
 fn handle_priority(
-    job: PriorityJob,
+    background: &Background, job: PriorityJob,
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     mut current_work: Option<&mut Work>,
@@ -891,7 +891,7 @@ fn handle_priority(
                     }),
                 };
                 let outcome = match pair {
-                    Ok((capture, planning)) => capture_cold_bucket(
+                    Ok((capture, planning)) => capture_cold_bucket(background, 
                         device,
                         (&**capture, &**planning),
                         &key,
@@ -1011,7 +1011,7 @@ fn flush_drains(
 /// worker thread so its first replay never blocks on `cuStreamBeginCapture` or
 /// `cuGraphInstantiateWithFlags`.
 fn capture_cold_bucket(
-    device: Option<DeviceId>,
+    background: &Background, device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): &Key,
     (epoch, kernels, serving): (u64, &Arc<Generation>, Option<&Generation>),
@@ -1053,7 +1053,7 @@ fn capture_cold_bucket(
                 %error,
                 "cold bucket planning hit transient memory pressure; reclaiming and retrying once"
             );
-            reclaim_for_cold_retry(device);
+            reclaim_for_cold_retry(background, device);
             if is_cancelled() {
                 return Ok(ColdCaptureOutcome::Cancelled);
             }
@@ -1101,7 +1101,7 @@ fn capture_cold_bucket(
                 %error,
                 "cold bucket capture hit transient memory pressure; reclaiming and retrying once"
             );
-            reclaim_for_cold_retry(device);
+            reclaim_for_cold_retry(background, device);
             if is_cancelled() {
                 return Ok(ColdCaptureOutcome::Cancelled);
             }
@@ -1151,7 +1151,7 @@ fn capture_cold_bucket(
                     "cold bucket instantiation hit transient memory pressure; reclaiming and \
                      retrying once"
                 );
-                reclaim_for_cold_retry(Some(device));
+                reclaim_for_cold_retry(background, Some(device));
                 if is_cancelled() {
                     return Ok(ColdCaptureOutcome::Cancelled);
                 }

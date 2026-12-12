@@ -32,6 +32,7 @@ use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
 use crate::process::topology::start::Engine;
+use platform::Background;
 
 /// Outcome of a refused cross-epoch sanitizer succession check.
 ///
@@ -70,7 +71,7 @@ impl EpochLoop {
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
             Lane::Detached("reclaim"),
-            move || {
+            move |_| {
                 let result = operations::reclaim::reclaim_queued_gpu(
                     &schedulers,
                     &head,
@@ -136,7 +137,7 @@ impl EpochLoop {
 
         self.dispatch(FnJob::new(
             Lane::Detached("close-host"),
-            move || {
+            move |_| {
                 operations::reclaim::close_switch_hosts(&schedulers, &head, &binding, &switch_host)
             },
             |result, _proc: &mut EpochLoop| {
@@ -200,7 +201,7 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || match operations::reclaim::lift_reclaim(
+            move |_| match operations::reclaim::lift_reclaim(
                 &schedulers,
                 &head,
                 &binding,
@@ -228,7 +229,7 @@ impl EpochLoop {
     }
 
     /// The start ended: the engine is installed, and parks or opens admission.
-    pub(in crate::process) fn started(&mut self, started: Result<Engine>) {
+    pub(in crate::process) fn started(&mut self, background: &Background, started: Result<Engine>) {
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
         let mut engine = match started {
@@ -308,7 +309,7 @@ impl EpochLoop {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         let freed = peer_binding
                             .upgrade()
-                            .map_or(0, |binding| binding.release_free_slabs_for_gpu(gpu, bytes));
+                            .map_or(0, |binding| binding.release_free_slabs_for_gpu(background, gpu, bytes));
                         if bytes > 0 && freed >= bytes {
                             if let Err(error) = peer_head.reclaimed(gpu, false) {
                                 tracing::warn!(
@@ -413,7 +414,7 @@ impl EpochLoop {
         if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.handle.clone()) {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || sanitizer.succeed(predecessor).map(Some),
+                move |_| sanitizer.succeed(predecessor).map(Some),
                 |sanitized, proc: &mut EpochLoop| proc.sanitized(sanitized),
             ));
         }
@@ -572,7 +573,7 @@ impl EpochLoop {
             let binding = Arc::clone(&engine.execution.binding);
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || binding.suspend_graphs(),
+                move |_| binding.suspend_graphs(),
                 |suspended, proc: &mut EpochLoop| match suspended {
                     Ok(()) => proc.park(),
                     Err(error) => {
@@ -598,7 +599,7 @@ impl EpochLoop {
             let epoch = self.launch.epoch;
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || epoch::ready_promotion(&schedulers, &head, &binding, epoch),
+                move |_| epoch::ready_promotion(&schedulers, &head, &binding, epoch),
                 |readied, proc: &mut EpochLoop| proc.readied(readied),
             ));
         }
@@ -686,7 +687,7 @@ impl EpochLoop {
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |_| {
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
                 let opened = epoch::promote(&schedulers, head.as_ref(), &binding, readied);
@@ -779,7 +780,7 @@ impl EpochLoop {
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || settle_retired_predecessor(&schedulers, &binding, predecessor),
+                move |_| settle_retired_predecessor(&schedulers, &binding, predecessor),
                 move |retired, proc| {
                     if retired && proc.storage.relist_predecessor == Some(predecessor) {
                         proc.storage.relist_predecessor = None;
@@ -878,7 +879,7 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
                 epoch::expand_arena(
                     &inbox,
@@ -927,7 +928,7 @@ impl EpochLoop {
     /// that pauses the schedulers, whose `Resume` would end it; a thread of its own then awaits
     /// every scheduler's reply and queues the drain's end on the operations thread, behind the
     /// releases of the `Shrunk`s that preceded it.
-    pub(super) fn drain(&mut self, drain: proto::process::Drain) {
+    pub(super) fn drain(&mut self, background: &Background, drain: proto::process::Drain) {
         let overtaking_promote = self.storage.promoting
             && matches!(self.lifecycle, Lifecycle::Parked | Lifecycle::Draining);
         if overtaking_promote {
@@ -944,7 +945,7 @@ impl EpochLoop {
         self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
         let drain_gen = self.storage.drain_gen;
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.generations.update) {
-            self.discard(generation);
+            self.discard(background, generation);
             let reason =
                 format!("the engine drained before generation {generation} was switched to");
             self.report(lifecycle::rolled_back(reason));
@@ -994,7 +995,7 @@ impl EpochLoop {
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |_| {
                 let replies = epoch::drain(&schedulers, deadline, shrink, lend);
                 let idle_replies = if replies.is_ok() {
                     let mut waiters = Vec::with_capacity(schedulers.len());
@@ -1113,7 +1114,7 @@ impl EpochLoop {
     }
 
     fn await_drain(
-        &mut self,
+        &mut self, background: &Background,
         epoch: u64,
         drain_gen: u64,
         point: DrainPoint,
@@ -1124,7 +1125,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             // A resume drops the senders without acknowledging. A stopped scheduler
             // reports its failure through its outputs. Neither event confirms idle.
-            move || replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
+            move |background| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
             move |confirmed, proc: &mut EpochLoop| {
                 if !proc.draining_now(drain_gen) {
                     return;
@@ -1148,7 +1149,7 @@ impl EpochLoop {
                 // already dispatched finishes before the first resumed step.
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move || (!cancel.is_cancelled()).then(|| binding.release_step_pages()),
+                    move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
                     move |released, proc: &mut EpochLoop| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
@@ -1210,7 +1211,7 @@ impl EpochLoop {
             let switch_host = Arc::clone(&self.storage.switch_host);
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |_| {
                     operations::reclaim::detach_switch_hosts(
                         &schedulers,
                         &head,
@@ -1264,7 +1265,7 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || epoch::release(&schedulers, &head, &binding, region, units),
+            move |_| epoch::release(&schedulers, &head, &binding, region, units),
             move |released, proc: &mut EpochLoop| match released {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
@@ -1428,7 +1429,7 @@ impl EpochLoop {
             let wait = self.launch.engine_config.worker.join_timeout;
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |_| {
                     operations::shrink_for_limits(
                         &schedulers,
                         &head,

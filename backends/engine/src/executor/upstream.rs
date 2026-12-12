@@ -26,8 +26,15 @@ use crate::worker::{Error, Result};
 /// [`MainProcessResponseError`] (preserving `fatal` across the wire). It runs on the peer's
 /// operations thread, one operation at a time, and [`Upstream`] frames the reply directly into
 /// [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
+///
+/// The operations thread holds a capability of background work and lends it to each operation:
+/// an operation maps, releases and waits for devices between the peer's steps.
 pub(crate) type Operate = Box<
-    dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, MainProcessResponseError> + Send,
+    dyn FnMut(
+            &platform::Background,
+            DataOperation,
+        ) -> std::result::Result<OperatedReply, MainProcessResponseError>
+        + Send,
 >;
 
 /// Out-of-band rendezvous hooks invoked directly on [`Upstream`]'s link thread so generation
@@ -255,7 +262,7 @@ impl Upstream {
             channel,
             route,
             liveness,
-            Box::new(|_| {
+            Box::new(|background, _| {
                 Err(MainProcessResponseError::non_fatal(
                     "this peer runs no operation",
                 ))
@@ -335,12 +342,14 @@ impl Upstream {
             let wake = wake.clone();
             let slot_ctx = slot_ctx.clone();
 
-            std::thread::Builder::new()
-                .name("peer-operations".into())
-                .spawn(move || {
+            let admission = slot_ctx.admission();
+            platform::background::spawn(
+                std::thread::Builder::new().name("peer-operations".into()),
+                admission,
+                move |background| {
                     let _ctx = slot_ctx.enter();
                     for (id, operation) in operating {
-                        let response = match operate(operation) {
+                        let response = match operate(background, operation) {
                             Ok(reply) => MainProcessResponse::Operated { reply },
                             Err(error) => MainProcessResponse::failed_error(error, &[], 0),
                         };
@@ -349,10 +358,9 @@ impl Upstream {
                         }
                         wake.wake();
                     }
-                })
-                .map_err(|error| {
-                    Error::transport_source("starting the peer's operations thread", error)
-                })?
+                },
+            )
+            .map_err(|error| Error::transport_source("starting the peer's operations thread", error))?
         };
         spawned.threads.push(operator);
 
@@ -1651,7 +1659,7 @@ mod tests {
         let log = Arc::clone(&operated_log);
         let (remote, peer) = linked(1, 3, liveness, move |channel| {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(move |operation| {
+            let operate: Operate = Box::new(move |_, operation| {
                 lock(&log).push(operation.clone());
                 match operation {
                     DataOperation::AwaitModules { generation } => {
@@ -1890,7 +1898,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let channel = register(&address, 4, 7, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(|op| match op {
+            let operate: Operate = Box::new(|_, op| match op {
                 DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
                 other => Err(MainProcessResponseError::non_fatal(format!(
                     "unexpected op {other:?}"

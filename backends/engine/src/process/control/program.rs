@@ -160,7 +160,7 @@ impl EpochLoop {
 
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || -> Result<Program> {
+            move |_| -> Result<Program> {
                 let installing = std::time::Instant::now();
                 let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
                 let module = target
@@ -283,7 +283,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 let built = (
                     crate::modules::Built::of(&crate::modules::module(&builtins)?),
                     package
@@ -328,7 +328,7 @@ impl EpochLoop {
         let pooled = self.services.handlers.idle();
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || {
+            move |_| {
                 let kept = (|| -> Result<ProgramReady> {
                     let builtins = crate::modules::module(&replaced.0)?;
                     let module = replaced

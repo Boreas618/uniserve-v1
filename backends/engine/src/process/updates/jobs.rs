@@ -21,6 +21,7 @@ use crate::process::control::lifecycle::{Lifecycle, Update};
 use crate::process::control::reports;
 use crate::process::ingress::{HandlerPool, chat, router};
 use crate::process::topology::{binding, ranks, shapes};
+use platform::Background;
 
 /// Builds candidate runner options and scheduling bounds for a generation's `stated` graph options
 /// when they differ from `serving`. Runs on the preparation worker thread because
@@ -108,7 +109,7 @@ pub(super) struct PrepareInputs {
 }
 
 /// Builds, verifies, compiles, and stages a candidate generation beside live serving.
-pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec<String>)> {
+pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs) -> Result<(Prepared, Vec<String>)> {
     let PrepareInputs {
         generation,
         stated_graphs,
@@ -216,7 +217,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // The models this process opens for the generation: its binding counts every open of a
     // rank's model, and the preparation is the only one that opens any while it runs.
     let opened_before = binding.opens();
-    generation::kernels(
+    generation::kernels(background, 
         &workers,
         (generation, options.as_ref()),
         &binding,
@@ -434,7 +435,7 @@ struct GrowStep {
 pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
-        move || -> Result<GrowStep> {
+        move |_| -> Result<GrowStep> {
             // A round creates segments and grows the dual arenas from the layouts it reads, with
             // no wait on running requests: it holds the structural lock throughout.
             let binding = Arc::clone(&state.binding);
@@ -540,7 +541,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 let schedulers = next.schedulers;
                 let head = next.head;
                 let binding = next.binding;
-                proc.dispatch(SilentJob::serial(move || {
+                proc.dispatch(SilentJob::serial(move |_| {
                     let _held = binding.restructuring();
                     let _ = epoch::state_growth(&schedulers, &head, &binding, false);
                 }));

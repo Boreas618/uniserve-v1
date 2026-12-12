@@ -643,7 +643,7 @@ impl Drop for Switching {
 ///
 /// A device that did not commit, a region that was not given back, or a scheduler that stopped.
 pub(crate) fn commit(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     generation: u64,
@@ -689,7 +689,7 @@ pub(crate) fn commit(
     } else {
         commit_schedules()?;
     }
-    if let Err(error) = reclaim_at_boundary(schedulers, workers, binding) {
+    if let Err(error) = reclaim_at_boundary(background, schedulers, workers, binding) {
         tracing::warn!(generation, %error, "boundary reclamation after commit failed");
     }
     Ok(())
@@ -714,7 +714,7 @@ pub(crate) fn commit(
 /// with the epoch; a region or a model not given back; a scheduler that stopped or whose
 /// previous schedule faults again. Each other part is done whatever another did.
 pub(crate) fn rollback(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     served: &Generations,
@@ -750,7 +750,7 @@ pub(crate) fn rollback(
             Err(_) => (Ok(()), Ok(())),
         };
         if devices.is_ok()
-            && let Err(error) = reclaim_inside_boundary(workers, binding)
+            && let Err(error) = reclaim_inside_boundary(background, workers, binding)
         {
             tracing::warn!(generation, %error, "boundary reclamation after rollback failed");
         }
@@ -919,7 +919,7 @@ pub(crate) fn reclaim_local(
     crate::heap::release();
 
     binding
-        .settle_process()
+        .settle_process(background)
         .context("setting the process's reservation to what it holds once released")
 }
 
@@ -972,16 +972,16 @@ fn reclaim_quiescent_local(
 
 /// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
 /// quiescent batch boundary.
-fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
+fn reclaim_inside_boundary(background: &Background, workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
     if !binding.has_peers() {
-        return reclaim_local(workers, binding);
+        return reclaim_local(background, workers, binding);
     }
     let slot_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || {
             binding.reclaim_peers().map_err(anyhow::Error::from)
         });
-        let local = reclaim_local(workers, binding);
+        let local = reclaim_local(background, workers, binding);
         let peers = peers
             .join()
             .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
@@ -1021,7 +1021,7 @@ pub(crate) fn reclaim_at_boundary(
     if needs_boundary {
         at_boundary(schedulers, || {
             if !binding.has_peers() {
-                reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules).map(|_| ())
+                reclaim_quiescent_local(background, &devices_to_trim, exceeded, released_modules).map(|_| ())
             } else {
                 let slot_ctx = crate::process::control::host::EpochContext::current();
                 std::thread::scope(|scope| {
@@ -1029,7 +1029,7 @@ pub(crate) fn reclaim_at_boundary(
                         binding.reclaim_peers().map_err(anyhow::Error::from)
                     });
                     let local =
-                        reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules);
+                        reclaim_quiescent_local(background, &devices_to_trim, exceeded, released_modules);
                     let peers = peers
                         .join()
                         .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
@@ -1063,7 +1063,7 @@ pub(crate) fn reclaim_at_boundary(
     // 3. Post-boundary host heap release and NVML quota settlement outside any serving pause.
     crate::heap::release();
     binding
-        .settle_process()
+        .settle_process(background)
         .context("setting the process's reservation to what it holds once released")
 }
 

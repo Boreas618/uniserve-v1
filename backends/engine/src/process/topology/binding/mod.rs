@@ -357,7 +357,7 @@ impl BoundRank {
 
 /// What a control operation computes on one rank: called on the rank's worker thread with its
 /// runners, once the device has passed everything they issued.
-type Work<T> = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send>;
+type Work<T> = Box<dyn FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<T> + Send>;
 
 /// What a segment decision reads of one rank whose KV planes are split: its GPU's identity, its
 /// device's room, its segment table, and the device bytes one unit of its planes takes, which a
@@ -757,9 +757,9 @@ impl WeightBinding {
             let submission = rank.worker().and_then(|worker| {
                 worker.control(
                     format!("{label} on rank {}", rank.rank),
-                    Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                    Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
                         // A weight binding that stopped waiting has nothing to be told.
-                        let _ = value.send(work(runners)?);
+                        let _ = value.send(work(background, runners)?);
                         Ok(())
                     }),
                 )
@@ -999,10 +999,10 @@ impl WeightBinding {
     /// Reserves what the process holds on each of its ranks' devices beside their pools, private
     /// allocations, and the Storage Server's storages in the device's quota, as the ranks start
     /// to serve.
-    fn reserve_here(&self) -> Result<()> {
+    fn reserve_here(&self, background: &Background) -> Result<()> {
         let _ = self
             .ledger
-            .reserve_here(&self.ranks, |label, work| self.each(label, work))?;
+            .reserve_here(background, &self.ranks, |label, work| self.each(label, work))?;
         Ok(())
     }
 
@@ -1021,14 +1021,14 @@ impl WeightBinding {
 
     /// Settles this process's `Item::Process` on each device of its ranks to its exact measured
     /// NVML usage.
-    pub(crate) fn settle_process(&self) -> Result<()> {
-        self.ledger.settle_process(&self.ranks)
+    pub(crate) fn settle_process(&self, background: &Background) -> Result<()> {
+        self.ledger.settle_process(background, &self.ranks)
     }
 
     /// Re-settles exact `Item::Process` bytes on both local ranks and any remote peers after a
     /// co-resident predecessor epoch retires.
-    pub(crate) fn settle_process_all(&self) -> Result<()> {
-        self.settle_process()?;
+    pub(crate) fn settle_process_all(&self, background: &Background) -> Result<()> {
+        self.settle_process(background)?;
         if self.mesh.has_peers() {
             let responses = self.ask_peers(None, || DataOperation::SettleProcess)?;
             expect_unit(responses)?;
@@ -1222,10 +1222,10 @@ impl WeightBinding {
     }
 
     /// Suspends this process's local graph pools on every rank's worker.
-    fn suspend_local_ranks(&self, background: &Background) -> Result<()> {
+    fn suspend_local_ranks(&self) -> Result<()> {
         self.each("suspending the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
-            Box::new(move |_: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
                 let mut graphs = lock(&graphs);
                 let quiet = platform::quiesce(background, graphs.device())?;
                 graphs.suspend(&quiet)?;
@@ -1238,10 +1238,10 @@ impl WeightBinding {
 
     /// Restores this process's local graph pools on every rank's worker (a no-op on pools that are
     /// not suspended), recomputing derived weight tables when `stale` is true.
-    fn restore_local_ranks(&self, background: &Background, stale: bool) -> Result<()> {
+    fn restore_local_ranks(&self, stale: bool) -> Result<()> {
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
                 {
                     let mut graphs = lock(&graphs);
                     let quiet = platform::quiesce(background, graphs.device())?;
@@ -1376,7 +1376,7 @@ impl WeightBinding {
         // without calling CUDA, NVML, or Storage Server RPCs.
         let planned = self.each("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
                 let mut per_runner = Vec::new();
                 for (runner_index, runner) in runners.iter().enumerate() {
                     let items = runner.graphs().plan_instantiate()?;
@@ -1429,7 +1429,7 @@ impl WeightBinding {
         let ready: Vec<Mutex<Option<_>>> = ready.into_iter().map(|v| Mutex::new(Some(v))).collect();
         self.each("installing instantiated warm-up graphs", |index, _| {
             let done = lock(&ready[index]).take().unwrap_or_default();
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
                 for (runner_index, items) in done {
                     if let Some(runner) = runners.get(runner_index) {
                         runner.graphs().install_instantiated(items);
@@ -1531,7 +1531,7 @@ impl WeightBinding {
     /// [`OperatedReply`], or returns `Err(operation)` when the operation belongs to another
     /// subsystem.
     pub(crate) fn run_data_operation(
-        &self,
+        &self, background: &Background,
         operation: DataOperation,
     ) -> anyhow::Result<std::result::Result<OperatedReply, DataOperation>> {
         use DataOperation as Op;
@@ -1554,7 +1554,7 @@ impl WeightBinding {
                     .flat_map(|(_, devices)| devices)
                     .collect();
                 if !devices.is_empty() {
-                    let _ = self.release_free_slabs_for_devices(&devices, u64::MAX);
+                    let _ = self.release_free_slabs_for_devices(background, &devices, u64::MAX);
                 }
                 OperatedReply::Devices(devices)
             }
@@ -1626,7 +1626,7 @@ impl WeightBinding {
             }
             Op::GrowStepPages => OperatedReply::Count(self.grow_step_pages_here()?),
             Op::ReleaseStepPages => {
-                let (devices, bytes) = self.release_step_pages_here()?;
+                let (devices, bytes) = self.release_step_pages_here(background)?;
                 OperatedReply::StepReleased { devices, bytes }
             }
             Op::MappedStepSlots { groups } => {
@@ -1657,7 +1657,7 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::SettleProcess => {
-                self.settle_process()?;
+                self.settle_process(background)?;
                 OperatedReply::Unit
             }
             Op::InstantiateGraphs => {

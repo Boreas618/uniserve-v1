@@ -15,6 +15,7 @@ use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
 use crate::runner::step::plan::{self, JoinHook};
+use platform::Background;
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -501,7 +502,7 @@ impl ModelRunner {
     /// Sources that hold no range markers, a compile job's failure, or a module the device does
     /// not load.
     pub(crate) fn compile_range_markers(
-        &self,
+        &self, background: &Background,
         compiler: &crate::modules::kernels::Compiler,
         sources: &ops::compute::Sources,
     ) -> Result<Option<Vec<(DeviceId, crate::profiling::markers::Kernels)>>> {
@@ -521,7 +522,7 @@ impl ModelRunner {
                     let source = &source;
                     let variants = &variants;
                     slot_ctx.spawn_scoped(scope, move || {
-                        let images = compiler.images(device, source, variants)?;
+                        let images = compiler.images(background, device, source, variants)?;
                         let kernels = crate::profiling::markers::Kernels {
                             stamp: Arc::clone(&images[0]),
                             clock: Arc::clone(&images[1]),

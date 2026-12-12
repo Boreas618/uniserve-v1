@@ -485,7 +485,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || operations::on_ranks(&binding, &operation).map(rank_reports),
+            move |_| operations::on_ranks(&binding, &operation).map(rank_reports),
         ));
     }
 
@@ -509,7 +509,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 let cached = service::lock(&pager).take_page(since, page_bytes);
                 match cached {
                     Some(result) => result.map_err(anyhow::Error::from),
@@ -686,7 +686,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 binding
                     .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                     .map(|_| {
@@ -740,7 +740,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 sanitizer.hold(replay_batches);
                 Ok(None)
             },
@@ -851,12 +851,12 @@ impl EpochLoop {
         // A change of the cache reports nothing beyond its success.
         match change {
             Ok(wire::CacheChange::Sleep) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |_| {
                     operations::sleep(&schedulers, &head, &binding).map(|()| None)
                 }));
             }
             Ok(wire::CacheChange::Wake) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |_| {
                     operations::wake(&schedulers, &head, &binding).map(|_| None)
                 }));
             }
@@ -872,7 +872,7 @@ impl EpochLoop {
                 let config = Box::new(config);
                 self.dispatch(FnJob::new(
                     Lane::Serial,
-                    move || {
+                    move |_| {
                         let lowered = operations::set_shares(
                             &schedulers,
                             &head,
