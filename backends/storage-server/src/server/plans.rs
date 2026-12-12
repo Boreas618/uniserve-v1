@@ -19,12 +19,15 @@
 //!
 //! [`ReclaimQueue`]: hlse_core::device_storage::ReclaimQueue
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ::storage::protocol::{
     ErrorKind, Event, RELEASE_PLANS, ReleaseStep, RequestKey, Response, StorageTag,
 };
-use hlse_core::device_storage::{Answer, Decision, DeploymentId, HandoverBook, LocationId};
+use hlse_core::Machine;
+use hlse_core::device_storage::{
+    DeploymentId, HandoverBook, HandoverInput, HandoverOutput, LocationId,
+};
 
 use super::reclaim::leaving;
 use super::{ClientId, Handling, Server};
@@ -33,41 +36,21 @@ use crate::control::invalid;
 /// The leaving epoch of one deployment on one GPU.
 type Leaving = (LocationId, DeploymentId, u64);
 
-/// One leaving epoch's plan of a GPU.
-#[derive(Debug, Default)]
-struct Plan {
-    book: HandoverBook,
-    /// Whether an `Event::DescribeRelease` was sent and its plan has not arrived.
-    asked: bool,
-    /// Number of `Event::Release` commands in flight on this GPU whose `CommandDone` has not
-    /// arrived yet: `Event::DescribeRelease` waits for them so the engine's detached handler
-    /// cannot race the release and re-declare objects already popped from `book.steps`.
-    releasing: usize,
-    /// The bytes of the standing demand the plan answers.
-    need: u64,
-    /// The requests the leaving epoch lent on the GPU that no object of its plan names as a
-    /// holder ([`Request::ReleasePlan`](::storage::protocol::Request::ReleasePlan)): their lends
-    /// keep the epoch from retiring until they are handed over through the host.
-    lends: Vec<RequestKey>,
-    /// The requests of `lends` a hand over was commanded for: each is commanded once.
-    lends_handed: BTreeSet<RequestKey>,
-}
-
-/// A command sent to a leaving epoch's head and not yet done.
+/// A wire command sent to a leaving epoch's head and not yet done.
+///
+/// Correlates the wire `command: u64` identifier back to its leaving epoch's [`HandoverBook`] and
+/// the request a hand-over command named; all protocol state lives inside [`HandoverBook`].
 #[derive(Clone, Copy, Debug)]
 struct Command {
     leaving: Leaving,
     /// The request a hand over names, or `None` for a release.
     hand: Option<RequestKey>,
-    /// Whether the hand over is of a lend the plan's objects do not name (`Plan::lends`), which
-    /// the book does not count.
-    lend: bool,
 }
 
 /// The release plans of the leaving epochs whose heads speak version 63.
 #[derive(Debug, Default)]
 pub(super) struct Plans {
-    plans: BTreeMap<Leaving, Plan>,
+    plans: BTreeMap<Leaving, HandoverBook>,
     commands: BTreeMap<u64, Command>,
     next_command: u64,
 }
@@ -111,8 +94,9 @@ impl Server {
             && leaving(&self.store, self.reclaim.departing(), deployment, epoch)
     }
 
-    /// Asks the head `head` of a leaving epoch for `bytes` on `gpu` through its release plan: for
-    /// the plan first, or for the answer the plan gives.
+    /// Asks the head `head` of a leaving epoch for `bytes` on `gpu` through its release plan:
+    /// feeds [`HandoverInput::Ask`] into the epoch's [`HandoverBook`] machine and carries out
+    /// whatever output it emits.
     pub(super) fn ask_plan(
         &mut self,
         head: ClientId,
@@ -122,129 +106,69 @@ impl Server {
         bytes: u64,
     ) {
         let key = (gpu, deployment, epoch);
-        let plan = self.reclaim.plans.plans.entry(key).or_default();
-        plan.need = bytes;
-        if plan.asked || plan.releasing > 0 {
-            return;
-        }
-        if plan.book.is_declared() {
-            self.answer_plan(head, key, gpu_uuid);
-        } else {
-            plan.asked = true;
-            self.connections.push_event(
-                head,
-                Event::DescribeRelease {
-                    gpu: gpu_uuid,
-                    need: bytes,
-                },
-                Vec::new(),
-            );
-        }
+        self.reclaim.plans.plans.entry(key).or_default();
+        self.answer_plan(head, key, gpu_uuid, bytes);
     }
 
-    /// Answers the standing demand on a leaving epoch from its plan, and sends the command or the
-    /// question the answer takes.
-    fn answer_plan(&mut self, head: ClientId, key: Leaving, gpu_uuid: [u8; 16]) {
+    /// Feeds [`HandoverInput::Ask`] into the leaving epoch's [`HandoverBook`] machine and carries
+    /// out every [`HandoverOutput`] it emits.
+    fn answer_plan(&mut self, head: ClientId, key: Leaving, gpu_uuid: [u8; 16], need: u64) {
         let (gpu, deployment, epoch) = key;
         // The leaving epoch's retirement gives bytes on the GPU besides the plan when it holds
         // anything there the plan does not list.
         let retires = self.holds_beyond_plan(key);
-        let Some(plan) = self.reclaim.plans.plans.get_mut(&key) else {
-            return;
+        let outputs: Vec<HandoverOutput> = {
+            let Some(book) = self.reclaim.plans.plans.get_mut(&key) else {
+                return;
+            };
+            book.take(HandoverInput::Ask {
+                free: 0,
+                need,
+                retires,
+            });
+            hlse_core::machine::drain(book)
         };
-        if plan.asked || plan.releasing > 0 {
-            return;
-        }
-        if plan.book.waiting() == 0 {
-            plan.book.demand();
-        }
-        let decision = plan.book.answer(0, plan.need, retires);
-        let need = plan.need;
-        match decision {
-            Decision::Wait => {}
-            Decision::Extend => {
-                plan.asked = true;
-                self.connections.push_event(
-                    head,
-                    Event::DescribeRelease {
-                        gpu: gpu_uuid,
-                        need,
-                    },
-                    Vec::new(),
-                );
-            }
-            Decision::Answer(Answer::Grant { release }) => {
-                if release.is_empty() {
+        for output in outputs {
+            match output {
+                HandoverOutput::Describe { need } => {
+                    self.connections.push_event(
+                        head,
+                        Event::DescribeRelease {
+                            gpu: gpu_uuid,
+                            need,
+                        },
+                        Vec::new(),
+                    );
+                }
+                HandoverOutput::Granted => {
                     // The free quota holds the demand already: the waiting requests are judged
                     // again.
                     let _ = self.note_plan_progress(head, gpu, false);
-                    return;
                 }
-                plan.releasing += 1;
-                let command = self.command(key, None, false);
-                self.connections.push_event(
-                    head,
-                    Event::Release {
-                        gpu: gpu_uuid,
-                        command,
-                        objects: release,
-                    },
-                    Vec::new(),
-                );
-            }
-            Decision::Answer(Answer::Hand {
-                request,
-                host_stage,
-            }) => {
-                let command = self.command(key, Some(request), false);
-                tracing::info!(
-                    deployment = self.store.names.deployment(deployment),
-                    epoch,
-                    origin = request.origin,
-                    request = request.request,
+                HandoverOutput::Release { objects } => {
+                    let command = self.command(key, None);
+                    self.connections.push_event(
+                        head,
+                        Event::Release {
+                            gpu: gpu_uuid,
+                            command,
+                            objects,
+                        },
+                        Vec::new(),
+                    );
+                }
+                HandoverOutput::Hand {
+                    request,
                     host_stage,
-                    "a leaving epoch is told to hand a request over"
-                );
-                self.connections.push_event(
-                    head,
-                    Event::Hand {
-                        gpu: gpu_uuid,
-                        command,
-                        request,
-                        host_stage,
-                    },
-                    Vec::new(),
-                );
-            }
-            Decision::Answer(Answer::Refuse {
-                shortfall,
-                retirement,
-            }) => {
-                // Before the demand is refused for the leaving epoch's retirement, nothing of the
-                // demanding epoch may hold that retirement back: a lend to its import that lies in
-                // host memory is transferred to it, and the next lend no object names is handed
-                // over through the host first, after which it is transferred alike.
-                if self.transfer_leaving_lends(key) > 0 {
-                    let _ = self.note_plan_progress(head, gpu, false);
-                    return;
-                }
-                let next_lend = self.reclaim.plans.plans.get(&key).and_then(|plan| {
-                    plan.lends
-                        .iter()
-                        .find(|request| !plan.lends_handed.contains(request))
-                        .copied()
-                });
-                if let Some(request) = next_lend {
-                    if let Some(plan) = self.reclaim.plans.plans.get_mut(&key) {
-                        plan.lends_handed.insert(request);
-                    }
-                    let command = self.command(key, Some(request), true);
+                } => {
+                    let command = self.command(key, Some(request));
                     tracing::info!(
                         deployment = self.store.names.deployment(deployment),
                         epoch,
                         origin = request.origin,
                         request = request.request,
-                        "a leaving epoch is told to hand a lent request over through the host"
+                        host_stage,
+                        "a leaving epoch is told to hand a request over"
                     );
                     self.connections.push_event(
                         head,
@@ -252,36 +176,40 @@ impl Server {
                             gpu: gpu_uuid,
                             command,
                             request,
-                            host_stage: true,
+                            host_stage,
                         },
                         Vec::new(),
                     );
-                    return;
                 }
-                tracing::info!(
-                    deployment = self.store.names.deployment(deployment),
-                    epoch,
+                HandoverOutput::Refuse {
                     shortfall,
                     retirement,
-                    "a leaving epoch's plan gives no more bytes for the demand"
-                );
-                let _ = self.note_plan_progress(head, gpu, true);
+                } => {
+                    // Before the demand is refused for the leaving epoch's retirement, transfer
+                    // any lend of the leaving epoch that already lies in host memory.
+                    if self.transfer_leaving_lends(key) > 0 {
+                        let _ = self.note_plan_progress(head, gpu, false);
+                        return;
+                    }
+                    tracing::info!(
+                        deployment = self.store.names.deployment(deployment),
+                        epoch,
+                        shortfall,
+                        retirement,
+                        "a leaving epoch's plan gives no more bytes for the demand"
+                    );
+                    let _ = self.note_plan_progress(head, gpu, true);
+                }
+                HandoverOutput::Rejected => {}
             }
         }
     }
 
-    fn command(&mut self, leaving: Leaving, hand: Option<RequestKey>, lend: bool) -> u64 {
+    fn command(&mut self, leaving: Leaving, hand: Option<RequestKey>) -> u64 {
         let plans = &mut self.reclaim.plans;
         plans.next_command += 1;
         let command = plans.next_command;
-        plans.commands.insert(
-            command,
-            Command {
-                leaving,
-                hand,
-                lend,
-            },
-        );
+        plans.commands.insert(command, Command { leaving, hand });
         command
     }
 
@@ -355,7 +283,7 @@ impl Server {
             .plans
             .plans
             .get(&key)
-            .map_or(0, |plan| plan.book.planned_bytes());
+            .map_or(0, HandoverBook::planned_bytes);
         held > planned
     }
 
@@ -381,19 +309,32 @@ impl Server {
         };
         let key = (gpu, deployment, epoch);
         let held = self.plannable_bytes(key);
-        let Some(plan) = self.reclaim.plans.plans.get_mut(&key) else {
-            // The demand lifted while the plan was on its way.
-            return Ok(Handling::ok(Response::ReclaimNoted));
+        let (rejected, need) = {
+            let Some(book) = self.reclaim.plans.plans.get_mut(&key) else {
+                // The demand lifted while the plan was on its way.
+                return Ok(Handling::ok(Response::ReclaimNoted));
+            };
+            book.take(HandoverInput::Declare {
+                steps,
+                complete,
+                lends,
+                held,
+            });
+            let outputs = hlse_core::machine::drain(book);
+            (
+                outputs
+                    .iter()
+                    .any(|output| matches!(output, HandoverOutput::Rejected)),
+                book.need(),
+            )
         };
-        plan.asked = false;
-        plan.lends = lends;
-        if !plan.book.declare(steps, complete, held) {
+        if rejected {
             let reason = "the release plan does not extend the plan before it, covers more than \
                           the epoch holds alone, or names an object of no bytes";
             self.reclaim.plans.end(key);
             return self.reclaim_failed(head, gpu_uuid, reason);
         }
-        self.answer_plan(head, key, gpu_uuid);
+        self.answer_plan(head, key, gpu_uuid, need);
         Ok(Handling::ok(Response::ReclaimNoted))
     }
 
@@ -405,12 +346,7 @@ impl Server {
         gpu_uuid: [u8; 16],
         command: u64,
     ) -> Result<Handling, (ErrorKind, String)> {
-        let Some(&Command {
-            leaving,
-            hand,
-            lend,
-        }) = self.reclaim.plans.commands.get(&command)
-        else {
+        let Some(&Command { leaving, hand }) = self.reclaim.plans.commands.get(&command) else {
             // The plan ended while the command was carried out.
             return Ok(Handling::ok(Response::ReclaimNoted));
         };
@@ -420,17 +356,10 @@ impl Server {
             ));
         }
         self.reclaim.plans.commands.remove(&command);
-        if let Some(plan) = self.reclaim.plans.plans.get_mut(&leaving) {
+        if let Some(book) = self.reclaim.plans.plans.get_mut(&leaving) {
             match hand {
-                // A lend no object names is no holding of the book.
-                Some(_) if lend => {}
-                Some(request) => {
-                    plan.book.handed(request);
-                }
-                None => {
-                    plan.releasing = plan.releasing.saturating_sub(1);
-                    plan.book.released();
-                }
+                Some(request) => book.take(HandoverInput::Handed { request }),
+                None => book.take(HandoverInput::Released),
             }
         }
         // A request handed over through the host lies there as a whole: its lend is transferred

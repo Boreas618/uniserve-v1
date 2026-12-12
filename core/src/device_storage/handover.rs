@@ -47,6 +47,8 @@
 
 use vstd::prelude::*;
 
+use crate::Machine;
+
 verus! {
 
 /// A request of a deployment, named by the epoch that first admitted it and the request number
@@ -119,6 +121,43 @@ pub enum Decision {
     /// Ask the leaving epoch for the next part of its plan: the plan ended before the demand is
     /// met, and the leaving epoch can extend it.
     Extend,
+}
+
+/// One input to [`HandoverBook`]'s release-plan state machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub enum HandoverInput {
+    /// A standing demand of `need` bytes on this GPU with `free` bytes free in the quota; `retires`
+    /// states whether the leaving epoch holds bytes on the GPU beyond the plan.
+    Ask { free: u64, need: u64, retires: bool },
+    /// The leaving epoch answered [`HandoverOutput::Describe`] with a release plan (`steps`,
+    /// `complete`, `lends`) while holding `held` plannable bytes on the GPU.
+    Declare { steps: Vec<ReleaseStep>, complete: bool, lends: Vec<RequestKey>, held: u64 },
+    /// One commanded release finished.
+    Released,
+    /// The commanded hand over of `request` finished.
+    Handed { request: RequestKey },
+    /// The standing demand was withdrawn.
+    Withdraw,
+}
+
+/// One action [`HandoverBook`] asks the Storage Server to perform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub enum HandoverOutput {
+    /// Ask the leaving epoch for its release plan (or next part of it) for `need` bytes.
+    Describe { need: u64 },
+    /// Command the leaving epoch to release `objects`.
+    Release { objects: Vec<u64> },
+    /// Command the leaving epoch to hand `request` over, staged through the host when `host_stage`
+    /// is true.
+    Hand { request: RequestKey, host_stage: bool },
+    /// The free quota already holds the demand: re-judge waiting requests.
+    Granted,
+    /// No more objects or lends remain to free before retirement.
+    Refuse { shortfall: u64, retirement: bool },
+    /// The declared plan violated monotonicity, held-bytes cap, non-zero bytes, or protocol order.
+    Rejected,
 }
 
 /// Whether two request keys name the same request.
@@ -748,6 +787,11 @@ fn decide(
 pub struct HandoverBook {
     /// The objects of the plan no grant released yet, tail first.
     steps: Vec<ReleaseStep>,
+    /// The requests the leaving epoch lent on the GPU that no object of the plan names as a
+    /// holder: each is handed over through the host before the book refuses a demand.
+    lends: Vec<RequestKey>,
+    /// The requests of `lends` already commanded for host-staged hand over (each commanded once).
+    lends_handed: Vec<RequestKey>,
     /// The requests whose hand over is commanded and not yet done.
     handing: Vec<RequestKey>,
     /// The demands waiting for an answer.
@@ -756,6 +800,8 @@ pub struct HandoverBook {
     releasing: u64,
     /// Whether a plan was taken.
     declared: bool,
+    /// Whether a `Describe` question is in flight awaiting `Declare`.
+    asking: bool,
     /// Whether the plan covers every object the leaving epoch can release before it retires.
     complete: bool,
     /// The bytes the leaving epoch held alone on the GPU when its first plan was taken: no plan
@@ -763,6 +809,10 @@ pub struct HandoverBook {
     cap: u64,
     /// The bytes of every object the plans covered, released or not.
     covered: u64,
+    /// The bytes of the standing demand.
+    need: u64,
+    /// Outputs produced by [`Machine::take`] and not yet drained by [`Machine::next`].
+    pending: Vec<HandoverOutput>,
 }
 
 /// The book's progress measure, compared lexicographically.
@@ -778,8 +828,16 @@ pub open spec fn measure_le(a: (nat, nat, nat, nat), b: (nat, nat, nat, nat)) ->
 
 impl HandoverBook {
     /// The well-formedness every operation keeps.
+    ///
+    /// Beyond non-zero step bytes and the covered-bytes bound, a `Describe` question and a
+    /// `Release` command are never in flight at the same time (`!(asking && releasing > 0)`), and
+    /// nothing is planned or releasing before the first plan is taken.
     pub closed spec fn wf(self) -> bool {
-        well_formed(self.steps@) && self.covered <= self.cap
+        &&& well_formed(self.steps@)
+        &&& self.covered <= self.cap
+        &&& !(self.asking && self.releasing > 0)
+        &&& (!self.declared ==> self.releasing == 0 && self.steps@.len() == 0 && self.covered == 0
+            && self.cap == 0)
     }
 
     /// The plan's objects no grant released yet.
@@ -807,9 +865,24 @@ impl HandoverBook {
         self.declared
     }
 
+    /// Whether a `Describe` question is in flight awaiting `Declare`.
+    pub closed spec fn is_asking_spec(self) -> bool {
+        self.asking
+    }
+
     /// Whether the plan covers every object the leaving epoch can release before it retires.
     pub closed spec fn complete_spec(self) -> bool {
         self.complete
+    }
+
+    /// The bytes of the standing demand.
+    pub closed spec fn need_spec(self) -> u64 {
+        self.need
+    }
+
+    /// Outputs queued by [`Machine::take`] and not yet drained by [`Machine::next`].
+    pub closed spec fn pending_spec(self) -> Seq<HandoverOutput> {
+        self.pending@
     }
 
     /// The bytes no plan covered yet, the holdings by requests no command named, the demands
@@ -829,16 +902,24 @@ impl HandoverBook {
             book.wf(),
             book.measure() == (0nat, 0nat, 0nat, 0nat),
             book.steps_spec().len() == 0,
+            !book.is_declared_spec(),
+            !book.is_asking_spec(),
+            book.pending_spec().len() == 0,
     {
         Self {
             steps: Vec::new(),
+            lends: Vec::new(),
+            lends_handed: Vec::new(),
             handing: Vec::new(),
             waiting: 0,
             releasing: 0,
             declared: false,
+            asking: false,
             complete: false,
             cap: 0,
             covered: 0,
+            need: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -850,12 +931,20 @@ impl HandoverBook {
         self.declared
     }
 
-    /// Whether no demand waits and no command is outstanding.
+    /// Whether a `Describe` question is in flight awaiting `Declare`.
+    pub fn is_asking(&self) -> (asking: bool)
+        ensures
+            asking == self.is_asking_spec(),
+    {
+        self.asking
+    }
+
+    /// Whether no demand waits, no `Describe` is in flight, and no command is outstanding.
     pub fn is_settled(&self) -> (settled: bool)
         ensures
-            settled == (self.measure().2 == 0 && self.measure().3 == 0),
+            settled == (self.measure().2 == 0 && self.measure().3 == 0 && !self.is_asking_spec()),
     {
-        self.waiting == 0 && self.releasing == 0 && self.handing.len() == 0
+        self.waiting == 0 && self.releasing == 0 && self.handing.len() == 0 && !self.asking
     }
 
     /// The demands waiting for an answer.
@@ -866,14 +955,36 @@ impl HandoverBook {
         self.waiting
     }
 
+    /// The release commands sent and not yet done.
+    pub fn releasing(&self) -> (releasing: u64)
+        ensures
+            releasing as nat == self.releasing_spec(),
+    {
+        self.releasing
+    }
+
+    /// The bytes of the standing demand.
+    pub fn need(&self) -> (need: u64)
+        ensures
+            need == self.need_spec(),
+    {
+        self.need
+    }
+
     /// Records a demand that waits for an answer.
-    pub fn demand(&mut self)
+    fn demand(&mut self)
         requires
             old(self).wf(),
             old(self).waiting_spec() < u64::MAX,
         ensures
             final(self).wf(),
             final(self).steps_spec() == old(self).steps_spec(),
+            final(self).handing_spec() == old(self).handing_spec(),
+            final(self).releasing_spec() == old(self).releasing_spec(),
+            final(self).is_declared_spec() == old(self).is_declared_spec(),
+            final(self).is_asking_spec() == old(self).is_asking_spec(),
+            final(self).need_spec() == old(self).need_spec(),
+            final(self).pending_spec() == old(self).pending_spec(),
             final(self).measure() == (
                 old(self).measure().0,
                 old(self).measure().1,
@@ -885,13 +996,14 @@ impl HandoverBook {
     }
 
     /// Takes back a demand that waits, because its requester left or its update ended.
-    pub fn withdraw(&mut self)
+    fn withdraw(&mut self)
         requires
             old(self).wf(),
             old(self).waiting_spec() > 0,
         ensures
             final(self).wf(),
             final(self).steps_spec() == old(self).steps_spec(),
+            final(self).waiting_spec() == old(self).waiting_spec() - 1,
             measure_lt(final(self).measure(), old(self).measure()),
     {
         self.waiting = self.waiting - 1;
@@ -1042,9 +1154,10 @@ impl HandoverBook {
     /// together covers no more than the first bound. Every object gives back some bytes. A plan
     /// that is not taken (`false`) leaves the book as it was, and the Storage Server treats the
     /// leaving epoch's report as failed.
-    pub fn declare(&mut self, steps: Vec<ReleaseStep>, complete: bool, held: u64) -> (taken: bool)
+    fn declare(&mut self, steps: Vec<ReleaseStep>, complete: bool, held: u64) -> (taken: bool)
         requires
             old(self).wf(),
+            old(self).releasing_spec() == 0,
         ensures
             final(self).wf(),
             taken ==> final(self).steps_spec() == steps@,
@@ -1052,6 +1165,9 @@ impl HandoverBook {
             final(self).handing_spec() == old(self).handing_spec(),
             final(self).waiting_spec() == old(self).waiting_spec(),
             final(self).releasing_spec() == old(self).releasing_spec(),
+            final(self).is_asking_spec() == old(self).is_asking_spec(),
+            final(self).pending_spec() == old(self).pending_spec(),
+            final(self).need_spec() == old(self).need_spec(),
             old(self).is_declared_spec() ==> measure_le(final(self).measure(), old(self).measure()),
     {
         if Self::bindings_total(&steps, &self.handing).is_none() {
@@ -1209,13 +1325,18 @@ impl HandoverBook {
             final(self).steps@ == kept(old(self).steps@, k as int) + old(self).steps@.skip(
                 k as int,
             ),
+            final(self).lends@ == old(self).lends@,
+            final(self).lends_handed@ == old(self).lends_handed@,
             final(self).handing@ == old(self).handing@,
             final(self).waiting == old(self).waiting,
             final(self).releasing == old(self).releasing,
             final(self).cap == old(self).cap,
             final(self).covered == old(self).covered,
             final(self).declared == old(self).declared,
+            final(self).asking == old(self).asking,
             final(self).complete == old(self).complete,
+            final(self).need == old(self).need,
+            final(self).pending@ == old(self).pending@,
     {
         let ghost before = self.steps@;
         let flags = Self::ready_flags(&self.steps, k);
@@ -1230,13 +1351,18 @@ impl HandoverBook {
                 forall|m: int| 0 <= m < k ==> #[trigger] flags@[m] == ready(before, m),
                 self.steps@ == before.skip(i as int),
                 rest@ == kept(before, i as int),
+                self.lends@ == old(self).lends@,
+                self.lends_handed@ == old(self).lends_handed@,
                 self.handing@ == old(self).handing@,
                 self.waiting == old(self).waiting,
                 self.releasing == old(self).releasing,
                 self.cap == old(self).cap,
                 self.covered == old(self).covered,
                 self.declared == old(self).declared,
+                self.asking == old(self).asking,
                 self.complete == old(self).complete,
+                self.need == old(self).need,
+                self.pending@ == old(self).pending@,
             decreases k - i,
         {
             let step = self.steps.remove(0);
@@ -1259,13 +1385,18 @@ impl HandoverBook {
                 total == before.len(),
                 self.steps@ == before.skip(i as int),
                 rest@ == kept(before, k as int) + before.skip(k as int).take(i - k),
+                self.lends@ == old(self).lends@,
+                self.lends_handed@ == old(self).lends_handed@,
                 self.handing@ == old(self).handing@,
                 self.waiting == old(self).waiting,
                 self.releasing == old(self).releasing,
                 self.cap == old(self).cap,
                 self.covered == old(self).covered,
                 self.declared == old(self).declared,
+                self.asking == old(self).asking,
                 self.complete == old(self).complete,
+                self.need == old(self).need,
+                self.pending@ == old(self).pending@,
             decreases total - i,
         {
             let step = self.steps.remove(0);
@@ -1292,13 +1423,19 @@ impl HandoverBook {
     /// bytes they release add up to the bytes planned before. `Wait` and `Extend` leave the book as
     /// it was: the demand already has its answer in hand overs not yet done, or the plan has to be
     /// extended first. Any answer makes the measure strictly smaller.
-    pub fn answer(&mut self, free: u64, need: u64, retires: bool) -> (decision: Decision)
+    fn answer(&mut self, free: u64, need: u64, retires: bool) -> (decision: Decision)
         requires
             old(self).wf(),
+            old(self).is_declared_spec(),
+            !old(self).is_asking_spec(),
             old(self).waiting_spec() > 0,
             old(self).measure().3 < u64::MAX,
         ensures
             final(self).wf(),
+            final(self).is_declared_spec(),
+            !final(self).is_asking_spec(),
+            final(self).pending_spec() == old(self).pending_spec(),
+            final(self).need_spec() == old(self).need_spec(),
             decided(
                 free,
                 need,
@@ -1421,13 +1558,14 @@ impl HandoverBook {
     }
 
     /// Records that a release command was done.
-    pub fn released(&mut self)
+    fn released(&mut self)
         requires
             old(self).wf(),
             old(self).releasing_spec() > 0,
         ensures
             final(self).wf(),
             final(self).steps_spec() == old(self).steps_spec(),
+            final(self).releasing_spec() == old(self).releasing_spec() - 1,
             measure_lt(final(self).measure(), old(self).measure()),
     {
         self.releasing = self.releasing - 1;
@@ -1481,11 +1619,12 @@ impl HandoverBook {
     /// Records that the hand over of `request` was done: the request leaves every object's
     /// holders, and the waiting demands are answered again. Returns whether its hand over was
     /// commanded.
-    pub fn handed(&mut self, request: RequestKey) -> (found: bool)
+    fn handed(&mut self, request: RequestKey) -> (found: bool)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            found == old(self).handing_spec().contains(request),
             found ==> measure_lt(final(self).measure(), old(self).measure()),
             !found ==> *final(self) == *old(self),
     {
@@ -1493,6 +1632,7 @@ impl HandoverBook {
         while at < self.handing.len() && !same_key(self.handing[at], request)
             invariant
                 0 <= at <= self.handing@.len(),
+                forall|m: int| 0 <= m < at ==> #[trigger] self.handing@[m] != request,
             decreases self.handing@.len() - at,
         {
             at = at + 1;
@@ -1562,6 +1702,225 @@ impl HandoverBook {
         }
         self.steps = steps;
         true
+    }
+
+    /// Returns the first lent request outside the plan not yet commanded for host-staged hand over
+    /// and not already in flight.
+    fn next_unhanded_lend(&self) -> (next: Option<RequestKey>) {
+        let mut i: usize = 0;
+        while i < self.lends.len()
+            invariant
+                0 <= i <= self.lends@.len(),
+            decreases self.lends@.len() - i,
+        {
+            let req = self.lends[i];
+            if !contains_key(&self.lends_handed, req) && !contains_key(&self.handing, req) {
+                return Some(req);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Advances the standing demand under `Ask`.
+    fn do_ask(&mut self, free: u64, need: u64, retires: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::machine_step(*old(self), *final(self), HandoverInput::Ask { free, need, retires }),
+    {
+        let ghost pre = *self;
+        self.need = need;
+        if self.asking {
+            return;
+        }
+        if self.waiting == 0 {
+            self.demand();
+        }
+        if !self.declared {
+            self.asking = true;
+            self.pending.push(HandoverOutput::Describe { need });
+            return;
+        }
+        if (self.releasing as u128) + (self.handing.len() as u128) >= (u64::MAX as u128) {
+            return;
+        }
+        let (decision, _) = decide(free, need, &self.steps, &self.handing, self.complete, retires);
+        match decision {
+            Decision::Wait => {},
+            Decision::Extend => {
+                if self.releasing == 0 {
+                    self.asking = true;
+                    self.pending.push(HandoverOutput::Describe { need });
+                }
+            },
+            Decision::Answer(Answer::Refuse { shortfall, retirement }) => {
+                if self.releasing > 0 {
+                    return;
+                }
+                if let Some(request) = self.next_unhanded_lend() {
+                    self.lends_handed.push(request);
+                    self.handing.push(request);
+                    self.pending.push(HandoverOutput::Hand { request, host_stage: true });
+                    return;
+                }
+                if self.handing.len() > 0 {
+                    return;
+                }
+                self.waiting = self.waiting - 1;
+                self.pending.push(HandoverOutput::Refuse { shortfall, retirement });
+            },
+            Decision::Answer(Answer::Grant { .. }) | Decision::Answer(Answer::Hand { .. }) => {
+                let answered = self.answer(free, need, retires);
+                match answered {
+                    Decision::Answer(Answer::Grant { release }) => {
+                        if release.len() == 0 {
+                            self.pending.push(HandoverOutput::Granted);
+                        } else {
+                            self.pending.push(HandoverOutput::Release { objects: release });
+                        }
+                    },
+                    Decision::Answer(Answer::Hand { request, host_stage }) => {
+                        self.pending.push(HandoverOutput::Hand { request, host_stage });
+                    },
+                    _ => {},
+                }
+            },
+        }
+        proof {
+            let _ = pre;
+        }
+    }
+
+    /// Processes a leaving epoch's `Declare` report.
+    fn do_declare(
+        &mut self,
+        steps: Vec<ReleaseStep>,
+        complete: bool,
+        lends: Vec<RequestKey>,
+        held: u64,
+    )
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::machine_step(
+                *old(self),
+                *final(self),
+                HandoverInput::Declare { steps, complete, lends, held },
+            ),
+    {
+        if !self.asking || self.releasing > 0 {
+            self.pending.push(HandoverOutput::Rejected);
+            return;
+        }
+        self.asking = false;
+        if self.declare(steps, complete, held) {
+            self.lends = lends;
+        } else {
+            self.pending.push(HandoverOutput::Rejected);
+        }
+    }
+
+    /// Specification step relation for [`Machine::spec_step`].
+    pub open spec fn machine_step(pre: Self, post: Self, input: HandoverInput) -> bool {
+        match input {
+            HandoverInput::Ask { need, .. } => {
+                &&& post.need_spec() == need
+                &&& (pre.is_asking_spec() ==> (post.steps_spec() == pre.steps_spec()
+                    && post.handing_spec() == pre.handing_spec()
+                    && post.releasing_spec() == pre.releasing_spec() && post.is_asking_spec()
+                    && post.is_declared_spec() == pre.is_declared_spec()
+                    && post.pending_spec() == pre.pending_spec()))
+                &&& ((!pre.is_asking_spec() && !pre.is_declared_spec()) ==> (post.is_asking_spec()
+                    && !post.is_declared_spec() && post.releasing_spec() == 0
+                    && post.pending_spec() == pre.pending_spec().push(
+                    HandoverOutput::Describe { need },
+                )))
+                &&& ((!pre.is_asking_spec() && pre.is_declared_spec() && pre.releasing_spec() > 0)
+                    ==> (!post.is_asking_spec() && post.pending_spec().len()
+                    <= pre.pending_spec().len() + 1 && (post.pending_spec().len()
+                    > pre.pending_spec().len() ==> !(post.pending_spec().last() is Describe)
+                    && !(post.pending_spec().last() is Refuse))))
+                &&& ((!pre.is_asking_spec() && pre.is_declared_spec() && pre.waiting_spec() > 0
+                    && post.pending_spec().len() > pre.pending_spec().len() && (
+                    post.pending_spec().last() is Release || post.pending_spec().last() is Granted
+                    || post.pending_spec().last() is Refuse)) ==> measure_lt(
+                    post.measure(),
+                    pre.measure(),
+                ))
+            },
+            HandoverInput::Declare { .. } => {
+                &&& ((!pre.is_asking_spec() || pre.releasing_spec() > 0) ==> (post.steps_spec()
+                    == pre.steps_spec() && post.is_declared_spec() == pre.is_declared_spec()
+                    && post.pending_spec() == pre.pending_spec().push(HandoverOutput::Rejected)))
+                &&& ((pre.is_asking_spec() && pre.releasing_spec() == 0) ==> (!post.is_asking_spec()
+                    && (pre.is_declared_spec() ==> measure_le(post.measure(), pre.measure()))))
+            },
+            HandoverInput::Released => {
+                &&& (pre.releasing_spec() > 0 ==> (post.releasing_spec() == pre.releasing_spec() - 1
+                    && measure_lt(post.measure(), pre.measure())))
+                &&& (pre.releasing_spec() == 0 ==> post == pre)
+            },
+            HandoverInput::Handed { request } => {
+                &&& (pre.handing_spec().contains(request) ==> measure_lt(
+                    post.measure(),
+                    pre.measure(),
+                ))
+                &&& (!pre.handing_spec().contains(request) ==> post == pre)
+            },
+            HandoverInput::Withdraw => {
+                &&& (pre.waiting_spec() > 0 ==> (post.waiting_spec() == pre.waiting_spec() - 1
+                    && measure_lt(post.measure(), pre.measure())))
+                &&& (pre.waiting_spec() == 0 ==> post == pre)
+            },
+        }
+    }
+}
+
+impl Machine for HandoverBook {
+    type Input = HandoverInput;
+    type Output = HandoverOutput;
+
+    open spec fn inv(&self) -> bool {
+        self.wf()
+    }
+
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        Self::machine_step(pre, post, input)
+    }
+
+    fn take(&mut self, input: HandoverInput) {
+        match input {
+            HandoverInput::Ask { free, need, retires } => {
+                self.do_ask(free, need, retires);
+            },
+            HandoverInput::Declare { steps, complete, lends, held } => {
+                self.do_declare(steps, complete, lends, held);
+            },
+            HandoverInput::Released => {
+                if self.releasing > 0 {
+                    self.released();
+                }
+            },
+            HandoverInput::Handed { request } => {
+                let _ = self.handed(request);
+            },
+            HandoverInput::Withdraw => {
+                if self.waiting > 0 {
+                    self.withdraw();
+                }
+            },
+        }
+    }
+
+    fn next(&mut self) -> Option<HandoverOutput> {
+        if self.pending.len() == 0 {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
     }
 }
 
@@ -1829,5 +2188,129 @@ mod tests {
         assert_eq!(book.planned_bytes(), 3 * GIB);
         book.demand();
         assert_eq!(book.answer(0, GIB, false), hand(1, false));
+    }
+
+    #[test]
+    fn machine_prevents_duplicate_describe_and_waits_for_in_flight_release_and_lends() {
+        let mut book = HandoverBook::new();
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: GIB }]
+        );
+        assert!(book.is_asking());
+
+        // A second Ask while Describe is in flight emits nothing and updates need.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: 2 * GIB,
+            retires: true,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert_eq!(book.need(), 2 * GIB);
+
+        // Declare an incomplete plan with 2 GiB ready: grants Release(10) and enters releasing=1.
+        book.take(HandoverInput::Declare {
+            steps: vec![now(10, 2 * GIB)],
+            complete: false,
+            lends: Vec::new(),
+            held: 16 * GIB,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: 2 * GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Release { objects: vec![10] }]
+        );
+        assert_eq!(book.releasing(), 1);
+
+        // While Release(10) is in flight, Ask must NOT emit Describe (or Refuse), and an
+        // unsolicited Declare is Rejected.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+
+        book.take(HandoverInput::Declare {
+            steps: vec![now(11, GIB)],
+            complete: true,
+            lends: Vec::new(),
+            held: 16 * GIB,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Rejected]
+        );
+
+        // Once Release(10) finishes, Ask emits exactly one extension Describe.
+        book.take(HandoverInput::Released);
+        assert_eq!(book.releasing(), 0);
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: GIB }]
+        );
+
+        // Complete plan with a standing lend outside steps: must hand over the lend and wait for
+        // Handed before refusing.
+        book.take(HandoverInput::Declare {
+            steps: Vec::new(),
+            complete: true,
+            lends: vec![key(51)],
+            held: 16 * GIB,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Hand {
+                request: key(51),
+                host_stage: true,
+            }]
+        );
+        // While lend hand over is in flight, another Ask waits rather than refusing early.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+
+        book.take(HandoverInput::Handed { request: key(51) });
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Refuse {
+                shortfall: GIB,
+                retirement: true,
+            }]
+        );
+        assert!(book.is_settled());
     }
 }
