@@ -589,7 +589,15 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         # A tick passes the deadlines of tasks and the leases of lends.
         "completed": ["Advance"], "tick": ["Deadline", "GiveBack"], "done": ["PrefetchEnd", "PutEnd"],
         "ended": ["ImportEnd", "ReplicateEnd", "PrefetchEnd", "PutEnd"], "publish": ["CommitUpdate"],
-        "import": ["Import"], "borrow": ["Borrow"], "give-back": ["GiveBack"],
+        # An import by the name of a lent owner reads its lend, or, once the lend was
+        # transferred to the importing session, the borrow that holds its blocks.
+        "import": ["Import", "TransferImport"], "borrow": ["Borrow"],
+        # The importer's return ends the lend, or, once it was transferred, the transfer
+        # (`return_lend`), whose borrow lets the blocks go.
+        "give-back": ["GiveBack", "ReleaseBorrow"],
+        # A swap of a lend's blocks to host memory; a take of a lend's blocks in place; the
+        # transfer of a lend wholly in host memory to an importing session (`TransferLend`).
+        "swapout": ["SwapOut"], "take": ["Take"], "transfer": ["Transfer"],
         "release-borrows": ["ReleaseBorrow"],
         # A closed connection's borrows stay held until their revocations are answered
         # ("release-borrows" then): none ends at the close in a server's trace, while the
@@ -690,11 +698,13 @@ def named(text):
         owner = found["o"]
         facts |= {("h", owner), ("r", owner)}
         facts |= {("e", owner, position) for position in filter(None, found.get("ps", "").split(","))}
-        if kind in ("detach", "lend", "give-back", "borrow"):
+        if kind in ("detach", "lend", "give-back", "borrow", "swapout", "transfer", "take"):
             facts.add(("f", owner))
-    # An import reads the entries of its lender, of this pool.
-    if found.get("lender", "-") != "-":
-        facts |= {("f", found["lender"]), ("h", found["lender"]), ("r", found["lender"])}
+    # An import reads the entries of its lender, of this pool, and a take the entries of the
+    # lent owner it takes from.
+    for lender in (found.get("lender", "-"), found.get("from", "-")):
+        if lender != "-":
+            facts |= {("f", lender), ("h", lender), ("r", lender)}
     for key in filter(None, found.get("ks", "").split(",")):
         facts |= {("k", key), ("K", key)}
     return facts
@@ -889,11 +899,11 @@ def rename_input(text, rename):
     kind, found = text.split(" ")[0], fields(text)
     parts = [kind]
     for name, value in found.items():
-        if name == "o" or (name == "lender" and value != "-"):
+        if name == "o" or (name in ("lender", "from") and value != "-"):
             value = rename(value, "o")
         elif name in ("g", "to"):
             value = rename(value, "g")
-        elif name == "e":
+        elif name in ("e", "s"):
             value = rename(value, "e")
         elif name == "after":
             value = rename_stamps(value, rename)
@@ -1438,12 +1448,17 @@ def parse_lines(lines, rank):
             found = fields(rest)
             state["lends"].append(Rec(o=found["o"], after=after(found["after"])))
         elif word in ("lent", "borrow"):
-            # A lend that stands, and a borrow of one with the blocks it holds.
+            # A lend that stands, with the host blocks a swap gave its positions
+            # (`p<position>=<unit>`), and a borrow of one with the blocks it holds: of a lend of
+            # another host's server, or, with the importing session (`s`) and the positions, of a
+            # lend transferred to that session.
             found = fields(rest)
             held = Set(f"{region}:{unit}" for region, unit in UNIT.findall(rest))
+            places = Set((match.group(1), unit) for match, unit in
+                         ((PLACE.match(name), unit) for name, unit in found.items()) if match)
             state["tasks"].append(Rec(kind="lend" if word == "lent" else "borrow", o=found["o"], p="-", to="-",
-                                      places=Set(), units=held, writes=Set(), h="-", expired=0, k="-",
-                                      parts=Set(), s="-"))
+                                      places=places, units=held, writes=Set(), h="-", expired=0, k="-",
+                                      parts=Set(), s=found.get("s", "-")))
         elif word == "replicate":
             found = fields(rest)
             state["replicates"].append(Rec(o=found["o"], p=found["p"], to=found["to"], u=found["u"],
@@ -1711,7 +1726,8 @@ def input_record(item, groups, owners, positions, keys, rank):
         named_positions = Set(filter(None, named_values.get("ps", "").split(",")))
     else:
         named_positions = listed("ps", positions)
-    lender = named_values.get("lender", "-")
+    # A take names the lent owner it takes from (`from`), the model's lender.
+    lender = named_values.get("lender", named_values.get("from", "-"))
     return Rec(acts=Set(acts(text)), os=Set([named_values["o"]]) if "o" in named_values else Set(owners),
                gs=Set([named_values["g"]]) if "g" in named_values else Set(groups),
                ps=named_positions, ks=listed("ks", keys), order=order, korder=korder,

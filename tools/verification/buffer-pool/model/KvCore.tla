@@ -313,6 +313,41 @@ Importing(o) == \E t \in tasks : t.kind = "import" /\ t.o = o
 (* or whose import runs, but its `Detach`.                                 *)
 Moving(o) == Lending(o) \/ Importing(o)
 
+(* Whether owner o's lend stands (`LendDue` took effect and it has not     *)
+(* ended).                                                                 *)
+Standing(o) == \E t \in tasks : t.kind = "lend" /\ t.o = o
+(* Whether a swap copy writes a host block for a position of owner o.      *)
+Swapping(o) == \E c \in copies : c.kind = "swap" /\ c.o = o
+(* The blocks of owner o's lend: the device blocks its table names and the *)
+(* host blocks its lend holds by position since a swap moved them there    *)
+(* (`places`, <<position, host unit>> pairs, and `units`, those units).    *)
+LendUnits(o) ==
+    ({table[o][p].u : p \in Positions} \ {NONE})
+        \cup UNION {t.units : t \in {x \in tasks : x.kind = "lend" /\ x.o = o}}
+(* Whether something reads owner o's lend: a borrow of another host's      *)
+(* server, or an import (or a lost one) that holds one of its blocks       *)
+(* without writing it. A swap is refused meanwhile (`Cause::Copy`).        *)
+LendRead(o) ==
+    \E t \in tasks :
+        \/ t.kind = "borrow" /\ t.o = o /\ t.to = NONE
+        \/ /\ t.kind \in {"import", "lost"}
+           /\ t.held
+           /\ (t.units \ t.writes) \cap LendUnits(o) # {}
+(* Whether position p of task t (a lend or a transfer's borrow) holds a    *)
+(* host block, and that block.                                             *)
+HostAt(t, p) == \E x \in t.places : x[1] = p
+HostBlock(t, p) == (CHOOSE x \in t.places : x[1] = p)[2]
+(* Whether owner o's lend lies wholly in host memory: it stands, no swap   *)
+(* copy of it runs, and its table names no block (every block it has is    *)
+(* one its lend holds in host memory).                                     *)
+OnHost(o) ==
+    /\ Standing(o)
+    /\ ~Swapping(o)
+    /\ \A p \in Positions : table[o][p] = Empty
+(* Whether a transfer's borrow holds the blocks of owner o's old lend for  *)
+(* an importing session (`to`, its epoch).                                 *)
+Transferred(o) == \E t \in tasks : t.kind = "borrow" /\ t.o = o /\ t.to # NONE
+
 (* Whether stamped request r takes away the entry completion h fills.      *)
 \* @type: ($req, $hand) => Bool;
 Names(r, h) ==
@@ -769,10 +804,12 @@ TakeDetach(r) ==
                 extra == IF keeps THEN {} ELSE UNION {t.units : t \in mine}
                 cps == IF "H5" \in Hazards THEN {c \in copies : c.o # r.o} ELSE copies
                 let == UNION {{c.read, c.write} : c \in copies \ cps}
+                \* The host blocks a swap gave the owner's lend.
+                lent == UNION {t.units : t \in {x \in tasks : x.kind = "lend" /\ x.o = r.o}}
             IN /\ tasks' = tsk
                /\ copies' = cps
                /\ ReleaseUnits(({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup extra
-                                   \cup let) \ {NONE},
+                                   \cup let \cup lent) \ {NONE},
                                r.after,
                                [table EXCEPT ![r.o] = [p \in Positions |-> Empty]],
                                [oslot EXCEPT ![r.o] = NONE],
@@ -890,6 +927,8 @@ FinishDue(d) ==
     /\ \E c \in copies :
          /\ c.id = d.c
          /\ copies' = copies \ {c}
+         \* Only a swap copy that lands changes the tasks: its lend holds the host block.
+         /\ ~(d.ok /\ c.kind = "swap") => UNCHANGED tasks
          \* A copy an epoch on trial made is visible to that epoch alone.
          /\ vis' = IF d.ok /\ c.kind = "load" /\ ~c.fill /\ ~(On("R4") /\ cache[c.k] # NONE)
                    THEN [vis EXCEPT ![c.k].d = MadeBy(GroupEpoch[c.g])]
@@ -947,6 +986,34 @@ FinishDue(d) ==
                            /\ alloc' = [alloc EXCEPT ![c.write] = "shared"]
                            /\ sharedKey' = [sharedKey EXCEPT ![c.write] = c.k]
                            /\ UNCHANGED hcache
+                 [] d.ok /\ c.kind = "swap" ->
+                      \* A swap copy ends. Copied, with the owner's lend standing and
+                      \* the position still naming the block the copy read: the
+                      \* position's block is the host block from now on, held by the
+                      \* lend by position, valid on the host parts the copy wrote, and
+                      \* the device block goes with the reference the entry held. The
+                      \* owner's executor is handed nothing: its table lost the owner
+                      \* when the lend was stamped, and no step reads a host block.
+                      \* Hazard H17: the executor is handed the host block.
+                      IF ostate[c.o] = "live" /\ Standing(c.o) /\ table[c.o][c.p].u = c.read
+                      THEN LET tbl == [table EXCEPT ![c.o][c.p] = Empty]
+                               tsk == {IF t.kind = "lend" /\ t.o = c.o
+                                       THEN [t EXCEPT !.units = @ \cup {c.write},
+                                                      !.places = @ \cup {<<c.p, c.write>>}]
+                                       ELSE t : t \in tasks}
+                           IN /\ table' = tbl
+                              /\ tasks' = tsk
+                              /\ valid' = [valid EXCEPT ![c.write] = GroupParts[c.g]]
+                              /\ DropWith({c.read}, tbl, oslot, cache, hcache, deferred', copies', tsk)
+                              /\ IF "H17" \in Hazards
+                                 THEN Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write,
+                                            w |-> FALSE])
+                                 ELSE UNCHANGED <<dbt, handoff>>
+                              /\ UNCHANGED <<cache, hcache>>
+                      \* The lend ended meanwhile: both blocks retire. (A failed swap
+                      \* copy is `~d.ok`'s: the position keeps its device block.)
+                      ELSE /\ Drop({c.read, c.write}, table, oslot, cache, hcache, deferred', copies')
+                           /\ UNCHANGED <<table, tasks, cache, hcache, valid, dbt, handoff>>
                  [] d.ok /\ c.kind = "restore" ->
                       \* The slot holds the stored trajectory.
                       /\ Drop({c.read, c.write}, table, oslot, cache, hcache, deferred', copies')
@@ -970,7 +1037,7 @@ FinishDue(d) ==
                                  /\ alloc' = [Reset(alloc, gone) EXCEPT ![c.write] = "shared"]
                                  /\ sharedKey' = [Reset(sharedKey, gone) EXCEPT ![c.write] = c.k]
                            /\ UNCHANGED <<table, cache, dbt, handoff>>
-    /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, tasks, trial, member, launched, inflight, requests>>
+    /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, trial, member, launched, inflight, requests>>
 
 (* The lend takes effect (R3: once `completed` of every stamping group     *)
 (* reached its stamp, so no batch writes the owner's blocks any more): it   *)
@@ -990,7 +1057,8 @@ LendDue(d) ==
 (* A lend ends: its importer returns it, or its lease passes. The owner is *)
 (* released as a `Detach` releases it, every stamp being reached: what     *)
 (* nothing else holds is reclaimed at once, and an import's task or a      *)
-(* borrow keeps what it reads (R2).                                        *)
+(* borrow keeps what it reads (R2). The host blocks a swap gave the lend   *)
+(* go with it.                                                             *)
 \* @type: ($task) => Bool;
 GiveBack(t) ==
     /\ t \in tasks /\ t.kind = "lend"
@@ -1002,7 +1070,7 @@ GiveBack(t) ==
           /\ table' = tbl
           /\ oslot' = slt
           /\ ostate' = [ostate EXCEPT ![o] = "gone"]
-          /\ DropWith(({table[o][p].u : p \in Positions} \cup {oslot[o]}) \ {NONE},
+          /\ DropWith(({table[o][p].u : p \in Positions} \cup {oslot[o]} \cup t.units) \ {NONE},
                       tbl, slt, cache, hcache, deferred, copies, tsk)
     /\ UNCHANGED <<ogroup, cache, hcache, deferred, copies, ncopy, valid, vis, trial, member, plane>>
 
@@ -1012,8 +1080,7 @@ GiveBack(t) ==
 Borrow(o) ==
     /\ \E t \in tasks : t.kind = "lend" /\ t.o = o
     /\ tasks' = tasks \cup
-         {[Task("borrow", NONE, NONE)
-             EXCEPT !.o = o, !.units = {table[o][p].u : p \in Positions} \ {NONE}]}
+         {[Task("borrow", NONE, NONE) EXCEPT !.o = o, !.units = LendUnits(o)]}
     /\ UNCHANGED <<free, ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
                    member, valid, vis, plane, alloc, sharedKey>>
 
@@ -1035,7 +1102,7 @@ ReleaseBorrow(t) ==
 (* when the borrower's connection closes), they are let go now.            *)
 \* @type: ($task) => Bool;
 BorrowerGone(t) ==
-    /\ t \in tasks /\ t.kind = "borrow" /\ ~t.expired
+    /\ t \in tasks /\ t.kind = "borrow" /\ ~t.expired /\ t.to = NONE
     /\ LET after == [t EXCEPT !.expired = TRUE, !.held = On("R9") /\ "H15" \notin Hazards]
        IN /\ tasks' = (tasks \ {t}) \cup {after}
           /\ IF after.held
@@ -1067,17 +1134,22 @@ Revoked(t) ==
 (* R1: the positions are free and the owner takes no other request until   *)
 (* the task ends. All or none of the blocks are taken, each a free unit of *)
 (* the owner's region or, once the region has none free, an evictable one, *)
-(* which leaves the cache.                                                 *)
+(* which leaves the cache. A position a swap moved to host memory is read  *)
+(* from the host block its lend holds for it, and an import of a lend      *)
+(* whose swap runs is refused (`Cause::Copy`).                             *)
 Import(o, ps, l) ==
     /\ Handoffs
     /\ ostate[o] = "live"
     /\ On("R1") => /\ ~Moving(o)
                    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
-    /\ l # NONE => /\ \E t \in tasks : t.kind = "lend" /\ t.o = l
-                   /\ \A p \in ps : table[l][p] # Empty
+    /\ l # NONE => /\ \E t \in tasks : /\ t.kind = "lend" /\ t.o = l
+                                       /\ \A p \in ps : table[l][p] # Empty \/ HostAt(t, p)
+                   /\ ~Swapping(l)
     /\ \E w \in [ps -> RegionUnits(o)] :
-         LET taken == {w[p] : p \in ps}
-             reads == IF l = NONE THEN {} ELSE {table[l][p].u : p \in ps}
+         LET lend == CHOOSE t \in tasks : t.kind = "lend" /\ t.o = l
+             source(p) == IF table[l][p] # Empty THEN table[l][p].u ELSE HostBlock(lend, p)
+             taken == {w[p] : p \in ps}
+             reads == IF l = NONE THEN {} ELSE {source(p) : p \in ps}
          IN /\ \A p, q \in ps : p # q => w[p] # w[q]
             /\ taken \subseteq free
             /\ cache' = cache
@@ -1183,6 +1255,147 @@ LostEnd(t) ==
        ELSE UNCHANGED <<free, alloc, sharedKey>>
     /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
                    member, valid, vis, plane>>
+
+(* `SwapOut`: every position of the standing lend of owner o whose block   *)
+(* lies on the device moves to host memory, the owner and its table kept.   *)
+(* Refused while something reads the lend or a swap of it runs            *)
+(* (`Cause::Copy`). All or none of the host blocks are taken, each a free  *)
+(* host unit allocated to the owner, and the pool answers with one worker  *)
+(* copy per position, of the owner's group, reading the position's device  *)
+(* block and writing its host block; each lands by its `Finish`            *)
+(* (`FinishDue`). The copies take the next numbers, one each (`id` maps    *)
+(* the positions onto ncopy + 1 .. n). A group that copies with no host    *)
+(* parts is refused (`Cause::Class`). The pool's session deduplication of  *)
+(* shared host copies (one host copy per shared device block and session)  *)
+(* is not stated: here each position takes a host block of its own.        *)
+SwapOut(o) ==
+    /\ Handoffs
+    /\ Standing(o)
+    /\ ~LendRead(o)
+    /\ ~Swapping(o)
+    /\ GroupParts[ogroup[o]] # {}
+    /\ LET ps == {p \in Positions : table[o][p] # Empty}
+       IN /\ ps # {}
+          /\ \E n \in (ncopy + 1) .. MaxCopies :
+             \E w \in [ps -> HostUnits], id \in [ps -> (ncopy + 1) .. n] :
+               LET taken == {w[p] : p \in ps}
+               IN /\ \A p, q \in ps : p # q => w[p] # w[q] /\ id[p] # id[q]
+                  /\ \A i \in (ncopy + 1) .. n : \E p \in ps : id[p] = i
+                  /\ taken \subseteq free
+                  /\ free' = free \ taken
+                  /\ alloc' = [u \in AllUnits |-> IF u \in taken THEN o ELSE alloc[u]]
+                  /\ sharedKey' = [u \in AllUnits |-> IF u \in taken THEN NONE ELSE sharedKey[u]]
+                  /\ copies' = copies \cup
+                       {[Copy("swap", o, p, NONE, ogroup[o], table[o][p].u, w[p]) EXCEPT !.id = id[p]] :
+                          p \in ps}
+                  /\ ncopy' = n
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, tasks, trial, member, valid,
+                   vis, plane>>
+
+(* The transfer of a lend: the standing lend of owner o lies wholly in host *)
+(* memory and nothing reads it. A borrow holds its host blocks for the      *)
+(* session of epoch e that imports them, with their positions (`places`)   *)
+(* and that session (`to`); then the lend ends as an importer's return     *)
+(* ends it (`GiveBack`), and the old epoch is answered `Returned`, so it    *)
+(* may end and retire as usual. An import of epoch e that names o reads     *)
+(* the blocks from the borrow (`TransferImport`); the borrow is released   *)
+(* when its importer returns it (`ReleaseBorrow`) or when e's session      *)
+(* ends (`Lose`). Hazard H18: the old lend keeps the blocks as well.       *)
+(* Hazard H19: no transfer, so a lend in host memory stands until an       *)
+(* import reads it.                                                        *)
+Transfer(o, e) ==
+    /\ Handoffs
+    /\ "H19" \notin Hazards
+    /\ OnHost(o)
+    /\ ~LendRead(o)
+    /\ ~Transferred(o)
+    /\ e \in Epochs \ lost
+    /\ e # OwnerEpoch[o]
+    /\ LET t == CHOOSE x \in tasks : x.kind = "lend" /\ x.o = o
+           b == [Task("borrow", NONE, NONE)
+                   EXCEPT !.o = o, !.to = e, !.units = t.units, !.places = t.places]
+           \* Hazard H18: the old session's lend keeps its record of the blocks.
+           tsk == IF "H18" \in Hazards THEN tasks \cup {b} ELSE (tasks \ {t}) \cup {b}
+           tbl == [table EXCEPT ![o] = [p \in Positions |-> Empty]]
+           slt == [oslot EXCEPT ![o] = NONE]
+       IN /\ tasks' = tsk
+          /\ table' = tbl
+          /\ oslot' = slt
+          /\ ostate' = [ostate EXCEPT ![o] = "gone"]
+          /\ DropWith(({oslot[o]} \cup t.units) \ {NONE}, tbl, slt, cache, hcache, deferred, copies, tsk)
+    /\ UNCHANGED <<ogroup, cache, hcache, deferred, copies, ncopy, valid, vis, trial, member, plane>>
+
+(* An import by the name of a transferred lend's owner l: owner o of the   *)
+(* importing session reads the host blocks at positions ps from the       *)
+(* borrow that holds them, into new private blocks, as `Import` does.     *)
+TransferImport(o, ps, l) ==
+    /\ Handoffs
+    /\ ps # {}
+    /\ ostate[o] = "live"
+    /\ On("R1") => /\ ~Moving(o)
+                   /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
+    /\ \E b \in tasks :
+         /\ b.kind = "borrow" /\ b.o = l /\ b.to = OwnerEpoch[o]
+         /\ \A p \in ps : HostAt(b, p)
+         /\ \E w \in [ps -> RegionUnits(o)] :
+              LET taken == {w[p] : p \in ps}
+                  reads == {HostBlock(b, p) : p \in ps}
+              IN /\ \A p, q \in ps : p # q => w[p] # w[q]
+                 /\ taken \subseteq free
+                 /\ cache' = cache
+                 /\ free' = free \ taken
+                 /\ alloc' = [u \in AllUnits |-> IF u \in taken THEN o ELSE alloc[u]]
+                 /\ sharedKey' = [u \in AllUnits |-> IF u \in taken THEN NONE ELSE sharedKey[u]]
+                 /\ tasks' = tasks \cup
+                      {[Task("import", NONE, NONE)
+                          EXCEPT !.o = o, !.units = reads \cup taken, !.writes = taken,
+                                 !.places = {<<p, w[p]>> : p \in ps}]}
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial, member, valid,
+                   vis, plane>>
+
+(* `Take`: owner o takes from the standing lend of owner l of its own      *)
+(* session the blocks at positions ps, by their places and with no byte    *)
+(* copied: the continuation of a lent request reads them in place, so each *)
+(* is valid in the memory it lies in for o's group, and o's executor is    *)
+(* handed them read-only. The positions are o's from then on and l's no    *)
+(* longer. A block a swap moved to host memory is read by no step, and the *)
+(* lend's table no longer names it: a take adopts none. The pool takes      *)
+(* only committed blocks, which the model does not tell apart from other   *)
+(* blocks of a lend no batch writes, and none a commit waits to share; it  *)
+(* takes the positions it is asked for whatever their order. A take is not *)
+(* refused while an import reads the lend: neither writes what it reads.   *)
+(* Hazard H20: a take adopts host blocks too.                              *)
+Take(o, l, ps) ==
+    /\ Handoffs
+    /\ HostUnits # {}
+    /\ ps # {}
+    /\ o # l
+    /\ ostate[o] = "live"
+    /\ OwnerEpoch[o] = OwnerEpoch[l]
+    /\ On("R1") => /\ ~Moving(o)
+                   /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
+    /\ Standing(l)
+    /\ ~Swapping(l)
+    /\ LET t == CHOOSE x \in tasks : x.kind = "lend" /\ x.o = l
+           host == IF "H20" \in Hazards THEN {p \in ps : HostAt(t, p)} ELSE {}
+           block(p) == IF p \in host THEN Private(HostBlock(t, p)) ELSE table[l][p]
+       IN /\ \A p \in ps \ host :
+               /\ table[l][p] # Empty
+               /\ LiesIn(table[l][p].u, ogroup[o]) \in valid[table[l][p].u]
+               \* A block a commit of the lent owner waits to share is not taken.
+               /\ ~\E d \in deferred : d.kind = "commit" /\ d.o = l /\ d.p = p
+          /\ table' = [table EXCEPT
+                         ![o] = [p \in Positions |-> IF p \in ps THEN block(p) ELSE table[o][p]],
+                         ![l] = [p \in Positions |-> IF p \in ps THEN Empty ELSE table[l][p]]]
+          /\ tasks' = IF host = {} THEN tasks
+                      ELSE (tasks \ {t}) \cup
+                             {[t EXCEPT !.units = @ \ {HostBlock(t, p) : p \in host},
+                                        !.places = {x \in @ : x[1] \notin host}]}
+          /\ alloc' = [u \in AllUnits |->
+                         IF \E p \in ps : block(p) = Private(u) THEN o ELSE alloc[u]]
+          /\ GiveAll({[g |-> ogroup[o], o |-> o, p |-> p, u |-> block(p).u, w |-> FALSE] : p \in ps})
+    /\ UNCHANGED <<free, ostate, ogroup, oslot, cache, hcache, deferred, copies, ncopy, trial, member,
+                   valid, vis, launched, inflight, requests, sharedKey>>
 
 (* A crossing (`Replicate`): the block at an owner's position reaches the  *)
 (* memory of a group that reads the owner's class. It is taken holding the *)
@@ -1406,12 +1619,16 @@ Lose(e) ==
            dfr == {d \in deferred :
                      /\ ~(d.kind = "finish" /\ \E c \in copies \ cps : c.id = d.c)
                      /\ ~(d.kind \in {"commit", "lend", "replicate"} /\ OwnerEpoch[d.o] = e)}
-           tsk == {t \in tasks : ~(t.kind = "lend" /\ OwnerEpoch[t.o] = e)}
+           \* The epoch's lends end, with the host blocks a swap gave them, and
+           \* the borrows a transfer holds for the epoch's session are released.
+           tsk == {t \in tasks : /\ ~(t.kind = "lend" /\ OwnerEpoch[t.o] = e)
+                                 /\ ~(t.kind = "borrow" /\ t.to = e)}
            tbl == [o \in Owners |-> IF goes(o) THEN [p \in Positions |-> Empty] ELSE table[o]]
            slt == [o \in Owners |-> IF goes(o) THEN NONE ELSE oslot[o]]
            dropped == (UNION {{table[o][p].u : p \in Positions} \cup {oslot[o]} : o \in gone})
                         \cup (UNION {{c.read, c.write} : c \in copies \ cps})
                         \cup (UNION {d.units : d \in deferred \ dfr})
+                        \cup (UNION {t.units : t \in tasks \ tsk})
        IN /\ inflight' = {b \in inflight : ~mine(b.g)}
           /\ dbt' = [g \in Groups |->
                        IF mine(g) THEN [o \in Owners |-> [p \in Rows |-> NoEntry]] ELSE dbt[g]]
@@ -1531,6 +1748,9 @@ Serving ==
     \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
     \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)
     \/ \E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok) \/ ReplicateEnd(t, ok)
+    \/ \E o \in Owners : SwapOut(o)
+    \/ \E o \in Owners, e \in Epochs : Transfer(o, e)
+    \/ \E o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) \/ Take(o, l, ps)
     \/ \E g \in Groups, o \in Owners, p \in Positions : MapEarly(g, o, p)
     \/ \E e \in Epochs : CommitUpdate(e) \/ Rollback(e)
     \/ \E u \in AllUnits : Shrink(u) \/ Grow(u)
