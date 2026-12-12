@@ -2109,7 +2109,7 @@ impl Scheduler {
                 .and_then(PendingImport::transfer)
                 .is_some_and(|transfer| !transfer.needs.is_empty());
             let exceeds_numbered = if has_needs {
-                match self.numbered_holds(index, top, writes) {
+                match self.holds_alone(index, top, writes, super::relief::Extent::Numbered) {
                     Ok(holds) => !holds,
                     Err(error) => {
                         self.fail(error);

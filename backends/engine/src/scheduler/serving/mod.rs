@@ -1437,6 +1437,7 @@ impl Scheduler {
     fn forget(&mut self, forget: &Forget) {
         let id = forget.request();
         self.obs.shortage_warned.remove(&id);
+        self.exec.lacked.remove(&id);
         let home = self.requests.homes.remove(&id);
         let Some(entry) = self.remove_entry(id) else {
             let _ = self.cleanup_request_import(id, None);
@@ -1725,6 +1726,10 @@ impl Scheduler {
                     );
                 }
                 self.exec.credited.remove(&owner);
+                if let Some(id) = self.request_of(owner) {
+                    // Its step is placed: the group owes it nothing any more.
+                    self.exec.lacked.remove(&id);
+                }
                 self.grown(owner);
                 if let Some(grow) = self.exec.growing.remove(&owner) {
                     // The placement launches the answer once every reservation is placed: a
@@ -1792,7 +1797,7 @@ impl Scheduler {
                             .get(&id)
                             .is_none_or(|entry| entry.binding.writes);
                         if cause == runtime::Cause::Size {
-                            match self.fits(index, top, writes) {
+                            match self.holds_alone(index, top, writes, relief::Extent::Reach) {
                                 Ok(true) => {
                                     short.push((id, index, top, credited));
                                     continue;
