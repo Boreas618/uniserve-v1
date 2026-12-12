@@ -1200,8 +1200,10 @@ impl ReplaySide for RankSide<'_> {
                 background,
                 &*runner,
                 (bucket, kernels),
-                |block| runner.probe_inputs(bucket, &step.columns, tables, block),
-                || runner.shadow_forward(bucket).map(drop),
+                (
+                    |block: &mut [u8]| runner.probe_inputs(bucket, &step.columns, tables, block),
+                    || runner.shadow_forward(bucket).map(drop),
+                ),
                 |stream, mode, launch| {
                     sync.dispatch_step(device, Some(stream), mode, peers, launch)
                         .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
