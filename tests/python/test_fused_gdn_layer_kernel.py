@@ -1,12 +1,16 @@
 """The fused gated delta + routed experts layer's kernels on four GPUs.
 
 The kernels are ``packages/models/qwen4-exp``'s ``gdn`` sources: the pack
-module (``pack.cu``), which writes a layer's packed weights from a rank's
-checkpoint shards, and the layer chain (``chain.cu``), which runs one step of
-the layer on each of four ranks of a tensor split, both all-reduces inside
-its own kernels through a multicast buffer. Each module is built as its build
-module states it, through the compile helper (``hlse_compile.cuda``), and
-launched through its C entry with ctypes.
+module (``pack.cu``), which writes a layer's packed dense weights from a
+rank's checkpoint shards, and the layer chain (``chain.cu``), which runs one
+step of the layer on each of four ranks of a tensor split, both all-reduces
+inside its own kernels through a multicast buffer. The chain reads the routed
+experts' NVFP4 values and block scales directly from the four matrices the
+model registers once for prefill and decode, in the layout the package states
+for a linear-attention layer (``src/layer.rs``'s ``Projection``). Each module
+is staged with the files the package names for it (``src/kernels/gdn.rs``),
+built as its build module states it through the compile helper
+(``hlse_compile.cuda``), and launched through its C entry with ctypes.
 
 A step's requests read their recurrent state from pages of two arenas, the
 convolution window and the rule's matrices
@@ -33,6 +37,7 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import random
+import re
 import shutil
 import sys
 import threading
@@ -59,8 +64,14 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-#: The kernels' sources and build modules, as the package compiles them.
-KERNELS = ROOT / "packages" / "models" / "qwen4-exp" / "kernels" / "gdn"
+PACKAGE = ROOT / "packages" / "models" / "qwen4-exp"
+#: The package's kernel sources, which its module descriptions name by their
+#: paths below this directory.
+KERNELS = PACKAGE / "kernels"
+#: The package's descriptions of the chain and pack modules (`CHAIN` and
+#: `PACK`, `Source::Cuda`): each file a module's build directory holds, by the
+#: name it holds it under and its path below `KERNELS`.
+MODULE_SOURCES = PACKAGE / "src" / "kernels" / "gdn.rs"
 #: The compile helper and the C ABI headers every native module includes.
 COMPILE = ROOT / "backends" / "builder" / "python" / "src"
 INCLUDE = (
@@ -98,9 +109,11 @@ SHAPE = {
     "columns": EXPERT_DIM,
 }
 
-#: Bytes of one layer's packed weights and of a call's scratch at that shape
-#: (the modules' `kW.total` and `kL.total`, which they check).
-WEIGHT_BYTES = 454_136_064
+#: Bytes of one layer's packed dense weights, of a call's scratch and of its
+#: snapshot scratch at that shape: the sizes the package passes
+#: (`gdn.rs`'s `weight_bytes`, `scratch_bytes` and `snap_scratch_bytes`), which
+#: the modules check against their `kW.total`, `kL.total` and `kS.total`.
+WEIGHT_BYTES = 92_377_344
 SCRATCH_BYTES = 55_754_752
 SNAP_SCRATCH_BYTES = 16_912_384
 #: The symmetric buffer the layer reserves: two all-reduces of [4 ranks][256
@@ -301,83 +314,181 @@ def generate_weights(seed: int = WEIGHTS_SEED) -> list[dict]:
     return out
 
 
-# Rows of one expert matrix as `Nvfp4FusedMoe` holds them: padded to a
-# multiple of 128 and, within each 32-row block, row r at (r % 4) * 8 + r / 4
-# (`Rows::Shuffled`); block scales in 128 x 4 tiles (`Tiles::Swizzled`). The
-# pack gathers the routed experts from that layout.
-HELD_UP_GATE_ROWS = 384
-# Bytes of E2M1 pairs a down row holds: 160 channels padded to 192.
-HELD_DOWN_BYTES = 96
-HELD_DOWN_SCALES = 12
+# ---- The routed experts as the model registers them ----
+#
+# The arithmetic of the weight store's layouts (`backends/weights/src/
+# layout.rs`: `held_rows`, `held_position`; `Layout::extents` and
+# `Padding::whole` in `sdk/hlse/src/lib.rs`), over index tensors: each maps an
+# element of a row-major matrix, its row already moved to its held row, to its
+# offset in the held matrix of `rows` x `cols` elements (the matrix's extents
+# after its padding).
+
+#: The edge of the 128 x 4 atom a block-scale tile holds (`Tiles::Swizzled`,
+#: `Tiles::SwizzledK`): the block-scaled tensor cores' scale layout.
+SCALE_ATOM_ROWS, SCALE_ATOM_COLUMNS = 128, 4
 
 
-def _shuffled(rows: torch.Tensor) -> torch.Tensor:
-    return (rows // 32) * 32 + (rows & 3) * 8 + ((rows & 31) >> 2)
+def _whole(extent: int, multiple: int) -> int:
+    """`extent` extended to whole multiples of `multiple` (`Padding::whole`)."""
+    return -(-extent // multiple) * multiple
+
+
+def _interleaved(rows: int, block: int, device) -> torch.Tensor:
+    """The held row of each row of a stack of two halves (`Rows::Interleaved`).
+
+    The halves alternate in blocks of `block` rows, the second half's block
+    first: a stack of up rows then gate rows holds gate, up, gate, up, ...
+    """
+    row = torch.arange(rows, device=device)
+    half = rows // 2
+    within = row % half
+    first = (row < half).long()
+    return (2 * (within // block) + first) * block + within % block
+
+
+def _blocked(
+    row: torch.Tensor,
+    column: torch.Tensor,
+    rows: int,
+    cols: int,
+    tile: tuple[int, int, int],
+    column_major: bool,
+) -> torch.Tensor:
+    """Offsets under `Tiles::Blocked { rows, columns, width, column_major }`.
+
+    Tiles of `tile[0]` rows by `tile[1]` columns, edge tiles unpadded, each
+    held as its runs of `tile[2]` columns over its rows; tiles follow each
+    other along the row (row-major) or down the column (column-major).
+    """
+    height_max, width_max, width = tile
+    top = row // height_max * height_max
+    left = column // width_max * width_max
+    height = (rows - top).clamp(max=height_max)
+    if column_major:
+        base = left * rows + top * (cols - left).clamp(max=width_max)
+    else:
+        base = top * cols + left * height
+    run = (column - left) // width * height + row - top
+    return base + run * width + column % width
 
 
 def _swizzled(
-    rows: torch.Tensor, cols: torch.Tensor, padded_cols: int
+    row: torch.Tensor,
+    column: torch.Tensor,
+    rows: int,
+    cols: int,
+    k_major: bool,
 ) -> torch.Tensor:
-    """Offsets of scale (row, col) in an expert's swizzled scale matrix."""
-    return (
-        (rows // 128) * (128 * padded_cols)
-        + (rows & 31) * 16
-        + ((rows & 127) >> 5) * 4
-        + (cols >> 2) * 512
-        + (cols & 3)
+    """Offsets under `Tiles::Swizzled` (atoms along the row) or `SwizzledK`.
+
+    A 128 x 4 atom holds row `r`'s four scales at `(r % 32) * 16 + (r % 128 /
+    32) * 4`; `SwizzledK` orders the atoms of one four-column group of every
+    128-row band before the next group's.
+    """
+    atom_rows, atom_cols = SCALE_ATOM_ROWS, SCALE_ATOM_COLUMNS
+    if k_major:
+        atom = (column // atom_cols) * -(-rows // atom_rows) + row // atom_rows
+    else:
+        atom = (row // atom_rows) * -(-cols // atom_cols) + column // atom_cols
+    within = (row % 32) * 16 + (row % atom_rows) // 32 * 4 + column % atom_cols
+    return atom * atom_rows * atom_cols + within
+
+
+def _held(
+    matrices: torch.Tensor,
+    held_rows: torch.Tensor,
+    extents: tuple[int, int],
+    offsets,
+) -> torch.Tensor:
+    """`matrices` [E, rows, cols] of bytes in a layout, every padding zero.
+
+    Element (r, c) of each matrix lies at `offsets(held_rows[r], c)` of its
+    held matrix of `extents`.
+    """
+    stack, rows, cols = matrices.shape
+    device = matrices.device
+    column = torch.arange(cols, device=device)
+    at = offsets(held_rows[:, None], column[None, :]).flatten()
+    held = torch.zeros(
+        stack, extents[0] * extents[1], dtype=torch.uint8, device=device
     )
+    held[:, at] = matrices.view(torch.uint8).flatten(1)
+    return held.view(stack, *extents)
 
 
 def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
-    """A rank's routed experts in `Nvfp4FusedMoe`'s held layout.
+    """A rank's routed experts in the layouts a linear-attention layer reads.
 
-    `UP_GATE` [E][384][H/2]: up row i at held row shuffled(2 i), gate row i
-    at shuffled(2 i + 1); `UP_GATE_SCALES` [E][384 * H/16] swizzled;
-    `DOWN` [E][H][96]: row r at shuffled(r); `DOWN_SCALES` [E][H * 12]
-    swizzled. Padding rows and columns are zero.
+    The four matrices the model registers once for prefill and decode, in the
+    layouts `src/layer.rs`'s `Projection` states for `LinearAttention`, with
+    the extents `src/kernels/experts.rs`'s `check_stacks` holds the chain to:
+
+    - `up_gate` [E][2 ED][H / 2] E2M1 pairs: each expert's up rows then its
+      gate rows (`layers::nn::experts`'s stack order), interleaved in blocks
+      of 16 rows (`Rows::Interleaved { block: 16 }`, a gate block first), rows
+      padded to 64, in 128-row x 32-byte tiles of 16-byte runs, tiles along
+      the row (`Tiles::Blocked`, row-major);
+    - `up_gate_scales` [E][2 ED padded to 128][H / 16] E4M3, rows
+      interleaved alike, in 128 x 4 atoms along the row (`Tiles::Swizzled`);
+    - `down` [E][H][ED / 2] E2M1 pairs, columns padded to 16 bytes, in the
+      same tiles placed down the column (`Tiles::Blocked`, column-major);
+    - `down_scales` [E][H][ED / 16 padded to 4] E4M3, in 128 x 4 atoms of
+      every 128-row band of one four-column group before the next group's
+      (`Tiles::SwizzledK`).
+
+    The layouts' padding holds zeros. The generated `w13` holds each expert's
+    gate rows `0 .. ED`, then its up rows `ED .. 2 ED`.
     """
     device = w["w13"].device
-    idx = torch.arange(EXPERT_DIM, device=device)
-    # The generated w13 holds the gate rows 0..159, then the up rows 160..319.
-    source = torch.cat((idx + EXPERT_DIM, idx))
-    held = _shuffled(torch.cat((2 * idx, 2 * idx + 1)))
+    rows13 = 2 * EXPERT_DIM
+    index = torch.arange(EXPERT_DIM, device=device)
+    up_then_gate = torch.cat((index + EXPERT_DIM, index))
+    interleaved = _interleaved(rows13, 16, device)
+    tile = (128, 32, 16)
 
-    up_gate = torch.zeros(
-        EXPERTS,
-        HELD_UP_GATE_ROWS,
-        HIDDEN // 2,
-        dtype=torch.uint8,
-        device=device,
+    # The first product's values: rows padded to 64, then the tiles.
+    value_cols = HIDDEN // 2
+    value_rows = _whole(rows13, 64)
+    up_gate = _held(
+        w["w13"][:, up_then_gate],
+        interleaved,
+        (value_rows, value_cols),
+        lambda r, c: _blocked(r, c, value_rows, value_cols, tile, False),
     )
-    up_gate[:, held] = w["w13"][:, source]
-    cols13 = torch.arange(HIDDEN // 16, device=device)
-    up_gate_scales = torch.zeros(
-        EXPERTS,
-        HELD_UP_GATE_ROWS * (HIDDEN // 16),
-        dtype=torch.uint8,
-        device=device,
+    scale_cols = HIDDEN // 16
+    up_gate_scales = _held(
+        w["w13_sf"].view(torch.uint8)[:, up_then_gate],
+        interleaved,
+        (_whole(rows13, SCALE_ATOM_ROWS), _whole(scale_cols, 4)),
+        lambda r, c: _swizzled(r, c, rows13, scale_cols, False),
     )
-    at13 = _swizzled(held[:, None], cols13[None, :], HIDDEN // 16).flatten()
-    scales13 = w["w13_sf"].view(torch.uint8)[:, source]
-    up_gate_scales[:, at13] = scales13.flatten(1)
 
-    rows = _shuffled(torch.arange(HIDDEN, device=device))
-    down = torch.zeros(
-        EXPERTS, HIDDEN, HELD_DOWN_BYTES, dtype=torch.uint8, device=device
+    # The second product's values: columns padded to 16 bytes.
+    stored = torch.arange(HIDDEN, device=device)
+    down_cols = _whole(EXPERT_DIM // 2, 16)
+    down = _held(
+        w["w2"],
+        stored,
+        (HIDDEN, down_cols),
+        lambda r, c: _blocked(r, c, HIDDEN, down_cols, tile, True),
     )
-    down[:, rows, : EXPERT_DIM // 2] = w["w2"]
-    cols2 = torch.arange(EXPERT_DIM // 16, device=device)
-    down_scales = torch.zeros(
-        EXPERTS, HIDDEN * HELD_DOWN_SCALES, dtype=torch.uint8, device=device
+    down_scale_cols = EXPERT_DIM // 16
+    down_scales = _held(
+        w["w2_sf"].view(torch.uint8),
+        stored,
+        (_whole(HIDDEN, SCALE_ATOM_ROWS), _whole(down_scale_cols, 4)),
+        lambda r, c: _swizzled(r, c, HIDDEN, down_scale_cols, True),
     )
-    at2 = _swizzled(rows[:, None], cols2[None, :], HELD_DOWN_SCALES).flatten()
-    down_scales[:, at2] = w["w2_sf"].view(torch.uint8).flatten(1)
-    return up_gate, up_gate_scales, down, down_scales
+    return (
+        up_gate,
+        up_gate_scales.view(torch.float8_e4m3fn),
+        down,
+        down_scales.view(torch.float8_e4m3fn),
+    )
 
 
 def pack_inputs(w: dict) -> list[torch.Tensor]:
-    """A rank's shards in the order and shapes `pack.h` states."""
-    up_gate, up_gate_scales, down, down_scales = held_experts(w)
+    """A rank's dense shards and scales in the order and shapes of `pack.h`."""
     hc = (w["attn_hc"], w["mlp_hc"])
     f32 = torch.float32
     return [
@@ -397,10 +508,6 @@ def pack_inputs(w: dict) -> list[torch.Tensor]:
             (w["gate"], w["shared_gate_up"], w["shared_expert_gate"])
         ).contiguous(),
         w["shared_down"].contiguous(),
-        up_gate,
-        up_gate_scales,
-        down,
-        down_scales,
         # The [up, gate] tensor scales, one value serving both.
         torch.stack((w["w13_gs"], w["w13_gs"])).to(f32).contiguous(),
         w["w2_gs"].to(f32).contiguous(),
@@ -726,6 +833,10 @@ class LayerCall(ctypes.Structure):
                 "output",
                 "logits",
                 "weights",
+                "up_gate",
+                "up_gate_scales",
+                "down",
+                "down_scales",
                 "snap_scratch",
                 "window",
                 "matrices",
@@ -790,10 +901,6 @@ class PackCall(ctypes.Structure):
             "out_proj",
             "router",
             "shared_down",
-            "up_gate",
-            "up_gate_scales",
-            "down",
-            "down_scales",
             "up_gate_scale",
             "down_scale",
             "hidden_scale",
@@ -803,24 +910,51 @@ class PackCall(ctypes.Structure):
     ] + [("packed_bytes", ctypes.c_int64), ("error", ctypes.c_char * 512)]
 
 
-def _build(build: str, directory: Path):
-    """Builds a module as its build module states it; its library."""
+def module_files(source: str) -> dict[str, Path]:
+    """The files of the package's module `source` (`CHAIN` or `PACK`).
+
+    As `gdn.rs` states them: each file by the name the module's build
+    directory holds it under, which its includes and build module name it by.
+    """
+    text = MODULE_SOURCES.read_text()
+    found = re.search(
+        rf"const {source}: Source = Source::Cuda {{(.*?)\n}};", text, re.S
+    )
+    assert found is not None, f"{MODULE_SOURCES} states no module {source}"
+    files = re.findall(r'kernel_file!\("([^"]+)",\s*"([^"]+)"\)', found[1])
+    assert files, f"the module {source} names no files"
+    return {name: KERNELS / path for name, path in files}
+
+
+def _build(source: str, directory: Path):
+    """Builds the package's module `source` as its build module states it.
+
+    The module's files are staged in a directory of their own under the names
+    the package gives them, as the compile base stages a module's sources;
+    the result is the module's library.
+    """
     from torch.utils.cpp_extension import CUDA_HOME
 
     assert CUDA_HOME is not None, "the CUDA toolkit compiles the modules"
+    package = directory / f"{source.lower()}-sources"
+    package.mkdir()
+    for name, path in module_files(source).items():
+        shutil.copyfile(path, package / name)
     sys.path.insert(0, str(COMPILE))
     try:
-        from hlse_compile import cuda  # noqa: F401
+        from hlse_compile import toolchain as toolchains
         from hlse_compile.request import Target
 
         spec = importlib.util.spec_from_file_location(
-            f"fused_layers_{build}", KERNELS / f"{build}.py"
+            f"fused_gdn_{source.lower()}_build", package / "build.py"
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        output = directory / build
+        output = directory / source.lower()
         output.mkdir()
+        host = toolchains.host_compiler()
+        assert "available" in host, host.get("missing")
         toolchain = types.SimpleNamespace(
             require_cuda=lambda: types.SimpleNamespace(
                 nvcc=str(Path(CUDA_HOME) / "bin" / "nvcc"),
@@ -828,13 +962,17 @@ def _build(build: str, directory: Path):
                 lib=str(Path(CUDA_HOME) / "lib64"),
             ),
             require_kernels=lambda: types.SimpleNamespace(include=str(INCLUDE)),
+            require_host_compiler=lambda: toolchains.HostCompiler(
+                **host["available"]
+            ),
         )
         request = types.SimpleNamespace(
-            module=build,
-            package=KERNELS,
+            module=source,
+            package=package,
             output=output,
             target=Target.named("sm_100a"),
-            jobs=8,
+            # Each module is one translation unit: one compiler at a time.
+            jobs=1,
             toolchain=toolchain,
             field=SHAPE.__getitem__,
         )
@@ -1020,6 +1158,8 @@ class Layer:
     chain: object
     weights: list[dict]
     packed: list[torch.Tensor]
+    #: Each rank's routed experts as the model registers them (`held_experts`).
+    experts: list[tuple[torch.Tensor, ...]]
     buffer: Symmetric
     local: list[torch.Tensor]
     scratch: list[torch.Tensor]
@@ -1029,12 +1169,13 @@ class Layer:
 
 def make_layer(directory: Path) -> Layer:
     """Builds the modules, packs every rank's weights, makes the buffer."""
-    pack = _build("pack_build", directory)
-    chain = _build("chain_build", directory)
+    pack = _build("PACK", directory)
+    chain = _build("CHAIN", directory)
     weights = generate_weights()
-    packed = []
+    packed, experts = [], []
     for rank, w in enumerate(weights):
         torch.cuda.set_device(rank)
+        experts.append(held_experts(w))
         inputs = pack_inputs(w)
         out = torch.empty(WEIGHT_BYTES, dtype=torch.uint8, device=rank)
         call = PackCall(
@@ -1051,6 +1192,7 @@ def make_layer(directory: Path) -> Layer:
         chain=chain,
         weights=weights,
         packed=packed,
+        experts=experts,
         buffer=buffer,
         local=[
             torch.zeros(256, dtype=torch.uint8, device=r) for r in range(WORLD)
@@ -1193,6 +1335,7 @@ def stage(layer: Layer, case: Case) -> Staged:
             staged[rank]["output"].data_ptr(),
             staged[rank]["logits"].data_ptr(),
             layer.packed[rank].data_ptr(),
+            *[matrix.data_ptr() for matrix in layer.experts[rank]],
             layer.snap_scratch[rank].data_ptr(),
             window.data.data_ptr(),
             matrices.data.data_ptr(),
@@ -1429,12 +1572,14 @@ def test_mixed_order_of_shapes(layer):
 
 
 class PlanCall(ctypes.Structure):
-    """`hlse_plan` (`hlse_plan.h`): its scratch and the runs it enqueued."""
+    """`hlse_plan` (`hlse_plan.h`): what the plan entry reads and writes."""
 
     _fields_ = [
         ("scratch", ctypes.c_uint64),
         ("scratch_bytes", ctypes.c_int64),
         ("runs", ctypes.c_int32),
+        ("workspace_bytes", ctypes.c_int64),
+        ("state_bytes", ctypes.c_int64),
     ]
 
 
@@ -1568,7 +1713,7 @@ def test_plan_sets_the_attributes_a_captured_launch_needs(layer, tmp_path):
 
     calls = ApiCalls()
     try:
-        plan = PlanCall(0, 0, 0)
+        plan = PlanCall(0, 0, 0, 0, 0)
         planned, status = calls.record(
             lambda: chain.hlse_plan(
                 ctypes.byref(call), ctypes.byref(plan), handle
