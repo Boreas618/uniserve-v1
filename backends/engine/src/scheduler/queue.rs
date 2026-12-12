@@ -1680,6 +1680,23 @@ impl Pair {
                     }],
                 );
             }
+            // A swap-out copies a lent owner's device blocks into host blocks: like a store, it
+            // fills no rank table entry and is queued for the next batch of its group's workers,
+            // with one host part set per block (`parts`).
+            (runtime::Request::SwapOut { .. }, Completion::Copy { group, parts, .. }) => {
+                let tokens = self.copy_tokens(None, parts.len());
+                self.track_copy(id, *group, None, tokens);
+                self.flush(executor);
+                executor.map(
+                    *group,
+                    vec![Mapping {
+                        slot: u32::MAX,
+                        id,
+                        request: Some(request.clone()),
+                        completion: completion.clone(),
+                    }],
+                );
+            }
             // A clone's copy is queued for the next batch of its group's workers, and once its
             // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
             (
@@ -3208,5 +3225,126 @@ mod tests {
         };
         let resized_bytes = framed(runtime::Completion::Resized { bytes: 1 << 30 });
         assert!(pair.response_bytes(Lane::Cold, &target_req) >= resized_bytes);
+    }
+
+    /// A `Request::SwapOut` answered with `Completion::Copy` must forward its mapping to the
+    /// group's executor and stay tracked in `copies` until its `Request::Finish` completes.
+    #[test]
+    fn swap_out_copy_forwards_mapping_to_executor_and_tracks_until_finish() {
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+
+        struct RecordingExecutor {
+            mapped: std::cell::RefCell<Vec<(GroupId, Vec<Mapping>)>>,
+        }
+        impl Executor for RecordingExecutor {
+            fn submit(&self, _: crate::batch::ScheduleOutput) {}
+            fn map(&self, group: GroupId, mappings: Vec<Mapping>) {
+                self.mapped.borrow_mut().push((group, mappings));
+            }
+            fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
+        }
+
+        let executor = RecordingExecutor {
+            mapped: std::cell::RefCell::new(Vec::new()),
+        };
+
+        pair.submit(runtime::Request::SwapOut {
+            owner: OwnerId(9),
+            reservations: vec![(0, 1)],
+        });
+        pair.post().unwrap();
+
+        let mut req_rec = Vec::new();
+        assert!(pool.next_request(&mut req_rec).unwrap());
+        let (swap_id, decoded) = runtime::Request::decode(&req_rec).unwrap();
+        assert!(matches!(
+            decoded,
+            runtime::Request::SwapOut {
+                owner: OwnerId(9),
+                ..
+            }
+        ));
+
+        let device_page = runtime::Page {
+            arena: 0,
+            offset: 0,
+            bytes: 4096,
+        };
+        let host_page = runtime::Page {
+            arena: 1,
+            offset: 0,
+            bytes: 4096,
+        };
+        let mut comp_rec = Vec::new();
+        runtime::Completion::Copy {
+            group,
+            keys: Vec::new(),
+            from: vec![device_page],
+            to: vec![host_page],
+            encodings: None,
+            parts: vec![1],
+        }
+        .encode(swap_id, &mut comp_rec);
+        assert!(pool.complete(&comp_rec).unwrap());
+
+        let received = pair.next_completion(&executor).unwrap();
+        assert!(matches!(
+            received,
+            Some((id, Some(runtime::Request::SwapOut { .. }), Completion::Copy { .. }))
+                if id == swap_id
+        ));
+
+        let mapped = executor.mapped.borrow();
+        assert_eq!(
+            mapped.len(),
+            1,
+            "SwapOut copy must be forwarded to executor"
+        );
+        assert_eq!(mapped[0].0, group);
+        assert_eq!(mapped[0].1.len(), 1);
+        assert_eq!(mapped[0].1[0].slot, u32::MAX);
+        assert_eq!(mapped[0].1[0].id, swap_id);
+        assert!(matches!(
+            mapped[0].1[0].request,
+            Some(runtime::Request::SwapOut {
+                owner: OwnerId(9),
+                ..
+            })
+        ));
+        assert!(
+            pair.copies.contains_key(&swap_id.0),
+            "SwapOut copy must be tracked until Finish completes"
+        );
+        drop(mapped);
+
+        // Once Finish completes, the tracked copy entry clears.
+        pair.submit(runtime::Request::Finish {
+            copy: swap_id,
+            ok: true,
+            after: vec![(group, 1)],
+        });
+        pair.stamped(vec![runtime::Request::Finish {
+            copy: swap_id,
+            ok: true,
+            after: vec![(group, 1)],
+        }]);
+        pair.post().unwrap();
+        req_rec.clear();
+        assert!(pool.next_request(&mut req_rec).unwrap());
+        let (finish_id, finish_req) = runtime::Request::decode(&req_rec).unwrap();
+        assert!(matches!(
+            finish_req,
+            runtime::Request::Finish { copy, .. } if copy == swap_id
+        ));
+        comp_rec.clear();
+        runtime::Completion::Done.encode(finish_id, &mut comp_rec);
+        assert!(pool.complete(&comp_rec).unwrap());
+        let finished = pair.next_completion(&executor).unwrap();
+        assert!(matches!(
+            finished,
+            Some((_, Some(runtime::Request::Finish { .. }), Completion::Done))
+        ));
+        assert!(!pair.copies.contains_key(&swap_id.0));
     }
 }
