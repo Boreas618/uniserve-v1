@@ -2156,9 +2156,8 @@ impl BufferPool {
     /// no region is left as it is. Asked again of a closed region, it lets go of what became
     /// free since. Returns whether the region is retired ([`Self::retired`]).
     ///
-    /// The Storage Server asks it of the host regions no session names, oldest first, when the
-    /// host tiers outgrow their share of the host's memory, and releases a retired region's
-    /// memory. A session that names a region before it is retired reopens it ([`Self::admit`]).
+    /// The Storage Server asks it of the host regions no session names, oldest first, when new
+    /// host storage does not fit what the host admits, and releases a retired region's memory. A session that names a region before it is retired reopens it ([`Self::admit`]).
     pub fn retire_region(&mut self, region: u8) -> (res: bool)
         requires
             old(self).inv(),

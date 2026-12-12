@@ -1168,8 +1168,7 @@ mod tests {
             self.submitted.lock().unwrap().push(batch);
         }
 
-        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
-        }
+        fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
         fn stamp(&self, _: GroupId, requests: Vec<PoolRequest>) {
             self.stamped.lock().unwrap().extend(requests);

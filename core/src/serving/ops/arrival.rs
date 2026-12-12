@@ -371,8 +371,9 @@ impl Serving {
     /// it is admitted ([`Admit`]), and the model is asked for its first step, or, for a request
     /// that imports its prompt's positions through `import`, the import starts.
     ///
-    /// It is a function of its own, as [`Self::arrive_waiting`] is, so that the solver reasons
-    /// about the states of `Requests`' transitions apart from those of `Contexts`' in `arrive`.
+    /// It is a function of its own, as [`Self::arrive_waiting`] is, and [`Self::admit_record`]
+    /// takes `Requests`' transitions, so that each proof reasons only about the states of its own
+    /// transitions: `Contexts`' in `arrive`, `Requests`' in `admit_record`, the slot's entry here.
     pub(super) fn arrive_running(
         &mut self,
         target: (RequestId, usize, GroupId),
@@ -413,49 +414,11 @@ impl Serving {
         hide(Contexts::config_wf);
         hide(Contexts::req_inv);
         let (request, slot, home) = target;
-        let (seed, stop) = sampling;
 
         // `Requests` admits and mounts the record, which reaches the cached prefix with no step.
         let prefix = self.contexts.reqs[slot].n;
         let prompt_len = prompt.len();
-        let ghost before = *self;
-        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
-        self.drain_requests(End::Refused);
-        let ghost admitted_r = self.requests;
-        self.requests.take(ReqInput::Mount { request });
-        self.drain_requests(End::Refused);
-        let ghost mounted_r = self.requests;
-        if prefix > 0 {
-            self.requests.take(ReqInput::Mapped { request, prefix });
-            self.drain_requests(End::Refused);
-        }
-        proof {
-            assert(!before.requests.records_spec().dom().contains(request));
-            let r = self.requests.records_spec()[request];
-            assert(r.state == RecordState::Running);
-            assert(r.mounted);
-            assert(r.rec_pos == prefix);
-            assert(r.steps@.len() == 0);
-            assert(r.generated@.len() == 0);
-            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request)) by {
-                assert forall|x: RequestId| x != request && before.requests.records_spec().dom().contains(x)
-                    implies crate::requests::rec_tla_eq(self.requests.records_spec()[x], before.requests.records_spec()[x]) by {
-                    lemma_tla_eq_trans(
-                        mounted_r.records_spec()[x],
-                        admitted_r.records_spec()[x],
-                        before.requests.records_spec()[x],
-                    );
-                    if prefix == 0 {
-                        lemma_tla_eq_refl(mounted_r.records_spec()[x]);
-                    }
-                    lemma_tla_eq_trans(
-                        self.requests.records_spec()[x],
-                        mounted_r.records_spec()[x],
-                        before.requests.records_spec()[x],
-                    );
-                };
-            };
-        }
+        self.admit_record(request, prompt, sampling, prefix);
 
         // The slot's entry, and the request's number.
         self.extend_entries(slot);
@@ -499,6 +462,78 @@ impl Serving {
         match import {
             Some(through) => self.start_import(slot, through),
             None => self.ask_next(slot),
+        }
+    }
+
+    /// `Requests` admits the record of `request` with the prompt `prompt` and the seed and stop
+    /// of `sampling`, and mounts it at `prefix`, the cached prefix `Contexts` mapped: the record
+    /// runs, mounted, reaching `prefix` with no step and no generated token, and every other
+    /// record keeps what the agreements read of it. Nothing but `Requests` and the output queue
+    /// changes.
+    ///
+    /// The caller passes no request `Requests` holds, a prefix shorter than the prompt, and a
+    /// stop that allows a token, so each of the three transitions takes effect.
+    fn admit_record(&mut self, request: RequestId, prompt: Vec<Token>, sampling: (u64, Stop), prefix: usize)
+        requires
+            old(self).wf(),
+            !old(self).requests.records_spec().dom().contains(request),
+            prefix < prompt@.len(),
+            sampling.1.max_tokens >= 1,
+        ensures
+            final(self).wf(),
+            final(self).contexts == old(self).contexts,
+            final(self).scheduler == old(self).scheduler,
+            final(self).entries@ == old(self).entries@,
+            final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
+            final(self).requests.ranks_spec() == old(self).requests.ranks_spec(),
+            final(self).requests.records_spec().dom() =~= old(self).requests.records_spec().dom().insert(request),
+            crate::requests::other_records_unchanged(old(self).requests, final(self).requests, request),
+            ({
+                let r = final(self).requests.records_spec()[request];
+                &&& r.state == RecordState::Running
+                &&& r.mounted
+                &&& r.rec_pos == prefix
+                &&& r.prompt@ == prompt@
+                &&& r.steps@.len() == 0
+                &&& r.generated@.len() == 0
+            }),
+    {
+        let (seed, stop) = sampling;
+        let ghost before = *self;
+        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
+        self.drain_requests(End::Refused);
+        let ghost admitted_r = self.requests;
+        self.requests.take(ReqInput::Mount { request });
+        self.drain_requests(End::Refused);
+        let ghost mounted_r = self.requests;
+        if prefix > 0 {
+            self.requests.take(ReqInput::Mapped { request, prefix });
+            self.drain_requests(End::Refused);
+        }
+        proof {
+            // Each transition keeps what the agreements read of every other record, so their
+            // composition does: `rec_tla_eq` chains from the record before the admission to
+            // the record after the last transition.
+            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request)) by {
+                assert forall|x: RequestId| x != request && before.requests.records_spec().dom().contains(x)
+                    implies crate::requests::rec_tla_eq(self.requests.records_spec()[x], before.requests.records_spec()[x]) by {
+                    lemma_tla_eq_trans(
+                        mounted_r.records_spec()[x],
+                        admitted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                    if prefix == 0 {
+                        lemma_tla_eq_refl(mounted_r.records_spec()[x]);
+                    }
+                    lemma_tla_eq_trans(
+                        self.requests.records_spec()[x],
+                        mounted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                };
+            };
         }
     }
 

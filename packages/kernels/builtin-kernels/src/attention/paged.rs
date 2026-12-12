@@ -227,7 +227,7 @@ fn attend(
     let key_scaled = scale_of(operator, "keys", keys)?.is_some();
     let value_scale = scale_of(operator, "values", values)?;
 
-    let (capability, _) = compute::properties()?.capability;
+    let capability = crate::triton::capability_major();
     let types = (query.dtype(), keys.blocks.dtype(), out.dtype());
     if trtllm_serves(tactic, capability, types, &extents) {
         return match extents.span {
@@ -740,7 +740,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             window: a.window,
         };
         let (tokens, q_heads, head_dim) = heads_of(NAME, "queries", a.query)?;
-        let (capability, _) = compute::properties()?.capability;
+        let capability = crate::triton::capability_major();
         let needs_unstage = a.unstage
             && coords.span > 1
             && self.tactic == AttentionTactic::Trtllm

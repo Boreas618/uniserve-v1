@@ -330,7 +330,7 @@ impl ModelRunner {
             config.speculative.draft_sample_method,
             config.speculative.synthetic_acceptance_length,
         ) = target.rejection_sampling;
-        config.package.clone_from(&target.package);
+        config.package = target.package.as_deref().cloned();
         config.builtins.clone_from(&target.builtins);
         Ok(model_runner)
     }

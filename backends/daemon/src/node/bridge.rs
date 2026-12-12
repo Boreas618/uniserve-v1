@@ -325,7 +325,8 @@ impl Bridge {
         // start the previous epoch again; an epoch update moves the hold from one epoch's engine
         // to the next directly, so its switch leaves no such interval): the node answers by itself.
         let Some(client) = self.serving_client(None) else {
-            return service_unavailable(&self.connections, conn_id, &bytes);
+            let closed = self.leader.closed_reason();
+            return service_unavailable(&self.connections, conn_id, &bytes, closed.as_deref());
         };
         let conns = self.connections.upgrade();
         let admin =
@@ -870,7 +871,8 @@ impl Bridge {
 const REPLY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
-/// while no engine of its deployment serves them.
+/// while no engine of its deployment serves them. `closed` is why no engine will serve until
+/// the next package ([`Leader::closed_reason`]), which an admin answer states.
 ///
 /// Framing, status codes, retry delay, and per-route messages come strictly from the protocol
 /// packages' compiled [`hlse::handler::HostResponses`] stored on `connections`, so the daemon
@@ -879,13 +881,14 @@ pub(super) fn service_unavailable(
     connections: &std::sync::Weak<ConnectionManager>,
     conn_id: hlse_core::connections::ConnId,
     bytes: &[u8],
+    closed: Option<&str>,
 ) -> ByteDecision {
     let Some(conns) = connections.upgrade() else {
         return ByteDecision::NeedMore;
     };
     let admin = conns.listener_of(conn_id) == Some(crate::connections::ADMIN_LISTENER);
     let responses = conns.host_responses();
-    match responses.format_unavailable(bytes, admin) {
+    match responses.format_unavailable(bytes, admin, closed) {
         Some((consumed, response)) => ByteDecision::Commit {
             consumed,
             response,

@@ -1462,7 +1462,7 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
                 Err(::storage::Error::Server {
                     kind: ErrorKind::Resource,
                     message,
-                }) => assert!(message.contains("hold by 64 bytes"), "{message}"),
+                }) => assert!(message.contains(", 64 bytes short"), "{message}"),
                 other => panic!("expected a refusal of the part, got {other:?}"),
             }
         } else {

@@ -54,6 +54,9 @@ NoHeldStorage ==
         /\ Alive(l)
         /\ (FALSE \in retained \/ Ends("committed"))
         /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
+\* With no update in flight, the claims of the serving layout the leader stated retire an epoch an
+\* update left held for an engine whose stop proved nothing, once that engine ended.
+NoIdleRetirement == ~(~d.active /\ d.retirement.on)
 \* An epoch update's trial runs with the previous epoch serving a part of the new requests.
 NoPartTrial == ~(d.active /\ d.u.form = "epoch" /\ d.u.phase = "trial" /\ d.u.share # Whole)
 \* A request runs on a replica's previous epoch while the replica routes to its target: a part

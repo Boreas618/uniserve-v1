@@ -220,7 +220,7 @@ LEMMA EndsOfEnv ==
   <1>3. CASE m.k = "stop"
     <2>0. Fenced(env, m.launch) \in {env, EndRequests([env EXCEPT !.eng[m.launch].life = "fenced"], m.launch)}
       BY DEF Fenced
-    <2>1. e \in {End(Outcome("done"), Stopped(env, m.launch))}
+    <2>1. e \in {End(Outcome("done"), Stopped(env, m.launch)), End(Outcome("done"), env)}
                 \cup IfEnd(TRUE, "unknown", env)
                 \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
                 \cup {End(Outcome("done"), Fenced(env, m.launch))}
@@ -494,6 +494,16 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       BY Assumptions DEF ConstantsOK, InputOK, InputKinds
     <2> QED
       BY <1>6, <1>0, <2>1, DaemonActsOK DEF RetainWeights, DaemonActs, OutsideDaemon
+  <1>7. CASE RetireKept
+    <2> DEFINE hs == {ServingNodes[i].host : i \in DOMAIN ServingNodes}
+                     \cup {Info[l].host : l \in {x \in Launches : Info[x].epoch \in d.retire}}
+               input == [k |-> "retire", nodes |-> ServingNodes, hosts |-> Sorted(hs)]
+    <2>1. DaemonActs(input, exits) /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
+      BY <1>7 DEF RetireKept
+    <2>2. InputOK(input)
+      BY DEF InputOK, InputKinds
+    <2> QED
+      BY <2>1, <2>2, <1>0, DaemonActsOK DEF DaemonActs, OutsideDaemon
   <1>8. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE TypeInv'
       BY <1>8
@@ -637,7 +647,7 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
     <2> QED
       BY <1>12, <1>0, <2>1 DEF Follow, RoleSwitch
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM TypeInvHolds == Spec => []TypeInv
   BY TypeInvInit, TypeInvNext, PTL DEF Spec
@@ -656,8 +666,8 @@ LEMMA StepKeptEpoch ==
     BY <1>1, <1>a DEF vars, blockVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
              \/ (\E s \in Steers : Steer(s))
-             \/ Wake \/ TakeEnd \/ RetainWeights
-    BY <1>2, <1>a DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, OutsideDaemon
+             \/ Wake \/ TakeEnd \/ RetainWeights \/ RetireKept
+    BY <1>2, <1>a DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, RetireKept, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE KeepsEpochs(req, req')
       BY <1>3

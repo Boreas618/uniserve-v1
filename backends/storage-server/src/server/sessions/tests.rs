@@ -1,8 +1,8 @@
-//! The host tiers' share of the host's memory: which host regions keep their parts when no
-//! session names them, and which retire, as the sessions and their buffer pool decide it. The
-//! host's memory is the room each case states ([`Sessions::fit_host_tiers`]); the parts are
-//! numbers, of storages the main loop would hold. Which pool table entries nothing live holds,
-//! as the sessions decide it from what the ledger records.
+//! Which host regions keep their parts when no session names them, and which retire when new
+//! host storage is short of what the host admits, by the shortfall each case states
+//! ([`Sessions::make_host_room`]); the parts are numbers, of storages the main loop would hold.
+//! Which pool table entries nothing live holds, as the sessions decide it from what the ledger
+//! records.
 
 use storage::ServerSettings;
 use storage::protocol::Segment;
@@ -137,25 +137,27 @@ fn open(sessions: &mut Sessions, epoch: u64, host: &str) -> Engine {
     (DEPLOYMENT.to_owned(), epoch, epoch)
 }
 
-/// The storages `fit_host_tiers` released, in order.
-fn storages(released: Vec<(StorageId, u64)>) -> Vec<StorageId> {
-    released.into_iter().map(|(storage, _)| storage).collect()
+/// The storages `make_host_room` released, in order, with the bytes it reported returned.
+fn storages(made: (Vec<(StorageId, u64)>, u64)) -> (Vec<StorageId>, u64) {
+    let (released, returned) = made;
+    (
+        released.into_iter().map(|(storage, _)| storage).collect(),
+        returned,
+    )
 }
 
-/// Within the host tiers' share, a host region no session names keeps its parts, and a session
-/// of its layout that opens later, as after a stop and a start of the same packages, takes them.
+/// A host region no session names keeps its parts while no new host storage is short of what
+/// the host admits, and a session of its layout that opens later, as after a stop and a start of
+/// the same packages, takes them. A region a session names never retires, whatever the shortfall.
 #[test]
-fn an_unnamed_host_region_keeps_its_parts_while_the_tiers_fit_their_share() {
+fn an_unnamed_host_region_keeps_its_parts_until_new_storage_needs_its_memory() {
     let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
     let first = open(&mut sessions, 1, "host a");
     open(&mut sessions, 2, "host b");
     sessions.close_engine(&first);
 
-    // Both regions fit half the room.
-    assert_eq!(
-        storages(sessions.fit_host_tiers(0, 4 * REGION)),
-        Vec::<u64>::new()
-    );
+    // No shortfall retires nothing.
+    assert_eq!(storages(sessions.make_host_room(0)), (Vec::new(), 0));
     assert_eq!(
         sessions.persistent.unnamed_host_regions,
         vec![(DEPLOYMENT.to_owned(), "host a".to_owned())]
@@ -170,41 +172,52 @@ fn an_unnamed_host_region_keeps_its_parts_while_the_tiers_fit_their_share() {
             .unwrap(),
         Ok((UNITS, 10))
     );
-    // A region every session names stays whatever the room.
-    assert_eq!(storages(sessions.fit_host_tiers(0, 0)), Vec::<u64>::new());
+    // Every region is named: none retires, and none returns a byte.
+    assert_eq!(storages(sessions.make_host_room(u64::MAX)), (Vec::new(), 0));
 }
 
-/// Beyond their share, the host tiers retire the host region unnamed longest first, and no more
-/// of them than the share needs; a region a session names stays. A retired region's parts are
-/// released, and a session that names it again creates them anew.
+/// A shortfall retires the host regions unnamed longest first, exactly as many as the bytes
+/// they return need to cover it; a region a session names stays. A shortfall that every unnamed
+/// region together cannot cover retires none of them. A retired region's parts are released,
+/// and a session that names it again creates them anew.
 #[test]
-fn the_tiers_beyond_their_share_retire_the_oldest_unnamed_region_and_keep_a_named_one() {
+fn a_shortfall_retires_the_oldest_unnamed_regions_that_cover_it_and_keeps_a_named_one() {
     let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
     let first = open(&mut sessions, 1, "host a");
     let second = open(&mut sessions, 2, "host b");
     // A third layout's session, which names a region of its own, and stays open.
     open(&mut sessions, 3, "host c");
+    let fourth = open(&mut sessions, 4, "host d");
     sessions.close_engine(&first);
     sessions.close_engine(&second);
+    sessions.close_engine(&fourth);
 
-    // The three regions outgrow a share one region short of them: the first layout's retires.
-    let room = 2 * (3 * REGION - 1);
-    assert_eq!(storages(sessions.fit_host_tiers(0, room)), vec![10, 11]);
+    // Three regions and a byte short: the three unnamed regions cannot cover it, as the third
+    // layout's region is named, so none retires and each keeps its parts.
+    assert_eq!(
+        storages(sessions.make_host_room(3 * REGION + 1)),
+        (Vec::new(), 3 * REGION)
+    );
+    assert_eq!(sessions.persistent.unnamed_host_regions.len(), 3);
+
+    // A byte short: the first layout's region, unnamed longest, covers it alone.
+    assert_eq!(storages(sessions.make_host_room(1)), (vec![10, 11], REGION));
     assert_eq!(
         sessions.persistent.unnamed_host_regions,
-        vec![(DEPLOYMENT.to_owned(), "host b".to_owned())]
+        vec![
+            (DEPLOYMENT.to_owned(), "host b".to_owned()),
+            (DEPLOYMENT.to_owned(), "host d".to_owned()),
+        ]
     );
 
-    // A part the third layout adds beyond a share of two regions retires the second layout's.
+    // A region and a byte short: the second and fourth layouts' regions retire together.
+    // Nothing is left to retire.
     assert_eq!(
-        storages(sessions.fit_host_tiers(REGION, 2 * 2 * REGION)),
-        vec![20, 21]
+        storages(sessions.make_host_room(REGION + 1)),
+        (vec![20, 21, 40, 41], 2 * REGION)
     );
-    // Nothing is left to retire: the third layout's region is named.
-    assert_eq!(
-        storages(sessions.fit_host_tiers(REGION, 0)),
-        Vec::<u64>::new()
-    );
+    assert!(sessions.persistent.unnamed_host_regions.is_empty());
+    assert_eq!(storages(sessions.make_host_room(1)), (Vec::new(), 0));
     assert!(
         sessions
             .check_host_part(DEPLOYMENT, ("host c", 0), PART)
@@ -212,13 +225,13 @@ fn the_tiers_beyond_their_share_retire_the_oldest_unnamed_region_and_keep_a_name
             .is_ok()
     );
 
-    // The first layout's region, named again, has parts to create.
-    open(&mut sessions, 4, "host a");
+    // The first layout's region, named again, has its parts created anew.
+    open(&mut sessions, 5, "host a");
     assert_eq!(
         sessions
             .check_host_part(DEPLOYMENT, ("host a", 0), PART)
             .unwrap(),
-        Ok((UNITS, 40))
+        Ok((UNITS, 50))
     );
 }
 

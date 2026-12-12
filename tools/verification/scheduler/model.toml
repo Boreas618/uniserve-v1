@@ -22,7 +22,7 @@ modules = [
 ]
 
 [suite]
-default_parts = ["design", "hazards", "witnesses", "finality", "executor", "core", "driver", "verus", "trace", "bidirectional"]
+default_parts = ["design", "hazards", "witnesses", "finality", "executor", "core", "driver", "verus", "trace", "bidirectional", "obligations"]
 
 [suite.parts.design]
 parallel = false
@@ -148,3 +148,10 @@ checks = [{ kind = "cmd", label = "rust->tlc scheduler+executor", argv = ["{PYTH
 
 [suite.parts.bidirectional]
 checks = [{ kind = "cmd", label = "tlc->rust scheduler+executor", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]
+
+# The worker group's half of the control-plane obligations (A1 to A4 of `tools/verification/README.md`):
+# the engine's workers replayed against recorded completions, batches and stamped requests in every
+# interleaving the recordings allow (`backends/engine/tests/it/obligations.rs`), built with
+# optimization and the engine's `verification` feature, which alone compiles those cases.
+[suite.parts.obligations]
+checks = [{ kind = "cmd", label = "engine worker obligations", argv = ["cargo", "test", "--release", "--manifest-path", "{ROOT}/Cargo.toml", "-p", "engine", "--features", "verification", "--test", "it", "--", "obligations::"] }]

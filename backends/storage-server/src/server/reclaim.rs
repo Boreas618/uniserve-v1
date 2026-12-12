@@ -3392,9 +3392,10 @@ impl Server {
     /// the caller holds the deployment's claim and every epoch listed is held and not published.
     ///
     /// Every handover that books to a given-up epoch ends here, its unused bytes returning to the
-    /// deployment's quota; on each GPU where the epoch held such a booking or storage of its own,
-    /// a handover opens from it to each published epoch of the deployment, so what it releases
-    /// from now on is booked to them. The waiting admissions of those GPUs are judged again.
+    /// deployment's quota; on each GPU where the epoch held such a booking, storage of its own, a
+    /// reservation of one of its processes or one a lost process of it left, a handover opens
+    /// from it to each published epoch of the deployment, so what it releases from now on is
+    /// booked to them. The waiting admissions of those GPUs are judged again.
     pub(super) fn give_up(
         &mut self,
         id: ClientId,
@@ -3456,6 +3457,32 @@ impl Server {
                 .any(|&epoch| self.store.tally().exclusive_bytes(dep_id, gpu, epoch) > 0)
             {
                 gpus.insert(gpu);
+            }
+        }
+        // A process of a given-up epoch reserves on its GPU what the server holds no storage
+        // for (its graph pool, process storage and staging), and a lost one leaves that
+        // reservation for its relaunch: the epoch is on that GPU as much as where it holds
+        // storage, so its releases there are booked the other way too.
+        let ledger = self.store.ledger();
+        for (_, process) in ledger.list_procs() {
+            if process.identity.deployment == dep_id && epochs.contains(&process.epoch) {
+                gpus.extend(
+                    process
+                        .reservations
+                        .iter()
+                        .filter(|(_, bytes)| *bytes > 0)
+                        .map(|((gpu, _), _)| *gpu),
+                );
+            }
+        }
+        for ((of, _, epoch), items) in ledger.list_lost() {
+            if *of == dep_id && epochs.contains(epoch) {
+                gpus.extend(
+                    items
+                        .iter()
+                        .filter(|(_, bytes)| *bytes > 0)
+                        .map(|((gpu, _), _)| *gpu),
+                );
             }
         }
         for &gpu in &gpus {

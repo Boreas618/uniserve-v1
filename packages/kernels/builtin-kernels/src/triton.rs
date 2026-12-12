@@ -366,6 +366,19 @@ pub(crate) fn capability_at_least(major: u32, minor: u32) -> bool {
     compute::properties().is_ok_and(|properties| properties.capability >= (major, minor))
 }
 
+/// The compute capability major of the current device, or `None` when the host serves no GPU and
+/// therefore reports no device properties (for example, a model's shape probe onto the meta
+/// device in a process without a GPU).
+///
+/// Every tactic these kernels select by the major (trtllm-gen's kernels, the SM90+ fused writes)
+/// is an optional fast path, so a caller treats `None` as a device below every such gate and
+/// takes the portable kernels, as [`capability_at_least`] answers `false`.
+pub(crate) fn capability_major() -> Option<u32> {
+    compute::properties()
+        .ok()
+        .map(|properties| properties.capability.0)
+}
+
 /// Streaming multiprocessor count of the current device, clamped to at least 1.
 pub(crate) fn multiprocessors() -> Result<usize> {
     Ok(usize::try_from(compute::properties()?.multiprocessors)

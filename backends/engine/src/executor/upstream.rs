@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use service::{Connection, lock};
-use storage::runtime::{Completion, GroupId, Request};
+use storage::runtime::{GroupId, Request};
 
 use super::messages::{
-    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse,
+    self, DataOperation, EncodedMapping, FromPeer, MainProcessRequest, MainProcessResponse,
     MainProcessResponseError, OperatedReply, PeerReclaim, ToPeer,
 };
 use super::peers::Liveness;
@@ -746,16 +746,11 @@ fn upstream_link(
                     slot_asks.answered(token, outcome);
                     continue;
                 }
-                MainProcessRequest::Map {
-                    group,
-                    slot,
-                    request,
-                    completion,
-                } => {
+                MainProcessRequest::Map { group, mappings } => {
                     // Workers apply maps immediately while an overlapping batch computes on the
                     // device (`Runner::start`); returning them on `tables` avoids trapping map
                     // acknowledgements behind an active GPU batch in `waiting`.
-                    match mapped(route, group, slot, request.as_deref(), &completion) {
+                    match mapped(route, group, &mappings) {
                         Ok(submission) => {
                             if tables.send((id, Some(group), submission)).is_err() {
                                 failed = Some("the peer's table responder ended".into());
@@ -1104,32 +1099,16 @@ fn upstream_link(
     None
 }
 
-/// Maps the completion of a `Map` frame, with the request it responds, into this process's
-/// ranks of `group` under `slot`.
-fn mapped(
-    route: &Route,
-    group: GroupId,
-    slot: u32,
-    request: Option<&[u8]>,
-    completion: &[u8],
-) -> Result<Submission> {
-    let read = |error| Error::transport_source("reading the records of a map", error);
-    let (responded, completion) = Completion::decode(completion).map_err(read)?;
-    let request = match request {
-        Some(request) => {
-            let (id, request) = Request::decode(request).map_err(read)?;
-            if responded != id {
-                return Err(Error::transport(format!(
-                    "a map carries request {} with the completion of request {}",
-                    id.0, responded.0
-                )));
-            }
-            Some(request)
-        }
-        None => None,
-    };
+/// Maps the completions of a [`MainProcessRequest::Map`], in order, into the device block tables
+/// of the process's ranks of `group` as one call, which numbers them as the group's consecutive
+/// table jobs.
+fn mapped(route: &Route, group: GroupId, mappings: &[EncodedMapping]) -> Result<Submission> {
+    let mappings = mappings
+        .iter()
+        .map(EncodedMapping::decode)
+        .collect::<Result<Vec<_>>>()?;
 
-    route.map(group, slot, responded, request, completion)
+    route.map(group, mappings)
 }
 
 #[cfg(test)]
