@@ -6,13 +6,13 @@
 //! `StreamScope`, `PrivateScope`, and `CancelSignal` contexts with least-priority full-SM
 //! `PrimaryContext` streams.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use proto::config::EngineArgs;
 
 use crate::process::control::host::{CancelSignal, EpochContext};
-use crate::storage::client::StorageLaunch;
+use crate::storage::client::{RoomMaker, StorageLaunch};
 
 use super::worker::{self, MemberHandle};
 use super::{MemberStart, Role, SanitizerSpec};
@@ -29,6 +29,9 @@ pub(crate) struct SanitizerMember {
     /// member thread immediately.
     epoch_cancel: Option<Arc<CancelSignal>>,
     running: Mutex<Option<MemberHandle>>,
+    /// How the member's storage gets room from the epoch's KV cache: the peer's asks of the
+    /// scheduler node over its link (`executor::upstream::RoomAsks`), set once the link serves.
+    room: OnceLock<RoomMaker>,
 }
 
 impl SanitizerMember {
@@ -41,7 +44,16 @@ impl SanitizerMember {
             first_rank,
             epoch_cancel: EpochContext::current().cancel,
             running: Mutex::new(None),
+            room: OnceLock::new(),
         }
+    }
+
+    /// Has every member this peer starts take the room its storage lacks through `room`: the
+    /// peer's asks of the scheduler node, the only engine that releases the epoch's KV
+    /// segments. Set once, when the peer's link to the scheduler node serves; a later call
+    /// keeps the first.
+    pub(crate) fn take_room_through(&self, room: RoomMaker) {
+        let _ = self.room.set(room);
     }
 
     /// Synchronizes the peer's tuned [`proto::config::EngineConfig`] from `EpochLoop::retune`.
@@ -77,8 +89,11 @@ impl SanitizerMember {
             },
             batches: start.batches.clone(),
             replay_tokens: start.replay_tokens,
-            // A peer member's room is made by the scheduler node's epoch.
-            room: None,
+            // A serving epoch's peer member asks the scheduler node for room from the epoch's KV
+            // cache; a starting target epoch's succession member (`!start.own_room`) takes none
+            // because the scheduler node has not attached its room handler yet and the Storage
+            // Server reclaims from the predecessor epoch instead.
+            room: start.own_room.then(|| self.room.get().cloned()).flatten(),
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
     }

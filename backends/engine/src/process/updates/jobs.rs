@@ -149,7 +149,10 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
         let devices_bound = (devices, crate::storage::capacity::Bound::Quota);
-        if !room_control.post(move |proc| proc.own_room(devices_bound, reply)) {
+        let answer = move |made| {
+            let _ = reply.send(made);
+        };
+        if !room_control.post(move |proc| proc.own_room(devices_bound, answer)) {
             bail!("the control thread ended before making room for the generation");
         }
         replied.recv().map_err(|_| {

@@ -24,7 +24,10 @@ pub(in crate::process) fn sanitizer_room(
     Arc::new(move |devices| {
         let (reply, replied) = crossbeam_channel::bounded(1);
         let devices_bound = (devices, crate::storage::capacity::Bound::Device);
-        if !control.post(move |proc| proc.own_room(devices_bound, reply)) {
+        let answer = move |made| {
+            let _ = reply.send(made);
+        };
+        if !control.post(move |proc| proc.own_room(devices_bound, answer)) {
             return Err("the control thread ended before making room for the sanitizer".into());
         }
         replied

@@ -3300,6 +3300,9 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     );
     assert_eq!(spec.launch.engine_config.sanitizer.tolerance, 2.5);
 
+    let room_maker: crate::storage::client::RoomMaker = Arc::new(|_| Ok(()));
+    member.take_room_through(room_maker);
+
     let start = MemberStart {
         instance: 1,
         link: "127.0.0.1:10001".to_owned(),
@@ -3308,8 +3311,13 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
         golden: Box::new(spec.golden.clone()),
         batches: Vec::new(),
         replay_tokens: spec.replay_tokens,
+        own_room: true,
     };
     let member_spec = member.build_spec(&start);
+    assert!(
+        member_spec.room.is_some(),
+        "a serving epoch's peer member must carry the peer's own-room maker"
+    );
     assert_eq!(
         member_spec
             .launch
@@ -3321,6 +3329,15 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     assert_eq!(
         member.launch_config().scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
+    );
+
+    let succession_start = MemberStart {
+        own_room: false,
+        ..start
+    };
+    assert!(
+        member.build_spec(&succession_start).room.is_none(),
+        "a starting epoch's succession member must not ask the scheduler node for own-epoch room"
     );
 }
 
