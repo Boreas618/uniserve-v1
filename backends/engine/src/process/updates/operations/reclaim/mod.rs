@@ -194,6 +194,10 @@ pub(super) struct ReleaseContext<'a> {
     pub(super) schedulers: &'a [Sender<Message>],
     pub(super) head: &'a StorageClient,
     pub(super) binding: &'a WeightBinding,
+    /// How the epoch's ranks lay their caches out, which every rank of the deployment states
+    /// alike: what a unit of a switch-time host region holds (`host::build_switch_host_plans`).
+    /// `None` when no rank of this process holds a cache.
+    pub(super) cache: Option<std::sync::Arc<crate::storage::pool::CacheLayout>>,
     pub(super) switch_host: &'a Mutex<ReclaimState>,
     pub(super) config: &'a EngineConfig,
     pub(super) gpu: [u8; 16],
@@ -933,6 +937,7 @@ fn reclaim_claimed_regions(
         schedulers,
         head,
         binding,
+        cache: binding.cache_layout(),
         switch_host,
         config,
         gpu,
