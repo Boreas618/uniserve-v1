@@ -564,11 +564,12 @@ impl Sessions {
 
     /// The helper of the import `number` borrowed its lend at the Storage Server at
     /// `endpoint` (`lent`), or could not: the import's spans run, planned by this host's
-    /// `calibration`, or the task ends as failed.
+    /// `calibration`, or the task ends as failed. `here` is the endpoint that server names this
+    /// host by.
     pub(super) fn borrowed(
         &mut self,
         number: u64,
-        endpoint: &str,
+        (endpoint, here): (&str, Option<&str>),
         work: &ImportWork,
         lent: std::result::Result<Lent, String>,
         calibration: &CopyCosts,
@@ -600,26 +601,7 @@ impl Sessions {
                     destination: destination.clone(),
                 });
             }
-            // A rank the lender's server states without a host is that server's.
-            let mut source: Sources = BTreeMap::new();
-            for LentRank {
-                region,
-                part,
-                endpoint: at,
-                runs,
-                layout,
-            } in &lent.ranks
-            {
-                let host = at.clone().or_else(|| Some(endpoint.to_owned()));
-                source.entry(region.clone()).or_default().insert(
-                    *part,
-                    Rank {
-                        endpoint: host,
-                        runs: runs.clone(),
-                        layout: layout.clone(),
-                    },
-                );
-            }
+            let source = sources_of(lent.ranks.iter().cloned(), endpoint, here);
             let regions = self.prepare_plan_regions(&session, work, &source, pages)?;
             Ok(Some(regions))
         });
@@ -981,7 +963,7 @@ impl Sessions {
         &mut self,
         deployment: String,
         task: PoolTask,
-        endpoint: String,
+        (endpoint, here): (String, Option<String>),
         lent: std::result::Result<Lent, String>,
     ) {
         let key = (deployment.clone(), task);
@@ -1002,26 +984,7 @@ impl Sessions {
                 return;
             }
         };
-        let mut source: Sources = BTreeMap::new();
-        for LentRank {
-            region,
-            part,
-            endpoint: at,
-            runs,
-            layout,
-        } in lent.ranks
-        {
-            let host = at.or_else(|| Some(endpoint.clone()));
-            source.entry(region).or_default().insert(
-                part,
-                Rank {
-                    endpoint: host,
-                    runs,
-                    layout,
-                },
-            );
-        }
-        state.source = source;
+        state.source = sources_of(lent.ranks, &endpoint, here.as_deref());
         let mut positions = Vec::with_capacity(lent.pages.len());
         for (class, position, pages) in lent.pages {
             state.pages.insert((class, position), pages);
@@ -1156,6 +1119,46 @@ impl Sessions {
             Vec::new(),
         ))
     }
+}
+
+/// Where each rank of a lent owner's group holds its part of each region, as this host reaches
+/// it, from what the lender's Storage Server at `lender` states (`ranks`).
+///
+/// That server states a rank of its own host without an endpoint, and a rank of any other host
+/// at the endpoint it reaches that host's Storage Server by. A group that spans hosts has ranks
+/// on the importing host too, when the import's destination is a replica there: the lender
+/// states them at `here`, the endpoint it names this host by, and they are this host's own
+/// storage, which its Transfer Server copies from as from any storage of its own. Read as
+/// another host's, they would have it ask itself for them over the network.
+fn sources_of(
+    ranks: impl IntoIterator<Item = LentRank>,
+    lender: &str,
+    here: Option<&str>,
+) -> Sources {
+    let mut source: Sources = BTreeMap::new();
+    for LentRank {
+        region,
+        part,
+        endpoint,
+        runs,
+        layout,
+    } in ranks
+    {
+        let host = match endpoint {
+            None => Some(lender.to_owned()),
+            Some(stated) if here == Some(stated.as_str()) => None,
+            Some(stated) => Some(stated),
+        };
+        source.entry(region).or_default().insert(
+            part,
+            Rank {
+                endpoint: host,
+                runs,
+                layout,
+            },
+        );
+    }
+    source
 }
 
 /// Computes the spans and cost of an import completely off the main loop on the buffer-pool
@@ -1425,6 +1428,9 @@ fn borrow_at(
             notifier.send(Notice::Borrowed {
                 number,
                 endpoint: endpoint.clone(),
+                left: client
+                    .as_ref()
+                    .and_then(|client| hosts::left_from(client).ok()),
                 work,
                 lent,
             });
@@ -1526,6 +1532,7 @@ fn follow_at(
                         deployment: deployment.clone(),
                         task,
                         endpoint: endpoint.clone(),
+                        left: hosts::left_from(&client).ok(),
                         lent: Ok(lent),
                     });
                     client
@@ -1535,6 +1542,7 @@ fn follow_at(
                         deployment,
                         task,
                         endpoint: endpoint.clone(),
+                        left: None,
                         lent: Err(format!("following the owner at {endpoint}: {error}")),
                     });
                     return;
@@ -1625,6 +1633,48 @@ fn follow_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lender's group spans two hosts and the import's destination is a replica on the host
+    /// that is not the lender's. The lender's server states its own ranks without an endpoint
+    /// and the other host's ranks at the endpoint it names that host by. The importing host
+    /// reaches the lender's ranks at the lender's endpoint and reads the ranks stated at its own
+    /// endpoint as its own storage; a rank of a third host stays that host's.
+    #[test]
+    fn a_lenders_ranks_on_the_importing_host_are_that_hosts_own() {
+        const LENDER: &str = "10.0.0.1:7000";
+        const HERE: &str = "10.0.0.2:7000";
+        const THIRD: &str = "10.0.0.3:7000";
+
+        let rank = |part: u32, endpoint: Option<&str>| LentRank {
+            region: "kv".to_owned(),
+            part,
+            endpoint: endpoint.map(str::to_owned),
+            runs: Vec::new(),
+            layout: None,
+        };
+        let lent = vec![rank(0, None), rank(1, Some(HERE)), rank(2, Some(THIRD))];
+
+        let hosts = |here: Option<&str>| -> Vec<Option<String>> {
+            sources_of(lent.clone(), LENDER, here)["kv"]
+                .values()
+                .map(|rank| rank.endpoint.clone())
+                .collect()
+        };
+
+        assert_eq!(
+            hosts(Some(HERE)),
+            [Some(LENDER.to_owned()), None, Some(THIRD.to_owned())]
+        );
+        // A host no other host reaches is named by no endpoint: every stated rank is another's.
+        assert_eq!(
+            hosts(None),
+            [
+                Some(LENDER.to_owned()),
+                Some(HERE.to_owned()),
+                Some(THIRD.to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn missing_local_lender_distinguishes_precopy_race_from_lent_handoff_refusal() {
@@ -1892,7 +1942,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while dispatch.is_none() && Instant::now() < deadline {
             for pending in wait_notice(&sessions) {
-                if let Some(d) = sessions.prepare_notice(pending, false, local_cal) {
+                if let Some(d) = sessions.prepare_notice(pending, false, local_cal, None) {
                     dispatch = Some(d);
                 }
             }
@@ -1972,7 +2022,9 @@ mod tests {
         while !sessions.peer_weights_idle() && Instant::now() < deadline {
             for pending in wait_notice(&sessions) {
                 assert!(
-                    sessions.prepare_notice(pending, false, local_cal).is_none(),
+                    sessions
+                        .prepare_notice(pending, false, local_cal, None)
+                        .is_none(),
                     "uncalibrated peer import must be refused, not dispatched"
                 );
             }

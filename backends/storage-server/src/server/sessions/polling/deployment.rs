@@ -64,6 +64,8 @@ pub(in crate::server::sessions) enum Notice {
     Borrowed {
         number: u64,
         endpoint: String,
+        /// The address the helper's connection to `endpoint` left this host from.
+        left: Option<std::net::IpAddr>,
         work: ImportWork,
         lent: Result<Lent, String>,
     },
@@ -131,6 +133,8 @@ pub(in crate::server::sessions) enum Notice {
         deployment: String,
         task: PoolTask,
         endpoint: String,
+        /// The address the helper's connection to `endpoint` left this host from.
+        left: Option<std::net::IpAddr>,
         lent: Result<Lent, String>,
     },
     /// Receiver-side helper received a `Event::FollowBatch` update from the lender host.
