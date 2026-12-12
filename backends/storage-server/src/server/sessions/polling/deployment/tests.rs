@@ -3440,3 +3440,367 @@ fn segmented_maintenance_trace_and_log_replay_identical_across_slices_and_bounda
         );
     }
 }
+
+/// One group's session over a KV arena of eight 64-byte units and a slot-row region of eight: the
+/// layout of each session of an update, the serving epoch's and its target's alike.
+fn update_layout() -> Open {
+    let mut open = arena_layout(8);
+    open.regions[1].units = 8;
+    open.regions[1].limit = 9;
+    open
+}
+
+/// A deployment in the preparation of an update, with the hot time budget `slice`: two importing
+/// sessions, opened first so a hot pass reads their queue pairs before the serving session's,
+/// each with two owners attached (11 and 12, 21 and 22); and the serving session, which holds the
+/// arena's lease, so its allocator is asked for every page, and whose owner 1 holds one committed
+/// block that an import may read while the owner runs. Returns the deployment, the importing
+/// engines, the serving engine and the serving session's number.
+fn preparing_update(slice: Duration) -> (Deployment, [Engine; 2], Engine, ClientId) {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, slice, None);
+    let layout = update_layout();
+    let mut importers = [
+        open_with_layout(&mut hosted, &layout),
+        open_with_layout(&mut hosted, &layout),
+    ];
+    let serving_client = hosted.next;
+    let mut serving = open_with_layout(&mut hosted, &layout);
+
+    serving.submit(1, Request::Lease { arena: 0 });
+    serving.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    serving.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    let asked = questions(&drain_completions(&mut serving));
+    assert_eq!(asked.len(), 1, "the serving step's page is asked for");
+    serving.submit(
+        4,
+        Request::Reply {
+            question: asked[0].0,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    serving.submit(
+        5,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([0xC0; 32]),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 20);
+    assert!(
+        drain_completions(&mut serving).iter().any(
+            |(_, (id, completion))| *id == RequestId(5) && *completion == Completion::Committed
+        ),
+        "the serving owner's block is committed before any import reads it"
+    );
+
+    for (importer, owners) in importers.iter_mut().zip([[11, 12], [21, 22]]) {
+        for (number, owner) in (1..).zip(owners) {
+            importer.submit(
+                number,
+                Request::Attach {
+                    owner: OwnerId(owner),
+                    group: GroupId(0),
+                },
+            );
+        }
+    }
+    settle(&mut hosted, 30);
+    for importer in &mut importers {
+        let attached = drain_completions(importer);
+        assert!(
+            attached.len() == 2
+                && attached
+                    .iter()
+                    .all(|(_, (_, completion))| matches!(completion, Completion::Attached { .. })),
+            "the importing owners attach: {attached:?}"
+        );
+    }
+
+    (hosted, importers, serving, serving_client)
+}
+
+/// The import of the serving owner's committed block into `owner`'s table.
+fn import_of(serving_client: ClientId, owner: u64) -> Request {
+    Request::Import {
+        owner: OwnerId(owner),
+        tables: vec![(0, 0, 1)],
+        lender: storage::runtime::Lender {
+            endpoint: None,
+            session: serving_client,
+            owner: OwnerId(1),
+        },
+        follow: false,
+        transport: storage::runtime::TransportCode(0),
+        trace: 0,
+    }
+}
+
+/// An import of a lend that does not stand, which the pool fails as it takes it.
+fn failing_import(serving_client: ClientId, owner: u64) -> Request {
+    Request::Import {
+        owner: OwnerId(owner),
+        tables: vec![(0, 0, 1)],
+        lender: storage::runtime::Lender {
+            endpoint: None,
+            session: serving_client,
+            owner: OwnerId(99),
+        },
+        follow: false,
+        transport: storage::runtime::TransportCode(0),
+        trace: 0,
+    }
+}
+
+/// The allocator questions among `completions`, in order, each with the owner whose page it asks
+/// for.
+fn questions(completions: &[(Lane, (RequestId, Completion))]) -> Vec<(u64, OwnerId)> {
+    completions
+        .iter()
+        .filter_map(|(_, (_, completion))| match completion {
+            Completion::Upcall {
+                question, demands, ..
+            } => Some((*question, demands[0].owner)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Answers the lessee's questions until the pool asks no more, the first being `asked`, each
+/// with the next free page of the arena. The ledger asks one question at a time in the order the
+/// pool took the requests behind them, so the owners the questions name, which are returned with
+/// the number of imports started, are those requests in the order the pool took them.
+fn answer_questions(
+    hosted: &mut Deployment,
+    serving: &mut Engine,
+    asked: Vec<(u64, OwnerId)>,
+) -> (Vec<OwnerId>, usize) {
+    let mut waiting: VecDeque<(u64, OwnerId)> = asked.into();
+    let mut order = Vec::new();
+    let mut started = 0;
+    let mut number = 100;
+    let mut offset = 64;
+
+    while let Some((question, owner)) = waiting.pop_front() {
+        order.push(owner);
+        serving.submit(
+            number,
+            Request::Reply {
+                question,
+                offsets: vec![Some(offset)],
+                moves: Vec::new(),
+            },
+        );
+        number += 1;
+        offset += 64;
+
+        loop {
+            let (busy, notices) = hosted.turn(DEPLOYMENT, 1_000);
+            started += notices
+                .iter()
+                .filter(|notice| matches!(notice, Notice::StartImport { .. }))
+                .count();
+            if !busy {
+                break;
+            }
+        }
+        waiting.extend(questions(&drain_completions(serving)));
+    }
+
+    (order, started)
+}
+
+/// While an update's target imports, a serving step's `Grow` is taken before every import that
+/// waits, on whichever queue pairs they were submitted and however early a hot pass reads those:
+/// the allocator is asked for the step's page first, then for the imports' pages, the importing
+/// queue pairs taking turns and each in the order of its submissions; and every import starts.
+#[test]
+fn an_online_request_is_taken_before_the_imports_that_wait() {
+    let (mut hosted, mut importers, mut serving, serving_client) =
+        preparing_update(Duration::from_secs(1));
+
+    importers[0].submit(3, import_of(serving_client, 11));
+    importers[0].submit(4, import_of(serving_client, 12));
+    importers[1].submit(3, import_of(serving_client, 21));
+    importers[1].submit(4, import_of(serving_client, 22));
+    serving.submit(
+        6,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            // Past the 64 positions of the owner's first block: the step needs a second one.
+            items: vec![(OwnerId(1), vec![(0, 65)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+
+    let completions = drain_completions(&mut serving);
+    let asked = questions(&completions);
+    assert_eq!(
+        asked.iter().map(|(_, owner)| *owner).collect::<Vec<_>>(),
+        [OwnerId(1)],
+        "the first question asks for the serving step's page: {completions:?}"
+    );
+    let (order, started) = answer_questions(&mut hosted, &mut serving, asked);
+    assert_eq!(
+        order,
+        [1, 11, 21, 12, 22].map(OwnerId),
+        "the imports follow the serving step, their queue pairs in turn"
+    );
+    assert_eq!(started, 4, "every import starts once its page is placed");
+    assert_eq!(hosted.refused, 0);
+}
+
+/// With the hot time budget spent (a zero slice spends it at once), a turn takes one import. An
+/// online request submitted while the pool worked on that import is taken at the next turn before
+/// any other import: only the import already taken stands before it, although both importing
+/// queue pairs still hold imports and a hot pass reads them first.
+#[test]
+fn only_an_import_already_taken_stands_before_an_online_request() {
+    let (mut hosted, mut importers, mut serving, serving_client) = preparing_update(Duration::ZERO);
+
+    importers[0].submit(3, import_of(serving_client, 11));
+    importers[0].submit(4, import_of(serving_client, 12));
+    importers[1].submit(3, import_of(serving_client, 21));
+    importers[1].submit(4, import_of(serving_client, 22));
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy, "the imports that wait keep the thread awake");
+    let asked = questions(&drain_completions(&mut serving));
+    assert_eq!(
+        asked.iter().map(|(_, owner)| *owner).collect::<Vec<_>>(),
+        [OwnerId(11)],
+        "the turn takes the first import"
+    );
+
+    serving.submit(
+        6,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            // Past the 64 positions of the owner's first block: the step needs a second one.
+            items: vec![(OwnerId(1), vec![(0, 65)])],
+        },
+    );
+    let (order, started) = answer_questions(&mut hosted, &mut serving, asked);
+    assert_eq!(
+        order,
+        [11, 1, 21, 12, 22].map(OwnerId),
+        "the serving step follows the one import taken before it"
+    );
+    assert_eq!(started, 4);
+    assert_eq!(hosted.refused, 0);
+}
+
+/// Imports alone advance as fast as the hot time budget lets requests: with no online request,
+/// one turn takes every import that waits, and each is answered in the order its queue pair
+/// submitted it.
+#[test]
+fn imports_alone_are_taken_within_the_hot_time_budget() {
+    let (mut hosted, mut importers, _serving, serving_client) =
+        preparing_update(Duration::from_secs(1));
+
+    importers[0].submit(3, failing_import(serving_client, 11));
+    importers[0].submit(4, failing_import(serving_client, 12));
+    importers[1].submit(3, failing_import(serving_client, 21));
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+
+    assert_eq!(
+        drain_completions(&mut importers[0]),
+        [
+            (Lane::Hot, (RequestId(3), Completion::Failed)),
+            (Lane::Hot, (RequestId(4), Completion::Failed)),
+        ]
+    );
+    assert_eq!(
+        drain_completions(&mut importers[1]),
+        [(Lane::Hot, (RequestId(3), Completion::Failed))]
+    );
+}
+
+/// Online requests that never pause do not starve the imports: with the hot time budget spent at
+/// every turn and an online request taken at every turn, each turn still takes one import that
+/// waits, and the requests a queue pair submitted behind an import are answered after it, in the
+/// queue pair's order.
+#[test]
+fn imports_advance_under_online_requests_that_never_pause() {
+    let (mut hosted, mut importers, mut serving, serving_client) = preparing_update(Duration::ZERO);
+
+    importers[0].submit(3, failing_import(serving_client, 11));
+    importers[0].submit(
+        4,
+        Request::Detach {
+            owner: OwnerId(12),
+            after: Vec::new(),
+        },
+    );
+    importers[0].submit(5, failing_import(serving_client, 11));
+    importers[1].submit(3, failing_import(serving_client, 21));
+    importers[1].submit(4, failing_import(serving_client, 22));
+
+    let mut answered: [Vec<(RequestId, Completion)>; 2] = [Vec::new(), Vec::new()];
+    for turn in 0..4 {
+        serving.submit(6 + turn, Request::Lease { arena: 0 });
+        let (busy, _) = hosted.turn(DEPLOYMENT, 40 + turn);
+        assert!(busy);
+        assert_eq!(
+            drain_completions(&mut serving),
+            [(Lane::Hot, (RequestId(6 + turn), Completion::Done))],
+            "the online request of turn {turn} is answered in its turn"
+        );
+
+        for (importer, answered) in importers.iter_mut().zip(&mut answered) {
+            answered.extend(
+                drain_completions(importer)
+                    .into_iter()
+                    .map(|(_, response)| response),
+            );
+        }
+        let failed = answered
+            .iter()
+            .flatten()
+            .filter(|(_, completion)| *completion == Completion::Failed)
+            .count();
+        assert_eq!(
+            failed,
+            usize::try_from(turn).unwrap() + 1,
+            "each turn takes one import beside its online request: {answered:?}"
+        );
+    }
+
+    assert_eq!(
+        answered[0],
+        [
+            (RequestId(3), Completion::Failed),
+            (RequestId(4), Completion::Done),
+            (RequestId(5), Completion::Failed),
+        ],
+        "the first importing queue pair is answered in the order it submitted"
+    );
+    assert_eq!(
+        answered[1],
+        [
+            (RequestId(3), Completion::Failed),
+            (RequestId(4), Completion::Failed),
+        ]
+    );
+}
