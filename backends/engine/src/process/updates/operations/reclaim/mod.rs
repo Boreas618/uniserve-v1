@@ -61,7 +61,7 @@ use platform::Background;
 /// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified reclaim pass
 /// while allowing disjoint GPU/region groups to reclaim in parallel.
 pub(crate) fn reclaim_queued_gpu(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
@@ -72,7 +72,7 @@ pub(crate) fn reclaim_queued_gpu(
     let Some((bytes, start_lift_epoch)) = lock(switch_host).take_queued(gpu) else {
         return Ok(());
     };
-    reclaim_gpu_inner(
+    reclaim_gpu_inner(background, 
         schedulers,
         head,
         binding,
@@ -976,7 +976,7 @@ fn reclaim_claimed_regions(
         };
         let dual_peer = dual_info.map(|info| info.peer_region);
         if let Some(info) = dual_info {
-            let parked_released = release_parked_owned_tail(
+            let parked_released = release_parked_owned_tail(background, 
                 &release_ctx,
                 inbox,
                 &mut candidate,
@@ -1477,7 +1477,7 @@ fn reclaim_claimed_regions(
                 };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
-                let parked_released = release_parked_owned_tail(
+                let parked_released = release_parked_owned_tail(background, 
                     &release_ctx,
                     inbox,
                     &mut candidate,

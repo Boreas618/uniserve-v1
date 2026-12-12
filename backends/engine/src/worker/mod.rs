@@ -1094,7 +1094,7 @@ impl std::fmt::Display for Job {
 ///
 /// As [`Graphs::planning`](crate::runner::graphs::Graphs::planning) and
 /// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
-pub(crate) fn planning(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+pub(crate) fn planning(background: &Background, runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
     let captured = runner.buckets();
     match captured.is_empty() {
         true => runner.graphs().beside(),
@@ -1291,7 +1291,7 @@ impl Worker {
             }
             instances.insert(
                 index,
-                runner.capture_pair(graphs.beside()?, planning(runner.as_ref())?)?,
+                runner.capture_pair(graphs.beside()?, planning(background, runner.as_ref())?)?,
             );
         }
         let readiness = Arc::new(Readiness::default());
@@ -1711,7 +1711,7 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Profiled>>> {
         let asked = model.clone();
-        let made = self.call("making the instances of another model", move |_, runners| {
+        let made = self.call("making the instances of another model", move |background, runners| {
             runners
                 .iter()
                 .map(|runner| {

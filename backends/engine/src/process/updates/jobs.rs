@@ -432,7 +432,7 @@ struct GrowStep {
 /// All growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) converge here so rounds never interleave and every waiting admin
 /// `ResizeCache { Grow }` caller receives its `Operated` reply when the chain settles.
-pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
+pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
         move |_| -> Result<GrowStep> {
@@ -443,7 +443,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
             let mut predecessor_retired = false;
             if state.first_round {
                 if let Some(predecessor) = state.relist
-                    && settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                    && settle_retired_predecessor(background, &state.schedulers, &state.binding, predecessor)
                 {
                     state.relist = None;
                     predecessor_retired = true;
@@ -487,7 +487,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     //    after `grow_round` already returned `created == 0`.
                     let retriggered = state.grow_retrigger.swap(false, Ordering::AcqRel);
                     let retired_now = state.relist.is_some_and(|predecessor| {
-                        settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                        settle_retired_predecessor(background, &state.schedulers, &state.binding, predecessor)
                     });
                     if retired_now {
                         state.relist = None;

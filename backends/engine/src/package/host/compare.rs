@@ -12,7 +12,6 @@ use service::lock;
 use tensor::{DType, Device, Tensor};
 
 use super::{Overwritten, Replaced, Runtime, Slot, slot_ref};
-use platform::Background;
 
 type Stated = (Vec<u32>, Box<dyn ::ops::Extents>);
 
@@ -162,7 +161,7 @@ impl Compare {
     }
 
     pub(crate) fn lend_compare(
-        &self, background: &Background,
+        &self,
         runtime: &mut Runtime,
         handles: &mut Handles<ObjectEntry>,
         (written, clobbered): (&[u32], &[u32]),
@@ -187,7 +186,7 @@ impl Compare {
                 .map(|(_, spans)| spans.clone());
             let held = match stated {
                 Some(spans) => Some(spans),
-                None => plane_spans(background, runtime, handles, handle, &tensor, &stream)?,
+                None => plane_spans(runtime, handles, handle, &tensor, &stream)?,
             };
             operands.push(::ops::operand(&tensor).map_err(|error| error.to_string())?);
             if held.is_none() {
@@ -218,7 +217,7 @@ impl Compare {
     }
 
     pub(crate) fn lend_module(
-        &self, background: &Background,
+        &self,
         runtime: &mut Runtime,
         handles: &mut Handles<ObjectEntry>,
         (key, arguments): (&str, &[Argument]),
@@ -228,7 +227,7 @@ impl Compare {
             Some((tensors, extents)) => parts(&tensors, Some(&*extents))?,
             None => Vec::new(),
         };
-        self.lend_compare(background, runtime, handles, (written, clobbered), &parts)
+        self.lend_compare(runtime, handles, (written, clobbered), &parts)
     }
 
     pub(crate) fn restore_compare(
@@ -655,7 +654,6 @@ fn page_scatter(
 }
 
 fn active_plane_slots(
-    background: &Background,
     slots: &Tensor,
     ratio: usize,
     total_rows: usize,
@@ -668,13 +666,10 @@ fn active_plane_slots(
     let raw: Vec<i64> = if !matches!(slots.device(), Device::Cpu) {
         let mut host = vec![0_i64; count];
         let from = tensor_span(slots, 0, (count * std::mem::size_of::<i64>()) as u64)?;
-        platform::copy_to_host(
-            background,
-            bytemuck::cast_slice_mut(&mut host),
-            &from,
-            stream,
-        )
-        .map_err(|error| error.to_string())?;
+        // A comparison reads back from the page-locked memory the process reserved before it
+        // compares, never growing it: a host call makes no driver call.
+        platform::copy_to_host_reserved(bytemuck::cast_slice_mut(&mut host), &from, stream)
+            .map_err(|error| error.to_string())?;
         host
     } else {
         slots
@@ -760,7 +755,7 @@ fn plane_bound(
 }
 
 fn plane_spans(
-    background: &Background, runtime: &Runtime,
+    runtime: &Runtime,
     handles: &Handles<ObjectEntry>,
     handle: u32,
     plane: &Tensor,
@@ -778,7 +773,7 @@ fn plane_spans(
     let width = ::ops::abi::bytes(plane.dtype())
         .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?;
     let row_bytes = row_elems as u64 * width;
-    let rows = active_plane_slots(background, &slots, ratio, plane.elem_count() / row_elems, stream)?;
+    let rows = active_plane_slots(&slots, ratio, plane.elem_count() / row_elems, stream)?;
     let spans = rows.into_iter().map(|row| ::ops::Span {
         at: row as u64 * row_bytes,
         bytes: row_bytes,

@@ -375,7 +375,7 @@ impl Capturer {
     ///
     /// When the thread cannot start.
     pub(crate) fn spawn(
-        background: &Background, device: Option<DeviceId>,
+        device: Option<DeviceId>,
         instances: Instances,
         first_generation: u64,
         queue: Arc<Queue>,
@@ -396,9 +396,13 @@ impl Capturer {
         };
 
         let slot_ctx = crate::process::control::host::EpochContext::current();
-        let thread = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || {
+        // The capture thread plans, captures and instantiates beside its worker: it holds a
+        // capability of its own, admitted as its epoch's background threads are.
+        let admission = slot_ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name(name),
+            admission,
+            move |background| {
                 let _ctx = slot_ctx.enter();
                 let _shutdown_on_exit = ShutdownOnExit(Arc::clone(&readiness_thread));
                 // The device's context stays current on the thread, as on its worker's: a native
@@ -432,7 +436,7 @@ impl Capturer {
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
 
                 loop {
-                    drain_priority(
+                    drain_priority(background, 
                         device,
                         (&mut instances, &mut trial_instances),
                         None,
@@ -455,7 +459,7 @@ impl Capturer {
                         if !work.cancelled.load(Ordering::Acquire)
                             && readiness_thread.start_bg_work_for(generation)
                         {
-                            capture(
+                            capture(background, 
                                 device,
                                 (&mut instances, &mut trial_instances),
                                 &queue,
@@ -516,8 +520,9 @@ impl Capturer {
                         }
                     }
                 }
-            })
-            .map_err(|error| Error::transport_source("starting a capture thread", error))?;
+            },
+        )
+        .map_err(|error| Error::transport_source("starting a capture thread", error))?;
 
         Ok(Self {
             work: Some(work_tx),
@@ -1203,7 +1208,7 @@ fn capture_cold_bucket(
 /// on `readiness`).
 #[expect(clippy::too_many_arguments)]
 fn run_preplans(
-    device: Option<DeviceId>,
+    background: &Background, device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     work: &mut Work,
     (queue, priority_rx, work_rx, deferred_work): (
@@ -1227,7 +1232,7 @@ fn run_preplans(
     let mut runner_new_native: BTreeSet<usize> = BTreeSet::new();
     let mut scanned = Vec::with_capacity(preplans.len());
     for (runner, bucket) in preplans {
-        drain_priority(
+        drain_priority(background, 
             device,
             (instances, trial_instances),
             Some(work),
@@ -1287,7 +1292,7 @@ fn run_preplans(
     let mut total_runs = 0_u64;
 
     for (runner, bucket, first) in &scanned {
-        drain_priority(
+        drain_priority(background, 
             device,
             (instances, trial_instances),
             Some(work),
@@ -1372,7 +1377,7 @@ fn run_preplans(
 /// generation is examined.
 #[expect(clippy::too_many_arguments)]
 fn capture(
-    device: Option<DeviceId>,
+    background: &Background, device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     queue: &Queue,
     (priority_rx, work_rx, deferred_work): (
@@ -1397,7 +1402,7 @@ fn capture(
     // before any retarget, capture, readiness settlement, or switch can complete for `generation`.
     if !work.preplans.is_empty() {
         let preplans = std::mem::take(&mut work.preplans);
-        if run_preplans(
+        if run_preplans(background, 
             device,
             (instances, trial_instances),
             &mut work,
@@ -1424,7 +1429,7 @@ fn capture(
         let mut total_nodes = 0_usize;
 
         for (key, plan) in retargets {
-            drain_priority(
+            drain_priority(background, 
                 device,
                 (instances, trial_instances),
                 Some(&mut work),
@@ -1439,7 +1444,7 @@ fn capture(
             let templated = plan.build_template(background);
             let built = match templated {
                 Ok((mut graph, nodes, Some(inst_device))) => {
-                    drain_priority(
+                    drain_priority(background, 
                         device,
                         (instances, trial_instances),
                         Some(&mut work),
@@ -1489,7 +1494,7 @@ fn capture(
     }
 
     for index in 0..work.buckets.len() {
-        drain_priority(
+        drain_priority(background, 
             device,
             (instances, trial_instances),
             Some(&mut work),
@@ -1509,7 +1514,7 @@ fn capture(
 
         let ((runner, bucket), held, examined) = &work.buckets[index];
         let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((capture, planning)) => capture_bucket(
+            Some((capture, planning)) => capture_bucket(background, 
                 device,
                 (&**capture, &**planning),
                 (*runner, bucket),
@@ -1564,7 +1569,7 @@ enum CaptureOutcome {
 /// (`planned`): its planning builds the plans native modules make for its shapes, which a
 /// capture does not build. The kernels and the bucket it planned are recorded there.
 fn capture_bucket(
-    device: Option<DeviceId>,
+    background: &Background, device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),

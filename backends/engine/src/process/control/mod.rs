@@ -796,7 +796,7 @@ impl EpochLoop {
         self.start_handle = Some(start_handle);
         self.start_done = Some(start_done_rx);
         for command in filed {
-            self.command(command);
+            self.command(background, command);
         }
 
         // Clone static channel handles and pre-allocate select/watchdog buffers once outside the
@@ -827,12 +827,12 @@ impl EpochLoop {
                     0 => {
                         // The control thread holds a sender of its own inbox: it never closes.
                         if let Ok(input) = ready.recv(&inbox) {
-                            self.input(input);
+                            self.input(background, input);
                         }
                     }
                     1 => {
                         if let Ok(done) = ready.recv(&completed) {
-                            done.apply(&mut self);
+                            done.apply(&mut self, background);
                         }
                     }
                     index => {
@@ -856,7 +856,7 @@ impl EpochLoop {
     }
 
     /// Applies one input of the inbox.
-    pub(in crate::process) fn input(&mut self, input: Input) {
+    pub(in crate::process) fn input(&mut self, background: &Background, input: Input) {
         match input {
             Input::Frame(front, frame, media) => match frame.kind {
                 Some(wire::to_engine::Kind::Submit(submit)) => self.submit(front, submit, media),
@@ -898,7 +898,7 @@ impl EpochLoop {
             }
             Input::Command(link, Some(command)) => {
                 if link == self.links.process_link {
-                    self.command(*command);
+                    self.command(background, *command);
                 }
             }
             Input::Command(link, None) => {
@@ -1001,7 +1001,7 @@ impl EpochLoop {
     }
 
     /// Applies one output of scheduler `scheduler`.
-    pub(in crate::process) fn output(&mut self, scheduler: usize, output: Output) {
+    pub(in crate::process) fn output(&mut self, background: &Background, scheduler: usize, output: Output) {
         match output {
             Output::Events(events) => self.events(events),
             Output::FollowReady {
@@ -1011,9 +1011,9 @@ impl EpochLoop {
             } => self.follow_ready(request, session, owner),
             Output::Stats(stats) => self.stats(scheduler, stats),
             Output::ScheduleRolledBack(reason) => {
-                self.schedule_rolled_back(scheduler, reason);
+                self.schedule_rolled_back(background, scheduler, reason);
             }
-            Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
+            Output::NumericalFault(batch, requests) => self.numerical_fault(background, batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
                 target,

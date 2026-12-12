@@ -830,7 +830,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Capture { profile } => {
-                self.capture(profile)?;
+                self.capture(background, profile)?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -1973,7 +1973,7 @@ impl Thread {
 
     /// Warms up: hands the active startup buckets of each runner to the capture thread under the
     /// serving generation. Any uncaptured bucket is captured lazily on first demand.
-    fn capture(&mut self, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
+    fn capture(&mut self, background: &Background, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -2066,7 +2066,7 @@ impl Thread {
                 (&replacement.model, profiled)
             });
             let mut prepared =
-                match self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture) {
+                match self.prepare_runner(background, index, next, reshape.as_deref(), remodel, recapture) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         self.rollback_prepared_runners(index + 1, number);
@@ -2308,7 +2308,7 @@ impl Thread {
     /// any ABI-compatible `Graph::with_functions` retarget plans, optional shaped/model forward
     /// instances for the capture thread, and `(hot_captures, hot_retargets)` foreground counts.
     fn prepare_runner(
-        &mut self,
+        &mut self, background: &Background,
         index: usize,
         next: &Arc<Generation>,
         reshape: Option<&Reshape>,
@@ -2803,7 +2803,7 @@ impl Thread {
                     })
                 } else {
                     let pair =
-                        runner.capture_pair(graphs.beside()?, super::planning(runner.as_ref())?)?;
+                        runner.capture_pair(graphs.beside()?, super::planning(background, runner.as_ref())?)?;
                     Ok(capture::RenewAction::Install {
                         runner: index,
                         pair,

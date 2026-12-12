@@ -18,6 +18,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 use crate::storage::pool::info::CacheTable;
+use platform::Background;
 
 /// Maximum segments per region created in one live grow round: [`SplitRestore::run`] creates
 /// segments off worker threads in `<= 8`-segment serialized slices with `4 * dt` closed-loop
@@ -418,7 +419,7 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
 /// A driver that refuses an instantiation, a quota that refuses the reservation, or a stated arena
 /// the quota cannot hold.
 pub(crate) fn settle_warm(
-    head: &StorageClient,
+    background: &Background, head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
 ) -> Result<()> {
@@ -426,7 +427,7 @@ pub(crate) fn settle_warm(
         .instantiate_graphs()
         .context("instantiating the warm-up's graphs")?;
     binding
-        .reserve_serving()
+        .reserve_serving(background)
         .context("reserving the warm processes in their GPUs' quotas")?;
     import_shared_segments(head, binding)
         .context("importing deferred shared predecessor KV segments")?;

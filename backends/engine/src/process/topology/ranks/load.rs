@@ -1643,7 +1643,7 @@ fn load_rank(
         let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));
-        let mut profiled = model_runner.runner(
+        let mut profiled = model_runner.runner(background, 
             Arc::clone(&meta),
             meta_config.clone(),
             Graphs::meta(Arc::clone(&unserved), inputs),
@@ -2557,7 +2557,7 @@ fn plan_load(
         )?,
         None => None,
     };
-    let mut runner = model_runner.runner(
+    let mut runner = model_runner.runner(background, 
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2712,7 +2712,7 @@ fn size_sanitizer_workspaces(
         )?,
         None => None,
     };
-    let mut runner = model_runner.runner(
+    let mut runner = model_runner.runner(background, 
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2950,7 +2950,7 @@ fn widest_peaks(
     };
     let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
     let inputs = step::ModelRunner::input_bytes(&config, meta.as_ref())?;
-    let mut runner = widest.runner(
+    let mut runner = widest.runner(background, 
         Arc::clone(meta),
         config,
         Graphs::meta(Arc::clone(unserved), inputs),
@@ -2997,7 +2997,7 @@ fn profile_instances(
             .load_text(&weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
         let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
-        let mut runner = model_runner.runner(
+        let mut runner = model_runner.runner(background, 
             model,
             config,
             Graphs::meta(Arc::clone(unserved), inputs),

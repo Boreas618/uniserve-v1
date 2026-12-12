@@ -36,6 +36,7 @@ use proto::config::WorkerGroupRole;
 use super::model::{ModelRunner, member};
 use crate::batch::Capacity;
 use crate::storage::capacity::CapacityPlanner;
+use platform::Background;
 
 impl ModelRunner {
     /// The runner of `model` under `config`, over the rank's `cache` and computing
@@ -59,7 +60,7 @@ impl ModelRunner {
                   the worker group's communicator and the expert union"
     )]
     pub(crate) fn runner(
-        &self,
+        &self, background: &Background,
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
         graphs: Graphs,

@@ -23,6 +23,7 @@ use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
 use crate::scheduler::prefix_seed::PinnedSharedPrefix;
 use crate::storage::client::StorageClient;
+use platform::Background;
 
 /// Starts the drain of every scheduler: each admits nothing
 /// new from here on, ends its waiting requests as migratable at once and its running ones by
@@ -432,7 +433,7 @@ fn elapsed_ms(began: Instant) -> f64 {
 /// A quota that refuses the reservation, a rank's failure to read its room, or a scheduler that
 /// stopped; the start fails then.
 pub(crate) fn ready_promotion(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
@@ -445,7 +446,7 @@ pub(crate) fn ready_promotion(
 
     let began = Instant::now();
     binding
-        .reserve_serving()
+        .reserve_serving(background)
         .context("reserving what the ranks hold in their devices' quotas")?;
     opening.reserve_ms = elapsed_ms(began);
 
@@ -993,7 +994,7 @@ fn precopy_beside(
 /// A device or quota that refuses the graph pools or the reservation, or a scheduler that
 /// stopped; nothing admits then, unless the scheduler stopped after its `Resume`.
 pub(crate) fn promote(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: Option<&StorageClient>,
     binding: &WeightBinding,
     readied: bool,
@@ -1017,7 +1018,7 @@ pub(crate) fn promote(
 
         let began = Instant::now();
         binding
-            .reserve_serving()
+            .reserve_serving(background)
             .context("reserving what the ranks hold in their devices' quotas")?;
         opening.reserve_ms = elapsed_ms(began);
 

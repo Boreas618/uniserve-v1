@@ -94,7 +94,7 @@ impl EpochLoop {
         );
         match kind {
             command::Kind::Prepare(prepare) => self.prepare(background, prepare),
-            command::Kind::Switch(switch) => self.switch(switch.generation, switch.update),
+            command::Kind::Switch(switch) => self.switch(background, switch.generation, switch.update),
             command::Kind::Commit(commit) => self.commit(background, commit.update),
             command::Kind::Rollback(rollback) => {
                 let reason = if rollback.reason.is_empty() {
@@ -746,7 +746,7 @@ impl EpochLoop {
         // A switch of the trial's buckets that fails ends the trial in a rollback.
         let control = self.jobs.control();
         let failed: generation::Failed = Box::new(move |reason| {
-            let _ = control.post(move |proc| proc.switching_failed(generation, reason));
+            let _ = control.post(move |proc| proc.switching_failed(background, generation, reason));
         });
         let shaped = shaped.map(Box::new);
         self.dispatch(FnJob::new(
@@ -844,7 +844,7 @@ impl EpochLoop {
             };
         let Some(engine) = self.engine.as_ref() else {
             // An engine that has not started keeps no generation to release.
-            return self.end_commit();
+            return self.end_commit(background);
         };
         // The engine serves the generation from here on; the sandbox learns it when the job
         // below ends (`committed`, `rolled_back`), and verifies nothing before.
@@ -956,7 +956,7 @@ impl EpochLoop {
     /// the sandbox's baseline and the source of the next generation's kernels, and `Committed`
     /// tells the daemon so; a failed commit fails the process. Either way the commit ended, and a
     /// prepare that waited for it is taken.
-    pub(super) fn committed(&mut self, generation: u64, committed: Result<()>) {
+    pub(super) fn committed(&mut self, background: &Background, generation: u64, committed: Result<()>) {
         match committed {
             Ok(()) => self.commit_released(generation),
             Err(error) => {
@@ -970,7 +970,7 @@ impl EpochLoop {
                 );
             }
         }
-        self.end_commit();
+        self.end_commit(background);
     }
 
     /// What a commit whose job released the kept generation leaves ([`Self::committed`]).
@@ -1106,7 +1106,7 @@ impl EpochLoop {
 
     /// A switch back to `kept` ended.
     pub(super) fn rolled_back(
-        &mut self,
+        &mut self, background: &Background,
         kept: u64,
         update: u64,
         reason: String,
@@ -1121,7 +1121,7 @@ impl EpochLoop {
                 reason.clone(),
                 lifecycle::fault(proto::process::FaultKind::Rollback, reason, None),
             );
-            return self.end_commit();
+            return self.end_commit(background);
         }
         // A switch that never took effect kept nothing, and nothing returns.
         let left = self.generations.generation;
@@ -1163,7 +1163,7 @@ impl EpochLoop {
         self.state_ledger(format!("the rollback of generation {left} to {kept}"));
         self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
         // A commit whose trial's last buckets did not switch ended in this rollback.
-        self.end_commit();
+        self.end_commit(background);
     }
 }
 
