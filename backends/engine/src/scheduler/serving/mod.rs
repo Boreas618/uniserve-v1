@@ -1607,6 +1607,9 @@ impl Scheduler {
             self.slot_row_freed();
         }
         self.lend_ended(owner);
+        // The pool freed the owner's pages or published them as cached blocks: none is the
+        // owner's any more.
+        self.allocator.forget_owner(owner);
         let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);

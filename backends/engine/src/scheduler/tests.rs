@@ -9865,7 +9865,7 @@ fn a_handed_request_lends_at_its_step_boundary_swaps_out_and_leaves_when_the_upd
 }
 
 /// A segment of a region is held by the running request that owns a page of it; a segment past
-/// every page has no holder.
+/// every page has no holder, and neither has the segment once the request ended and detached.
 #[test]
 fn segment_holders_name_the_owner_of_each_segment() {
     let DualSchedulerFixture {
@@ -9944,5 +9944,23 @@ fn segment_holders_name_the_owner_of_each_segment() {
     assert!(
         holders[1].holders.is_empty(),
         "no page lies past the request's page"
+    );
+
+    // Once the request ended and its owner detached, the page the pool keeps is a cached
+    // block's: the segment has no holder, and no foreign owner holds it either.
+    sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let (reply, replies) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(
+        u8::try_from(arena).unwrap(),
+        vec![owned],
+        Arc::from([]),
+        reply,
+    ));
+    let holders = replies.try_recv().expect("answered at once");
+    assert!(holders[0].holders.is_empty());
+    assert!(
+        !holders[0].foreign,
+        "a detached owner holds no page of the segment"
     );
 }
