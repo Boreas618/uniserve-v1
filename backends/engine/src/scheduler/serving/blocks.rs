@@ -1333,22 +1333,35 @@ impl Scheduler {
         }
         // The pages are read over the first transport the session's Storage Server crosses
         // hosts by; a server that states none imports nothing when bytes must copy, and the
-        // request computes its prompt here. When `tables` is empty (every prompt block was already
-        // streamed or adopted), submit the zero-page `Request::Import` anyway so the Storage
-        // Server explicitly returns the standing lend (same-host `give_back` or cross-host
-        // `Request::Return`) instead of leaking the prefill owner until lease expiry.
+        // request computes its prompt here. Either way the lend is answered: when `tables` is
+        // empty (every prompt block was already streamed or adopted), or when no transport
+        // copies them, the zero-page `Request::Import` is submitted so the Storage Server
+        // explicitly returns the standing lend (same-host `give_back` or cross-host
+        // `Request::Return`), which with no lease nothing else ends.
         let transport = match self.handoff.transports.first().copied() {
             Some(transport) => transport,
             None if tables.is_empty() => runtime::TransportCode(0),
             None => {
                 tracing::warn!(
                     request = id.0,
-                    "the Storage Server states no handoff transport: the request computes its \
-                     prompt here"
+                    "the Storage Server states no handoff transport: the lend is returned and \
+                     the request computes its prompt here"
                 );
-                self.count_import(None);
-                self.release_adopted(owner);
-                self.take(import.failed());
+                let request = runtime::Request::Import {
+                    owner,
+                    tables,
+                    lender: self.runtime_lender(&lend),
+                    follow: false,
+                    transport: runtime::TransportCode(0),
+                    trace,
+                };
+                self.return_failed_handoff(
+                    owner,
+                    import.group() as usize,
+                    Some((lend.session, OwnerId(lend.owner))),
+                    import,
+                    request,
+                );
                 return;
             }
         };

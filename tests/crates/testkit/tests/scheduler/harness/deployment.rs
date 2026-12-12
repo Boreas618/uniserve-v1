@@ -85,6 +85,9 @@ pub(crate) struct Deployment {
     /// opened on the buffer pool first, so that the pool numbers this session's regions past
     /// that one's.
     beside: bool,
+    /// Whether the session's Storage Server states a handoff transport
+    /// (`storage_config.handoff_transports`); without one, no page crosses between regions.
+    transports: bool,
     /// Whether the scheduler asks the suite's media model ([`MEDIA_ARCHITECTURE`]) what each
     /// request computes next, its groups serving that model's calls ([`Deployment::media`]).
     media: bool,
@@ -143,6 +146,7 @@ impl Deployment {
             blocks: Vec::new(),
             ranks: Vec::new(),
             beside: false,
+            transports: true,
             media: false,
             adaptive: false,
             encoder_identity: String::new(),
@@ -268,6 +272,13 @@ impl Deployment {
     /// Opens another replica's session on the buffer pool before this deployment's.
     pub(crate) fn beside_another_replica(mut self) -> Self {
         self.beside = true;
+        self
+    }
+
+    /// A Storage Server that states no handoff transport (`storage_config.handoff_transports`
+    /// empty): an import that must copy pages between regions has no way to.
+    pub(crate) fn no_transports(mut self) -> Self {
+        self.transports = false;
         self
     }
 
@@ -494,9 +505,12 @@ impl Deployment {
                     panic!("the buffer pool refuses the other layout: {refusal}")
                 });
         }
-        let (opened, mut ends) = pool
+        let (mut opened, mut ends) = pool
             .open(&layout, vec![fake.clone()])
             .unwrap_or_else(|refusal| panic!("the buffer pool refuses the layout: {refusal}"));
+        if !self.transports {
+            opened.transports.clear();
+        }
 
         let groups: Vec<(WorkerGroupConfig, Capacity)> = (0..self.groups.len())
             .map(|index| (self.config(index), self.capacity(index)))
