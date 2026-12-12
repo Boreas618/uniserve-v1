@@ -554,6 +554,8 @@ pub(in crate::server) struct ReclaimBoundary {
     pub(in crate::server) next_req: u64,
     pub(in crate::server) in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
     pub(in crate::server) transfer_reclaim_in_flight: BTreeSet<LocationId>,
+    // A head's last failure remains relevant until it reports another pass or disconnects.
+    reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
 }
 
 impl MustBeEmpty for Coordinator {
@@ -567,6 +569,7 @@ impl MustBeEmpty for Coordinator {
             transfer_pinned_transient,
             in_flight_reclaim: _,
             deferred_exhausted,
+            reclaim_failures: _,
         } = self;
         pending.is_empty()
             && freed_gpus.is_empty()
@@ -604,6 +607,7 @@ impl Coordinator {
             transfer_pinned_transient: _,
             in_flight_reclaim,
             deferred_exhausted: _,
+            reclaim_failures,
         } = self;
         ReclaimBoundary {
             image: queue.image(),
@@ -613,6 +617,7 @@ impl Coordinator {
                 .map(|(&(loc, dep, epoch), &bytes)| (loc, dep, epoch, bytes))
                 .collect(),
             transfer_reclaim_in_flight: transfer_reclaim_in_flight.clone(),
+            reclaim_failures: reclaim_failures.clone(),
         }
     }
 
@@ -625,6 +630,7 @@ impl Coordinator {
             next_req,
             in_flight_reclaim,
             transfer_reclaim_in_flight,
+            reclaim_failures,
         } = boundary;
         if !image.windows.is_empty() || !image.pending.is_empty() {
             return Err(io::Error::new(
@@ -650,7 +656,7 @@ impl Coordinator {
                 .map(|(loc, dep, epoch, bytes)| ((loc, dep, epoch), bytes))
                 .collect(),
             deferred_exhausted: BTreeMap::new(),
-            reclaim_failures: BTreeMap::new(),
+            reclaim_failures,
         })
     }
 
