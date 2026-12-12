@@ -155,12 +155,36 @@ fn a_unix_listener_removes_its_path_unless_adopted() {
         .checkpoint(&mut fds)
         .unwrap();
     assert!(path.exists());
-    let resumed = Listener::restore(snap, &mut fds, &()).unwrap();
+    let resumed = Listener::restore(snap, &mut fds, &Inheritance::owned()).unwrap();
     assert_eq!(resumed.endpoint(), &endpoint);
     let mut near = Connection::connect(&endpoint).unwrap();
     let mut far = accept(&resumed);
     near.send(&Line("resumed".into())).unwrap();
     assert_eq!(receive::<Line>(&mut far).unwrap(), Line("resumed".into()));
+}
+
+/// A Unix listener restored by a successor that never serves leaves the path to the listener it
+/// was passed from, which goes on accepting at it.
+#[test]
+fn a_unix_listener_restored_by_a_successor_that_never_serves_leaves_its_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.sock");
+    let endpoint = Endpoint::unix(&path);
+    let listener = Listener::bind(&endpoint).unwrap();
+
+    let mut fds = FdTable::new();
+    fds.push(listener.as_fd().try_clone_to_owned().unwrap());
+    let snap = ListenerSnapshot {
+        fd: 0,
+        endpoint: endpoint.clone(),
+    };
+    drop(Listener::restore(snap, &mut fds, &Inheritance::new()).unwrap());
+
+    assert!(path.exists());
+    let mut near = Connection::connect(&endpoint).unwrap();
+    let mut far = accept(&listener);
+    near.send(&Line("served on".into())).unwrap();
+    assert_eq!(receive::<Line>(&mut far).unwrap(), Line("served on".into()));
 }
 
 #[test]

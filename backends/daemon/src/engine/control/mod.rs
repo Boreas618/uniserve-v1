@@ -205,10 +205,11 @@ impl EngineControl {
         processes: String,
         host: String,
         deployment: String,
+        inheritance: &service::Inheritance,
     ) -> anyhow::Result<Self> {
         use service::Checkpointable as _;
         let endpoint = snap.endpoint.clone();
-        let passed = Listener::restore(snap, fds, &())
+        let passed = Listener::restore(snap, fds, inheritance)
             .with_context(|| format!("restoring the request socket {endpoint}"))?;
         let processes: service::Endpoint = processes.parse()?;
         match (&endpoint, &processes) {

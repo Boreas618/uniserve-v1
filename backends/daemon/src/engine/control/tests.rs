@@ -175,6 +175,7 @@ fn a_control_resumed_beside_a_network_process_socket_takes_dials_at_both_request
         "127.0.0.1:9".to_owned(),
         "leader".to_owned(),
         "model".to_owned(),
+        &service::Inheritance::owned(),
     )
     .unwrap();
     let started: service::Endpoint = control.request_address().parse().unwrap();
