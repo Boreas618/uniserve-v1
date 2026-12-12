@@ -236,6 +236,10 @@ impl HostCache {
         part: u32,
     ) -> Result<Vec<MappedTemporaryHost>> {
         let numa_node = host_pages::numa_node(device);
+        // Registering a part's host segments with the device excludes the process's graph
+        // launches while each registration runs: it enters in the slack of the online steps in
+        // flight.
+        let _slack = platform::step_slack::StepSlack::new().enter();
         let mut ready = Vec::with_capacity(entries.len());
         for (class, name, bytes, region, active_units) in entries {
             let held = mapped.map(

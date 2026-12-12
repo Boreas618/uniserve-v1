@@ -707,6 +707,10 @@ pub(crate) struct EpochContext {
     pub(crate) sanitizer_slots: Option<Arc<SanitizerSlotRegistry>>,
     pub(crate) epoch_key: Option<EpochKey>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
+    /// The scope of an epoch that prepares beside a serving predecessor in this process: the
+    /// driver calls of its threads enter in the slack of the predecessor's online steps
+    /// ([`platform::step_slack`]) until the epoch serves ([`platform::step_slack::StepSlack::stop`]).
+    pub(crate) step_slack: Option<platform::step_slack::StepSlack>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
     /// automatically when the epoch exits.
@@ -720,6 +724,7 @@ pub(crate) struct ContextGuard {
     _source: Option<ops::ScopeGuard>,
     _stream: Option<platform::StreamScopeGuard>,
     _private: Option<platform::private::PrivateScopeGuard>,
+    _slack: Option<platform::step_slack::SlackGuard>,
 }
 
 impl Drop for ContextGuard {
@@ -809,12 +814,17 @@ impl EpochContext {
             .private_scope
             .as_ref()
             .map(platform::private::PrivateScope::enter);
+        let slack_guard = self
+            .step_slack
+            .as_ref()
+            .map(platform::step_slack::StepSlack::enter);
         let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
         ContextGuard {
             previous,
             _source: source_guard,
             _stream: stream_guard,
             _private: private_guard,
+            _slack: slack_guard,
         }
     }
 
@@ -1818,6 +1828,12 @@ impl Process {
                 ctx.runtime = Some(runtime);
                 ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
+                // An update's target loads, maps and captures beside the predecessor that still
+                // serves from this process: its driver calls yield to the predecessor's steps.
+                ctx.step_slack = launch
+                    .predecessor
+                    .is_some()
+                    .then(platform::step_slack::StepSlack::new);
                 let thread = std::thread::Builder::new()
                     .name(format!("epoch-{engine}"))
                     .spawn(move || {

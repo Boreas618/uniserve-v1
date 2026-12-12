@@ -134,6 +134,8 @@ struct LoggingRunner {
     in_flight: Option<Sender<(u64, Waker)>>,
     /// The batches launched and not landed.
     launched: Vec<u64>,
+    /// The time from launch to landing the runner states for each step it lands.
+    step_time: Duration,
     /// For a runner that states the tables' changes it is passed, the writes it still refuses
     /// before it accepts them; `None` for a runner that accepts every write and states none.
     writes: Option<usize>,
@@ -199,6 +201,7 @@ impl LoggingRunner {
             regions: vec![DEVICE, HOST, PRODUCTS[0], PRODUCTS[1]],
             in_flight: None,
             launched: Vec::new(),
+            step_time: Duration::ZERO,
             writes: None,
             meets: None,
             page_work: None,
@@ -281,6 +284,7 @@ impl Runner for LoggingRunner {
             regions: self.regions.clone(),
             in_flight: None,
             launched: Vec::new(),
+            step_time: Duration::ZERO,
             writes: None,
             meets: None,
             page_work: None,
@@ -375,6 +379,10 @@ impl Runner for LoggingRunner {
                     .iter()
                     .map(|_| completed(batch.id.0))
                     .collect(),
+                timing: crate::batch::TimingCounters {
+                    device_us: self.step_time.as_micros() as u64,
+                    ..Default::default()
+                },
                 ..BatchOutput::default()
             });
         }
@@ -873,6 +881,53 @@ fn a_batch_submitted_while_the_one_before_is_in_flight_runs_and_both_end_in_orde
         entries(&log),
         ["a: launch 1", "a: launch 2", "a: land 1", "a: land 2"]
     );
+    worker.close().unwrap();
+}
+
+/// The worker states its steps in flight to the driver gate ([`platform::step_slack`]): a
+/// background driver call of another thread stays out while the device computes a step whose
+/// shape the worker has measured, and enters once the step ended.
+#[test]
+fn a_background_driver_call_stays_out_while_a_measured_step_is_in_flight() {
+    let log = Log::default();
+    let kernels = serving();
+    let (launches, launched) = crossbeam_channel::unbounded();
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
+    runner.in_flight = Some(launches);
+    runner.step_time = Duration::from_secs(2);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+
+    // The first batch's landing measures its shape's time from launch to landing.
+    let first = worker.submit(1, batch(1, "decode", 2)).unwrap();
+    let (_, land_first) = launched.recv_timeout(LONG).unwrap();
+    land_first();
+    output_of(&first);
+
+    // The second batch, of the same shape, is in flight, and the worker has stated it.
+    let second = worker.submit(2, batch(2, "decode", 2)).unwrap();
+    let (_, land_second) = launched.recv_timeout(LONG).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let (entered_tx, entered) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _slack = platform::step_slack::StepSlack::new().enter();
+        let _gate = platform::driver_gate::enter_driver_op("test_background_call");
+        let _ = entered_tx.send(());
+    });
+    assert!(entered.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // The step ends with nothing behind it: the call enters.
+    land_second();
+    output_of(&second);
+    entered.recv_timeout(LONG).unwrap();
+
     worker.close().unwrap();
 }
 

@@ -322,6 +322,9 @@ impl ReclaimerWorker {
             .spawn(move || {
                 ON_RECLAIMER.set(true);
                 rel_init();
+                // Nothing a release frees is awaited by a step: every driver call of this thread
+                // enters in the slack of the online steps in flight.
+                let _slack = crate::step_slack::StepSlack::new().enter();
                 while let Ok(message) = release_receiver.recv() {
                     match message {
                         ReleaseMessage::Release(queued) => {

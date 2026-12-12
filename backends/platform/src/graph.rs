@@ -51,8 +51,11 @@ struct GraphDriverOpGuard {
 
 #[track_caller]
 fn enter_graph_driver_op(tag: &'static str) -> GraphDriverOpGuard {
+    // The wait for the slack of online steps comes before `GRAPH_DRIVER_LOCK`: a background
+    // instantiation that waits for it keeps no other thread's graph call out meanwhile.
+    let site = crate::driver_gate::await_step_slack();
     let (lock, rank) = crate::driver_gate::enter_graph_driver(|| crate::lock(&GRAPH_DRIVER_LOCK));
-    let gate = crate::driver_gate::enter_driver_op(tag);
+    let gate = crate::driver_gate::enter_driver_op_admitted(tag, site);
     GraphDriverOpGuard {
         _gate: gate,
         _lock: lock,

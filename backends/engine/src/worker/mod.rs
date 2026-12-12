@@ -716,6 +716,9 @@ pub(crate) enum Job {
         /// The batch's wait in the queue, and when its first turn began.
         queued: (Duration, Instant),
         guard: Option<PassGuard>,
+        /// The batch's step in flight on the device, as the rank stated it to the driver gate
+        /// when it launched it; its end is stated when this job's turn takes it.
+        step: platform::step_slack::Step,
     },
     /// Take the number of a batch another rank of the group runs alone, and run nothing.
     /// When `wait` is present, this worker waits for that gate before entering a subsequent
