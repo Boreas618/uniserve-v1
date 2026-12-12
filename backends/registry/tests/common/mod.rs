@@ -1,6 +1,6 @@
 //! Shared wasm package build helper for `registry` integration tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn build_package_wasm(
@@ -9,8 +9,13 @@ pub(crate) fn build_package_wasm(
     bin_name: &str,
 ) -> Vec<u8> {
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
+    // The cargo that compiled this suite runs the build, and the rustc beside it compiles every
+    // crate: the rustc on the `PATH` is rustup's proxy, which picks its toolchain by the working
+    // directory and the host's default when the suite runs outside `cargo test`, and could build
+    // host dependencies with another release than the one that later reads them.
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "--release", "--offline", "--quiet"])
+    cmd.env("RUSTC", Path::new(env!("CARGO")).with_file_name("rustc"))
+        .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
         .args([
             "--config",
