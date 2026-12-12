@@ -11,7 +11,7 @@ use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::growth::{grant_held_with_blocked, withdraw_from};
 use super::rpc::{ask, groups_of, index_of, mapped_units, receive, scheduler_of, session, stopped};
-use crate::process::topology::binding::{DualPoolSnapshot, Released, WeightBinding};
+use crate::process::topology::binding::{DualPoolSnapshot, Released, Restructuring, WeightBinding};
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::info::DualLayout;
@@ -134,6 +134,8 @@ pub(crate) fn release_parked_dual_segments(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(Released, u64)>> {
+    // Each parked tail is read and released under the structural lock.
+    let _held = binding.restructuring();
     let regions: Vec<(usize, u8, bool, String, u64, Vec<GroupId>)> = {
         let (open, opened) = session(head)?;
         let dual_mut = dual_mutable_regions(&open);
@@ -444,6 +446,10 @@ pub(crate) fn expand_arena(
     reclaim_active: bool,
     request: ExpandRequest,
 ) -> Result<()> {
+    // The expansion reads the pair's layouts and moves segments across the frontier from what it
+    // read; its scheduler round-trips are immediate (`TailWait::Immediate`), so it holds the
+    // structural lock throughout.
+    let _held = binding.restructuring();
     let ExpandRequest {
         target,
         donor,
@@ -1312,10 +1318,18 @@ pub(in crate::process::updates) enum PeerTailReturn {
 ///
 /// Unifies all dual-arena peer-return paths (`lifecycle::release`, `operations::shrink_for_limits`,
 /// and `operations::reclaim::return_peer_borrowed_segments`) behind [`bound_region_tail`].
+///
+/// The caller holds the structural lock `held` ([`WeightBinding::restructuring`]), under which
+/// `target.info` was read. A [`TailWait::Immediate`] shrink runs under it. A [`TailWait::Bound`]
+/// wait lasts until the peer's running requests let their pages go, so it runs without the lock;
+/// once the lock is taken again the layout is read again, and when another structural operation
+/// changed it during the wait, nothing is parked from the stale plan: the return reports `Held`
+/// with the current layout, which the caller handles as a borrow still held.
 pub(in crate::process::updates) fn return_peer_borrowed_tail(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
+    held: &mut Restructuring<'_>,
     target: &PeerReturnTarget<'_>,
     options: PeerReturnOptions<'_>,
 ) -> Result<PeerTailReturn> {
@@ -1412,15 +1426,48 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
         }
     }
 
-    let outcome = bound_region_tail(
-        peer_inbox,
-        peer_scheduler,
-        (info.peer_region, peer_reserved, info.seg_units),
-        (info.peer_mapped, target_peer_segs),
-        options.wait,
-    )?;
+    let waits = matches!(options.wait, TailWait::Bound { .. });
+    let bound = || {
+        bound_region_tail(
+            peer_inbox,
+            peer_scheduler,
+            (info.peer_region, peer_reserved, info.seg_units),
+            (info.peer_mapped, target_peer_segs),
+            options.wait,
+        )
+    };
+    let outcome = if waits {
+        held.unlocked(bound)?
+    } else {
+        bound()?
+    };
     if (options.is_cancelled)() {
         return Ok(PeerTailReturn::Cancelled);
+    }
+
+    // The plan below (`park_count`, `target_peer_segs`) was made from `info`: after a wait without
+    // the lock it holds only while the layout is still `info`.
+    if waits && let TailBound::Reached { units, .. } | TailBound::Held { units, .. } = outcome {
+        let Some(current) = binding.dual_layout(target.groups, target.region)? else {
+            return Ok(PeerTailReturn::Cancelled);
+        };
+        if current != info {
+            let (reach, requests) = match outcome {
+                TailBound::Held {
+                    reach, requests, ..
+                } => (reach, requests),
+                _ => (units, 0),
+            };
+            return Ok(PeerTailReturn::Held {
+                layout: current,
+                peer_scheduler,
+                peer_retained,
+                parked: 0,
+                units,
+                reach,
+                requests,
+            });
+        }
     }
 
     match outcome {

@@ -1061,6 +1061,10 @@ pub(crate) fn start(
             .kv_cache
             .arena_bytes
             .map(NonZeroU64::get);
+        // The settle takes no structural lock ([`WeightBinding::restructuring`]): it runs inside
+        // the start job, and the control thread installs the engine and starts its reclaim watch
+        // only once that job has returned (`EpochLoop::started`), so no other structural operation
+        // on this engine's arenas runs beside it.
         if !standby(launch) {
             epoch::settle_warm(&head, &binding, arena)?;
         } else {

@@ -41,6 +41,14 @@ impl PeerMesh {
         self.remotes.is_empty()
     }
 
+    /// How many peer links hold a rank of `groups`.
+    pub(super) fn links_of(&self, groups: &[GroupId]) -> usize {
+        self.remotes
+            .iter()
+            .filter(|(held, _)| held.iter().any(|group| groups.contains(group)))
+            .count()
+    }
+
     /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
     /// `None`, before anything of this process's part is waited for, and returns where each
     /// responds with the link's first rank, in link order.
@@ -63,6 +71,10 @@ impl PeerMesh {
     /// If sending to any peer fails, `local` fails, any peer returns an error, or `validate` fails,
     /// invokes `undo.0` (when `local` succeeded) and sends `undo.1` to every peer that succeeded,
     /// awaiting all undo replies before returning the primary failure.
+    ///
+    /// An undo that fails leaves the hosts different from one another, which no later operation
+    /// can reconcile: the failure returned is then fatal ([`Error::is_partial_unmap`]), and the
+    /// caller fails the engine.
     pub(super) fn run_with_undo<T, P>(
         &self,
         groups: Option<&[GroupId]>,
@@ -164,7 +176,7 @@ impl PeerMesh {
                             %error,
                             "sending rollback operation to peer after split failure failed"
                         );
-                        primary = crate::error::prefer_fatal(primary, error);
+                        primary = crate::error::prefer_fatal(primary, diverged(error));
                     }
                 }
             }
@@ -176,7 +188,7 @@ impl PeerMesh {
                 %error,
                 "local rollback after split peer operation failure failed"
             );
-            primary = crate::error::prefer_fatal(primary, error);
+            primary = crate::error::prefer_fatal(primary, diverged(error));
         }
         for (rank, pending) in undo_responses {
             if let Err(error) = operated(rank, &pending) {
@@ -185,7 +197,7 @@ impl PeerMesh {
                     %error,
                     "peer rollback after split failure failed"
                 );
-                primary = crate::error::prefer_fatal(primary, error);
+                primary = crate::error::prefer_fatal(primary, diverged(error));
             }
         }
         Err(primary)
@@ -232,6 +244,15 @@ impl PeerMesh {
         }
         (has_local_ranks && self.remotes.len() == 1).then(|| Arc::clone(&self.remotes[0].1))
     }
+}
+
+/// The fatal failure of an undo ([`PeerMesh::run_with_undo`]) that failed with `error`: the hosts
+/// it was to bring back alike stay different.
+fn diverged(error: Error) -> Error {
+    crate::error::rollback_error(
+        true,
+        format!("undoing an operation that failed on another host failed: {error}"),
+    )
 }
 
 /// Each peer's typed reply of an operation, in the order of `responses`, once every one responded.
