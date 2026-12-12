@@ -25,6 +25,7 @@ The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0, TLAPS
 | `../scripts/prove.sh buffer-pool [MODULE...]` | The TLAPS proof, every module in order by default |
 | `../scripts/apalache.sh` & `../scripts/apalache_step.sh buffer-pool OUT [GROUP...]` | Apalache on `MC_Apalache` and parallel bounded inductive steps per group of actions |
 | `scripts/replay.sh TRACE_DIR` | A run's trace of the Storage Server of one host (the host's subdirectory of `storage_config.buffer_pool_trace`, `backends/storage-server/src/buffer_pool/trace.rs`) replayed (`buffer-pool-verify replay`, `backends/storage-server/src/buffer_pool/replay.rs`) on a new Rust buffer pool, every completion and every answer to an `Open`, a grant or a withdrawal checked against the run's, `check()` and the region condition after every input, and every transition between its states checked against `MC_Pool`'s steps (`scripts/steps.py`) |
+| `scripts/handover.sh TRACE_DIR [EVERY [SPAN]]` | The same trace handed over at every `EVERY`-th input as a Storage Server's switchover hands a pool to its successor (`buffer-pool-verify handover`, `backends/storage-server/src/buffer_pool/replay.rs`): the pool's image is restored into a second pool, which must restore to the same image and then act on the trace's next `SPAN` inputs exactly as the run's pool did, sending the same completions and questions in the same order and waiting for the same answers; the first difference names the input a successor's replay would act on otherwise than its predecessor |
 
 ```bash
 tools/verification/scripts/suite.sh buffer-pool
@@ -34,6 +35,7 @@ tools/verification/scripts/apalache.sh tools/verification/buffer-pool --init=Ini
 tools/verification/scripts/apalache.sh tools/verification/buffer-pool --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
 tools/verification/scripts/apalache_step.sh buffer-pool OUT
 tools/verification/buffer-pool/scripts/replay.sh TRACE_DIR
+tools/verification/buffer-pool/scripts/handover.sh TRACE_DIR 1000 2000
 ```
 
 ## What is established
