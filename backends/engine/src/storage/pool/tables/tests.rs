@@ -438,6 +438,220 @@ fn a_copy_queued_before_a_carried_move_reads_the_new_place() {
     assert_eq!(copy.pages[1].0, to);
 }
 
+/// Carries out the move of `page` to `to`, as a batch does once the buffer pool asks for it.
+fn carry(tables: &mut PageTable, page: Page, to: Page) {
+    let asked = Completion::Move {
+        id: 0,
+        page,
+        to: Location::Page(to),
+        after: vec![],
+    };
+    tables.map(u32::MAX, RequestId(0), None, &asked).unwrap();
+
+    for page_move in tables.start_moves(u64::MAX) {
+        tables.moved(&page_move, true);
+    }
+}
+
+/// States `pages` free, as the buffer pool does once nothing names them.
+fn free(tables: &mut PageTable, pages: &[Page]) {
+    let freed = Completion::Freed {
+        pages: pages.to_vec(),
+    };
+    tables.map(u32::MAX, RequestId(0), None, &freed).unwrap();
+}
+
+/// The page the rank reads for a completion that names `page`: the source of the copy a store
+/// of `page` to host memory starts.
+fn read_for(tables: &mut PageTable, page: Page) -> Page {
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: ::storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: vec![page],
+        to: vec![arena_page(HOST, 0, 4096)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    tables
+        .map(u32::MAX, RequestId(7), Some(&store), &stored)
+        .unwrap();
+
+    tables.start_copy().unwrap().pages[0].0
+}
+
+/// The page of the device arena numbered `index`.
+fn numbered(index: u64) -> Page {
+    arena_page(ARENA, index * 4096, 4096)
+}
+
+#[test]
+fn a_page_moved_twice_is_read_at_its_last_place_until_each_old_place_is_freed() {
+    let mut tables = host_tables();
+    let (first, second, last) = (numbered(1), numbered(2), numbered(3));
+    carry(&mut tables, first, second);
+    carry(&mut tables, second, last);
+
+    for page in [first, second, last] {
+        assert_eq!(read_for(&mut tables, page), last);
+    }
+
+    free(&mut tables, &[first]);
+    assert_eq!(read_for(&mut tables, first), first);
+    assert_eq!(read_for(&mut tables, second), last);
+
+    free(&mut tables, &[second]);
+    assert_eq!(read_for(&mut tables, second), second);
+}
+
+#[test]
+fn a_freed_place_given_out_again_is_a_place_of_its_own() {
+    let mut tables = host_tables();
+    let (reused, kept, other, next) = (numbered(1), numbered(2), numbered(3), numbered(4));
+    carry(&mut tables, reused, kept);
+    free(&mut tables, &[reused]);
+
+    // The freed place takes another page: it names that page, not the page that left it.
+    carry(&mut tables, other, reused);
+    assert_eq!(read_for(&mut tables, reused), reused);
+    assert_eq!(read_for(&mut tables, other), reused);
+    assert_eq!(read_for(&mut tables, kept), kept);
+
+    // Only the page that lies at the place now follows a move away from it.
+    carry(&mut tables, reused, next);
+    assert_eq!(read_for(&mut tables, reused), next);
+    assert_eq!(read_for(&mut tables, other), next);
+    assert_eq!(read_for(&mut tables, kept), kept);
+}
+
+#[test]
+fn a_place_freed_after_a_move_into_it_is_translated_to_no_more() {
+    let mut tables = host_tables();
+    let (old, new, older) = (numbered(1), numbered(2), numbered(3));
+    carry(&mut tables, older, old);
+    carry(&mut tables, old, new);
+    assert_eq!(read_for(&mut tables, older), new);
+
+    // The page's current place is freed: no old place leads to it any more.
+    free(&mut tables, &[new]);
+    assert_eq!(read_for(&mut tables, old), old);
+    assert_eq!(read_for(&mut tables, older), older);
+    assert_eq!(read_for(&mut tables, new), new);
+}
+
+#[test]
+fn a_place_freed_before_a_move_translates_like_any_other() {
+    let mut tables = host_tables();
+    let (from, to, next) = (numbered(1), numbered(2), numbered(3));
+    free(&mut tables, &[from, to]);
+
+    carry(&mut tables, from, to);
+    assert_eq!(read_for(&mut tables, from), to);
+
+    carry(&mut tables, to, next);
+    assert_eq!(read_for(&mut tables, from), next);
+    assert_eq!(read_for(&mut tables, to), next);
+}
+
+/// The translations as the buffer-pool protocol defines them, stated without any index: a move
+/// redirects every old place that leads to the moved page and translates the page's own place,
+/// and a freed place ends every translation that starts at it or leads to it.
+#[derive(Default)]
+struct StatedTranslations(Vec<(Page, Page)>);
+
+impl StatedTranslations {
+    fn moved(&mut self, page: Page, to: Page) {
+        self.0.retain(|(old, _)| *old != page);
+        for (_, current) in &mut self.0 {
+            if *current == page {
+                *current = to;
+            }
+        }
+        self.0.push((page, to));
+    }
+
+    fn freed(&mut self, pages: &[Page]) {
+        self.0
+            .retain(|(old, current)| !pages.contains(old) && !pages.contains(current));
+    }
+
+    fn read_for(&self, page: Page) -> Page {
+        self.0
+            .iter()
+            .find(|(old, _)| *old == page)
+            .map_or(page, |(_, current)| *current)
+    }
+}
+
+#[test]
+fn many_moves_and_frees_leave_every_place_read_as_the_protocol_states() {
+    const PLACES: u64 = 96;
+    const STEPS: usize = 20_000;
+
+    // A fixed xorshift sequence: the same moves and frees on every run.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut draw = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+
+    let mut tables = host_tables();
+    let mut stated = StatedTranslations::default();
+    for step in 0..STEPS {
+        // Few places and as many frees as moves: places are moved repeatedly, reused after a
+        // free, freed after a move and moved after a free in every order.
+        if draw(2) == 0 {
+            let (page, to) = (numbered(draw(PLACES)), numbered(draw(PLACES)));
+            carry(&mut tables, page, to);
+            stated.moved(page, to);
+        } else {
+            let pages: Vec<Page> = (0..=draw(2)).map(|_| numbered(draw(PLACES))).collect();
+            free(&mut tables, &pages);
+            stated.freed(&pages);
+        }
+
+        if step % 97 == 0 || step + 1 == STEPS {
+            for index in 0..PLACES {
+                let page = numbered(index);
+                assert_eq!(
+                    read_for(&mut tables, page),
+                    stated.read_for(page),
+                    "place {index} after step {step}"
+                );
+            }
+        }
+    }
+}
+
+/// The translations one move of a page two old places lead to, one `Freed` of an old place and
+/// one `Freed` of a current place visit, beside `kept` translations of other pages.
+fn visits_beside(kept: u64) -> usize {
+    let mut tables = host_tables();
+    for index in 0..kept {
+        carry(&mut tables, numbered(2 * index), numbered(2 * index + 1));
+    }
+    let base = 2 * kept;
+    carry(&mut tables, numbered(base), numbered(base + 1));
+    carry(&mut tables, numbered(base + 1), numbered(base + 2));
+
+    let before = tables.carried.visited;
+    carry(&mut tables, numbered(base + 2), numbered(base + 3));
+    free(&mut tables, &[numbered(base)]);
+    free(&mut tables, &[numbered(base + 3)]);
+    tables.carried.visited - before
+}
+
+#[test]
+fn a_move_and_a_freed_place_visit_only_the_translations_of_their_page() {
+    assert_eq!(visits_beside(4), visits_beside(4096));
+}
+
 #[test]
 fn moves_start_within_the_copy_budget() {
     let mut tables = host_tables();
