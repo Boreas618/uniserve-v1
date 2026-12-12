@@ -209,6 +209,7 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
     {
         proof {
@@ -233,6 +234,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
                 self.paging.placing == old(self).paging.placing,
                 self.topology.dual_borrowed@ == old(self).topology.dual_borrowed@,
                 old(self).topology.quota@.len() == old(self).topology.spaces@.len(),
@@ -300,6 +302,7 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).topology.quota@.len() == old(self).topology.quota@.len(),
     {
