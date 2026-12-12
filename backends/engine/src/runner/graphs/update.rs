@@ -2073,10 +2073,7 @@ impl Graphs {
         if self.device.is_none() {
             return 0;
         }
-        let staging = eager
-            .max(self.input_peak())
-            .max(ALIGNMENT)
-            .next_multiple_of(ALIGNMENT);
+        let staging = self.eager_staging(eager);
         let slot = self
             .state
             .borrow()

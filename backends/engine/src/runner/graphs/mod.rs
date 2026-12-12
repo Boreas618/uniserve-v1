@@ -1940,6 +1940,47 @@ impl Graphs {
         outputs
     }
 
+    /// The page-locked bytes an eager run asked for `bytes` of staging carves ([`Graphs::run_eager`]):
+    /// at least what any profiled forward of these graphs copies from the host
+    /// ([`Graphs::input_peak`]), in whole [`ALIGNMENT`] units.
+    pub(crate) fn eager_staging(&self, bytes: u64) -> u64 {
+        bytes
+            .max(self.input_peak())
+            .max(ALIGNMENT)
+            .checked_next_multiple_of(ALIGNMENT)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The host bytes an eager run of `compute` stages ([`Graphs::run_eager`]): `compute` runs
+    /// once under the meta context that states a forward's host values ([`Graphs::prepare_inputs`]),
+    /// which launches and copies nothing, and the bytes are where its last host-to-device copy
+    /// ends, as an eager run lays its copies out in the staging. A measurement of the exact
+    /// request a later eager run of the same shapes makes, which calls no driver.
+    ///
+    /// # Errors
+    ///
+    /// What `compute` refuses.
+    pub(crate) fn eager_inputs<T, E>(
+        &self,
+        packages: Arc<dyn ops::Packages>,
+        compute: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> Result<u64>
+    where
+        Error: From<E>,
+    {
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        self.preparing.set_kernels(kernels);
+        self.preparing.reset();
+        let ran = computing(Some(&self.preparing), packages, compute).map_err(Error::from);
+        let copies = self.preparing.take_input_copies();
+        ran?;
+        Ok(copies
+            .iter()
+            .map(|copy| copy.offset().saturating_add(copy.bytes()))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
     /// (falling back to direct execution when these graphs hold no device), with `packages`, the
     /// modules of the model the runner computes with, entered ([`computing`]). Every eager run is
@@ -1969,11 +2010,8 @@ impl Graphs {
         // reserved pool) and reuse a completed buffer that fits; when every retained buffer is
         // still in flight on `cuda.stream`, carve a fresh one from the reservation without
         // blocking the worker thread.
-        let profiled_floor = usize::try_from(self.input_peak()).unwrap_or(usize::MAX);
-        let staging_bytes = staging_bytes
-            .max(profiled_floor)
-            .max(ALIGNMENT as usize)
-            .next_multiple_of(ALIGNMENT as usize);
+        let staging_bytes =
+            usize::try_from(self.eager_staging(staging_bytes as u64)).unwrap_or(usize::MAX);
         let mut reused: Option<Arc<platform::PinnedBuffer>> = None;
         {
             let mut staging = self.eager_staging.borrow_mut();

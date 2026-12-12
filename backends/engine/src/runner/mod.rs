@@ -518,6 +518,20 @@ pub trait Runner: Forward {
         self.graphs().host_staging(0)
     }
 
+    /// The page-locked host bytes the step of `batch` carves beyond what [`Runner::host_staging`]
+    /// states, measured for this batch's requests: what depends on a request's own content (an
+    /// image's frame), which the rank's load cannot know. The worker reserves them on its
+    /// background lane before it dispatches the batch, which waits for that reservation alone.
+    /// The method calls no driver. None by default.
+    ///
+    /// # Errors
+    ///
+    /// What measuring a request's staging refuses (an image the media backend cannot probe).
+    fn batch_staging(&self, batch: &ScheduleOutput) -> Result<u64> {
+        let _ = batch;
+        Ok(0)
+    }
+
     /// The forward of the runner's shape under `options` over graphs that hold no device, and
     /// the device bytes the shape allocates beside its region: what a kernel generation of those
     /// options measures by a profile run of the forward ([`Graphs::profile_run`]) before anything
