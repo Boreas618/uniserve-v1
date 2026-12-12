@@ -705,8 +705,10 @@ pub(crate) fn commit(
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
-/// regions the generation mapped are given back. Its boundary is one at which the schedulers
-/// submit nothing at all, as its switch's is ([`switch_whole`]).
+/// regions the generation mapped are given back. When `untrusted` is true, running requests are
+/// preempted and resumed from pre-trial trusted blocks even if `numerics` is unchanged. Its
+/// boundary is one at which the schedulers submit nothing at all, as its switch's is
+/// ([`switch_whole`]).
 ///
 /// # Errors
 ///
@@ -720,9 +722,8 @@ pub(crate) fn rollback(
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     served: &Generations,
-    ((generation, kept), numerics): ((u64, u64), Numerics),
-    limits: Option<&Arc<GraphLimits>>,
-    untrusted: bool,
+    (generation, untrusted): (u64, bool),
+    (kept, numerics, limits): (u64, Numerics, Option<&Arc<GraphLimits>>),
 ) -> Result<()> {
     let back = || {
         let devices = ended(

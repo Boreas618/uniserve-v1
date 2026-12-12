@@ -932,8 +932,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                 &head,
                 &binding,
                 &switch_host,
-                gpu,
-                u64::from(request_segs * SEG_UNITS) * UNIT_BYTES,
+                (gpu, u64::from(request_segs * SEG_UNITS) * UNIT_BYTES),
                 Some(wait_budget),
             )
             .expect("reclaim succeeds");
@@ -1386,9 +1385,11 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
             &head,
             &binding,
             &switch_host,
-            gpu,
-            // Both regions are required. Each has one releasable segment above its floor.
-            u64::from(2 * SEG_UNITS) * UNIT_BYTES,
+            (
+                gpu,
+                // Both regions are required. Each has one releasable segment above its floor.
+                u64::from(2 * SEG_UNITS) * UNIT_BYTES,
+            ),
             Some(Duration::from_secs(5)),
         );
         let err = result.expect_err("disconnected Stage-2 scheduler must error");
@@ -1735,8 +1736,7 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
             &head,
             &binding,
             &switch_host,
-            gpu,
-            10 * SEG_BYTES,
+            (gpu, 10 * SEG_BYTES),
             Some(Duration::from_secs(5)),
         )
         .unwrap();

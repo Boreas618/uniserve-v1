@@ -919,14 +919,14 @@ impl EpochLoop {
                     let reason = format!(
                         "generation {generation}'s buckets did not switch before its commit: {error:#}"
                     );
-                    let rolled = generation::rollback(background,
+                    let rolled = generation::rollback(
+                        background,
                         &schedulers,
                         route.as_deref(),
                         (&workers, &binding),
                         &served,
-                        ((generation, kept), kept_numerics),
-                        limits.as_ref(),
-                        true,
+                        (generation, true),
+                        (kept, kept_numerics, limits.as_ref()),
                     );
                     return CommitOutcome::RolledBack {
                         update: updating,
@@ -1112,9 +1112,8 @@ impl EpochLoop {
                     route.as_deref(),
                     (&workers, &binding),
                     &served,
-                    ((generation, kept), kept_numerics),
-                    limits.as_ref(),
-                    untrusted,
+                    (generation, untrusted),
+                    (kept, kept_numerics, limits.as_ref()),
                 );
                 if let Some(Err(error)) = switching.map(generation::Switching::finish) {
                     tracing::info!(

@@ -1434,8 +1434,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                         head,
                         binding,
                         schedulers.get(target.scheduler),
-                        target.name,
-                        (target.index, target.region, target.reserved),
+                        (target.name, target.index, target.region, target.reserved),
                         target.groups,
                         &info,
                     )?
@@ -1626,8 +1625,7 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
     head: &StorageClient,
     binding: &WeightBinding,
     ro_inbox: Option<&Sender<Message>>,
-    ro_name: &str,
-    (ro_index, ro_region, ro_reserved): (usize, u8, u32),
+    (ro_name, ro_index, ro_region, ro_reserved): (&str, usize, u8, u32),
     groups: &[GroupId],
     info: &crate::storage::pool::info::DualLayout,
 ) -> Result<Option<(usize, crate::storage::pool::info::DualLayout)>> {
