@@ -155,9 +155,6 @@ pub enum ExpandRule {
     /// Cross-frontier donor's tail was pinned by running requests (`NoPinnedDonorSpin`); waits for
     /// a deterministic [`ExpandInput::DonorFreed`] or pool growth event rather than spinning.
     DonorPinned,
-    /// `RwToRo` attempted while `ro` still holds unheld cached blocks or returning evictions
-    /// (`NoRwToRoStealWhileRoReclaimable`).
-    RoReclaimable,
     /// `RwToRo` attempted when `rw` does not exceed its `rw_high` hysteresis headroom.
     InsufficientRwHeadroom,
     /// Zero expansion units requested.
@@ -275,8 +272,6 @@ pub enum ExpandInput {
     RequestExpand {
         target_arena: u32,
         missing_units: u32,
-        /// Whether `ro` still holds unheld cached blocks or in-flight returning evictions.
-        ro_has_reclaimable: bool,
         /// Currently held units in `rw`.
         rw_held_units: u32,
         /// Step reserve headroom (in units) required in `rw`.
@@ -429,6 +424,18 @@ impl DualExpandPolicy {
                 Some(f) => Some(f.id),
                 None => None,
             },
+            None => None,
+        }
+    }
+
+    /// The expansion in flight on `arena`'s pair, or `None` when idle or unregistered: its target
+    /// and donor sides, its units and whether it draws from the free pool.
+    pub fn active_flight(&self, arena: u32) -> (flight: Option<ExpandFlight>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => self.pairs[i].in_flight,
             None => None,
         }
     }
@@ -1005,7 +1012,6 @@ impl DualExpandPolicy {
         &mut self,
         target_arena: u32,
         missing_units: u32,
-        ro_has_reclaimable: bool,
         rw_held_units: u32,
         rw_reserve_units: u32,
     )
@@ -1035,7 +1041,6 @@ impl DualExpandPolicy {
                         &&& !p.rw_resizing && !p.ro_resizing
                         &&& !p.rw_bounded && !p.ro_bounded
                         &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                        &&& (!from_free && t == p.ro_arena ==> !ro_has_reclaimable)
                         &&& (!from_free && t == p.rw_arena ==> !p.ro_donor_pinned)
                         &&& (!from_free && t == p.ro_arena ==> !p.rw_donor_pinned)
                     }
@@ -1085,11 +1090,10 @@ impl DualExpandPolicy {
             if donor_pinned {
                 return self.refuse(ExpandRule::DonorPinned);
             }
-            // NoRwToRoStealWhileRoReclaimable + bounded steady-state hysteresis on RwToRo shifts.
+            // Unified memory: `ro` takes `rw`'s surplus before it evicts a cached block, the
+            // surplus being what `rw` maps beyond its held units, its step reserve and a one-quantum
+            // hysteresis band (so `RwToRo` and `RoToRw` shifts never chase each other).
             if !is_rw {
-                if ro_has_reclaimable {
-                    return self.refuse(ExpandRule::RoReclaimable);
-                }
                 let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
                 let rw_keep: u64 = (rw_held_units as u64) + (headroom as u64);
                 let rw_high: u64 = rw_keep + (p.quantum_units as u64);
@@ -1159,7 +1163,7 @@ impl Machine for DualExpandPolicy {
 
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
         match input {
-            ExpandInput::RequestExpand { target_arena, ro_has_reclaimable, .. } => {
+            ExpandInput::RequestExpand { target_arena, .. } => {
                 &&& (pre.spec_draining() ==> post.spec_outputs()
                     == pre.spec_outputs().push(ExpandOutput::Refused {
                         rule: ExpandRule::Draining,
@@ -1180,8 +1184,7 @@ impl Machine for DualExpandPolicy {
                             &&& !p.rw_resizing && !p.ro_resizing
                             &&& !p.rw_bounded && !p.ro_bounded
                             &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                            &&& (!from_free && t == p.ro_arena ==> !ro_has_reclaimable)
-                            &&& (!from_free && t == p.rw_arena ==> !p.ro_donor_pinned)
+                                &&& (!from_free && t == p.rw_arena ==> !p.ro_donor_pinned)
                             &&& (!from_free && t == p.ro_arena ==> !p.rw_donor_pinned)
                         }
                     }
@@ -1458,16 +1461,9 @@ impl Machine for DualExpandPolicy {
             ExpandInput::RequestExpand {
                 target_arena,
                 missing_units,
-                ro_has_reclaimable,
                 rw_held_units,
                 rw_reserve_units,
-            } => self.request_expand(
-                target_arena,
-                missing_units,
-                ro_has_reclaimable,
-                rw_held_units,
-                rw_reserve_units,
-            ),
+            } => self.request_expand(target_arena, missing_units, rw_held_units, rw_reserve_units),
         }
     }
 
@@ -1484,7 +1480,7 @@ mod tests {
     use crate::machine::drain;
 
     #[test]
-    fn expand_policy_enforces_single_session_drain_reclaimable_and_event_driven_pin() {
+    fn expand_policy_enforces_single_session_drain_and_event_driven_pin() {
         let mut pol = DualExpandPolicy::new();
         pol.take(ExpandInput::RegisterPair {
             rw_arena: 0,
@@ -1501,7 +1497,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 4,
-            ro_has_reclaimable: false,
             rw_held_units: 14,
             rw_reserve_units: 2,
         });
@@ -1522,7 +1517,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 4,
-            ro_has_reclaimable: false,
             rw_held_units: 14,
             rw_reserve_units: 2,
         });
@@ -1538,27 +1532,11 @@ mod tests {
             version: 2,
         });
 
-        // 3. RwToRoStealWhileRoReclaimable rejected when ro_has_reclaimable is true.
-        pol.take(ExpandInput::RequestExpand {
-            target_arena: 1,
-            missing_units: 2,
-            ro_has_reclaimable: true,
-            rw_held_units: 0,
-            rw_reserve_units: 0,
-        });
-        assert_eq!(
-            drain(&mut pol),
-            vec![ExpandOutput::Refused {
-                rule: ExpandRule::RoReclaimable
-            }]
-        );
-
-        // 4. Event-driven donor_pinned: unchanged Resized marks donor pinned; next RequestExpand
+        // 3. Event-driven donor_pinned: unchanged Resized marks donor pinned; next RequestExpand
         // refuses with DonorPinned (zero spin, zero 2s timer); DonorFreed wakes deterministically.
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 4,
-            ro_has_reclaimable: false,
             rw_held_units: 16,
             rw_reserve_units: 2,
         });
@@ -1581,7 +1559,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 4,
-            ro_has_reclaimable: false,
             rw_held_units: 16,
             rw_reserve_units: 2,
         });
@@ -1596,7 +1573,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 4,
-            ro_has_reclaimable: false,
             rw_held_units: 16,
             rw_reserve_units: 2,
         });
@@ -1654,7 +1630,6 @@ mod tests {
             ExpandInput::RequestExpand {
                 target_arena: unknown,
                 missing_units: 4,
-                ro_has_reclaimable: false,
                 rw_held_units: 0,
                 rw_reserve_units: 0,
             },
@@ -1765,7 +1740,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 16,
-            ro_has_reclaimable: false,
             rw_held_units: 16,
             rw_reserve_units: 2,
         });
@@ -1809,7 +1783,6 @@ mod tests {
         pol.take(ExpandInput::RequestExpand {
             target_arena: 0,
             missing_units: 16,
-            ro_has_reclaimable: false,
             rw_held_units: 16,
             rw_reserve_units: 2,
         });
@@ -1886,7 +1859,6 @@ mod tests {
             pol.take(ExpandInput::RequestExpand {
                 target_arena: 1,
                 missing_units: 50,
-                ro_has_reclaimable: false,
                 rw_held_units: 30,
                 rw_reserve_units: 20,
             });
@@ -1944,7 +1916,6 @@ mod tests {
         clamped.take(ExpandInput::RequestExpand {
             target_arena: 1,
             missing_units: 500,
-            ro_has_reclaimable: false,
             rw_held_units: 30,
             rw_reserve_units: 20,
         });
