@@ -433,6 +433,18 @@ impl DualExpandPolicy {
         }
     }
 
+    /// The expansion in flight on `arena`'s pair, or `None` when idle or unregistered: its target
+    /// and donor sides, its units and whether it draws from the free pool.
+    pub fn active_flight(&self, arena: u32) -> (flight: Option<ExpandFlight>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => self.pairs[i].in_flight,
+            None => None,
+        }
+    }
+
     /// Unmapped free pool units remaining for the pair containing `arena`, or `None` when
     /// unregistered.
     pub fn free_units(&self, arena: u32) -> (u: Option<u32>)
