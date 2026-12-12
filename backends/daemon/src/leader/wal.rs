@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::replay_buffer::{ReplayBuffer, TokenRangeSource, WalRowRef};
 use crate::engine::client::{
-    EngineClient, EventStream, StateSeeds, StreamCancelCause, SubmitError,
+    EngineClient, EventStream, Landing, StateSeeds, StreamCancelCause, SubmitError,
 };
 use crate::engine::hold::RequestHold;
 use crate::node::choices::ChoiceSnapshot;
@@ -1000,6 +1000,7 @@ impl Migrator {
             prompt_positions: 0,
             repeated_positions: 0,
             migrated_at: None,
+            landing: None,
             open: true,
             wal_id,
             wal: self.wal.clone(),
@@ -1093,6 +1094,7 @@ impl Migrator {
             repeated_positions: usize::try_from(continuity.repeated_positions)
                 .unwrap_or(usize::MAX),
             migrated_at: None,
+            landing: None,
             open: true,
             wal_id,
             wal: self.wal.clone(),
@@ -1465,6 +1467,11 @@ pub struct RequestEvents {
     /// When the request's last migration began, until the engine that serves
     /// it next delivers its first token.
     migrated_at: Option<Instant>,
+    /// The interest of the engine the request last left in its continuation, held until the
+    /// engine that serves it now sends its first event or the request ends: the engine it left
+    /// stays of use to it until then, as it may still read what that engine lent it
+    /// ([`EngineClient::handed_back`]).
+    landing: Option<Landing>,
     /// Whether the request may still be cancelled.
     open: bool,
     /// Stable request key used in [`Wal`] and [`ReplayBuffer`].
@@ -1558,6 +1565,12 @@ impl RequestEvents {
     /// Takes `event` as a migration or a commit boundary when it is one, and returns
     /// what the consumer receives of it otherwise ([`Self::unrepeated`]).
     fn pends(&mut self, event: Event) -> Option<Event> {
+        // Any event of the engine that serves the request now but its migration shows the
+        // continuation admitted there, past the import of what the engine it left lent it: that
+        // engine is of no more use to it.
+        if !matches!(event, Event::Migratable { .. }) {
+            self.landing = None;
+        }
         match event {
             // A media request's continuation finds its trajectory by key: the stored steps
             // the event states are not part of its record.
@@ -2075,6 +2088,8 @@ impl RequestEvents {
         if let Some(target) = routed {
             self.hold = Some(target.first.hold);
         }
+        // The engine the request left stays of use to it until its continuation lands.
+        self.landing = self.stream.as_mut().map(EventStream::landing);
         self.continue_on(stream);
         self.resumed = true;
         self.migrated_at = Some(started);
@@ -2101,6 +2116,7 @@ impl RequestEvents {
     /// Ends the stream on its side.
     fn finish(&mut self) {
         self.open = false;
+        self.landing = None;
         self.detach_replay_log_and_clear_entry();
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);

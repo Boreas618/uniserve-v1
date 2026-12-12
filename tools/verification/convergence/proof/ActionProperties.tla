@@ -53,10 +53,10 @@ LEMMA Frame ==
     BY <1>8 DEF Perform, RoutesKept
   <1>9. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  RoutesKept
       BY <1>9
     <2>1. CASE Receive(l)
@@ -75,8 +75,8 @@ LEMMA Frame ==
       BY <2>7 DEF Undeliver, blockVars, RoutesKept
     <2>8. CASE GiveBack(l)
       BY <2>8 DEF GiveBack, RoutesKept
-    <2>9. CASE Drained(l)
-      BY <2>9 DEF Drained, blockVars, RoutesKept
+    <2>9. CASE Drained(l) \/ HandBack(l)
+      BY <2>9 DEF Drained, HandBack, blockVars, RoutesKept
     <2>10. CASE Run(l)
       BY <2>10 DEF Run, blockVars, RoutesKept
     <2>11. CASE \E b \in Buckets : Install(l, b)

@@ -444,6 +444,10 @@ pub(super) struct EpochFollow {
     relaunched: Vec<Option<Result<Vec<u64>, String>>>,
     returned: bool,
     wal_settled: bool,
+    /// The targets of a rollback whose hand-back this follower awaits, by launch: each watch
+    /// tells the updater once its target is of no use to any request
+    /// ([`Self::watch_handed_back`]), and ends with the follower.
+    handing_back: BTreeMap<u64, tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 impl EpochFollow {
@@ -489,6 +493,41 @@ impl EpochFollow {
             relaunched: vec![None; previous_len],
             returned: false,
             wal_settled: false,
+            handing_back: BTreeMap::new(),
+        }
+    }
+
+    /// Once the update rolls back, awaits for each target that no request needs it any more
+    /// ([`EngineClient::handed_back`]) and tells the updater ([`crate::updates::Updater::handed_back`]),
+    /// which then stops it without waiting for the target's own `Drained`: the deployment routes
+    /// no new request to a target the update returned from, so the target's requests can only
+    /// end or continue on the engines that serve again. Each target is watched once.
+    fn watch_handed_back(
+        &mut self,
+        updater: &Arc<crate::updates::Updater>,
+        clients: &[Arc<EngineClient>],
+    ) {
+        for client in clients {
+            let (Some(host), Some(launch)) = (client.host(), client.engine()) else {
+                continue;
+            };
+            if self.handing_back.contains_key(&launch) {
+                continue;
+            }
+            let host = host.to_owned();
+            let client = Arc::clone(client);
+            let updater = Arc::clone(updater);
+            let watch = tokio::spawn(async move {
+                client.handed_back().await;
+                info!(
+                    host = %host,
+                    launch,
+                    "a target the update returned from holds no request any more"
+                );
+                updater.handed_back(&host, launch);
+            });
+            self.handing_back
+                .insert(launch, tokio_util::task::AbortOnDropHandle::new(watch));
         }
     }
 
@@ -1259,6 +1298,7 @@ impl Replicas {
                 );
             }
             if follow.returned {
+                follow.watch_handed_back(updater, &clients);
                 follow.revoke_unproven(updater, &clients).await;
             }
             tokio::select! {

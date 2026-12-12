@@ -790,6 +790,53 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     assert!(deployment.updater.unavailable(&deployment.target).is_some());
 }
 
+/// A rollback whose target never reports `Drained` ends once the daemon accounts that the target
+/// holds no request ([`Updater::handed_back`]): the target is stopped, its storage retired, and
+/// the deployment takes its next update.
+#[test]
+fn a_rollback_ends_on_the_targets_hand_back_without_its_drained() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment.engines.engine(PREVIOUS).withhold();
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
+    deployment.entered();
+    // The target's drain never ends: none of its reports from here on reach the daemon.
+    deployment.engines.engine(SPAWNED).withhold();
+
+    deployment
+        .updater
+        .rollback(decision("the model no longer responds usefully"))
+        .expect("an update is in flight");
+    deployment.run();
+    deployment.release(PREVIOUS);
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(
+        names(&deployment.engines.received(SPAWNED)),
+        ["promote", "drain"]
+    );
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
+    assert!(deployment.engines.stops().is_empty());
+
+    deployment.updater.handed_back(HOST, SPAWNED);
+    deployment.run();
+    assert_eq!(deployment.entered(), ["switching", "rolled_back"]);
+    assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
+    let retiring = deployment
+        .engines
+        .claims()
+        .pop()
+        .expect("the rollback's claim");
+    assert_eq!((retiring.epoch, retiring.retire), (SERVING, vec![TARGET]));
+    assert_eq!(deployment.updater.in_flight(), None);
+
+    let next = deployment.epoch(2, LONG);
+    deployment
+        .updater
+        .apply(next)
+        .expect("the deployment takes its next update");
+}
+
 /// A report of `batches` batches of `step_us` each, one query token apiece.
 fn steps(step_us: u64, batches: u64) -> SchedulerStats {
     SchedulerStats {
@@ -1930,13 +1977,7 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
     deployment.settle();
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Preparing)));
     // An active (non-terminal) update fails immediately.
-    assert!(
-        deployment
-            .updater
-            .wait_quiescent(Duration::from_secs(5))
-            .await
-            .is_err()
-    );
+    assert!(deployment.updater.wait_quiescent().await.is_err());
 
     // Target exits during prepare -> enters Stage::Abandoned with cleanup effects pending until
     // `deployment.run()` drives them to completion.
@@ -1946,7 +1987,7 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
     // Waiting on an abandoned update blocks for cleanup instead of failing immediately.
     let pending = tokio::time::timeout(
         Duration::from_millis(50),
-        deployment.updater.wait_quiescent(Duration::from_secs(5)),
+        deployment.updater.wait_quiescent(),
     )
     .await;
     assert!(
@@ -1957,7 +1998,7 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
     deployment.run();
     deployment
         .updater
-        .wait_quiescent(Duration::from_secs(5))
+        .wait_quiescent()
         .await
         .expect("wait_quiescent succeeds once abandoned cleanup completes");
     assert_eq!(deployment.updater.in_flight(), None);

@@ -30,6 +30,7 @@ configs = [
   "MC_GenerationWake", "MC_Recovery", "MC_Leadership", "MC_Shared", "MC_Generation",
   "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver",
   "MC_GenerationQuiet", "MC_Borrow", "MC_Epoch", "MC_Replicas", "MC_EpochFaults",
+  "MC_RollbackEnds",
 ]
 
 [suite.parts.hazards]
@@ -50,6 +51,7 @@ hazards = [
   { module = "MC_Borrow", hazards = "KeepCopied", expected = "CopiesReleased" },
   { module = "MC_Replicas", hazards = "RoleFlush", expected = "Holding|Faithful|RoleOnly" },
   { module = "MC_Unproven", hazards = "ReclaimUnproven", expected = "Holding|Faithful" },
+  { module = "MC_RollbackEnds", hazards = "NoHandBack", expected = "RollbackEnds" },
   { module = "MC_Lease", hazards = "ExpireEarly", expected = "Holding|Faithful" },
   { module = "MC_Recovery", hazards = "RetainUnproven", expected = "Holding|Faithful" },
   { module = "MC_Recovery", hazards = "ServeUnstarted", expected = "RoutedStarted" },
