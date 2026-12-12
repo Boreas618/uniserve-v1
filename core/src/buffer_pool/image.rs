@@ -59,7 +59,11 @@ use super::{
 /// Format 22 states each ledger's pending step-end `migrate` (`LedgerSnapshot::pending_migrate`),
 /// which a format-21 image leaves out: a pool restored from such an image asks no step-end
 /// `migrate` the imaged pool had pending.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 22);
+///
+/// Format 25 states the lends transferred to their importing sessions (`Snapshot::transfers`),
+/// which no older format can state: a pool with a transfer standing writes no image of an older
+/// format until the transfer ends.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 25);
 
 verus! {
 
@@ -98,9 +102,6 @@ pub struct Snapshot {
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     pub(crate) follows: Vec<((QueueId, RequestId), Follow)>,
     pub(crate) peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)>,
-    /// The lends transferred to their importing sessions, by the lender's name.
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
-    pub(crate) transfers: Vec<((ClientId, OwnerId), Transfer)>,
     /// The ledger of every queue pair that owns arenas.
     pub(crate) ledgers: Vec<LedgerSnapshot>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
@@ -116,6 +117,12 @@ pub struct Snapshot {
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
     /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
+    /// The lends transferred to their importing sessions, by the lender's name. `None` in an
+    /// image of a format before 25, which has no such field: the field is then left out of the
+    /// encoding, and a pool restored from it has no transfer ([`Snapshot::express`]). It is the
+    /// last field, so an image an earlier build wrote reads with it absent.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) transfers: Option<Vec<((ClientId, OwnerId), Transfer)>>,
 }
 
 // -------------------------------------------------------------------------
@@ -330,7 +337,10 @@ impl Snapshot {
             borrows: pairs_map(self.borrows@),
             follows: pairs_map(self.follows@),
             peer_follows: pairs_map(self.peer_follows@),
-            transfers: pairs_map(self.transfers@),
+            transfers: match self.transfers {
+                Some(transfers) => pairs_map(transfers@),
+                None => Map::empty(),
+            },
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
@@ -2167,7 +2177,10 @@ impl BufferPool {
         let borrows = pairs_into_map(raw_borrows);
         let follows = pairs_into_map(raw_follows);
         let peer_follows = pairs_into_map(raw_peer_follows);
-        let transfers = raw_transfers;
+        let transfers = match raw_transfers {
+            Some(transfers) => transfers,
+            None => Vec::new(),
+        };
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
@@ -2836,7 +2849,6 @@ impl BufferPool {
             borrows,
             follows,
             peer_follows,
-            transfers,
             ledgers,
             placing,
             places,
@@ -2844,6 +2856,7 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
+            transfers: Some(transfers),
         })
     }
 
@@ -2869,6 +2882,10 @@ impl BufferPool {
 /// (`LedgerSnapshot::pending_migrate`).
 const PENDING_MIGRATE: u32 = 22;
 
+/// The first image format that states the lends transferred to their importing sessions
+/// (`Snapshot::transfers`).
+const TRANSFERS: u32 = 25;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -2878,9 +2895,23 @@ impl Snapshot {
     ///
     /// Refuses, changing nothing, a state that `format` cannot state, which the pool leaves by
     /// itself: a ledger whose step-end `migrate` waits for the open question to close
-    /// (`Arenas::pending_migrate`) in a format before 22. The snapshot of the pool once the
-    /// question closed, which asks that `migrate`, can be stated.
+    /// (`Arenas::pending_migrate`) in a format before 22, and a lend transferred to its
+    /// importing session ([`BufferPool::transfer_lend`]) in a format before 25. The snapshot of
+    /// the pool once the question closed, which asks that `migrate`, can be stated, and so can
+    /// the snapshot of the pool once its transfers ended. Every refusal returns before anything
+    /// changes.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < TRANSFERS
+            && self
+                .transfers
+                .as_ref()
+                .is_some_and(|transfers| !transfers.is_empty())
+        {
+            return Err(format!(
+                "a lend is transferred to its importing session, which an image of format \
+                 {format} cannot state"
+            ));
+        }
         if format < PENDING_MIGRATE {
             if self
                 .ledgers
@@ -2895,6 +2926,9 @@ impl Snapshot {
             for ledger in &mut self.ledgers {
                 ledger.pending_migrate = None;
             }
+        }
+        if format < TRANSFERS {
+            self.transfers = None;
         }
         Ok(())
     }
