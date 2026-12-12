@@ -20,6 +20,8 @@ fn adopt_serving(u: &mut Updater) {
             },
         )],
         unavailable: Vec::new(),
+        retire: Vec::new(),
+        held: Vec::new(),
     });
     let _ = drain(u);
 }
@@ -1628,6 +1630,260 @@ fn failed_revoke_during_epoch_rollback_retains_storage_and_settles_without_livel
     });
     assert_eq!(u.in_flight(), Some((1, Stage::Preparing)));
     assert!(u.check().is_ok());
+}
+
+/// The serving engine of epoch 1 that `epoch_spec`'s updates move from, as the backend states the
+/// layout that serves for a retirement.
+fn serving_node() -> Node {
+    Node::new(
+        "host-0".to_owned(),
+        0,
+        4,
+        4,
+        vec![Scope {
+            group: "model".to_owned(),
+            rank: 0,
+        }],
+        "L0".to_owned(),
+        1,
+    )
+}
+
+/// Abandons the epoch update to epoch 2 (target launch 10) before its target parks, with the
+/// target's stop ending without proof, and takes every effect it asks; returns the time reached.
+/// The update ends with epoch 2's storage held for the target.
+fn abandon_with_unproven_target(u: &mut Updater) -> u64 {
+    u.take(Input::Apply {
+        spec: epoch_spec(1, 2, WHOLE, false),
+        now_ns: 10,
+    });
+    let mut outputs = drain(u);
+    let mut t = 20u64;
+    let mut stop = None;
+    let mut released = Vec::new();
+    let mut ended = None;
+    let mut abandoned = false;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::HoldSanitizer(h) if h.held() => u.take(h.done(t)),
+                Output::HoldSanitizer(h) => released.push(h),
+                Output::Spawn(s) => u.take(s.started(t)),
+                Output::Claim(c) => {
+                    assert!(
+                        !c.retire().contains(&2),
+                        "no claim retires the epoch an unproven target may use: {:?}",
+                        c.retire()
+                    );
+                    u.take(c.claimed(t));
+                }
+                Output::Stop(s) => stop = Some(s),
+                Output::UpdateEnded {
+                    stage, snapshot, ..
+                } => ended = Some((stage, *snapshot)),
+                _ => continue,
+            }
+            t += 10;
+            stepped = true;
+        }
+        if !abandoned && u.in_flight() == Some((1, Stage::Preparing)) && !stepped {
+            abandoned = true;
+            u.take(Input::Rollback {
+                failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+                now_ns: t,
+            });
+            stepped = true;
+        }
+        if let Some(s) = stop.take() {
+            assert_eq!(s.launch(), 10);
+            u.take(s.unknown("the target's process did not end in time".to_owned(), t));
+            stepped = true;
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(u);
+    }
+    let (stage, snapshot) = ended.expect("the abandoned update ends");
+    assert_eq!(stage, Stage::Abandoned);
+    assert!(
+        snapshot
+            .storage_kept
+            .iter()
+            .any(|kept| kept.contains("epoch 2")),
+        "{:?}",
+        snapshot.storage_kept
+    );
+    for h in released {
+        u.take(h.done(t));
+    }
+    let _ = drain(u);
+    t
+}
+
+/// The exit of the engine of launch `launch`, which its node reaped, at `now_ns`.
+fn exit_of(launch: u64, now_ns: u64) -> Input {
+    Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-0".to_owned(),
+            launch,
+            status: "exit status: 1".to_owned(),
+            reason: String::new(),
+        }],
+        now_ns,
+    }
+}
+
+/// The storage of an abandoned epoch update's target whose stop proved nothing stays held past
+/// the update, and is retired once the target's exit proves it ended, though no update is in
+/// flight then: the exit names the epoch retirable, and the serving layout the backend states
+/// retires it by claims of its own, during which no update starts. A daemon's next image that
+/// takes over the storage held frees it as the image that held it would have.
+#[test]
+fn an_abandoned_epoch_is_retired_once_its_unproven_target_exits_with_no_update_in_flight() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let t = abandon_with_unproven_target(&mut u);
+    assert!(u.is_quiescent());
+    assert_eq!(u.held(), [(2, 10)]);
+    assert!(u.retiring().is_empty());
+
+    // The daemon's next image takes over what this one held, and nothing else.
+    let mut next = Updater::new();
+    next.take(Input::Adopt {
+        records: u.epochs().into_iter().collect(),
+        unavailable: Vec::new(),
+        retire: u.retiring().to_vec(),
+        held: u.held().to_vec(),
+    });
+    let _ = drain(&mut next);
+    assert_eq!(next.held(), [(2, 10)]);
+
+    // The target's process exits while no update is in flight: its end is proven, and epoch 2
+    // awaits retirement.
+    next.take(exit_of(10, t));
+    assert_eq!(
+        drain(&mut next),
+        vec![Output::Retirable { epochs: vec![2] }]
+    );
+    assert!(next.held().is_empty());
+    assert_eq!(next.retiring(), [2]);
+
+    // The backend states the layout that serves: epoch 1 claims its host, retiring epoch 2.
+    next.take(Input::Retire {
+        nodes: vec![serving_node()],
+        hosts: vec!["host-0".to_owned()],
+    });
+    let mut outputs = drain(&mut next);
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let Some(Output::Claim(claim)) = outputs.pop() else {
+        panic!("the retirement claims its host");
+    };
+    assert_eq!(claim.host(), "host-0");
+    assert_eq!(claim.epoch(), 1);
+    assert_eq!(claim.retire(), [2]);
+    assert!(!next.is_quiescent());
+
+    // No update starts while the retirement's claims are in flight.
+    next.take(Input::Apply {
+        spec: epoch_spec(2, 3, WHOLE, false),
+        now_ns: t + 10,
+    });
+    assert_eq!(drain(&mut next), vec![Output::RefusedInProgress]);
+    assert!(next.in_flight().is_none());
+
+    // The host retires epoch 2: its storage returns, and nothing awaits retirement.
+    next.take(claim.claimed(t + 20));
+    let outputs = drain(&mut next);
+    assert!(
+        outputs.contains(&Output::Retired {
+            epochs: vec![2],
+            retired: true,
+            reason: String::new(),
+        }),
+        "{outputs:?}"
+    );
+    assert!(next.retiring().is_empty());
+    assert!(next.is_quiescent());
+    assert_eq!(next.refusals(), 0);
+    assert!(next.check().is_ok());
+}
+
+/// A retirement whose claim a host refuses leaves the epochs awaiting retirement, and the next
+/// epoch update's first claim retires them; a retirement stated while an update is in flight
+/// changes nothing.
+#[test]
+fn a_refused_retirement_leaves_the_epoch_to_the_next_epoch_update() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let t = abandon_with_unproven_target(&mut u);
+    u.take(exit_of(10, t));
+    let _ = drain(&mut u);
+    assert_eq!(u.retiring(), [2]);
+
+    u.take(Input::Retire {
+        nodes: vec![serving_node()],
+        hosts: vec!["host-0".to_owned()],
+    });
+    let Some(Output::Claim(claim)) = drain(&mut u).pop() else {
+        panic!("the retirement claims its host");
+    };
+    u.take(claim.refused("the Storage Server refused the claim".to_owned(), t + 10));
+    let outputs = drain(&mut u);
+    assert!(
+        outputs.iter().any(|out| matches!(
+            out,
+            Output::Retired { epochs, retired: false, reason }
+                if epochs == &[2] && reason.contains("refused the claim")
+        )),
+        "{outputs:?}"
+    );
+    assert_eq!(u.retiring(), [2]);
+    assert!(u.is_quiescent());
+
+    // The next epoch update's first claim retires epoch 2; a retirement stated meanwhile
+    // changes nothing.
+    let mut spec = epoch_spec(2, 3, WHOLE, false);
+    if let UpdateForm::Epoch(plan) = &mut spec.form {
+        plan.launches[0].launch = 11;
+        plan.launches[0].head = 11;
+    }
+    u.take(Input::Apply {
+        spec,
+        now_ns: t + 20,
+    });
+    let mut outputs = drain(&mut u);
+    u.take(Input::Retire {
+        nodes: vec![serving_node()],
+        hosts: vec!["host-0".to_owned()],
+    });
+    assert!(drain(&mut u).is_empty());
+    let mut first_claim = None;
+    while first_claim.is_none() {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::HoldSanitizer(h) => u.take(h.done(t)),
+                Output::Spawn(s) => u.take(s.started(t)),
+                Output::Claim(c) => {
+                    first_claim = Some(c);
+                    break;
+                }
+                _ => continue,
+            }
+            stepped = true;
+        }
+        if first_claim.is_none() {
+            assert!(stepped, "the epoch update claims its target epoch");
+            outputs = drain(&mut u);
+        }
+    }
+    let claim = first_claim.expect("the first claim");
+    assert_eq!(claim.epoch(), 3);
+    assert_eq!(claim.retire(), [2]);
+    assert!(u.retiring().is_empty());
+    assert_eq!(u.refusals(), 0);
 }
 
 /// A late `Publish::failed` from an earlier committed epoch update must not pollute a subsequent

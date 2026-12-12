@@ -16,7 +16,7 @@ modules = [
   "updater::transitions::prepare", "updater::transitions::programs",
   "updater::transitions::progress", "updater::transitions::recovery",
   "updater::transitions::reports", "updater::transitions::retention",
-  "updater::transitions::rollback",
+  "updater::transitions::retirement", "updater::transitions::rollback",
 ]
 
 [suite]
@@ -30,7 +30,7 @@ configs = [
   "MC_GenerationWake", "MC_Recovery", "MC_Leadership", "MC_Shared", "MC_Generation",
   "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver",
   "MC_GenerationQuiet", "MC_Borrow", "MC_Epoch", "MC_Replicas", "MC_EpochFaults",
-  "MC_RollbackEnds",
+  "MC_RollbackEnds", "MC_KeptRetired",
 ]
 
 [suite.parts.hazards]
@@ -52,6 +52,7 @@ hazards = [
   { module = "MC_Replicas", hazards = "RoleFlush", expected = "Holding|Faithful|RoleOnly" },
   { module = "MC_Unproven", hazards = "ReclaimUnproven", expected = "Holding|Faithful" },
   { module = "MC_RollbackEnds", hazards = "NoHandBack", expected = "RollbackEnds" },
+  { module = "MC_KeptRetired", hazards = "DropIdleExits", expected = "KeptRetired" },
   { module = "MC_Lease", hazards = "ExpireEarly", expected = "Holding|Faithful" },
   { module = "MC_Recovery", hazards = "RetainUnproven", expected = "Holding|Faithful" },
   { module = "MC_Recovery", hazards = "ServeUnstarted", expected = "RoutedStarted" },

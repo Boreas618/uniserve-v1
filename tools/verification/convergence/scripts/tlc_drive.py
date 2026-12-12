@@ -73,6 +73,7 @@ DAEMON_ACTIONS = {
     "Wake",
     "TakeEnd",
     "RetainWeights",
+    "RetireKept",
 }
 
 
@@ -96,7 +97,8 @@ def simulate(
     name = f"Drive{config.replace('_', '')}"
     (run / f"{name}.tla").write_text(
         f"---- MODULE {name} ----\nEXTENDS {config}\n"
-        f'ASSUME PrintT(<<"constants", [plan |-> Plan, retention |-> Retention, recs |-> Recs0]>>)\n'
+        f'ASSUME PrintT(<<"constants", [plan |-> Plan, retention |-> Retention, recs |-> Recs0,\n'
+        f'                              info |-> Info, relaunch |-> Relaunch]>>)\n'
         "====\n"
     )
     (run / f"{name}.cfg").write_text(
@@ -274,7 +276,62 @@ def daemon_input(
             "epochs": retention["epochs"],
             "hosts": [host(x) for x in retention["hosts"]],
         }
+    if action == "RetireKept":
+        return retire_input(pre, constants)
     raise ValueError(f"{action} gives the daemon no input")
+
+
+def function(value: Any) -> dict[Any, Any]:
+    """A TLC function as a dictionary, a sequence's indices counting from 1."""
+    if isinstance(value, dict) and "$fn" in value:
+        return dict(value["$fn"])
+    return dict(enumerate(value, start=1))
+
+
+def members(value: Any) -> list[Any]:
+    """The elements of a TLC set or sequence."""
+    if isinstance(value, dict) and "$set" in value:
+        return list(value["$set"])
+    return list(value)
+
+
+def retire_input(pre: dict[str, Any], constants: dict[str, Any]) -> dict[str, Any]:
+    """The serving layout the leader states for a retirement (`Convergence.tla` `RetireKept`):
+    every live engine of the epoch its replica routes to, with the scopes the plan states for its
+    launch or for the launch it was started again in the place of, and the hosts of those engines
+    and of the engines of the epochs to retire."""
+    info = function(constants["info"])
+    relaunch = function(constants["relaunch"])
+    eng = function(pre["eng"])
+    route = function(pre["route"])
+
+    def plan_scopes(launch: int) -> list[Any]:
+        scopes: set[Any] = set()
+        for update in constants["plan"]:
+            for node in members(update.get("nodes", [])) + members(update.get("launches", [])):
+                if node["launch"] == launch:
+                    scopes.update(members(node["scopes"]))
+        return sorted(scopes)
+
+    def scopes_of(launch: int) -> list[Any]:
+        origins = [p for p, l in relaunch.items() if l == launch]
+        return plan_scopes(origins[0] if origins else launch)
+
+    serving = sorted(
+        l for l, x in info.items()
+        if eng[l]["life"] == "serving" and route[x["replica"]] == x["epoch"]
+    )
+    nodes = [
+        {"launch": l, "host": host(info[l]["host"]), "head": info[l]["head"],
+         "layout": info[l]["layout"], "epoch": info[l]["epoch"], "scopes": scopes_of(l),
+         "gen": 0, "shares": "none"}
+        for l in serving
+    ]
+    retiring = set(members(pre["d"]["retire"]))
+    hosts = {info[l]["host"] for l in serving} | {
+        x["host"] for x in info.values() if x["epoch"] in retiring
+    }
+    return {"k": "retire", "nodes": nodes, "hosts": [host(h) for h in sorted(hosts)]}
 
 
 def replay_steps(

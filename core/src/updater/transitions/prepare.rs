@@ -12,8 +12,9 @@ impl Updater {
             old(self).wf(),
         ensures
             Self::step_wf(*old(self), *final(self)),
-            old(self).active.is_some() ==> final(self).spec_view() == old(self).spec_view(),
-            old(self).active.is_none() ==> match &spec.form {
+            old(self).active.is_some() || old(self).retire.claims.is_some()
+                ==> final(self).spec_view() == old(self).spec_view(),
+            old(self).active.is_none() && old(self).retire.claims.is_none() ==> match &spec.form {
                 UpdateForm::Generation | UpdateForm::Program { .. } => spec_updater_start_generation(
                     old(self).spec_view(),
                     final(self).spec_view(),
@@ -33,7 +34,8 @@ impl Updater {
                 ),
             },
     {
-        if self.active.is_some() {
+        // One update at a time, and none while a retirement's claims are in flight.
+        if self.active.is_some() || self.retire.claims.is_some() {
             self.emit(Output::RefusedInProgress);
             return;
         }
@@ -71,8 +73,8 @@ impl Updater {
             UpdateForm::Epoch(plan) => {
                 // The epochs earlier updates dropped, whose engines were proven ended: the
                 // update's first claim retires them.
-                let retire = clone_u64_vec(self.retire.as_slice());
-                self.retire.clear();
+                let retire = clone_u64_vec(self.retire.queued.as_slice());
+                self.retire.queued.clear();
                 ActiveForm::Epoch(Box::new(EpochTrial {
                     plan: *plan,
                     retire,
@@ -109,6 +111,7 @@ impl Updater {
                 self.ended@ == old(self).ended@,
                 self.active.is_none(),
                 self.continuation.is_none(),
+                self.retire.claims.is_none(),
                 !self.trial_observing,
             decreases spec.nodes@.len() - i,
         {

@@ -446,9 +446,18 @@ impl Processes {
     }
 
     /// Whether the nodes' reply to `stop` proves its process ended: a node reaped it and names
-    /// it among the exited (`Ok`); otherwise why its end is not proven.
-    pub(crate) fn stopped(stop: &core::Stop, reply: Option<&process::Reply>) -> Result<(), String> {
+    /// it among the exited, or its node had reaped it already, which its exit this daemon read
+    /// states (`Ok`); otherwise why its end is not proven. A process that exited before the stop
+    /// reached its node is one the node no longer runs, so its reply names it among none.
+    pub(crate) fn stopped(
+        &self,
+        stop: &core::Stop,
+        reply: Option<&process::Reply>,
+    ) -> Result<(), String> {
         let launch = stop.launch();
+        if self.launches.get(&launch).is_some_and(|known| known.ended) {
+            return Ok(());
+        }
         let Some(reply) = reply else {
             return Err(format!(
                 "no node replied in time to the stop of the engine of launch generation {launch}"
@@ -641,6 +650,15 @@ impl Processes {
                 })
                 .collect(),
         }
+    }
+
+    /// The hosts an engine of any of `epochs` ran on, as this updater knows the launches.
+    pub(crate) fn hosts_of(&self, epochs: &BTreeSet<u64>) -> BTreeSet<String> {
+        self.launches
+            .values()
+            .filter(|launch| launch.epoch.is_some_and(|epoch| epochs.contains(&epoch)))
+            .map(|launch| launch.host.clone())
+            .collect()
     }
 
     /// Every launch this updater knows, ended or not, for the leader's next image to take over
@@ -971,7 +989,7 @@ mod tests {
         let id = processes.send_stop(&stop).expect("the stop is sent");
         let stopped = reply(&mut processes, id);
         assert_eq!(engines.stops(), vec![Some(7)]);
-        assert_eq!(Processes::stopped(&stop, Some(&stopped)), Ok(()));
+        assert_eq!(processes.stopped(&stop, Some(&stopped)), Ok(()));
         engines.exit("n0", 7, "exit status: 0");
         engines.exit("n0", 8, "signal: 11");
         let events = processes.events();
@@ -1076,8 +1094,9 @@ mod tests {
 
     /// A stop whose node names its process as not exited, and one no node replied to in time,
     /// prove no end of it.
-    #[test]
-    fn a_stop_without_the_nodes_reaping_proves_nothing() {
+    #[tokio::test]
+    async fn a_stop_without_the_nodes_reaping_proves_nothing() {
+        let (_, _, processes) = processes();
         let stop = core::replayed::stop(3, "engine", 7);
         let unreaped = process::Reply {
             id: 1,
@@ -1087,17 +1106,38 @@ mod tests {
             })),
             lost: false,
         };
-        assert!(Processes::stopped(&stop, Some(&unreaped)).is_err());
+        assert!(processes.stopped(&stop, Some(&unreaped)).is_err());
         let lost = process::Reply {
             id: 1,
             error: "the daemon of node 1 (n1) was lost before it replied".to_owned(),
             kind: Some(process::reply::Kind::Stopped(process::Stopped::default())),
             lost: false,
         };
-        let reason =
-            Processes::stopped(&stop, Some(&lost)).expect_err("a lost node proves nothing");
+        let reason = processes
+            .stopped(&stop, Some(&lost))
+            .expect_err("a lost node proves nothing");
         assert!(reason.contains("was lost"), "{reason}");
-        assert!(Processes::stopped(&stop, None).is_err());
+        assert!(processes.stopped(&stop, None).is_err());
+    }
+
+    /// A stop of an engine whose exit its node reported before the stop reached it proves its
+    /// end, though the node, which runs it no more, names it among none it stopped.
+    #[tokio::test]
+    async fn a_stop_of_an_engine_reaped_already_proves_its_end() {
+        let (_, engines, mut processes) = processes();
+        start(&mut processes, &spawn("n0", 7), &launch());
+        engines.exit("n0", 7, "signal: 9");
+        processes.events();
+        let stop = core::replayed::stop(3, "engine", 7);
+        let none = process::Reply {
+            id: 1,
+            error: String::new(),
+            kind: Some(process::reply::Kind::Stopped(process::Stopped {
+                exited: Vec::new(),
+            })),
+            lost: false,
+        };
+        assert_eq!(processes.stopped(&stop, Some(&none)), Ok(()));
     }
 
     /// A claim names the deployment, the epoch, its scopes and what it

@@ -637,11 +637,15 @@ pub struct Done {
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
-    /// Take the epochs and unavailable marks the deployment carries over: the
-    /// epoch its first launch serves, or the records a daemon's previous image held.
+    /// Take the epochs, unavailable marks and storage awaiting retirement the deployment carries
+    /// over: the epoch its first launch serves, or what a daemon's previous image held. `retire`
+    /// joins the epochs awaiting retirement ([`Updater::retiring`]), and `held` the storage held
+    /// for engines not proven ended ([`Updater::held`]).
     Adopt {
         records: Vec<(u64, EpochRecord)>,
         unavailable: Vec<UnavailableMark>,
+        retire: Vec<u64>,
+        held: Vec<(u64, u64)>,
     },
     /// Start a new update (`UpdateSpec`) at monotonic time `now_ns`.
     Apply { spec: UpdateSpec, now_ns: u64 },
@@ -686,6 +690,16 @@ pub enum Input {
         epochs: Vec<u64>,
         hosts: Vec<String>,
     },
+    /// Retire the epochs awaiting retirement ([`Updater::retiring`]) on the layout that serves
+    /// now: `nodes` are the serving engines, each executing the epoch its replica serves, as an
+    /// update's start states them, and `hosts` every host to claim on (those of `nodes` and
+    /// those the epochs to retire ran on). Each serving epoch, ascending, is claimed on every
+    /// host keeping the scopes it executes there, and every claim retires the epochs awaiting
+    /// retirement; once the claims ended, the epochs are retired when none was refused. The
+    /// backend states it once nothing is in flight: while an update, a retention or another
+    /// retirement is, or when no epoch awaits retirement, it changes nothing. Its end is
+    /// [`Output::Retired`].
+    Retire { nodes: Vec<Node>, hosts: Vec<String> },
     /// The step options of the epoch update in flight change: how migrated requests continue,
     /// and the thousandths of new requests the targets take, which change until the previous
     /// epoch drains ([`EpochPlan::share`]). Any other update, and one that turned back or ended,
@@ -811,13 +825,26 @@ pub enum Output {
         retire: Vec<u64>,
         snapshot: Box<UpdateSnapshot>,
     },
-    /// Refuse [`Input::Apply`] because another update is already in flight.
+    /// Refuse [`Input::Apply`] because another update, or the claims of a retirement
+    /// ([`Input::Retire`]), are in flight.
     RefusedInProgress,
     /// The retention [`Input::Retain`] asked for ended: the hosts kept the weights of `epochs`
     /// and released the rest of their storage (`kept`), or why they did not or did not all.
     Retained {
         epochs: Vec<u64>,
         kept: bool,
+        reason: String,
+    },
+    /// Notify that `epochs` joined the epochs awaiting retirement outside an update's claims: the
+    /// exits of their engines proved them ended, or a daemon's previous image left them awaiting
+    /// it. The backend retires them by stating the serving layout ([`Input::Retire`]) once
+    /// nothing is in flight.
+    Retirable { epochs: Vec<u64> },
+    /// The retirement [`Input::Retire`] began ended: the hosts retired `epochs` (`retired`), or
+    /// why a claim was refused; refused, the epochs keep awaiting retirement.
+    Retired {
+        epochs: Vec<u64>,
+        retired: bool,
         reason: String,
     },
 }
@@ -1032,6 +1059,44 @@ pub enum Continuation {
     },
 }
 
+/// The claims of a retirement in flight ([`Input::Retire`]): one per host for each serving
+/// epoch, ascending, every one retiring `epochs`, sent one at a time.
+#[derive(Clone, Debug)]
+pub struct RetireClaims {
+    /// The epochs every claim retires: those awaiting retirement when it began.
+    pub epochs: Vec<u64>,
+    pub steps: Vec<ClaimStep>,
+    /// The step whose claim is in flight.
+    pub cursor: usize,
+    /// The claim in flight.
+    pub ticket: Ticket,
+    /// Why the first claim refused was refused: the epochs then keep awaiting retirement.
+    pub refused: Option<String>,
+}
+
+/// The storage of the epochs no update reclaims while it runs, and its retirement once nothing
+/// is in flight (`Updater.tla` `retire`, `held` and `retirement`).
+///
+/// An update's claims retire no epoch an engine not proven ended may still use (a stop that ended
+/// without proof, a node lost). Such an epoch's storage is held, one `(epoch, launch)` pair for
+/// each of its engines whose end is not proven, past the update's end. The exit of the engine of
+/// `launch`, which its node reaped, takes away every pair naming it, whatever update is in flight
+/// or none; an epoch none of whose pairs is left awaits retirement ([`Output::Retirable`]), as
+/// every epoch an update left unretired does. An epoch update's first claim retires the epochs
+/// awaiting retirement when it starts; with no update in flight, the backend's statement of the
+/// serving layout ([`Input::Retire`]) retires them by claims of their own.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug)]
+pub struct Retirement {
+    /// The epochs awaiting retirement, each once.
+    pub(super) queued: Vec<u64>,
+    /// Each `(epoch, launch)` whose storage stays held until the engine of `launch` is proven
+    /// ended, each once.
+    pub(super) held: Vec<(u64, u64)>,
+    /// The claims of the retirement in flight, while one is.
+    pub(super) claims: Option<RetireClaims>,
+}
+
 /// Pure, deterministic updater state machine: the deployment's recorded epochs, the single update
 /// and retention in flight, awaited effect tickets, and pending outputs oldest first.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
@@ -1041,7 +1106,8 @@ pub struct Updater {
     pub(super) continuation: Option<Continuation>,
     pub(super) trial_observing: bool,
     pub(super) unavailable: Vec<(String, UnavailableMark)>,
-    pub(super) retire: Vec<u64>,
+    /// The storage awaiting retirement past the update that left it.
+    pub(super) retire: Retirement,
     pub(super) ended: Vec<(u64, Stage)>,
     /// The outputs the updater gave that the backend has not taken yet, oldest first.
     pub(super) outputs: FifoQueue<Output>,
@@ -1081,7 +1147,9 @@ impl fmt::Debug for Updater {
             .field("continuation", &self.continuation)
             .field("trial_observing", &self.trial_observing)
             .field("unavailable", &self.unavailable)
-            .field("retire", &self.retire)
+            .field("retire", &self.retire.queued)
+            .field("held", &self.retire.held)
+            .field("retirement", &self.retire.claims)
             .field("ended", &self.ended)
             .field("outputs", &self.outputs)
             .field("asked", &self.asked)
@@ -1128,5 +1196,10 @@ impl Updater {
     /// Read-only view of the weight retention in flight, if any.
     pub fn retention(&self) -> Option<&Retention> {
         self.retention.as_ref()
+    }
+
+    /// Read-only view of the claims of the retirement in flight, if any.
+    pub fn retirement(&self) -> Option<&RetireClaims> {
+        self.retire.claims.as_ref()
     }
 }

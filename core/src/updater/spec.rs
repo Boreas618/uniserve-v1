@@ -84,7 +84,13 @@ pub ghost struct SpecUpdater {
     pub trial_observing: bool,
     pub records: Map<u64, SpecEpochRecord>,
     pub unavailable: Set<Seq<char>>,
+    /// The epochs awaiting retirement (`Updater.tla` `retire`).
     pub retire: Set<u64>,
+    /// Each `(epoch, launch)` whose epoch's storage stays held until the engine of `launch` is
+    /// proven ended (`Updater.tla` `held`).
+    pub held: Set<(u64, u64)>,
+    /// Whether the claims of a retirement are in flight (`Updater.tla` `retirement.on`).
+    pub retiring: bool,
     pub ended: Seq<(u64, Stage)>,
 }
 
@@ -97,6 +103,8 @@ pub open spec fn spec_updater_init() -> SpecUpdater {
         records: Map::empty(),
         unavailable: Set::empty(),
         retire: Set::empty(),
+        held: Set::empty(),
+        retiring: false,
         ended: Seq::empty(),
     }
 }
@@ -113,6 +121,8 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
     &&& forall|i: int| 0 <= i < d.ended.len() ==> (#[trigger] d.ended[i]).1.spec_ended()
     &&& d.trial_observing ==> d.active.is_some()
     &&& d.active.is_none() ==> d.continuation == SpecContinuation::None
+    // A retirement's claims run only while no update is in flight.
+    &&& d.retiring ==> d.active.is_none()
     &&& match d.active {
         None => true,
         Some(u) => {
@@ -332,10 +342,114 @@ pub open spec fn spec_updater_switch(pre: SpecUpdater, post: SpecUpdater) -> boo
     }
 }
 
-/// Concrete updater transition for `Input::Events`: obeys monotone stage progression and
-/// terminal settlement constraints (`spec_stage_advances` / `spec_stage_can_settle`).
+/// Whether a pair of `held` names `epoch`: some engine of the epoch is not proven ended.
+pub open spec fn spec_holds(held: Set<(u64, u64)>, epoch: u64) -> bool {
+    exists|launch: u64| #[trigger] held.contains((epoch, launch))
+}
+
+/// `d` with the storage awaiting retirement `from` states (`retire` and `held`).
+pub open spec fn spec_with_retirement_of(d: SpecUpdater, from: SpecUpdater) -> SpecUpdater {
+    SpecUpdater { retire: from.retire, held: from.held, ..d }
+}
+
+/// Abstract updater transition for the exits an `Input::Events` takes before anything else,
+/// whatever update is in flight or none (`Updater.tla` `ProveHeld`): pairs of `held` whose engine
+/// exited leave, and only an epoch no pair holds any more joins the epochs awaiting retirement;
+/// nothing else changes.
+pub open spec fn spec_held_proven(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    &&& post.active == pre.active
+    &&& post.continuation == pre.continuation
+    &&& post.trial_observing == pre.trial_observing
+    &&& post.records == pre.records
+    &&& post.unavailable == pre.unavailable
+    &&& post.retiring == pre.retiring
+    &&& post.ended == pre.ended
+    &&& post.held.subset_of(pre.held)
+    &&& pre.retire.subset_of(post.retire)
+    &&& forall|epoch: u64| #[trigger] post.retire.contains(epoch) && !pre.retire.contains(epoch)
+        ==> spec_holds(pre.held, epoch) && !spec_holds(post.held, epoch)
+}
+
+/// Exits proven one after another prove storage as the exits taken together do.
+pub proof fn lemma_held_proven_trans(a: SpecUpdater, b: SpecUpdater, c: SpecUpdater)
+    requires
+        spec_held_proven(a, b),
+        spec_held_proven(b, c),
+    ensures
+        spec_held_proven(a, c),
+{
+    assert forall|epoch: u64| #[trigger] c.retire.contains(epoch) && !a.retire.contains(epoch)
+        implies spec_holds(a.held, epoch) && !spec_holds(c.held, epoch) by {
+        if b.retire.contains(epoch) {
+            assert(!spec_holds(b.held, epoch));
+            if spec_holds(c.held, epoch) {
+                let launch = choose|launch: u64| #[trigger] c.held.contains((epoch, launch));
+                assert(b.held.contains((epoch, launch)));
+            }
+        } else {
+            let launch = choose|launch: u64| #[trigger] b.held.contains((epoch, launch));
+            assert(a.held.contains((epoch, launch)));
+        }
+    };
+}
+
+/// A step that proves nothing is one of exits proven.
+pub proof fn lemma_held_proven_refl(d: SpecUpdater)
+    ensures
+        spec_held_proven(d, d),
+{
+}
+
+/// An update in flight that moves on from the state its events' exits proved storage in moves on
+/// from the state before them.
+pub proof fn lemma_events_after_held(pre: SpecUpdater, mid: SpecUpdater, post: SpecUpdater)
+    requires
+        spec_held_proven(pre, mid),
+        mid.active.is_some(),
+        spec_updater_same_or_settled(mid, post),
+    ensures
+        spec_updater_events(pre, post),
+{
+    let kept = spec_with_retirement_of(post, pre);
+    assert(spec_updater_inv(kept));
+    assert(spec_updater_same_or_settled(pre, kept));
+}
+
+/// Concrete updater transition for `Input::Events`: its exits prove the storage held for their
+/// engines first (`spec_held_proven`, all that moves with no update in flight), and the update in
+/// flight obeys monotone stage progression and terminal settlement constraints
+/// (`spec_stage_advances` / `spec_stage_can_settle`).
 pub open spec fn spec_updater_events(pre: SpecUpdater, post: SpecUpdater) -> bool {
-    spec_updater_same_or_settled(pre, post)
+    &&& spec_updater_same_or_settled(pre, spec_with_retirement_of(post, pre))
+    &&& (pre.active.is_none() ==> spec_held_proven(pre, post))
+}
+
+/// Abstract updater transition for `Input::Retire` (`Updater.tla` `RetireQueued`): with nothing in
+/// flight and epochs awaiting retirement, the retirement's claims go out; otherwise, and with no
+/// claim to send, nothing changes.
+pub open spec fn spec_updater_retire(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    ||| post == pre
+    ||| {
+        &&& pre.active.is_none()
+        &&& !pre.retiring
+        &&& post == SpecUpdater { retiring: true, ..pre }
+    }
+}
+
+/// Abstract updater transition for the end of a claim of the retirement in flight (`Updater.tla`
+/// `RetirementClaimed`): the next claim goes out, or, after the last, the retirement ends, the
+/// epochs it retired leaving those awaiting retirement unless a claim was refused.
+pub open spec fn spec_updater_retirement_done(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    &&& pre.retiring
+    &&& post.active == pre.active
+    &&& post.continuation == pre.continuation
+    &&& post.trial_observing == pre.trial_observing
+    &&& post.records == pre.records
+    &&& post.unavailable == pre.unavailable
+    &&& post.held == pre.held
+    &&& post.ended == pre.ended
+    &&& post.retire.subset_of(pre.retire)
+    &&& (post.retiring ==> post.retire == pre.retire)
 }
 
 /// Concrete updater transition for the end of a relaunch (`Updater.tla` `Relaunched`): during
@@ -376,7 +490,8 @@ pub open spec fn spec_updater_relaunched(pre: SpecUpdater, post: SpecUpdater) ->
 pub open spec fn spec_updater_effect_reply(pre: SpecUpdater, post: SpecUpdater) -> bool {
     &&& spec_updater_inv(post)
     &&& match pre.active {
-        None => post == pre,
+        // With no update in flight, only the claims of a retirement await their ends.
+        None => post == pre || spec_updater_retirement_done(pre, post),
         Some(u) => {
             ||| post == pre
             ||| match pre.continuation {
@@ -649,14 +764,17 @@ pub open spec fn spec_updater_recovery_done(pre: SpecUpdater, post: SpecUpdater)
     }
 }
 
-/// Abstract updater transition for `Adopt`: the epoch records and unavailable marks a
-/// deployment carries over join the recorded ones; nothing about an update changes.
+/// Abstract updater transition for `Adopt`: the epoch records, unavailable marks and storage
+/// awaiting retirement a deployment carries over join the recorded ones; nothing about an update
+/// changes.
 pub open spec fn spec_updater_adopt(pre: SpecUpdater, post: SpecUpdater) -> bool {
     &&& spec_updater_inv(post)
     &&& post.active == pre.active
     &&& post.continuation == pre.continuation
     &&& post.trial_observing == pre.trial_observing
-    &&& post.retire == pre.retire
+    &&& pre.retire.subset_of(post.retire)
+    &&& pre.held.subset_of(post.held)
+    &&& post.retiring == pre.retiring
     &&& post.ended == pre.ended
     &&& pre.records.dom().subset_of(post.records.dom())
     &&& pre.unavailable.subset_of(post.unavailable)
@@ -707,6 +825,7 @@ pub open spec fn spec_updater_commit(pre: SpecUpdater, post: SpecUpdater) -> boo
                 &&& post.records == pre.records
                 &&& post.unavailable == pre.unavailable
                 &&& post.retire == pre.retire
+                &&& post.held == pre.held
                 &&& post.ended == pre.ended
             }
             Stage::Switching if !u.back => {
@@ -716,6 +835,7 @@ pub open spec fn spec_updater_commit(pre: SpecUpdater, post: SpecUpdater) -> boo
                 &&& post.records == pre.records
                 &&& post.unavailable == pre.unavailable
                 &&& post.retire == pre.retire
+                &&& post.held == pre.held
                 &&& post.ended == pre.ended
             }
             // An epoch update whose previous epoch has not drained, or whose lost target is being
