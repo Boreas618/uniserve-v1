@@ -75,6 +75,11 @@ use super::{
 /// only once no end is held (`Snapshot::express`).
 pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 25);
 
+/// The first image format that names every block by the pool's own number and states the pool's
+/// free block list ([`Snapshot::block_numbers`], [`Snapshot::free_blocks`]). It joins [`FORMATS`]
+/// with the restore that reads it.
+pub(crate) const BLOCK_NUMBERS: u32 = 26;
+
 verus! {
 
 /// Complete portable snapshot of a [`BufferPool`]. Maps are stored as ordered pair lists;
@@ -138,6 +143,16 @@ pub struct Snapshot {
     /// position, so the field is the last one and is left out only as a whole.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) held_ends: Option<Vec<HeldEnd>>,
+    /// The pool's own number of each block of `blocks`, in the same order, strictly ascending:
+    /// every block the snapshot names, it names by this number. Absent in an image of a format
+    /// before [`BLOCK_NUMBERS`], which numbers each block by its place in `blocks`.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) block_numbers: Option<Vec<BlockId>>,
+    /// The pool's free block list as the pool holds it: every vacant number of its block table
+    /// once, in the order the pool freed them (the next block takes the last). Absent in an image
+    /// of a format before [`BLOCK_NUMBERS`], whose pool has no vacant number.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) free_blocks: Option<Vec<BlockId>>,
 }
 
 // -------------------------------------------------------------------------
@@ -2063,6 +2078,9 @@ impl BufferPool {
             unpublished: raw_unpublished,
             issued: raw_issued,
             held_ends: raw_held_ends,
+            // No format this build reads states them ([`BLOCK_NUMBERS`] is past [`FORMATS`]).
+            block_numbers: _,
+            free_blocks: _,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2511,12 +2529,30 @@ impl BufferPool {
     /// successor restores asks the same questions in the same order as the pool it was made from
     /// (`buffer-pool-verify handover`).
     ///
+    /// The snapshot is of the newest image format this build writes ([`Self::snapshot_in`]).
+    ///
     /// # Errors
     ///
     /// Fails if outputs for the backend are still queued, if any ledger still holds queued
     /// outputs, or if a holder references an absent arena slot.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.snapshot_in(FORMATS.newest())
+    }
+
+    /// The pool's snapshot in image format `format`. From [`BLOCK_NUMBERS`] on, the snapshot
+    /// names every block by the pool's own number and states the pool's free block list, so the
+    /// pool restored from it numbers the blocks it makes next as this pool does; the pool scans
+    /// its blocks and frees their pages in the order of their numbers. Before it, the blocks are
+    /// numbered by their place in the snapshot, in the order of the pool's numbers, and no free
+    /// block list is stated.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot`].
+    pub fn snapshot_in(&self, format: u32) -> Result<Snapshot, String> {
+        // Every live block, in ascending order of the pool's numbers (`blocks_scan`).
         let held = self.blocks_scan();
+        let own_numbers = format >= BLOCK_NUMBERS;
         let mut index: HashMap<BlockId, BlockId> = HashMap::with_capacity(held.len());
         let mut blocks: Vec<Block> = Vec::with_capacity(held.len());
         for (number, &(bid, _, _)) in held.iter().enumerate() {
@@ -2526,7 +2562,7 @@ impl BufferPool {
                 .get(bid)
                 .and_then(|slot| slot.as_ref())
                 .ok_or_else(|| "scanned block missing from arena".to_owned())?;
-            index.insert(bid, number);
+            index.insert(bid, if own_numbers { bid } else { number });
             blocks.push(Block {
                 class: block.class,
                 runs: block.runs.clone(),
@@ -2867,7 +2903,11 @@ impl BufferPool {
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
         for (&(bid, page_index, arena), item) in self.paging.unpublished.iter() {
-            if let Some(&new_bid) = index.get(&bid) {
+            if own_numbers {
+                // The pool keeps a retry whose block it freed until the retry's turn comes, and
+                // such retries hold places in the retry queues: the image keeps them all.
+                unpublished.push(((bid, page_index, arena), *item));
+            } else if let Some(&new_bid) = index.get(&bid) {
                 let mut remapped = *item;
                 remapped.block = new_bid;
                 unpublished.push(((new_bid, page_index, arena), remapped));
@@ -2954,6 +2994,8 @@ impl BufferPool {
             unpublished,
             issued: Some(self.topology.issued),
             held_ends: Some(held_ends),
+            block_numbers: own_numbers.then(|| held.iter().map(|&(bid, _, _)| bid).collect()),
+            free_blocks: own_numbers.then(|| self.store.free_blocks.clone()),
         })
     }
 
