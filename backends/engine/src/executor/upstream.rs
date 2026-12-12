@@ -1108,7 +1108,15 @@ fn mapped(
         None => None,
     };
 
-    route.map(group, slot, responded, request, completion)
+    route.map(
+        group,
+        vec![crate::scheduler::Mapping {
+            slot,
+            id: responded,
+            request,
+            completion,
+        }],
+    )
 }
 
 #[cfg(test)]

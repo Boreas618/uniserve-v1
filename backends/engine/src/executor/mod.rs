@@ -57,12 +57,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender};
-use storage::runtime::{self, Completion, GroupId};
+use storage::runtime::{self, GroupId};
 
 pub use self::route::Route;
 use crate::batch::{BatchOutput, ErrorCode, ScheduleOutput};
 pub use crate::scheduler::Executor;
-use crate::scheduler::{BatchFailure, Error, FailureSource, Message};
+use crate::scheduler::{BatchFailure, Error, FailureSource, Mapping, Message};
 use crate::worker::completion::{Status, Submission};
 
 /// The executor of one scheduler's worker groups over the node's workers and peers (module
@@ -93,8 +93,9 @@ enum Wait {
     /// `Message::Submit`, then its output as `Message::Output`. Shared via `Arc` with local
     /// workers so the batch is never deep-cloned across the dispatch/completion cycle.
     Batch(Arc<ScheduleOutput>, crate::worker::Result<Submission>),
-    /// The map of the completion of the request numbered here: nothing is sent.
-    Map(runtime::RequestId, crate::worker::Result<Submission>),
+    /// The map of completions, the first of which responds to the request numbered here, and
+    /// how many there are: nothing is sent.
+    Map(runtime::RequestId, usize, crate::worker::Result<Submission>),
     /// A stamp: its requests go to the scheduler as `Message::Submit`.
     Stamp(crate::worker::Result<Submission>),
 }
@@ -218,18 +219,13 @@ impl Executor for WorkerExecutor {
         self.send(group, Wait::Batch(batch, submission));
     }
 
-    fn map(
-        &self,
-        group: GroupId,
-        slot: u32,
-        id: runtime::RequestId,
-        request: Option<runtime::Request>,
-        completion: Completion,
-    ) {
-        let submission = self.hand(group, |route| {
-            route.map(group, slot, id, request, completion)
-        });
-        self.send(group, Wait::Map(id, submission));
+    fn map(&self, group: GroupId, mappings: Vec<Mapping>) {
+        let first = mappings
+            .first()
+            .map_or(runtime::RequestId(0), |mapping| mapping.id);
+        let count = mappings.len();
+        let submission = self.hand(group, |route| route.map(group, mappings));
+        self.send(group, Wait::Map(first, count, submission));
     }
 
     fn stamp(&self, group: GroupId, requests: Vec<runtime::Request>) {
@@ -277,11 +273,11 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
                 let _ = inbox.send(Message::Output(batch, output.map_err(Error::Batch)));
             }
 
-            Wait::Map(id, submission) => {
+            Wait::Map(id, count, submission) => {
                 if let Err((failure, _)) = returned(submission) {
                     let failure = format!(
-                        "the completion of request {} was not mapped into worker group {}'s \
-                         device block tables: {failure}",
+                        "{count} completions, the first of request {}, were not mapped into \
+                         worker group {}'s device block tables: {failure}",
                         id.0, group.0
                     );
                     tracing::error!(group = group.0, %failure, "a map failed");

@@ -185,7 +185,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use ops::Generation;
 use platform::DeviceId;
-use storage::runtime::{Completion, GroupId, Request, RequestId};
+use storage::runtime::{GroupId, Request, RequestId};
+
+use crate::scheduler::Mapping;
 
 use crate::batch::{BatchId, ScheduleOutput};
 
@@ -801,16 +803,9 @@ pub(crate) enum Job {
         sequence: u64,
         wait: Option<PassGate>,
     },
-    /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
-    /// device block tables under `slot` ([`PageTable::map`]), as the group's table job number
-    /// `position`.
-    Map {
-        position: u64,
-        slot: u32,
-        id: RequestId,
-        request: Option<Request>,
-        completion: Completion,
-    },
+    /// Map `mappings`, in order, into the rank's device block tables ([`PageTable::map`]):
+    /// mapping `i` is the group's table job number `first + i`.
+    Map { first: u64, mappings: Vec<Mapping> },
     /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
     /// stamped with the number of the last job the rank launched, as the group's table job number
     /// `position`. The worker applies them once it launched the batch numbered `after`, the last
@@ -994,10 +989,10 @@ impl std::fmt::Display for Job {
                 formatter,
                 "passing job {sequence}, which another rank runs alone"
             ),
-            Self::Map { id, .. } => write!(
+            Self::Map { first, mappings } => write!(
                 formatter,
-                "mapping the completion of request {} into the block tables",
-                id.0
+                "mapping {} completions into the block tables as table jobs {first} on",
+                mappings.len()
             ),
             Self::Stamp { requests, .. } => write!(
                 formatter,
@@ -1593,30 +1588,18 @@ impl Worker {
         })
     }
 
-    /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
-    /// the rank's device block tables under `slot` ([`PageTable::map`]), as the group's table
-    /// job numbered `position`: every table job submitted after it, and every batch that reads
-    /// the tables at or behind it, sees what it gives. The submission fails when the tables
-    /// refuse the pair.
+    /// Submits the map of `mappings`, in order, into the rank's device block tables
+    /// ([`PageTable::map`]) as one job: mapping `i` is the group's table job numbered
+    /// `first + i`, a completion of the buffer pool with the request it responds, entered under
+    /// its slot. Every table job submitted after it, and every batch that reads the tables at or
+    /// behind a mapping's position, sees what that mapping gives. The submission fails when the
+    /// tables refuse a pair.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn map(
-        &self,
-        position: u64,
-        slot: u32,
-        id: RequestId,
-        request: Option<Request>,
-        completion: Completion,
-    ) -> Result<Submission> {
-        self.queue.submit(Job::Map {
-            position,
-            slot,
-            id,
-            request,
-            completion,
-        })
+    pub(crate) fn map(&self, first: u64, mappings: Vec<Mapping>) -> Result<Submission> {
+        self.queue.submit(Job::Map { first, mappings })
     }
 
     /// Submits the application of `requests` to the rank's device block tables

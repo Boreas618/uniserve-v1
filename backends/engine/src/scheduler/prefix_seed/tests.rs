@@ -43,15 +43,7 @@ impl DummyExecutor {
 impl Executor for DummyExecutor {
     fn submit(&self, _batch: ScheduleOutput) {}
 
-    fn map(
-        &self,
-        _group: GroupId,
-        _slot: u32,
-        _id: PoolRequestId,
-        _request: Option<PoolRequest>,
-        _completion: Completion,
-    ) {
-    }
+    fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
     fn stamp(&self, _group: GroupId, requests: Vec<PoolRequest>) {
         lock(&self.stamped).extend(requests);

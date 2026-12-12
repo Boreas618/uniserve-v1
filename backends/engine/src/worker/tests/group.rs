@@ -67,10 +67,12 @@ fn map(route: &Route, slot: u32, id: u64, request: Request, completion: Completi
         &route
             .map(
                 GROUP,
-                slot,
-                runtime::RequestId(id),
-                Some(request),
-                completion,
+                vec![crate::scheduler::Mapping {
+                    slot,
+                    id: runtime::RequestId(id),
+                    request: Some(request),
+                    completion,
+                }],
             )
             .unwrap(),
     );
@@ -87,6 +89,51 @@ fn attach_and_allocate(route: &Route) {
 
     let (grow, place) = placed(0, &[(DEVICE, 7, 1), (DEVICE, 9, 1)]);
     map(route, 2, 2, grow, place);
+}
+
+/// Completions mapped in one call are applied in the call's order, each as the group's next
+/// table job: the `Attached` that gives the slot comes before the `Place` that enters blocks
+/// under it, and a batch submitted after the call sees the blocks on every rank.
+#[test]
+fn completions_mapped_in_one_call_are_applied_in_order_and_seen_by_a_later_batch() {
+    let log = Log::default();
+    let (route, _, _) = group(ranks(2, &log), Vec::new());
+
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GROUP,
+    };
+    let (grow, place) = placed(0, &[(DEVICE, 7, 1), (DEVICE, 9, 1)]);
+    returned_by(
+        &route
+            .map(
+                GROUP,
+                vec![
+                    crate::scheduler::Mapping {
+                        slot: 2,
+                        id: runtime::RequestId(1),
+                        request: Some(attach),
+                        completion: Completion::Attached { slot: 2 },
+                    },
+                    crate::scheduler::Mapping {
+                        slot: 2,
+                        id: runtime::RequestId(2),
+                        request: Some(grow),
+                        completion: place,
+                    },
+                ],
+            )
+            .unwrap(),
+    );
+    output_of(&route.submit(reading(1, 2)).unwrap());
+
+    let mut executed = entries(&log);
+    executed.sort();
+    let seen = "execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]";
+    assert_eq!(
+        executed,
+        [format!("rank-0: {seen}"), format!("rank-1: {seen}")]
+    );
 }
 
 #[test]
@@ -110,7 +157,15 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
     // block at a position it holds.
     let (again, place) = placed(1, &[(DEVICE, 11, 1)]);
     let refused = route
-        .map(GROUP, 2, runtime::RequestId(3), Some(again), place)
+        .map(
+            GROUP,
+            vec![crate::scheduler::Mapping {
+                slot: 2,
+                id: runtime::RequestId(3),
+                request: Some(again),
+                completion: place,
+            }],
+        )
         .unwrap();
     assert!(failure_of(&refused).contains("holds an entry"));
 
@@ -125,10 +180,12 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
     // A group nothing here serves is refused by name.
     let stray = route.map(
         GroupId(9),
-        2,
-        runtime::RequestId(4),
-        Some(Request::List),
-        Completion::Done,
+        vec![crate::scheduler::Mapping {
+            slot: 2,
+            id: runtime::RequestId(4),
+            request: Some(Request::List),
+            completion: Completion::Done,
+        }],
     );
     assert!(stray.unwrap_err().to_string().contains("worker group 9"));
 }
@@ -1105,7 +1162,15 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
     };
     returned_by(
         &worker
-            .map(1, u32::MAX, runtime::RequestId(0), None, moved)
+            .map(
+                1,
+                vec![crate::scheduler::Mapping {
+                    slot: u32::MAX,
+                    id: runtime::RequestId(0),
+                    request: None,
+                    completion: moved,
+                }],
+            )
             .unwrap(),
     );
     arena.hold();
