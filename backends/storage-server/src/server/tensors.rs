@@ -306,20 +306,33 @@ impl Server {
     /// Admits `bytes` of new host storage, or refuses what the host cannot hold: its available
     /// storage less the server's reserve and what retained storage has yet to allocate. When
     /// that room is short of `bytes`, host regions no session names retire, the oldest first,
-    /// until the bytes they return cover the shortfall
+    /// until the bytes they return cover what the host lacks
     /// ([`super::sessions::Sessions::make_host_room`]), and their parts are released. When even
-    /// all of them would not cover it, none retires and the refusal states the bytes still
-    /// lacking.
+    /// all of them would not cover it, none retires and the refusal states by how many bytes
+    /// `bytes` exceeds what the host could hold with all of them back.
     pub(super) fn admit_host(&mut self, bytes: u64) -> Result<(), (ErrorKind, String)> {
         let host = self.host_storage().map_err(resource)?;
-        let room = host.room();
-        if bytes <= room {
+        if bytes <= host.room() {
             return Ok(());
         }
 
-        let (released, returned) = self.sessions.make_host_room(bytes - room);
+        // The bytes the host must get back before it holds `bytes`: what `bytes`, the reserve
+        // and the unallocated promises take beyond the memory available now. The room saturates
+        // at zero, so its shortfall alone understates them when the reserve and the promises
+        // already exceed what is available.
+        let lacking = bytes
+            .saturating_add(host.reserve)
+            .saturating_add(host.unallocated)
+            .saturating_sub(host.available);
+        let (released, returned) = self.sessions.make_host_room(lacking);
         self.release_host_parts(released);
-        let admitted = room.saturating_add(returned);
+        // The room once the retired regions' bytes are back: they add to what is available,
+        // before the reserve and the promises are taken from it.
+        let admitted = HostStorage {
+            available: host.available.saturating_add(returned),
+            ..host
+        }
+        .room();
         if bytes > admitted {
             return Err((
                 ErrorKind::Resource,
