@@ -25,16 +25,16 @@
 //!    (`exhausted: true`); or the pass failed, which is an error and is reported as one
 //!    ([`report_reclaim_failed`], `Request::ReclaimFailed`), never as an exhausted epoch.
 //! 3. **Lift**: on `Event::LiftReclaim { gpu }`, cancels active bounds immediately via
-//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, detaches any
-//!    temporary switch-time host regions once solo, and regrows KV regions once no other epoch
-//!    shares `gpu`.
+//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, and regrows KV
+//!    regions once no other epoch shares `gpu`; the control thread then closes the temporary
+//!    switch-time host regions ([`close_switch_hosts`]).
 
 mod host;
 mod peer_return;
 mod state;
 mod watch;
 
-pub(crate) use host::detach_switch_hosts;
+pub(crate) use host::{close_switch_hosts, detach_switch_hosts};
 pub(crate) use state::ReclaimState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
@@ -84,10 +84,10 @@ pub(crate) fn reclaim_queued_gpu(
 }
 
 /// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: awaits any unwinding
-/// cancelled reclaim workers, re-issues region resizes, detaches temporary switch-time host
-/// regions once no other epoch shares `gpu`, and returns `Ok(true)` when the control thread should
-/// enter the unified incremental growth state machine (or `Ok(false)` when stale, still
-/// reclaiming, or still sharing `gpu` with another epoch).
+/// cancelled reclaim workers, re-issues region resizes, and returns `Ok(true)` once no other
+/// epoch shares `gpu`: the control thread then closes the temporary switch-time host regions
+/// ([`close_switch_hosts`]) and enters the unified incremental growth state machine. Returns
+/// `Ok(false)` when stale, still reclaiming, or still sharing `gpu` with another epoch.
 pub(crate) fn lift_reclaim(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -132,14 +132,6 @@ pub(crate) fn lift_reclaim(
 
     if gpu_reclaim_info(head, binding, gpu).is_ok_and(|info| info.has_other_epoch) {
         return Ok(false);
-    }
-
-    if let Err(error) = host::detach_switch_hosts(schedulers, head, binding, switch_host) {
-        tracing::warn!(
-            gpu = %platform::DeviceUuid(gpu),
-            %error,
-            "detaching switch-time host regions after Event::LiftReclaim failed"
-        );
     }
 
     Ok(true)

@@ -557,6 +557,151 @@ fn catalogue_learns_overwritten_host_tier_blocks_as_snapshot_and_matches_arrival
     );
 }
 
+/// Admits a request with `prompt` and answers each `Load` the scheduler asks of the pool as
+/// loaded; returns the blocks loaded from the host tier, `(class, key)` each.
+fn loaded_by_arrival(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    id: u64,
+    prompt: &[u32],
+) -> Vec<(u8, Key)> {
+    sched.apply(Message::AddRequest(
+        gen_request(id, prompt.to_vec()),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+
+    let mut loaded = Vec::new();
+    for _ in 0..8 {
+        sched.step();
+        let mut progressed = false;
+        for (id, req) in drain_requests(pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(pool, id, Completion::Attached { slot: 0 });
+                    progressed = true;
+                }
+                PoolRequest::Load { class, keys, .. } => {
+                    loaded.extend(keys.into_iter().map(|key| (class, key)));
+                    push_completion(pool, id, Completion::Loaded);
+                    progressed = true;
+                }
+                _ => {}
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    loaded
+}
+
+/// A switch-time host region that still holds blocks when its switch ends (a rollback as much
+/// as a commit) is closed, not detached: a request that hits a block the switch offloaded
+/// loads it from the host instead of computing it again, nothing more is stored to the
+/// region, and the close is answered once the last block left it, which is when the caller
+/// detaches the region.
+#[test]
+fn a_closed_switch_host_serves_its_blocks_until_none_is_left() {
+    let prompt: Vec<u32> = (100..124).collect();
+    let (key_prefix, key_snapshot) = derive_hybrid_block_keys(&prompt);
+    let (key_cached, _) = derive_hybrid_block_keys(&(300..324).collect::<Vec<u32>>());
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // The switch attached a host region and offloaded two blocks to it: only the host holds
+    // them (`held = 0, hosts = 1`). A third block is cached on the device and held by no
+    // request.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (key_prefix, 0, 16, 0, 0, 1),
+            (key_snapshot, 1, 16, 0, 0, 1),
+            (key_cached, 0, 16, 0, 1, 0),
+        ],
+    );
+
+    // The switch ends. The region still holds blocks, so the close stays unanswered.
+    let (closed_tx, closed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::CloseHost(closed_tx));
+    sched.step();
+    assert!(
+        closed_rx.try_recv().is_err(),
+        "a region that holds blocks must not be reported empty"
+    );
+
+    // A closed region takes no store: offloading the unheld device block stores nothing.
+    let (demoted_tx, demoted_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demoted_tx));
+    sched.step();
+    let stores = drain_requests(&mut pool);
+    assert!(
+        stores
+            .iter()
+            .all(|(_, req)| !matches!(req, PoolRequest::Store { .. })),
+        "a closed host region must take no store: {stores:?}"
+    );
+    assert_eq!(demoted_rx.try_recv().map(|demoted| demoted.blocks), Ok(0));
+
+    // A request with the offloaded prefix hits: both blocks are loaded from the host.
+    let loaded = loaded_by_arrival(&mut sched, &mut pool, 2, &prompt);
+    assert!(
+        loaded.contains(&(0, key_prefix)) && loaded.contains(&(1, key_snapshot)),
+        "the arrival must load the blocks the switch offloaded: {loaded:?}"
+    );
+
+    // The last block left the region: the close is answered, and the host tier holds nothing.
+    assert_eq!(closed_rx.try_recv(), Ok(true));
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 0);
+}
+
+/// A switch reclaim that begins while a host region is closed stores to the region again: the
+/// close waiting for the region to empty ends unfulfilled, so its caller detaches nothing.
+#[test]
+fn a_closed_switch_host_opens_again_for_the_next_switch() {
+    let prompt: Vec<u32> = (100..124).collect();
+    let (key_prefix, key_snapshot) = derive_hybrid_block_keys(&prompt);
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(key_prefix, 0, 16, 0, 0, 1), (key_snapshot, 1, 16, 0, 0, 1)],
+    );
+
+    let (closed_tx, closed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::CloseHost(closed_tx));
+    sched.step();
+    assert!(closed_rx.try_recv().is_err());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert_eq!(closed_rx.try_recv(), Ok(false));
+
+    // The blocks are still the host's, and still loaded on a hit.
+    let loaded = loaded_by_arrival(&mut sched, &mut pool, 2, &prompt);
+    assert!(
+        loaded.contains(&(0, key_prefix)),
+        "the reopened region must still serve its blocks: {loaded:?}"
+    );
+}
+
 /// `Message::DetachHost` directly drops detached classes from `switch_hosted`, aborts queued
 /// host-tier stores for detached classes (falling back to GPU eviction), forgets detached host
 /// tier blocks via `Input::ForgetTier`, and replies immediately without speculative reloads.
