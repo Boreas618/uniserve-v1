@@ -129,10 +129,18 @@ impl Updater {
         if let Some(reason) = mismatch_reason {
             self.abandon(Failure::new(FailureKind::BuildMismatch, reason), now_ns);
         } else if let Some((epoch, generation, b)) = recorded_out {
+            let emitted = match records_find(&self.records, epoch) {
+                Some(ridx) => clone_epoch_record(&self.records[ridx].1),
+                None => EpochRecord {
+                    status: EpochStatus::Preparing,
+                    modules: String::new(),
+                    previous: None,
+                    generation,
+                },
+            };
             self.emit(Output::EpochRecorded {
                 epoch,
-                status: EpochStatus::Preparing,
-                generation,
+                record: emitted,
                 build: Some(b),
             });
         }
@@ -340,15 +348,24 @@ impl Updater {
                     self.active = Some(u);
                 }
                 if let Some((epoch, build)) = epoch_update {
-                    if let Some(ridx) = records_find(&self.records, epoch) {
-                        let mut rec = clone_epoch_record(&self.records[ridx].1);
-                        rec.generation = Some(generation);
-                        records_insert(&mut self.records, epoch, rec);
-                    }
+                    let emitted = match records_find(&self.records, epoch) {
+                        Some(ridx) => {
+                            let mut rec = clone_epoch_record(&self.records[ridx].1);
+                            rec.generation = Some(generation);
+                            let out = clone_epoch_record(&rec);
+                            records_insert(&mut self.records, epoch, rec);
+                            out
+                        }
+                        None => EpochRecord {
+                            status: EpochStatus::Preparing,
+                            modules: String::new(),
+                            previous: None,
+                            generation: Some(generation),
+                        },
+                    };
                     self.emit(Output::EpochRecorded {
                         epoch,
-                        status: EpochStatus::Preparing,
-                        generation: Some(generation),
+                        record: emitted,
                         build,
                     });
                 }
@@ -1110,15 +1127,24 @@ impl Updater {
             // The target epoch serves the kept replica: its record, which the rollback released,
             // serves again, so no later update retires the storage its targets execute from.
             if let Some((update, epoch, generation, build)) = kept {
-                if let Some(ridx) = records_find(&self.records, epoch) {
-                    let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    rec.status = EpochStatus::Serving;
-                    records_insert(&mut self.records, epoch, rec);
-                }
+                let emitted = match records_find(&self.records, epoch) {
+                    Some(ridx) => {
+                        let mut rec = clone_epoch_record(&self.records[ridx].1);
+                        rec.status = EpochStatus::Serving;
+                        let out = clone_epoch_record(&rec);
+                        records_insert(&mut self.records, epoch, rec);
+                        out
+                    }
+                    None => EpochRecord {
+                        status: EpochStatus::Serving,
+                        modules: String::new(),
+                        previous: None,
+                        generation,
+                    },
+                };
                 self.emit(Output::EpochRecorded {
                     epoch,
-                    status: EpochStatus::Serving,
-                    generation,
+                    record: emitted,
                     build,
                 });
                 self.emit(Output::TargetServes {

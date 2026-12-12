@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hlse_core::updater::{EpochStatus as CoreEpochStatus, WHOLE};
+use hlse_core::updater::{EpochStatus as CoreEpochStatus, Node, WHOLE};
 use proto::admin::{EpochStatus, Failure, FailureKind};
 use proto::process::{self, report};
 use serde_json::Value;
@@ -30,7 +30,7 @@ use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
-use crate::updates::update::{self, Node};
+use crate::updates::update;
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -336,7 +336,7 @@ impl Deployment {
         });
         let layout = target.engine.layout();
         let node = |engine: &Engine| {
-            Node::new(
+            update::node(
                 engine.host.to_owned(),
                 engine.rank,
                 engine.launch,

@@ -140,6 +140,7 @@ impl Updater {
                     command: EngineCommand::Rollback {
                         reason: clone_string(&failure.reason),
                         update,
+                        untrusted: false,
                     },
                 }));
                 i = i + 1;
@@ -181,15 +182,24 @@ impl Updater {
                 return;
             }
         };
-        if let Some(ridx) = records_find(&self.records, epoch) {
-            let mut rec = clone_epoch_record(&self.records[ridx].1);
-            rec.status = EpochStatus::Released;
-            records_insert(&mut self.records, epoch, rec);
-        }
+        let emitted = match records_find(&self.records, epoch) {
+            Some(ridx) => {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                rec.status = EpochStatus::Released;
+                let out = clone_epoch_record(&rec);
+                records_insert(&mut self.records, epoch, rec);
+                out
+            }
+            None => EpochRecord {
+                status: EpochStatus::Released,
+                modules: String::new(),
+                previous: None,
+                generation,
+            },
+        };
         self.emit(Output::EpochRecorded {
             epoch,
-            status: EpochStatus::Released,
-            generation,
+            record: emitted,
             build,
         });
         let mut li: usize = 0;
@@ -309,6 +319,10 @@ impl Updater {
             u.back = true;
             self.active = Some(u);
         }
+        let untrusted = match &self.active {
+            Some(u) => opt_failure_untrusted(&u.failure),
+            None => false,
+        };
         self.set_stage_and_emit(Stage::Switching);
 
         if is_gen {
@@ -352,6 +366,7 @@ impl Updater {
                         command: EngineCommand::Rollback {
                             reason: clone_string(&failure.reason),
                             update,
+                            untrusted,
                         },
                     }));
                 }
@@ -415,7 +430,7 @@ impl Updater {
                             promotes.push((
                                 clone_string(&node.host),
                                 node.launch,
-                                t.plan.recompute,
+                                t.plan.recompute || untrusted,
                                 drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
                             ));
                         }
@@ -426,15 +441,24 @@ impl Updater {
                 self.active = Some(u);
             }
             if let Some((epoch, generation, build)) = record_released {
-                if let Some(ridx) = records_find(&self.records, epoch) {
-                    let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    rec.status = EpochStatus::Released;
-                    records_insert(&mut self.records, epoch, rec);
-                }
+                let emitted = match records_find(&self.records, epoch) {
+                    Some(ridx) => {
+                        let mut rec = clone_epoch_record(&self.records[ridx].1);
+                        rec.status = EpochStatus::Released;
+                        let out = clone_epoch_record(&rec);
+                        records_insert(&mut self.records, epoch, rec);
+                        out
+                    }
+                    None => EpochRecord {
+                        status: EpochStatus::Released,
+                        modules: String::new(),
+                        previous: None,
+                        generation,
+                    },
+                };
                 self.emit(Output::EpochRecorded {
                     epoch,
-                    status: EpochStatus::Released,
-                    generation,
+                    record: emitted,
                     build,
                 });
             }

@@ -40,10 +40,10 @@ LEMMA RollBackS ==
   <1>3. IsSeq(u.nodes) /\ IsSeq(u.targets) /\ Len(u.nodes) \in Nat /\ DOMAIN u.nodes = 1..Len(u.nodes)
     BY <1>2, WorldFactsS, IsSeqLen
   <1> DEFINE GOp(x, i) == IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
-                          ELSE Cmd(x, u.nodes[i], "rollback")
+                          ELSE RollbackCmd(x, u.nodes[i], u.untrusted)
   <1>4. WorldS(ProgressRollback(FoldRange(Len(u.nodes), w1, GOp)))
     <2>1. \A acc : \A i \in 1..Len(u.nodes) : WorldS(acc) => WorldS(GOp(acc, i))
-      BY SetUS, CmdS DEF UFields, SeqUFields, RouteUFields
+      BY SetUS, RollbackCmdS DEF UFields, SeqUFields, RouteUFields
     <2>2. WorldS(FoldRange(Len(u.nodes), w1, GOp))
       <3> HIDE DEF GOp, w1, u
       <3> QED
@@ -268,7 +268,7 @@ LEMMA GenerationReportS ==
     BY SetUS DEF UFields, SeqUFields, RouteUFields
   <1> HIDE DEF v
   <1> QED
-    BY <1>3, <1>4, AbandonS, RollBackS, FailsOnS DEF GenerationReport, v
+    BY <1>3, <1>4, AbandonS, RollBackS, FailsOnS, FailsUntrustedS DEF GenerationReport, v
 
 LEMMA TargetReportS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW r,
@@ -318,7 +318,7 @@ LEMMA TargetReportS ==
     BY SetUS, StopS DEF UFields, SeqUFields, RouteUFields
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, AbandonS, RollBackS, FailsOnS DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, AbandonS, RollBackS, FailsOnS, FailsUntrustedS DEF TargetReport, t, v
 
 LEMMA PreviousReportS ==
   ASSUME NEW w, WorldS(w), NEW i \in DOMAIN U(w).nodes, NEW r
@@ -329,7 +329,7 @@ LEMMA PreviousReportS ==
   <1>3. WorldS(SetU(w, "drained", u.drained \cup {i})) /\ U(SetU(w, "drained", u.drained \cup {i})).nodes = u.nodes
     BY SetUS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>1, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS, FailsOnS DEF PreviousReport
+    BY <1>1, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS, FailsOnS, FailsUntrustedS DEF PreviousReport
 
 LEMMA ReportArrivedS ==
   ASSUME NEW w, WorldS(w), NEW host, NEW launch, NEW r, r.k = "serving" => Launched(launch)
@@ -902,7 +902,7 @@ LEMMA TargetRelaunchedS ==
     <2> QED
       BY <1>0, <1>2, <2>7, ProgressS, SettleS DEF TargetRelaunched, w1, w2, v, L
   <1>3. CASE outcome.k # "started"
-    BY <1>0, <1>1, <1>3, ProgressS, SettleS, RollBackS DEF TargetRelaunched
+    BY <1>0, <1>1, <1>3, ProgressS, SettleS, RollBackS, FailsUntrustedS DEF TargetRelaunched
   <1> QED
     BY <1>2, <1>3
 
@@ -1176,7 +1176,8 @@ LEMMA DrainNodesS ==
   ASSUME NEW w, WorldS(w)
   PROVE  WorldS(DrainNodes(w)) /\ U(DrainNodes(w)) = U(w)
   <1> DEFINE Op(x, i) == IF i \in U(x).drained THEN x
-                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i]))
+                         ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch,
+                                       DrainsAcross(U(x), U(x).nodes[i]), ~U(x).recompute)
              FoldP(x) == WorldS(x) /\ U(x) = U(w)
   <1>1. Len(U(w).nodes) \in Nat
     BY WorldFactsS, IsSeqLen

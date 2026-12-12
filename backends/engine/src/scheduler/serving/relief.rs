@@ -1727,7 +1727,7 @@ impl Scheduler {
             .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || self.pair.owes()
             || self.pair.evicting()
-            || self.has_active_moves()
+            || self.pair.has_moves()
             || !self.exec.pending_carriers.is_empty()
             || !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()

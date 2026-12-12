@@ -18,6 +18,36 @@ pub enum JsonValue {
     Obj(Vec<(String, JsonValue)>),
 }
 
+impl crate::updater::Json for JsonValue {
+    fn null() -> Self {
+        Self::Null
+    }
+
+    fn bool(value: bool) -> Self {
+        Self::Bool(value)
+    }
+
+    fn uint(value: u64) -> Self {
+        Self::uint(value)
+    }
+
+    fn str(value: &str) -> Self {
+        Self::str(value)
+    }
+
+    fn arr(items: Vec<Self>) -> Self {
+        Self::Arr(items)
+    }
+
+    fn obj(fields: Vec<(&'static str, Self)>) -> Self {
+        Self::obj(fields)
+    }
+
+    fn map(fields: Vec<(String, Self)>) -> Self {
+        Self::Obj(fields)
+    }
+}
+
 impl JsonValue {
     /// Parses a single JSON document from `input`.
     ///

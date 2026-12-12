@@ -343,8 +343,8 @@ impl State {
     fn is_quiescent(&self) -> bool {
         self.core.in_flight().is_none()
             && self.core.asked().is_empty()
-            && self.core.retention_model().is_none()
-            && self.core.continuation_model().is_none()
+            && self.core.retention().is_none()
+            && self.core.continuation().is_none()
             && self.awaiting.is_empty()
             && self.releasing().is_none()
     }
@@ -672,31 +672,11 @@ impl Updater {
             core::Output::StageEntered { update, stage } => {
                 driven.entered.push((update, stage));
             }
-            core::Output::EpochSwitched { epoch } => {
-                if let Some(target_engine) = state.payload.as_ref().map(|p| p.target.engine.clone())
-                    && let Some(id) = self.epochs.recorded(epoch)
-                {
-                    self.epochs.switched(id, target_engine);
-                }
-                driven.expire_probed_gauges = true;
-            }
-            core::Output::EpochCommitted { epoch } => {
-                if let Some(id) = self.epochs.recorded(epoch) {
-                    self.epochs.committed(id);
-                }
-            }
-            core::Output::EpochRolledBack { epoch } => {
-                if let Some(id) = self.epochs.recorded(epoch) {
-                    self.epochs.rolled_back(id);
-                }
-                driven.expire_probed_gauges = true;
-            }
             core::Output::EpochRecorded {
                 epoch,
-                status,
-                generation,
+                record,
                 build,
-            } => self.write_record(state, epoch, status, generation, build),
+            } => self.write_record(state, epoch, record, build, driven),
             core::Output::UpdateEnded {
                 number,
                 unavailable,
@@ -769,15 +749,15 @@ impl Updater {
         }
     }
 
-    /// Writes epoch `epoch`'s record in the epoch table as the machine's record states it: the
-    /// table is written from the machine's outputs alone.
+    /// Writes epoch `epoch`'s record in the epoch table directly from the core machine's
+    /// authoritative [`core::EpochRecord`].
     fn write_record(
         &self,
         state: &mut State,
         epoch: u64,
-        status: core::EpochStatus,
-        generation: Option<u64>,
+        core_record: core::EpochRecord,
         build: Option<String>,
+        driven: &mut Driven,
     ) {
         let target = match state.payload.as_mut() {
             Some(payload) if payload.target_epoch == Some(epoch) => payload.epoch_record.as_mut(),
@@ -785,9 +765,9 @@ impl Updater {
         };
         let record = match target {
             Some(record) => {
-                record.status = status;
-                if generation.is_some() {
-                    record.generation = generation;
+                record.status = core_record.status;
+                if core_record.generation.is_some() {
+                    record.generation = core_record.generation;
                 }
                 if let Some(executable) = build {
                     record.engine_config.executable = executable;
@@ -802,9 +782,35 @@ impl Updater {
                     );
                     return;
                 };
-                record.status = status;
-                if generation.is_some() {
-                    record.generation = generation;
+                if core_record.previous.is_some() && record.previous.is_none() {
+                    // Generation or program switch moved the epoch onto `payload.target.engine`,
+                    // retaining its previous configuration for rollback.
+                    if let Some(target_engine) =
+                        state.payload.as_ref().map(|p| p.target.engine.clone())
+                    {
+                        record.previous =
+                            Some(std::mem::replace(&mut record.engine_config, target_engine));
+                    }
+                    driven.expire_probed_gauges = true;
+                } else if core_record.previous.is_none()
+                    && let Some(previous) = record.previous.take()
+                {
+                    let rolled_back = match state.core.active() {
+                        Some(active) => active.back,
+                        None => state
+                            .core
+                            .ended_updates()
+                            .last()
+                            .is_some_and(|(_, stage)| *stage == core::Stage::RolledBack),
+                    };
+                    if rolled_back {
+                        record.engine_config = previous;
+                        driven.expire_probed_gauges = true;
+                    }
+                }
+                record.status = core_record.status;
+                if core_record.generation.is_some() {
+                    record.generation = core_record.generation;
                 }
                 if let Some(executable) = build {
                     record.engine_config.executable = executable;
@@ -972,14 +978,14 @@ impl Updater {
         let mut retire = state.core.retiring().to_vec();
         retire.sort_unstable();
         retire.dedup();
-        let u = state.core.active_model().as_ref().map(active_model_json);
+        let u = state.core.active().map(active_model_json);
         json!({
             "active": state.core.is_active(),
             "u": u,
             "asked": state.core.asked(),
             "ticket": state.core.next_ticket(),
-            "cont": update::continuation_json(state.core.continuation_model().as_ref()),
-            "retention": update::retention_json(state.core.retention_model().as_ref()),
+            "cont": update::continuation_json(state.core.continuation()),
+            "retention": update::retention_json(state.core.retention()),
             "refusals": state.core.refusals(),
             "ended": state
                 .core
@@ -1180,10 +1186,9 @@ impl Updater {
     /// Whether update `number` is in flight swapping the replicas' programs in place: a program
     /// update whose first replica did not decline the target's program as a generation's change.
     pub(crate) fn swaps_program(&self, number: u64) -> bool {
-        self.lock()
-            .core
-            .snapshot()
-            .is_some_and(|update| update.number == number && update.program)
+        self.lock().core.snapshot().is_some_and(|update| {
+            update.number == number && update.form == core::ChangeForm::Program
+        })
     }
 
     /// Steers the epoch update in flight while it has not ended or turned back (`Input::Steer`):
@@ -1196,7 +1201,9 @@ impl Updater {
             let steered = state
                 .core
                 .snapshot()
-                .filter(|update| update.is_epoch && !update.back && !update.stage.ended())
+                .filter(|update| {
+                    update.form == core::ChangeForm::Epoch && !update.back && !update.stage.ended()
+                })
                 .map(|update| update.number)?;
             let now_ns = self.now_ns();
             let driven = self.drive(

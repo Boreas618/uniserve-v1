@@ -47,8 +47,8 @@ use crate::updates::interference::{InterferenceBaseline, control as throttle_con
 use crate::updates::observe::{
     Observer, Trial, TrialBaseline, controller_options, span as observe_span,
 };
-use crate::updates::update::{self, Node};
-use hlse_core::updater as core;
+use crate::updates::update;
+use hlse_core::updater::{self as core, Node};
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
 /// engines' schedulers read from [`proto::config::Tuning`].
@@ -550,7 +550,7 @@ fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError>
             })?;
         for (rank, process) in placed {
             let scopes = crate::engine::control::host_scopes(&config, &process.host);
-            nodes.push(Node::new(
+            nodes.push(update::node(
                 process.host,
                 rank,
                 process.launch,

@@ -1,6 +1,6 @@
 //! Public vocabulary, internal concrete state types and convergence-model views of [`Updater`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use vstd::prelude::*;
@@ -105,6 +105,44 @@ pub enum FailureKind {
     Decision,
 }
 
+impl FailureKind {
+    /// Spec version of [`FailureKind::is_untrusted`].
+    pub open spec fn spec_untrusted(self) -> bool {
+        match self {
+            FailureKind::Fault
+            | FailureKind::Incorrect
+            | FailureKind::RolledBack
+            | FailureKind::ProcessExit => true,
+            FailureKind::PrepareFailed
+            | FailureKind::SpawnFailed
+            | FailureKind::ClaimFailed
+            | FailureKind::BuildMismatch
+            | FailureKind::StaleModules
+            | FailureKind::Threshold
+            | FailureKind::Decision => false,
+        }
+    }
+
+    /// Whether a rollback caused by this failure kind treats the trial's outputs as untrusted:
+    /// in-place rollbacks preempt and resume running requests from pre-trial trusted blocks, and
+    /// epoch rollbacks neither lend target cache nor expect the previous epoch to import it.
+    pub const fn is_untrusted(self) -> (res: bool)
+        ensures
+            res == self.spec_untrusted(),
+    {
+        match self {
+            Self::Fault | Self::Incorrect | Self::RolledBack | Self::ProcessExit => true,
+            Self::PrepareFailed
+            | Self::SpawnFailed
+            | Self::ClaimFailed
+            | Self::BuildMismatch
+            | Self::StaleModules
+            | Self::Threshold
+            | Self::Decision => false,
+        }
+    }
+}
+
 /// Why an update did not stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -178,24 +216,12 @@ impl Node {
     }
 }
 
-/// One target engine launch planned by an epoch update.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TargetLaunch {
-    pub host: String,
-    pub rank: u32,
-    pub launch: u64,
-    pub head: u64,
-    pub scopes: Vec<Scope>,
-    pub layout: String,
-    pub epoch: u64,
-}
-
 /// Plan of an epoch update beside the serving engines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochPlan {
     pub epoch: u64,
     pub modules: String,
-    pub launches: Vec<TargetLaunch>,
+    pub launches: Vec<Node>,
     pub recompute: bool,
     /// The thousandths of new requests the targets take while the previous epoch serves the
     /// rest beside them ([`WHOLE`]: every one, the previous epoch draining once every target
@@ -355,6 +381,9 @@ pub enum EngineCommand {
     Rollback {
         reason: String,
         update: u64,
+        /// Whether the trial's outputs may be untrusted: when set, the engine preempts and resumes
+        /// running requests from pre-trial trusted blocks even if numerics are unchanged.
+        untrusted: bool,
     },
     Promote {
         recompute: bool,
@@ -661,6 +690,22 @@ pub enum Input {
     },
 }
 
+/// The form of an update, as its snapshot and admin report name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
+pub enum ChangeForm {
+    /// New modules inside the serving engines.
+    Generation,
+    /// New host code of the modules alone, taken by the serving engines at their next step
+    /// boundary without a new generation.
+    Program,
+    /// A new epoch beside the serving one.
+    Epoch,
+    /// Replicas whose engines are gone started again directly at a new epoch.
+    Recovery,
+}
+
 /// Summary snapshot of the active update for operator status reports and model projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateSnapshot {
@@ -669,7 +714,7 @@ pub struct UpdateSnapshot {
     pub serving_epoch: u64,
     pub target_epoch: u64,
     pub stage: Stage,
-    pub is_epoch: bool,
+    pub form: ChangeForm,
     pub back: bool,
     pub failure: Option<Failure>,
     pub commit_asked: bool,
@@ -695,12 +740,6 @@ pub struct UpdateSnapshot {
     pub storage_kept: Vec<String>,
     /// The hosts that did not publish the committed epoch, each with why.
     pub publish_failed: Vec<String>,
-    /// Whether the update swaps the replicas' programs in place ([`UpdateForm::Program`]): its
-    /// first replica has not declined the target's program as a generation's change.
-    pub program: bool,
-    /// Whether the update is a recovery ([`UpdateForm::Recovery`]), whose `unserved` name
-    /// replicas by their ordinal rather than engines by their launch.
-    pub recovery: bool,
 }
 
 /// Every action [`Updater`] asks its backend to perform. Each effect on the deployment is a type
@@ -750,17 +789,11 @@ pub enum Output {
     HoldSanitizer(HoldSanitizer),
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
-    /// Notify that generation switch moved `epoch` to trial.
-    EpochSwitched { epoch: u64 },
-    /// Notify that generation commit finalized `epoch`.
-    EpochCommitted { epoch: u64 },
-    /// Notify that generation rollback restored `epoch`.
-    EpochRolledBack { epoch: u64 },
-    /// Notify that an epoch record changed.
+    /// Notify that epoch `epoch`'s record changed to `record` (carrying the reported engine
+    /// `build` when an epoch target announced one).
     EpochRecorded {
         epoch: u64,
-        status: EpochStatus,
-        generation: Option<u64>,
+        record: EpochRecord,
         build: Option<String>,
     },
     /// Notify that update `number` reached terminal stage `stage`.
@@ -783,48 +816,48 @@ pub enum Output {
 }
 
 // =============================================================================
-// Internal concrete state types
+// Read-only exposed state types (shared directly by trace/model projections)
 // =============================================================================
 
 /// Epoch-specific state of an active update.
 #[derive(Clone, Debug)]
-pub(super) struct EpochTrial {
-    pub(super) plan: EpochPlan,
+pub struct EpochTrial {
+    pub plan: EpochPlan,
     /// The epochs whose storage the update's claims retire: those earlier updates dropped once
     /// their engines were proven ended, and the target's when the update ends without it.
-    pub(super) retire: Vec<u64>,
-    pub(super) targets: Vec<Node>,
-    pub(super) build: Option<String>,
-    pub(super) generation: Option<u64>,
-    pub(super) parked: Vec<usize>,
-    pub(super) serving: Vec<usize>,
-    pub(super) draining: bool,
-    pub(super) drained: Vec<usize>,
-    pub(super) targets_draining: bool,
-    pub(super) target_left: Vec<usize>,
-    pub(super) previous_exited: Vec<usize>,
-    pub(super) relaunch_due: Vec<usize>,
+    pub retire: Vec<u64>,
+    pub targets: Vec<Node>,
+    pub build: Option<String>,
+    pub generation: Option<u64>,
+    pub parked: Vec<usize>,
+    pub serving: Vec<usize>,
+    pub draining: bool,
+    pub drained: Vec<usize>,
+    pub targets_draining: bool,
+    pub target_left: Vec<usize>,
+    pub previous_exited: Vec<usize>,
+    pub relaunch_due: Vec<usize>,
     /// Indices into `nodes` of the serving worlds whose sanitizers were held for this epoch
     /// update (`Updater.tla` `sanHeld`), released on abandon or rollback if still alive.
-    pub(super) held_sanitizers: Vec<usize>,
-    pub(super) claimed: bool,
+    pub held_sanitizers: Vec<usize>,
+    pub claimed: bool,
     /// The launches of the targets proven ended: their node reaped them, after a stop or as they
     /// exited by themselves.
-    pub(super) targets_exited: Vec<u64>,
+    pub targets_exited: Vec<u64>,
     /// The launches of the targets lost on trial whose start in their place is in flight
     /// ([`Relaunch`]): a commit, and a rollback's end, wait for each.
-    pub(super) relaunching: Vec<u64>,
+    pub relaunching: Vec<u64>,
     /// The launches of the targets lost on trial that no started engine replaced yet: each is
     /// being started again while the trial goes on (`Updater.tla` `tlost`).
-    pub(super) lost: Vec<u64>,
+    pub lost: Vec<u64>,
     /// The launches of the targets that keep serving a replica whose previous engine a rollback
     /// could not start again (`Updater.tla` `tstaying`): the rollback neither drains nor stops
     /// them, and retires the target epoch only when none is left.
-    pub(super) staying: Vec<u64>,
+    pub staying: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum ActiveForm {
+pub enum ActiveForm {
     Generation,
     Epoch(Box<EpochTrial>),
     Recovery(Box<Recovery>),
@@ -832,97 +865,97 @@ pub(super) enum ActiveForm {
 
 /// The state of a [`UpdateForm::Recovery`] update: the replicas it starts again at its epoch.
 #[derive(Clone, Debug)]
-pub(super) struct Recovery {
-    pub(super) epoch: u64,
+pub struct Recovery {
+    pub epoch: u64,
     /// Each replica to start again, by its ordinal and the host of its engine's first rank.
-    pub(super) replicas: Vec<(u64, String)>,
+    pub replicas: Vec<(u64, String)>,
     /// The hosts that publish the epoch once a replica serves it.
-    pub(super) hosts: Vec<String>,
+    pub hosts: Vec<String>,
     /// The replicas whose engine started, each with the launch it started at.
-    pub(super) started: Vec<(u64, u64)>,
+    pub started: Vec<(u64, u64)>,
     /// Why each replica whose engine did not start serves nothing.
-    pub(super) failed: Vec<String>,
+    pub failed: Vec<String>,
 }
 
 /// The retention of the weights of epochs no replica serves ([`Input::Retain`]).
 #[derive(Clone, Debug)]
-pub(super) struct Retention {
-    pub(super) epochs: Vec<u64>,
-    pub(super) hosts: Vec<String>,
+pub struct Retention {
+    pub epochs: Vec<u64>,
+    pub hosts: Vec<String>,
     /// The stops in flight, each by its ticket and the launch it stops.
-    pub(super) stopping: Vec<(Ticket, u64)>,
+    pub stopping: Vec<(Ticket, u64)>,
     /// Why an engine of the epochs was not proven ended, for each that was not.
-    pub(super) unproven: Vec<String>,
+    pub unproven: Vec<String>,
     /// Whether the hosts were asked to keep the weights.
-    pub(super) began: bool,
+    pub began: bool,
     /// The retentions in flight, by ticket.
-    pub(super) keeping: Vec<Ticket>,
+    pub keeping: Vec<Ticket>,
     /// Why a host did not keep the weights, for each that did not.
-    pub(super) failed: Vec<String>,
+    pub failed: Vec<String>,
 }
 
 /// The replicas' swap of a [`UpdateForm::Program`] update to the target's program.
 #[derive(Clone, Debug)]
-pub(super) struct ProgramSwap {
+pub struct ProgramSwap {
     /// Each replica, by the host and launch of the engine holding its world's first rank; the
     /// first builds the modules.
-    pub(super) replicas: Vec<(String, u64)>,
+    pub replicas: Vec<(String, u64)>,
     /// The replicas whose engine executes the target's program, by index into `replicas`.
-    pub(super) swapped: Vec<usize>,
+    pub swapped: Vec<usize>,
     /// Whether the serving epochs' records state the target's program, kept previous.
-    pub(super) switched: bool,
+    pub switched: bool,
     /// The parked standbys, each by the host and launch of its world's first rank, which install
     /// the target's program once the update committed.
-    pub(super) standbys: Vec<(String, u64)>,
+    pub standbys: Vec<(String, u64)>,
 }
 
 /// State of the single update currently in flight.
 #[derive(Clone, Debug)]
-pub(super) struct ActiveUpdate {
-    pub(super) number: u64,
-    pub(super) digest: String,
-    pub(super) serving_epoch: u64,
-    pub(super) group: String,
-    pub(super) target_modules: String,
-    pub(super) has_package_source: bool,
-    pub(super) stage: Stage,
-    pub(super) form: ActiveForm,
-    pub(super) nodes: Vec<Node>,
-    pub(super) acknowledged: Vec<usize>,
-    pub(super) back: bool,
-    pub(super) failure: Option<Failure>,
-    pub(super) commit_asked: bool,
-    pub(super) trial_ns: u64,
-    pub(super) switch_began_ns: Option<u64>,
-    pub(super) switched_in_ns: Option<u64>,
-    pub(super) trial_began_ns: Option<u64>,
-    pub(super) uncompared: Vec<String>,
-    pub(super) claim_failed: Option<String>,
+pub struct ActiveUpdate {
+    pub number: u64,
+    pub digest: String,
+    pub serving_epoch: u64,
+    pub group: String,
+    pub target_modules: String,
+    pub has_package_source: bool,
+    pub stage: Stage,
+    pub form: ActiveForm,
+    pub nodes: Vec<Node>,
+    pub acknowledged: Vec<usize>,
+    pub back: bool,
+    pub failure: Option<Failure>,
+    pub commit_asked: bool,
+    pub trial_ns: u64,
+    pub switch_began_ns: Option<u64>,
+    pub switched_in_ns: Option<u64>,
+    pub trial_began_ns: Option<u64>,
+    pub uncompared: Vec<String>,
+    pub claim_failed: Option<String>,
     /// The engines the update could not return to serving, by launch, each with why.
-    pub(super) unserved: Vec<(u64, String)>,
+    pub unserved: Vec<(u64, String)>,
     /// The replicas a rollback left on the target epoch, by the launch of their previous engine,
     /// each with why and which targets serve it.
-    pub(super) on_target: Vec<(u64, String)>,
+    pub on_target: Vec<(u64, String)>,
     /// The storage the update left held for want of a proven end of its engines.
-    pub(super) storage_kept: Vec<String>,
+    pub storage_kept: Vec<String>,
     /// The hosts that did not publish the committed epoch, each with why.
-    pub(super) publish_failed: Vec<String>,
+    pub publish_failed: Vec<String>,
     /// The swap of a [`UpdateForm::Program`] update, until its first replica declines it.
-    pub(super) program: Option<ProgramSwap>,
+    pub program: Option<ProgramSwap>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ClaimStep {
-    pub(super) host: String,
-    pub(super) epoch: u64,
-    pub(super) scopes: Vec<Scope>,
-    pub(super) retire: Vec<u64>,
-    pub(super) release: Vec<Scope>,
-    pub(super) batch: usize,
+pub struct ClaimStep {
+    pub host: String,
+    pub epoch: u64,
+    pub scopes: Vec<Scope>,
+    pub retire: Vec<u64>,
+    pub release: Vec<Scope>,
+    pub batch: usize,
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum ClaimFinish {
+pub enum ClaimFinish {
     Prepare {
         retire: Vec<u64>,
         serving: Vec<Node>,
@@ -946,7 +979,7 @@ pub(super) enum ClaimFinish {
 
 /// Pending multi-step sequence of effects, each awaiting the [`Done`] of the one in flight.
 #[derive(Clone, Debug)]
-pub(super) enum Continuation {
+pub enum Continuation {
     CopySources {
         hosts: Vec<String>,
         next_index: usize,
@@ -960,7 +993,7 @@ pub(super) enum Continuation {
     },
     SpawnTargets {
         next_index: usize,
-        launches: Vec<TargetLaunch>,
+        launches: Vec<Node>,
         /// The spawn in flight.
         ticket: Ticket,
     },
@@ -1033,227 +1066,6 @@ impl fmt::Display for Stage {
     }
 }
 
-/// Complete convergence-model view of the active update (`Updater.tla` record `u`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveModel {
-    pub number: u64,
-    pub is_epoch: bool,
-    pub digest: String,
-    pub serving_epoch: u64,
-    pub stage: Stage,
-    pub back: bool,
-    pub failed: bool,
-    /// Whether the update's failure is a wrong value a target computed
-    /// ([`FailureKind::Incorrect`], `u.incorrect`).
-    pub incorrect: bool,
-    pub commit_asked: bool,
-    pub trial_began: bool,
-    pub switch_began: bool,
-    pub nodes: Vec<Node>,
-    pub acknowledged: BTreeSet<usize>,
-    pub target_modules: String,
-    /// Whether the update copies the deployment package's source to its engines' hosts before
-    /// they prepare (`u.source`).
-    pub has_package_source: bool,
-    pub epoch: Option<ActiveEpochModel>,
-    pub recovery: Option<ActiveRecoveryModel>,
-    /// The swap of a program update, while its first replica has not declined it.
-    pub program: Option<ProgramModel>,
-}
-
-/// The swap of a [`UpdateForm::Program`] update (`u.program`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProgramModel {
-    /// Each replica, by the host and launch of the engine holding its world's first rank.
-    pub replicas: Vec<(String, u64)>,
-    /// The replicas executing the target's program, by index into `replicas`, in the order they
-    /// took it.
-    pub swapped: Vec<usize>,
-    pub switched: bool,
-    pub standbys: Vec<(String, u64)>,
-}
-
-/// One claim of a claim sequence (`cont.steps[i]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimStepModel {
-    pub host: String,
-    pub epoch: u64,
-    pub scopes: Vec<Scope>,
-    pub retire: Vec<u64>,
-    pub release: Vec<Scope>,
-    pub batch: usize,
-}
-
-/// What ends a claim sequence (`cont.finish`): its kind (`prepare`, `abandon`, `commit` or
-/// `rollback`) and the fields that kind states, the others empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinishModel {
-    pub kind: &'static str,
-    pub retire: Vec<u64>,
-    /// The serving engines and bystanders of a preparation, the targets of a commit.
-    pub engines: Vec<Node>,
-    /// The hosts the end grows engines on.
-    pub hosts: Vec<String>,
-    pub epoch: u64,
-    pub claimed: bool,
-}
-
-/// One effect in flight of a continuation that awaits several (`cont.pending[i]`): a program's
-/// replica index and whether it restores, or a restart's replica.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingModel {
-    pub ticket: Ticket,
-    pub index: usize,
-    pub restore: bool,
-    pub replica: u64,
-}
-
-/// The continuation of the update in flight (`Updater.tla` `cont`), one shape whatever its
-/// kind: `copies`, `spawns`, `claims`, `programs`, `restarts` or `publications`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContinuationModel {
-    pub kind: &'static str,
-    /// The effect in flight of a sequence that awaits one at a time; 0 while a claim sequence
-    /// awaits its stops.
-    pub ticket: Ticket,
-    /// The copies' next host, or the spawn in flight, by index into its sequence.
-    pub next: usize,
-    pub hosts: Vec<String>,
-    pub steps: Vec<ClaimStepModel>,
-    /// The claim in flight, by index into `steps`.
-    pub cursor: usize,
-    pub err: bool,
-    pub finish: FinishModel,
-    pub stopped: Vec<u64>,
-    pub awaiting: Vec<u64>,
-    pub pending: Vec<PendingModel>,
-}
-
-/// The retention in flight (`Updater.tla` `retention`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RetentionModel {
-    pub epochs: Vec<u64>,
-    pub hosts: Vec<String>,
-    /// The stops in flight, each by its ticket and the launch it stops.
-    pub stopping: Vec<(Ticket, u64)>,
-    pub unproven: bool,
-    pub began: bool,
-    pub keeping: Vec<Ticket>,
-    pub failed: bool,
-}
-
-/// Recovery-specific fields of [`ActiveModel`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveRecoveryModel {
-    pub epoch: u64,
-    pub replicas: Vec<(u64, String)>,
-    pub hosts: Vec<String>,
-    pub started: Vec<(u64, u64)>,
-    pub failed: Vec<String>,
-}
-
-/// Epoch-specific fields of [`ActiveModel`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveEpochModel {
-    pub target_epoch: u64,
-    pub modules: String,
-    pub launches: Vec<TargetLaunch>,
-    pub targets: Vec<Node>,
-    pub build: Option<String>,
-    pub parked: BTreeSet<usize>,
-    pub serving: BTreeSet<usize>,
-    pub draining: bool,
-    pub drained: BTreeSet<usize>,
-    pub targets_draining: bool,
-    pub target_left: BTreeSet<usize>,
-    pub previous_exited: BTreeSet<usize>,
-    pub relaunch_due: BTreeSet<usize>,
-    pub held_sanitizers: BTreeSet<usize>,
-    pub claimed: bool,
-    pub share: u32,
-    /// The targets lost on trial and not replaced yet, by index.
-    pub lost: BTreeSet<usize>,
-    /// The targets lost on trial whose start in their place is in flight, by index.
-    pub relaunching: BTreeSet<usize>,
-    pub recompute: bool,
-    pub complete: bool,
-    pub relaunch: bool,
-    pub target_layouts: Vec<String>,
-    pub retire: Vec<u64>,
-    pub bystanders: Vec<Node>,
-    /// The launches of the targets proven ended.
-    pub targets_exited: Vec<u64>,
-    /// The launches of the targets that keep serving a replica the rollback could not return.
-    pub staying: Vec<u64>,
-}
-
-/// The indices of the targets whose launch is among `launches`.
-fn indices_of(targets: &[Node], launches: &[u64]) -> BTreeSet<usize> {
-    targets
-        .iter()
-        .enumerate()
-        .filter(|(_, target)| launches.contains(&target.launch))
-        .map(|(index, _)| index)
-        .collect()
-}
-
-/// The model's index (1-based) of a machine index (0-based).
-fn model_index(index: usize) -> usize {
-    index.saturating_add(1)
-}
-
-fn finish_model(finish: &ClaimFinish) -> FinishModel {
-    let empty = FinishModel {
-        kind: "none",
-        retire: Vec::new(),
-        engines: Vec::new(),
-        hosts: Vec::new(),
-        epoch: 0,
-        claimed: false,
-    };
-    match finish {
-        ClaimFinish::Prepare {
-            retire,
-            serving,
-            hosts,
-            ..
-        } => FinishModel {
-            kind: "prepare",
-            retire: retire.clone(),
-            engines: serving.clone(),
-            hosts: hosts.clone(),
-            ..empty
-        },
-        ClaimFinish::Abandon {
-            epoch,
-            hosts,
-            claimed,
-            ..
-        } => FinishModel {
-            kind: "abandon",
-            hosts: hosts.clone(),
-            epoch: *epoch,
-            claimed: *claimed,
-            ..empty
-        },
-        ClaimFinish::Commit {
-            released_hosts,
-            targets,
-            ..
-        } => FinishModel {
-            kind: "commit",
-            engines: targets.clone(),
-            hosts: released_hosts.clone(),
-            ..empty
-        },
-        ClaimFinish::Rollback { released_hosts, .. } => FinishModel {
-            kind: "rollback",
-            hosts: released_hosts.clone(),
-            ..empty
-        },
-    }
-}
-
 impl fmt::Debug for Updater {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Updater")
@@ -1284,79 +1096,9 @@ impl Updater {
         self.unavailable.iter().cloned().collect()
     }
 
-    /// Complete convergence-model view of the active update (`Updater.tla` `u`).
-    pub fn active_model(&self) -> Option<ActiveModel> {
-        let u = self.active.as_ref()?;
-        let recovery = match &u.form {
-            ActiveForm::Recovery(r) => Some(ActiveRecoveryModel {
-                epoch: r.epoch,
-                replicas: r.replicas.clone(),
-                hosts: r.hosts.clone(),
-                started: r.started.clone(),
-                failed: r.failed.clone(),
-            }),
-            _ => None,
-        };
-        let epoch = match &u.form {
-            ActiveForm::Generation | ActiveForm::Recovery(_) => None,
-            ActiveForm::Epoch(t) => Some(ActiveEpochModel {
-                target_epoch: t.plan.epoch,
-                modules: t.plan.modules.clone(),
-                launches: t.plan.launches.clone(),
-                targets: t.targets.clone(),
-                build: t.build.clone(),
-                parked: t.parked.iter().copied().collect(),
-                serving: t.serving.iter().copied().collect(),
-                draining: t.draining,
-                drained: t.drained.iter().copied().collect(),
-                targets_draining: t.targets_draining,
-                target_left: t.target_left.iter().copied().collect(),
-                previous_exited: t.previous_exited.iter().copied().collect(),
-                relaunch_due: t.relaunch_due.iter().copied().collect(),
-                held_sanitizers: t.held_sanitizers.iter().copied().collect(),
-                claimed: t.claimed,
-                share: t.plan.share,
-                lost: indices_of(&t.targets, &t.lost),
-                relaunching: indices_of(&t.targets, &t.relaunching),
-                recompute: t.plan.recompute,
-                complete: t.plan.complete,
-                relaunch: t.plan.relaunch,
-                target_layouts: t.plan.target_layouts.clone(),
-                retire: t.retire.clone(),
-                bystanders: t.plan.bystanders.clone(),
-                targets_exited: t.targets_exited.clone(),
-                staying: t.staying.clone(),
-            }),
-        };
-        let program = u.program.as_ref().map(|swap| ProgramModel {
-            replicas: swap.replicas.clone(),
-            swapped: swap.swapped.iter().copied().map(model_index).collect(),
-            switched: swap.switched,
-            standbys: swap.standbys.clone(),
-        });
-        Some(ActiveModel {
-            number: u.number,
-            is_epoch: epoch.is_some(),
-            digest: u.digest.clone(),
-            serving_epoch: u.serving_epoch,
-            stage: u.stage,
-            back: u.back,
-            failed: u.failure.is_some(),
-            incorrect: u
-                .failure
-                .as_ref()
-                .is_some_and(|failure| failure.kind == FailureKind::Incorrect),
-            commit_asked: u.commit_asked,
-            trial_began: u.trial_began_ns.is_some(),
-            switch_began: u.switch_began_ns.is_some(),
-            nodes: u.nodes.clone(),
-            acknowledged: u.acknowledged.iter().copied().collect(),
-            target_modules: u.target_modules.clone(),
-            has_package_source: u.has_package_source,
-            epoch,
-            recovery,
-            program,
-        })
+    /// Read-only view of the active update in flight, if any.
+    pub fn active(&self) -> Option<&ActiveUpdate> {
+        self.active.as_ref()
     }
 
     /// The identities of the effects whose end the updater awaits, ascending (`asked`).
@@ -1371,135 +1113,13 @@ impl Updater {
         self.next_ticket
     }
 
-    /// The continuation of the update in flight (`cont`), with the model's 1-based indices.
-    pub fn continuation_model(&self) -> Option<ContinuationModel> {
-        let empty = ContinuationModel {
-            kind: "none",
-            ticket: 0,
-            next: 0,
-            hosts: Vec::new(),
-            steps: Vec::new(),
-            cursor: 0,
-            err: false,
-            finish: FinishModel {
-                kind: "none",
-                retire: Vec::new(),
-                engines: Vec::new(),
-                hosts: Vec::new(),
-                epoch: 0,
-                claimed: false,
-            },
-            stopped: Vec::new(),
-            awaiting: Vec::new(),
-            pending: Vec::new(),
-        };
-        let pending = |ticket: Ticket, index: usize, restore: bool, replica: u64| PendingModel {
-            ticket,
-            index,
-            restore,
-            replica,
-        };
-        let model = match self.continuation.as_ref()? {
-            Continuation::CopySources {
-                hosts,
-                next_index,
-                ticket,
-                ..
-            } => ContinuationModel {
-                kind: "copies",
-                ticket: *ticket,
-                next: model_index(*next_index),
-                hosts: hosts.clone(),
-                ..empty
-            },
-            Continuation::HoldSanitizers {
-                pending: effects, ..
-            } => ContinuationModel {
-                kind: "sanitizers",
-                pending: effects
-                    .iter()
-                    .map(|(ticket, index)| pending(*ticket, model_index(*index), false, 0))
-                    .collect(),
-                ..empty
-            },
-            Continuation::SpawnTargets {
-                next_index, ticket, ..
-            } => ContinuationModel {
-                kind: "spawns",
-                ticket: *ticket,
-                next: model_index(*next_index),
-                ..empty
-            },
-            Continuation::ClaimSeq {
-                steps,
-                cursor,
-                first_error,
-                finish,
-                ticket,
-                stopped,
-                awaiting,
-            } => ContinuationModel {
-                kind: "claims",
-                ticket: ticket.unwrap_or(0),
-                steps: steps
-                    .iter()
-                    .map(|step| ClaimStepModel {
-                        host: step.host.clone(),
-                        epoch: step.epoch,
-                        scopes: step.scopes.clone(),
-                        retire: step.retire.clone(),
-                        release: step.release.clone(),
-                        batch: step.batch,
-                    })
-                    .collect(),
-                cursor: model_index(*cursor),
-                err: first_error.is_some(),
-                finish: finish_model(finish),
-                stopped: stopped.clone(),
-                awaiting: awaiting.clone(),
-                ..empty
-            },
-            Continuation::Programs { pending: effects } => ContinuationModel {
-                kind: "programs",
-                pending: effects
-                    .iter()
-                    .map(|(ticket, index, restore)| {
-                        pending(*ticket, model_index(*index), *restore, 0)
-                    })
-                    .collect(),
-                ..empty
-            },
-            Continuation::Restarts { pending: effects } => ContinuationModel {
-                kind: "restarts",
-                pending: effects
-                    .iter()
-                    .map(|(ticket, replica)| pending(*ticket, 0, false, *replica))
-                    .collect(),
-                ..empty
-            },
-            Continuation::Publications { pending: effects } => ContinuationModel {
-                kind: "publications",
-                pending: effects
-                    .iter()
-                    .map(|ticket| pending(*ticket, 0, false, 0))
-                    .collect(),
-                ..empty
-            },
-        };
-        Some(model)
+    /// Read-only view of the active update's pending continuation, if any.
+    pub fn continuation(&self) -> Option<&Continuation> {
+        self.continuation.as_ref()
     }
 
-    /// The retention in flight (`retention`).
-    pub fn retention_model(&self) -> Option<RetentionModel> {
-        let retention = self.retention.as_ref()?;
-        Some(RetentionModel {
-            epochs: retention.epochs.clone(),
-            hosts: retention.hosts.clone(),
-            stopping: retention.stopping.clone(),
-            unproven: !retention.unproven.is_empty(),
-            began: retention.began,
-            keeping: retention.keeping.clone(),
-            failed: !retention.failed.is_empty(),
-        })
+    /// Read-only view of the weight retention in flight, if any.
+    pub fn retention(&self) -> Option<&Retention> {
+        self.retention.as_ref()
     }
 }
