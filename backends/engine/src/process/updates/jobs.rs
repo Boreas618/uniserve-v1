@@ -31,27 +31,24 @@ fn shape_generation(
     engine_bounds: &shapes::Bounds,
     serving: &proto::config::GraphOptions,
     stated: proto::config::GraphOptions,
-) -> Result<(Option<generation::Options>, Shaped)> {
+) -> Result<(generation::Options, shapes::Bounds)> {
     // Only the buckets, the candidates, the drafts and the acceptance rule the model opens with
-    // shape the runners: options that differ in their modules alone keep every runner's shape and
-    // graphs, and capture again only the buckets whose launches the generation's model changes.
+    // shape the runners by themselves: options that differ in their modules alone keep every
+    // runner's shape and graphs while the generation's model computes in them, and capture again
+    // only the buckets whose launches it changes.
     let reshapes = stated.reshapes(serving);
     let runners = shapes::runner_options(config, &stated)
         .map_err(|error| anyhow::anyhow!("the generation's graph options: {error:#}"))?;
     let bounds = engine_bounds.under(config, &runners, stated.max_logprobs);
     Ok((
-        Some(generation::Options {
-            stated: stated.clone(),
+        generation::Options {
+            stated,
             runners,
             reshapes,
             recapture: false,
             serving: serving.clone(),
-        }),
-        Shaped {
-            options: stated,
-            bounds,
-            reshapes,
         },
+        bounds,
     ))
 }
 
@@ -172,8 +169,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
             return Err(error);
         }
     };
-    let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
-    let mut shaped = shaped.map(|(_, shaped)| shaped);
+    let (mut options, bounds) = shaped.unzip();
     let device_probes = |builtins, pkg| {
         probing.as_ref().map_or_else(
             || crate::probes::Probing::device_points(builtins, pkg, &store, &egress),
@@ -228,7 +224,20 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         markers.as_deref(),
         &boundary,
     )
-    .and_then(|sources| {
+    .and_then(|(sources, reshaped)| {
+        // The generation's graph options with the bounds they hold the engine to, and how its
+        // staging found the runners compute it: options that keep the serving shapes still
+        // leave them when the generation's model does not compute in them, and the switch
+        // follows what the workers prepared.
+        let mut shaped = options
+            .as_ref()
+            .zip(bounds)
+            .map(|(options, bounds)| Shaped {
+                options: options.stated.clone(),
+                bounds,
+                reshapes: reshaped,
+            });
+
         // A generation that composes another drafter has the schedulers ask the model of its
         // checkpoint, as its ranks' model reads it; opened here, beside serving, so its
         // switch reads no file.
@@ -257,7 +266,9 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
             )?;
             drafter == serving_drafter
         };
-        let reshapes = shaped.as_ref().is_some_and(|shaped| shaped.reshapes);
+        // The numerics follow what the options state the kernels compute with, whatever shapes
+        // the runners compute it in.
+        let reshapes = options.as_ref().is_some_and(|options| options.reshapes);
         let candidate_numerics =
             crate::modules::numerics((&builtins, package.as_ref()), &slices, drafter.as_ref());
         let numerics = effective_generation_numerics(

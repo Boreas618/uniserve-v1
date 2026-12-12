@@ -818,6 +818,85 @@ fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() 
     }
 }
 
+/// The staging of a generation states whether the runners compute it in shapes of their own,
+/// which the engine's switch follows: a generation that moves the probe points alone keeps every
+/// runner's shape, and one whose options shape the runners otherwise is staged in shapes.
+#[test]
+fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_their_own() {
+    let node = Node::start();
+    let schedulers = &node.schedulers;
+    let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
+        crate::process::updates::epoch::at_boundary(schedulers, job)
+    };
+    let give_back = |generation: u64| {
+        for worker in &node.workers {
+            let rolled = worker.rollback(generation).unwrap();
+            assert!(matches!(
+                rolled.wait_timeout(LONG),
+                Some(Status::Success(_))
+            ));
+        }
+    };
+
+    // Other probe points alone: the generation captures the serving shapes' buckets again.
+    let markers = crate::profiling::markers::Markers::with_calibration_interval(
+        Vec::new(),
+        Arc::new(drop),
+        None,
+    )
+    .unwrap();
+    markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+    let (_, reshaped) = super::kernels(
+        &node.workers,
+        (2, None),
+        &node.binding,
+        None,
+        Some(&markers),
+        &boundary,
+    )
+    .unwrap();
+    assert!(!reshaped);
+    give_back(2);
+
+    // Other candidates: the model opens with them, so every runner's shape is measured again.
+    let config = testkit::serving::launch().engine_config;
+    let serving = config.graph_options();
+    let mut stated = serving.clone();
+    stated.max_logprobs += 1;
+    let runners = crate::runner::GraphOptions {
+        buckets: crate::runner::buckets::Buckets::new(Vec::new()),
+        candidates: stated.max_logprobs,
+        drafts: stated.num_draft_tokens,
+        rejection_sampling: (
+            stated.rejection_sample_method,
+            stated.draft_sample_method,
+            stated.synthetic_acceptance_length,
+        ),
+        drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
+        package: stated.package.clone(),
+        builtins: stated.builtins.clone(),
+    };
+    let options = Options {
+        reshapes: stated.reshapes(&serving),
+        stated,
+        runners,
+        recapture: false,
+        serving,
+    };
+    assert!(options.reshapes);
+    let (_, reshaped) = super::kernels(
+        &node.workers,
+        (3, Some(&options)),
+        &node.binding,
+        None,
+        None,
+        &boundary,
+    )
+    .unwrap();
+    assert!(reshaped);
+    give_back(3);
+}
+
 /// Verifies `PeerModules`' two-phase boundary coordination deterministically (no sleeps):
 /// 1. Combined in-place flow (`stage_combined_and_wait`) resolves Phase 1 as `false` (no extra
 ///    boundary) and executes the combined load+prepare closure inside Phase 2 (`run_prepare`).
