@@ -1,7 +1,6 @@
 //! Dual-arena peer-borrowed segment return, parked-tail reclamation, tail release, and unheld
 //! tail demotion into configured permanent host tiers.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -242,13 +241,17 @@ pub(super) fn release_parked_owned_tail(
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     info: DualLayout,
-    region_shared: &BTreeSet<storage::Segment>,
     remaining: u64,
     tally: &mut ReleaseTally,
 ) -> Result<u64> {
     if info.peer_borrowed > 0 || info.parked_owned == 0 || remaining == 0 {
         return Ok(0);
     }
+    let region_shared = if candidate.retained {
+        ctx.shared_segments
+    } else {
+        ctx.empty_shared
+    };
     let Some((first, _)) = tail_plan(
         &candidate.table,
         region_shared,
@@ -272,8 +275,7 @@ pub(super) fn release_parked_owned_tail(
         ctx,
         inbox,
         candidate,
-        (release_from, info.mapped),
-        Some(info.peer_region),
+        (release_from, info.mapped, Some(info.peer_region)),
         "parked_tail",
         tally,
     )
@@ -294,8 +296,7 @@ pub(super) fn release_region_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
-    (release_from, bounded_mapped): (usize, u32),
-    dual_peer: Option<u8>,
+    (release_from, bounded_mapped, dual_peer): (usize, u32, Option<u8>),
     phase: &'static str,
     tally: &mut ReleaseTally,
 ) -> Result<u64> {

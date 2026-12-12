@@ -78,8 +78,7 @@ pub(crate) fn reclaim_queued_gpu(
         schedulers,
         head,
         binding,
-        switch_host,
-        config,
+        (switch_host, config),
         (gpu, bytes, start_lift_epoch),
         (config.worker.watchdog_timeout, true),
     )
@@ -449,8 +448,7 @@ pub(crate) fn reclaim_gpu(
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
     config: &EngineConfig,
-    gpu: [u8; 16],
-    bytes: u64,
+    (gpu, bytes): ([u8; 16], u64),
 ) -> Result<()> {
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
@@ -458,8 +456,7 @@ pub(crate) fn reclaim_gpu(
         schedulers,
         head,
         binding,
-        switch_host,
-        config,
+        (switch_host, config),
         (gpu, bytes, start_lift_epoch),
         (config.worker.watchdog_timeout, false),
     )
@@ -472,8 +469,7 @@ pub(super) fn reclaim_gpu_with_deadline(
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
-    gpu: [u8; 16],
-    bytes: u64,
+    (gpu, bytes): ([u8; 16], u64),
     wait: Option<Duration>,
 ) -> Result<()> {
     let config = testkit::serving::launch().engine_config;
@@ -483,8 +479,7 @@ pub(super) fn reclaim_gpu_with_deadline(
         schedulers,
         head,
         binding,
-        switch_host,
-        &config,
+        (switch_host, &config),
         (gpu, bytes, start_lift_epoch),
         (wait, false),
     )
@@ -495,8 +490,7 @@ fn reclaim_gpu_inner(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<ReclaimState>,
-    config: &EngineConfig,
+    (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
     (wait, coalesce_shared_regions): (Option<Duration>, bool),
 ) -> Result<()> {
@@ -571,9 +565,7 @@ fn reclaim_gpu_inner(
 
     let outcome = reclaim_claimed_regions(
         background,
-        schedulers,
-        head,
-        binding,
+        (schedulers, head, binding),
         (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
         wait,
@@ -691,9 +683,7 @@ type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
     background: &Background,
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
+    (schedulers, head, binding): (&[Sender<Message>], &StorageClient, &WeightBinding),
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
     wait: Option<Duration>,
@@ -1000,7 +990,6 @@ fn reclaim_claimed_regions(
                 inbox,
                 &mut candidate,
                 info,
-                region_shared,
                 remaining,
                 &mut tally,
             )?;
@@ -1082,8 +1071,7 @@ fn reclaim_claimed_regions(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    (release_from, bounded),
-                                    dual_peer,
+                                    (release_from, bounded, dual_peer),
                                     "empty_tail",
                                     &mut tally,
                                 )?;
@@ -1098,8 +1086,7 @@ fn reclaim_claimed_regions(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (pos, bounded),
-                                dual_peer,
+                                (pos, bounded, dual_peer),
                                 "empty_tail",
                                 &mut tally,
                             )?;
@@ -1240,8 +1227,7 @@ fn reclaim_claimed_regions(
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
-                                        (release_from, bounded),
-                                        dual_peer,
+                                        (release_from, bounded, dual_peer),
                                         "unpinned_tail",
                                         &mut tally,
                                     )?;
@@ -1255,8 +1241,7 @@ fn reclaim_claimed_regions(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    (pos, bounded),
-                                    dual_peer,
+                                    (pos, bounded, dual_peer),
                                     "unpinned_tail",
                                     &mut tally,
                                 )?;
@@ -1275,8 +1260,7 @@ fn reclaim_claimed_regions(
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
-                                        (partial, bounded),
-                                        dual_peer,
+                                        (partial, bounded, dual_peer),
                                         "unpinned_tail_partial",
                                         &mut tally,
                                     )?;
@@ -1391,8 +1375,7 @@ fn reclaim_claimed_regions(
                         &release_ctx,
                         inbox,
                         &mut candidate,
-                        (pos, bounded),
-                        dual_peer,
+                        (pos, bounded, dual_peer),
                         "harvest_partial",
                         &mut tally,
                     )?;
@@ -1432,8 +1415,7 @@ fn reclaim_claimed_regions(
                 &release_ctx,
                 inbox,
                 &mut candidate,
-                (pos, bounded),
-                dual_peer,
+                (pos, bounded, dual_peer),
                 "harvest",
                 &mut tally,
             )?;
@@ -1536,7 +1518,6 @@ fn reclaim_claimed_regions(
                     inbox,
                     &mut candidate,
                     info,
-                    region_shared,
                     remaining,
                     &mut tally,
                 )?;
@@ -1669,8 +1650,7 @@ fn reclaim_claimed_regions(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (release_from, bounded),
-                                dual_peer,
+                                (release_from, bounded, dual_peer),
                                 "wait",
                                 &mut tally,
                             )?;
@@ -1694,8 +1674,7 @@ fn reclaim_claimed_regions(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (pos, bounded),
-                                dual_peer,
+                                (pos, bounded, dual_peer),
                                 "wait_partial",
                                 &mut tally,
                             )?;

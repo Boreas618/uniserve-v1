@@ -581,18 +581,17 @@ pub(crate) fn kernels(
     let local_workers = workers.to_vec();
     let local_loaded = Arc::clone(&loaded_at_slot);
     let local_ctx = slot_ctx.clone();
-    let run_prepare: BoundaryJob =
-        Box::new(move |background| {
-            let _slot_guard = local_ctx.enter();
-            run_local_prepare(
-                background,
-                &local_workers,
-                generation,
-                compiler,
-                ready,
-                &local_loaded,
-            )
-        });
+    let run_prepare: BoundaryJob = Box::new(move |background| {
+        let _slot_guard = local_ctx.enter();
+        run_local_prepare(
+            background,
+            &local_workers,
+            generation,
+            compiler,
+            ready,
+            &local_loaded,
+        )
+    });
 
     let prepared_result = if let Some(peer_modules) = peer_modules {
         if peer_phase1_pending {
@@ -1691,12 +1690,7 @@ impl StageTable {
         Ok(done_rx)
     }
 
-    fn stage_and_wait(
-        &self,
-        generation: u64,
-        work: BoundaryJob,
-        phase: &str,
-    ) -> Result<()> {
+    fn stage_and_wait(&self, generation: u64, work: BoundaryJob, phase: &str) -> Result<()> {
         let done_rx = self.stage(generation, work, phase)?;
         done_rx
             .recv()
@@ -1878,11 +1872,7 @@ impl PeerModules {
 
     /// Publishes Phase 1 `load` for generation `generation` and waits until the scheduler node
     /// executes it inside a batch boundary (`DataOperation::LoadModules`) or cancels it.
-    pub(crate) fn stage_and_wait(
-        &self,
-        generation: u64,
-        load: BoundaryJob,
-    ) -> Result<()> {
+    pub(crate) fn stage_and_wait(&self, generation: u64, load: BoundaryJob) -> Result<()> {
         self.load
             .stage_and_wait(generation, load, "loading modules")
     }

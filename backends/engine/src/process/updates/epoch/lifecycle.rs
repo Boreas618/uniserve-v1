@@ -142,8 +142,7 @@ pub(crate) fn release(
                     head,
                     binding,
                     ro_sched.and_then(|s| schedulers.get(s)),
-                    &ro_name,
-                    (index, region, reserved),
+                    (&ro_name, index, region, reserved),
                     &groups,
                     &info,
                 )? {

@@ -377,8 +377,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
             &node.binding,
             &switch_host,
             &config,
-            gpu,
-            reclaim_bytes,
+            (gpu, reclaim_bytes),
         )
         .unwrap();
         assert_eq!(node.segments_seen(2).len(), 2);
@@ -602,8 +601,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(30)),
         )
         .unwrap();
@@ -695,10 +693,12 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
             &head,
             &binding,
             &switch_host,
-            gpu,
-            // The first retained region can return at most KV_UNITS minus its
-            // floor. This demand requires a second region under the same deadline.
-            u64::from(KV_UNITS) * UNIT_BYTES,
+            (
+                gpu,
+                // The first retained region can return at most KV_UNITS minus its
+                // floor. This demand requires a second region under the same deadline.
+                u64::from(KV_UNITS) * UNIT_BYTES,
+            ),
             Some(Duration::from_millis(300)),
         )
         .unwrap();
@@ -1345,8 +1345,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(5)),
         )
         .unwrap();
@@ -1388,8 +1387,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(5)),
         )
         .unwrap();
@@ -1661,8 +1659,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
             &head,
             &binding,
             &switch_host,
-            gpu_foreign,
-            200,
+            (gpu_foreign, 200),
             Some(Duration::from_secs(1)),
         )
         .unwrap();
@@ -1702,8 +1699,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
             &head,
             &binding,
             &switch_host,
-            gpu_owned,
-            200,
+            (gpu_owned, 200),
             Some(Duration::from_secs(1)),
         )
         .unwrap();
@@ -2003,8 +1999,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(10)),
         )
         .unwrap();
@@ -2468,8 +2463,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(5)),
         )
         .unwrap();
@@ -2929,8 +2923,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
             &head,
             &binding,
             &switch_host,
-            gpu,
-            u64::from(SEGMENT_UNITS) * UNIT_BYTES,
+            (gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES),
             Some(Duration::from_secs(5)),
         )
         .unwrap();
