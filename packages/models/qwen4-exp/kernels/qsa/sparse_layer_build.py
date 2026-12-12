@@ -1,15 +1,20 @@
 """The build module of the sparse layer's native module (`sparse_layer.cu`).
 
-Three units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
-routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_fused.cu`), compiled
-against CUTLASS's C++ headers, which the locked `flashinfer-python` distribution
-installs, and linked into one native module with the CUDA driver library (the
-tensor maps of the E4M3 attention). The module is compiled once per rank shape
-of the layer's tensor-parallel axis (`layers::ops::SparseShape`): its constants
-`ranks`, `heads` (a rank's query heads) and `columns` (a rank's intermediate
-columns of each expert) become the units' `QSA_RANKS`, `QSA_HEADS` and
+Two units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
+launch of the routed experts (`experts.cu`, the gated delta layer's routed
+expert kernel of `gdn/experts.cuh`), compiled against CUTLASS's C++ headers,
+which the locked `flashinfer-python` distribution installs, and linked into one
+native module with the CUDA driver library (the tensor maps of the E4M3
+attention). The module is compiled once per rank shape of the layer's
+tensor-parallel axis (`layers::ops::SparseShape`): its constants `ranks`,
+`heads` (a rank's query heads) and `columns` (a rank's intermediate columns of
+each expert) become the units' `QSA_RANKS`, `QSA_HEADS` and
 `QSA_EXPERT_COLUMNS` (`shape.h`), and one object of a shape serves every call
-and every stage.
+and every stage. The routed expert kernel's headers are compiled for the gated
+delta layer's shape at the same ranks (`layers::ops::DeltaShape`: `ranks`,
+`key_heads`, `value_heads`, `columns` become `GDN_RANKS`, `GDN_KEY_HEADS`,
+`GDN_VALUE_HEADS`, `GDN_EXPERT_COLUMNS`, `gdn/weights.cuh`), as the prefill
+expert module compiles them.
 """
 
 import json
@@ -109,24 +114,19 @@ FIELDS = [
     ("gate_tiles", "*u8"),
     ("fuse_router", "i64"),
     ("logits", "*u8"),
-    ("counts", "*u8"),
-    ("active", "*u8"),
-    ("route_rows", "*u8"),
-    ("route_slots", "*u8"),
-    ("slot_experts", "*u8"),
-    ("slot_indices", "*u8"),
-    ("route_weights", "*u8"),
-    ("route_scales", "*u8"),
+    ("expert_counts", "*u8"),
+    ("expert_lists", "*u8"),
+    ("choice_experts", "*u8"),
+    ("choice_weights", "*u8"),
+    ("choice_scales", "*u8"),
     ("shared_mid", "*u8"),
     ("quantized", "*u8"),
-    ("quantized_scales", "*u8"),
     ("up_gate", "*u8"),
     ("up_gate_scales", "*u8"),
     ("down", "*u8"),
     ("down_scales", "*u8"),
     ("first_scales", "*u8"),
     ("second_scales", "*u8"),
-    ("expert_partials", "*u8"),
     ("routed", "*u8"),
     ("shared_down", "*u8"),
     ("combined", "*u8"),
@@ -143,20 +143,24 @@ FIELDS = [
 ]
 
 #: The translation units of the module.
-UNITS = ("sparse_layer.cu", "fp4_smalln.cu", "fp4_fused.cu")
+UNITS = ("sparse_layer.cu", "experts.cu")
 
 
 def compile(request):
     cutlass = fetch.installed(
         "flashinfer-python", "flashinfer/data/cutlass/include"
     )
-    # One rank shape for all three units, which share the layouts of the
-    # experts' packed products (`shape.h`).
+    # One rank shape for both units: the sparse layer's (`shape.h`) and the
+    # gated delta layer's at the same ranks, whose routed expert kernel both
+    # layers run (`gdn/weights.cuh`).
     definitions = {
-        "QSA_PREFILL": 0,
         "QSA_RANKS": int(request.field("ranks")),
         "QSA_HEADS": int(request.field("heads")),
         "QSA_EXPERT_COLUMNS": int(request.field("columns")),
+        "GDN_RANKS": int(request.field("ranks")),
+        "GDN_KEY_HEADS": int(request.field("key_heads")),
+        "GDN_VALUE_HEADS": int(request.field("value_heads")),
+        "GDN_EXPERT_COLUMNS": int(request.field("columns")),
     }
     units = [
         cuda.Unit(

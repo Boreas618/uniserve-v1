@@ -458,9 +458,6 @@ mod boundary {
             width: u32,
             column_major: bool,
         },
-        /// Store column tiles within each row tile. Each row contains two vectors of `width` elements.
-        /// Swap the vectors every `period` rows to change the bank mapping between adjacent row groups.
-        Xor { rows: u32, width: u32, period: u32 },
     }
 
     /// The multiples a matrix's rows and columns are extended to with zeros, after its rows are

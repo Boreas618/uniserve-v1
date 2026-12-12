@@ -13,8 +13,11 @@ pub use sparse_layer::{
 };
 
 layers::operator! {
-    /// Both prefill projections read the decoder's packed values and block scales directly.
-    /// Accumulate routes in column order of `ids` for the `live` active tokens.
+    /// A prompt step's routed experts on one rank of `ranks` (those of a
+    /// [`DeltaShape`], which names the module): both NVFP4 projections of each of the ten experts
+    /// `ids` routes a token of `hidden` to, read in place from the values and block scales the
+    /// fused decoder layers read, whichever kind of layer holds them. Each token's routed outputs
+    /// are summed with `weights` in the column order of `ids`, for the `live` active tokens.
     PackedExperts, PackedExpertsArgs = "packed_experts" {
         hidden: read,
         hidden_scale: read,
@@ -29,7 +32,6 @@ layers::operator! {
         weights: read,
         live: read,
         ranks: integer,
-        indexed: integer,
         out: write,
     }
 }
