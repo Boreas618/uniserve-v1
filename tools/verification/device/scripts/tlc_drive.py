@@ -86,6 +86,7 @@ CONSTANTS
     Cap = 2
     MaxSessions = 2
     Hazards = {}
+    Traffic = FALSE
 
 CHECK_DEADLOCK FALSE
 """
