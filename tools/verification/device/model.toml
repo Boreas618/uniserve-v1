@@ -54,7 +54,6 @@ hazards = [
   { module = "MC_DualPool", hazards = "ExpandWhileShared", expected = "ExpandSingleSession", only = "ExpandSingleSession" },
   { module = "MC_DualPool", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain", only = "NoExpandDuringDrain" },
   { module = "MC_DualPool", hazards = "ExpandDuringResizeOrBound", expected = "NoConcurrentExpandOrBound", only = "NoConcurrentExpandOrBound" },
-  { module = "MC_DualPool", hazards = "RwToRoStealWhileRoReclaimable", expected = "NoRwToRoStealWhileRoReclaimable", only = "NoRwToRoStealWhileRoReclaimable" },
   { module = "MC_DualPool", hazards = "SpinOnPinnedDonor", expected = "NoPinnedDonorSpin", only = "NoPinnedDonorSpin" },
 ]
 

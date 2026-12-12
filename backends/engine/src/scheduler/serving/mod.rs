@@ -2322,7 +2322,7 @@ impl Scheduler {
                                     }
                                 };
                                 if free_pool > 0 || self.allocator.bytes(ro) > 0 {
-                                    self.request_arena_expansion(rw, missing_bytes, false, 0);
+                                    self.request_arena_expansion(rw, missing_bytes, 0);
                                 }
                             }
                         }
