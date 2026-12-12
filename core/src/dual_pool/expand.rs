@@ -1092,17 +1092,19 @@ impl DualExpandPolicy {
             }
             // Unified memory: `ro` takes `rw`'s surplus before it evicts a cached block, the
             // surplus being what `rw` maps beyond its held units, its step reserve and a one-quantum
-            // hysteresis band (so `RwToRo` and `RoToRw` shifts never chase each other).
+            // hysteresis band retained after shrinking (so `RwToRo` and `RoToRw` shifts never chase
+            // each other across integer-unit rounding boundaries).
             if !is_rw {
                 let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
-                let rw_keep: u64 = (rw_held_units as u64) + (headroom as u64);
+                let rw_keep: u64 =
+                    (rw_held_units as u64) + (headroom as u64) + (p.quantum_units as u64);
                 let rw_high: u64 = rw_keep + (p.quantum_units as u64);
                 if (p.rw_mapped as u64) < rw_high {
                     return self.refuse(ExpandRule::InsufficientRwHeadroom);
                 }
                 // Clamp the shift to `rw_mapped - rw_keep` so `kv_rw` always retains
-                // `rw_held + max(rw_reserve, quantum_units)` (aligned to VMM quantum) and leaves
-                // a one-quantum non-overlapping hysteresis band above `RoToRw` lookahead.
+                // `rw_held_units + headroom + quantum_units` after shrinking, leaving a full
+                // one-quantum non-overlapping hysteresis band above `RoToRw`'s `headroom` trigger.
                 let avail: u64 = (p.rw_mapped as u64) - rw_keep;
                 rw_max_shift = if avail > (donor_units as u64) {
                     donor_units
@@ -1840,8 +1842,9 @@ mod tests {
         );
 
         // With `quantum_units = 16`, `rw_held = 30`, `rw_reserve = 20`:
-        // `headroom = round_up_to_quantum(20, 16) = 32`, `rw_keep = 62`, `rw_high = 78`.
-        // `kv_ro` expands in quantum-aligned batches (64 when `missing_units = 64`) and clamps
+        // `headroom = round_up_to_quantum(20, 16) = 32`,
+        // `rw_keep = 30 + 32 + 16 = 78`, `rw_high = 78 + 16 = 94`.
+        // `kv_ro` expands in quantum-aligned batches (64 when `missing_units = 50`) and clamps
         // the final shift to `rw_mapped - rw_keep` without dropping `kv_rw` below `rw_keep`.
         let mut pol = DualExpandPolicy::new();
         pol.take(ExpandInput::RegisterPair {
@@ -1897,10 +1900,10 @@ mod tests {
                 other => panic!("unexpected RwToRo output: {other:?}"),
             }
         }
-        // `round_up_to_quantum(50, 16) = 64`; 200 - 64 = 136 >= 78 -> 136 - 64 = 72 (< 78 -> stop).
-        assert_eq!(shifts, vec![64, 64]);
-        assert_eq!(rw_mapped, 72);
-        assert_eq!(ro_mapped, 928);
+        // `round_up_to_quantum(50, 16) = 64`; 200 - 64 = 136 >= 94 -> clamped to 136 - 78 = 58 (< 94 -> stop).
+        assert_eq!(shifts, vec![64, 58]);
+        assert_eq!(rw_mapped, 78);
+        assert_eq!(ro_mapped, 922);
 
         // Even a huge `missing_units` request must clamp strictly to `rw_mapped - rw_keep`
         // instead of draining `kv_rw` below `rw_keep`.
@@ -1908,8 +1911,8 @@ mod tests {
         clamped.take(ExpandInput::RegisterPair {
             rw_arena: 0,
             ro_arena: 1,
-            rw_mapped: 90,
-            ro_mapped: 910,
+            rw_mapped: 100,
+            ro_mapped: 900,
             pool_units: 1000,
             quantum_units: 16,
         });
@@ -1925,7 +1928,50 @@ mod tests {
                 flight_id: 1,
                 target_arena: 1,
                 donor_arena: 0,
-                units: 28,
+                units: 22,
+                from_free: false,
+            }]
+        );
+
+        // Anti-oscillation across integer-unit rounding boundaries (`quantum = 1`, `headroom = 1`):
+        // if `RoToRw` just grew `rw_mapped: 5 -> 6` when `rw_held` was `4.01` (`rw_held_units = 5`),
+        // a sub-quantum drop to `rw_held = 3.99` (`rw_held_units = 4`) must NOT trigger `RwToRo`
+        // (requires `rw_held_units <= 3`, i.e., a full quantum drop, and shrinking `6 -> 5` still
+        // leaves `>= headroom + quantum = 2` free units above `RoToRw`'s `headroom = 1` trigger).
+        let mut hyst = DualExpandPolicy::new();
+        hyst.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 6,
+            ro_mapped: 138,
+            pool_units: 144,
+            quantum_units: 1,
+        });
+        hyst.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 1,
+            rw_held_units: 4,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut hyst),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::InsufficientRwHeadroom,
+            }]
+        );
+        hyst.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 1,
+            rw_held_units: 3,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut hyst),
+            vec![ExpandOutput::Expand {
+                flight_id: 1,
+                target_arena: 1,
+                donor_arena: 0,
+                units: 1,
                 from_free: false,
             }]
         );
