@@ -2120,10 +2120,16 @@ impl Scheduler {
     /// of each running request's step that last found no room and has not been placed since
     /// (`ExecutionState::lacked`). Counting each running request's next position keeps the room a
     /// preempted request's own pages gave back from being handed straight back to it while the
-    /// requests that made it give way still grow into that room. The answer is the allocator's slot-level room
-    /// ([`Scheduler::room_holds`]), the room a shortage is decided by: a request resumes only
-    /// when it can hold, together with the others, what it keeps holding, rather than resume
-    /// into room its first step fits, fall short as its steps go on and give way again.
+    /// requests that made it give way still grow into that room.
+    ///
+    /// The room is the one a shortage is decided by ([`Scheduler::room_now_holds`]): the slots
+    /// the allocator places each page size in now, in the arena a `Grow` places that size in. A
+    /// request resumes only when it can hold, together with the others, what it keeps holding,
+    /// rather than resume into room its first step fits, fall short as its steps go on and give
+    /// way again. Room that only a later change of the arenas makes, as the cells a compaction
+    /// will empty, the read-only half of a dual arena or the shared pool's unmapped segments, is
+    /// no room for it: a `Grow` places none of its pages there, so a request resumed into it
+    /// falls short at its first step and, the newest request of its group, gives way again.
     ///
     /// With no request running on the group and nothing owed there, any request resumes: no
     /// other request's step can fall short against it, and its own shortage, if any, evicts the
@@ -2177,7 +2183,36 @@ impl Scheduler {
             return Ok(None);
         };
         wanted.add_all(&held, 1);
-        Ok(self.room_holds(&wanted)?.then_some(false))
+        Ok(self.room_now_holds(&wanted).then_some(false))
+    }
+
+    /// Whether the allocator places `places` (pages per size) now, each size in the arena its
+    /// pages name: the slots of each size free now (`Fit::now`), the room a step's shortage is
+    /// decided by ([`Scheduler::relieve`] counts `Fit::now` of `Allocator::room` for the arena a
+    /// `Grow` places in). Asked read-only (`Allocator::room_readonly`, which records nothing and
+    /// starts no compaction) in one call, so that sizes sharing an arena's free cells are counted
+    /// together, each up to its pages. A deployment's own allocator answers no read-only
+    /// question; for it the answer is `true`, as [`Scheduler::room_holds`] answers.
+    fn room_now_holds(&self, places: &Places) -> bool {
+        if places.is_empty() {
+            return true;
+        }
+        let rooms: Vec<hlse::allocator::Room> = places
+            .iter()
+            .map(|(&(arena, bytes, align), &enough)| hlse::allocator::Room {
+                arena,
+                bytes,
+                align,
+                enough,
+            })
+            .collect();
+        let Some(fits) = self.allocator.room_readonly(&rooms) else {
+            return true;
+        };
+        rooms
+            .iter()
+            .zip(&fits)
+            .all(|(room, fit)| fit.now >= room.enough)
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.
