@@ -200,7 +200,15 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let Completion::Attached { slot } = attached else {
         panic!("the owner is attached: {attached:?}");
     };
-    succeeded(workers.map(GroupId(0), slot, RequestId(2), Some(attach), attached));
+    succeeded(workers.map(
+        GroupId(0),
+        vec![crate::scheduler::Mapping {
+            slot,
+            id: RequestId(2),
+            request: Some(attach),
+            completion: attached,
+        }],
+    ));
 
     // What the group's ranks state of it: prefill and decode on every slot, over its one
     // full-attention cache group of 64-token pages.

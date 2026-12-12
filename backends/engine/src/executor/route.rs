@@ -68,7 +68,8 @@ use hlse_core::executor::Sequencer;
 
 use super::messages::MainProcessRequest;
 use crate::batch::ScheduleOutput;
-use storage::runtime::{Completion, GroupId, Request, RequestId};
+use crate::scheduler::Mapping;
+use storage::runtime::{Completion, GroupId, Request};
 
 use super::peers::{PeerSlotAsk, PrepareCallback, Remote};
 use crate::worker::capture::{ColdNotify, Key};
@@ -1725,45 +1726,58 @@ impl Route {
         }
     }
 
-    /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
-    /// block tables of every rank of `group`, under `slot`: the slot row of the request's owner on
-    /// the group, or for a group that reads a class it does not write, the slot of the request's
-    /// own owner there. Every table job passed to the group after it, and every batch passed
-    /// after it whose rows run on the slot, sees its entries (module documentation, "Table
-    /// positions"). The submission fails when a rank's tables refuse the pair.
+    /// Maps `mappings`, in order, into the device block tables of every rank of `group`: each a
+    /// completion of the buffer pool with the request it responds and its slot, the slot row of
+    /// the request's owner on the group, or for a group that reads a class it does not write,
+    /// the slot of the request's own owner there. Each mapping is the group's next table job, so
+    /// the call takes consecutive positions; every table job passed to the group after it, and
+    /// every batch passed after it whose rows run on a mapping's slot, sees that mapping's
+    /// entries (module documentation, "Table positions"). A worker of this node takes all of them
+    /// as one job, so a step's many moves cost one hand-off per rank; a peer is sent one frame
+    /// per mapping, which its own route numbers in the same order. The submission fails when a
+    /// rank's tables refuse a pair.
     ///
     /// # Errors
     ///
     /// A group nothing here serves, or what a queue or a peer link refuses.
-    pub fn map(
-        &self,
-        group: GroupId,
-        slot: u32,
-        id: RequestId,
-        request: Option<Request>,
-        completion: Completion,
-    ) -> Result<Submission> {
+    pub fn map(&self, group: GroupId, mappings: Vec<Mapping>) -> Result<Submission> {
         let route = self.group(group)?;
         let mut order = lock(&route.next);
         order.ensure_healthy(group)?;
-        let position = order.tables.map(slot, &completion);
+        // The positions of consecutive table jobs: the order lock is held across the call.
+        let positions: Vec<u64> = mappings
+            .iter()
+            .map(|mapping| order.tables.map(mapping.slot, &mapping.completion))
+            .collect();
+        let Some(&first) = positions.first() else {
+            return Err(Error::Invalid("a map of no completion".to_owned()));
+        };
 
-        let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
+        let mut parts =
+            Vec::with_capacity(route.workers.len() + route.remotes.len() * mappings.len());
         for (index, remote) in route.remotes.iter().enumerate() {
-            let frame = MainProcessRequest::map(group, slot, id, request.as_ref(), &completion);
-            let reporting = (&route.watermark, route.workers.len() + index);
-            match remote.send(frame, Some(reporting)) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
+            for mapping in &mappings {
+                let frame = MainProcessRequest::map(
+                    group,
+                    mapping.slot,
+                    mapping.id,
+                    mapping.request.as_ref(),
+                    &mapping.completion,
+                );
+                let reporting = (&route.watermark, route.workers.len() + index);
+                match remote.send(frame, Some(reporting)) {
+                    Ok(part) => parts.push(part),
+                    Err(error) => {
+                        if !parts.is_empty() {
+                            order.mark_faulted(&error);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
         }
         for worker in &route.workers {
-            match worker.map(position, slot, id, request.clone(), completion.clone()) {
+            match worker.map(first, mappings.clone()) {
                 Ok(part) => parts.push(part),
                 Err(error) => {
                     if !parts.is_empty() {

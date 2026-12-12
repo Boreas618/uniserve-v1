@@ -62,7 +62,7 @@ const fn lane_index(lane: Lane) -> usize {
 }
 
 use super::types::{Error, GrowItem, Relay, stamps_of, storage_error};
-use super::{Executor, LENGTH_WORD};
+use super::{Executor, LENGTH_WORD, Mapping};
 
 /// Outcome of blocking on the queue pair's doorbell while outside [`super::Scheduler::run`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1350,10 +1350,23 @@ impl Pair {
                     attached.slot = Some(*slot);
                 }
                 self.flush(executor);
-                executor.map(*group, *slot, id, Some(request.clone()), completion.clone());
+                // The completions that waited for the slot follow the `Attached` in the order
+                // they were read, in the same hand-off.
+                let mut mappings = vec![Mapping {
+                    slot: *slot,
+                    id,
+                    request: Some(request.clone()),
+                    completion: completion.clone(),
+                }];
                 for (number, waited, given) in self.unmapped.remove(owner).unwrap_or_default() {
-                    executor.map(*group, *slot, number, Some(waited), given);
+                    mappings.push(Mapping {
+                        slot: *slot,
+                        id: number,
+                        request: Some(waited),
+                        completion: given,
+                    });
                 }
+                executor.map(*group, mappings);
             }
             (
                 runtime::Request::Attach { owner, .. },
@@ -1522,10 +1535,12 @@ impl Pair {
                 self.flush(executor);
                 executor.map(
                     *group,
-                    u32::MAX,
-                    id,
-                    Some(request.clone()),
-                    completion.clone(),
+                    vec![Mapping {
+                        slot: u32::MAX,
+                        id,
+                        request: Some(request.clone()),
+                        completion: completion.clone(),
+                    }],
                 );
             }
             // A clone's copy is queued for the next batch of its group's workers, and once its
@@ -1639,10 +1654,12 @@ impl Pair {
                 self.flush(executor);
                 executor.map(
                     attached.group,
-                    slot,
-                    id,
-                    Some(request.clone()),
-                    completion.clone(),
+                    vec![Mapping {
+                        slot,
+                        id,
+                        request: Some(request.clone()),
+                        completion: completion.clone(),
+                    }],
                 );
             }
             None => self.unmapped.entry(owner).or_default().push((
@@ -1712,6 +1729,9 @@ impl Pair {
         }
         self.flush(executor);
         let mut started: HashMap<GroupId, u64> = HashMap::new();
+        // Each group's moves of this step, in the pool's order: one hand-off per group, whose
+        // workers apply them as consecutive table jobs before the group's next batch.
+        let mut passed: Vec<(GroupId, Vec<Mapping>)> = Vec::new();
         let mut closed: Vec<GroupId> = Vec::new();
         let mut waiting = VecDeque::new();
         while let Some((group, bytes, completion)) = self.moves.pop_front() {
@@ -1728,7 +1748,19 @@ impl Pair {
                 continue;
             }
             started.insert(group, moved.saturating_add(bytes));
-            executor.map(group, NO_SLOT, runtime::RequestId(0), None, completion);
+            let mapping = Mapping {
+                slot: NO_SLOT,
+                id: runtime::RequestId(0),
+                request: None,
+                completion,
+            };
+            match passed.iter_mut().find(|(of, _)| *of == group) {
+                Some((_, mappings)) => mappings.push(mapping),
+                None => passed.push((group, vec![mapping])),
+            }
+        }
+        for (group, mappings) in passed {
+            executor.map(group, mappings);
         }
         self.moves = waiting;
         started.into_keys().collect()
@@ -1746,10 +1778,12 @@ impl Pair {
         for (group, pages) in std::mem::take(&mut self.pending_freed) {
             executor.map(
                 group,
-                NO_SLOT,
-                runtime::RequestId(0),
-                None,
-                Completion::Freed { pages },
+                vec![Mapping {
+                    slot: NO_SLOT,
+                    id: runtime::RequestId(0),
+                    request: None,
+                    completion: Completion::Freed { pages },
+                }],
             );
         }
     }
@@ -2353,15 +2387,7 @@ mod tests {
         struct NoopExec;
         impl super::super::Executor for NoopExec {
             fn submit(&self, _batch: super::super::ScheduleOutput) {}
-            fn map(
-                &self,
-                _group: GroupId,
-                _slot: u32,
-                _id: runtime::RequestId,
-                _request: Option<runtime::Request>,
-                _completion: runtime::Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
             fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
         }
         let exec = NoopExec;
@@ -2389,15 +2415,11 @@ mod tests {
         struct Capture(std::sync::Mutex<Vec<runtime::Completion>>);
         impl super::super::Executor for Capture {
             fn submit(&self, _batch: super::super::ScheduleOutput) {}
-            fn map(
-                &self,
-                _group: GroupId,
-                _slot: u32,
-                _id: runtime::RequestId,
-                _request: Option<runtime::Request>,
-                completion: runtime::Completion,
-            ) {
-                self.0.lock().unwrap().push(completion);
+            fn map(&self, _: GroupId, mappings: Vec<crate::scheduler::Mapping>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(mappings.into_iter().map(|mapping| mapping.completion));
             }
             fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
         }
@@ -2457,15 +2479,11 @@ mod tests {
         struct Capture(std::sync::Mutex<Vec<runtime::Completion>>);
         impl super::super::Executor for Capture {
             fn submit(&self, _batch: super::super::ScheduleOutput) {}
-            fn map(
-                &self,
-                _group: GroupId,
-                _slot: u32,
-                _id: runtime::RequestId,
-                _request: Option<runtime::Request>,
-                completion: runtime::Completion,
-            ) {
-                self.0.lock().unwrap().push(completion);
+            fn map(&self, _: GroupId, mappings: Vec<crate::scheduler::Mapping>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(mappings.into_iter().map(|mapping| mapping.completion));
             }
             fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
         }
@@ -2771,15 +2789,7 @@ mod tests {
         struct NoopExecutor;
         impl Executor for NoopExecutor {
             fn submit(&self, _: crate::batch::ScheduleOutput) {}
-            fn map(
-                &self,
-                _: GroupId,
-                _: u32,
-                _: runtime::RequestId,
-                _: Option<runtime::Request>,
-                _: Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
             fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
         }
 
