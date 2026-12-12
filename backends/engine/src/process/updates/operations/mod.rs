@@ -67,6 +67,10 @@ pub(crate) fn sleep(
         epoch::receive(replied)?.ok_or_else(|| stopped(index))?;
     }
 
+    // The drain above waits on requests without the structural lock; the withdrawals and the
+    // release of every segment run under it.
+    let _held = binding.restructuring();
+
     // Every segment of every device region of the KV planes leaves its
     // space's quota before any rank releases it: a segment the quota still held would be given
     // to a region with no memory behind it.
@@ -97,10 +101,12 @@ pub(crate) fn wake(
     binding
         .restore_graphs()
         .context("restoring the graph pools")?;
+    let held = binding.restructuring();
     epoch::create_fitting(head, binding, None, None)?;
 
     // The regions are grown first, so the first request admitted finds its units.
     let reached = epoch::grow_regions(schedulers, head, binding)?;
+    drop(held);
     resume(schedulers);
     Ok(reached)
 }
@@ -133,6 +139,9 @@ pub(crate) fn shrink_for_limits(
     wait: Duration,
 ) -> Result<()> {
     let needed = |gpu: &[u8; 16]| devices.get(gpu).copied().unwrap_or(0);
+    // The plan and each release are made from the tables and dual layouts read under the
+    // structural lock; the waits for running requests to let the tail go run without it.
+    let mut held = binding.restructuring();
 
     // Per region of the KV planes whose release makes room: its index, its number, the
     // scheduler that resizes it, the first segment released and the units the region keeps,
@@ -286,7 +295,9 @@ pub(crate) fn shrink_for_limits(
                     ask_bound: &ask_peer_bound,
                 },
             };
-            match epoch::return_peer_borrowed_tail(schedulers, head, binding, &target, options)? {
+            match epoch::return_peer_borrowed_tail(
+                schedulers, head, binding, &mut held, &target, options,
+            )? {
                 epoch::PeerTailReturn::Ready { layout, .. }
                 | epoch::PeerTailReturn::Rehomed { layout, .. } => {
                     dual_info = Some(layout);
@@ -332,21 +343,26 @@ pub(crate) fn shrink_for_limits(
 
         let needs_mapped_bound = dual_info.is_none_or(|info| (first as u32) < info.mapped);
         let bounded_mapped = if needs_mapped_bound {
-            if demote {
-                let demoted = ask(std::slice::from_ref(inbox), |reply| {
-                    Message::Demote(number, kept, reply)
-                })?;
-                tracing::info!(
-                    region = number,
-                    kept,
-                    demoted = demoted.first().copied().unwrap_or(0),
-                    "the KV cache demoted the blocks its yield evicts to the host tier"
-                );
-            }
-            let deadline = Instant::now() + wait;
-            let bounded = ask(std::slice::from_ref(inbox), |reply| {
-                Message::Bound(number, kept, Some(deadline), demote, reply)
+            let bounded = held.unlocked(|| -> Result<Vec<Bounded>> {
+                if demote {
+                    let demoted = ask(std::slice::from_ref(inbox), |reply| {
+                        Message::Demote(number, kept, reply)
+                    })?;
+                    tracing::info!(
+                        region = number,
+                        kept,
+                        demoted = demoted.first().copied().unwrap_or(0),
+                        "the KV cache demoted the blocks its yield evicts to the host tier"
+                    );
+                }
+                let deadline = Instant::now() + wait;
+                ask(std::slice::from_ref(inbox), |reply| {
+                    Message::Bound(number, kept, Some(deadline), demote, reply)
+                })
             })?;
+            // Other structural operations may have run during the wait: the release below works
+            // from the layout as it is now.
+            dual_info = binding.dual_layout(&groups, number)?;
             match bounded.first() {
                 Some(Bounded::Reached(reached_units)) => {
                     epoch::bounded_mapped_segments(&table, reserved, *reached_units)

@@ -1488,3 +1488,137 @@ fn set_fractions_first_call_rolls_back_succeeded_peer_on_split_failure() {
         ]
     );
 }
+
+/// The dual layout a peer's ranks state of their `Mutable` subregion when they map `mapped`
+/// segments and own `owned`.
+fn mutable_layout(mapped: u32, owned: u32) -> crate::storage::pool::info::DualLayout {
+    crate::storage::pool::info::DualLayout {
+        peer_region: 1,
+        mapped,
+        peer_mapped: 4,
+        peer_borrowed: 0,
+        peer_borrowed_floor: 0,
+        parked_owned: owned.saturating_sub(mapped),
+        peer_parked_owned: 0,
+        borrowed_tail: 0,
+        owned,
+        seg_units: 16,
+    }
+}
+
+/// A snapshot of the dual arenas taken under the structural lock never sees another structural
+/// operation's change applied on some hosts and not yet on the others. One operation parks a
+/// segment, which the first peer applies at once and the second only once the test lets it; a
+/// second operation, which starts to read the layout after the first peer applied the park, reads
+/// it after both did, and the hosts agree.
+#[test]
+fn a_snapshot_under_the_structural_lock_never_sees_a_change_half_applied_across_hosts() {
+    use std::sync::atomic::AtomicU32;
+
+    const GROUP: GroupId = GroupId(0);
+    let (applied_tx, applied_rx) = crossbeam_channel::bounded::<()>(1);
+    let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+
+    // Each peer maps four segments of the subregion until it parks one.
+    let arena = |applied: Option<crossbeam_channel::Sender<()>>,
+                 gate: Option<crossbeam_channel::Receiver<()>>| {
+        let mapped = AtomicU32::new(4);
+        move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => {
+                OperatedReply::DualLayout(Some(mutable_layout(mapped.load(Ordering::Acquire), 4)))
+            }
+            DataOperation::ParkDualSegments { count, .. } => {
+                if let Some(gate) = &gate {
+                    gate.recv().unwrap();
+                }
+                let now = mapped.fetch_sub(*count, Ordering::AcqRel) - *count;
+                if let Some(applied) = &applied {
+                    applied.send(()).unwrap();
+                }
+                OperatedReply::DualPool(Some((64, now * 16, 16, 16)))
+            }
+            other => panic!("the peer was sent {other:?}"),
+        }
+    };
+
+    over(
+        vec![
+            peer(1, vec![GROUP], arena(Some(applied_tx), None)),
+            peer(2, vec![GROUP], arena(None, Some(gate_rx))),
+        ],
+        |binding| {
+            std::thread::scope(|scope| {
+                let park = scope.spawn(|| {
+                    let _held = binding.restructuring();
+                    binding.park_dual_segments(&[GROUP], 0, 1)
+                });
+
+                // The first peer parked; the second waits for the gate.
+                applied_rx.recv_timeout(LONG).unwrap();
+                let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring();
+                    read_tx.send(binding.dual_layout(&[GROUP], 0)).unwrap();
+                });
+
+                // The read waits behind the park for as long as the second peer has not parked.
+                assert!(
+                    read_rx
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err(),
+                    "a snapshot ran while a park held the structural lock"
+                );
+                gate_tx.send(()).unwrap();
+                park.join().unwrap().unwrap();
+
+                let layout = read_rx.recv_timeout(LONG).unwrap().unwrap();
+                assert_eq!(layout, Some(mutable_layout(3, 4)));
+            });
+        },
+    );
+}
+
+/// An operation that holds the structural lock while a peer's link closes under its request
+/// returns the error and lets the lock go: the operation waiting behind it runs.
+#[test]
+fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
+    const GROUP: GroupId = GroupId(0);
+    let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+
+    // The peer receives the first operation and closes its link once the test lets it.
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            if channel.recv::<ToPeer>(LONG).unwrap().is_some() {
+                break;
+            }
+        }
+        gate_rx.recv().unwrap();
+        drop(channel);
+        Vec::new()
+    });
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+    over(vec![((vec![GROUP], remote), thread)], |binding| {
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let _held = binding.restructuring();
+                binding.dual_layout(&[GROUP], 0)
+            });
+            let (waiting_tx, waiting_rx) = crossbeam_channel::bounded(1);
+            scope.spawn(move || {
+                let _held = binding.restructuring();
+                waiting_tx.send(()).unwrap();
+            });
+
+            gate_tx.send(()).unwrap();
+            assert!(read.join().unwrap().is_err());
+            waiting_rx
+                .recv_timeout(LONG)
+                .expect("the operation waiting behind the failed one takes the lock");
+        });
+    });
+}
