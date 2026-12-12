@@ -4816,9 +4816,10 @@ fn a_lend_in_host_memory_moves_to_its_importer_and_its_lender_closes() {
     let host_name = fixture.pool.region_name(HOST).to_owned();
     assert_eq!(work.pages.len(), 2);
     assert!(
-        work.pages
-            .iter()
-            .all(|(.., read)| !read.is_empty() && read.iter().all(|(name, ..)| *name == host_name)),
+        work.pages.iter().all(|(.., reads)| !reads.is_empty()
+            && reads
+                .iter()
+                .all(|(_, pages)| pages.iter().all(|(name, ..)| *name == host_name))),
         "the import reads the host blocks"
     );
 
@@ -4939,6 +4940,7 @@ fn an_image_of_an_older_format_waits_for_the_transfers_to_end() {
     );
     let (restored, _) = BufferPool::resume(older).unwrap();
     assert!(restored.check().is_ok());
+}
 
 /// Two replica sessions of one computation on the same GPU, each holding its KV blocks as pages of
 /// a device arena of its own (sixteen pages): session 1, whose blocks cover `lent` positions
@@ -5239,4 +5241,118 @@ fn listed_owners_state_committed_runs_in_the_asking_session_s_blocks() {
         committed_through(64, 64, 192, 2),
         [(1, OwnerId(1), 0, 0, 2)]
     );
+}
+
+/// A lend transferred to its importer is imported by the lender's facts the transfer recorded,
+/// once the lender's session closed: the lender's blocks cover two request positions each and the
+/// importer's one, so each importing block reads the lent block that holds its position, as it
+/// would while the lender stood; the import states the lender's memory and epoch from the record.
+#[test]
+fn a_transferred_lend_pairs_by_the_lender_s_block_size_after_the_lender_closes() {
+    let mut fixture = Fixture::with_block_positions(4, 2);
+    fixture.attach(1, PREFILL);
+    // Owner 1 computes four positions, two blocks of two positions each, and lends them.
+    let grow = Request::Grow {
+        group: PREFILL,
+        stamp: fixture.pool.group_completed(SERVING, PREFILL).unwrap() + 1,
+        items: vec![(OwnerId(1), vec![(KV, 4)])],
+    };
+    let Some(Completion::Place { blocks, .. }) = fixture.ask(grow) else {
+        panic!("the lender's blocks are placed");
+    };
+    assert_eq!(
+        blocks.len(),
+        2,
+        "two blocks of two positions hold four positions"
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    let host_name = fixture.pool.region_name(HOST).to_owned();
+    assert_eq!(
+        fixture.pool.lent_host_classes(SERVING, OwnerId(1)),
+        [(host_name, KV)],
+        "the lend lies in host memory as a whole"
+    );
+    assert_eq!(
+        fixture.pool.lend_memory(SERVING, OwnerId(1)).as_deref(),
+        Some("prefill")
+    );
+
+    // The importing epoch's session, whose blocks cover one position each.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let other = fixture.pool.open_region(
+        "units of the importing epoch",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        (0, 5, 5),
+    );
+    let regions = vec![vec![other], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        IMPORTER,
+        2,
+        false,
+        classes(),
+        vec![(GroupId(0), group(0, 2, regions, PART))],
+    );
+    fixture.arena(IMPORTER_QUEUE, other, 4);
+    let attach = fixture.submit(
+        IMPORTER_QUEUE,
+        Request::Attach {
+            owner: OwnerId(5),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+
+    assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+    assert!(fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    fixture.pool.end(SERVING);
+    fixture.checked();
+
+    let import = Request::Import {
+        owner: OwnerId(5),
+        tables: vec![(KV, 0, 4)],
+        lender: lender(SERVING, 1),
+        follow: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    let id = fixture.submit(IMPORTER_QUEUE, import);
+    assert_eq!(drain_started(&mut fixture.pool), [(IMPORTER_QUEUE, id)]);
+    let work = fixture.pool.import_work((IMPORTER_QUEUE, id)).unwrap();
+    assert_eq!(
+        work.lender_epoch,
+        Some(1),
+        "the record states the lender's epoch"
+    );
+    assert_eq!(work.lender_memory.as_deref(), Some("prefill"));
+    let read: Vec<(u32, Vec<u32>)> = work
+        .pages
+        .iter()
+        .map(|(_, at, _, reads)| (*at, reads.iter().map(|(position, _)| *position).collect()))
+        .collect();
+    assert_eq!(
+        read,
+        [(0, vec![0]), (1, vec![0]), (2, vec![1]), (3, vec![1])],
+        "each importing block reads the lent block of two positions that holds its position"
+    );
+
+    fixture.pool.ended((IMPORTER_QUEUE, id), true);
+    assert!(fixture.pool.return_lend(SERVING, OwnerId(1)));
+    assert!(!fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    fixture.checked();
 }

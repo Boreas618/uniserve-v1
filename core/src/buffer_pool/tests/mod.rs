@@ -180,17 +180,32 @@ impl Fixture {
     /// schedulers of one session each place their own group's pages in their own arena (an
     /// expert union's schedulers, one group each).
     fn apart(units: u32) -> Self {
-        let mut fixture = Self::built_with(PART, PART, units, 2, true);
+        let mut fixture = Self::built_with(PART, PART, units, 2, true, classes());
         fixture.arena(APART_QUEUE, APART, units);
         fixture.checked();
         fixture
     }
 
     fn built(prefill: Memories, decode: Memories, units: u32, host: u32) -> Self {
-        Self::built_with(prefill, decode, units, host, false)
+        Self::built_with(prefill, decode, units, host, false, classes())
     }
 
-    fn built_with(prefill: Memories, decode: Memories, units: u32, host: u32, apart: bool) -> Self {
+    /// [`Self::with_host_units`] whose serving session's KV blocks each cover `positions` request
+    /// positions ([`Context::Appended`]).
+    fn with_block_positions(host: u32, positions: u32) -> Self {
+        let (mut stated, trajectory) = classes();
+        stated[usize::from(KV)].context = Some(Context::Appended { positions });
+        Self::built_with(PART, PART, 4, host, false, (stated, trajectory))
+    }
+
+    fn built_with(
+        prefill: Memories,
+        decode: Memories,
+        units: u32,
+        host: u32,
+        apart: bool,
+        stated: (Vec<Class>, u8),
+    ) -> Self {
         let mut pool = BufferPool::new((1_000, 1_000));
         for space in 0..9 {
             pool.grant(space, 0, 1 << 20);
@@ -251,7 +266,7 @@ impl Fixture {
             SERVING,
             1,
             false,
-            classes(),
+            stated,
             vec![
                 (PREFILL, group(0, 1, regions(UNITS), prefill)),
                 (DECODE, group(1, 2, regions(decode_kv), decode)),

@@ -1908,6 +1908,7 @@ impl BufferPool {
             old(self).topology.sessions.dom_spec().contains(transfer.to),
             forall|i: int| 0 <= i < old(self).handoffs.transfers@.len()
                 ==> (#[trigger] old(self).handoffs.transfers@[i]).0 != lender,
+            super::lends::transfer_classes_wf(transfer),
         ensures
             final(self).handoffs.transfers@ == old(self).handoffs.transfers@.push((lender, transfer)),
             final(self).topology.sessions == old(self).topology.sessions,

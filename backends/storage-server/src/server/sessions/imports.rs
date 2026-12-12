@@ -2024,6 +2024,7 @@ mod tests {
                 owner: OwnerId(1),
             },
             lender_memory: Some("kv".into()),
+            lender_epoch: None,
             pages: Vec::new(),
             lent: true,
             follow: false,
