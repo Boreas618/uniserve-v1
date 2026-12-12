@@ -23,38 +23,37 @@ fn reading(window: &Window) -> Option<String> {
     }
 }
 
-fn format_line(
-    stats: &Stats,
-    names: &[String],
-    read: impl Fn(super::Series) -> Window,
-) -> Option<String> {
+/// The readings of `windows`, each the window of the metric of `names` at its place, joined by
+/// ` | `; `None` when every window is empty.
+fn format_line(names: &[String], windows: &[Window]) -> Option<String> {
     let readings: Vec<String> = names
         .iter()
-        .filter_map(|name| {
-            let window = read(stats.series(name));
-            Some(format!("{name} {}", reading(&window)?))
-        })
+        .zip(windows)
+        .filter_map(|(name, window)| Some(format!("{name} {}", reading(window)?)))
         .collect();
     (!readings.is_empty()).then(|| readings.join(" | "))
 }
 
-/// One summary line of `names` over the last `span`, joined by ` | `; `None` when empty.
+/// One summary line of `names` over the last `span`, joined by ` | `; `None` when empty. The
+/// store is read once for the whole line.
 pub(crate) fn line(stats: &Stats, names: &[String], span: std::time::Duration) -> Option<String> {
-    format_line(stats, names, |series| series.window(span))
+    format_line(names, &stats.windows(names, span))
 }
 
 /// One summary line of `names` over the last `span` of completed fine buckets, joined by ` | `;
 /// `None` when empty. Used by periodic tickers so tick phase within the second neither drops the
-/// just-finished bucket nor overlaps two consecutive buckets.
+/// just-finished bucket nor overlaps two consecutive buckets. The store is read once for the
+/// whole line.
 pub(crate) fn completed_line(
     stats: &Stats,
     names: &[String],
     span: std::time::Duration,
 ) -> Option<String> {
-    format_line(stats, names, |series| series.completed(span))
+    format_line(names, &stats.completed(names, span))
 }
 
-/// Before/after comparison lines of `names` around `switched` (UNIX ns) over `span`.
+/// Before/after comparison lines of `names` around `switched` (UNIX ns) over `span`. The store
+/// is read once for every line.
 pub(crate) fn comparison(
     stats: &Stats,
     names: &[String],
@@ -63,8 +62,9 @@ pub(crate) fn comparison(
 ) -> Vec<String> {
     names
         .iter()
-        .filter_map(|name| {
-            let (before, after) = stats.series(name).window(span).split(switched);
+        .zip(stats.windows(names, span))
+        .filter_map(|(name, window)| {
+            let (before, after) = window.split(switched);
             let (before, after) = (reading(&before), reading(&after));
             if before.is_none() && after.is_none() {
                 return None;
