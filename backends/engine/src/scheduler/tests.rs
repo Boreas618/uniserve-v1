@@ -1419,6 +1419,15 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
 /// (and dirty tail `{3}`), unions both sets, and submits `Request::Import` ONLY for `{3}`.
 #[test]
 fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_import() {
+    resume_precopied_suffix(false);
+}
+
+#[test]
+fn follow_shortage_preserves_an_already_delivered_suffix_for_the_continuation() {
+    resume_precopied_suffix(true);
+}
+
+fn resume_precopied_suffix(shortage: bool) {
     let (mut sched, mut pool, outputs) = make_dual_scheduler(8, 8);
     sched
         .handoff
@@ -1477,9 +1486,21 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
                             offset: 0,
                             bytes: PAGE,
                         }],
-                        done: true,
+                        done: !shortage,
                     },
                 );
+                if shortage {
+                    // Only the next batch failed. The previous page is still
+                    // attached to the holder in the external buffer pool.
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Shortage {
+                            owner: Some(owner),
+                            rollback_pages: Vec::new(),
+                        },
+                    );
+                }
             }
             _ => {}
         }

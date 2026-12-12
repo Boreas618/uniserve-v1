@@ -1750,9 +1750,6 @@ impl Scheduler {
                     let (_, top) = grow.positions();
                     let index = grow.group() as usize;
                     let id = grow.request();
-                    // Abandon speculative streaming followers on this group first so follow
-                    // holders never starve active serving requests.
-                    self.abandon_followers_on_group(index);
                     self.requests.mark_record_dirty(id);
                     self.take(grow.short());
                     self.perform();
