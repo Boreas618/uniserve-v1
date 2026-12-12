@@ -320,6 +320,7 @@ spec fn fault_pval(pre: Contexts, p: Request) -> Seq<Seq<Seq<Option<SpecContent>
 spec fn fault_reset_req(pre: Contexts, p: Request, q: Request) -> bool {
     &&& q.state == RequestState::Waiting
     &&& q.n == 0
+    &&& q.published == 0
     &&& q.steps@.len() == 0
     &&& spec_same_record(q, p)
     &&& spec_req_shape(q, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat)
@@ -955,6 +956,7 @@ impl Contexts {
         let ghost after_rel = *self;
         self.reqs[r].state = RequestState::Waiting;
         self.reqs[r].n = 0;
+        self.reqs[r].published = 0;
         self.reqs[r].steps.clear();
         proof {
             assert forall|rr: int, c: int, k: int|

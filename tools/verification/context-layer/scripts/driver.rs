@@ -51,6 +51,7 @@ struct TState {
     phase: Vec<RequestState>,
     rec: Vec<Vec<Token>>,
     n: Vec<usize>,
+    published: Vec<usize>,
     grp: Vec<usize>,
     tab: Vec<Vec<Vec<TCell>>>,
     live: Vec<Vec<bool>>,
@@ -119,6 +120,7 @@ fn parse_state(v: &JsonValue) -> TState {
         phase: v.get("phase").as_arr().iter().map(|p| parse_phase(p.as_str())).collect(),
         rec: v.get("rec").as_arr().iter().map(parse_tokens).collect(),
         n: v.get("n").as_arr().iter().map(|x| x.as_usize()).collect(),
+        published: v.get("published").as_arr().iter().map(|x| x.as_usize()).collect(),
         grp: v.get("grp").as_arr().iter().map(|x| x.as_usize()).collect(),
         tab: v
             .get("tab")
@@ -430,6 +432,7 @@ impl Driver {
                 assert_eq!(q.rec, st.rec[r], "{ctx}: rec of r{r}");
             }
             assert_eq!(q.n, st.n[r], "{ctx}: n of r{r}");
+            assert_eq!(q.published, st.published[r], "{ctx}: published of r{r}");
             assert_eq!(q.group, st.grp[r], "{ctx}: grp of r{r}");
 
             for (c, row) in st.tab[r].iter().enumerate() {
@@ -534,13 +537,17 @@ impl Driver {
             append(c) && *cell(c, k) == TCell::Own && ((k as i64) * b >= reserved(c) || passed(c, k))
         };
         let unheld = |c: usize, k: usize| append(c) && matches!(cell(c, k), TCell::Ref(_)) && passed(c, k);
-        // A block the kept positions newly fill (an earlier commit's duplicate stays as it is). A
-        // request of `NoWrite` keeps the blocks it fills as its own.
+        // A block the kept positions fill that no commit handed the pool yet: past the committed
+        // positions, or, in a context without a window, past the watermark a commit while
+        // publication was paused left (an earlier commit's duplicate stays as it is). A request
+        // of `NoWrite` keeps the blocks it fills as its own.
         let n = pre.n[r] as i64;
+        let watermark = pre.published[r] as i64;
+        let from = |c: usize| if self.decls[c].window == 0 && watermark < n { watermark } else { n };
         let full = |c: usize, k: usize| {
             append(c)
                 && *cell(c, k) == TCell::Own
-                && (k as i64 + 1) * b > n
+                && (k as i64 + 1) * b > from(c)
                 && (k as i64 + 1) * b <= kept
                 && !passed(c, k)
                 && !self.no_writes[r]

@@ -2671,6 +2671,93 @@ fn set_publishing_false_keeps_filled_blocks_private_and_blocks_snapshots_and_kee
 }
 
 #[test]
+fn a_trial_s_private_blocks_are_published_by_the_first_commit_after_publication_resumes() {
+    // Two trials in a row, each followed by publication resuming (a generation's commit, or a
+    // rollback whose trial computed values it trusts): whatever a request filled while
+    // publication was suspended is handed the pool by its first commit after publication
+    // resumes, together with what that commit itself fills, so the request keeps no trial block
+    // private past the trial and a later request finds the whole prefix.
+    let mut m = Contexts::new(2, 32, 4, 2, vec![kv()], 1, comp(1));
+    let prompt: Vec<Token> = (1..=16).collect();
+    let r = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r), (0, Vec::new()));
+    // Block 0 (positions 0..2) is published before any trial.
+    assert_eq!(step(&mut m, r, 2, Vec::new()).published.len(), 1);
+
+    let mut published_through = 1;
+    for trial in 0..2 {
+        let _ = take(&mut m, Input::SetPublishing { publishing: false });
+        // The trial fills two blocks and keeps them private.
+        let landed = step(&mut m, r, 4, Vec::new());
+        assert!(
+            landed.published.is_empty(),
+            "trial {trial} published a block"
+        );
+        let filled = landed.committed_pos / 2;
+        for k in published_through..filled {
+            assert_eq!(cell(&m, r, 0, k), Cell::Own, "trial {trial} block {k}");
+        }
+
+        let _ = take(&mut m, Input::SetPublishing { publishing: true });
+        // The first commit after publication resumes hands the pool the trial's blocks and the
+        // one it fills itself, each under the key of the request's own prefix.
+        let landed = step(&mut m, r, 1, Vec::new());
+        let ended = landed.committed_pos / 2;
+        let indices: Vec<usize> = landed.published.iter().map(|(_, k, _)| *k).collect();
+        assert_eq!(
+            indices,
+            (published_through..ended).collect::<Vec<_>>(),
+            "trial {trial}"
+        );
+        for k in 0..ended {
+            assert!(
+                matches!(cell(&m, r, 0, k), Cell::Shared(_)),
+                "trial {trial} block {k}"
+            );
+        }
+        published_through = ended;
+    }
+
+    // A later request with the same prompt maps every block the first one filled, the trials'
+    // included.
+    let later = add(&mut m, 0, prompt);
+    let (prefix, mapped) = admit_request(&mut m, later);
+    assert_eq!(prefix, 12);
+    assert_eq!(mapped.len(), 6);
+}
+
+#[test]
+fn a_trial_s_private_blocks_are_never_published_once_their_request_gave_them_up() {
+    // A request preempted while publication is suspended (an untrusted rollback preempts every
+    // running request before publication resumes) gives up the blocks the trial filled: no
+    // commit hands them the pool, and the request starts over from what was published before.
+    let mut m = Contexts::new(2, 32, 4, 2, vec![kv()], 1, comp(1));
+    let prompt: Vec<Token> = (1..=16).collect();
+    let r = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r), (0, Vec::new()));
+    assert_eq!(step(&mut m, r, 2, Vec::new()).published.len(), 1);
+
+    let _ = take(&mut m, Input::SetPublishing { publishing: false });
+    assert!(step(&mut m, r, 4, Vec::new()).published.is_empty());
+    let out = take(&mut m, Input::Preempt { request: r });
+    assert!(
+        matches!(out.as_slice(), [Output::Preempted { .. }]),
+        "{out:?}"
+    );
+    let _ = take(&mut m, Input::SetPublishing { publishing: true });
+    assert_eq!(catalogue(&m, 0).len(), 1);
+
+    // Readmitted, it maps the block published before the trial only, and its next commit hands
+    // the pool what it computes again, never a block the trial filled.
+    let (prefix, mapped) = admit_request(&mut m, r);
+    assert_eq!((prefix, mapped.len()), (2, 1));
+    let landed = step(&mut m, r, 4, Vec::new());
+    let indices: Vec<usize> = landed.published.iter().map(|(_, k, _)| *k).collect();
+    assert_eq!(indices, vec![1, 2]);
+    assert_eq!(catalogue(&m, 0).len(), 3);
+}
+
+#[test]
 fn prefix_hit_depth_matches_append_sliding_window_and_hybrid_overwrite() {
     // 1. Unbounded append: prompt len 9, block_size 2 -> depths = 5 (blocks 0..4, max depth 8).
     let decls_kv = vec![kv()];
