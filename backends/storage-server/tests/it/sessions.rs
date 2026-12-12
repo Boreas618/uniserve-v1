@@ -2399,3 +2399,512 @@ fn head_reads_authoritative_region_segments_across_concurrent_epoch_changes() {
     assert_eq!(peer_after, None);
     assert_eq!(sessions_after, Some(1));
 }
+
+/// Layouts and bytes for a transferred-lend import across epochs and block sizes:
+/// `HEADS` heads of `HEAD_BYTES` bytes, `block_tokens` tokens per block, keys then values.
+fn block_kv_layout(block_tokens: u32, offset: u32, heads: u32) -> (u64, UnitLayout) {
+    let entry_bytes = u64::from(heads * HEAD_BYTES);
+    let plane_bytes = u64::from(block_tokens) * entry_bytes;
+    let page_bytes = 2 * plane_bytes;
+    let plane = |name: &str, at: u64| Part {
+        offset: at,
+        per_page: u64::from(block_tokens),
+        entry_bytes,
+        fields: vec![EntryField {
+            tensor: format!("kv/0/{name}/0"),
+            dtype: "uint8".into(),
+            element: 1,
+            offset: 0,
+            entry: vec![u64::from(HEADS), u64::from(HEAD_BYTES)],
+            dims: vec!["head".into(), "byte".into()],
+            units: vec![1, 0],
+            held: vec![
+                vec![Held {
+                    span: Indices::range(u64::from(offset), u64::from(heads)),
+                    local: 0,
+                }],
+                vec![Held {
+                    span: Indices::range(0, u64::from(HEAD_BYTES)),
+                    local: 0,
+                }],
+            ],
+            strides: vec![u64::from(HEAD_BYTES), 1],
+        }],
+        scaled: false,
+        local: false,
+    };
+    let layout = UnitLayout {
+        paged: vec![ArenaClass {
+            class: KV,
+            positions: u64::from(block_tokens),
+            pages: vec![ArenaPage {
+                bytes: page_bytes,
+                parts: vec![plane("keys", 0), plane("values", plane_bytes)],
+            }],
+            scales: Vec::new(),
+        }],
+    };
+    (page_bytes, layout)
+}
+
+/// Deterministic byte for a request's global `token`, `plane` (0 = keys, 1 = values), `head`, and
+/// `byte` within the head: distinct across tokens, planes, heads and bytes so any mispairing or
+/// wrong offset fails bitwise comparison.
+fn token_kv_byte(token: u32, plane: u32, head: u32, byte: u32) -> u8 {
+    (token
+        .wrapping_mul(41)
+        .wrapping_add(plane.wrapping_mul(19))
+        .wrapping_add(head.wrapping_mul(7))
+        .wrapping_add(byte)
+        .wrapping_add(3)) as u8
+}
+
+/// Encodes `block_tokens` tokens starting at `first_token` for a rank holding `heads` heads from
+/// `offset` in the layout of [`block_kv_layout`].
+fn encode_kv_block(first_token: u32, block_tokens: u32, (offset, heads): (u32, u32)) -> Vec<u8> {
+    let mut out = Vec::new();
+    for plane in 0..2 {
+        for local_token in 0..block_tokens {
+            let token = first_token + local_token;
+            for head in offset..offset + heads {
+                for byte in 0..HEAD_BYTES {
+                    out.push(token_kv_byte(token, plane, head, byte));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Runs one import of `total_tokens` KV tokens from epoch 1 (1 rank, 2 heads, `lender_tokens`
+/// positions/block) into epoch 2 (2 ranks, 1 head each, `importer_tokens` positions/block) on a
+/// real Storage Server and host-only Transfer Server, returning each importer rank's imported
+/// blocks concatenated in logical block order.
+///
+/// When `transfer_and_retire` is `true`, epoch 1 swaps its lent blocks to the shared host region,
+/// a successor demand triggers the release plan and transfers the lend to epoch 2, epoch 1 receives
+/// `Completion::Returned`, closes its pool session, and retires (`publish([2])`), and only then
+/// does epoch 2 import by epoch 1's lender identity. When `false`, epoch 2 imports directly while
+/// epoch 1 stays open (the no-switch baseline).
+fn run_epoch_import(
+    lender_tokens: u32,
+    importer_tokens: u32,
+    total_tokens: u32,
+    transfer_and_retire: bool,
+) -> [Vec<u8>; 2] {
+    use ::storage::client::Wait;
+    use ::storage::protocol::{Event, ReleaseStep, RequestKey, StorageTag};
+    use ::storage::runtime::TransportCode;
+
+    use crate::server::{GPU, whole, with_stand_in_gpus};
+    use crate::transfer::read;
+
+    const SWITCH_HOST: &str = "switch host";
+    const HOST_UNITS: u32 = 8;
+    const ARENA_UNITS: u32 = 8;
+    const LENDER_GPU: [u8; 16] = [0xA0; 16];
+    const IMPORTER_GPUS: [[u8; 16]; 2] = [[0xB0; 16], [0xB1; 16]];
+
+    let server = with_stand_in_gpus(&[GPU, LENDER_GPU, IMPORTER_GPUS[0], IMPORTER_GPUS[1]]);
+    let mut daemon = head(&server.socket);
+    let claim1 = daemon
+        .claim(Claimant::Head, 1, vec![scope("lender", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let claim2 = daemon
+        .claim(
+            Claimant::Head,
+            2,
+            vec![scope("importer", 1), scope("importer", 2)],
+            Vec::new(),
+        )
+        .unwrap();
+
+    let (lender_page, lender_unit_layout) = block_kv_layout(lender_tokens, 0, HEADS);
+    let (importer_page, _) = block_kv_layout(importer_tokens, 0, 1);
+
+    // Non-zero representation exercises `TransferredLender` recording and reading representations
+    // after the lender's session closes.
+    let repr_tensors = [0x11; 32];
+    let repr_encoding = [0x22; 32];
+
+    let lender_open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            region(
+                &arena("lender", 1),
+                Medium::Device,
+                (lender_page, lender_page),
+                0,
+                ARENA_UNITS,
+            ),
+            region("lender rows 1", Medium::Device, (8, 8), 1, 2),
+            region(
+                SWITCH_HOST,
+                Medium::Host,
+                (lender_page, lender_page),
+                0,
+                HOST_UNITS,
+            ),
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: Some((2, 1)),
+            tensors: repr_tensors,
+            encoding: repr_encoding,
+            context: Some(Context::Appended {
+                positions: lender_tokens,
+            }),
+            pages: vec![(lender_page, lender_page)],
+        }],
+        trajectory: KV,
+        groups: vec![Group {
+            id: PREFILL,
+            memory: "gpu0".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![(SWITCH_HOST.into(), 0)]],
+        }],
+        schedulers: vec![vec![PREFILL]],
+    };
+
+    let mut pred_head = engine_head(&server.socket, 1, claim1);
+    let (opened1, descriptors1) = pred_head.open_pool(lender_open).unwrap();
+    let mut lender_sched = Scheduler::all(&opened1, descriptors1).remove(0);
+    lender_sched.arena(opened1.regions[0].0, u64::from(ARENA_UNITS) * lender_page);
+
+    // Place epoch 1's single rank (both heads) in stand-in device storage on `LENDER_GPU` and take
+    // part 0 of the shared host region.
+    let mut lender_rank = epoch_worker(&server.socket, scope("lender", 0), 1, claim1);
+    let lender_bytes = u64::from(ARENA_UNITS) * lender_page;
+    let (lender_storage, _, lender_fd) = lender_rank
+        .allocate(Location::Device { gpu: LENDER_GPU }, lender_bytes, None)
+        .unwrap();
+    let lender_tensor = whole(tensor(key(81), "kv", 0, 0, Sharing::Private), lender_bytes);
+    lender_rank
+        .put(vec![lender_storage], vec![lender_tensor])
+        .unwrap();
+    let lender_file = std::fs::File::from(lender_fd);
+    lender_rank
+        .place(
+            arena("lender", 1),
+            "gpu0".into(),
+            0,
+            vec![UnitRun {
+                field: "arena/0".into(),
+                key: key(81),
+                location: Location::Device { gpu: LENDER_GPU },
+                first: 0,
+                count: ARENA_UNITS,
+                offset: 0,
+                bytes: lender_page,
+            }],
+            Some(lender_unit_layout),
+        )
+        .unwrap();
+    let (host_units, host_fd) = lender_rank
+        .host_part(SWITCH_HOST.into(), 0, lender_page, None)
+        .unwrap();
+    assert_eq!(host_units, HOST_UNITS);
+    let host_file = std::fs::File::from(host_fd);
+
+    // Epoch 1 grows `total_tokens`, writes deterministic per-token KV bytes, and lends OwnerId(1).
+    attach(&mut lender_sched, 1, PREFILL);
+    let placed = lender_sched
+        .grow(1, PREFILL, 1, total_tokens)
+        .expect("lender arena has room");
+    let lender_blocks = total_tokens / lender_tokens;
+    assert_eq!(placed.len(), lender_blocks as usize);
+    for (block_idx, (_, pos, pages)) in placed.iter().enumerate() {
+        assert_eq!(*pos, block_idx as u32);
+        assert_eq!(pages.len(), 1);
+        let bytes = encode_kv_block(*pos * lender_tokens, lender_tokens, (0, HEADS));
+        lender_file.write_all_at(&bytes, pages[0].offset).unwrap();
+    }
+    lender_sched.complete_batches(0, 1);
+    assert_eq!(
+        lender_sched.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 60_000_000_000,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+    let lender = Lender {
+        endpoint: None,
+        session: opened1.session,
+        owner: OwnerId(1),
+    };
+
+    // Open epoch 2 (two ranks, one head each, `importer_tokens` positions/block) sharing the same
+    // host region.
+    let importer_open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 2,
+        trial: false,
+        regions: vec![
+            region(
+                &arena("importer", 2),
+                Medium::Device,
+                (importer_page * 2, importer_page),
+                0,
+                ARENA_UNITS,
+            ),
+            region("importer rows 2", Medium::Device, (8, 8), 1, 2),
+            region(
+                SWITCH_HOST,
+                Medium::Host,
+                (lender_page, lender_page),
+                0,
+                HOST_UNITS,
+            ),
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: repr_tensors,
+            encoding: repr_encoding,
+            context: Some(Context::Appended {
+                positions: importer_tokens,
+            }),
+            pages: vec![(importer_page, importer_page)],
+        }],
+        trajectory: KV,
+        groups: vec![Group {
+            id: PREFILL,
+            memory: "gpu1".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![PREFILL]],
+    };
+    let mut imp_head = engine_head(&server.socket, 2, claim2);
+    let (opened2, descriptors2) = imp_head.open_pool(importer_open).unwrap();
+    let mut imp_sched = Scheduler::all(&opened2, descriptors2).remove(0);
+    imp_sched.arena(opened2.regions[0].0, u64::from(ARENA_UNITS) * importer_page);
+
+    let importer_bytes = u64::from(ARENA_UNITS) * importer_page;
+    let mut importer_ranks = Vec::new();
+    let mut importer_files = Vec::new();
+    for head_idx in 0..HEADS {
+        let gpu = IMPORTER_GPUS[head_idx as usize];
+        let mut r = epoch_worker(&server.socket, scope("importer", 1 + head_idx), 2, claim2);
+        let (storage_id, _, fd) = r
+            .allocate(Location::Device { gpu }, importer_bytes, None)
+            .unwrap();
+        let key_byte = 91 + head_idx as u8;
+        let t = whole(
+            tensor(key(key_byte), "kv", 0, 0, Sharing::Private),
+            importer_bytes,
+        );
+        r.put(vec![storage_id], vec![t]).unwrap();
+        let file = std::fs::File::from(fd);
+        let (_, unit_layout) = block_kv_layout(importer_tokens, head_idx, 1);
+        r.place(
+            arena("importer", 2),
+            "gpu1".into(),
+            head_idx,
+            vec![UnitRun {
+                field: "arena/0".into(),
+                key: key(key_byte),
+                location: Location::Device { gpu },
+                first: 0,
+                count: ARENA_UNITS,
+                offset: 0,
+                bytes: importer_page,
+            }],
+            Some(unit_layout),
+        )
+        .unwrap();
+        importer_ranks.push(r);
+        importer_files.push(file);
+    }
+
+    if transfer_and_retire {
+        // Swap epoch 1's lent blocks into the host region: the worker copies each page from the
+        // lender's arena into part 0 of `SWITCH_HOST` and finishes the copy task.
+        let swap = lender_sched.submit(Request::SwapOut { owner: OwnerId(1) });
+        let (responded, response) = lender_sched.next();
+        assert_eq!(responded, swap);
+        let Completion::Copy { from, to, .. } = response else {
+            panic!("expected SwapOut copy task, got {response:?}");
+        };
+        assert_eq!(from.len(), lender_blocks as usize);
+        assert_eq!(to.len(), lender_blocks as usize);
+        for (src, dst) in from.iter().zip(&to) {
+            let bytes = read(&lender_file, src.offset, lender_page as usize);
+            host_file.write_all_at(&bytes, dst.offset).unwrap();
+        }
+        assert_eq!(
+            lender_sched.ask(Request::Finish {
+                copy: swap,
+                ok: true,
+                after: Vec::new(),
+            }),
+            Completion::Done
+        );
+
+        // Trigger the real `ReleasePlan` + `CommandDone` -> `transfer_host_lends` path.
+        lender_rank
+            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+            .unwrap();
+        let socket = server.socket.clone();
+        let demand = std::thread::spawn(move || {
+            let mut worker2 = epoch_worker(&socket, scope("importer", 1), 2, claim2);
+            worker2.allocate(
+                Location::Device { gpu: GPU },
+                300,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+        });
+        let next_event = |client: &mut Client| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            match client.wait_next_event(None, Some(deadline)).unwrap() {
+                Wait::Done((event, _)) => event,
+                other => panic!("expected an event, got {other:?}"),
+            }
+        };
+        assert!(matches!(
+            next_event(&mut pred_head),
+            Event::DescribeRelease { gpu, need: 200 } if gpu == GPU
+        ));
+        let lent_req = RequestKey {
+            origin: 1,
+            request: 1,
+        };
+        pred_head
+            .release_plan(
+                GPU,
+                vec![ReleaseStep {
+                    object: 7,
+                    bytes: 50,
+                    holders: Vec::new(),
+                }],
+                true,
+                vec![lent_req],
+            )
+            .unwrap();
+        let command = match next_event(&mut pred_head) {
+            Event::Hand {
+                command,
+                request,
+                host_stage,
+                ..
+            } => {
+                assert_eq!(request, lent_req);
+                assert!(host_stage);
+                command
+            }
+            other => panic!("expected host-stage Hand event, got {other:?}"),
+        };
+        pred_head.command_done(GPU, command).unwrap();
+        assert!(
+            demand.join().unwrap().is_err(),
+            "demand beyond the plan waits for epoch 1's retirement"
+        );
+
+        // The transfer ends the lend for epoch 1 so epoch 1 can close its session and retire
+        // completely before epoch 2 imports.
+        lender_sched.wait_returned(OwnerId(1));
+        pred_head.close_pool().unwrap();
+        drop(lender_sched);
+        drop(pred_head);
+        drop(lender_rank);
+        drop(lender_file);
+        daemon.publish(vec![2]).unwrap();
+        assert!(
+            listed(&server.socket).groups.iter().all(|g| g.epoch != 1),
+            "epoch 1's session must be gone before epoch 2 imports"
+        );
+    }
+
+    // Epoch 2 imports `total_tokens` into `importer_blocks` blocks by epoch 1's original lender
+    // identity, resharding heads 0..2 onto two ranks and repacking across block sizes.
+    let importer_blocks = total_tokens / importer_tokens;
+    attach(&mut imp_sched, 2, PREFILL);
+    let completion = imp_sched.ask(Request::Import {
+        owner: OwnerId(2),
+        tables: vec![(KV, 0, importer_blocks)],
+        lender: lender.clone(),
+        follow: false,
+        transport: TransportCode(0),
+        trace: 0,
+    });
+    let Completion::Imported { pages } = completion else {
+        panic!(
+            "expected import to succeed (transfer_and_retire={transfer_and_retire}, \
+             {lender_tokens}->{importer_tokens}), got {completion:?}"
+        );
+    };
+    assert_eq!(pages.len(), importer_blocks as usize);
+
+    // A second import of the same lend fails: the transfer ended with its import.
+    assert_eq!(
+        imp_sched.ask(Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, importer_blocks, 1)],
+            lender,
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        }),
+        Completion::Failed
+    );
+
+    let rank0: Vec<u8> = pages
+        .iter()
+        .flat_map(|page| read(&importer_files[0], page.offset, importer_page as usize))
+        .collect();
+    let rank1: Vec<u8> = pages
+        .iter()
+        .flat_map(|page| read(&importer_files[1], page.offset, importer_page as usize))
+        .collect();
+
+    imp_head.close_pool().unwrap();
+    drop(importer_ranks);
+    drop(host_file);
+    [rank0, rank1]
+}
+
+/// End-to-end test across Storage Server + Transfer Server: a lend swapped to the host and
+/// transferred to epoch 2 imports after epoch 1's session closes and epoch 1 retires, producing
+/// bytes bitwise identical to a direct no-switch import, both for the same block size (2 -> 2)
+/// and across different block sizes (4 -> 2 and 2 -> 4) with head resharding.
+#[test]
+fn a_transferred_lend_imports_bitwise_identically_after_its_lenders_epoch_retires() {
+    const TOTAL_TOKENS: u32 = 8;
+
+    for (lender_tokens, importer_tokens) in [(2, 2), (4, 2), (2, 4)] {
+        let direct = run_epoch_import(lender_tokens, importer_tokens, TOTAL_TOKENS, false);
+        let transferred = run_epoch_import(lender_tokens, importer_tokens, TOTAL_TOKENS, true);
+
+        let importer_blocks = TOTAL_TOKENS / importer_tokens;
+        let expected: [Vec<u8>; 2] = std::array::from_fn(|head| {
+            (0..importer_blocks)
+                .flat_map(|block| {
+                    encode_kv_block(block * importer_tokens, importer_tokens, (head as u32, 1))
+                })
+                .collect()
+        });
+
+        assert_eq!(
+            direct, expected,
+            "direct no-switch baseline matches ground-truth layout for {lender_tokens} -> {importer_tokens}"
+        );
+        assert_eq!(
+            transferred, direct,
+            "transferred lend after lender session close and epoch retirement must be bitwise \
+             identical to no-switch import for {lender_tokens} -> {importer_tokens}"
+        );
+    }
+}
