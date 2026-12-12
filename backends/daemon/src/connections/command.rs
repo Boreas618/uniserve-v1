@@ -750,12 +750,14 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
 fn traffic_line(wait: TrafficWait) -> Option<String> {
     match wait {
         TrafficWait::Waiting(timeout) => Some(format!(
-            "waiting up to {} s for a real request: the sanitizer verifies an update only on \
-             real traffic, and the replay buffer holds no batch it can use",
-            timeout.as_secs()
+            "waiting up to {} s for real requests: the sanitizer verifies an update only on real \
+             traffic, and the replay buffer holds no batch of {} or more concurrent requests to \
+             calibrate on",
+            timeout.as_secs(),
+            crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS
         )),
         TrafficWait::Arrived(after) => Some(format!(
-            "a real request arrived after {:.1} s: the update goes on",
+            "real requests arrived after {:.1} s: the update goes on",
             after.as_secs_f64()
         )),
         TrafficWait::Idle | TrafficWait::TimedOut => None,

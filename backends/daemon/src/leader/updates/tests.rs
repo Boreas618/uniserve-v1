@@ -2080,7 +2080,7 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
     unset.model.max_model_len = 0;
     unset.sanitizer.timeout = Duration::from_millis(50);
     let encoded = leader
-        .snapshot_replay_batches(&unset, true)
+        .snapshot_replay_batches(&unset, ReplayWait::Always)
         .await
         .expect("unset max_model_len must not filter out real >4-token requests");
     let batches: Vec<ReplayBatch> = service::msgpack::decode(&encoded).expect("decode batches");
@@ -2095,12 +2095,14 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
     bounded.sanitizer.timeout = Duration::from_millis(30);
     assert!(
         leader
-            .snapshot_replay_batches(&bounded, false)
+            .snapshot_replay_batches(&bounded, ReplayWait::Never)
             .await
             .expect("non-waiting empty snapshot")
             .is_empty(),
         "20-token rows exceed explicit max_model_len (12) + 4 = 16"
     );
+    // 3. A single 16-token row is too few rows to calibrate on: a generation's update waits for
+    //    more and, when none come within the timeout, is refused instead of calibrating on it.
     leader.replay_buffer().record_request_step(ReplayRow {
         request_id: 99,
         prefix_tokens: Vec::new(),
@@ -2111,15 +2113,41 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
         has_multimodal: false,
     });
     leader.replay_buffer().flush();
+    assert!(
+        leader
+            .snapshot_replay_batches(&bounded, ReplayWait::Always)
+            .await
+            .is_err(),
+        "one row is fewer than the sanitizer calibrates on"
+    );
+
+    // 4. Four concurrent 16-token rows fit max_model_len (12) + 4 and are a batch to calibrate on.
+    for req_id in 100..104_u64 {
+        leader.replay_buffer().record_request_step(ReplayRow {
+            request_id: req_id,
+            prefix_tokens: Vec::new(),
+            step_tokens: (0..16).map(|t| 300 + t + req_id as u32).collect(),
+            followup_tokens: Vec::new(),
+            seed: Some(req_id),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        });
+    }
+    leader.replay_buffer().flush();
     let encoded_bounded = leader
-        .snapshot_replay_batches(&bounded, true)
+        .snapshot_replay_batches(&bounded, ReplayWait::Always)
         .await
-        .expect("16-token row fits max_model_len (12) + 4");
+        .expect("four 16-token rows fit max_model_len (12) + 4");
     let bounded_batches: Vec<ReplayBatch> =
         service::msgpack::decode(&encoded_bounded).expect("decode bounded batches");
     assert_eq!(bounded_batches.len(), 1);
-    assert_eq!(bounded_batches[0].rows.len(), 1);
-    assert_eq!(bounded_batches[0].rows[0].request_id, 99);
+    assert_eq!(bounded_batches[0].rows.len(), 4);
+    assert!(
+        bounded_batches[0]
+            .rows
+            .iter()
+            .all(|row| row.step_tokens.len() == 16)
+    );
 }
 
 /// Scripted multi-replica policy used by post-program-swap live handoff tests.
