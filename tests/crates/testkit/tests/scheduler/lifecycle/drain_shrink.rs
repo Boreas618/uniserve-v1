@@ -740,6 +740,66 @@ fn a_lend_whose_pages_no_transport_can_copy_is_returned_and_its_request_recomput
     );
 }
 
+/// A continuation whose import the pool refuses computes its prompt on the target. The lend
+/// still stands at the pool then, and the continuation is the one that answers it: it gives the
+/// lend back, so the predecessor's drain, which has no lease to end a lend by, is responded to,
+/// and the request finishes with its whole budget.
+#[test]
+fn a_lend_whose_import_the_pool_refuses_is_returned_and_its_request_recomputes() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut first = Deployment::tokens().replica("first").no_lease().build();
+    let request = token(1, PROMPT, BUDGET);
+    let id = first.submit(request.clone());
+    first.run_until(40, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+
+    // A target of other regions takes none of the lent blocks in place: its import copies them.
+    // The pool refuses every import that names a position, and takes one that names none.
+    let mut target = first.beside(Deployment::tokens().replica("target").no_lease());
+    target.pool.refuse(|request| {
+        matches!(request, Request::Import { tables, .. } if !tables.is_empty())
+            .then_some(storage::runtime::Cause::Position)
+    });
+    let mut continuation = request;
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    let _batches = resubmitted(&mut target, continuation, generated.clone());
+    assert!(
+        target
+            .responses()
+            .iter()
+            .any(|(request, completion)| matches!(
+                (request, completion),
+                (Request::Import { tables, .. }, Completion::Refused { .. }) if !tables.is_empty()
+            )),
+        "the case has the pool refuse the continuation's import"
+    );
+    assert!(target.finished_with(id, FinishReason::MaxTokens));
+    assert_eq!(generated.len() + target.tokens(id).len(), BUDGET);
+
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after the pool refused the import of its lend: {}",
+        first.summary()
+    );
+}
+
 /// The running requests of a lending drain (to an epoch of another layout, which gives the
 /// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
 /// each on the owner it held before the drain: none is preempted, ended early or lent.

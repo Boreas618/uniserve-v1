@@ -2039,25 +2039,28 @@ impl Scheduler {
                         Completion::Shortage { rollback_pages, .. } => {
                             self.import_short(*owner, !rollback_pages.is_empty());
                         }
+                        // The pool copied nothing, and a lend it refused to import from, or
+                        // failed to read, may stand still: this request is the one that answers
+                        // it. The lend is returned, and the import fails in the machine once the
+                        // pool answered the return ([`AfterReturn::Fail`]).
                         Completion::Failed | Completion::Refused { .. } => {
                             if let Some(pending) = self.handoff.imports.remove(owner)
-                                && let ImportPhase::Handoff { token, .. } = pending.phase
+                                && let ImportPhase::Handoff { token, transfer } = pending.phase
                             {
                                 tracing::warn!(
                                     request = %token.request(),
                                     owner = owner.0,
                                     ?completion,
-                                    "the import of a lend failed: the request computes its \
-                                     prompt here"
+                                    "the import of a lend failed: the lend is returned and the \
+                                     request computes its prompt here"
                                 );
-                                self.count_import(None);
-                                self.release_adopted(*owner);
-                                self.take(token.failed());
-                                self.perform();
-                                self.wake_short_imports();
-                                if !self.serving.has_pending_imports() {
-                                    self.admit();
-                                }
+                                self.return_failed_handoff(
+                                    *owner,
+                                    pending.home,
+                                    pending.lender,
+                                    token,
+                                    transfer.request,
+                                );
                             }
                         }
                         _ => {}

@@ -1723,7 +1723,7 @@ impl Scheduler {
     /// follow: false }` before failing `token` in `Serving`, so a cancelled, expired, or
     /// unrecoverable handoff never strands the lender waiting on a lease timeout (especially when
     /// `kv_cache_config.lease` is unset).
-    fn return_failed_handoff(
+    pub(super) fn return_failed_handoff(
         &mut self,
         owner: OwnerId,
         home: usize,
