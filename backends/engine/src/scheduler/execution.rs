@@ -143,9 +143,8 @@ pub(super) struct ExecutionState {
     pub(super) shortages: HashSet<usize>,
     /// The pages per size of the step each request last found short (`Scheduler::relieve`'s
     /// step pages for the `Grow` the pool answered `Shortage`), until the request's next
-    /// reservation is placed or it ends: what its group still owes it before any preempted
-    /// request resumes there, and, for a request that gave way while short, what its own first
-    /// step after resuming asks for again (`Scheduler::readmit`).
+    /// reservation is placed, it resumes after giving way, or it ends: what its group still owes
+    /// it before any preempted request resumes there (`Scheduler::readmit`).
     pub(super) lacked: HashMap<RequestId, serving::Places>,
     /// Groups with mapped moves or copies needing a batch submission to carry them out: maps each
     /// group to `urgent_copy` (`true` for request-blocking `Clone`/`Load`, `false` for background

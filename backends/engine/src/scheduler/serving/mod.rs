@@ -1797,7 +1797,7 @@ impl Scheduler {
                             .get(&id)
                             .is_none_or(|entry| entry.binding.writes);
                         if cause == runtime::Cause::Size {
-                            match self.fits(index, top, writes) {
+                            match self.holds_alone(index, top, writes, relief::Extent::Reach) {
                                 Ok(true) => {
                                     short.push((id, index, top, credited));
                                     continue;

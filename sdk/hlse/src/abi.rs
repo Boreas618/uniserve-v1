@@ -142,6 +142,8 @@ pub mod allocator {
     pub const FIX: u32 = <dyn Allocator>::FIX;
     /// [`crate::allocator::Allocator::vacancy`].
     pub const VACANCY: u32 = <dyn Allocator>::VACANCY;
+    /// [`crate::allocator::Allocator::holds`].
+    pub const HOLDS: u32 = <dyn Allocator>::HOLDS;
     /// [`crate::Checkpointable::save`].
     pub const SAVE: u32 = <dyn Allocator>::SAVE;
     /// [`crate::Checkpointable::restore`].
