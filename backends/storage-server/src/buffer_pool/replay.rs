@@ -308,7 +308,7 @@ fn sent(pool: &mut BufferPool, held: &mut Held) -> Vec<(super::QueueId, String)>
 
 /// The image a switchover makes of `pool`.
 fn image_of(pool: &BufferPool) -> Result<Vec<u8>, String> {
-    super::serde_image::to_vec(pool).map_err(|error| error.to_string())
+    super::serde_image::to_newest(pool)
 }
 
 /// Where two images first differ, as their snapshots' debug renderings show it.

@@ -218,6 +218,9 @@ impl Scheduler {
                     demote.pending.remove(&key).map(|target| (region, target))
                 })
                 .collect();
+            let store_block_demoted_unheld = demote_unheld_targets
+                .iter()
+                .any(|(_, target)| target.block == block);
             let measured_bytes = submitted.unwrap_or_else(|| self.class_block_bytes(class));
             match &effective_end {
                 StoreEnd::Held => {
@@ -277,7 +280,7 @@ impl Scheduler {
                             // so `Input::Demote { block: target.block }` synchronously demotes
                             // only this region's device copy without touching unrelated regions'
                             // write-through blocks.
-                            self.reclaim_for_maintenance(target_block);
+                            self.reclaim_for_maintenance(target.block);
                             self.take(Input::Demote {
                                 block: target.block,
                             });
