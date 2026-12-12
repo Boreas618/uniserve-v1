@@ -219,9 +219,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         // Every path keeps the agreements by a lemma over whole states (`lemma_same_links`,
-        // `lemma_refused_arrival`, `lemma_arrived`, `arrive_waiting`), so the body reasons about
-        // them as facts and never unfolds them for each state it passes through; only the new
-        // slot's agreement is unfolded, where it is established.
+        // `lemma_refused_arrival`) or hands the registered request on (`arrive_waiting`,
+        // `arrive_running`), so the body reasons about them as facts and never unfolds them for
+        // each state it passes through.
         hide(Serving::spec_linked);
         hide(Serving::spec_link);
         // `Contexts`' invariant passes from each of its transitions to the next as a fact: the
@@ -362,6 +362,58 @@ impl Serving {
             assert(!spec_stutter(waiting, admitted));
             lemma_admitted(waiting, admitted, slot);
         }
+        self.arrive_running((request, slot, home), prompt, (seed, stop), import, Ghost(pre));
+    }
+
+    /// The arrival of `request`, registered in `Contexts` slot `slot` (free before the arrival
+    /// `pre`) and admitted there running from the cached prefix `Contexts` mapped: `Requests`
+    /// admits and mounts its record, which reaches that prefix with no step, the backend learns
+    /// it is admitted ([`Admit`]), and the model is asked for its first step, or, for a request
+    /// that imports its prompt's positions through `import`, the import starts.
+    ///
+    /// It is a function of its own, as [`Self::arrive_waiting`] is, so that the solver reasons
+    /// about the states of `Requests`' transitions apart from those of `Contexts`' in `arrive`.
+    pub(super) fn arrive_running(
+        &mut self,
+        target: (RequestId, usize, GroupId),
+        prompt: Vec<Token>,
+        sampling: (u64, Stop),
+        import: Option<usize>,
+        Ghost(pre): Ghost<Serving>,
+    )
+        requires
+            old(self).wf(),
+            pre.spec_inv(),
+            !pre.ids.map_view().dom().contains(target.0),
+            !pre.requests.records_spec().dom().contains(target.0),
+            !pre.scheduler.spec_requests_map().dom().contains(target.0),
+            old(self).requests == pre.requests,
+            old(self).scheduler == pre.scheduler,
+            old(self).entries@ == pre.entries@,
+            old(self).ids == pre.ids,
+            old(self).pending == pre.pending,
+            old(self).aside@ == pre.aside@,
+            0 <= target.1 <= pre.contexts.reqs@.len(),
+            old(self).contexts.reqs@.len() == if target.1 < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+            forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != target.1 ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],
+            target.1 < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[target.1 as int].state == RequestState::Free,
+            old(self).contexts.reqs@[target.1 as int].state == RequestState::Running,
+            old(self).contexts.reqs@[target.1 as int].rec@ == prompt@,
+            old(self).contexts.reqs@[target.1 as int].n < prompt@.len(),
+            old(self).contexts.reqs@[target.1 as int].steps@.len() == 0,
+            sampling.1.max_tokens >= 1,
+        ensures
+            final(self).spec_inv(),
+    {
+        // As in `arrive`: the agreements are kept by `lemma_arrived` over whole states, and
+        // `Contexts`' invariant passes through unchanged as a fact, so neither is unfolded for
+        // the states the body passes through; only the new slot's agreement is unfolded.
+        hide(Serving::spec_linked);
+        hide(Serving::spec_link);
+        hide(Contexts::config_wf);
+        hide(Contexts::req_inv);
+        let (request, slot, home) = target;
+        let (seed, stop) = sampling;
 
         // `Requests` admits and mounts the record, which reaches the cached prefix with no step.
         let prefix = self.contexts.reqs[slot].n;
