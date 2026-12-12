@@ -41,6 +41,13 @@
 //! such class (a depth-first search with sleep sets) and replays each against a new group; each
 //! test states how many its recording has.
 //!
+//! The group's ranks are on two hosts, so a batch passes the cross-host prepare barrier before it
+//! runs: a rank runs batch `n` once every rank has taken it and prepared it. A one-turn reader
+//! holds its worker in batch `n - 1` until the test ends that batch, so under [`Turns::One`] a
+//! rank ends batch `n` only once every other rank has ended batch `n - 1`; a two-turn reader's
+//! worker takes batch `n` while batch `n - 1` is in flight, so under [`Turns::Two`] the ranks end
+//! their batches in any order.
+//!
 //! ## What is asserted after every step
 //!
 //! The four obligations of the control plane (the buffer pool's assumptions A1 to A4 of
@@ -569,8 +576,9 @@ impl Progress {
         }
     }
 
-    /// The steps that may come next: events in the recording's order, then ends.
-    fn enabled(&self, recording: &[Event]) -> Vec<Step> {
+    /// The steps that may come next, with readers serving batches in `turns`: events in the
+    /// recording's order, then ends (module documentation, "The interleavings").
+    fn enabled(&self, recording: &[Event], turns: Turns) -> Vec<Step> {
         let mut enabled = Vec::new();
 
         for (index, event) in recording.iter().enumerate() {
@@ -591,7 +599,10 @@ impl Progress {
         }
 
         for (rank, ended) in self.ended.iter().enumerate() {
-            if *ended < self.batches {
+            // Under one turn a rank runs its next batch once every other rank ended the batch
+            // before it, which frees that rank's worker to prepare the next one.
+            let prepared = turns == Turns::Two || self.ended.iter().all(|other| other >= ended);
+            if *ended < self.batches && prepared {
                 enabled.push(Step::End(rank));
             }
         }
@@ -649,18 +660,19 @@ fn independent(recording: &[Event], a: Step, b: Step) -> bool {
     }
 }
 
-/// Every interleaving of `recording` up to the order of independent steps: a depth-first search
-/// that puts a step to sleep once its subtree is explored, and keeps it asleep below the steps
-/// independent of it.
-fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
+/// Every interleaving of `recording` with readers serving batches in `turns`, up to the order of
+/// independent steps: a depth-first search that puts a step to sleep once its subtree is
+/// explored, and keeps it asleep below the steps independent of it.
+fn interleavings(recording: &[Event], turns: Turns) -> Vec<Vec<Step>> {
     fn explore(
         recording: &[Event],
+        turns: Turns,
         progress: &Progress,
         path: &mut Vec<Step>,
         mut asleep: BTreeSet<Step>,
         paths: &mut Vec<Vec<Step>>,
     ) {
-        let enabled = progress.enabled(recording);
+        let enabled = progress.enabled(recording, turns);
         if enabled.is_empty() {
             paths.push(path.clone());
             return;
@@ -679,7 +691,7 @@ fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
                 .collect();
 
             path.push(step);
-            explore(recording, &next, path, still, paths);
+            explore(recording, turns, &next, path, still, paths);
             path.pop();
             asleep.insert(step);
         }
@@ -688,6 +700,7 @@ fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
     let mut paths = Vec::new();
     explore(
         recording,
+        turns,
         &Progress::new(recording),
         &mut Vec::new(),
         BTreeSet::new(),
@@ -1678,7 +1691,7 @@ fn describe(recording: &[Event], path: &[Step]) -> String {
 /// batches in `turns`, and fails at the first step where the group breaks an obligation, with the
 /// steps that led to it.
 fn replay_all(recording: &[Event], count: usize, turns: Turns) {
-    let paths = interleavings(recording);
+    let paths = interleavings(recording, turns);
     assert_eq!(paths.len(), count, "the interleavings of the recording");
 
     let peers = Peers::new();
@@ -1699,49 +1712,53 @@ fn replay_all(recording: &[Event], count: usize, turns: Turns) {
     }
 }
 
-/// 2,988 interleavings, with a batch held in its one turn.
+/// 1,992 interleavings, with a batch held in its one turn, which the prepare barrier orders
+/// against the other rank's end of the batch before it.
 #[test]
 fn placed_and_pinned_entries_are_read_until_their_release_and_detach() {
-    replay_all(&entries(), 2_988, Turns::One);
+    replay_all(&entries(), 1_992, Turns::One);
 }
 
-/// The same 2,988 interleavings, with each step in flight across two turns.
+/// 2,988 interleavings, with each step in flight across two turns.
 #[test]
 fn placed_and_pinned_entries_are_read_until_their_release_and_detach_with_steps_in_flight() {
     replay_all(&entries(), 2_988, Turns::Two);
 }
 
-/// 4,004 interleavings, with a batch held in its one turn.
+/// 2,192 interleavings, with a batch held in its one turn, which the prepare barrier orders
+/// against the other rank's end of the batch before it.
 #[test]
 fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_responded() {
-    replay_all(&copies(), 4_004, Turns::One);
+    replay_all(&copies(), 2_192, Turns::One);
 }
 
-/// The same 4,004 interleavings, with each step in flight across two turns.
+/// 4,004 interleavings, with each step in flight across two turns.
 #[test]
 fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_responded_to_with_steps_in_flight() {
     replay_all(&copies(), 4_004, Turns::Two);
 }
 
-/// 3,528 interleavings, with a batch held in its one turn.
+/// 2,464 interleavings, with a batch held in its one turn, which the prepare barrier orders
+/// against the other rank's end of the batch before it.
 #[test]
 fn a_copy_given_up_before_a_batch_starts_it_never_runs() {
-    replay_all(&give_up_store(), 3_528, Turns::One);
+    replay_all(&give_up_store(), 2_464, Turns::One);
 }
 
-/// The same 3,528 interleavings, with each step in flight across two turns.
+/// 3,528 interleavings, with each step in flight across two turns.
 #[test]
 fn a_copy_given_up_before_a_batch_starts_it_never_runs_with_steps_in_flight() {
     replay_all(&give_up_store(), 3_528, Turns::Two);
 }
 
-/// 3,360 interleavings, with a batch held in its one turn.
+/// 2,240 interleavings, with a batch held in its one turn, which the prepare barrier orders
+/// against the other rank's end of the batch before it.
 #[test]
 fn an_import_brings_writable_entries_and_a_lend_takes_its_owner_s() {
-    replay_all(&handoff(), 3_360, Turns::One);
+    replay_all(&handoff(), 2_240, Turns::One);
 }
 
-/// The same 3,360 interleavings, with each step in flight across two turns.
+/// 3,360 interleavings, with each step in flight across two turns.
 #[test]
 fn an_import_brings_writable_entries_and_a_lend_takes_its_owner_s_with_steps_in_flight() {
     replay_all(&handoff(), 3_360, Turns::Two);
