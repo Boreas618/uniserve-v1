@@ -56,12 +56,19 @@ type TestHarness = (
 /// Hybrid scheduler with class 0 (`Appended`, arena 0) + class 1 (`Overwritten`, arena 1),
 /// matching hybrid attention + GDN state-checkpoint deployments with `host_tier = false`.
 fn make_hybrid_scheduler() -> TestHarness {
+    make_hybrid_scheduler_of(GroupId(0))
+}
+
+/// [`make_hybrid_scheduler`] as the scheduler of the session's group `group_id`: the session
+/// numbers one group per scheduler from 0 up to `group_id`, as the replicas of one engine are
+/// numbered, and the scheduler built is the last one's.
+fn make_hybrid_scheduler_of(group_id: GroupId) -> TestHarness {
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
     while pool.next_request(&mut scratch).unwrap() {}
 
-    let group_id = GroupId(0);
+    let session_groups: Vec<GroupId> = (0..=group_id.0).map(GroupId).collect();
     let layout = Open {
         oldest: storage::runtime::VERSIONS.oldest(),
         newest: Some(storage::runtime::VERSIONS.newest()),
@@ -132,15 +139,18 @@ fn make_hybrid_scheduler() -> TestHarness {
             },
         ],
         trajectory: 1,
-        groups: vec![Group {
-            id: group_id,
-            memory: "memory".to_owned(),
-            slots: 16,
-            regions: vec![vec![0], vec![1], Vec::new()],
-            receives: Vec::new(),
-            parts: Vec::new(),
-        }],
-        schedulers: vec![vec![group_id]],
+        groups: session_groups
+            .iter()
+            .map(|&id| Group {
+                id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            })
+            .collect(),
+        schedulers: session_groups.iter().map(|&id| vec![id]).collect(),
     };
     let opened = Opened {
         regions: vec![(0, 8), (1, 8), (2, 4)],
@@ -150,7 +160,10 @@ fn make_hybrid_scheduler() -> TestHarness {
             Segments::default(),
         ],
         limits: vec![8, 8, 4],
-        registers: vec![Registers { completed: vec![0] }],
+        registers: session_groups
+            .iter()
+            .map(|_| Registers { completed: vec![0] })
+            .collect(),
         session: 1,
         version: Some(storage::runtime::VERSIONS.newest()),
         transports: Vec::new(),
@@ -194,7 +207,7 @@ fn make_hybrid_scheduler() -> TestHarness {
         },
         &layout,
         &opened,
-        0,
+        usize::from(group_id.0),
         engine,
         vec![(group_cfg, cap)],
         built_in(),
@@ -364,6 +377,109 @@ fn derive_hybrid_block_keys(prompt: &[u32]) -> (Key, Key) {
         })
         .expect("class 1 overwritten snapshot commit");
     (key_prefix, key_snapshot)
+}
+
+/// Admits a request with `prompt` and returns the cached blocks the scheduler asks the pool to
+/// pin for it, `(class, key)` each: the blocks the arrival hit instead of computing.
+fn pinned_by_arrival(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    id: u64,
+    prompt: &[u32],
+) -> Vec<(u8, Key)> {
+    sched.apply(Message::AddRequest(
+        gen_request(id, prompt.to_vec()),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+
+    let mut pinned = Vec::new();
+    for _ in 0..8 {
+        sched.step();
+        let mut progressed = false;
+        for (id, req) in drain_requests(pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(pool, id, Completion::Attached { slot: 0 });
+                    progressed = true;
+                }
+                PoolRequest::Pin { class, keys, .. } => {
+                    let count = keys.len();
+                    pinned.extend(keys.into_iter().map(|key| (class, key)));
+                    push_completion(
+                        pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![Vec::new(); count],
+                            host: 0,
+                        },
+                    );
+                    progressed = true;
+                }
+                _ => {}
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    pinned
+}
+
+/// One session numbers the groups of all its schedulers, and the pool's listing states each
+/// block's groups by those numbers. Every scheduler of the session, not only its first, learns
+/// from a listing the blocks its own group's device holds, keeps them across a listing that
+/// has it forget what vanished, and neither learns nor hits a block another group holds.
+#[test]
+fn each_scheduler_of_a_session_reads_its_own_group_in_the_pool_listing() {
+    let prompts: [Vec<u32>; 2] = [(100..124).collect(), (300..324).collect()];
+    let keys = [
+        derive_hybrid_block_keys(&prompts[0]),
+        derive_hybrid_block_keys(&prompts[1]),
+    ];
+
+    // The session's listing: the device of group `g` holds the blocks of `prompts[g]`.
+    let listing: Vec<(Key, u8, u16, u8, u64, u64)> = [GroupId(0), GroupId(1)]
+        .into_iter()
+        .zip(keys)
+        .flat_map(|(group, (prefix, snapshot))| {
+            [
+                (prefix, 0u8, 16u16, 0u8, group.bit(), 0u64),
+                (snapshot, 1, 16, 0, group.bit(), 0),
+            ]
+        })
+        .collect();
+
+    for own in 0..2usize {
+        let other = 1 - own;
+        let group = GroupId(u8::try_from(own).unwrap());
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler_of(group);
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        // The scheduler learns the catalogue, then two listings have it forget the blocks that
+        // are no longer listed for its group: a relist and a shrink's listing.
+        for _ in 0..2 {
+            sched.apply(Message::Relist);
+            finish_listing(&mut sched, &mut pool, listing.clone());
+        }
+        sched.relist_shrunk();
+        finish_listing(&mut sched, &mut pool, listing.clone());
+
+        let hit = pinned_by_arrival(&mut sched, &mut pool, 2, &prompts[own]);
+        assert!(
+            hit.contains(&(0, keys[own].0)),
+            "the scheduler of group {own} must hit its own group's block: {hit:?}"
+        );
+
+        let missed = pinned_by_arrival(&mut sched, &mut pool, 3, &prompts[other]);
+        assert!(
+            !missed
+                .iter()
+                .any(|&(_, key)| key == keys[other].0 || key == keys[other].1),
+            "the scheduler of group {own} must not take group {other}'s blocks for its own: \
+             {missed:?}"
+        );
+    }
 }
 
 #[test]

@@ -254,7 +254,7 @@ impl Scheduler {
         };
         let relist = std::mem::take(&mut self.tier.relist);
         let listing = matches!(completion, Completion::Listing { .. });
-        let group = list.group();
+        let group = list.group() as usize;
         let need_held = (relist && listing) || self.has_evict_retries();
         let GroupCatalogue {
             blocks,
@@ -265,7 +265,7 @@ impl Scheduler {
             _ => GroupCatalogue::default(),
         };
         if relist && listing {
-            self.forget_unlisted(group as usize, &held_keys);
+            self.forget_unlisted(group, &held_keys);
         }
         if need_held {
             self.clear_evict_retries(&held_keys);
@@ -534,7 +534,7 @@ impl Scheduler {
                 blocks,
                 tiered,
                 held_keys,
-            } = self.catalogue_of(&keys, group, need_held);
+            } = self.catalogue_of(&keys, index, need_held);
             if forget {
                 self.forget_unlisted(index, &held_keys);
             }
@@ -561,16 +561,30 @@ impl Scheduler {
         );
     }
 
-    /// The blocks of the pool's listing `keys` usable in group `group`: the shared blocks its
-    /// device holds, `(identity, digest, context, form)` each, with the keys of every block it
-    /// holds there (when `need_held` is true); and the blocks the host tier holds that it can
-    /// load, `(digest, context, form)` each.
-    fn catalogue_of(&mut self, keys: &[ListingKey], group: u32, need_held: bool) -> GroupCatalogue {
+    /// The bit of the scheduler's group `group` (its index in [`Scheduler::groups`]) in a pool
+    /// listing's group sets. The pool states each key's groups by the numbers the session gives
+    /// them ([`WorkerGroup::id`]), which differ from a group's index here in every scheduler of a
+    /// session but its first; `0` for no such group, which matches no key.
+    fn listing_bit(&self, group: usize) -> runtime::Groups {
+        self.groups.get(group).map_or(0, |group| group.id().bit())
+    }
+
+    /// The blocks of the pool's listing `keys` usable in the scheduler's group `group` (its index
+    /// in [`Scheduler::groups`]): the shared blocks its device holds, `(identity, digest,
+    /// context, form)` each, with the keys of every block it holds there (when `need_held` is
+    /// true); and the blocks the host tier holds that it can load, `(digest, context, form)`
+    /// each.
+    fn catalogue_of(
+        &mut self,
+        keys: &[ListingKey],
+        group: usize,
+        need_held: bool,
+    ) -> GroupCatalogue {
         let tables = self.catalogue_tables();
         let cap = if need_held { keys.len() } else { 0 };
         let mut held_keys = HashSet::with_capacity_and_hasher(cap, FastBuildHasher);
-        let bit = 1u64.checked_shl(group).unwrap_or(0);
-        let group_idx = group as usize;
+        let bit = self.listing_bit(group);
+        let group_idx = group;
         let now = Instant::now();
         let mut blocks = Vec::new();
         let mut tiered = Vec::new();
@@ -671,10 +685,7 @@ impl Scheduler {
         let mut all_held: HashSet<Key, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
         for group in 0..self.groups.len() {
-            let bit = u32::try_from(group)
-                .ok()
-                .and_then(|group| 1u64.checked_shl(group))
-                .unwrap_or(0);
+            let bit = self.listing_bit(group);
             let mut held: HashSet<Key, FastBuildHasher> =
                 HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
             for &(key, .., group_mask, _) in &keys {
