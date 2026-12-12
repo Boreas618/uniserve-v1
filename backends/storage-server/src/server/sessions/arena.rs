@@ -12,7 +12,9 @@
 //! consecutive entries, its page table the storage's chunks; an overwritten class's every block
 //! is a state of its own. The manifest between the lender's ranks and the importer's, whose
 //! ranks keep their GPUs, then states the copies: heads resharded between tensor-parallel
-//! layouts, entries re-paged between page sizes, an E4M3 page copied with its scale.
+//! layouts, entries re-paged between page sizes, an E4M3 page copied with its scale, or cut from
+//! a lender's page that holds all of its entries and heads (a smaller page size, more
+//! tensor-parallel ranks) with that page's scale.
 //!
 //! The manifest plans by what this host's Transfer Server measured of its links (a lender of
 //! another host reached at the READ rate the calibration timed into each importing GPU,
@@ -29,17 +31,24 @@
 //! E4M3 scale, so a scaled class's lend in a host region is refused.
 //!
 //! The import refuses what the manifest cannot bring by copies alone: a part whose encoding
-//! converts between the two sides, and a region no lender's rank holds. The second is a defect
-//! of the two layouts' statements, not an outcome of a running request's move: its refusal
-//! states the request's missing logical region and both layouts ([`layouts`]).
+//! converts between the two sides, and a region no lender's rank holds. A part converts where an
+//! importer's E4M3 page would hold entries or heads of several of the lender's pages (a larger
+//! page size, fewer tensor-parallel ranks), each quantized under its own scale, so that one
+//! scale over them is a quantization anew, or where the two sides store it in other element
+//! types; its refusal states which ([`conversion`]). A missing region is a defect of the two
+//! layouts' statements, not an outcome of a running request's move: its refusal states the
+//! request's missing logical region and both layouts ([`layouts`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use hlse::kv::Transport;
 use storage::Location;
 use storage::key::Digest;
-use storage::manifest::pages::{Held, Part, Piece};
-use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Request, Storage};
+use storage::manifest::pages::{E4M3_PAGES, Held, Part, Piece};
+use storage::manifest::{
+    Binding, ConversionField, Encoding, Epoch, Field, Gpu, Manifest, Rank as ManifestRank, Request,
+    Side as ManifestSide, Storage,
+};
 use storage::protocol::{
     ArenaClass, Bandwidths, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
 };
@@ -355,11 +364,9 @@ fn plan_uncached(
             layouts(source, destination, blocks)
         ));
     }
-    if let Some(conversion) = manifest.encodes.first().or(manifest.decodes.first()) {
+    if let Some(converted) = conversion(&request, &manifest) {
         return Err(format!(
-            "the import converts {:?} between the two layouts, which copies alone do not bring; \
-             {}",
-            conversion.fields,
+            "the import converts {converted}, which copies alone do not bring; {}",
             layouts(source, destination, blocks)
         ));
     }
@@ -738,11 +745,9 @@ fn build_class_template(
             layouts(source, destination, blocks)
         ));
     }
-    if let Some(conversion) = manifest.encodes.first().or(manifest.decodes.first()) {
+    if let Some(converted) = conversion(&request, &manifest) {
         return Err(format!(
-            "the import converts {:?} between the two layouts, which copies alone do not bring; \
-             {}",
-            conversion.fields,
+            "the import converts {converted}, which copies alone do not bring; {}",
             layouts(source, destination, blocks)
         ));
     }
@@ -1089,6 +1094,89 @@ pub(super) struct Plan {
     /// The seconds the copies take at least at the rates this host's Transfer Server measured
     /// ([`storage::manifest::Manifest::makespan`]).
     pub(super) bound: f64,
+}
+
+/// What the first conversion the manifest of `request` plans converts and why, as a refusal
+/// states it; `None` for a manifest of copies alone. A tensor both sides store in E4M3 pages of
+/// one element type converts because a page of the importer's would hold entries or heads of
+/// several of the lender's pages, each quantized under its own scale: one scale over them is a
+/// quantization anew (`storage::manifest::pages`). Any other conversion is between the two
+/// sides' encodings or element types, which the refusal names.
+fn conversion<'a>(request: &'a Request, manifest: &'a Manifest) -> Option<String> {
+    let converted = manifest.encodes.first().or(manifest.decodes.first())?;
+    let staging = manifest.stagings.get(converted.staging as usize)?;
+    let epoch = match staging.side {
+        ManifestSide::Source => &request.source,
+        ManifestSide::Target => &request.target,
+    };
+    let fields = |member: &ConversionField| {
+        epoch
+            .ranks
+            .get(staging.rank as usize)?
+            .storages
+            .get(member.storage as usize)?
+            .layout
+            .fields
+            .get(member.field as usize)
+    };
+    let tensor = converted
+        .fields
+        .first()
+        .and_then(fields)
+        .map_or(staging.group.as_str(), |field| field.tensor.as_str());
+
+    // A field of the tensor on each side, and the element type a side's E4M3 pages of it decode
+    // to when it stores the tensor so.
+    let held = |epoch: &'a Epoch| {
+        epoch
+            .ranks
+            .iter()
+            .flat_map(|rank| &rank.storages)
+            .flat_map(|storage| &storage.layout.fields)
+            .find(|field| field.tensor == tensor)
+    };
+    let (lent, imported) = (held(&request.source), held(&request.target));
+    let pages = |field: Option<&'a Field>| match &field?.encoding {
+        Encoding::Encoded {
+            name,
+            canonical: Some(canonical),
+            ..
+        } if name == E4M3_PAGES => Some(canonical.dtype.as_str()),
+        _ => None,
+    };
+    if let (Some(lent), Some(imported)) = (pages(lent), pages(imported))
+        && lent == imported
+    {
+        return Some(format!(
+            "{tensor}: a page of the importer's would hold entries or heads of several of the \
+             lender's pages (a larger page size, or fewer tensor-parallel ranks), each quantized \
+             under its own scale, and one scale over them is a quantization anew"
+        ));
+    }
+
+    // Otherwise the two sides store the tensor in other encodings or element types.
+    let stored = |field: Option<&'a Field>| match field {
+        Some(Field {
+            encoding:
+                Encoding::Encoded {
+                    name,
+                    canonical: Some(canonical),
+                    ..
+                },
+            ..
+        }) if name == E4M3_PAGES => format!("E4M3 pages of {}", canonical.dtype),
+        Some(Field {
+            encoding: Encoding::Encoded { name, .. },
+            ..
+        }) => format!("the encoding {name}"),
+        Some(field) => field.dtype.clone(),
+        None => "nothing".to_owned(),
+    };
+    Some(format!(
+        "{tensor}, which the lender stores as {} and the importer as {}",
+        stored(lent),
+        stored(imported)
+    ))
 }
 
 /// Both sides' layouts of the classes of `blocks`, as a refusal states them: per side, its
@@ -2413,8 +2501,9 @@ mod tests {
         );
     }
 
-    /// An E4M3 page of other heads, or a part of another element type, converts, which copies
-    /// alone do not bring: the import is refused.
+    /// An E4M3 page gathering the heads of two lending ranks' pages, or a part of another element
+    /// type, converts, which copies alone do not bring: the import is refused, the refusal
+    /// stating why.
     #[test]
     fn conversions_are_refused() {
         let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
@@ -2422,15 +2511,102 @@ mod tests {
             (&lent.0[..], &lent.1[..]),
             (&imported.0[..], &imported.1[..]),
         );
-        for (from, to) in [
-            (attention_ranks(2, 4, true), attention_ranks(1, 4, true)),
-            (attention_ranks(1, 4, false), attention_ranks(1, 4, true)),
-            (attention_ranks(1, 4, true), attention_ranks(1, 4, false)),
+        for (from, to, why) in [
+            (
+                attention_ranks(2, 4, true),
+                attention_ranks(1, 4, true),
+                "would hold entries or heads of several of the lender's pages",
+            ),
+            (
+                attention_ranks(1, 4, false),
+                attention_ranks(1, 4, true),
+                "the lender stores as bfloat16 and the importer as E4M3 pages of bfloat16",
+            ),
+            (
+                attention_ranks(1, 4, true),
+                attention_ranks(1, 4, false),
+                "the lender stores as E4M3 pages of bfloat16 and the importer as bfloat16",
+            ),
         ] {
             let Err(refused) = plan((&from, &to), pages, 6) else {
                 panic!("a conversion is planned as copies");
             };
             assert!(refused.contains("converts"), "{refused}");
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    /// E4M3 pages one rank lends in blocks of four positions split into the pages of two
+    /// tensor-parallel ranks, of blocks of two positions, or both, by copies alone, the last
+    /// page each side holds partial: every importing page holds the E4M3 bytes of its positions
+    /// and heads as the lender's page holding them does, and that lender page's scale in its own
+    /// place of the importer's scale plane. Gathering those pages back into the lender's layout
+    /// would quantize the values of several pages under one scale anew: it is refused, the
+    /// refusal saying so.
+    #[test]
+    fn e4m3_pages_split_into_more_ranks_and_smaller_blocks_by_copies() {
+        let top = 7;
+        let lent = blocks(&[0, 1024]);
+        let from = attention_ranks(1, 4, true);
+        let mut source = memory(1, 1);
+        write(&mut source, 1, &from, (&lent.0, &lent.1), u32::MAX);
+        for (ranks, positions) in [(2, 4), (1, 2), (2, 2)] {
+            let layout = format!("TP{ranks} blocks of {positions}");
+            let to = attention_ranks(ranks, positions, true);
+            let offsets: Vec<u64> = (0..8 / positions)
+                .map(|block| 2048 + block * 1024)
+                .collect();
+            let imported = blocks(&offsets);
+            let pages = (
+                (&lent.0[..], &lent.1[..]),
+                (&imported.0[..], &imported.1[..]),
+            );
+
+            let placed = plan((&from, &to), pages, top)
+                .unwrap_or_else(|refused| panic!("{layout}: {refused}"));
+            let mut copied = memory(2, ranks);
+            run(&placed, &source, &mut copied);
+
+            // The importer's E4M3 values of the positions below `top` as its own layout holds
+            // them, and in each of its pages' places in its scale planes the scale of the
+            // lender's page that holds the page's positions.
+            let mut expected = memory(2, ranks);
+            write(&mut expected, 2, &to, (&imported.0, &imported.1), top);
+            for (part, class) in to.iter().enumerate() {
+                for (position, at) in imported.0.iter().zip(&imported.1) {
+                    let lender_page = u64::from(*position) * positions / 4;
+                    for (number, held) in class.pages[0].parts.iter().enumerate() {
+                        let plane = class
+                            .scales
+                            .iter()
+                            .find(|plane| plane.part as usize == number)
+                            .unwrap();
+                        let offset = (4 * ((at[0] + plane.offset) / plane.align)) as usize;
+                        let scales = expected
+                            .get_mut(&plane_key(2, part as u32, plane.part % 2))
+                            .unwrap();
+                        for byte in 0..4 {
+                            scales[offset + byte] = content(
+                                &held.fields[0].tensor,
+                                &[lender_page, u64::from(u32::MAX)],
+                                byte as u64,
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                copied, expected,
+                "{layout}: the copies write the lender's E4M3 bytes and scales"
+            );
+
+            let Err(refused) = plan((&to, &from), (pages.1, pages.0), top) else {
+                panic!("{layout} gathered into one rank's blocks of four is planned");
+            };
+            assert!(
+                refused.contains("several of the lender's pages"),
+                "{layout}: {refused}"
+            );
         }
     }
 
