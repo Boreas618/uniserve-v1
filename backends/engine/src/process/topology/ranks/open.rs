@@ -756,9 +756,7 @@ fn open_rank(
     let cache = KvStorage::open_with_rw(
         background,
         cache_config,
-        initial_rw_segments,
-        defer_shared_prefix,
-        initial_steps,
+        (initial_rw_segments, defer_shared_prefix, initial_steps),
         (device, &kv_peers, epoch),
         &*client,
         &stream,
