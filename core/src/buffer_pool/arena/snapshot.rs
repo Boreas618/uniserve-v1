@@ -1156,21 +1156,20 @@ impl Arenas {
 } // verus!
 
 impl Arenas {
-    /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
-    /// taken, which an image does not keep.
+    /// The ledger as an image states it ([`Arenas::restore`]), each set in the order the ledger
+    /// iterates it, which the restored ledger keeps; `None` while outputs wait to be taken, which
+    /// an image does not keep.
     pub(crate) fn stated(&self) -> Option<LedgerSnapshot> {
         if !self.outputs.is_empty() {
             return None;
         }
-        let mut names: Vec<(BlockId, QueueId)> = self
+        let names: Vec<(BlockId, QueueId)> = self
             .names
             .iter()
             .flat_map(|(block, queues)| queues.iter().map(move |queue| (*block, *queue)))
             .collect();
-        names.sort_unstable();
-        let mut late: Vec<BlockId> = self.late.keys().to_vec();
-        late.sort_unstable();
-        let mut late_retired: Vec<Page> = self
+        let late: Vec<BlockId> = self.late.keys().to_vec();
+        let late_retired: Vec<Page> = self
             .late_retired
             .keys()
             .iter()
@@ -1180,7 +1179,6 @@ impl Arenas {
                 bytes,
             })
             .collect();
-        late_retired.sort_unstable_by_key(|p| (p.arena, p.offset, p.bytes));
         Some(LedgerSnapshot {
             owner: self.owner,
             tag: self.tag,
