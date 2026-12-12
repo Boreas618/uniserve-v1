@@ -640,6 +640,15 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                 Message::InspectTail(_, _, reply) => {
                     let _ = reply.send(tail_state(KV_UNITS - 1, 2));
                 }
+                // The pinned pages past the bound are the running requests' own unpublished
+                // ones: the pool resolves no published block there.
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: Vec::new(),
+                        offsets: Vec::new(),
+                    });
+                }
                 Message::Bound(region, _, deadline, _, reply) => {
                     if region == rw_num {
                         rw_bound_count2_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

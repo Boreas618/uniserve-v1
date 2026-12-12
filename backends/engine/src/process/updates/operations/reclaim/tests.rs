@@ -4,6 +4,16 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A scheduler's answer to `Message::TailPages` when no page past the bound holds a published
+/// block (the pages are running requests' own, or none lie there).
+fn no_tail_blocks(region: u8) -> storage::protocol::TailPages {
+    storage::protocol::TailPages {
+        arena: u32::from(region),
+        groups: Vec::new(),
+        offsets: Vec::new(),
+    }
+}
+
 #[test]
 fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleared_peers() {
     let gpu_a = [1u8; 16];
@@ -868,6 +878,11 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             pending_demand: 0,
                         });
                     }
+                    // Every page past the bound is a running request's own unpublished page:
+                    // the pool resolves no published block there.
+                    Message::TailPages(region, _, reply) => {
+                        let _ = reply.send(no_tail_blocks(region));
+                    }
                     Message::Bound(region, kept, deadline, _, reply) => {
                         if region == rw_num {
                             lock(&rw_bound_kepts_bg).push(kept);
@@ -1315,6 +1330,9 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         pending_demand: 0,
                     });
                 }
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(no_tail_blocks(region));
+                }
                 Message::Bound(_, _, _, _, reply) => {
                     held_reply = Some(reply);
                     let _ = s0_bound_tx.send(());
@@ -1346,6 +1364,9 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
+                }
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(no_tail_blocks(region));
                 }
                 Message::Bound(_, _, _, _, reply) => {
                     let _ = s0_bound_rx.recv();
