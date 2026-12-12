@@ -3729,6 +3729,43 @@ impl Server {
         }
     }
 
+    /// The current gap of the FIFO head `head_id` on `location` while an unabsorbed `overrun`
+    /// stands there: its remaining ledger shortfall, which counts the overrun, and never less
+    /// than the overrun itself.
+    fn overrun_gap(&self, location: LocationId, head_id: u64, overrun: u64) -> u64 {
+        self.reclaim
+            .pending
+            .get(&head_id)
+            .map_or(overrun, |p| {
+                p.waiter.remaining_shortfall(self, p.client, location)
+            })
+            .max(overrun)
+    }
+
+    /// Names the current gap of the FIFO head `head_id` on `location` to the epochs the GPU's
+    /// standing demands target, while an unabsorbed `overrun` stands there.
+    ///
+    /// [`ReclaimQueue`] sizes a demand by the largest single request or overrun backing it, and
+    /// notifies a target only when that size changes. A head's gap is its ledger shortfall plus
+    /// the overrun, so an overrun that appears beside a request that already waits, such as the
+    /// context a successor's own transfer session made the Transfer Server create, or that takes
+    /// the bytes a predecessor just released, leaves the demand's size unchanged while the gap
+    /// grew: without this notice no command would ask for the difference, and the head would
+    /// wait for a release nobody was told to make. The notice is deduplicated against the pass a
+    /// target already runs for at least these bytes ([`Coordinator::should_notify_reclaim`]).
+    fn renotify_overrun_gap(&mut self, location: LocationId, head_id: u64, overrun: u64) {
+        let Some(allow_transfer_ctx) = self
+            .reclaim
+            .pending
+            .get(&head_id)
+            .map(|p| !p.waiter.is_transfer_server())
+        else {
+            return;
+        };
+        let gap = self.overrun_gap(location, head_id, overrun);
+        self.renotify_remaining_shortfall(location, gap, allow_transfer_ctx);
+    }
+
     /// Attempts to resolve pending entries on `location` in strict FIFO order while no device
     /// window is held on `location`.
     fn try_resolve_pending(&mut self, location: LocationId) {
@@ -3768,16 +3805,17 @@ impl Server {
                             unreachable!("Waiter::Reclaim only returns Replied or RetryLater")
                         }
                     }
-                    if self.reclaim.queue.pending_bytes(head_id) != Some(0)
-                        && !self.can_wait_for_active_transfer_context(location, head_id, overrun)
-                    {
-                        self.step_reclaim(ReclaimInput::Resolve {
-                            id: head_id,
-                            granted: false,
-                        });
-                        if !self.reclaim.pending.contains_key(&head_id) {
-                            continue;
+                    if self.reclaim.queue.pending_bytes(head_id) != Some(0) {
+                        if !self.can_wait_for_active_transfer_context(location, head_id, overrun) {
+                            self.step_reclaim(ReclaimInput::Resolve {
+                                id: head_id,
+                                granted: false,
+                            });
+                            if !self.reclaim.pending.contains_key(&head_id) {
+                                continue;
+                            }
                         }
+                        self.renotify_overrun_gap(location, head_id, overrun);
                     }
                     return;
                 }
@@ -3786,14 +3824,7 @@ impl Server {
                         continue;
                     }
                 } else {
-                    let needed = self
-                        .reclaim
-                        .pending
-                        .get(&head_id)
-                        .map_or(overrun, |p| {
-                            p.waiter.remaining_shortfall(self, p.client, location)
-                        })
-                        .max(overrun);
+                    let needed = self.overrun_gap(location, head_id, overrun);
                     if !self.can_wait_for_active_transfer_context(location, head_id, needed) {
                         self.step_reclaim(ReclaimInput::Resolve {
                             id: head_id,
@@ -3803,6 +3834,7 @@ impl Server {
                             continue;
                         }
                     }
+                    self.renotify_overrun_gap(location, head_id, overrun);
                 }
                 return;
             }
