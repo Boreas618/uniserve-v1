@@ -14,8 +14,8 @@ use crossbeam_channel::Receiver;
 use proto::config::{SchedulerConfig, Tuning};
 use proto::report::SchedulerStats;
 use proto::request::{Event, MigrationCause, RequestId};
-use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
+use storage::{Key, QueuePair};
 
 use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 
@@ -256,20 +256,33 @@ impl Clock {
 }
 
 /// The authority a scheduler has to make room for a bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundMode {
     /// Ordinary quota changes may wait for running requests to finish.
     Wait,
     /// A generation change saves and preempts the requests that block it.
     Yield,
     /// A borrower may need the answer before it can return the loan.
-    /// Only the second pass may save and preempt the remaining holders.
-    Reclaim { yields: bool },
+    /// Only the second pass may save and preempt the remaining holders: `yields` then states
+    /// the published blocks whose pages lie past the bound, as the pool resolved the region's
+    /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
+    /// know which page a mapped cached block occupies, so these keys alone tell which running
+    /// requests hold pages past the bound and which of their blocks the host must keep before
+    /// they give way; the blocks below the bound stay on the device.
+    Reclaim { yields: Option<Arc<[Key]>> },
 }
 
 impl BoundMode {
-    pub(super) fn yields(self) -> bool {
-        matches!(self, Self::Yield | Self::Reclaim { yields: true })
+    pub(super) fn yields(&self) -> bool {
+        matches!(self, Self::Yield | Self::Reclaim { yields: Some(_) })
+    }
+
+    /// The published blocks past the bound whose holders give way, when the mode states them.
+    pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
+        match self {
+            Self::Reclaim { yields: Some(tail) } => Some(tail),
+            Self::Wait | Self::Yield | Self::Reclaim { yields: None } => None,
+        }
     }
 }
 
@@ -306,9 +319,6 @@ pub struct TailState {
     pub past_unowned: usize,
     /// Number of running requests holding pages strictly past the proposed unit bound.
     pub past_running: usize,
-    /// Missing host copies of recoverable blocks held by requests that
-    /// would have to yield. The pool resolves unheld blocks separately.
-    pub tail_by_class: Vec<u32>,
     /// Exact count of blocks per context class currently stored in the host tier
     /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
     /// so incremental host growth reflects authoritative live host occupancy.
