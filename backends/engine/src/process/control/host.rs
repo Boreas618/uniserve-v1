@@ -9,9 +9,9 @@
 //! Invariants enforced here:
 //! - `HostHello` is delivered over `--host-control` immediately before CUDA runtime initialization
 //!   so the daemon knows the process is live without waiting on driver init.
-//! - Every epoch runs in an isolated [`EpochContext`] binding its own [`ops::SourceScope`],
-//!   [`CancelSignal`], and [`DeviceRuntime`] reference across its control thread, job pools, rank
-//!   startup threads, and schedulers.
+//! - Every epoch runs in an isolated [`EpochContext`] binding its own [`ops::SourceScope`], serving
+//!   [`platform::private::PrivateScope`], [`CancelSignal`], and [`DeviceRuntime`] reference across
+//!   its control thread, job pools, rank startup threads, and schedulers.
 //! - Active epochs and model signatures are keyed by `(deployment, epoch, engine_id)` so distinct
 //!   launches never overwrite or prematurely erase one another's metadata.
 //! - Non-last epoch exit drops only that epoch's state (returning its `SlabLease`s to `SlabPool`),
@@ -1825,6 +1825,9 @@ impl Process {
                 let mut ctx = EpochContext::current().with_checkpoint_scope();
                 ctx.source_scope = Some(source_scope);
                 ctx.stream_scope = Some(platform::StreamScope::new());
+                // The private storage the epoch's threads create is booked under the epoch itself,
+                // apart from any other epoch this process hosts (`storage::client::accounting`).
+                ctx.private_scope = Some(platform::private::PrivateScope::serving());
                 ctx.runtime = Some(runtime);
                 ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
