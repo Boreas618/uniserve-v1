@@ -1560,7 +1560,7 @@ fn load_rank(
         // largest requests, which states the kernels they launch and the media region one call's
         // activations take beside every slot's buffers.
         let (_, functions) = model_runner.media_functions()?;
-        let (processors, modules) = model_runner.processors();
+        let (processors, modules) = model_runner.processors()?;
         let records = model_runner
             .media_records(&processors, &modules)
             .context("lowering the deployment's largest requests for the rank's profile run")?;
@@ -2320,7 +2320,7 @@ fn load_rank(
         None
     } else {
         let (_, computes) = model_runner.media_functions()?;
-        let (processors, modules) = model_runner.processors();
+        let (processors, modules) = model_runner.processors()?;
         let records = model_runner
             .media_records(&processors, &modules)
             .context("lowering the deployment's largest requests for the rank's planning pass")?;

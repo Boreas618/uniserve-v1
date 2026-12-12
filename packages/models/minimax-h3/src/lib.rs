@@ -235,6 +235,7 @@ impl Model for MinimaxH3 {
         Some(AdapterFormat {
             format: "fastvideo-lora-v2".to_owned(),
             file: "adapter_model.safetensors".to_owned(),
+            contract: crate::config::CONTRACT.to_owned(),
             // `.diff_b` precedes `.diff` so bias deltas match before weight deltas.
             rules: vec![
                 rule(".lora_A.weight", "weight", AdapterRole::Down),
@@ -457,6 +458,7 @@ mod tests {
         let format = MinimaxH3::adapter_format().expect("MiniMax-H3 declares an adapter format");
         assert_eq!(format.format, "fastvideo-lora-v2");
         assert_eq!(format.file, "adapter_model.safetensors");
+        assert_eq!(format.contract, "fastvideo_inference.json");
         assert_eq!(format.low_rank_key, "low_rank_tensors");
         assert_eq!(format.diff_key, "diff_tensors");
         assert_eq!(format.assigned_key, "set_weight_tensors");

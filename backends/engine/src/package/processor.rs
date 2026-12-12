@@ -3,7 +3,7 @@
 //! generation.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hlse::interface::Interface;
@@ -188,10 +188,11 @@ impl PoolRegistry {
 
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
-    checkpoint: PathBuf,
-    /// The snapshot of the base release the checkpoint continues, whose components (its
-    /// tokenizer, its processor) it omits; `None` for a checkpoint that holds every component.
-    base: Option<PathBuf>,
+    /// The checkpoint's files as the deployment's model reads them ([`Files::of`]): its own
+    /// directory, each component's directory wherever its source put it (the base release's for
+    /// a component an export omits), and the directory of the adapter fused into it, whose
+    /// contract of the student it is reads before the checkpoint's own files.
+    files: Files,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
     /// The checkpoint's vocabulary lent to every instance, read once as the processors open:
@@ -209,14 +210,22 @@ pub(crate) struct Processors {
 }
 
 impl Processors {
-    /// The processors of the checkpoint at `checkpoint`, opened as their generations' requests
-    /// arrive. Each instance is lent the engine's media backend ([`HostMedia`]) as the base's
-    /// `Media` object, as a charged service, so the time its calls take counts against the
-    /// deadline of the call into the processor. A deployment that serves `video` also lends each
-    /// instance the checkpoint's vocabulary ([`Vocabulary`]), which is read here, once. Every
-    /// processor's checkpoint states the deployment's `chat` options.
+    /// The processors of `checkpoint`, opened as their generations' requests arrive.
+    /// `checkpoint` is the one the deployment's model reads (`ranks::read_checkpoint`: the
+    /// base release an export continues, the drafter and the fused weight adapter composed into
+    /// it), and every processor reads its files as the model reads them ([`Files::of`]), so a
+    /// processor reads the contract of the student an adapter is from the adapter's directory,
+    /// as the model on the ranks does. `base` is the snapshot of the base release the checkpoint
+    /// continues, whose tokenizer an export omits; `None` for a checkpoint that holds every
+    /// component.
+    ///
+    /// Each instance is lent the engine's media backend ([`HostMedia`]) as the base's `Media`
+    /// object, as a charged service, so the time its calls take counts against the deadline of
+    /// the call into the processor. A deployment that serves `video` also lends each instance
+    /// the checkpoint's vocabulary ([`Vocabulary`]), which is read here, once. Every processor's
+    /// checkpoint states the deployment's `chat` options.
     pub(crate) fn new(
-        checkpoint: &Path,
+        checkpoint: &weights::Checkpoint,
         base: Option<&Path>,
         video: bool,
         chat: &ChatOptions,
@@ -234,18 +243,18 @@ impl Processors {
     /// Like [`Self::new`], wiring each instantiated processor registry to the slot-owned `store`
     /// and `egress`.
     pub(crate) fn with_store(
-        checkpoint: &Path,
+        checkpoint: &weights::Checkpoint,
         base: Option<&Path>,
         video: bool,
         chat: &ChatOptions,
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
     ) -> Self {
+        let root = checkpoint.root();
         Self {
-            checkpoint: checkpoint.to_path_buf(),
-            base: base.map(Path::to_path_buf),
-            architecture: super::architecture(checkpoint).ok(),
-            vocabulary: video.then(|| Vocabulary::of(checkpoint, base)).flatten(),
+            files: Files::of(checkpoint),
+            architecture: super::architecture(root).ok(),
+            vocabulary: video.then(|| Vocabulary::of(root, base)).flatten(),
             chat: Arc::new(chat.clone()),
             store,
             egress,
@@ -485,8 +494,7 @@ impl Processors {
             builtins,
             package,
             architecture: self.architecture.clone()?,
-            checkpoint: self.checkpoint.clone(),
-            base: self.base.clone(),
+            files: self.files.clone(),
             vocabulary: self.vocabulary.clone(),
             chat: Arc::clone(&self.chat),
             store: Arc::clone(&self.store),
@@ -502,9 +510,8 @@ struct Pool {
     builtins: Module,
     package: Option<Module>,
     architecture: String,
-    checkpoint: PathBuf,
-    /// The base release the checkpoint continues ([`Processors::new`]).
-    base: Option<PathBuf>,
+    /// The checkpoint's files as the deployment's model reads them ([`Processors::new`]).
+    files: Files,
     /// The vocabulary each instance is lent, shared by all of them ([`Processors::new`]).
     vocabulary: Option<Vocabulary>,
     /// The deployment's chat options each instance's checkpoint states ([`Processors::new`]).
@@ -590,7 +597,7 @@ impl Pool {
         // checkpoint's tokenizer, or its base's, parsed once for every instance and exposed on
         // the `Checkpoint` startup service alongside the per-call lent handle.
         let files = FileBackend {
-            files: Files::over(self.checkpoint.clone(), self.base.clone()),
+            files: self.files.clone(),
             chat: Arc::clone(&self.chat),
             vocabulary: self.vocabulary.clone(),
         };
@@ -821,7 +828,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
         let builtins = registry::tree_builtins().expect("build builtins");
-        let processors = Processors::new(dir.path(), None, false, &ChatOptions::default());
+        let processors = Processors::new(
+            &weights::Checkpoint::config_only(dir.path()),
+            None,
+            false,
+            &ChatOptions::default(),
+        );
 
         let modules_for = |generation: usize| {
             Modules::of(
