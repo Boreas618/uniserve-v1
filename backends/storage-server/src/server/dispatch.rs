@@ -635,9 +635,13 @@ impl Server {
                     return Err(invalid("a session's host region is attached on its host"));
                 }
                 self.session_claim(deployment, epoch, claim)?;
-                let room = self.host_storage().map_err(resource)?.room();
-                self.sessions
-                    .attach_host(id, (deployment, epoch), attach, room)
+                // The growth of the region's active prefix is host memory the parts on this host
+                // promise: the host admits it before the pool grows the region.
+                let growth = self
+                    .sessions
+                    .attach_growth(id, (deployment, epoch), attach)?;
+                self.admit_host(growth)?;
+                self.sessions.attach_host(id, (deployment, epoch), attach)
             }
             Request::DetachHost { region } => {
                 if !local {

@@ -303,20 +303,32 @@ impl Server {
         }
     }
 
-    /// Refuse `bytes` of new host storage that the host cannot hold: its
-    /// available storage less the server's reserve and what retained storage
-    /// have yet to allocate.
-    pub(super) fn admit_host(&self, bytes: u64) -> Result<(), (ErrorKind, String)> {
+    /// Admits `bytes` of new host storage, or refuses what the host cannot hold: its available
+    /// storage less the server's reserve and what retained storage has yet to allocate. When
+    /// that room is short of `bytes`, host regions no session names retire, the oldest first,
+    /// until the bytes they return cover the shortfall
+    /// ([`super::sessions::Sessions::make_host_room`]), and their parts are released. When even
+    /// all of them would not cover it, none retires and the refusal states the bytes still
+    /// lacking.
+    pub(super) fn admit_host(&mut self, bytes: u64) -> Result<(), (ErrorKind, String)> {
         let host = self.host_storage().map_err(resource)?;
         let room = host.room();
-        if bytes > room {
+        if bytes <= room {
+            return Ok(());
+        }
+
+        let (released, returned) = self.sessions.make_host_room(bytes - room);
+        self.release_host_parts(released);
+        let admitted = room.saturating_add(returned);
+        if bytes > admitted {
             return Err((
                 ErrorKind::Resource,
                 format!(
-                    "{bytes} bytes of host storage exceed the {room} bytes the host can hold by \
-                     {} bytes: {} bytes available, less {} bytes retained storage has yet to \
-                     allocate and the server's reserve of {} bytes",
-                    bytes - room,
+                    "{bytes} bytes of host storage exceed the {admitted} bytes the host can hold, \
+                     {} bytes short: {} bytes available, less {} bytes retained storage has yet \
+                     to allocate and the server's reserve of {} bytes, with the {returned} bytes \
+                     the host regions no session names would return",
+                    bytes - admitted,
                     host.available,
                     host.unallocated,
                     host.reserve
