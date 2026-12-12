@@ -873,8 +873,9 @@ impl HandoverBook {
     /// it retires. The first plan of a book is taken when it covers no more than `held`, the bytes
     /// the leaving epoch holds alone on the GPU, which bounds every later plan. A later plan begins
     /// with the book's objects, each with the same name and bytes and no more holders no command
-    /// named, and may append objects that release after them, toward the regions' heads, as long
-    /// as every plan together covers no more than the first bound. Every object gives back some
+    /// named, less any leading ones released already, and may append objects that release after
+    /// them, toward the regions' heads, as long as every plan together covers no more than the
+    /// first bound. Every object gives back some
     /// bytes. A plan that is not taken (`false`) leaves the book as it was, and the Storage Server
     /// treats the leaving epoch's report as failed.
     pub fn declare(&mut self, steps: Vec<ReleaseStep>, complete: bool, held: u64) -> (taken: bool)
@@ -907,16 +908,33 @@ impl HandoverBook {
         }
         let ghost before = self.steps@;
         let ghost handing = self.handing@;
-        let n = self.steps.len();
-        if steps.len() < n {
+        // The book's leading objects the plan leaves out were released already, by a command on
+        // another GPU that releases the same region's segments on every rank.
+        let mut dropped: usize = 0;
+        if steps.len() == 0 {
+            dropped = self.steps.len();
+        } else {
+            while dropped < self.steps.len() && self.steps[dropped].object != steps[0].object
+                invariant
+                    0 <= dropped <= self.steps@.len(),
+                    steps@.len() > 0,
+                decreases self.steps@.len() - dropped,
+            {
+                dropped = dropped + 1;
+            }
+        }
+        let total = self.steps.len();
+        let kept = total - dropped;
+        if steps.len() < kept {
             return false;
         }
         let mut i: usize = 0;
-        while i < n
+        while i < kept
             invariant
-                0 <= i <= n,
-                n == self.steps@.len(),
-                n <= steps@.len(),
+                0 <= i <= kept,
+                dropped + kept == total,
+                total == self.steps@.len(),
+                kept <= steps@.len(),
                 self.steps@ == before,
                 self.handing@ == handing,
                 *self == *old(self),
@@ -925,35 +943,40 @@ impl HandoverBook {
                 well_formed(steps@),
                 forall|m: int|
                     0 <= m < i ==> unnamed(#[trigger] steps@[m].holders@, handing) <= unnamed(
-                        before[m].holders@,
+                        before[m + dropped].holders@,
                         handing,
                     ),
-            decreases n - i,
+            decreases kept - i,
         {
-            if steps[i].object != self.steps[i].object || steps[i].bytes != self.steps[i].bytes
+            let old_step = &self.steps[dropped + i];
+            if steps[i].object != old_step.object || steps[i].bytes != old_step.bytes
                 || Self::unnamed_count(&steps[i].holders, &self.handing) > Self::unnamed_count(
-                &self.steps[i].holders,
+                &old_step.holders,
                 &self.handing,
             ) {
                 return false;
             }
             i = i + 1;
         }
-        let added = Self::bytes_from(&steps, n);
+        let added = Self::bytes_from(&steps, kept);
         if added == u64::MAX || added > self.cap - self.covered {
             return false;
         }
         proof {
-            let fresh = steps@.skip(n as int);
-            assert(steps@ =~= steps@.take(n as int) + fresh);
-            lemma_bindings_concat(steps@.take(n as int), fresh, handing);
-            assert forall|m: int| 0 <= m < before.len() implies unnamed(
-                #[trigger] steps@.take(n as int)[m].holders@,
+            let rest = before.skip(dropped as int);
+            assert(before =~= before.take(dropped as int) + rest);
+            lemma_bindings_concat(before.take(dropped as int), rest, handing);
+            let fresh = steps@.skip(kept as int);
+            assert(steps@ =~= steps@.take(kept as int) + fresh);
+            lemma_bindings_concat(steps@.take(kept as int), fresh, handing);
+            assert forall|m: int| 0 <= m < rest.len() implies unnamed(
+                #[trigger] steps@.take(kept as int)[m].holders@,
                 handing,
-            ) <= unnamed(before[m].holders@, handing) by {
-                assert(steps@.take(n as int)[m] == steps@[m]);
+            ) <= unnamed(rest[m].holders@, handing) by {
+                assert(steps@.take(kept as int)[m] == steps@[m]);
+                assert(rest[m] == before[m + dropped]);
             };
-            lemma_bindings_pointwise(steps@.take(n as int), handing, before, handing, -1);
+            lemma_bindings_pointwise(steps@.take(kept as int), handing, rest, handing, -1);
             if added == 0 {
                 lemma_bytes_empty(fresh);
                 assert(fresh.len() == 0);
@@ -1065,6 +1088,21 @@ impl HandoverBook {
             },
         }
         decision
+    }
+
+    /// The bytes of the plan's objects no grant released yet, saturated at `u64::MAX`.
+    pub fn planned_bytes(&self) -> u64 {
+        let mut total: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.steps.len()
+            invariant
+                0 <= i <= self.steps@.len(),
+            decreases self.steps@.len() - i,
+        {
+            total = total.saturating_add(self.steps[i].bytes);
+            i = i + 1;
+        }
+        total
     }
 
     /// Records that a release command was done.
@@ -1351,5 +1389,19 @@ mod tests {
             true,
             16 * GIB,
         ));
+    }
+
+    #[test]
+    fn a_later_plan_leaves_out_the_leading_objects_another_gpus_release_freed() {
+        let mut book = book(vec![now(10, GIB), held(11, GIB, &[(1, false)])], false);
+
+        // A release on another GPU freed object 10 on every rank: the next plan starts at 11.
+        assert!(book.declare(
+            vec![held(11, GIB, &[(1, false)]), now(12, GIB)],
+            true,
+            16 * GIB
+        ));
+        book.demand();
+        assert_eq!(book.answer(0, GIB, false), hand(1, false));
     }
 }

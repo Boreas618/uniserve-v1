@@ -11,6 +11,13 @@ use crate::server::{
     reserved, scope, server_error, tensor, with_stand_in, worker,
 };
 
+/// Connects the head of an engine epoch that speaks version 59 as `role`: a demand on its epoch
+/// is asked of it with a reclaim pass (`Event::Reclaim`), as during the rolling update to builds
+/// of version 62, whose leaving epochs state release plans instead (`plans.rs`).
+fn pass_head(socket: &std::path::Path, role: Role) -> ::storage::Result<Client> {
+    Client::connect_speaking(socket, role, service::Versions::new(59, 59))
+}
+
 /// Segment `ordinal` of `epoch`.
 fn segment(epoch: u64, ordinal: u32) -> Option<::storage::Segment> {
     Some(::storage::Segment { epoch, ordinal })
@@ -650,7 +657,7 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
         group: "text".into(),
         rank: 0,
     };
-    let mut other_head = Client::connect(
+    let mut other_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "other".into(),
@@ -978,7 +985,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
         .unwrap();
 
     // Predecessor engine head connects (epoch 1) and worker fills 800 of 1000 limit.
-    let pred_head = Client::connect(
+    let pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1013,7 +1020,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
 
     // Predecessor head relaunches and connects: standing demand immediately delivers
     // `Event::Reclaim { gpu: GPU, bytes: 200 }` to it.
-    let mut relaunched_head = Client::connect(
+    let mut relaunched_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1333,7 +1340,7 @@ fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
 
     // A second deployment on the same GPU has no quota limit of its own, yet is bounded by the
     // remaining 20 bytes of the GPU's 200-byte room.
-    let mut other_head = Client::connect(
+    let mut other_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "other".to_owned(),
@@ -1529,7 +1536,7 @@ fn overrun_demand_survives_predecessor_disconnect_and_lifts_on_absorb() {
 
     // Epoch 1 engine head connects (marking epoch 1 reclaimable), its worker reserves 400 bytes,
     // and then the engine head disconnects (simulating predecessor restart).
-    let head_e1 = Client::connect(
+    let head_e1 = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1555,7 +1562,7 @@ fn overrun_demand_survives_predecessor_disconnect_and_lifts_on_absorb() {
 
     // A relaunched engine head for epoch 1 connects: ReclaimQueue must immediately re-deliver the
     // standing 150-byte overrun reclaim demand.
-    let mut relaunched_e1 = Client::connect(
+    let mut relaunched_e1 = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1711,7 +1718,7 @@ fn kv_segment_growth_during_active_reclaim_fails_immediately_without_deadlock() 
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1788,7 +1795,7 @@ fn partial_reclaim_renotifies_exact_remaining_shortfall() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1861,7 +1868,7 @@ fn failed_reclaim_pass_refuses_the_waiting_request_with_its_cause() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1962,7 +1969,7 @@ fn partial_free_flushes_renotified_reclaim_without_followup_rpc() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2056,7 +2063,7 @@ fn window_deferred_zero_shortfall_reservation_completes_without_invalid_reclaim(
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2118,7 +2125,7 @@ fn window_deferred_reservation_promotes_to_reclaim_when_window_consumes_headroom
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2189,7 +2196,7 @@ fn window_exit_wakes_already_pending_reclaim_entry() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2262,7 +2269,7 @@ fn successor_kv_segment_allocation_reclaims_from_predecessor() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2396,7 +2403,7 @@ fn derive_reclaims_predecessor_kv_cache_and_aligns_to_gpu_granularity() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2518,7 +2525,7 @@ fn allocate_batch_reclaims_predecessor_kv_cache_and_aligns_to_gpu_granularity() 
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2609,7 +2616,7 @@ fn allocate_batch_reclaims_on_settlement_quota_refusal() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2740,7 +2747,7 @@ fn allocate_single_reclaims_on_granularity_alignment() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2836,7 +2843,7 @@ fn restore_reclaims_active_epoch_before_restoring_offloaded_weights() {
         .unwrap();
     assert_eq!(daemon.offload(1).unwrap(), (1, WEIGHT_BYTES));
 
-    let mut ep2_head = Client::connect(
+    let mut ep2_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -2924,7 +2931,7 @@ fn transfer_server_held_staging_quota_does_not_block_subsequent_reports() {
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
     daemon.publish(vec![1]).unwrap();
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -3050,7 +3057,7 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -3503,7 +3510,7 @@ fn reclaim_queue_derive_wakes_on_transfer_measured() {
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -3780,7 +3787,7 @@ fn restore_guards_disconnected_transfer_and_startup_measurement() {
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut epoch2_head = Client::connect(
+    let mut epoch2_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4077,7 +4084,7 @@ fn transfer_server_overrun_does_not_poison_starting_successor_private_reserve() 
         .unwrap();
 
     // Predecessor epoch 1 head + worker holding a 900-byte CacheSegment (filling 950 / 1000 quota).
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4143,7 +4150,7 @@ fn transfer_server_overrun_does_not_poison_starting_successor_private_reserve() 
 
     // Starting successor epoch 2 head + worker holding only 50 B of process storage (0 CacheSegments,
     // bringing GPU usage to 1000 / 1000).
-    let mut succ_head = Client::connect(
+    let mut succ_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4270,7 +4277,7 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
         .unwrap();
 
     // Epoch 1 head + worker: 50 B process + 700 B CacheSegment = 750 B.
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4333,7 +4340,7 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
         .unwrap();
 
     // Epoch 2 head + worker: 50 B process + 200 B CacheSegment = 250 B (total 1000 / 1000).
-    let mut succ_head = Client::connect(
+    let mut succ_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4511,7 +4518,7 @@ fn same_epoch_multi_replica_reclaim_targets_only_resident_gpu_head_and_ignores_f
         .unwrap();
 
     // Prefill replica (epoch 1, generation 1) lives exclusively on GPU 0.
-    let mut prefill_head = Client::connect(
+    let mut prefill_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4537,7 +4544,7 @@ fn same_epoch_multi_replica_reclaim_targets_only_resident_gpu_head_and_ignores_f
 
     // Decode replica (epoch 1, generation 2) lives exclusively on GPU 1 and holds a retained KV
     // cache segment (verifying storage-only + reservation residency via `Tally::scope_locations`).
-    let mut decode_head = Client::connect(
+    let mut decode_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -4916,7 +4923,7 @@ fn multi_gpu_derive_reclaims_all_gpus_in_parallel_and_holds_cleared_gpu_until_si
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -5087,7 +5094,7 @@ fn multi_gpu_derive_exhaustion_on_one_gpu_cancels_siblings_and_replies_once() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -5627,7 +5634,7 @@ fn physical_release_barrier_holds_allocate_batch_until_transfer_reports_released
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -5868,7 +5875,7 @@ fn request_reclaim_partial_progress_immediately_renotifies_remaining_shortfall()
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -5963,7 +5970,7 @@ fn allocate_batch_segments_tags_cache_segments_and_enforces_anti_deadlock_guard(
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -6100,7 +6107,7 @@ fn control_plane_reclaim_targets_oldest_epoch_before_cache_segment_preference() 
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -6110,7 +6117,7 @@ fn control_plane_reclaim_targets_oldest_epoch_before_cache_segment_preference() 
         },
     )
     .unwrap();
-    let mut succ_head = Client::connect(
+    let mut succ_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -6299,7 +6306,7 @@ fn physical_release_barrier_bounds_only_device_room_not_deployment_quota_limit()
         group: "text".into(),
         rank: 0,
     };
-    let mut head_b = Client::connect(
+    let mut head_b = pass_head(
         &server.socket,
         Role::Head {
             deployment: "other".into(),
@@ -6642,7 +6649,7 @@ fn exhausted_reclaim_report_during_in_flight_physical_release_waits_for_released
         )
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -6935,7 +6942,7 @@ fn mid_pass_partial_free_suppresses_storm_and_overrun_reclaimed_emits_single_eve
         )
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -7083,7 +7090,7 @@ fn reclaim_refusal_reports_breached_deployment_quota_limit_not_device_room() {
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -7203,7 +7210,7 @@ fn reclaim_refusal_reports_breached_deployment_quota_limit_not_device_room() {
     room_daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut room_pred_head = Client::connect(
+    let mut room_pred_head = pass_head(
         &room_server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -7323,7 +7330,7 @@ fn pending_reclaim_converges_immediately_without_deadline_on_target_release_and_
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -7461,7 +7468,7 @@ fn pending_reclaim_converges_immediately_without_deadline_on_target_release_and_
     retire_daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut retire_pred_head = Client::connect(
+    let mut retire_pred_head = pass_head(
         &retire_server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -8100,7 +8107,7 @@ fn a_workers_lowering_admits_its_own_waiting_raise() {
         .unwrap();
 
     // The predecessor holds 100 bytes and the successor's worker 800 of the quota of 1000.
-    let mut predecessor_head = Client::connect(
+    let mut predecessor_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -8190,7 +8197,7 @@ fn serving_epoch_beside_a_prepared_one(
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let predecessor_head = Client::connect(
+    let predecessor_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),

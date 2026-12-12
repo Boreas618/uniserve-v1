@@ -22,6 +22,7 @@ use hlse_core::device_storage::{
 use hlse_core::machine::Machine as _;
 
 use super::ledger::{Answer, GPUS, Input, refused};
+use super::plans::Plans;
 use super::succession::{EmptyWitness, MustBeEmpty};
 use super::tensors::ReserveError;
 use super::{ClientId, Handling, Server};
@@ -634,6 +635,8 @@ pub(super) struct Coordinator {
     /// The epochs the deployments' heads gave up and that the ledger still holds ([`GivenUp`]).
     given_up: BTreeSet<GivenUp>,
     queue: ReclaimQueue,
+    /// The release plans of the leaving epochs whose heads speak version 62 ([`Plans`]).
+    pub(super) plans: Plans,
     next_req: u64,
     pending: BTreeMap<u64, PendingPayload>,
     /// GPUs where device storage or reservations were freed since the last drain.
@@ -691,6 +694,7 @@ impl MustBeEmpty for Coordinator {
             credits: _,
             given_up: _,
             queue,
+            plans,
             next_req: _,
             pending,
             freed_gpus,
@@ -701,6 +705,7 @@ impl MustBeEmpty for Coordinator {
             reclaim_failures: _,
         } = self;
         pending.is_empty()
+            && plans.is_quiet()
             && freed_gpus.is_empty()
             && transfer_pinned_transient.is_none()
             && deferred_exhausted.is_empty()
@@ -710,6 +715,11 @@ impl MustBeEmpty for Coordinator {
 }
 
 impl Coordinator {
+    /// The epochs the deployments' heads gave up and that the ledger still holds.
+    pub(super) fn given_up(&self) -> &BTreeSet<GivenUp> {
+        &self.given_up
+    }
+
     /// Reads what `input` may move on the quotas the handovers book on, before the ledger takes
     /// it. Without a handover nothing is read.
     pub(super) fn read(
@@ -885,6 +895,7 @@ impl Coordinator {
             credits: BTreeMap::new(),
             given_up: BTreeSet::new(),
             queue: ReclaimQueue::new(),
+            plans: Plans::default(),
             next_req: 1,
             pending: BTreeMap::new(),
             freed_gpus: BTreeSet::new(),
@@ -903,6 +914,7 @@ impl Coordinator {
             credits,
             given_up,
             queue,
+            plans: _,
             next_req,
             pending: _,
             freed_gpus: _,
@@ -958,6 +970,7 @@ impl Coordinator {
             credits: credits.into_iter().collect(),
             given_up: given_up.into_iter().collect(),
             queue,
+            plans: Plans::default(),
             next_req: next_req.max(1),
             pending: BTreeMap::new(),
             freed_gpus: BTreeSet::new(),
@@ -1828,6 +1841,36 @@ impl Server {
                 .insert((location, proc_id), reason.to_owned());
         }
         self.note_reclaim_pass(proc_id, location, true)
+    }
+
+    /// Asks the head `head` of `(deployment, epoch)` for `bytes` on `gpu`: through the epoch's
+    /// release plan when the epoch leaves and the head speaks version 62, and with
+    /// [`Event::Reclaim`] otherwise.
+    fn notify_reclaim(
+        &mut self,
+        head: ClientId,
+        (gpu, gpu_uuid): (LocationId, [u8; 16]),
+        deployment: DeploymentId,
+        epoch: u64,
+        bytes: u64,
+    ) {
+        if self.answers_by_plan(head, deployment, epoch) {
+            self.ask_plan(head, (gpu, gpu_uuid), deployment, epoch, bytes);
+        } else {
+            self.connections.push_reclaim_event(head, gpu_uuid, bytes);
+        }
+    }
+
+    /// Records progress of a leaving epoch's plan on `location` as the end of a pass of its head:
+    /// a command done, or `exhausted` when the plan gives no more bytes for the demand.
+    pub(super) fn note_plan_progress(
+        &mut self,
+        head: ClientId,
+        location: LocationId,
+        exhausted: bool,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        self.reclaim.reclaim_failures.remove(&(location, head));
+        self.note_reclaim_pass(head, location, exhausted)
     }
 
     /// Records the end of an engine head's reclaim pass on `location` in [`ReclaimQueue`]:
@@ -3426,8 +3469,7 @@ impl Server {
                         self.reclaim.clear_deferred_exhausted_head(gpu, proc_id);
                         self.reclaim
                             .note_reclaim_notified(gpu, deployment, epoch, bytes);
-                        self.connections
-                            .push_reclaim_event(proc_id, gpu_uuid, bytes);
+                        self.notify_reclaim(proc_id, (gpu, gpu_uuid), deployment, epoch, bytes);
                     }
                 }
                 ReclaimOutput::LiftReclaim {
@@ -3436,6 +3478,7 @@ impl Server {
                     epoch,
                 } => {
                     self.reclaim.clear_reclaim_notified(gpu, deployment, epoch);
+                    self.end_plan(gpu, deployment, epoch);
                     if let Some(gpu_uuid) = self.store.names.gpu(gpu) {
                         for cid in self.reclaim_heads_for_gpu(deployment, epoch, gpu) {
                             self.connections.push_event(
@@ -3479,6 +3522,57 @@ impl Server {
 
     /// Sends the refusal (or partial reclaim result) for a pending entry removed by
     /// [`ReclaimQueue`] (`Exhausted`, `Deadline`, `NothingToReclaim`, `RequesterGone`, `Invalid`).
+    /// The refusal of a version 62 requester whose demand the release plans of the leaving epochs
+    /// it waited on can no longer serve ([`Response::Refused`]): the exact bytes still missing, and
+    /// whether a leaving epoch's retirement gives more. `None` for other requesters and for
+    /// refusals no plan decided.
+    fn plan_refusal(
+        &self,
+        entry: &PendingPayload,
+        location: LocationId,
+        reason: ReclaimRefusal,
+    ) -> Option<Response> {
+        if !matches!(reason, ReclaimRefusal::Exhausted)
+            || !matches!(
+                entry.waiter,
+                Waiter::Allocate { .. } | Waiter::AllocateBatch { .. } | Waiter::Quota { .. }
+            )
+            || self
+                .connections
+                .clients
+                .get(&entry.client)
+                .is_none_or(|client| client.version < ::storage::protocol::RELEASE_PLANS)
+        {
+            return None;
+        }
+        let caller = entry.waiter.caller(self, entry.client);
+        // Only a plan's decision refuses with its shortfall; a version 59 head's pass that ended
+        // exhausted or failed is stated as a quota refusal with its cause.
+        if !caller
+            .deployment()
+            .is_some_and(|deployment| self.reclaim.plans.answers_on(location, deployment))
+            || self.reclaim.failures_on(location).is_some()
+        {
+            return None;
+        }
+        let shortfall = entry
+            .waiter
+            .remaining_shortfall(self, entry.client, location);
+        let retirement = caller.deployment().is_some_and(|deployment| {
+            self.gpu_epoch_holders(location)
+                .iter()
+                .any(|&(dep, epoch)| {
+                    dep == deployment
+                        && Some(epoch) != caller.epoch()
+                        && super::reclaim::leaving(&self.store, &self.reclaim.given_up, dep, epoch)
+                })
+        });
+        Some(Response::Refused {
+            shortfall,
+            retirement,
+        })
+    }
+
     fn complete_refused_pending(&mut self, req_id: u64, reason: ReclaimRefusal) {
         let Some(entry) = self.reclaim.pending.remove(&req_id) else {
             return;
@@ -3531,12 +3625,15 @@ impl Server {
         if matches!(reason, ReclaimRefusal::RequesterGone) {
             return;
         }
-        let reply = owner_entry.waiter.refuse_response(
-            self,
-            owner_entry.client,
-            failed_location,
-            reason_str,
-        );
+        let reply = match self.plan_refusal(&owner_entry, failed_location, reason) {
+            Some(refused) => refused,
+            None => owner_entry.waiter.refuse_response(
+                self,
+                owner_entry.client,
+                failed_location,
+                reason_str,
+            ),
+        };
         self.clear_client_held(owner_entry.client);
         self.respond(owner_entry.client, owner_entry.request_id, reply, &[]);
         self.serve_queue(owner_entry.client);
@@ -3660,7 +3757,7 @@ impl Server {
                 .note_reclaim_notified(location, dep, epoch, shortfall);
             for cid in heads {
                 self.reclaim.clear_deferred_exhausted_head(location, cid);
-                self.connections.push_reclaim_event(cid, gpu, shortfall);
+                self.notify_reclaim(cid, (location, gpu), dep, epoch, shortfall);
             }
         }
     }

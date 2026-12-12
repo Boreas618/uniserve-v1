@@ -1,0 +1,224 @@
+//! A successor's demand for device memory answered by its leaving predecessor's release plan
+//! (Storage Protocol version 62), and the reclaim coordination a predecessor whose head speaks
+//! version 59 keeps while resident services roll over.
+
+use std::time::{Duration, Instant};
+
+use ::storage::client::Wait;
+use ::storage::protocol::{Event, Holder, Location, ReleaseStep, RequestKey, Segment, StorageTag};
+use ::storage::{Claim, Claimant, Client, Error, Role};
+use service::Versions;
+
+use crate::server::{GPU, epoch_worker, head, scope, with_stand_in};
+
+/// A deployment whose published epoch 1 leaves for epoch 2: epoch 1's worker reserves 900 bytes
+/// of private storage under a limit of 1000, so a segment of 300 bytes for epoch 2 is 200 bytes
+/// short. Returns the claim, the daemon's head that holds it, and epoch 1's head (speaking
+/// `versions`) and worker.
+fn leaving_predecessor(
+    server: &crate::server::Running,
+    versions: Versions,
+) -> (Claim, Client, Client, Client) {
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let pred_head = Client::connect_speaking(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+        versions,
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+    (claim, daemon, pred_head, pred_worker)
+}
+
+/// Epoch 2 allocates a segment of 300 bytes on a thread of its own, which waits for the answer.
+fn successor_allocates(
+    server: &crate::server::Running,
+    claim: Claim,
+) -> std::thread::JoinHandle<Result<u64, Error>> {
+    let socket = server.socket.clone();
+    std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        let answer = worker.allocate(
+            Location::Device { gpu: GPU },
+            300,
+            Some(Segment {
+                epoch: 2,
+                ordinal: 0,
+            }),
+        );
+        answer.map(|(_, record, _)| record.bytes)
+    })
+}
+
+fn next_event(head: &mut Client) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match head.wait_next_event(None, Some(deadline)).unwrap() {
+        Wait::Done((event, _)) => event,
+        other => panic!("expected an event, got {other:?}"),
+    }
+}
+
+fn object(object: u64, bytes: u64, holders: &[u64]) -> ReleaseStep {
+    ReleaseStep {
+        object,
+        bytes,
+        holders: holders
+            .iter()
+            .map(|&request| Holder {
+                request: RequestKey { origin: 1, request },
+                import: false,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) =
+        leaving_predecessor(&server, VERSIONS_62);
+    let successor = successor_allocates(&server, claim);
+
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected a question for the release plan, got {other:?}"),
+    }
+    pred_head
+        .release_plan(GPU, vec![object(7, 200, &[]), object(8, 300, &[])], true)
+        .unwrap();
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            gpu,
+            command,
+            objects,
+        } => {
+            assert_eq!((gpu, objects), (GPU, vec![7]));
+            command
+        }
+        other => panic!("expected the release of the leading object, got {other:?}"),
+    };
+
+    // The predecessor releases the object's 200 bytes and reports the command done.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(successor.join().unwrap().unwrap(), 300);
+}
+
+#[test]
+fn every_holder_of_the_next_object_is_handed_over_before_it_is_released() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) =
+        leaving_predecessor(&server, VERSIONS_62);
+    let successor = successor_allocates(&server, claim);
+
+    assert!(matches!(
+        next_event(&mut pred_head),
+        Event::DescribeRelease { .. }
+    ));
+    pred_head
+        .release_plan(GPU, vec![object(7, 200, &[41, 42])], true)
+        .unwrap();
+    for expected in [41, 42] {
+        let command = match next_event(&mut pred_head) {
+            Event::Hand {
+                command,
+                request,
+                host_stage,
+                ..
+            } => {
+                assert_eq!(
+                    request,
+                    RequestKey {
+                        origin: 1,
+                        request: expected
+                    }
+                );
+                assert!(!host_stage);
+                command
+            }
+            other => panic!("expected the hand over of request {expected}, got {other:?}"),
+        };
+        pred_head.command_done(GPU, command).unwrap();
+    }
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            command, objects, ..
+        } => {
+            assert_eq!(objects, vec![7]);
+            command
+        }
+        other => panic!("expected the release of the handed-over object, got {other:?}"),
+    };
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(successor.join().unwrap().unwrap(), 300);
+}
+
+#[test]
+fn a_demand_a_complete_plan_cannot_serve_is_refused_with_its_exact_shortfall() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, _pred_worker) = leaving_predecessor(&server, VERSIONS_62);
+    let successor = successor_allocates(&server, claim);
+
+    assert!(matches!(
+        next_event(&mut pred_head),
+        Event::DescribeRelease { .. }
+    ));
+    pred_head
+        .release_plan(GPU, vec![object(7, 50, &[])], true)
+        .unwrap();
+    match successor.join().unwrap() {
+        Err(Error::Server { kind, message }) => {
+            assert_eq!(kind, ::storage::protocol::ErrorKind::Quota);
+            assert!(
+                message.contains("200 bytes short") && message.contains("retirement"),
+                "the refusal states the exact shortfall and that the leaving epoch's \
+                 retirement gives it: {message}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_predecessor_whose_head_speaks_version_59_is_asked_to_reclaim() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) =
+        leaving_predecessor(&server, Versions::new(59, 59));
+    assert_eq!(pred_head.version(), 59);
+    let successor = successor_allocates(&server, claim);
+
+    match next_event(&mut pred_head) {
+        Event::Reclaim { gpu, bytes } => assert_eq!((gpu, bytes), (GPU, 200)),
+        other => panic!("expected the reclaim event of version 51, got {other:?}"),
+    }
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.reclaimed(GPU, false).unwrap();
+    assert_eq!(successor.join().unwrap().unwrap(), 300);
+}
+
+/// This build's window, which agrees on version 62.
+const VERSIONS_62: Versions = ::storage::protocol::VERSIONS;

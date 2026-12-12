@@ -280,6 +280,13 @@ impl FullDuplex {
         };
         match response {
             (Response::Error { kind, message }, _) => Err(storage::Error::Server { kind, message }),
+            (
+                Response::Refused {
+                    shortfall,
+                    retirement,
+                },
+                _,
+            ) => Err(storage::Error::refused(shortfall, retirement)),
             other => Ok(other),
         }
     }

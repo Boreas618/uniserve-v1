@@ -6,6 +6,7 @@ mod claim;
 mod handoff;
 mod hosts;
 mod peers;
+mod plans;
 mod quotas;
 mod remote;
 mod server;

@@ -28,3 +28,22 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// The quota refusal a demand answered with [`crate::protocol::Response::Refused`] reads as:
+    /// `shortfall` bytes are missing after everything the deployment's leaving epoch can give,
+    /// and with `retirement` that epoch's retirement gives them.
+    pub fn refused(shortfall: u64, retirement: bool) -> Self {
+        let until = if retirement {
+            ", which the leaving epoch's retirement gives"
+        } else {
+            ""
+        };
+        Self::Server {
+            kind: ErrorKind::Quota,
+            message: format!(
+                "the leaving epoch's release plan leaves the demand {shortfall} bytes short{until}"
+            ),
+        }
+    }
+}

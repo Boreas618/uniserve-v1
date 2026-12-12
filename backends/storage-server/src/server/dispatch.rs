@@ -662,6 +662,26 @@ impl Server {
                 }
                 self.reclaim_failed(id, *gpu, reason)
             }
+            Request::ReleasePlan {
+                gpu,
+                steps,
+                complete,
+            } => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "a release plan must be stated by a local engine head (epoch > 0)",
+                    ));
+                }
+                self.release_plan(id, (deployment, epoch), *gpu, steps.clone(), *complete)
+            }
+            Request::CommandDone { gpu, command } => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "a command must be reported done by a local engine head (epoch > 0)",
+                    ));
+                }
+                self.command_done(id, *gpu, *command)
+            }
             Request::LocalCopyDone {
                 number,
                 ok,
