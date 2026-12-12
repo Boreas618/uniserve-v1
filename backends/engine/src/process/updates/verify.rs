@@ -47,20 +47,18 @@ pub(super) fn verify(
     };
     let Some(sanitizer) = sandbox else {
         return Ok(Verification {
-            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: the engine runs no sanitizer to verify it in"
             )],
-            opens: 0,
+            ..Verification::default()
         });
     };
     if !config.sanitizer.enabled {
         return Ok(Verification {
-            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: sanitizer disabled (`sanitizer_config.enabled = false`)"
             )],
-            opens: 0,
+            ..Verification::default()
         });
     }
     let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches)?;
@@ -81,6 +79,7 @@ pub(super) fn verify(
         eps_nat_mean = metrics.eps_nat_mean,
         max_bound = metrics.max_bound,
         mean_bound = metrics.mean_bound,
+        calibration = metrics.calibration().as_deref().unwrap_or("no bound calibrated"),
         poison_tampered_bytes = metrics.poison_tampered_bytes,
         non_finite_rows = metrics.non_finite_rows,
         l_inf = metrics.l_inf,
@@ -120,7 +119,7 @@ pub(super) fn verify(
             "the sanitizer refused generation {generation}: {reason}; replay step {worst_step} \
              differed most, by {step_difference} (d_max={}, max_bound={}, d_mean={}, \
              mean_bound={}, eps_nat_max={}, eps_nat_mean={}, poison_tampered_bytes={}, \
-             non_finite_rows={}){operator}",
+             non_finite_rows={}){}{operator}",
             metrics.d_max,
             metrics.max_bound,
             metrics.d_mean,
@@ -128,7 +127,8 @@ pub(super) fn verify(
             metrics.eps_nat_max,
             metrics.eps_nat_mean,
             metrics.poison_tampered_bytes,
-            metrics.non_finite_rows
+            metrics.non_finite_rows,
+            calibration_clause(metrics)
         );
     }
     if let Err(error) = judge(serving, config, &outcome, store, egress) {
@@ -139,7 +139,22 @@ pub(super) fn verify(
         admitted: matches!(outcome.verdict, sanitizer::Verdict::Admitted),
         uncompared: Vec::new(),
         opens: outcome.opens,
+        calibration_rows: calibration_rows(metrics),
     })
+}
+
+/// The rows (real requests) the bounds of a verdict with `metrics` were calibrated on,
+/// as a `Prepared` or `Parked` report states them; `None` when no calibration ran.
+pub(crate) fn calibration_rows(metrics: &sanitizer::GateMetrics) -> Option<u64> {
+    (metrics.calibration_requests > 0).then_some(metrics.calibration_requests as u64)
+}
+
+/// The clause a refusal appends to state the rows its bounds were calibrated on
+/// ([`sanitizer::GateMetrics::calibration`]); empty when no calibration ran.
+fn calibration_clause(metrics: &sanitizer::GateMetrics) -> String {
+    metrics
+        .calibration()
+        .map_or_else(String::new, |calibration| format!("; {calibration}"))
 }
 
 /// Resolves the effective [`Numerics`] of a prepared generation.
@@ -187,6 +202,9 @@ pub(super) struct Verification {
     /// How many times the sanitizer opened a model to verify the generation
     /// ([`sanitizer::VerifyOutcome::opens`]).
     pub(super) opens: u64,
+    /// The rows (real requests) the sanitizer calibrated the bounds it admitted the
+    /// generation under on ([`calibration_rows`]); `None` when it calibrated none.
+    pub(super) calibration_rows: Option<u64>,
 }
 
 /// Formats a cross-epoch sanitizer refusal identically for both overlapped (`start::start`) and
@@ -208,7 +226,7 @@ pub(crate) fn format_succession_refusal(
         "the sanitizer refused the epoch update's target against epoch {predecessor}: \
          {reason}; replay step {worst_step} differed most, by {step_difference} \
          (d_max={}, max_bound={}, d_mean={}, mean_bound={}, eps_nat_max={}, \
-         eps_nat_mean={}, poison_tampered_bytes={}, non_finite_rows={}){layouts}",
+         eps_nat_mean={}, poison_tampered_bytes={}, non_finite_rows={}){}{layouts}",
         metrics.d_max,
         metrics.max_bound,
         metrics.d_mean,
@@ -216,7 +234,8 @@ pub(crate) fn format_succession_refusal(
         metrics.eps_nat_max,
         metrics.eps_nat_mean,
         metrics.poison_tampered_bytes,
-        metrics.non_finite_rows
+        metrics.non_finite_rows,
+        calibration_clause(metrics)
     )
 }
 

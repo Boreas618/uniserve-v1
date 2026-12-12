@@ -2118,6 +2118,7 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             d_mean,
             eps_nat_max: cal.eps_nat_max,
             eps_nat_mean: cal.eps_nat_mean,
+            calibration_requests: cal.requests,
             max_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
                 .min(CATASTROPHIC_JS_CAP),
             mean_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
@@ -3087,7 +3088,7 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
             FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
             "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
         );
-        let cal = tally.into_calibration(1, 1);
+        let cal = tally.into_calibration(1, 1, 1);
         assert!(
             cal.eps_nat_max < 1e-3,
             "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
@@ -3920,7 +3921,7 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
 
     // 4. Zero-row and incomplete calibrations MUST produce `NaN` (never `0.0` noise), survive
     //    `merge_calibration_baselines`, and be refused by `evaluate_gate`.
-    let zero_cal = GateTally::default().into_calibration(1, 1);
+    let zero_cal = GateTally::default().into_calibration(1, 1, 1);
     assert_eq!(zero_cal.rows, 0);
     assert!(zero_cal.eps_nat_max.is_nan());
     assert!(zero_cal.eps_nat_mean.is_nan());
@@ -4748,6 +4749,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         rows: 320,
         batches: 2,
         bisections: 4,
+        requests: 4,
         non_finite_rows: 0,
     };
 
@@ -4773,6 +4775,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         rows: 160,
         batches: 1,
         bisections: 2,
+        requests: 2,
         non_finite_rows: 0,
     };
     let merged = merge_calibration_baselines([published, successor]);
@@ -4802,6 +4805,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             rows: 80,
             batches: 0,
             bisections: 0,
+            requests: 0,
             non_finite_rows: 0,
         }
     );

@@ -44,6 +44,9 @@ pub struct Engine {
     update: u64,
     /// How many times its preparations state they opened a model (`Prepared.opens`).
     opens: u64,
+    /// The rows its shadow sandbox's verdicts state they calibrated their bounds on
+    /// (`Prepared.calibration_rows`, `Parked.calibration_rows`).
+    calibration_rows: Option<u64>,
 }
 
 impl Engine {
@@ -63,6 +66,7 @@ impl Engine {
         Self {
             update: 0,
             opens: 0,
+            calibration_rows: None,
             launch_generation,
             lifecycle,
             generation: 1,
@@ -109,6 +113,13 @@ impl Engine {
     /// The engine's preparations state they opened a model `opens` times.
     pub fn open_models(&mut self, opens: u64) {
         self.opens = opens;
+    }
+
+    /// The engine's `Prepared` and `Parked` reports state its shadow sandbox calibrated the
+    /// bounds it admitted the generation or the epoch update's target under on `rows`
+    /// real requests (`None`: it calibrated none).
+    pub fn state_calibration_rows(&mut self, rows: Option<u64>) {
+        self.calibration_rows = rows;
     }
 
     /// The engine's acknowledgements of `Promote`, `Drain` and `Commit` wait
@@ -185,6 +196,7 @@ impl Engine {
                             module_keys: Vec::new(),
                             update: prepare.update,
                             opens: self.opens,
+                            calibration_rows: self.calibration_rows,
                         }))]
                     }
                 }
@@ -256,6 +268,7 @@ impl Engine {
             shares_regions: self.shares_regions,
             module_keys: Vec::new(),
             uncompared: Vec::new(),
+            calibration_rows: self.calibration_rows,
         }))
     }
 
@@ -390,6 +403,7 @@ mod tests {
                 module_keys: Vec::new(),
                 update: 0,
                 opens: 0,
+                calibration_rows: None,
             }))
         );
         assert_eq!(engine.generation(), 1, "serving is untouched");

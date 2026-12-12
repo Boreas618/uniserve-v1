@@ -86,6 +86,12 @@ pub struct UpdateReport {
     /// generation of the serving modules with other kernel sources.
     #[serde(default)]
     pub opens: u64,
+    /// The rows (real requests of the widest real batch) the engines' shadow
+    /// sandboxes calibrated the bounds they admitted the update's generation or epoch target
+    /// under on, the fewest any engine states (`crate::replay::calibration_statement`); absent
+    /// when no engine calibrated a bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_rows: Option<u64>,
 }
 
 /// Average step time and throughput of one epoch over a span.

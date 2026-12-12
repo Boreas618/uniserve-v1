@@ -52,6 +52,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use hlse_core::Machine as _;
 use hlse_core::sanitizer::{RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind};
 use proto::config::{EngineArgs, GraphOptions, SanitizerConfig};
+use proto::replay::TARGET_CALIBRATION_ROWS;
 use serde::{Deserialize, Serialize};
 
 use crate::process::control::host::{CancelSignal, EpochContext};
@@ -1307,16 +1308,12 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -
     service::msgpack::decode(&payload).context("decoding a sanitizer frame")
 }
 
-/// Minimum row count (`B/2 + B/2` with at least 2 rows per half) at which a pinned same-epoch
-/// Gen 0 `GoldenRef` batch is retained verbatim without upgrading when wider multi-row traffic
-/// arrives.
-const TARGET_CALIBRATION_ROWS: usize = 4;
-
 /// Chooses the real `ReplayBatch` list for [`Sanitizer::verify`].
 ///
 /// Reuses an already-published same-epoch Gen 0 batch verbatim once it already reaches
-/// [`TARGET_CALIBRATION_ROWS`] (avoiding batch drift and redundant `B/2` calibration across
-/// multi-generation updates) or when `fresh` offers no wider multi-row batch. If an earlier
+/// [`TARGET_CALIBRATION_ROWS`] rows, the rows the natural-noise bound is designed for (avoiding
+/// batch drift and redundant `B/2` calibration across multi-generation updates), or when `fresh`
+/// offers no wider multi-row batch. If an earlier
 /// single-row or undersized warmup published a `< TARGET_CALIBRATION_ROWS` baseline and live
 /// traffic now provides a strictly wider multi-row batch (`rows >= 2`), upgrades to `fresh` so
 /// self-calibration reflects real multi-row `B/2 + B/2` variance rather than staying trapped at

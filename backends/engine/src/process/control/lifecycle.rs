@@ -525,13 +525,15 @@ pub(crate) fn serving(launch_generation: u64, generation: u64) -> Report {
 /// `Parked` at `generation`, for an engine launched at `launch_generation` whose start opened
 /// regions another epoch created segments of (`shares_regions`; `None` for a peer, which opens
 /// none), with the key of every module the process loaded, which the daemon adds to the
-/// revision's record, and what of an epoch update's target its shadow sandbox could not compare
-/// with its predecessor (`uncompared`, each with the reason).
+/// revision's record, and how its shadow sandbox compared an epoch update's target with its
+/// predecessor: what it could not compare (`uncompared`, each with the reason) and the rows
+/// (real requests) it calibrated the bounds it admitted the target under on
+/// (`calibration_rows`, `None` when it calibrated none).
 pub(crate) fn parked(
     launch_generation: u64,
     generation: u64,
     shares_regions: Option<bool>,
-    uncompared: Vec<String>,
+    (uncompared, calibration_rows): (Vec<String>, Option<u64>),
 ) -> Report {
     report(report::Kind::Parked(proto::process::Parked {
         launch_generation,
@@ -539,6 +541,7 @@ pub(crate) fn parked(
         shares_regions,
         module_keys: crate::modules::kernels::loaded_keys(),
         uncompared,
+        calibration_rows,
     }))
 }
 

@@ -200,6 +200,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         admitted,
         uncompared,
         opens: verified_opens,
+        calibration_rows,
     } = match resolve() {
         Ok(verification) => verification,
         Err(error) => {
@@ -294,6 +295,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
             sources,
             numerics,
             opens,
+            calibration_rows,
         };
         Ok((prepared, uncompared))
     })
