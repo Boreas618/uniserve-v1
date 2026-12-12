@@ -53,7 +53,7 @@ use self::peer_return::{
 use self::state::{GroupClaim, wait_workers_idle};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
-use crate::scheduler::{BoundMode, Bounded, Message};
+use crate::scheduler::{BoundMode, Bounded, Message, Reservations};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
@@ -1536,7 +1536,7 @@ fn reclaim_claimed_regions(
             let yields = tail
                 .as_ref()
                 .is_some_and(|state| state.past_running > 0)
-                .then_some(blocks);
+                .then_some((blocks, Reservations::default()));
             for &(_, _, units) in &candidate.table[first..] {
                 promised =
                     promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));

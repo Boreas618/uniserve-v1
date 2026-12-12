@@ -17,7 +17,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{
     self, PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, ask,
 };
-use crate::scheduler::Message;
+use crate::scheduler::{Message, Reservations};
 use crate::storage::pool::info::DualLayout;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
@@ -566,7 +566,7 @@ fn save_tail(
 
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, Arc::clone(&blocks), reply)
+        Message::DemoteUnheld(region, Arc::clone(&blocks), Reservations::default(), reply)
     })?
     .into_iter()
     .next()

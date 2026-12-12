@@ -98,8 +98,8 @@ use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
     BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
-    ExpandFlightId, FailureSource, GraphLimits, KeepFailure, ModelCheckpoint, Output, StoreLoss,
-    TailState, ceilings,
+    ExpandFlightId, FailureSource, GraphLimits, KeepFailure, ModelCheckpoint, Output, Reservations,
+    StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -249,10 +249,14 @@ pub enum Message {
         std::sync::Arc<[storage::protocol::CachedBlock]>,
         Sender<Vec<u32>>,
     ),
-    /// Rechecks the selected blocks before releasing or copying them.
+    /// Keeps on the host the unheld blocks among the published blocks past a reclaim bound of
+    /// region `u8` and reclaims the rest, rechecking each as its turn comes. The stores of a
+    /// class the [`Reservations`] name take their units from that reservation alone, which the
+    /// engine made for this tail's host copies ([`Message::TailDemand`]).
     DemoteUnheld(
         u8,
         std::sync::Arc<[storage::protocol::CachedBlock]>,
+        Reservations,
         Sender<DemotedUnheld>,
     ),
     /// Enables switch-time temporary host offload/load for the given context classes.
@@ -1179,7 +1183,7 @@ impl Scheduler {
             Message::TailDemand(blocks, reply) => {
                 let _ = reply.send(self.tail_host_demand(&blocks));
             }
-            Message::DemoteUnheld(region, blocks, reply) => {
+            Message::DemoteUnheld(region, blocks, _reservations, reply) => {
                 self.demote_unheld(region, &blocks, reply);
             }
             Message::AttachHost(classes, bps, reply) => {

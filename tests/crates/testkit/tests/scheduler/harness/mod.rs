@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Receiver;
 use engine::batch::{ErrorCode, ScheduleOutput};
-use engine::scheduler::{Clock, Message, Output, Scheduler};
+use engine::scheduler::{Clock, Message, Output, Reservations, Scheduler};
 use proto::config::Tuning;
 use proto::report::SchedulerStats;
 use proto::request::{
@@ -723,7 +723,12 @@ impl Harness {
             .pool
             .cached_blocks(self.epoch, pages)
             .expect("open pool session");
-        self.apply(Message::DemoteUnheld(region, blocks.into(), reply));
+        self.apply(Message::DemoteUnheld(
+            region,
+            blocks.into(),
+            Reservations::default(),
+            reply,
+        ));
     }
 
     /// Attaches a temporary switch-time host region named `name` with `units` blocks to both the

@@ -255,6 +255,25 @@ impl Clock {
     }
 }
 
+/// The reservations of switch host regions that the host stores of one reclaim take their units
+/// from, by context class: each the number the buffer pool answered the engine's
+/// `Request::ReserveHost` of the class's region with. A store of a class named here names its
+/// reservation (`runtime::Request::Store::reservation`) and takes units from it alone; a store of
+/// a class not named here (one the session gives a permanent host tier, or one with nothing to
+/// keep) takes only the free units no reservation holds, as every other host store does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reservations(Option<Arc<[(u8, u64)]>>);
+
+impl Reservations {
+    /// The reservations `by_class` states, each `(class, reservation)`.
+    pub fn new(by_class: Vec<(u8, u64)>) -> Self {
+        if by_class.is_empty() {
+            return Self::default();
+        }
+        Self(Some(by_class.into()))
+    }
+}
+
 /// The authority a scheduler has to make room for a bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundMode {
@@ -266,11 +285,15 @@ pub enum BoundMode {
     /// A borrower may need the answer before it can return the loan.
     /// Only the second pass may save and preempt the remaining holders: `yields` then states
     /// the published blocks whose pages lie past the bound, as the pool resolved the region's
-    /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
-    /// know which page a mapped cached block occupies, so these keys alone tell which running
-    /// requests hold pages past the bound and which of their blocks the host must keep before
-    /// they give way; the blocks below the bound stay on the device.
-    Reclaim { yields: Option<Arc<[Key]>> },
+    /// tail pages by address (`Message::TailPages`), and the reservations the stores that keep
+    /// them on the host take their units from (those the engine reserved for the same tail's
+    /// `Message::DemoteUnheld`). The scheduler places pages but does not know which page a
+    /// mapped cached block occupies, so these keys alone tell which running requests hold pages
+    /// past the bound and which of their blocks the host must keep before they give way; the
+    /// blocks below the bound stay on the device.
+    Reclaim {
+        yields: Option<(Arc<[Key]>, Reservations)>,
+    },
 }
 
 impl BoundMode {
@@ -281,7 +304,9 @@ impl BoundMode {
     /// The published blocks past the bound whose holders give way, when the mode states them.
     pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
         match self {
-            Self::Reclaim { yields: Some(tail) } => Some(tail),
+            Self::Reclaim {
+                yields: Some((tail, _)),
+            } => Some(tail),
             Self::Wait | Self::Yield | Self::Reclaim { yields: None } => None,
         }
     }
