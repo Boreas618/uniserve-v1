@@ -1328,8 +1328,10 @@ mod tests {
             );
 
             // Two values over one future hand nothing over, and a width no wider is refused.
-            serving.carry(&serving.with_rows(2).unwrap()).unwrap();
-            assert!(wider.with_future(4, false).is_err());
+            serving
+                .carry(&serving.with_rows(background, 2).unwrap())
+                .unwrap();
+            assert!(wider.with_future(background, 4, false).is_err());
         });
     }
 }

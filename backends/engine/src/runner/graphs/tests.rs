@@ -762,11 +762,11 @@ fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
         // The same launch table over another operand, and another launch table: nothing prepared.
         runner.model.regain.store(true, Ordering::Relaxed);
         assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-        assert!(!prepared(background, &runner));
+        assert!(!prepared(&runner));
         runner.model.regain.store(false, Ordering::Relaxed);
         runner.model.deep.store(true, Ordering::Relaxed);
         assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-        assert!(!prepared(background, &runner));
+        assert!(!prepared(&runner));
         runner.model.deep.store(false, Ordering::Relaxed);
 
         // A bucket with no graph prepares nothing.
@@ -776,7 +776,7 @@ fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
                 .prepare_matching(&runner, &Bucket::decode(8, true))
                 .unwrap()
         );
-        assert!(!prepared(background, &runner));
+        assert!(!prepared(&runner));
     });
 }
 
@@ -1066,7 +1066,7 @@ fn blocked_release() -> (std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let done = Arc::new(AtomicBool::new(false));
     let returned = Arc::clone(&done);
-    platform::reclaim::defer(move || {
+    platform::reclaim::defer(move |_| {
         let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
         returned.store(true, Ordering::Release);
         Ok(())
@@ -1465,10 +1465,11 @@ fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_abo
     // Give the fast expert rank time to park at the barrier, then run a driver op on the
     // attention rank: this would deadlock if the expert rank already held `driver_gate`.
     std::thread::sleep(Duration::from_millis(5));
-    {
-        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
+    // The driver op runs on a thread of background work, as an instantiation does.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let _instantiate = platform::driver_gate::enter_driver_op(background, "test_instantiate");
         instantiated.store(true, Ordering::Release);
-    }
+    });
     let attn_barrier = attention.launch_barrier().expect("union barrier attached");
     let attn_step = attention.state.borrow_mut().align_step.take().unwrap();
     let permit = attn_barrier
@@ -1547,10 +1548,11 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
     });
 
     std::thread::sleep(Duration::from_millis(5));
-    {
-        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
+    // The driver op runs on a thread of background work, as an instantiation does.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let _instantiate = platform::driver_gate::enter_driver_op(background, "test_instantiate");
         instantiated.store(true, Ordering::Release);
-    }
+    });
     let local_barrier = rank0.launch_barrier().expect("active media barrier");
     let local_step = rank0.state.borrow_mut().align_step.take().unwrap();
     let permit = local_barrier
@@ -2030,7 +2032,7 @@ fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewa
         // `install_instantiated` runs.
         let built = std::thread::scope(|scope| {
             background
-                .spawn_scoped(scope, move |background| {
+                .spawn_in(scope, move |background| {
                     plans
                         .into_iter()
                         .map(|plan| plan.execute(background))

@@ -796,8 +796,7 @@ fn open_rank(
             Arc::clone(kernels),
             calls,
             (0, 0),
-            rank.peaks.inputs,
-            in_flight,
+            (rank.peaks.inputs, in_flight),
             markers.cloned(),
         )?;
         let mut runner = media_runner(
@@ -838,8 +837,7 @@ fn open_rank(
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,
         (rank.profiles.state(), inputs),
-        rank.peaks.inputs,
-        in_flight,
+        (rank.peaks.inputs, in_flight),
         markers.cloned(),
     )?;
     // The planning region the rank's load planning pass grew is the runner's from here on, and
