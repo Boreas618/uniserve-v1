@@ -1960,6 +1960,98 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
     );
 }
 
+/// A switch-time host region's parts span its whole address range but promise only its active
+/// prefix of host memory: a range larger than the host's memory is attached and its part created,
+/// and a growth of the prefix past what the host admits is refused with the bytes it lacks.
+#[test]
+fn switch_host_region_parts_promise_their_active_prefix_not_their_range() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[1]);
+    let mut head = engine_head(&server.socket, 1, claim);
+    let mut worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: ::storage::protocol::Scope {
+                deployment: "model".to_owned(),
+                group: "text".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let mut open = layout(1);
+    open.regions.remove(HOST);
+    for class in &mut open.classes {
+        class.host = None;
+    }
+    for group in &mut open.groups {
+        for regs in &mut group.regions {
+            for r in regs {
+                if usize::from(*r) > HOST {
+                    *r -= 1;
+                }
+            }
+        }
+        group.parts.clear();
+    }
+    let _ = head.open_pool(open).unwrap();
+
+    // An address range twice the host's available memory, at a MiB a unit.
+    const PART: u64 = 1 << 20;
+    let available = std::fs::read_to_string("/proc/meminfo")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap()
+        * 1024;
+    let limit = u32::try_from(2 * available / PART).unwrap();
+    let name = "host kv switch range".to_owned();
+    let attach = |units: u32| ::storage::runtime::HostAttachment {
+        region: Region {
+            name: name.clone(),
+            tier: Medium::Host,
+            space: name.clone(),
+            unit_bytes: PART,
+            part_bytes: PART,
+            reserved: 0,
+            units,
+            limit,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
+    };
+
+    let (_, units, granted_limit) = head.attach_host_with_limit(attach(4)).unwrap();
+    assert_eq!((units, granted_limit), (4, limit));
+    let (part_units, _fd) = worker.host_part(name.clone(), 0, PART, None).unwrap();
+    assert_eq!(
+        part_units, limit,
+        "the part spans the region's whole address range"
+    );
+
+    let refusal = head
+        .attach_host_with_limit(attach(limit))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("bytes short"),
+        "a growth past the host's memory must be refused with the bytes it lacks: {refusal}"
+    );
+    assert!(head.detach_host(name).unwrap());
+}
+
 /// Reopening a retired host region (via `Request::AttachHost` or `Request::Open`) with a smaller
 /// caller `limit` MUST preserve the `BufferPool`'s authoritative `span.1` in `Response::HostAttached`,
 /// `Opened::limits`, and `Request::HostPart` so sibling growth never allocates host units past the

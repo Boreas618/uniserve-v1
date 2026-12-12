@@ -229,10 +229,17 @@ impl Server {
             }
             Err(limit) => limit,
         };
+        // The part's backing spans the region's whole address range; the host memory it promises
+        // is the region's active prefix, which the host allocates as it is written.
         let total = u64::from(limit) * bytes;
+        let promised = u64::from(
+            self.sessions
+                .promised_units(&deployment, region)
+                .unwrap_or(limit),
+        ) * bytes;
         // The host tiers make room for the part within their share of the host's memory.
-        self.fit_host_tiers(total);
-        self.admit_host(total)?;
+        self.fit_host_tiers(promised);
+        self.admit_host(promised)?;
         let (descriptor, _) =
             memory::shared_memory("hlse-host-region", total, numa_node, false).map_err(resource)?;
         let storage = self.store.alloc_part(Backing {

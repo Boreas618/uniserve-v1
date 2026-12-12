@@ -255,19 +255,26 @@ impl Server {
         Ok(HostStorage {
             available: platform::host::available_memory()?,
             reserve: self.settings.server.host_reserve_bytes(),
-            // Every host storage the server holds (a host region's parts among them) was
-            // admitted whole as it was created: what it has yet to allocate counts here.
-            unallocated: self
-                .store
-                .host_storages()
-                .iter()
-                .filter_map(|id| self.store.storage(id))
-                .map(|storage| {
-                    let allocated = rustix::fs::fstat(&storage.descriptor)
-                        .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512));
-                    storage.record.bytes.saturating_sub(allocated)
-                })
-                .sum::<u64>(),
+            // Every host storage the server holds was admitted as it was created: what it has yet
+            // to allocate of what it promises counts here. A host storage promises its bytes,
+            // except a part of a host region, which promises its region's active prefix
+            // ([`super::sessions::Sessions::part_promises`]).
+            unallocated: {
+                let promises = self.sessions.part_promises();
+                self.store
+                    .host_storages()
+                    .iter()
+                    .filter_map(|id| Some((id, self.store.storage(id)?)))
+                    .map(|(id, storage)| {
+                        let allocated = rustix::fs::fstat(&storage.descriptor)
+                            .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512));
+                        let promised = promises.get(id).map_or(storage.record.bytes, |&bytes| {
+                            bytes.min(storage.record.bytes)
+                        });
+                        promised.saturating_sub(allocated)
+                    })
+                    .sum::<u64>()
+            },
         })
     }
 

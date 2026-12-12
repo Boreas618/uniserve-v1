@@ -296,6 +296,21 @@ pub(in crate::server) struct HostRegionRecord {
     /// remote attachments, neither of which allocates a share here.
     #[serde(default)]
     reservations: BTreeMap<PoolSession, u32>,
+    /// The units of a switch-time region's active prefix, as its last attachment left it: the
+    /// host memory its parts promise is this prefix, while their address range (`limit`) is
+    /// reserved whole. `None` for a region a session's layout opened, whose parts promise their
+    /// whole range.
+    #[serde(default)]
+    active: Option<u32>,
+}
+
+impl HostRegionRecord {
+    /// The units whose host memory the region's parts promise: its active prefix, or its whole
+    /// range when it states none.
+    fn promised_units(&self) -> u32 {
+        self.active
+            .map_or(self.limit, |active| active.min(self.limit))
+    }
 }
 
 /// Identity of one lost remote transfer or connector-pages part needed to query explicit peer stop
@@ -1161,6 +1176,7 @@ impl Sessions {
                     retiring: false,
                     parts: BTreeMap::new(),
                     reservations: BTreeMap::new(),
+                    active: None,
                 },
             );
         }
@@ -1390,12 +1406,16 @@ impl Sessions {
         ))
     }
 
-    /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`.
+    /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`. `room`
+    /// is the host memory the server admits now: an attachment whose growth of the region's
+    /// active prefix would promise more of the parts this host holds is refused with the bytes
+    /// it lacks, before the pool grows the region.
     pub(super) fn attach_host(
         &mut self,
         id: ClientId,
         (deployment, epoch): (&str, u64),
         attach: &::storage::runtime::HostAttachment,
+        room: u64,
     ) -> Result<Handling, (ErrorKind, String)> {
         let engine = self.session_head(id, deployment, epoch)?;
         let Some(pool) = self
@@ -1427,6 +1447,18 @@ impl Sessions {
             let limit = record.limit;
             payload.region.units = requested.min(limit.saturating_sub(attach.region.reserved));
             payload.region.limit = limit;
+        }
+        let growth = self.growth_bytes(deployment, &attach.region.name, payload.region.units);
+        if growth > room {
+            return Err((
+                ErrorKind::Resource,
+                format!(
+                    "host region {} would take {growth} more bytes of host memory on this host \
+                     than the {room} bytes it admits now, {} bytes short",
+                    attach.region.name,
+                    growth - room
+                ),
+            ));
         }
         let (region, units, pool_limit) = self
             .thread
@@ -1463,8 +1495,10 @@ impl Sessions {
                 retiring: false,
                 parts: BTreeMap::new(),
                 reservations: BTreeMap::new(),
+                active: None,
             }),
         };
+        record.active = Some(units);
         // What this session was granted: the region's units past the other sessions'
         // reservations. A grant short of the request is refused below with the units it lacks,
         // so the engine never stores past what it holds.
@@ -1707,11 +1741,61 @@ impl Sessions {
         else {
             return 0;
         };
-        let limit = u64::from(record.limit);
+        let promised = u64::from(record.promised_units());
         record
             .parts
             .values()
-            .map(|part| limit.saturating_mul(part.bytes))
+            .map(|part| promised.saturating_mul(part.bytes))
+            .sum()
+    }
+
+    /// The host memory each part of a host region on this host promises, by its storage: its
+    /// region's active prefix of units ([`HostRegionRecord::promised_units`]) at the part's bytes
+    /// of a unit. A part's backing spans the region's whole address range, of which the host
+    /// allocates only the pages that are written.
+    pub(super) fn part_promises(&self) -> BTreeMap<StorageId, u64> {
+        self.persistent
+            .host_regions
+            .values()
+            .flat_map(|record| {
+                let promised = u64::from(record.promised_units());
+                record
+                    .parts
+                    .values()
+                    .map(move |part| (part.storage, promised.saturating_mul(part.bytes)))
+            })
+            .collect()
+    }
+
+    /// The units of `region` of `deployment` whose host memory a new part of `bytes` a unit
+    /// promises ([`HostRegionRecord::promised_units`]); none for a region no session stated.
+    pub(super) fn promised_units(&self, deployment: &str, region: &str) -> Option<u32> {
+        self.persistent
+            .host_regions
+            .get(&(deployment.to_owned(), region.to_owned()))
+            .map(HostRegionRecord::promised_units)
+    }
+
+    /// The host memory an attachment that leaves `region` of `deployment` with `units` active
+    /// units adds to the parts this host already holds: their bytes of a unit for every unit
+    /// past the prefix they promise now.
+    pub(super) fn growth_bytes(&self, deployment: &str, region: &str, units: u32) -> u64 {
+        let Some(record) = self
+            .persistent
+            .host_regions
+            .get(&(deployment.to_owned(), region.to_owned()))
+        else {
+            return 0;
+        };
+        let added = u64::from(
+            units
+                .min(record.limit)
+                .saturating_sub(record.promised_units()),
+        );
+        record
+            .parts
+            .values()
+            .map(|part| added.saturating_mul(part.bytes))
             .sum()
     }
 
