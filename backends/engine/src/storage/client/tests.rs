@@ -2326,6 +2326,7 @@ fn storage_client_uses_explicit_storage_context_independent_of_thread_local_epoc
         let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
             Arc::new(
                 MockRuntime::open_with_capacity(
+                    background,
                     DeviceKind::Cpu,
                     &RuntimeConfig {
                         devices: vec![DeviceId(0)],

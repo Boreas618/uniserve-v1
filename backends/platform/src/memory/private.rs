@@ -2350,36 +2350,36 @@ mod tests {
     #[test]
     fn helper_thread_books_private_storage_in_its_caller_scope() {
         crate::background::run(crate::Admission::Immediate, |background| {
-        let test_scope = TestDeviceScope::new();
-        let _test_entered = test_scope.enter();
-        let dev = DeviceId(0);
-        let sanitizer = PrivateScope::new();
-        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+            let test_scope = TestDeviceScope::new();
+            let _test_entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let sanitizer = PrivateScope::new();
+            let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
 
-        let reservation = {
-            let _entered = sanitizer.enter();
-            let _registered = register(
-                dev,
-                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
-            )
-            .unwrap();
-            std::thread::scope(|threads| {
-                spawn_in_scope(background, threads, |_| {
-                    reserve(dev, 2_048, NvmlPresence::Counted)
+            let reservation = {
+                let _entered = sanitizer.enter();
+                let _registered = register(
+                    dev,
+                    Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+                std::thread::scope(|threads| {
+                    spawn_in_scope(background, threads, |_| {
+                        reserve(dev, 2_048, NvmlPresence::Counted)
+                    })
+                    .join()
+                    .unwrap()
                 })
-                .join()
                 .unwrap()
-            })
-            .unwrap()
-        };
+            };
 
-        assert_eq!(sanitizer.reserved_bytes(dev), 2_048);
-        assert_eq!(reserved_bytes(dev), 0);
+            assert_eq!(sanitizer.reserved_bytes(dev), 2_048);
+            assert_eq!(reserved_bytes(dev), 0);
 
-        drop(reservation);
-        flush_releases(background);
-        assert_eq!(sanitizer.reserved_bytes(dev), 0);
-        assert_eq!(reserved_bytes(dev), 0);
+            drop(reservation);
+            flush_releases(background);
+            assert_eq!(sanitizer.reserved_bytes(dev), 0);
+            assert_eq!(reserved_bytes(dev), 0);
         })
     }
 
@@ -2389,38 +2389,42 @@ mod tests {
     /// figure only as the scope gives them up.
     #[test]
     fn serving_driver_bytes_leave_out_an_isolated_scope_driver_memory() {
-        let test_scope = TestDeviceScope::new();
-        let _test_entered = test_scope.enter();
-        let dev = DeviceId(0);
-        crate::context::device_state(dev).add_created_bytes(10_000);
-        let pages = reserve(dev, 2_000, NvmlPresence::Counted).unwrap();
-        pages.mark_nvml_live();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _test_entered = test_scope.enter();
+            let dev = DeviceId(0);
+            crate::context::device_state(dev).add_created_bytes(10_000);
+            let pages = reserve(dev, 2_000, NvmlPresence::Counted).unwrap();
+            pages.mark_nvml_live();
 
-        // NVML states 50 000 bytes for the process: 10 000 created, 2 000 private pages, and
-        // 38 000 of driver memory, all of it serving's while no isolated scope settled any.
-        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+            // NVML states 50 000 bytes for the process: 10 000 created, 2 000 private pages, and
+            // 38 000 of driver memory, all of it serving's while no isolated scope settled any.
+            assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
 
-        let sanitizer = PrivateScope::new();
-        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
-        {
-            let _entered = sanitizer.enter();
-            let _registered = register(
-                dev,
-                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
-            )
-            .unwrap();
-            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
-            window.settle_total(15_000).unwrap();
-        }
+            let sanitizer = PrivateScope::new();
+            let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+            {
+                let _entered = sanitizer.enter();
+                let _registered = register(
+                    dev,
+                    Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+                )
+                .unwrap();
+                let window =
+                    MeasuredWindow::enter_for_test(background, dev, StorageTag::Process, 0, None)
+                        .unwrap();
+                window.settle_total(15_000).unwrap();
+            }
 
-        // The sanitizer's communicator and modules grew NVML's figure by 15 000 bytes.
-        assert_eq!(sanitizer.driver_bytes(dev), 15_000);
-        assert_eq!(serving_driver_bytes(dev, 65_000), 38_000);
+            // The sanitizer's communicator and modules grew NVML's figure by 15 000 bytes.
+            assert_eq!(sanitizer.driver_bytes(dev), 15_000);
+            assert_eq!(serving_driver_bytes(dev, 65_000), 38_000);
 
-        sanitizer.reset_driver_bytes(dev);
-        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
-        assert_eq!(serving_driver_bytes(dev, 65_000), 53_000);
-        drop(pages);
+            sanitizer.reset_driver_bytes(dev);
+            assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+            assert_eq!(serving_driver_bytes(dev, 65_000), 53_000);
+            drop(pages);
+        })
     }
 
     #[test]
