@@ -451,29 +451,34 @@ mod tests {
     /// GPU is touched.
     #[test]
     fn a_host_retaining_no_weights_describes_its_ranks_holding_nothing() {
-        let server = StorageServer::start();
-        let mut target = launch();
-        let group = &mut target.engine_config.parallel.worker_groups[0];
-        group.ranks.truncate(1);
-        group.ranks[0].device = RankDevice::cuda(1);
-        let mut second = group.ranks[0].clone();
-        second.device = RankDevice::cuda(0);
-        group.ranks.push(second);
-        group.blocks = WorkerGroupConfig::single_block(DEFAULT_BLOCK, 2);
-        target.engine_config.parallel.tensor_parallel_size = NonZeroUsize::new(2).unwrap();
-        target.devices = vec![1, 0];
-        target.world_size = 2;
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let server = StorageServer::start();
+            let mut target = launch();
+            let group = &mut target.engine_config.parallel.worker_groups[0];
+            group.ranks.truncate(1);
+            group.ranks[0].device = RankDevice::cuda(1);
+            let mut second = group.ranks[0].clone();
+            second.device = RankDevice::cuda(0);
+            group.ranks.push(second);
+            group.blocks = WorkerGroupConfig::single_block(DEFAULT_BLOCK, 2);
+            target.engine_config.parallel.tensor_parallel_size = NonZeroUsize::new(2).unwrap();
+            target.devices = vec![1, 0];
+            target.world_size = 2;
 
-        for socket in [Some(server.socket.to_string_lossy().into_owned()), None] {
-            let description = describe(&Describing {
-                launch: target.clone(),
-                socket,
-            })
-            .unwrap();
-            assert_eq!(description.devices, [1, 0]);
-            assert_eq!(description.local, [[0, 0], [0, 0]]);
-            assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
-        }
+            for socket in [Some(server.socket.to_string_lossy().into_owned()), None] {
+                let description = describe(
+                    background,
+                    &Describing {
+                        launch: target.clone(),
+                        socket,
+                    },
+                )
+                .unwrap();
+                assert_eq!(description.devices, [1, 0]);
+                assert_eq!(description.local, [[0, 0], [0, 0]]);
+                assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
+            }
+        });
     }
 
     /// A description plans a rank's weights by the model's open alone: the open asks for every
@@ -484,23 +489,25 @@ mod tests {
     /// (`kernels::properties`), which initialises the CUDA driver: the test needs a visible GPU.
     #[test]
     fn a_ranks_open_asks_for_the_weights_its_load_asks_for() {
-        let launch = launch();
-        let sources = ops::SourceScope::new();
-        let _guard = sources.enter();
-        crate::modules::kernels::serve_in(&sources, &launch).unwrap();
-        let runner = ModelRunner::of(&launch, None)
-            .and_then(|base| base.ranks())
-            .unwrap()
-            .remove(0);
-        let experts = runner.experts();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let launch = launch();
+            let sources = ops::SourceScope::new();
+            let _guard = sources.enter();
+            crate::modules::kernels::serve_in(&sources, &launch).unwrap();
+            let runner = ModelRunner::of(&launch, None)
+                .and_then(|base| base.ranks())
+                .unwrap()
+                .remove(0);
+            let experts = runner.experts();
 
-        let loaded = MetaWeights::new();
-        runner.load_text(&loaded, &experts).unwrap();
-        let opened = MetaWeights::new();
-        runner.open_text(&opened, &experts).unwrap();
+            let loaded = MetaWeights::new();
+            runner.load_text(background, &loaded, &experts).unwrap();
+            let opened = MetaWeights::new();
+            runner.open_text(background, &opened, &experts).unwrap();
 
-        let loads = loaded.into_loads();
-        assert!(!loads.is_empty());
-        assert_eq!(opened.into_loads(), loads);
+            let loads = loaded.into_loads();
+            assert!(!loads.is_empty());
+            assert_eq!(opened.into_loads(), loads);
+        });
     }
 }
