@@ -203,9 +203,11 @@ pub(crate) mod experts {
         }
 
         /// Creates the transport with the transport module `kernels` loaded, collectively: every member
-        /// of the union calls this at the same point of its startup, each on its worker thread,
-        /// and the call returns once the members have met. The regions the member lends are the
-        /// transport's from then on.
+        /// of the union calls this at the same point of its startup, each on its worker thread
+        /// with the capability its start lends it (`background`), and the call returns once the
+        /// members have met. The transport maps and binds memory, so it is made at the load and
+        /// lives for the runner's epoch; a step only borrows it ([`Member::transport`]). The
+        /// regions the member lends are the transport's from then on.
         ///
         /// # Errors
         ///
@@ -213,6 +215,7 @@ pub(crate) mod experts {
         /// the module refuses; [`Error::State`] for a member that holds a transport.
         pub(crate) fn create_transport(
             &mut self,
+            background: &platform::Background,
             kernels: &Generation,
             stream: &Stream,
         ) -> Result<()> {
@@ -295,7 +298,8 @@ pub(crate) mod experts {
         }
 
         /// Releases the member's transport, collectively: every member of the union calls this at
-        /// the same point of its worker's retirement, each on its worker thread, once its runner,
+        /// the same point of its worker's retirement, each on its worker thread with the
+        /// capability its retirement lends it (`background`), once its runner,
         /// the runner's capture instances and every graph they captured are gone, and the call
         /// returns once the members have met (`Transport::release`). The transport owns its pinned
         /// host-group link and retains an `Arc<HostGroup>` clone across release and any surviving
@@ -306,7 +310,7 @@ pub(crate) mod experts {
         /// [`Error::Invalid`] with the package's refusal; the transport's memory is then left to
         /// the process's exit while any surviving leases keep the module and host-group backing alive
         /// until dropped.
-        pub(crate) fn release(self) -> Result<()> {
+        pub(crate) fn release(self, background: &platform::Background) -> Result<()> {
             // The member's own tensors over the transport's memory hold its leases: drop them
             // first so the transport's release finds none but those of graphs still to be returned.
             let Self {
@@ -1539,19 +1543,20 @@ pub(crate) mod wiring {
     use service::lock;
 
     /// The I64 constants a captured forward reads at fixed addresses, each `(values, shape)`, laid
-    /// one after another in one storage on `stream`'s device, which the returned storage holds and
-    /// the stream has written when this returns; meta tensors of their shapes for a runner that
-    /// holds no device. The runner is built with no execution context installed, so the storage is
+    /// one after another in one storage on the device of `device`'s stream, which the returned
+    /// storage holds and the stream has written when this returns: background work, which stages
+    /// the copy through page-locked memory it may allocate (`device`'s capability). Meta tensors
+    /// of their shapes for a runner that holds no device (`device` is `None`). The runner is built with no execution context installed, so the storage is
     /// the runner's own rather than the context's.
     ///
     /// # Errors
     ///
     /// The device's refusal of the storage or of the copy.
     fn constants(
+        device: Option<(&platform::Background, &Stream)>,
         values: &[(&[i64], &[usize])],
-        stream: Option<&Stream>,
     ) -> Result<(Vec<Tensor>, Option<Arc<Storage>>)> {
-        let Some(stream) = stream else {
+        let Some((background, stream)) = device else {
             let tensors = values
                 .iter()
                 .map(|(_, shape)| ops::meta_tensor(shape.to_vec(), DType::I64))
@@ -1579,7 +1584,8 @@ pub(crate) mod wiring {
     }
 
     impl ModelRunner {
-        /// A runner of `model` under `config` over the rank's `cache`.
+        /// A runner of `model` under `config` over the rank's `cache`: background work of the
+        /// rank's load (`background`), which writes the runner's constants to the device.
         ///
         /// The runner is lent every appended context of the arena in class order, with its page
         /// tables, and for a model that keeps a recurrent state the arena's view, the state table and
@@ -1593,6 +1599,7 @@ pub(crate) mod wiring {
         /// As [`ModelRunner::new`]: an arena of other request slots or pages than the config's, or
         /// of fewer step pages than the config's buckets need.
         pub(crate) fn over(
+            background: &platform::Background,
             model: Arc<crate::package::PackageModel>,
             config: StepConfig,
             graphs: Graphs,
@@ -1612,7 +1619,12 @@ pub(crate) mod wiring {
             for (class, _) in layout.appended() {
                 contexts.push(cache.blocks(class)?);
             }
-            let state = state(cache, &config, stream.as_ref(), None)?;
+            let state = state(
+                cache,
+                &config,
+                stream.as_ref().map(|stream| (background, stream)),
+                None,
+            )?;
 
             let runner = Self::new(
                 model,
@@ -1627,6 +1639,7 @@ pub(crate) mod wiring {
         /// A runner of `model` under `config` over the shared rank `cache`, wiring both the arena's
         /// lent views and its per-batch page-work hook on `stream`.
         pub(crate) fn over_cache(
+            background: &platform::Background,
             model: Arc<crate::package::PackageModel>,
             config: StepConfig,
             graphs: Graphs,
@@ -1635,7 +1648,7 @@ pub(crate) mod wiring {
         ) -> Result<Self> {
             let mut runner = {
                 let cache = lock(cache);
-                Self::over(model, config, graphs, stream.clone(), &cache)?
+                Self::over(background, model, config, graphs, stream.clone(), &cache)?
             };
             runner.page_work = Some(page_work(Arc::clone(cache), stream));
             runner.arena = Some(Arc::clone(cache));
@@ -1645,8 +1658,9 @@ pub(crate) mod wiring {
         /// What a shape of the runner under `config` addresses a recurrent state through: the
         /// arena's step pages when they hold what its steps step through (`ModelRunner::step_counts`),
         /// or step pages of its own past them (`KvStorage::shape_pages`), mapped on the device
-        /// when `device` and laid out alone for a shape measured over meta tensors. `None` for a model
-        /// that keeps no recurrent state.
+        /// when `device` holds the capability of the background work that prepares the shape, and
+        /// laid out alone for a shape measured over meta tensors (`device` is `None`). `None` for a
+        /// model that keeps no recurrent state.
         ///
         /// A runner built over an arena it does not share ([`ModelRunner::over`]) has no arena to take
         /// pages from: its shapes step through what it was lent.
@@ -1659,9 +1673,9 @@ pub(crate) mod wiring {
         pub(in crate::runner::step) fn shape_state(
             &self,
             config: &StepConfig,
-            device: bool,
+            device: Option<&platform::Background>,
         ) -> Result<Option<State>> {
-            let stream = if device { self.stream.as_ref() } else { None };
+            let on_device = device.zip(self.stream.as_ref());
             let Some(arena) = &self.arena else {
                 let needed = Self::step_counts(config, true);
                 return match &self.active.state {
@@ -1678,10 +1692,10 @@ pub(crate) mod wiring {
             let needed = Self::step_counts(config, true);
             let laid = cache.step_counts();
             let pages = match cache.state_table()?.is_some() && needed.pages > laid.pages {
-                true => Some(cache.shape_pages(needed, device)?),
+                true => Some(cache.shape_pages(needed, device.is_some())?),
                 false => None,
             };
-            state(&cache, config, stream, pages)
+            state(&cache, config, on_device, pages)
         }
     }
 
@@ -1696,7 +1710,7 @@ pub(crate) mod wiring {
     fn state(
         cache: &KvStorage,
         config: &StepConfig,
-        stream: Option<&Stream>,
+        device: Option<(&platform::Background, &Stream)>,
         pages: Option<ShapePages>,
     ) -> Result<Option<State>> {
         let Some((table, aligns)) = cache.state_table()? else {
@@ -1746,7 +1760,7 @@ pub(crate) mod wiring {
         if let Some(spares) = &spares {
             stated.push((spares, &spare_shape));
         }
-        let (mut tensors, storage) = constants(&stated, stream)?;
+        let (mut tensors, storage) = constants(device, &stated)?;
         let mut tensors = tensors.drain(..);
         let mut next = || {
             tensors

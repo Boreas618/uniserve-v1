@@ -1037,8 +1037,9 @@ impl ModelRunner {
     /// graphs `graphs` makes for the bytes of its input tensors: its config with the phases its
     /// buckets serve, its buckets (their capacity classes for a member of an expert union), its
     /// input layout, its ban masks, its samplers and the content staging, each of the serving
-    /// shape's that the options leave as they are shared. On the `device`, what differs is
-    /// allocated on the runner's stream; otherwise it is made of meta tensors, for a measurement.
+    /// shape's that the options leave as they are shared. On the device, which `device` holds the
+    /// capability of the background work preparing the shape for, what differs is allocated on the
+    /// runner's stream; for `None` it is made of meta tensors, for a measurement.
     ///
     /// `model` is the serving model, or the model a generation of other options loads. Every
     /// shape computes over the runner's views of the recurrent state and its slots' progress.
@@ -1051,7 +1052,7 @@ impl ModelRunner {
         &self,
         options: &GraphOptions,
         model: &Arc<crate::package::PackageModel>,
-        device: bool,
+        device: Option<&platform::Background>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
         let mut config = StepConfig {
@@ -1085,8 +1086,12 @@ impl ModelRunner {
             buckets = Self::resolve_union_buckets(model, &config.buckets, member, &self.store)?;
         }
 
-        let stream = if device { self.stream.as_ref() } else { None };
-        let serving = match device {
+        let stream = if device.is_some() {
+            self.stream.as_ref()
+        } else {
+            None
+        };
+        let serving = match device.is_some() {
             true => self.active.slots.with_rows(layout.logits() as u32)?,
             false => self
                 .active

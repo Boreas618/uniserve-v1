@@ -53,6 +53,7 @@ impl Counters {
     /// The driver's refusal of an allocation, of the fill or of the event; [`Error::Invalid`]
     /// for no layer, or a layer of no expert.
     pub(super) fn new(
+        background: &platform::Background,
         layers: &BTreeMap<String, u32>,
         stream: &Stream,
     ) -> Result<(Self, ExpertLoad)> {
