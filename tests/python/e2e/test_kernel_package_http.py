@@ -47,10 +47,12 @@ names the worst-diverging operator.
   started again finds each by its key in the compile cache and compiles
   nothing.
 - **Recurrent, speculating, and device-kernel-opening models verify and
-  commit generations.** Qwen3.6 (with and without speculation) and Qwen3.8
-  Flash Next gain ``chunked-rms-norm`` while requests run, and Qwen3.6 turns
-  speculation on and off in place; every response holds by vLLM's near-tie
-  rule to the responses of its prompt served before the update.
+  commit generations.** Qwen3.6 (with and without speculation, and
+  speculating over a tensor-parallel group whose reduced adds the kernel
+  package covers) and Qwen3.8 Flash Next gain ``chunked-rms-norm`` while
+  requests run, and Qwen3.6 turns speculation on and off in place; every
+  response holds by vLLM's near-tie rule to the responses of its prompt
+  served before the update.
 """
 
 from __future__ import annotations
@@ -819,15 +821,25 @@ QWEN36 = ("qwen36", "qwen36")
 FLASH_NEXT = ("qwen4-exp", "qwen4_exp")
 
 
-def _model_main(crate: str, chunked: bool) -> str:
+#: The registration of the kernel package ``chunked-rms-norm`` for every
+#: ``add_rms_norm`` call of a model, traversing a row in chunks of 1024
+#: elements.
+CHUNKED_ADDS = "chunked_rms_norm::register(1024);"
+
+#: The registration of the kernel package for every residual add of a model,
+#: reduced over a tensor-parallel group (``all_reduce_add_rms_norm``) or not.
+REDUCED_ADDS = "chunked_rms_norm::register_reduced(1024);"
+
+
+def _model_main(crate: str, kernel: str | None) -> str:
     """The ``main`` of a deployment that registers the model crate `crate`
-    and, when `chunked`, also the kernel package ``chunked-rms-norm`` for
-    every ``add_rms_norm`` call of the model, traversing a row in chunks of
-    1024 elements: a kernel other than the base's, at a function every step
-    of the model computes, verifications among them.
+    and, with `kernel` (:data:`CHUNKED_ADDS`, :data:`REDUCED_ADDS`), also
+    the kernel package ``chunked-rms-norm`` as `kernel` registers it: a
+    kernel other than the base's, at a function every step of the model
+    computes, verifications among them.
     """  # noqa: D205
-    kernel = "    chunked_rms_norm::register(1024);\n" if chunked else ""
-    return f"fn main() {{\n    {crate}::register();\n{kernel}}}\n"
+    registered = f"    {kernel}\n" if kernel else ""
+    return f"fn main() {{\n    {crate}::register();\n{registered}}}\n"
 
 
 def _kernel_generation(
@@ -836,11 +848,12 @@ def _kernel_generation(
     name: str,
     options: Config,
     model: tuple[str, str] = QWEN36,
+    kernel: str = CHUNKED_ADDS,
 ) -> dict[str, Any]:
     """Serve the model package `model` (:data:`QWEN36`, :data:`FLASH_NEXT`)
     with `options` and, while a closed loop of greedy requests runs, apply
     the same package with the kernel package ``chunked-rms-norm`` registered
-    beside the model.
+    beside the model as `kernel` registers it.
 
     Holds what every such update states: it is a generation the engine's
     shadow sandbox verified within the deployment's shadow bounds, it
@@ -856,7 +869,7 @@ def _kernel_generation(
         options,
         name=name,
         dependencies=serving,
-        main=_model_main(crate, chunked=False),
+        main=_model_main(crate, None),
     ) as server:
         assert server.package is not None
         loop = chat.Traffic(
@@ -885,7 +898,7 @@ def _kernel_generation(
                 dependencies=packages.path_dependencies(
                     repository, package, "chunked-rms-norm"
                 ),
-                main=_model_main(crate, chunked=True),
+                main=_model_main(crate, kernel),
             )
             record = admin.revision(admin.run(server))
 
@@ -955,6 +968,40 @@ def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
         },
     )
     _kernel_generation(deployments, repository, name, options)
+
+
+@pytest.mark.model("qwen3.6")
+@pytest.mark.gpus(4)
+def test_a_speculating_groups_kernel_generation_is_verified_and_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a tensor-parallel group that speculates is
+    verified in its shadow sandbox and commits, and the requests go on as
+    they would.
+
+    Qwen3.6 serves over four GPUs of a tensor-parallel group with its
+    multi-token-prediction head speculating three drafts. While a closed
+    loop of greedy requests runs, the package gains the kernel package's
+    reduced adds (``register_reduced``), which cover every residual add of
+    the group. The sandbox verifies the generation on every rank; the update
+    switches, stands its trial and commits, no request fails, requests keep
+    completing on the new kernel, and every response of a prompt kept across
+    and after the switch holds by vLLM's near-tie rule to the responses of
+    its prompt served before the update.
+    """  # noqa: D205
+    name = "qwen36-live-speculating-group"
+    options = merged(
+        PROFILE_OPTIONS,
+        {
+            "model": CHECKPOINTS["qwen3.6"].model,
+            "served_model_name": name,
+            "tensor_parallel_size": 4,
+            "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
+        },
+    )
+    _kernel_generation(
+        deployments, repository, name, options, kernel=REDUCED_ADDS
+    )
 
 
 @pytest.mark.model("qwen3.6")
