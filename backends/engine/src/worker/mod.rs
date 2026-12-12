@@ -244,7 +244,10 @@ pub(crate) struct Reshape {
     /// loaded or released, or opened in another deployment module; `None` for shapes of the
     /// serving model.
     pub(crate) model: Option<crate::runner::model::Model>,
-    pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64)>,
+    /// Per runner: the region its shape computes in (`None` for the runner's own), and the bytes
+    /// of a replay's host values, of its planning region and of its native calls' device state
+    /// (`crate::runner::PrepareSpec::Shape`).
+    pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64, u64)>,
     /// Precomputed bucket profiles from [`Worker::measure`] per runner, adopted onto each
     /// reshaped runner's graphs so capture avoids redundant meta-forward examinations.
     pub(crate) profiles: Vec<Option<crate::runner::graphs::Profiles>>,
@@ -299,6 +302,55 @@ pub(crate) struct Replacement {
 /// The generation a profile run of a generation keys its modules under: `serving`, the
 /// generation a runner serves, with `sources`, the kernel sources of the generation's packages,
 /// when they are stated.
+/// What a runner's region holds now, which a shape measured for it is set against
+/// ([`Measured`]): the region's bytes, its base address and the bytes of its call state.
+#[derive(Clone, Copy)]
+struct Held {
+    region: u64,
+    region_base: u64,
+    state: u64,
+}
+
+/// What `graphs`, a runner's serving graphs, hold now ([`Held`]).
+fn held(graphs: &crate::runner::graphs::Graphs) -> Held {
+    Held {
+        region: graphs.region_bytes(),
+        region_base: graphs.region_base(),
+        state: graphs.state_bytes(),
+    }
+}
+
+/// The shape a runner's `measure` states, by the profile run of its forward on the calling thread
+/// ([`Worker::measure`], [`Worker::size`]), set against what the runner's region holds now;
+/// `None` for a runner whose computation no option shapes.
+///
+/// # Errors
+///
+/// What the profile run refuses.
+fn measured(measure: Option<(crate::runner::Measure, Held)>) -> Result<Option<Measured>> {
+    let Some((measure, held)) = measure else {
+        return Ok(None);
+    };
+    let instance = &*measure.instance;
+    let graphs = instance.graphs();
+    graphs.profile_run(instance)?;
+
+    let peak = graphs.peak();
+    let captured = instance.buckets();
+    let planning = graphs.planning_peak(&captured);
+
+    Ok(Some(Measured {
+        keys: graphs.keys(),
+        profiles: graphs.profiles(),
+        peak,
+        values: graphs.input_peak(),
+        planning,
+        region: held.region,
+        region_base: held.region_base,
+        held_state: held.state,
+    }))
+}
+
 fn keyed(
     serving: Arc<Generation>,
     sources: Option<&Arc<ops::compute::Sources>>,
@@ -393,9 +445,27 @@ pub(crate) struct Measured {
     pub(crate) planning: u64,
     /// The bytes of the runner's region now: a shape whose peak it holds computes in it.
     pub(crate) region: u64,
+    /// The bytes of device state the runner's region holds now (`Graphs::state_bytes`): a shape
+    /// whose calls keep more computes in a region of its own, whatever its peak.
+    pub(crate) held_state: u64,
     /// The base device address of the runner's region now, identifying its entry in the rank's
     /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
     pub(crate) region_base: u64,
+}
+
+impl Measured {
+    /// Whether the shape needs a region of its own rather than its runner's region now. A shape
+    /// that computes in its runner's region takes the block of call state at the region's start
+    /// as it stands (`Graphs::over`): its input tensors and allocations follow that block rather
+    /// than one of its own size. A shape whose calls keep more state than the block holds, or
+    /// whose forwards do not fit after it, needs a region of its own.
+    pub(crate) fn needs_region(&self) -> bool {
+        let align = ops::allocator::ALIGNMENT;
+        let state = self.profiles.state();
+        let in_place =
+            self.peak - state.next_multiple_of(align) + self.held_state.next_multiple_of(align);
+        state > self.held_state || in_place > self.region
+    }
 }
 
 /// A control operation: what the worker calls with its runners at a batch boundary, with
@@ -1629,36 +1699,58 @@ impl Worker {
                     let kernels = keyed(graphs.kernels(), sources.as_ref());
                     Ok(runner
                         .measure(&asked, model.as_ref(), &kernels)?
-                        .map(|measure| (measure, (graphs.region_bytes(), graphs.region_base()))))
+                        .map(|measure| (measure, held(graphs))))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
 
-        measures
-            .into_iter()
-            .map(|measured| {
-                let Some((measure, (region, region_base))) = measured else {
-                    return Ok(None);
-                };
-                let instance = &*measure.instance;
-                let graphs = instance.graphs();
-                graphs.profile_run(instance)?;
+        measures.into_iter().map(measured).collect()
+    }
 
-                let peak = graphs.peak();
-                let captured = instance.buckets();
-                let planning = graphs.planning_peak(&captured);
+    /// Each runner's shape under `options` as [`Worker::measure`] states it, sized once
+    /// `kernels`, the generation the shapes launch, holds every module they name loaded on the
+    /// device (`Runner::size`): its profile run asks each native call's plan entry for the
+    /// workspace and the device state it takes, so the shape's peak, the region it is given and
+    /// the call state that region holds are exact. The worker thread builds the forwards; the
+    /// profile runs on the calling thread, with the device's context current, as a plan entry
+    /// reads its device from the runtime. Nothing is allocated and nothing is launched. A work
+    /// thread's call, never the control thread's. `model` is the model the generation loads for
+    /// the shapes (`None` for the serving one).
+    ///
+    /// # Errors
+    ///
+    /// Options a runner cannot serve in place, a profile run or a plan entry that fails, the
+    /// device's context, or the close of the queue.
+    pub(crate) fn size(
+        &self,
+        options: &GraphOptions,
+        model: Option<crate::runner::model::Model>,
+        kernels: Arc<Generation>,
+    ) -> Result<Vec<Option<Measured>>> {
+        let asked = options.clone();
+        let measures = self.call("sizing the runners' shapes", move |runners| {
+            runners
+                .iter()
+                .map(|runner| {
+                    Ok(runner
+                        .size(&asked, model.as_ref(), &kernels)?
+                        .map(|measure| (measure, held(runner.graphs()))))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
-                Ok(Some(Measured {
-                    keys: graphs.keys(),
-                    profiles: graphs.profiles(),
-                    peak,
-                    values: graphs.input_peak(),
-                    planning,
-                    region,
-                    region_base,
-                }))
-            })
-            .collect()
+        let context = self
+            .device
+            .map(platform::PrimaryContext::retain)
+            .transpose()
+            .map_err(|error| Error::transport_source("retaining the device's context", error))?;
+        let _current = context
+            .as_ref()
+            .map(platform::PrimaryContext::enter)
+            .transpose()
+            .map_err(|error| Error::transport_source("entering the device's context", error))?;
+
+        measures.into_iter().map(measured).collect()
     }
 
     /// A submission that completes once the result of every bucket of `keys` (every bucket the

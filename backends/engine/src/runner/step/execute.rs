@@ -942,6 +942,33 @@ impl Runner for ModelRunner {
         }))
     }
 
+    fn size(
+        &self,
+        options: &GraphOptions,
+        model: Option<&crate::runner::model::Model>,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<Option<Measure>> {
+        let Some(model) = model.map_or(Some(&self.active.model), crate::runner::model::Model::text)
+        else {
+            return Ok(None);
+        };
+
+        // As `measure`, on an instance of its own, over graphs whose profile run asks each
+        // native call's plan entry for its workspace and its device state.
+        let isolated = model.clone_instance()?;
+        let shape = self.shape(options, &isolated, false, |inputs| {
+            self.active
+                .graphs
+                .measuring_workspaces(Arc::clone(kernels), inputs)
+        })?;
+        let storage = self.shape_bytes(&shape)?;
+
+        Ok(Some(Measure {
+            storage,
+            instance: Box::new(self.instance(shape)),
+        }))
+    }
+
     fn reshaped(&self) -> Option<(u64, &Graphs)> {
         self.shapes
             .prepared()
@@ -1031,7 +1058,7 @@ impl Runner for ModelRunner {
                 options,
                 model,
                 kernels,
-                region: (region, values, planning),
+                region: (region, values, planning, state),
             } => {
                 if self.shapes.is_active() {
                     return Err(Error::State(
@@ -1044,9 +1071,6 @@ impl Runner for ModelRunner {
                     return Ok(false);
                 };
                 let model = Arc::clone(model);
-                // The shape's measure kept the runner's call state (`Graphs::measuring`), so a
-                // region of its own holds as much.
-                let state = self.active.graphs.state_bytes();
                 let shape = self.shape(options, &model, true, |inputs| {
                     self.active
                         .graphs
