@@ -75,7 +75,7 @@ pub(super) use precopy::Precopy;
 pub(super) use tier::{Listing, TierState};
 
 use super::execution::Launched;
-use super::handoff::ImportPhase;
+use super::handoff::{AfterReturn, ImportPhase};
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
@@ -201,6 +201,7 @@ impl Scheduler {
                 }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
+                Output::Return(token) => self.give_lend_back(token),
                 Output::Store(store) => {
                     if let Some(key) = self.store(store)
                         && let Some(issued) = issued_stores.as_deref_mut()
@@ -1472,8 +1473,6 @@ impl Scheduler {
         if let Some((owner, _)) = entry.owner {
             self.cancel_intra_group_follow(owner);
         }
-        // An owner a lend took is the lend's: the pool releases it once its importer returns
-        // it or its lease passes.
         match entry.owner {
             Some((owner, _)) if entry.handoff.lent.is_none() => {
                 self.exec.clear_owner_inflight(owner);
@@ -1488,6 +1487,9 @@ impl Scheduler {
                     None => self.unhold(home),
                 }
             }
+            // An owner a lend took is the lend's: the pool keeps it, and its slot row, until
+            // the lend ends. The request leaves its group here; the row stays counted with the
+            // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
         }
         if dropped_transfer {
@@ -1531,15 +1533,21 @@ impl Scheduler {
                     );
                 }
             }
-            // The row is free at the pool: one past the step-page-backed slots leaves the
-            // region before another owner is attached.
-            self.trim_slot_rows();
-            if self.handoff.has_waiting_move_slots() {
-                self.flush_waiting_move_slots();
-            }
-            if !self.handoff.pending_returns.is_empty() {
-                self.flush_pending_returns();
-            }
+            self.slot_row_freed();
+        }
+    }
+
+    /// A slot row came free at the pool: an owner was detached, or a standing lend ended. A
+    /// row past the step-page-backed slots leaves the region before another owner is attached,
+    /// and the moves and returns that waited for a row go on. Waiting requests are admitted by
+    /// the step that reads the completion.
+    pub(in crate::scheduler::serving) fn slot_row_freed(&mut self) {
+        self.trim_slot_rows();
+        if self.handoff.has_waiting_move_slots() {
+            self.flush_waiting_move_slots();
+        }
+        if !self.handoff.pending_returns.is_empty() {
+            self.flush_pending_returns();
         }
     }
 
@@ -1550,6 +1558,11 @@ impl Scheduler {
     /// once each of those batches returned ([`Scheduler::retire`]): an `Attach` the pool takes
     /// before its `completed` word passed them finds the row still taken.
     pub(super) fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
+        // A standing lend this scheduler ended by detaching the lent owner
+        // ([`Scheduler::end_own_lend`]): the pool freed the row it kept for the lend.
+        if self.handoff.standing.remove(&owner).is_some() {
+            self.slot_row_freed();
+        }
         let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
@@ -1888,6 +1901,28 @@ impl Scheduler {
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
                 if let Some(lend) = self.handoff.lending.remove(owner) {
                     let id = lend.request();
+                    // A request that ended while its lend was on the way (a cancellation) was
+                    // told of its end and of no lend: no continuation will name the lend the
+                    // pool took, so nothing but its lender ends it. The lend is not kept: the
+                    // request is forgotten as one that lent nothing, and the `Detach` of its
+                    // owner that follows ends the lend at the pool with the owner.
+                    let ended = self
+                        .requests
+                        .get(&id)
+                        .is_none_or(|entry| entry.delivery.ended);
+                    if ended {
+                        tracing::info!(
+                            request = id.0,
+                            owner = owner.0,
+                            "a lend of a request that ended is not kept"
+                        );
+                        self.take(lend.refused());
+                        self.perform();
+                        if self.handoff.lending.is_empty() && self.serving.drained() {
+                            self.give_back();
+                        }
+                        return;
+                    }
                     // The lend holds the committed positions `[0, through)`, which the
                     // continuation's prompt (the record whose tokens were all sent) extends.
                     let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
@@ -1919,6 +1954,13 @@ impl Scheduler {
                             root,
                         };
                         entry.handoff.lent = Some((lent, cause));
+                        // The pool keeps the lent owner's slot row until the lend ends (its
+                        // importer returns it, its lease passes, or this scheduler detaches the
+                        // owner): the row counts on its group until then, so that no owner is
+                        // attached to a row the pool has not freed.
+                        if let Some(&home) = self.requests.homes.get(&id) {
+                            self.handoff.standing.insert(*owner, home);
+                        }
                     }
                     tracing::info!(
                         request = id.0,
@@ -1929,8 +1971,8 @@ impl Scheduler {
                     );
                     // A drain's reply waits until the pool tells that this lend ended. If a
                     // rollback `Resume` already cancelled the drain while this `Request::Lend` was
-                    // in flight, immediately return it so its pages and `handoffs.lends` entry
-                    // never leak under `kv_cache_config.lease == None`.
+                    // in flight, the lend ends at once, so that its pages and its slot row never
+                    // stand under `kv_cache_config.lease == None`.
                     let cancelled_drain_lend = if lend.drains() {
                         if let Some(drain) = self.lifecycle.draining.as_mut() {
                             drain.lent.insert(*owner, id);
@@ -1943,7 +1985,7 @@ impl Scheduler {
                     };
                     self.pair.lent(*owner);
                     if cancelled_drain_lend {
-                        self.return_own_lend(*owner);
+                        self.end_own_lend(*owner);
                     }
                     self.take(lend.taken());
                     self.perform();
@@ -2001,48 +2043,60 @@ impl Scheduler {
                         Completion::Shortage { rollback_pages, .. } => {
                             self.import_short(*owner, !rollback_pages.is_empty());
                         }
+                        // The pool copied nothing, and a lend it refused to import from, or
+                        // failed to read, may stand still: this request is the one that answers
+                        // it. The lend is returned, and the import fails in the machine once the
+                        // pool answered the return ([`AfterReturn::Fail`]).
                         Completion::Failed | Completion::Refused { .. } => {
                             if let Some(pending) = self.handoff.imports.remove(owner)
-                                && let ImportPhase::Handoff { token, .. } = pending.phase
+                                && let ImportPhase::Handoff { token, transfer } = pending.phase
                             {
                                 tracing::warn!(
                                     request = %token.request(),
                                     owner = owner.0,
                                     ?completion,
-                                    "the import of a lend failed: the request computes its \
-                                     prompt here"
+                                    "the import of a lend failed: the lend is returned and the \
+                                     request computes its prompt here"
                                 );
-                                self.count_import(None);
-                                self.release_adopted(*owner);
-                                self.take(token.failed());
-                                self.perform();
-                                self.wake_short_imports();
-                                if !self.serving.has_pending_imports() {
-                                    self.admit();
-                                }
+                                self.return_failed_handoff(
+                                    *owner,
+                                    pending.home,
+                                    pending.lender,
+                                    token,
+                                    transfer.request,
+                                );
                             }
                         }
                         _ => {}
                     },
+                    // The lend was returned, or stood no more: whatever the pool answered, the
+                    // lender waits for this import no longer.
                     Some(ImportPhase::Returning { .. }) => {
                         if let Some(pending) = self.handoff.imports.remove(owner)
-                            && let ImportPhase::Returning { token } = pending.phase
+                            && let ImportPhase::Returning { then } = pending.phase
                         {
-                            if let Some(token) = token {
-                                self.count_import(None);
-                                self.release_adopted(*owner);
-                                self.take(token.failed());
-                                self.perform();
-                                self.wake_short_imports();
-                                if !self.serving.has_pending_imports() {
-                                    self.admit();
+                            match then {
+                                AfterReturn::Fail(token) => {
+                                    self.count_import(None);
+                                    self.release_adopted(*owner);
+                                    self.take(token.failed());
+                                    self.perform();
+                                    self.wake_short_imports();
+                                    if !self.serving.has_pending_imports() {
+                                        self.admit();
+                                    }
                                 }
-                            } else {
-                                self.exec.detaching.insert(*owner, pending.home);
-                                self.pair.submit(runtime::Request::Detach {
-                                    owner: *owner,
-                                    after: Vec::new(),
-                                });
+                                AfterReturn::Resume(token) => {
+                                    self.take(token.returned());
+                                    self.perform();
+                                }
+                                AfterReturn::Detach(_) => {
+                                    self.exec.detaching.insert(*owner, pending.home);
+                                    self.pair.submit(runtime::Request::Detach {
+                                        owner: *owner,
+                                        after: Vec::new(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -2281,7 +2335,8 @@ impl Scheduler {
             // its final shrink to zero.
             Completion::Returned { owner } => {
                 // The lent owner's slot row is free at the pool.
-                self.trim_slot_rows();
+                self.handoff.standing.remove(&owner);
+                self.slot_row_freed();
                 let returned_request = self.lifecycle.draining.as_mut().and_then(|drain| {
                     let req = drain.lent.remove(&owner);
                     if req.is_some() {
@@ -2427,11 +2482,35 @@ impl Scheduler {
                     self.unhold(home);
                     self.advance_prefix_seed_after_attach_failure();
                 }
-                ImportPhase::Returning { token: None } => {
+                // The return is owed until the pool answered its import: it goes out again
+                // with the next row that comes free.
+                ImportPhase::Returning {
+                    then: AfterReturn::Detach(lend),
+                } => {
                     self.unhold(home);
+                    self.handoff.pending_returns.push_front(lend);
+                }
+                // The request's owner was refused with its return on the way: the request ends
+                // refused, and the machine forgets it once the return is answered for it.
+                ImportPhase::Returning {
+                    then: AfterReturn::Resume(token),
+                } => {
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.returned());
+                    self.perform();
                 }
                 ImportPhase::Adopting { token, .. }
-                | ImportPhase::Returning { token: Some(token) } => {
+                | ImportPhase::Returning {
+                    then: AfterReturn::Fail(token),
+                } => {
                     self.handoff.adopted.remove(&owner);
                     self.handoff.adoptions_done.remove(&owner);
                     self.handoff.in_place.remove(&owner);

@@ -1322,9 +1322,11 @@ fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly
 
     // 3. Cancel Request 2 while `Request::Take` is still in flight: `Serving` defers
     // `Output::Forget` until `Take` settles so the pool cannot race `Detach` against the in-flight
-    // `Take`, and once `Completion::Taken` arrives, `adopted_in_place` detects the cancellation,
-    // skips `Request::Import`, returns `token.failed()`, emits `Output::Forget` -> `Detach`, and
-    // leaves Request 1's `Moving` entry completely intact with zero leaked `adoptions_done`.
+    // `Take`. Once `Completion::Taken` arrives, `adopted_in_place` detects the cancellation and
+    // gives the import up: it imports no position, and the continuation's owner returns the lend
+    // the request names by a zero-page `Request::Import`, since nothing else answers that lend.
+    // Once the pool answered, `token.failed()` lets `Serving` emit `Output::Forget` -> `Detach`.
+    // Request 1's `Moving` entry stays completely intact, with zero leaked `adoptions_done`.
     fix.sched.cancel(RequestId(2), FinishReason::Cancelled);
     fix.sched.step();
     for (pid, _) in take_ids {
@@ -1333,8 +1335,42 @@ fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly
     fix.sched.step();
     assert!(
         !fix.sched.adoption_taking(cont_owner),
-        "settling Take on a cancelled continuation must remove the Adopting entry from imports"
+        "settling Take on a cancelled continuation must end its adoption"
     );
+    let after = fix.flush_stamped_for(GroupId(0));
+    let returns: Vec<_> = after
+        .iter()
+        .filter_map(|(pid, req)| match req {
+            PoolRequest::Import {
+                owner,
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if *owner == cont_owner => Some((*pid, tables.clone(), lender.session, lender.owner)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        returns.len(),
+        1,
+        "a cancelled Adopting continuation must answer the lend it names once: {after:?}"
+    );
+    let (return_id, tables, session, lent) = &returns[0];
+    assert!(
+        tables.is_empty(),
+        "a cancelled Adopting continuation must import no position: {tables:?}"
+    );
+    assert_eq!((*session, *lent), (99, OwnerId(777)));
+    assert!(
+        !after.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == cont_owner)
+        ),
+        "the continuation's owner must stay attached until the pool answered the return"
+    );
+
+    fix.push_completion(*return_id, Completion::Imported { pages: Vec::new() });
+    fix.sched.step();
     assert_eq!(
         fix.sched.handoff.imports.len(),
         1,
@@ -1345,12 +1381,6 @@ fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly
         "cancelling during Adopting must not leak adoptions_done"
     );
     let after = fix.flush_stamped_for(GroupId(0));
-    assert!(
-        !after.iter().any(
-            |(_, req)| matches!(req, PoolRequest::Import { owner, .. } if *owner == cont_owner)
-        ),
-        "cancelled Adopting continuation must NEVER submit a follow-up Request::Import"
-    );
     let detach_cont = after
         .iter()
         .find_map(|(pid, req)| match req {
@@ -2133,7 +2163,7 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
         )));
     }
 
-    // 3. `ImportPhase::Returning { token: Some(_) }` (unsubmitted `Handoff` transitioned to
+    // 3. `ImportPhase::Returning` of a request (unsubmitted `Handoff` transitioned to
     // zero-page return before its `Request::Attach` reply arrived):
     {
         let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
@@ -2156,7 +2186,7 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
             PoolRequest::Import { owner: o, .. } if *o == owner => Some(*pid),
             _ => None,
         });
-        // Transition the pending `Handoff` entry into `ImportPhase::Returning { token: Some(_) }`
+        // Transition the pending `Handoff` entry into `ImportPhase::Returning` of a request
         // as `return_failed_handoff` does before `Attach` replies.
         let pending = fix
             .sched
@@ -2174,7 +2204,9 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
                 home: pending.home,
                 lender: pending.lender,
                 held: pending.held,
-                phase: crate::scheduler::handoff::ImportPhase::Returning { token: Some(token) },
+                phase: crate::scheduler::handoff::ImportPhase::Returning {
+                    then: crate::scheduler::handoff::AfterReturn::Fail(token),
+                },
             },
         );
 

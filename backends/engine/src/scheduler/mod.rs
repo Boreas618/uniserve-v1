@@ -1509,6 +1509,7 @@ impl Scheduler {
             | Input::WakeShortage { .. }
             | Input::Lent(_)
             | Input::Imported(_)
+            | Input::Returned(_)
             | Input::Migrated(_)
             | Input::Loaded(_)
             | Input::Lost(_) => {
@@ -1576,7 +1577,9 @@ impl Scheduler {
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,
             Input::Lend { .. } | Input::Lent(_) => cost::Operation::Lend,
-            Input::Imported(_) | Input::ImportSubmitted { .. } => cost::Operation::Import,
+            Input::Imported(_) | Input::Returned(_) | Input::ImportSubmitted { .. } => {
+                cost::Operation::Import
+            }
         };
         let started = Instant::now();
         self.serving.take(input);

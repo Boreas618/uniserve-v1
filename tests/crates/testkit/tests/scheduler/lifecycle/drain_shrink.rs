@@ -571,6 +571,287 @@ fn a_drain_s_reply_comes_once_the_lease_of_its_unreturned_lend_passed() {
     );
 }
 
+/// A lending drain lends every request that runs at its deadline, one that has committed no
+/// position yet included: its lend holds none. The target that continues such a request imports
+/// nothing, so it gives the lend back and computes the request from its prompt. The drain, which
+/// waits for an answer to every lend it made and has no lease that ends one, is responded to
+/// once the target took both continuations, and both requests finish with their whole budget.
+#[test]
+fn a_lend_that_holds_no_position_is_returned_and_its_request_finishes_on_the_target() {
+    // Steps of one row: the second request runs without a step while the first prefills.
+    let lender = || Deployment::tokens().batch(1, 64).no_lease();
+    let mut first = lender().build();
+    let requests = [token(1, 2 * BLOCK, BUDGET), token(2, 2 * BLOCK, BUDGET)];
+    let ids = requests.clone().map(|request| first.submit(request));
+    first.step();
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(60, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    let lends = ids.map(|id| match first.terminal(id) {
+        Some(Event::Migratable {
+            cause: MigrationCause::Drain,
+            lend: Some(lend),
+            ..
+        }) => lend,
+        _ => panic!("request {} was not lent: {:?}", id.0, first.events(id)),
+    });
+    assert!(
+        lends.iter().any(|lend| lend.tokens == 0),
+        "the case lends a request that committed no position: {lends:?}"
+    );
+    let generated = ids.map(|id| first.tokens(id));
+    assert!(
+        !replied_within(&mut first, &replied, 20),
+        "the drain was responded to while its lends stood"
+    );
+
+    // The target continues both requests, as the daemon resubmits them with their lends.
+    let mut target = first.beside(lender());
+    for ((request, lend), generated) in requests.into_iter().zip(lends).zip(&generated) {
+        let mut continuation = request;
+        continuation.cache.resume = Some(proto::request::CacheResume {
+            epoch: 1,
+            request_id: continuation.request_id.0,
+            num_computed_tokens: lend.tokens,
+        });
+        continuation.lend = Some(lend);
+        continuation.generated_token_ids = generated.clone();
+        target.submit(continuation);
+    }
+    target.run_until(400, |harness| {
+        ids.iter()
+            .all(|id| matches!(harness.terminal(*id), Some(Event::Finished { .. })))
+    });
+    for (id, generated) in ids.into_iter().zip(&generated) {
+        let Some(Event::Finished {
+            reason,
+            completion_tokens,
+            ..
+        }) = target.terminal(id)
+        else {
+            panic!("request {} did not finish: {:?}", id.0, target.events(id));
+        };
+        assert_eq!(
+            (reason, completion_tokens),
+            (FinishReason::MaxTokens, BUDGET)
+        );
+        assert_eq!(
+            generated.len() + target.tokens(id).len(),
+            BUDGET,
+            "request {} was sent its whole budget once over both epochs",
+            id.0
+        );
+    }
+
+    // Every lend was answered: the predecessor's drain ends.
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after the target took its lends: {}",
+        first.summary()
+    );
+}
+
+/// A request cancelled while its lend is on the way to the pool is told of its end at once, and
+/// of no lend: no continuation will name the lend the pool then answers. The lender ends that
+/// lend itself, with the request's owner, so the drain, which has no lease to end a lend by, is
+/// responded to, and the pool holds nothing of the request.
+#[test]
+fn a_request_cancelled_while_its_lend_is_on_the_way_leaves_no_lend_standing() {
+    let mut harness = Deployment::tokens().no_lease().build();
+    let id = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Lend { .. }));
+    let replied = harness.drain_lending(harness.now());
+    harness.run_until(40, |harness| harness.pool.withheld() > 0);
+    harness.apply(Message::Cancel(id, FinishReason::Cancelled));
+    assert!(
+        matches!(
+            harness.terminal(id),
+            Some(Event::Finished {
+                reason: FinishReason::Cancelled,
+                ..
+            })
+        ),
+        "{:?}",
+        harness.events(id)
+    );
+    harness.pool.release();
+
+    assert!(
+        replied_within(&mut harness, &replied, 60),
+        "the drain was not responded to after its cancelled request's lend: {}",
+        harness.summary()
+    );
+    harness.settle(40);
+}
+
+/// A target whose Storage Server states no handoff transport cannot copy the pages of a lend
+/// that lies in other regions than its own: the continuation computes its prompt on the target.
+/// The lend is given back all the same, so the predecessor's drain, which has no lease to end a
+/// lend by, is responded to, and the request finishes with its whole budget.
+#[test]
+fn a_lend_whose_pages_no_transport_can_copy_is_returned_and_its_request_recomputes() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut first = Deployment::tokens().replica("first").no_lease().build();
+    let request = token(1, PROMPT, BUDGET);
+    let id = first.submit(request.clone());
+    first.run_until(40, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+
+    let mut target = first.beside(
+        Deployment::tokens()
+            .replica("target")
+            .no_lease()
+            .no_transports(),
+    );
+    let mut continuation = request;
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    let _batches = resubmitted(&mut target, continuation, generated.clone());
+    assert!(target.finished_with(id, FinishReason::MaxTokens));
+    assert_eq!(generated.len() + target.tokens(id).len(), BUDGET);
+
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after the target gave its lend up: {}",
+        first.summary()
+    );
+}
+
+/// A continuation whose import the pool refuses computes its prompt on the target. The lend
+/// still stands at the pool then, and the continuation is the one that answers it: it gives the
+/// lend back, so the predecessor's drain, which has no lease to end a lend by, is responded to,
+/// and the request finishes with its whole budget.
+#[test]
+fn a_lend_whose_import_the_pool_refuses_is_returned_and_its_request_recomputes() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut first = Deployment::tokens().replica("first").no_lease().build();
+    let request = token(1, PROMPT, BUDGET);
+    let id = first.submit(request.clone());
+    first.run_until(40, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+
+    // A target of other regions takes none of the lent blocks in place: its import copies them.
+    // The pool refuses every import that names a position, and takes one that names none.
+    let mut target = first.beside(Deployment::tokens().replica("target").no_lease());
+    target.pool.refuse(|request| {
+        matches!(request, Request::Import { tables, .. } if !tables.is_empty())
+            .then_some(storage::runtime::Cause::Position)
+    });
+    let mut continuation = request;
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    let _batches = resubmitted(&mut target, continuation, generated.clone());
+    assert!(
+        target
+            .responses()
+            .iter()
+            .any(|(request, completion)| matches!(
+                (request, completion),
+                (Request::Import { tables, .. }, Completion::Refused { .. }) if !tables.is_empty()
+            )),
+        "the case has the pool refuse the continuation's import"
+    );
+    assert!(target.finished_with(id, FinishReason::MaxTokens));
+    assert_eq!(generated.len() + target.tokens(id).len(), BUDGET);
+
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after the pool refused the import of its lend: {}",
+        first.summary()
+    );
+}
+
+/// A continuation cancelled while it takes its lend's committed blocks in place never reaches
+/// its import. The lend still stands then, and the continuation is the one that answers it: it
+/// gives the lend back before it is forgotten, so the predecessor's drain, which has no lease to
+/// end a lend by, is responded to.
+#[test]
+fn a_continuation_cancelled_while_it_takes_its_lend_s_blocks_returns_the_lend() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut first = Deployment::tokens().no_lease().build();
+    let request = token(1, PROMPT, BUDGET);
+    let id = first.submit(request.clone());
+    first.run_until(40, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+
+    let mut target = first.beside(Deployment::tokens().no_lease());
+    target
+        .pool
+        .withhold(|request, _| matches!(request, Request::Take { .. }));
+    let mut continuation = request;
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    continuation.generated_token_ids = generated;
+    target.submit(continuation);
+    target.run_until(40, |harness| harness.pool.withheld() > 0);
+    target.apply(Message::Cancel(id, FinishReason::Cancelled));
+    target.pool.release();
+    assert!(target.finished_with(id, FinishReason::Cancelled));
+    // The pool's answers to the takes and to what follows them reach the scheduler.
+    target.run(20);
+
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after its lend's continuation was cancelled: {}",
+        first.summary()
+    );
+}
+
 /// The running requests of a lending drain (to an epoch of another layout, which gives the
 /// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
 /// each on the owner it held before the drain: none is preempted, ended early or lent.
@@ -1075,11 +1356,9 @@ fn cross_replica_pd_import_commits_multiple_full_blocks_and_cross_representation
 }
 
 /// When `Resume` cancels a shrinking lending drain with `kv_cache_config.lease == None` (the
-/// production default where lends live until explicitly returned), the scheduler must actively
-/// return every standing drain lend through the real `BufferPool` using a fresh transient
-/// (`moving == false`) owner rather than reusing the lent (`moving == true`) owner—which
-/// `BufferPool::import`'s `settled()` guard rejects with `Cause::Owner`. Once returned, the lend
-/// is released in `BufferPool`, fresh requests continue cleanly, and a subsequent shrinking drain
+/// production default where lends live until explicitly returned), the scheduler ends every
+/// standing lend of the drain itself: the lend is released in the real `BufferPool` with the lent
+/// owner's pages and slot row, fresh requests continue cleanly, and a subsequent shrinking drain
 /// can reclaim all arena pages back to zero with zero leaked lends.
 #[test]
 fn resume_cancelling_drain_with_no_lease_returns_standing_lend_in_real_buffer_pool() {
@@ -1110,66 +1389,11 @@ fn resume_cancelling_drain_with_no_lease_returns_standing_lend_in_real_buffer_po
         "drain must not reply while an unbounded-lease lend stands"
     );
 
-    let before_resume = harness.taken().len();
-    let responses_before = harness.responses().len();
     harness.apply(Message::Resume);
     harness.settle(40);
 
-    let after_resume = &harness.taken()[before_resume..];
-    let lent_owner = OwnerId(lend.owner);
-    let transient = after_resume
-        .iter()
-        .find_map(|req| match req {
-            Request::Import {
-                owner,
-                lender,
-                tables,
-                follow: false,
-                ..
-            } if lender.session == lend.session
-                && lender.owner == lent_owner
-                && tables.is_empty() =>
-            {
-                Some(*owner)
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!("Resume must submit a zero-page give-back Import for standing drain lend: {after_resume:?}")
-        });
-    assert_ne!(
-        transient, lent_owner,
-        "give-back Import must use a fresh settled transient owner, not the lent moving owner"
-    );
     assert!(
-        after_resume
-            .iter()
-            .any(|req| matches!(req, Request::Attach { owner, .. } if *owner == transient)),
-        "transient return owner must be attached before Import: {after_resume:?}"
-    );
-    assert!(
-        after_resume
-            .iter()
-            .any(|req| matches!(req, Request::Detach { owner, .. } if *owner == transient)),
-        "transient return owner must be detached after Import: {after_resume:?}"
-    );
-
-    let new_responses = &harness.responses()[responses_before..];
-    assert!(
-        new_responses.iter().any(|(req, comp)| matches!(
-            (req, comp),
-            (
-                Request::Import { owner, lender, tables, follow: false, .. },
-                Completion::Imported { .. },
-            ) if *owner == transient
-                && lender.session == lend.session
-                && lender.owner == lent_owner
-                && tables.is_empty()
-        )),
-        "real BufferPool must accept the transient zero-page Import (not reject with Cause::Owner): {new_responses:?}"
-    );
-    assert!(
-        !harness.pool.give_back(lend.session, lent_owner),
+        !harness.pool.give_back(lend.session, OwnerId(lend.owner)),
         "standing drain lend must already be released in the real BufferPool"
     );
 
@@ -1191,6 +1415,97 @@ fn resume_cancelling_drain_with_no_lease_returns_standing_lend_in_real_buffer_po
             .any(|req| matches!(req, Request::SetTarget { bytes: 0, .. })),
         "subsequent shrinking drain did not shrink KV arena to zero"
     );
+}
+
+/// A rollback under full load: the drain lent a request on every slot of the group, and the
+/// update is rolled back before its target took any of them, so every slot row is a lent
+/// owner's when `Resume` cancels the drain. The lender ends each standing lend without a slot
+/// row of its own, the continuations the daemon routes back find their rows free, and every
+/// request finishes with its whole budget, the pool holding nothing of any of them afterwards.
+#[test]
+fn a_rollback_at_full_load_ends_every_standing_lend_and_finishes_every_request() {
+    const SLOTS: u32 = 4;
+    let deployment = || Deployment::tokens().slots(SLOTS).kv_units(1024).no_lease();
+    let mut first = deployment().build();
+    let requests: Vec<_> = (1..=u64::from(SLOTS))
+        .map(|id| token(id, 2 * BLOCK, BUDGET))
+        .collect();
+    let ids: Vec<RequestId> = requests
+        .iter()
+        .map(|request| first.submit(request.clone()))
+        .collect();
+    first.run_until(60, |harness| {
+        ids.iter().all(|id| harness.tokens(*id).len() >= 2)
+    });
+
+    let _replied = first.drain_lending(first.now());
+    first.run_until(60, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    let lends: Vec<Lend> = ids
+        .iter()
+        .map(|id| match first.terminal(*id) {
+            Some(Event::Migratable {
+                cause: MigrationCause::Drain,
+                lend: Some(lend),
+                ..
+            }) => lend,
+            _ => panic!("request {} was not lent: {:?}", id.0, first.events(*id)),
+        })
+        .collect();
+    let generated: Vec<Vec<u32>> = ids.iter().map(|id| first.tokens(*id)).collect();
+
+    // The target is rolled back before it took a continuation: the predecessor serves again.
+    let target = first.beside(deployment());
+    let mut first = target.roll_back();
+    first.apply(Message::Resume);
+
+    // The daemon routes each continuation, with its lend, to the epoch that serves.
+    for ((request, lend), generated) in requests.into_iter().zip(&lends).zip(&generated) {
+        let mut continuation = request;
+        continuation.cache.resume = Some(proto::request::CacheResume {
+            epoch: 1,
+            request_id: continuation.request_id.0,
+            num_computed_tokens: lend.tokens,
+        });
+        continuation.lend = Some(lend.clone());
+        continuation.generated_token_ids = generated.clone();
+        first.submit(continuation);
+    }
+    first.run_until(600, |harness| {
+        ids.iter()
+            .all(|id| matches!(harness.terminal(*id), Some(Event::Finished { .. })))
+    });
+    for id in &ids {
+        let Some(Event::Finished {
+            reason,
+            completion_tokens,
+            ..
+        }) = first.terminal(*id)
+        else {
+            panic!("request {} did not finish: {:?}", id.0, first.events(*id));
+        };
+        assert_eq!(
+            (reason, completion_tokens),
+            (FinishReason::MaxTokens, BUDGET)
+        );
+        assert_eq!(
+            first.tokens(*id).len(),
+            BUDGET,
+            "request {} was sent its whole budget once over both of its lives",
+            id.0
+        );
+    }
+
+    // No lend stands, and no slot row or private block is left of any request.
+    first.settle(60);
+    for lend in &lends {
+        assert!(
+            !first.pool.give_back(lend.session, OwnerId(lend.owner)),
+            "the lend of owner {} still stood after the rollback",
+            lend.owner
+        );
+    }
 }
 
 /// A same-layout successor that continues a lent drain request bypasses prefix-cache `Map`

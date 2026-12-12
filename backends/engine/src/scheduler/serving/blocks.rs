@@ -10,7 +10,7 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::block_tracker::Pinning;
-use super::super::handoff::{BlockRanges, ImportPhase, ImportTransfer, MoveStage};
+use super::super::handoff::{AfterReturn, BlockRanges, ImportPhase, ImportTransfer, MoveStage};
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
 use super::super::{PendingImport, Scheduler};
@@ -1231,16 +1231,18 @@ impl Scheduler {
     /// commit publishes ([`Scheduler::checkpoint`]).
     pub(super) fn import(&mut self, import: hlse_core::serving::Import) {
         let id = import.request();
+        // The request ended before its import reached the pool (a cancellation while its lent
+        // blocks were taken in place): the import is given up, and its lend answered.
         if self.serving.view(id).is_none() {
-            if let Some(owner) = self
+            let owner = self
                 .requests
                 .get(&id)
                 .and_then(|entry| entry.owner)
-                .map(|(owner, _)| owner)
-            {
-                self.release_adopted(owner);
+                .map(|(owner, _)| owner);
+            match owner {
+                Some(owner) => self.give_up_import(owner, import),
+                None => self.take(import.failed()),
             }
-            self.take(import.failed());
             return;
         }
         let Some(entry) = self.requests.get(&id) else {
@@ -1286,22 +1288,35 @@ impl Scheduler {
         }
         // The pages are read over the first transport the session's Storage Server crosses
         // hosts by; a server that states none imports nothing when bytes must copy, and the
-        // request computes its prompt here. When `tables` is empty (every prompt block was already
-        // streamed or adopted), submit the zero-page `Request::Import` anyway so the Storage
-        // Server explicitly returns the standing lend (same-host `give_back` or cross-host
-        // `Request::Return`) instead of leaking the prefill owner until lease expiry.
+        // request computes its prompt here. Either way the lend is answered: when `tables` is
+        // empty (every prompt block was already streamed or adopted), or when no transport
+        // copies them, the zero-page `Request::Import` is submitted so the Storage Server
+        // explicitly returns the standing lend (same-host `give_back` or cross-host
+        // `Request::Return`), which with no lease nothing else ends.
         let transport = match self.handoff.transports.first().copied() {
             Some(transport) => transport,
             None if tables.is_empty() => runtime::TransportCode(0),
             None => {
                 tracing::warn!(
                     request = id.0,
-                    "the Storage Server states no handoff transport: the request computes its \
-                     prompt here"
+                    "the Storage Server states no handoff transport: the lend is returned and \
+                     the request computes its prompt here"
                 );
-                self.count_import(None);
-                self.release_adopted(owner);
-                self.take(import.failed());
+                let request = runtime::Request::Import {
+                    owner,
+                    tables,
+                    lender: self.runtime_lender(&lend),
+                    follow: false,
+                    transport: runtime::TransportCode(0),
+                    trace,
+                };
+                self.return_failed_handoff(
+                    owner,
+                    import.group() as usize,
+                    Some((lend.session, OwnerId(lend.owner))),
+                    import,
+                    request,
+                );
                 return;
             }
         };
@@ -1366,6 +1381,67 @@ impl Scheduler {
             },
         );
         self.submit_roomed_imports();
+    }
+
+    /// `Return` (the borrower's side of a lend): the request imports none of the positions its
+    /// lend holds, because the lend holds none or the request maps them all, so no import of the
+    /// machine names the lend and it would stand at its lender, whose drain waits for an answer
+    /// to every lend it made. The request's owner submits the zero-page `Request::Import` that
+    /// has the Storage Server give the lend back (same-host `give_back` or cross-host
+    /// `Request::Return`), as an import whose every block was taken in place does. The owner
+    /// takes no other request until the pool answered, and the machine asks the model about the
+    /// request only then ([`hlse_core::serving::Return::returned`]).
+    pub(super) fn give_lend_back(&mut self, token: hlse_core::serving::Return) {
+        let id = token.request();
+        let named = self.requests.get(&id).and_then(|entry| {
+            let (owner, _) = entry.owner?;
+            let lend = entry.input.lend.clone()?;
+            Some((owner, lend, entry.input.trace))
+        });
+        let Some((owner, lend, trace)) = named else {
+            self.take(token.returned());
+            return;
+        };
+
+        // The positions the owner holds from a pre-copy holder it took are not the request's:
+        // it computes its positions here, and its steps' `Grow`s place them anew.
+        self.release_adopted(owner);
+
+        let lender = self.runtime_lender(&lend);
+        let transport = self
+            .handoff
+            .transports
+            .first()
+            .copied()
+            .unwrap_or(runtime::TransportCode(0));
+        tracing::info!(
+            request = id.0,
+            session = lend.session,
+            owner = lend.owner,
+            tokens = lend.tokens,
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+            "a handoff's lend is returned: the request imports none of its positions"
+        );
+        self.pair.submit(runtime::Request::Import {
+            owner,
+            tables: Vec::new(),
+            lender,
+            follow: false,
+            transport,
+            trace,
+        });
+        self.handoff.imports.insert(
+            owner,
+            PendingImport {
+                owner,
+                home: token.group() as usize,
+                lender: Some((lend.session, OwnerId(lend.owner))),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Returning {
+                    then: AfterReturn::Resume(token),
+                },
+            },
+        );
     }
 
     /// Lands a completed (or zero-copy already-held) handoff import into the serving machine,
@@ -1548,28 +1624,26 @@ impl Scheduler {
         }
     }
 
-    /// Explicitly returns a standing lend on THIS scheduler's own session by reusing
-    /// [`Self::return_unattached_lend`] with a fresh transient (`moving == false`) owner so
-    /// `BufferPool::import` passes `settled(client, owner)` and executes `give_back` to release
-    /// both `handoffs.lends` and the lent owner's GPU KV pages under `kv_cache_config.lease == None`.
-    pub(in crate::scheduler) fn return_own_lend(&mut self, lent_owner: OwnerId) {
-        self.return_unattached_lend(&proto::request::Lend {
-            endpoint: None,
-            session: self.handoff.session,
-            owner: lent_owner.0,
-            tokens: 0,
-            stored: 0,
-            root: None,
+    /// Ends a standing lend of this scheduler's own session that no continuation is to take:
+    /// the lend of a drain that `Scheduler::resume()` cancelled. The lender detaches the lent
+    /// owner, and the pool ends the lend with it, releasing the owner's pages and its slot row
+    /// under `kv_cache_config.lease == None` too. The `Detach` needs no slot row of its own: at
+    /// a rollback under full load every row of the group is a lent owner's, and the rows come
+    /// free only as these lends end. The row counts on its group until the pool answered
+    /// ([`Scheduler::detached`], [`HandoffState::standing`]).
+    pub(in crate::scheduler) fn end_own_lend(&mut self, lent_owner: OwnerId) {
+        self.pair.submit(runtime::Request::Detach {
+            owner: lent_owner,
+            after: Vec::new(),
         });
     }
 
-    /// Explicitly returns a standing lend carried by a request that was rejected or cancelled
-    /// before ever attaching a borrower owner (`admit.rs::arrive`, `exceeds_capacity`, schedule
-    /// rejection, waiting `cancel`, or `end_waiting`), or a standing drain lend cancelled by
-    /// `Scheduler::resume()`. Queues the lend and drains via [`Self::flush_pending_returns`]
-    /// whenever a worker group has an open slot (`group_slot_demand < open_slots`), ensuring zero
-    /// slot overbooking and zero leaked lends (same-host `give_back` or cross-host
-    /// `Request::Return`).
+    /// Explicitly returns a standing lend of another session carried by a request that was
+    /// rejected or cancelled before ever attaching a borrower owner (`admit.rs::arrive`,
+    /// `exceeds_capacity`, schedule rejection, waiting `cancel`, or `end_waiting`). Queues the
+    /// lend and drains via [`Self::flush_pending_returns`] whenever a worker group has an open
+    /// slot (`group_slot_demand < open_slots`), ensuring zero slot overbooking and zero leaked
+    /// lends (same-host `give_back` or cross-host `Request::Return`).
     pub(in crate::scheduler) fn return_unattached_lend(&mut self, lend: &proto::request::Lend) {
         self.handoff.pending_returns.push_back(lend.clone());
         self.flush_pending_returns();
@@ -1577,10 +1651,10 @@ impl Scheduler {
 
     /// Launches transient zero-page `Attach` + `Import { tables: [] }` + `Detach` return cycles
     /// for queued lends while any worker group has an open slot beyond `group_slot_demand`. A
-    /// return waits as every attach does while its group's region holds rows past the backed
-    /// slots: a promotion for a rollback leaves the standing lends' rows in a region otherwise
-    /// cut to the slots the ranks could map again, where the transient owner would find no free
-    /// row, and the returns go out once the engine mapped the step pages and stated them.
+    /// return waits as every attach does: while its group's region holds rows past the backed
+    /// slots, and while every row is taken, the rows of this scheduler's own standing lends
+    /// included, which the pool frees only as those lends end. A transient owner the pool
+    /// attached nowhere would have its return refused.
     pub(in crate::scheduler) fn flush_pending_returns(&mut self) {
         while let Some(home) = (0..self.groups.len())
             .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].open_slots())
@@ -1614,17 +1688,59 @@ impl Scheduler {
                     home,
                     lender: Some((lend.session, OwnerId(lend.owner))),
                     held: BlockRanges::default(),
-                    phase: ImportPhase::Returning { token: None },
+                    phase: ImportPhase::Returning {
+                        then: AfterReturn::Detach(lend),
+                    },
                 },
             );
         }
+    }
+
+    /// Gives up the import `token` of a request that ended before the import reached the pool,
+    /// on the owner `owner` it took its lent blocks with. The lend the request names stands
+    /// until this scheduler answers it, so the request's owner, which it keeps until the machine
+    /// forgets it, returns the lend, and the import fails in the machine once the pool answered
+    /// ([`Self::return_failed_handoff`]). An owner that is the request's no more holds only
+    /// what it took: that is released, and the import fails at once.
+    pub(super) fn give_up_import(&mut self, owner: OwnerId, token: hlse_core::serving::Import) {
+        let named = self.requests.get(&token.request()).and_then(|entry| {
+            let (held, _) = entry.owner?;
+            let lend = entry.input.lend.clone()?;
+            (held == owner).then_some((lend, entry.input.trace))
+        });
+        let Some((lend, trace)) = named else {
+            self.release_adopted(owner);
+            self.take(token.failed());
+            return;
+        };
+
+        let request = runtime::Request::Import {
+            owner,
+            tables: Vec::new(),
+            lender: self.runtime_lender(&lend),
+            follow: false,
+            transport: self
+                .handoff
+                .transports
+                .first()
+                .copied()
+                .unwrap_or(runtime::TransportCode(0)),
+            trace,
+        };
+        self.return_failed_handoff(
+            owner,
+            token.group() as usize,
+            Some((lend.session, OwnerId(lend.owner))),
+            token,
+            request,
+        );
     }
 
     /// Returns a lender's standing lend through a zero-page `Request::Import { tables: Vec::new(),
     /// follow: false }` before failing `token` in `Serving`, so a cancelled, expired, or
     /// unrecoverable handoff never strands the lender waiting on a lease timeout (especially when
     /// `kv_cache_config.lease` is unset).
-    fn return_failed_handoff(
+    pub(super) fn return_failed_handoff(
         &mut self,
         owner: OwnerId,
         home: usize,
@@ -1655,7 +1771,9 @@ impl Scheduler {
                     home,
                     lender,
                     held: BlockRanges::default(),
-                    phase: ImportPhase::Returning { token: Some(token) },
+                    phase: ImportPhase::Returning {
+                        then: AfterReturn::Fail(token),
+                    },
                 },
             );
         } else {
@@ -2748,7 +2866,8 @@ impl Scheduler {
             return;
         };
 
-        if adopted_follower.is_none() && self.groups[to].held >= self.groups[to].open_slots() {
+        let taken = self.groups[to].held.saturating_add(self.lent_rows(to));
+        if adopted_follower.is_none() && taken >= self.groups[to].open_slots() {
             if let ImportPhase::Moving { stage, .. } = &mut moving_entry.phase {
                 *stage = MoveStage::WaitingSlot { began };
             }
@@ -2853,10 +2972,11 @@ impl Scheduler {
         }
         waiting.sort_unstable_by_key(|&(began, owner, _)| (began, owner.0));
         for (began, from, to) in waiting {
+            let lent = self.lent_rows(to);
             if self
                 .groups
                 .get(to)
-                .is_none_or(|group| group.held >= group.open_slots())
+                .is_none_or(|group| group.held.saturating_add(lent) >= group.open_slots())
             {
                 continue;
             }
@@ -2938,7 +3058,7 @@ impl Scheduler {
     }
 
     /// Single reclamation entry point for all active request-owned imports in `HandoffState::imports`
-    /// (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving` across `Lending`,
+    /// (`Adopting`, `Handoff`, a request's `Returning`, and `Moving` across `Lending`,
     /// `WaitingSlot`, `Importing`, and `Committing`), called from [`Scheduler::forget`].
     ///
     /// Returns `(dropped_handoff, dropped_active_transfer)` so `forget` can wake shortage-waiting
@@ -2955,8 +3075,10 @@ impl Scheduler {
                         entry.phase,
                         ImportPhase::Adopting { .. }
                             | ImportPhase::Handoff { .. }
-                            | ImportPhase::Returning { token: Some(_) }
                             | ImportPhase::Moving { .. }
+                    ) || matches!(
+                        &entry.phase,
+                        ImportPhase::Returning { then } if then.request().is_some()
                     )
                 })
             })
@@ -2969,7 +3091,7 @@ impl Scheduler {
             return (false, false);
         };
         match pending.phase {
-            ImportPhase::Adopting { .. } | ImportPhase::Returning { token: Some(_) } => {
+            ImportPhase::Adopting { .. } | ImportPhase::Returning { .. } => {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
