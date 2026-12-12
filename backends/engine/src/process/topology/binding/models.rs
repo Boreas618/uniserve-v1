@@ -601,8 +601,34 @@ impl WeightBinding {
             .map(|(key, _)| key.clone())
             .collect();
 
+        // The model opens under the target's kernel sources: a module may name kernel files the
+        // serving generation does not hold, which its open resolves even on the meta device.
+        // The generation is the rank's serving one with those sources, as a kernel generation's
+        // preparation keys its open.
+        let serving_kernels =
+            rank.worker()?
+                .call("reading the generation the rank serves", |runners| {
+                    runners
+                        .first()
+                        .map(|runner| runner.graphs().kernels())
+                        .ok_or(Error::State("the rank holds no runner"))
+                })?;
+        let sources = crate::modules::sources(
+            &target.builtins,
+            target.package.as_ref(),
+            Some(serving_kernels.sources()),
+        )?;
+        let kernels = serving_kernels
+            .next(serving_kernels.number())
+            .with_sources(Arc::new(sources));
+        let context = ops::Context::meta(None);
+        context.set_kernels(Arc::new(kernels));
+
         let meta = MetaWeights::new();
-        rank.model.model(target, &meta).map_err(Error::Invalid)?;
+        {
+            let _entered = context.enter();
+            rank.model.model(target, &meta).map_err(Error::Invalid)?;
+        }
 
         // A key the load reaches twice (two modules sharing a weight) is one weight.
         let mut seen = HashSet::new();
