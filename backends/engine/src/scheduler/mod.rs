@@ -1045,6 +1045,14 @@ impl Scheduler {
                     self.schedule.switch(*prepared).map_err(Error::Schedule)
                 });
                 if switched.is_ok() {
+                    // While the trial runs, commits keep the blocks they fill private, so no
+                    // request of the kept generation can map what the trial computed. Those
+                    // blocks hold writable pages only until publication resumes: each request's
+                    // first commit after `CommitSchedule` (or a rollback that trusts the trial)
+                    // publishes them (the context layer's `Request::published` watermark), and an
+                    // untrusted rollback preempts the request, which gives them up unpublished.
+                    // The writable room one trial's blocks need comes from the dual-arena
+                    // expansion, in which the read-only arena's unheld blocks yield to it.
                     self.lifecycle.generation_trial = true;
                     self.take(Input::SetPublishing { publishing: false });
                     self.perform();

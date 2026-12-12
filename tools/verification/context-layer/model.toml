@@ -76,6 +76,7 @@ hazards = [
   { module = "MC_Disagg", hazards = "ImportStated", expected = "Snapshotted|Keyed" },
   { module = "MC_NoWrite", hazards = "PublishNoWrite", expected = "WriteAround" },
   { module = "MC_Pause", hazards = "PublishNoWrite", expected = "WriteAround" },
+  { module = "MC_Pause", hazards = "PausedAdvances", expected = "Handed" },
   { module = "MC_Tail", hazards = "TailHeld", expected = "Isolated|TailPrivate|Coherent" },
   { module = "MC_Tail", hazards = "TailAhead", expected = "Published" },
 ]
@@ -92,7 +93,7 @@ witnesses = [
   { module = "MC_Mtp", names = ["NoHit", "NoRejected", "NoReused"] },
   { module = "MC_Tenants", names = ["NoHit", "NoSnapshotHit", "NoReused"] },
   { module = "MC_Replace", names = ["NoReplaced", "NoReplacedAdmitted", "NoRolledBack", "NoRollbackHit", "NoHit", "NoSnapshotHit"] },
-  { module = "MC_Pause", names = ["NoPaused", "NoPausedCommit", "NoReplaced", "NoHit", "NoSnapshotHit"] },
+  { module = "MC_Pause", names = ["NoPaused", "NoPausedCommit", "NoBackfilled", "NoReplaced", "NoHit", "NoSnapshotHit"] },
   { module = "MC_GroupFault", names = ["NoFaultSpared", "NoFaultCommit"] },
   { module = "MC_Tier", names = ["NoStored", "NoDemoted", "NoLoaded", "NoTierHit", "NoTierLearned", "NoSnapshotHit"] },
   { module = "MC_Disagg", names = ["NoImported", "NoImportCommit", "NoImportLost", "NoHit", "NoSnapshotHit"] },

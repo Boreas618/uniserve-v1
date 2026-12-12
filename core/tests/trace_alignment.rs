@@ -3798,6 +3798,10 @@ impl ContextsDriver {
                 Json::Arr(reqs.iter().map(|q| Json::usize(q.n)).collect()),
             ),
             (
+                "published",
+                Json::Arr(reqs.iter().map(|q| Json::usize(q.published)).collect()),
+            ),
+            (
                 "grp",
                 Json::Arr(reqs.iter().map(|q| Json::usize(q.group)).collect()),
             ),

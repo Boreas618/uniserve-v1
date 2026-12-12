@@ -74,11 +74,12 @@ pub open(crate) spec fn commit_landing(pre: Contexts, r: int) -> bool {
 }
 
 /// The first block index of appended context `c` a commit of `p` can change. Every block
-/// below it lies within the committed positions less the window: under Filled and Windowed
-/// it is shared (and stays, the window not passing it) or empty.
+/// below it lies within `commit_from` less the window: under Filled and Windowed it is shared
+/// (and stays, the window not passing it), empty, or a private block an earlier commit handed
+/// the pool already.
 pub open(crate) spec fn commit_lo(pre: Contexts, p: Request, c: int) -> int {
     let w = pre.decls@[c].window as int;
-    let n = p.n as int;
+    let n = commit_from(pre, p, c);
     (if n >= w { n - w } else { 0 }) / (pre.block_size as int)
 }
 
@@ -210,11 +211,13 @@ pub open(crate) spec fn commit_landed(
     &&& if r2.len() >= pre.max_len as int {
         &&& q.state == RequestState::Done
         &&& q.n == 0
+        &&& q.published == 0
         &&& q.steps@.len() == 0
         &&& spec_cells_released(q, b)
     } else {
         &&& q.state == RequestState::Running
         &&& q.n as int == m
+        &&& q.published as int == commit_published(pre, p)
         &&& q.steps@ == commit_rest(p)
         &&& q.live@ == p.live@
         &&& q.lval@ == p.lval@
@@ -405,16 +408,18 @@ pub(crate) proof fn lemma_commit_outside(
     lemma_landing(pre, r);
     let b = pre.block_size as int;
     let n = p.n as int;
+    let f = commit_from(pre, p, c);
     let w = pre.decls@[c].window as int;
     let u = spec_upper_c(p, pre.decls@[c].ahead as nat);
-    let x = if n >= w { n - w } else { 0 };
+    let x = if f >= w { f - w } else { 0 };
     let lo = commit_lo(pre, p, c);
     let hi = commit_hi(pre, p, c);
     assert(lo == x / b);
+    assert(f <= n && (w > 0 ==> f == n));
     assert(u >= n);
 
     // `hi` is the least block index whose first position is at or past the reservation's end,
-    // and `lo` the greatest whose block ends within `n - w`.
+    // and `lo` the greatest whose block ends within `f - w`.
     lemma_div_floor(u + b - 1, b);
     lemma_div_floor(x, b);
     assert(hi * b >= u);
@@ -435,7 +440,7 @@ pub(crate) proof fn lemma_commit_outside(
             // nothing), which no window reads past. It stays, neither dropped nor handed the
             // pool again.
             assert(k < lo);
-            assert((k + 1) * b <= n);
+            assert((k + 1) * b <= f);
             assert(w == 0);
             assert(!commit_passed(pre, p, c, k));
             assert(n <= commit_reserved(pre, p, c));
@@ -450,9 +455,9 @@ pub(crate) proof fn lemma_commit_outside(
     }
 }
 
-/// A block `k` in the untouched middle of a sliding window (`k < n / b`, still within the
-/// window after advancing to `kept`) is neither passed by the window nor newly filled nor
-/// dropped: it stays unchanged and adds nothing to the catalogue.
+/// A block `k` in the untouched middle of a sliding window (`k < commit_from / b`, still within
+/// the window after advancing to `kept`) is neither passed by the window nor taken by the commit
+/// nor dropped: it stays unchanged and adds nothing to the catalogue.
 #[verifier::spinoff_prover]
 proof fn lemma_commit_window_mid(
     pre: Contexts,
@@ -468,7 +473,7 @@ proof fn lemma_commit_window_mid(
         0 <= c < pre.decls@.len(),
         pre.decls@[c].kind == Kind::Append,
         0 <= k < pre.num_indices as int,
-        k < (pre.reqs@[r].n as int) / (pre.block_size as int),
+        k < commit_from(pre, pre.reqs@[r], c) / (pre.block_size as int),
         pre.decls@[c].window == 0
             || (pre.reqs@[r].steps@[0].committed_pos as int) < pre.decls@[c].window as int
             || k >= ((pre.reqs@[r].steps@[0].committed_pos as int) - pre.decls@[c].window as int)
@@ -482,12 +487,14 @@ proof fn lemma_commit_window_mid(
     lemma_landing(pre, r);
     let b = pre.block_size as int;
     let n = p.n as int;
+    let f = commit_from(pre, p, c);
     let w = pre.decls@[c].window as int;
     let kept = p.steps@[0].committed_pos as int;
 
-    lemma_div_floor(n, b);
-    assert((k + 1) * b <= n) by (nonlinear_arith)
-        requires b >= 1, k < n / b, (n / b) * b <= n;
+    lemma_div_floor(f, b);
+    assert((k + 1) * b <= f) by (nonlinear_arith)
+        requires b >= 1, k < f / b, (f / b) * b <= f;
+    assert(f <= n);
     assert(k * b < (k + 1) * b) by (nonlinear_arith)
         requires b >= 1;
     assert(n < kept && kept <= commit_reserved(pre, p, c));
@@ -775,7 +782,9 @@ struct CommitEnv<'a> {
     adopted: &'a [CellRange],
     computation: Key,
     b: usize,
-    n: usize,
+    /// The committed position past which the walk takes the blocks it hands the pool
+    /// (`commit_from`); the committed positions `n` for a context it does not walk.
+    from: usize,
     kept: usize,
     suppress_publish: bool,
     _pre: Ghost<Contexts>,
@@ -1218,6 +1227,7 @@ impl Contexts {
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
+                req.published == p.published,
                 req.skip_reading_prefix_cache == p.skip_reading_prefix_cache,
                 req.no_write == p.no_write,
                 req.group == p.group,
@@ -1283,7 +1293,7 @@ impl Contexts {
                     adopted,
                     computation,
                     b,
-                    n,
+                    from: if decl.window == 0 && req.published < n { req.published } else { n },
                     kept,
                     suppress_publish,
                     _pre: Ghost(pre),
@@ -1311,7 +1321,7 @@ impl Contexts {
                     adopted,
                     computation,
                     b,
-                    n,
+                    from: n,
                     kept,
                     suppress_publish,
                     _pre: Ghost(pre),
@@ -1435,6 +1445,7 @@ impl Contexts {
             // The request reached its length: it ends, and the steps behind it go.
             self.reqs[r].state = RequestState::Done;
             self.reqs[r].n = 0;
+            self.reqs[r].published = 0;
             self.reqs[r].steps = Vec::new();
             proof {
                 assert forall|rr: int, cc: int, kk: int|
@@ -1505,6 +1516,14 @@ impl Contexts {
             }
         } else {
             req.n = kept;
+            // While publication is suspended a request that writes keeps the watermark it held,
+            // so the first commit after publication resumes hands the pool the blocks this one
+            // kept private (`commit_published`).
+            req.published = if !self.publishing && !req.no_write {
+                if req.published < n { req.published } else { n }
+            } else {
+                kept
+            };
             req.pval = Ghost(commit_pval(pre, p, req.tab@));
             self.reqs.set_and_swap(r, &mut req);
             proof {
@@ -1701,7 +1720,7 @@ proof fn lemma_commit_tail_count(
             decl.kind == Kind::Append,
             env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
-            env.n == env._pre@.reqs@[env._r@].n,
+            env.from as int == commit_from(env._pre@, env._pre@.reqs@[env._r@], bounds.c as int),
             bounds.upper as int == spec_upper(env._pre@.reqs@[env._r@]),
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
             env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
@@ -1759,7 +1778,7 @@ proof fn lemma_commit_tail_count(
         let rest_bound = bounds.rest_bound;
         let rest_len = bounds.rest_len;
         let b = env.b;
-        let n = env.n;
+        let from = env.from;
         let kept = env.kept;
         let ghost pre = env._pre@;
         let ghost r = env._r@;
@@ -1785,8 +1804,8 @@ proof fn lemma_commit_tail_count(
                     (x / bi) * bi <= x,
                     x <= ni * bi + bi - 1;
         }
-        let lo = (if n >= w { n - w } else { 0 }) / b;
-        let adv = n / b;
+        let lo = (if from >= w { from - w } else { 0 }) / b;
+        let adv = from / b;
         let hi = (upper + ahead + b - 1) / b;
         let reserved = kept + rest_bound + if rest_len > 0 { ahead } else { 0 };
         let slide_raw = if w > 0 && kept >= w { (kept - w) / b } else { lo };
@@ -1795,10 +1814,10 @@ proof fn lemma_commit_tail_count(
             assert(reserved as int == commit_reserved(pre, p, c as int));
             assert(lo as int == commit_lo(pre, p, c as int));
             assert(hi as int == commit_hi(pre, p, c as int));
-            lemma_div_is_ordered(if n >= w { n - w } else { 0 }, n as int, bi);
-            lemma_div_is_ordered(n as int, upper as int + ahead as int + bi - 1, bi);
+            lemma_div_is_ordered(if from >= w { from - w } else { 0 }, from as int, bi);
+            lemma_div_is_ordered(from as int, upper as int + ahead as int + bi - 1, bi);
             if w > 0 && kept >= w {
-                lemma_div_is_ordered(if n >= w { n - w } else { 0 }, (kept - w) as int, bi);
+                lemma_div_is_ordered(if from >= w { from - w } else { 0 }, (kept - w) as int, bi);
             }
             assert(lo <= slide_hi && slide_hi <= adv && adv <= hi && hi <= ni);
         }
@@ -1897,7 +1916,7 @@ proof fn lemma_commit_tail_count(
             decl.kind == Kind::Append,
             env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
-            env.n == env._pre@.reqs@[env._r@].n,
+            env.from as int == commit_from(env._pre@, env._pre@.reqs@[env._r@], span.c as int),
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
             env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
             (env.kept as int) < env.rec@.len(),
@@ -1989,7 +2008,7 @@ proof fn lemma_commit_tail_count(
                 env.b == pre.block_size,
                 ni == pre.num_indices as int,
                 env.kept == p.steps@[0].committed_pos,
-                env.n == p.n,
+                env.from as int == commit_from(pre, p, c as int),
                 env.suppress_publish == (p.no_write || !pre.publishing),
                 (env.kept as int) < env.rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
@@ -2061,7 +2080,7 @@ proof fn lemma_commit_tail_count(
             decl.kind == Kind::Append,
             env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
-            env.n == env._pre@.reqs@[env._r@].n,
+            env.from as int == commit_from(env._pre@, env._pre@.reqs@[env._r@], pos.c as int),
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
             env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
             (env.kept as int) < env.rec@.len(),
@@ -2122,7 +2141,7 @@ proof fn lemma_commit_tail_count(
         let k = pos.k;
         let reserved = pos.reserved;
         let b = env.b;
-        let n = env.n;
+        let from = env.from;
         let kept = env.kept;
         let suppress_publish = env.suppress_publish;
         let ghost pre = env._pre@;
@@ -2158,11 +2177,12 @@ proof fn lemma_commit_tail_count(
                         assert(!commit_full(pre, p, c as int, k as int));
                         lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
                     }
-                } else if !suppress_publish && (k + 1) * b > n && (k + 1) * b <= kept {
-                    // Newly filled by the kept positions: handed the pool under its key over
-                    // `r2` (`land_filled`). A block an earlier commit filled is a duplicate it
-                    // handed the pool already, and a request that writes nothing keeps its
-                    // filled blocks as its own.
+                } else if !suppress_publish && (k + 1) * b > from && (k + 1) * b <= kept {
+                    // Filled by the kept positions and not handed the pool yet (newly filled, or
+                    // kept private by a commit while publication was suspended): handed the
+                    // pool under its key over `r2` (`land_filled`). A block below `from` is a
+                    // duplicate an earlier commit handed the pool already, and a request that
+                    // writes nothing keeps its filled blocks as its own.
                     proof {
                         assert(commit_full(pre, p, c as int, k as int));
                         assert((k + 1) * b + decl.after <= env.rec@.len());
