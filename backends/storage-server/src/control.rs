@@ -33,6 +33,9 @@ pub struct Control {
     switchover: Mutex<Option<crate::server::Switchover>>,
     /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
     rebind: Mutex<Option<i32>>,
+    /// Whether the update that started this process committed: no build before it takes the
+    /// server over any more, so the server writes its images in this build's newest format.
+    committed: AtomicBool,
     /// Whether the server completed switchover and released everything: set before the outcome
     /// is sent so the owner observes it immediately.
     switched: AtomicBool,
@@ -58,6 +61,7 @@ impl Control {
             suppress_child_restarts: AtomicBool::new(false),
             switchover: Mutex::new(None),
             rebind: Mutex::new(None),
+            committed: AtomicBool::new(false),
             switched: AtomicBool::new(false),
             transfer_ready: (Mutex::new(TransferReadyState::default()), Condvar::new()),
         })
@@ -86,6 +90,12 @@ impl Control {
     /// The predecessor whose clients the owner asked to re-bind since the last call.
     pub(crate) fn rebinding(&self) -> Option<i32> {
         service::lock(&self.rebind).take()
+    }
+
+    /// Whether the owner told the server that the update that started its process committed
+    /// ([`Self::commit`]).
+    pub(crate) fn committed(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
     }
 
     /// Records that the server completed switchover and released everything it held.
@@ -161,6 +171,14 @@ impl Control {
     /// ([`crate::server::Switchover`]).
     pub fn switch_to(&self, switchover: crate::server::Switchover) {
         *service::lock(&self.switchover) = Some(switchover);
+        self.notify();
+    }
+
+    /// Tells the server that the update that started its process committed: from its next
+    /// switchover on it writes the buffer pools' images in this build's newest format, which a
+    /// build before it may not read.
+    pub fn commit(&self) {
+        self.committed.store(true, Ordering::Release);
         self.notify();
     }
 
