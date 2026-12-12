@@ -187,6 +187,30 @@ fn push_completion(pool: &mut QueuePair, id: RequestId, completion: Completion) 
     assert!(pool.complete(&record).unwrap());
 }
 
+/// Answers, as the pool does, the confirming `Owners` listing a pre-copy submits once every
+/// follow started, with `runs`: the listing reserves its lane's whole completion ring, so the
+/// requests behind it post only once it is answered. Returns the other requests drained with it.
+fn answer_confirming_listing(
+    pool: &mut QueuePair,
+    runs: &[(u32, OwnerId, u8, u32, u32)],
+) -> Vec<(RequestId, Request)> {
+    let mut others = Vec::new();
+    for (id, req) in drain_requests(pool) {
+        if matches!(req, Request::Owners) {
+            push_completion(
+                pool,
+                id,
+                Completion::Owners {
+                    runs: runs.to_vec(),
+                },
+            );
+        } else {
+            others.push((id, req));
+        }
+    }
+    others
+}
+
 /// Drives the initial startup catalogue `Request::List` so `catalogue_known` is set and the
 /// queue pair has zero outstanding ring reservation before a test begins.
 fn finish_initial_listing(
@@ -1622,7 +1646,8 @@ fn resume_precopied_suffix(shortage: bool) {
     let holder_owner = holder_owner.expect("precopy attached holder owner");
     sched.step();
 
-    // Streaming pre-copy completes after the single initial `Owners` listing (no polling loop).
+    // Streaming pre-copy completes once the holder caught up, before its confirming listing is
+    // answered; the answer then frees the lane for the continuation's requests.
     assert_eq!(
         precopy_rx.try_recv(),
         Ok(vec![proto::request::wire::PrecopySource {
@@ -1630,6 +1655,8 @@ fn resume_precopied_suffix(shortage: bool) {
             owner: 99
         }])
     );
+    assert!(answer_confirming_listing(&mut pool, &suffix_runs).is_empty());
+    sched.step();
 
     // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
     //    whole blocks `{0..2}` live in shared `kv_ro`, whole block `{2}` is already in
@@ -1717,6 +1744,115 @@ fn resume_precopied_suffix(shortage: bool) {
         vec![(holder_owner, vec![(0, 3, 1)])],
         "Import must copy only the dirty tail after unioning precopy holder and in-place Take"
     );
+}
+
+/// A pre-copy holder whose follow has not read every listed position yet waits only for what
+/// the predecessor's owner still holds: once every follow started, the scheduler lists the
+/// running owners again, and a listed position the owner gave back meanwhile (a preempted
+/// request gives back every position) is no longer waited for. A position the owner still
+/// holds is waited for until the follow delivers it.
+#[test]
+fn precopy_waits_only_for_the_positions_the_predecessor_still_holds() {
+    precopy_confirmed_by_second_listing(false);
+}
+
+#[test]
+fn precopy_waits_for_a_listed_position_the_predecessor_still_holds() {
+    precopy_confirmed_by_second_listing(true);
+}
+
+fn precopy_confirmed_by_second_listing(still_held: bool) {
+    let (mut sched, mut pool, _outputs) = make_dual_scheduler(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // The first listing names positions {2, 3} of predecessor owner (session 2, owner 99).
+    let (precopy_tx, precopy_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(precopy_tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(id))
+        .expect("pre-copy lists the running owners");
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: vec![(2u32, OwnerId(99), 0u8, 2u32, 2u32)],
+        },
+    );
+    sched.step();
+
+    // The follow delivers position 2 only and stays open.
+    let followed = |position: u32, offset: u64| Completion::Followed {
+        blocks: vec![(0, position)],
+        pages: vec![Page {
+            arena: 0,
+            offset,
+            bytes: PAGE,
+        }],
+        done: false,
+    };
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow, .. } => {
+                assert!(follow, "pre-copy follows the owner");
+                follow_id = Some(id);
+                push_completion(&mut pool, id, followed(2, 0));
+            }
+            _ => {}
+        }
+    }
+    let follow_id = follow_id.expect("pre-copy imports the owner's unseeded positions");
+    sched.step();
+    assert!(
+        precopy_rx.try_recv().is_err(),
+        "position 3 is listed and not delivered yet"
+    );
+
+    // Every follow started, so the owners are listed once more.
+    let confirm_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(id))
+        .expect("a holder still waits once every follow started: the owners are listed again");
+    let runs = if still_held {
+        vec![(2u32, OwnerId(99), 0u8, 2u32, 2u32)]
+    } else {
+        // The owner was preempted: it holds no position, so the pool lists no run of it.
+        Vec::new()
+    };
+    push_completion(&mut pool, confirm_id, Completion::Owners { runs });
+    sched.step();
+
+    let source = vec![proto::request::wire::PrecopySource {
+        session: 2,
+        owner: 99,
+    }];
+    if !still_held {
+        assert_eq!(
+            precopy_rx.try_recv(),
+            Ok(source),
+            "a position the owner gave back is not waited for"
+        );
+        return;
+    }
+    assert!(
+        precopy_rx.try_recv().is_err(),
+        "position 3 is still held by the owner and not delivered"
+    );
+
+    // The follow delivers position 3: every position the owner still holds landed.
+    push_completion(&mut pool, follow_id, followed(3, PAGE));
+    sched.step();
+    assert_eq!(precopy_rx.try_recv(), Ok(source));
 }
 
 /// Regression for cross-layout post-switch `prefix_seed` self-eviction (`#1015`/`#1016`):
@@ -5654,7 +5790,11 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("Precopy must submit Request::Owners");
-    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners { runs: runs.clone() },
+    );
     sched.step();
 
     let reqs = drain_requests(&mut pool);
@@ -5682,6 +5822,11 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
                     "Precopy must submit open-ended follow range"
                 );
                 follow_ids.push(id);
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -5730,6 +5875,8 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
             .iter()
             .all(|source| source.target(&[0, 1]) == Some(0))
     );
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
 
     // While all 10 open follows remain outstanding on `Lane::Hot`, another request (`Detach` via
     // `release_all_followers`) must post immediately without deadlocking `Lane::Hot`.
@@ -6146,6 +6293,15 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
                 holder_owner = Some(owner);
                 follow_id = Some(id);
             }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => push_completion(
+                &mut pool,
+                id,
+                Completion::Owners {
+                    runs: vec![(3, OwnerId(1), 0, 0, 2)],
+                },
+            ),
             other => panic!("unexpected round 1 precopy request: {other:?}"),
         }
     }
@@ -6176,6 +6332,8 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
     );
     sched.step();
     rx1.try_recv().expect("round 1 Precopy must complete");
+    assert!(answer_confirming_listing(&mut pool, &[(3, OwnerId(1), 0, 0, 2)]).is_empty());
+    sched.step();
     assert!(sched.handoff.imports[&holder_owner].is_follow_active());
 
     // Round 2: predecessor owner 1 now has blocks 0..3 committed (block 2 is new).
@@ -6194,10 +6352,22 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
         },
     );
     sched.step();
+    let round2: Vec<(RequestId, Request)> = drain_requests(&mut pool);
     assert!(
-        drain_requests(&mut pool).is_empty(),
-        "round 2 Precopy must reuse the existing open follow without submitting duplicate Attach/Import"
+        round2.iter().all(|(_, req)| matches!(req, Request::Owners)),
+        "round 2 Precopy must reuse the existing open follow without submitting duplicate Attach/Import: {round2:?}"
     );
+    // The confirming listing: the owner still holds blocks 0..3.
+    for (id, _) in round2 {
+        push_completion(
+            &mut pool,
+            id,
+            Completion::Owners {
+                runs: vec![(3, OwnerId(1), 0, 0, 3)],
+            },
+        );
+    }
+    sched.step();
     assert!(
         rx2.try_recv().is_err(),
         "round 2 Precopy must wait until newly listed block 2 arrives"
@@ -8144,16 +8314,15 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("Precopy Owners request");
+    let runs = vec![
+        (3, OwnerId(10), 0, 0, 2),
+        (3, OwnerId(20), 0, 0, 2),
+        (3, OwnerId(40), 0, 0, 2),
+    ];
     push_completion(
         &mut pool,
         owners_id,
-        Completion::Owners {
-            runs: vec![
-                (3, OwnerId(10), 0, 0, 2),
-                (3, OwnerId(20), 0, 0, 2),
-                (3, OwnerId(40), 0, 0, 2),
-            ],
-        },
+        Completion::Owners { runs: runs.clone() },
     );
     sched.step();
 
@@ -8186,6 +8355,11 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
                     holder_40 = Some(owner);
                     follow_40 = Some(id);
                 }
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -8261,6 +8435,8 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
     );
     sched.step();
     rx.try_recv().expect("Precopy caught up");
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
     assert!(sched.handoff.imports[&holder_10].is_follow_active());
     assert!(!sched.handoff.imports[&holder_20].is_follow_active());
     assert!(sched.handoff.imports[&holder_40].is_follow_active());
@@ -8593,7 +8769,11 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
         .expect("Precopy Owners request");
     let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
         (44..60).map(|owner| (1, OwnerId(owner), 0, 0, 2)).collect();
-    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners { runs: runs.clone() },
+    );
     sched.step();
 
     let mut follows = Vec::new();
@@ -8611,6 +8791,11 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
                 ..
             } => {
                 follows.push((id, owner, lender.owner.0));
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -8645,6 +8830,8 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
     }
     sched.step();
     rx.try_recv().expect("streaming pre-copy caught up");
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
 
     // Promote: `WarmUp` arrives first at `waiting[0]` while `groups[0].held == 16 == mapped_slots`.
     let make_req = |req_id: u64, prompt: Vec<u32>, max_und_tokens: usize, lend| {
@@ -8834,6 +9021,14 @@ fn contended_and_enter_named_exclude_holder_backed_continuations_from_free_slot_
     }
     sched.step();
     rx.try_recv().expect("precopy caught up");
+    assert!(
+        answer_confirming_listing(
+            &mut pool,
+            &[(1, OwnerId(10), 0, 0, 1), (1, OwnerId(11), 0, 0, 1)]
+        )
+        .is_empty()
+    );
+    sched.step();
 
     // Enqueue 2 active-follow continuations + 1 fresh non-continuation request while `free == 1`:
     // only the 1 fresh request acquires a free slot, so `contended()` must be `false` (1 <= 1).
@@ -8981,6 +9176,8 @@ fn orphaned_precopy_holder_releases_after_default_ttl_when_lease_unset() {
     );
     sched.step();
     rx.try_recv().expect("precopy ready");
+    assert!(answer_confirming_listing(&mut pool, &[(1, OwnerId(77), 0, 0, 1)]).is_empty());
+    sched.step();
 
     // Promote (`Resume`) with `lease == None` and enqueue a fresh request while no continuation
     // ever arrives for orphaned owner 77.
@@ -9072,11 +9269,11 @@ fn attach_precopy_holders(
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("a pre-copy asks for the predecessor's owners");
-    let runs = lent
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> = lent
         .iter()
         .map(|&owner| (1, OwnerId(owner), 0, 0, 2))
         .collect();
-    push_completion(pool, owners, Completion::Owners { runs });
+    push_completion(pool, owners, Completion::Owners { runs: runs.clone() });
     sched.step();
 
     let mut rows: Vec<(OwnerId, u32)> = Vec::new();
@@ -9094,6 +9291,9 @@ fn attach_precopy_holders(
                 follow: true,
                 ..
             } => follows.push((id, owner, lender.owner.0)),
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => push_completion(pool, id, Completion::Owners { runs: runs.clone() }),
             other => panic!("unexpected pre-copy request: {other:?}"),
         }
     }
@@ -9125,6 +9325,8 @@ fn attach_precopy_holders(
     }
     sched.step();
     readied.try_recv().expect("the pre-copy caught up");
+    assert!(answer_confirming_listing(pool, &runs).is_empty());
+    sched.step();
 
     follows
         .into_iter()
