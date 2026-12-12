@@ -2016,6 +2016,41 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&restored).0, vec![sibling_key]);
 }
 
+/// From image format 24 on, an image names each block by the pool's own number, in ascending
+/// order, and states the pool's free block list as the pool holds it, so the pool restored from
+/// it numbers the blocks it makes next as this pool does; an image of an older format numbers
+/// the blocks by their place in it and states no free block list.
+#[test]
+fn an_image_of_format_24_states_the_pools_block_numbers_and_free_list() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 3);
+    // The owner gives its first two blocks up while no batch reads them: their numbers are free,
+    // and the third block's number is past them.
+    fixture.release(1, 0, 2, Vec::new());
+    fixture.carry_out();
+    let store = &fixture.pool.store;
+    assert!(
+        !store.free_blocks.is_empty(),
+        "the pool freed block numbers"
+    );
+    let live: Vec<usize> = (0..store.blocks.len())
+        .filter(|&number| store.blocks[number].is_some())
+        .collect();
+
+    let own = fixture.pool.snapshot_in(24).unwrap();
+    assert_eq!(own.block_numbers.as_deref(), Some(live.as_slice()));
+    assert_eq!(
+        own.free_blocks.as_deref(),
+        Some(store.free_blocks.as_slice())
+    );
+
+    let older = fixture.pool.snapshot_in(22).unwrap();
+    assert_eq!(older.block_numbers, None);
+    assert_eq!(older.free_blocks, None);
+    assert_eq!(older.blocks.len(), live.len());
+}
+
 #[test]
 fn set_target_short_shrink_never_silently_shrinks_active_lessee_and_allows_tail_allocation() {
     let mut fixture = Fixture::new();
