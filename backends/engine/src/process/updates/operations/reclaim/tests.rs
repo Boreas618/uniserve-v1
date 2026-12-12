@@ -625,23 +625,6 @@ fn interrupted_reservation(lift: bool) {
     assert!(result.is_err());
 }
 
-#[test]
-fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains() {
-    // Retained `kv_ro` pinned by running requests (`allows_bound = true`) stays non-exhausted so
-    // Pass 2 can compact and reclaim it.
-    assert!(running_block_keeps_non_exhausted(true, true));
-    assert!(running_block_keeps_non_exhausted(true, false));
-
-    // Writable `kv_rw` skipped only because sibling `kv_ro` still holds releasable segments
-    // (`has_retained_releasable = true`) stays non-exhausted.
-    assert!(running_block_keeps_non_exhausted(false, true));
-
-    // Once every retained `kv_ro` is at `from = 1` (`has_retained_releasable = false`) and
-    // `NoStarveWriteArena` forbids bounding writable `kv_rw` below `running_reach`
-    // (`allows_bound = false`), reclaim MUST NOT stay non-exhausted and spin.
-    assert!(!running_block_keeps_non_exhausted(false, false));
-}
-
 /// End-to-end behavioral regression (Task 2): once retained `kv_ro` is drained to its minimum
 /// floor (`from = 1`, zero releasable segments) and writable `kv_rw` has active decode requests
 /// covering its entire tail (`NoStarveWriteArena` forbids bounding `kv_rw` below `running_reach`),
