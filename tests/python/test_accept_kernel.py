@@ -431,7 +431,7 @@ def launch_commit(
         ctypes.c_int64(slots.vocabulary),
         ctypes.c_int32(WIDTH),
         ctypes.c_int32(0),
-        ctypes.c_int32(int(proposal is not None)),
+        ctypes.c_int32(proposal[0].shape[1] if proposal else 0),
         ctypes.c_int32(0),
         ctypes.c_int32(1),
     ]
@@ -464,6 +464,7 @@ def launch_commit(
             ctypes.c_int64(slots.penalties.shape[0]),
             ctypes.c_int64(slots.vocabulary),
             ctypes.c_int64(WIDTH),
+            ctypes.c_int64(proposal[0].shape[1]),
             ctypes.c_int64(tile),
         ]
         dist_ptrs = (ctypes.c_void_p * len(dist_args))(
