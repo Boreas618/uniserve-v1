@@ -9,10 +9,13 @@
 //!    - Measure natural FP / 256-expert MoE Top-8 routing JSD baseline `eps_nat_max` and
 //!      `eps_nat_mean` (in nats) on pinned Gen 0 `GoldenRef` by re-running the exact same rows of
 //!      real traffic in different batch compositions: every real batch of the session that the
-//!      sanitizer's memory holds, each split `B/2 + B/2` twice (even rows against odd rows, and
-//!      the first half of the rows against the second; a `T/2 + T/2` real prefill split when
+//!      sanitizer's memory holds, with its rows in the canonical order of their content, split
+//!      `B/2 + B/2` once for each bit of a row index (the rows with the bit clear against the
+//!      rows with it set, so every two rows are replayed apart at least once and every row runs
+//!      at two positions within a batch when `B >= 3`; a `T/2 + T/2` real prefill split when
 //!      `B == 1`). `eps_nat_max` is the largest and `eps_nat_mean` the mean divergence over every
-//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample.
+//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample. The same
+//!      rows give the same baseline whatever order their requests arrived in.
 //!    - Admit candidate iff:
 //!      - `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`
 //!      - `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`
