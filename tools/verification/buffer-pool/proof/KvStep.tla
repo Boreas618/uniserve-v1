@@ -1,12 +1,12 @@
 -------------------------------- MODULE KvStep --------------------------------
 (***************************************************************************)
 (* The inductive step of IndInv for every step of Spec, from the theorems *)
-(* of the twelve groups of actions, and the safety of the design model:   *)
-(*     Spec => []IndInv        Spec => []Safety        Spec => []P8        *)
+(* of the fifteen groups of actions, and the safety of the design model:  *)
+(*     Spec => []IndInv   Spec => []Safety   Spec => []P8   Spec => []P9   *)
 (* under the assumptions Design and Sizes.                                 *)
 (***************************************************************************)
 EXTENDS KvStep1, KvStep2, KvStep3, KvStep4, KvStep5, KvStep6, KvStep7, KvStep8, KvStep9,
-        KvStep10, KvStep11, KvStep12, TLAPS
+        KvStep10, KvStep11, KvStep12, KvStep13, KvStep14, KvStep15, TLAPS
 
 USE Sizes, Design
 
@@ -26,8 +26,8 @@ LEMMA Stutter ==
        BatchesOkFrame, CrossingsOkFrame, TrialVisibilityFrame, CopiesPlacedFrame,
        CrossingsPlacedFrame, ImportsPlacedFrame, NoBadFrame DEF IndInv
 
-(* Every step of Serving is a step of one of the groups 1 to 8, 11 and   *)
-(* 12; the action of the hazard H14 is not a step of the design.          *)
+(* Every step of Serving is a step of one of the groups 1 to 8 and 11 to  *)
+(* 15; the action of the hazard H14 is not a step of the design.          *)
 LEMMA ServingStep ==
   ASSUME IndInv, Serving, UNCHANGED rare
   PROVE  IndInv'
@@ -99,10 +99,31 @@ LEMMA ServingStep ==
       BY <1>12, <2>1, <2>2
   <1>13. CASE \E t \in tasks : ImportLost(t) \/ LostEnd(t)
     BY <1>13, Step12
+  <1>14. CASE \E o \in Owners : SwapOut(o)
+    BY <1>14, Step13
+  <1>15. CASE \E o \in Owners, e \in Epochs : Transfer(o, e)
+    BY <1>15, Step15
+  <1>16. CASE \E o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) \/ Take(o, l, ps)
+    <2>1. CASE \E o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l)
+      BY <2>1, Step15
+    <2>2. CASE \E o, l \in Owners, ps \in SUBSET Positions : Take(o, l, ps)
+      BY <2>2, Step14
+    <2> QED
+      BY <1>16, <2>1, <2>2
+  (* A zero-copy return of a lend is the lend's GiveBack, or, once it was  *)
+  (* transferred, its borrow's ReleaseBorrow.                               *)
+  <1>17. CASE \E o, l \in Owners : ImportReturn(o, l)
+    <2>1. CASE \E t \in tasks : GiveBack(t)
+      BY <2>1, Step8
+    <2>2. CASE \E t \in tasks : ReleaseBorrow(t)
+      BY <2>2, Step8
+    <2> QED
+      BY <1>17, <2>1, <2>2 DEF ImportReturn
   <1>11. ~\E g \in Groups, o \in Owners, p \in Positions : MapEarly(g, o, p)
     BY DEF MapEarly
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
+       <1>15, <1>16, <1>17
        DEF Serving
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
@@ -142,6 +163,12 @@ THEOREM Safe == Spec => []Safety
 THEOREM SafeP8 == Spec => []P8
   <1>1. IndInv => P8
     BY InvSafe DEF Safety
+  <1> QED
+    BY <1>1, Invariant, PTL
+
+THEOREM SafeP9 == Spec => []P9
+  <1>1. IndInv => P9
+    BY InvP9
   <1> QED
     BY <1>1, Invariant, PTL
 =============================================================================

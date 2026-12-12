@@ -6,6 +6,8 @@
 EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 
 USE Sizes, Design
+(* The host blocks a lend or a transfer holds are read through.           *)
+USE DEF HostHeld
 
 -----------------------------------------------------------------------------
 (* Evict                                                                   *)
@@ -148,10 +150,59 @@ LEMMA Evict_Owners ==
   <1>4. CopiesOk'
     <2>1. \A c \in copies : (c.fill /\ c.kind = "load") => c.k # k
       BY Evict_Effect DEF IndInv, CopiesOk
-    <2>2. \A c \in copies : c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys
+    <2>2. \A c \in copies : /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys \cup {NONE}
+                           /\ c.kind # "swap" => c.k \in Keys
       BY <1>0 DEF WorkTyped
+    (* The evicted block is held by no copy, so every copy's blocks keep    *)
+    (* their allocation; no table, key of a filling load, or host copy      *)
+    (* changes but the evicted key's device block.                          *)
+    <2>3. /\ \A c \in copies : alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
+          /\ \A c \in copies : c.fill /\ c.kind = "load" =>
+                                cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
+          /\ \A c \in copies : c.fill /\ c.kind = "store" => hcache'[c.k] = hcache[c.k]
+          /\ \A c \in copies : ~c.fill => \A q \in Owners, r \in Positions : table'[q][r].u # c.write
+          /\ \A c \in copies : c.kind \in {"clone", "load", "swap"} => table'[c.o][c.p] = table[c.o][c.p]
+      <3>1. \A c \in copies : alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
+        <4> SUFFICES ASSUME NEW c \in copies
+                     PROVE  alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
+          OBVIOUS
+        <4>1. c.read \in AllUnits /\ c.write \in AllUnits
+          BY <1>0 DEF WorkTyped
+        <4>2. c.read # cache[k] /\ c.write # cache[k]
+          BY Evict_Effect
+        <4>3. \A v \in AllUnits : alloc'[v] = IF v = cache[k] THEN NONE ELSE alloc[v]
+          BY Evict_Effect
+        <4> QED
+          BY <4>1, <4>2, <4>3
+      <3>2. \A c \in copies : c.fill /\ c.kind = "load" =>
+              cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
+        <4> SUFFICES ASSUME NEW c \in copies, c.fill, c.kind = "load"
+                     PROVE  cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
+          OBVIOUS
+        <4>1. c.k \in Keys /\ c.k # k
+          <5>1. c.k \in Keys
+            BY <1>0 DEF WorkTyped
+          <5>2. c.k # k
+            BY <2>1
+          <5> QED
+            BY <5>1, <5>2
+        <4> QED
+          BY <4>1, Evict_Effect
+      <3>3. \A c \in copies : c.fill /\ c.kind = "store" => hcache'[c.k] = hcache[c.k]
+        BY Evict_Effect
+      <3>4. \A c \in copies : ~c.fill => \A q \in Owners, r \in Positions : table'[q][r].u # c.write
+        <4>1. \A c \in copies : ~c.fill => \A q \in Owners, r \in Positions : table[q][r].u # c.write
+          BY DEF IndInv, CopiesOk
+        <4> QED
+          BY <4>1, Evict_Effect
+      <3>5. \A c \in copies : c.kind \in {"clone", "load", "swap"} => table'[c.o][c.p] = table[c.o][c.p]
+        BY Evict_Effect
+      <3> QED
+        BY <3>1, <3>2, <3>3, <3>4, <3>5
+    <2>4. HandoffTasks' = HandoffTasks /\ TaskUnits' \subseteq TaskUnits
+      BY Evict_Effect, HandoffTasksFrame
     <2> QED
-      BY <2>1, <2>2, Evict_Effect DEF IndInv, CopiesOk, Live, Lending, Mem, rare
+      BY <2>3, <2>4, Evict_Effect, CopiesStay DEF IndInv, rare
   <1>5. TasksOk'
     <2>1. \A t \in tasks : t.units \subseteq AllUnits /\ (t.h # NONE => t.h \in AllUnits)
       BY <1>0 DEF WorkTyped, AllUnits
@@ -176,8 +227,12 @@ LEMMA Evict_Owners ==
         BY DEF IndInv, TasksOk
       <3> QED
         BY <2>1, <3>1, Evict_Effect
+    (* The eviction changes no validity and no table.                       *)
+    <2>5. /\ \A t \in tasks : \A x \in t.units : valid[x] # {} => valid'[x] # {}
+          /\ \A t \in tasks : t.kind = "lend" => \A x \in t.places : table'[t.o][x[1]] = table[t.o][x[1]]
+      BY Evict_Effect
     <2> QED
-      BY <2>2, <2>3, <2>4, Evict_Effect, TasksKeep DEF IndInv, TableUnits
+      BY <2>2, <2>3, <2>4, <2>5, Evict_Effect, TasksKeep DEF IndInv, TableUnits, rare
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5
 
@@ -303,8 +358,44 @@ LEMMA EvictHost_Effect ==
     BY <1>0, <1>1 DEF IndInv, CacheShared, SharedIff, UnitTyped, AllUnits
   <1>3. \A d \in deferred : h \notin d.units
     BY <1>2 DEF IndInv, DeferredOk, CrossingsOk
+  (* A cached host block is shared: no task holds it, since a task holds    *)
+  (* only device blocks, and host blocks of an owner's lend or transfer.    *)
   <1>4. \A t \in tasks : h \notin t.units /\ t.h # h
-    BY <1>0, <1>1, <1>2 DEF IndInv, TasksOk, CrossingsOk, WorkTyped
+    <2> SUFFICES ASSUME NEW t \in tasks PROVE h \notin t.units /\ t.h # h
+      OBVIOUS
+    <2>1. TaskOk(t)
+      BY TasksOkEach DEF IndInv
+    <2>2. t.h # h
+      BY <1>1, <2>1 DEF TaskOk
+    <2>3. h \notin Reads(t)
+      BY <2>1, <1>2 DEF TaskOk
+    <2>4. t.kind \in {"import", "lend", "borrow", "lost"} => h \notin t.writes
+      BY <2>1, <1>2 DEF TaskOk
+    <2>5. (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) => h \notin t.units
+      BY <2>1, <1>2 DEF TaskOk, HostHeld
+    <2>6. t.kind = "replicate" => h \notin t.units
+      <3>1. t.kind = "replicate" => \E u \in Units : t.units = {u}
+        BY CrossingsOkEach DEF IndInv, CrossTaskOk
+      <3> QED
+        BY <3>1, <1>2
+    <2>7. t.kind \in {"prefetch", "put"} => t.units = {}
+      BY <2>1 DEF TaskOk
+    <2>8. t.kind \in {"import", "borrow", "lost"} => t.units = Reads(t) \cup t.writes
+      BY <2>1 DEF TaskOk, Reads, OrphanOk
+    <2>9. t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+      BY <2>1 DEF TaskOk
+    <2>10. CASE t.kind \in {"import", "lost"}
+      BY <2>10, <2>3, <2>4, <2>8, <2>2
+    <2>11. CASE t.kind = "borrow" /\ t.to = NONE
+      BY <2>11, <2>3, <2>4, <2>8, <2>2
+    <2>12. CASE t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)
+      BY <2>12, <2>5, <2>2
+    <2>13. CASE t.kind = "replicate"
+      BY <2>13, <2>6, <2>2
+    <2>14. CASE t.kind \in {"prefetch", "put"}
+      BY <2>14, <2>7, <2>2
+    <2> QED
+      BY <2>9, <2>10, <2>11, <2>12, <2>13, <2>14
   <1>5. \A j \in Keys : hcache[j] = h => j = k
     BY <1>2 DEF IndInv, CacheShared
   <1>6. /\ \A o \in Owners, p \in Positions : table[o][p].u # h
@@ -421,7 +512,8 @@ LEMMA EvictHost_Owners ==
   <1>4. CopiesOk'
     <2>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
       BY EvictHost_Effect, CopiesOkEach
-    <2>2. CopyOk(c) /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys
+    <2>2. /\ CopyOk(c) /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys \cup {NONE}
+          /\ c.kind # "swap" => c.k \in Keys
       BY <1>0, CopiesOkEach DEF IndInv, WorkTyped
     <2>3. /\ c.read # hcache[k] /\ c.write # hcache[k]
           /\ alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
@@ -464,8 +556,26 @@ LEMMA EvictHost_Owners ==
         BY DEF IndInv, TasksOk
       <3> QED
         BY <3>1, <3>2
+    (* No task holds the evicted host block, so where its blocks are valid  *)
+    (* stays; no table changes.                                             *)
+    <2>7. /\ \A t \in tasks : \A x \in t.units : valid[x] # {} => valid'[x] # {}
+          /\ \A t \in tasks : t.kind = "lend" => \A x \in t.places : table'[t.o][x[1]] = table[t.o][x[1]]
+      <3>1. \A t \in tasks : \A x \in t.units : x # hcache[k] /\ x \in AllUnits
+        BY <2>1, EvictHost_Effect
+      (* A task holds device and host blocks, no slot row.                    *)
+      <3>2. \A t \in tasks : t.units \subseteq Units \cup HostUnits
+        <4> SUFFICES ASSUME NEW t \in tasks PROVE t.units \subseteq Units \cup HostUnits
+          OBVIOUS
+        <4>1. TaskOk(t)
+          BY TasksOkEach DEF IndInv
+        <4>2. t.kind = "replicate" => t.units \subseteq Units
+          BY CrossingsOkEach DEF IndInv, CrossTaskOk
+        <4> QED
+          BY <4>1, <4>2 DEF TaskOk
+      <3> QED
+        BY <3>1, <3>2, EvictHost_Effect DEF AllUnits
     <2> QED
-      BY <2>3, <2>4, <2>5, <2>6, EvictHost_Effect, TasksKeep DEF IndInv, TableUnits
+      BY <2>3, <2>4, <2>5, <2>6, <2>7, EvictHost_Effect, TasksKeep DEF IndInv, TableUnits, rare
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5
 

@@ -1,11 +1,11 @@
 ------------------------------- MODULE KvProof -------------------------------
 (***************************************************************************)
 (* The proof that the design model keeps its safety properties:            *)
-(*     Spec => []Safety                                                    *)
+(*     Spec => []Safety        Spec => []P9                                 *)
 (* under the assumptions Design (every rule in force, no hazard switched   *)
 (* on) and Sizes (what the configuration states about the constants).      *)
 (***************************************************************************)
-EXTENDS KvInductive, FiniteSetTheorems, TLAPS
+EXTENDS KvInductive, KvP9, FiniteSetTheorems, TLAPS
 
 AllRules == {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"}
 
@@ -33,6 +33,8 @@ ASSUME Sizes ==
     \* A group reads the classes of owners of its own session.
     /\ Readers \in [Groups -> SUBSET Groups]
     /\ \A g \in Groups : \A x \in Readers[g] : GroupEpoch[x] = GroupEpoch[g]
+    \* An importing block of one epoch reads lent blocks at positions of the other's table.
+    /\ Covers \in [Epochs \X Epochs -> [Positions -> SUBSET Positions]]
 
 (* The memory a group reads a unit in is a memory, not a host part.       *)
 LEMMA LiesInMemory ==
@@ -280,4 +282,64 @@ THEOREM InvSafe == IndInv => Safety
 <1> QED
   BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13
      DEF Safety, P1, P2, P3, P5, P6
+
+(* P9 from IndInv: an executor's table names a unit its owner holds at that *)
+(* row, a device block or a slot row, and a batch addresses only what such  *)
+(* a table named; the lends, the transfers' borrows and the imports hold    *)
+(* their host blocks as TasksOk states.                                     *)
+THEOREM InvP9 == IndInv => P9
+<1> SUFFICES ASSUME IndInv PROVE P9
+  OBVIOUS
+<1> USE Sizes, Design DEF NONE, SLOT, AllUnits, Rows, Empty, Private, Shared, NoEntry, Live
+<1>1. HostUnread
+  <2>1. \A g \in Groups, o \in Owners, p \in Rows : dbt[g][o][p].u \notin HostUnits
+    <3> SUFFICES ASSUME NEW g \in Groups, NEW o \in Owners, NEW p \in Rows,
+                        dbt[g][o][p].u \in HostUnits
+                 PROVE  FALSE
+      OBVIOUS
+    <3>1. HoldsAt(o, p, dbt[g][o][p].u)
+      BY DEF IndInv, TablesMapped
+    <3>2. /\ oslot[o] \in Slots \cup {NONE}
+          /\ p \in Positions => table[o][p].u \in Units \cup {NONE}
+      BY DEF IndInv, TypeInv, TypeOK
+    <3> QED
+      BY <3>1, <3>2 DEF HoldsAt
+  <2>2. \A b \in inflight : \A x \in b.reads \cup b.writes : x[2] \notin HostUnits
+    BY DEF IndInv, BatchesOk
+  <2> QED
+    BY <2>1, <2>2 DEF HostUnread
+<1>2. HostLent
+  <2> SUFFICES ASSUME NEW t \in tasks, t.kind = "lend"
+               PROVE  /\ t.units = {x[2] : x \in t.places}
+                      /\ (t.places # {}) => ostate[t.o] = "live"
+                      /\ \A x \in t.places :
+                            /\ x[1] \in Positions /\ x[2] \in HostUnits
+                            /\ table[t.o][x[1]] = Empty
+                            /\ alloc[x[2]] = t.o
+                            /\ valid[x[2]] # {}
+                            /\ \A y \in t.places : y[1] = x[1] => y = x
+    BY DEF HostLent
+  <2>1. Live(t.o) /\ HostHeld(t) /\ \A x \in t.places : table[t.o][x[1]] = Empty
+    BY DEF IndInv, TasksOk
+  <2> QED
+    BY <2>1 DEF HostHeld
+<1>3. ImportsReadContent
+  BY DEF IndInv, TasksOk, Reads, ImportsReadContent
+<1>4. TransferExclusive
+  <2> SUFFICES ASSUME NEW b \in tasks, b.kind = "borrow", b.to # NONE
+               PROVE  /\ ostate[b.o] # "live"
+                      /\ ~\E t \in tasks : t.kind = "lend" /\ t.units \cap b.units # {}
+                      /\ b.units = {x[2] : x \in b.places}
+                      /\ \A x \in b.places : x[2] \in HostUnits /\ alloc[x[2]] = b.o
+    BY DEF TransferExclusive
+  <2>1. ~Live(b.o) /\ HostHeld(b)
+    BY DEF IndInv, TasksOk
+  <2>2. \A t \in tasks : t.kind = "lend" => Live(t.o) /\ HostHeld(t)
+    BY DEF IndInv, TasksOk
+  <2>3. ~\E t \in tasks : t.kind = "lend" /\ t.units \cap b.units # {}
+    BY <2>1, <2>2 DEF HostHeld
+  <2> QED
+    BY <2>1, <2>3 DEF HostHeld
+<1> QED
+  BY <1>1, <1>2, <1>3, <1>4 DEF P9
 =============================================================================

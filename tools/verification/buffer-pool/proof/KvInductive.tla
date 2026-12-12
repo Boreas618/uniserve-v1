@@ -58,15 +58,21 @@ TypeInv ==
          /\ d.o \in Owners \cup {NONE} /\ d.p \in Positions \cup {NONE} /\ d.k \in Keys \cup {NONE}
          /\ d.c \in 0 .. MaxCopies /\ d.g \in Groups \cup {NONE} /\ d.to \in Groups \cup {NONE}
     /\ \A c \in copies :
-         /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys
+         /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys \cup {NONE}
+         \* A swap copy writes a position's block to the host, under no key.
+         /\ c.kind # "swap" => c.k \in Keys
          /\ c.o \in Owners \cup {NONE} /\ c.p \in Positions \cup {NONE}
          /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.parts \subseteq HostParts
     /\ \A t \in tasks :
          /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
          /\ t.k \in Keys \cup {NONE} /\ t.h \in HostUnits \cup {NONE}
-         /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
+         /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup Epochs \cup {NONE}
+         \* Only a transfer's borrow names an epoch: the session it holds blocks for.
+         /\ t.kind # "borrow" => t.to \in Groups \cup {NONE}
          /\ t.p \in Positions \cup {NONE}
-         /\ t.places \subseteq Positions \X Units
+         \* A lend and a transfer's borrow place host blocks; an import places device blocks.
+         /\ t.places \subseteq Positions \X (Units \cup HostUnits)
+         /\ t.kind \in {"import", "lost"} => t.places \subseteq Positions \X Units
          /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
          /\ t.kind = "prefetch" => t.to \in Groups
     /\ \A r \in requests :
@@ -143,10 +149,13 @@ OwnersOk ==
 DeferredOk ==
     \A d \in deferred :
         /\ d.kind \in {"release", "commit", "finish", "lend", "replicate"}
-        \* A release holds device blocks and slot rows; the end of a copy and a
-        \* lend that waits hold nothing; a crossing that waits, CrossingsOk.
+        \* A release holds device blocks, slot rows and the host blocks of a lend
+        \* its detach ended; the end of a copy and a lend that waits hold nothing;
+        \* a crossing that waits, CrossingsOk.
         /\ d.kind = "release" =>
-             /\ d.units \subseteq Units \cup Slots
+             /\ d.units \subseteq AllUnits
+             \* The host blocks it holds are those of a lent owner's lend.
+             /\ \A u \in d.units : u \in HostUnits => alloc[u] \in Owners
              \* What a release holds left its owner: no owner holds it as a private
              \* block or as its slot row.
              /\ \A o \in Owners :
@@ -185,18 +194,23 @@ CopiesOk ==
         /\ c.g \in Groups /\ GroupEpoch[c.g] \notin lost
         /\ c.seq <= launched[c.g]
         /\ c.done => c.seq > 0
-        /\ c.kind \in {"clone", "load", "store", "save", "restore"}
-        \* What it reads is shared, or the slot of the owner that saves.
+        /\ c.kind \in {"clone", "load", "store", "save", "restore", "swap"}
+        \* What it reads is shared, or the slot of the owner that saves, or the
+        \* device block of the lent owner's position a swap moves to the host.
         /\ IF c.kind = "save" THEN c.read \in Slots /\ alloc[c.read] = c.o
-                              ELSE alloc[c.read] = "shared"
+           ELSE IF c.kind = "swap" THEN c.read \in Units /\ alloc[c.read] \in {c.o, "shared"}
+           ELSE alloc[c.read] = "shared"
         \* Its owner is of its group's session.
         /\ c.o \in Owners => OwnerEpoch[c.o] = GroupEpoch[c.g]
         /\ ~c.fill =>
-             /\ c.kind \in {"clone", "load", "store", "save"}
+             /\ c.kind \in {"clone", "load", "store", "save", "swap"}
              /\ c.kind \in {"clone", "load"} => c.write \in Units /\ alloc[c.write] = c.o
-             \* Nor does a task hold the new block a clone or a load writes.
-             /\ c.kind \in {"clone", "load"} => \A t \in tasks : c.write \notin t.units
+             \* Nor does a task hold the new block a clone, a load or a swap writes,
+             \* nor another copy read the new block a clone or a load writes.
+             /\ c.kind \in {"clone", "load", "swap"} => \A t \in tasks : c.write \notin t.units
+             /\ c.kind \in {"clone", "load"} => \A x \in copies : x.read # c.write
              /\ c.kind \in {"store", "save"} => c.write \in HostUnits /\ alloc[c.write] = "copy"
+             /\ c.kind = "swap" => c.write \in HostUnits /\ alloc[c.write] = c.o
              /\ \A o \in Owners, p \in Positions : table[o][p].u # c.write
              /\ \A x \in copies : x.write = c.write => x = c
         /\ c.fill =>
@@ -216,14 +230,41 @@ CopiesOk ==
              /\ table[c.o][c.p] = Empty
              /\ \A x \in copies : (x.o = c.o /\ x.p = c.p) => x = c
         /\ c.kind \in {"save", "restore"} => c.o \in Owners
+        \* A swap moves one position of a lent owner to host parts of its group:
+        \* while the owner is attached its lend stands and the position still
+        \* names the block the swap reads, and a commit that holds that block is
+        \* the owner's.
+        /\ c.kind = "swap" =>
+             /\ c.o \in Owners /\ c.p \in Positions
+             /\ GroupParts[c.g] # {}
+             /\ Live(c.o) => /\ \E t \in tasks : t.kind = "lend" /\ t.o = c.o
+                             /\ table[c.o][c.p].u = c.read
+             /\ \A d \in deferred : (d.kind = "commit" /\ c.read \in d.units) => d.o = c.o
+             /\ \A x \in copies : (x.kind = "swap" /\ x.o = c.o /\ x.p = c.p) => x = c
         /\ c.o \in Owners => ostate[c.o] # "new"
-        \* An owner a copy writes for is not lent.
-        /\ (c.o \in Owners /\ Live(c.o)) => ogroup[c.o] = c.g /\ ~Lending(c.o)
+        \* An owner a copy writes for is not lent, but the owner whose lend a swap
+        \* moves to the host.
+        /\ (c.o \in Owners /\ Live(c.o)) => ogroup[c.o] = c.g /\ (c.kind # "swap" => ~Lending(c.o))
 
 (* The blocks an import or a borrow reads, or a lost import may still     *)
 (* read: those of a lend.                                                  *)
 \* @type: ($task) => Set(Str);
 Reads(t) == IF t.kind \in {"import", "borrow", "lost"} THEN t.units \ t.writes ELSE {}
+
+(* The host blocks a lend holds since swaps moved its positions to the     *)
+(* host, or a transfer's borrow holds for the session that imports them:   *)
+(* one per position of `places`, each its owner's, holding content on host *)
+(* parts, and held by no deferred work and no copy.                        *)
+\* @type: ($task) => Bool;
+HostHeld(t) ==
+    /\ t.places \subseteq Positions \X HostUnits
+    /\ t.units = {x[2] : x \in t.places}
+    /\ \A x, y \in t.places : (x[1] = y[1] \/ x[2] = y[2]) => x = y
+    /\ \A u \in t.units :
+         /\ alloc[u] = t.o
+         /\ valid[u] # {}
+         /\ \A d \in deferred : u \notin d.units
+         /\ \A c \in copies : c.read # u /\ c.write # u
 
 TasksOk ==
     \A t \in tasks :
@@ -231,22 +272,31 @@ TasksOk ==
         \* A crossing's task, CrossingsOk.
         /\ t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
         /\ t.kind \in {"import", "lend", "borrow", "lost"} =>
-             /\ t.h = NONE /\ t.p = NONE /\ t.to = NONE
+             /\ t.h = NONE /\ t.p = NONE /\ (t.kind # "borrow" => t.to = NONE)
              /\ t.o \in Owners /\ ostate[t.o] # "new"
-             /\ t.units \subseteq Units
-        /\ t.kind \in {"lend", "borrow"} => t.writes = {} /\ t.places = {}
-        \* A lend stands for a live owner, once, holds nothing, and its owner
-        \* neither imports nor waits for another lend.
+             /\ t.units \subseteq Units \cup HostUnits /\ t.writes \subseteq Units
+        /\ t.kind \in {"lend", "borrow"} => t.writes = {}
+        \* A lend stands for a live owner, once, and its owner neither imports
+        \* nor waits for another lend. It holds the host blocks swaps moved its
+        \* positions to, at positions its owner's table leaves empty.
         /\ t.kind = "lend" =>
-             /\ Live(t.o) /\ t.units = {}
+             /\ Live(t.o)
              /\ \A x \in tasks : (x.kind = "lend" /\ x.o = t.o) => x = t
              /\ ~\E d \in deferred : d.kind = "lend" /\ d.o = t.o
              /\ ~Importing(t.o)
-        \* A borrow holds the blocks of a lent owner's table, which stays as it
-        \* is while the owner is lent.
-        /\ (t.kind = "borrow" /\ Live(t.o)) =>
-             /\ \E x \in tasks : x.kind = "lend" /\ x.o = t.o
-             /\ t.units = TableUnits(t.o)
+             /\ HostHeld(t)
+             /\ \A x \in t.places : table[t.o][x[1]] = Empty
+        \* Another host's borrow reads a lend that stands while its owner is
+        \* attached.
+        /\ (t.kind = "borrow" /\ t.to = NONE) =>
+             /\ t.places = {}
+             /\ Live(t.o) => \E x \in tasks : x.kind = "lend" /\ x.o = t.o
+        \* A transfer's borrow holds the host blocks of a lend that ended, for the
+        \* session of a live epoch, once per owner.
+        /\ (t.kind = "borrow" /\ t.to # NONE) =>
+             /\ ~Live(t.o) /\ t.to \in Epochs \ lost
+             /\ HostHeld(t)
+             /\ \A x \in tasks : (x.kind = "borrow" /\ x.to # NONE /\ x.o = t.o) => x = t
         \* An import holds the new blocks it writes, one per position, which are
         \* its owner's and held by nothing else, for positions its owner keeps
         \* free; its owner is not lent.
@@ -275,11 +325,13 @@ TasksOk ==
                   /\ \A d \in deferred : u \notin d.units
                   /\ \A c \in copies : c.read # u /\ c.write # u
                   /\ \A x \in tasks : x # t => u \notin x.units
-        \* What an import or a borrow reads is shared, or a block of a lent owner
-        \* or of one that is gone.
+        \* What an import or a borrow reads is shared or an owner's, holds content,
+        \* and is a host block only of an owner's lend or transfer. A block it reads
+        \* is named writable by no executor (TablesMapped, HandoffOk).
         /\ \A u \in Reads(t) :
-             \/ alloc[u] = "shared"
-             \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E x \in tasks : x.kind = "lend" /\ x.o = alloc[u])
+             /\ alloc[u] \in Owners \cup {"shared"}
+             /\ valid[u] # {}
+             /\ u \in HostUnits => alloc[u] \in Owners
         /\ t.kind \in {"prefetch", "put"} => t.units = {} /\ t.writes = {} /\ t.places = {}
         /\ t.kind = "prefetch" =>
              /\ t.h \in HostUnits /\ alloc[t.h] = "task"
@@ -319,6 +371,7 @@ TablesMapped ==
                  /\ ~\E d \in deferred :
                        d.kind \in {"commit", "replicate"} /\ dbt[g][o][p].u \in d.units
                  /\ ~\E t \in tasks : t.kind = "replicate" /\ dbt[g][o][p].u \in t.units
+                 /\ ~\E t \in tasks : dbt[g][o][p].u \in Reads(t)
 
 (* A completion not yet handed on that no request under way names is as    *)
 (* good as an entry.                                                       *)
@@ -332,6 +385,7 @@ HandoffOk ==
                   /\ table[h.o][h.p].k = "private"
                   /\ ~\E d \in deferred : d.kind \in {"commit", "replicate"} /\ h.u \in d.units
                   /\ ~\E t \in tasks : t.kind = "replicate" /\ h.u \in t.units
+                  /\ ~\E t \in tasks : h.u \in Reads(t)
 
 (* A2: a request is stamped by the groups fixed at its issue; a group that *)
 (* stamped it applied it; an entry it names is in the table of a group     *)
@@ -381,6 +435,8 @@ BatchesOk ==
         /\ \A x \in b.reads :
              /\ x[1] \in Owners
              /\ x[2] \notin free
+             \* P9: no batch addresses a host block.
+             /\ x[2] \notin HostUnits
              /\ alloc[x[2]] \in {x[1], "shared"}
              /\ x[2] \in Units => LiesIn(x[2], b.g) \in valid[x[2]]
              /\ Covered(b, x[1], x[2])

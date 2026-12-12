@@ -25,6 +25,7 @@ LEMMA HandoffFrame ==
   ASSUME IndInv, NEW t \in tasks, NEW x,
          \/ t.kind = "borrow" /\ x.kind = "borrow"
          \/ t.kind = "import" /\ x.kind = "lost",
+         t.to = NONE,
          x.k = t.k, x.h = t.h, x.p = t.p, x.o = t.o, x.to = t.to, x.held = t.held,
          x.units = t.units, x.writes = t.writes, x.places = t.places,
          x = [kind |-> x.kind, k |-> x.k, h |-> x.h,
@@ -39,7 +40,8 @@ LEMMA HandoffFrame ==
     BY UnitTypes, OwnerTypes, PlaneTypes, WorkTypes, RequestTypes
   <1>1. /\ TaskOk(t)
         /\ t.held /\ t.h = NONE /\ t.p = NONE /\ t.to = NONE
-        /\ t.o \in Owners /\ ostate[t.o] # "new" /\ t.units \subseteq Units
+        /\ t.o \in Owners /\ ostate[t.o] # "new" /\ t.units \subseteq Units \cup HostUnits
+        /\ t.writes \subseteq Units
         /\ t.kind \in {"borrow", "import"} /\ x.kind \in {"borrow", "lost"}
     BY TaskFacts DEF TaskOk
   (* The tasks after the step: x, and every task but t.                    *)
@@ -76,16 +78,19 @@ LEMMA HandoffFrame ==
     <2>1. WorkTyped'
       <3>1. /\ x.units \subseteq AllUnits /\ x.writes \subseteq AllUnits
             /\ x.k \in Keys \cup {NONE} /\ x.h \in HostUnits \cup {NONE}
-            /\ x.o \in Owners \cup {NONE} /\ x.to \in Groups \cup {NONE}
+            /\ x.o \in Owners \cup {NONE}
+            /\ x.to \in Groups \cup Epochs \cup {NONE} /\ (x.kind # "borrow" => x.to \in Groups \cup {NONE})
             /\ x.p \in Positions \cup {NONE}
-            /\ x.places \subseteq Positions \X Units
+            /\ x.places \subseteq Positions \X (Units \cup HostUnits)
+            /\ x.kind \in {"import", "lost"} => x.places \subseteq Positions \X Units
             /\ x.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> x.k = NONE
             /\ x.kind = "prefetch" => x.to \in Groups
         <4>1. /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
               /\ t.k \in Keys \cup {NONE} /\ t.h \in HostUnits \cup {NONE}
-              /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
+              /\ t.o \in Owners \cup {NONE}
               /\ t.p \in Positions \cup {NONE}
-              /\ t.places \subseteq Positions \X Units
+              /\ t.places \subseteq Positions \X (Units \cup HostUnits)
+              /\ t.kind \in {"import", "lost"} => t.places \subseteq Positions \X Units
               /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
           BY <1>0 DEF WorkTyped
         <4> QED
@@ -117,7 +122,10 @@ LEMMA HandoffFrame ==
     <2> QED
       BY <1>4, <2>1 DEF IndInv, CopiesOk, Live, Mem
   <1>9. TablesMapped' /\ HandoffOk' /\ CrossingsPlaced'
-    BY <1>4, TablesMappedFrame, HandoffOkFrame, CrossingsPlacedFrame DEF IndInv
+    <2>1. ReadsKept
+      BY <1>2, <1>4 DEF ReadsKept
+    <2> QED
+      BY <1>4, <2>1, TablesMappedFrame, HandoffOkFrame, CrossingsPlacedFrame DEF IndInv
   <1>10. BatchesOk'
     <2>1. \A b, q, u : Covered(b, q, u)' = Covered(b, q, u)
       BY <1>4 DEF Covered, Live, HoldsAt, ReadersOf
@@ -153,29 +161,19 @@ LEMMA HandoffFrame ==
       BY TasksOkEach
     <2>1. CASE z = x
       <3>1. \A u \in Reads(x) :
-              \/ alloc'[u] = "shared"
-              \/ alloc'[u] \in Owners
-                 /\ (ostate'[alloc'[u]] = "live" => \E y \in tasks' : y.kind = "lend" /\ y.o = alloc'[u])
-        <4>1. \A u \in Reads(t) :
-                \/ alloc[u] = "shared"
-                \/ alloc[u] \in Owners
-                   /\ (ostate[alloc[u]] = "live" => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u])
-          BY <1>1 DEF TaskOk, Live
-        <4> QED
-          BY <4>1, <1>4
+              /\ alloc'[u] \in Owners \cup {"shared"}
+              /\ valid'[u] # {}
+              /\ u \in HostUnits => alloc'[u] \in Owners
+        BY <1>1, <1>4 DEF TaskOk
       <3>2. CASE t.kind = "borrow"
         <4>1. x.kind = "borrow"
           BY <3>2
-        <4>2. (ostate'[x.o] = "live") =>
-                /\ \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
-                /\ x.units = TableUnits(x.o)'
-          <5>1. ostate[t.o] = "live" =>
-                  /\ \E y \in tasks : y.kind = "lend" /\ y.o = t.o
-                  /\ t.units = TableUnits(t.o)
+        <4>2. (ostate'[x.o] = "live") => \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
+          <5>1. ostate[t.o] = "live" => \E y \in tasks : y.kind = "lend" /\ y.o = t.o
             BY <1>1, <3>2 DEF TaskOk, Live
           <5> QED
-            BY <5>1, <1>4 DEF TableUnits
-        <4>3. t.writes = {} /\ t.places = {}
+            BY <5>1, <1>4
+        <4>3. t.writes = {} /\ t.places = {} /\ x.to = NONE
           BY <1>1, <3>2 DEF TaskOk
         <4> QED
           BY <2>1, <4>1, <4>2, <4>3, <3>1, <1>1 DEF TaskOk, Live
@@ -261,31 +259,41 @@ LEMMA HandoffFrame ==
               /\ \A y \in tasks' : (y.kind = "lend" /\ y.o = z.o) => y = z
               /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = z.o
               /\ ~Importing(z.o)'
+              /\ \A y \in z.places : table'[z.o][y[1]] = Empty
         <4>1. z.kind = "lend" =>
                 /\ ostate[z.o] = "live"
                 /\ \A y \in tasks : (y.kind = "lend" /\ y.o = z.o) => y = z
                 /\ ~\E d \in deferred : d.kind = "lend" /\ d.o = z.o
                 /\ ~Importing(z.o)
+                /\ \A y \in z.places : table[z.o][y[1]] = Empty
           BY <3>1 DEF TaskOk, Live
         <4> QED
           BY <4>1, <1>4
-      <3>6. /\ (z.kind = "borrow" /\ ostate'[z.o] = "live") =>
-                 /\ \E y \in tasks' : y.kind = "lend" /\ y.o = z.o
-                 /\ z.units = TableUnits(z.o)'
-            /\ \A u \in Reads(z) :
-                 alloc[u] \in Owners =>
-                   (ostate'[alloc[u]] = "live" => \E y \in tasks' : y.kind = "lend" /\ y.o = alloc[u])
+      <3>6. /\ (z.kind = "borrow" /\ z.to = NONE /\ ostate'[z.o] = "live") =>
+                 \E y \in tasks' : y.kind = "lend" /\ y.o = z.o
+            /\ (z.kind = "borrow" /\ z.to # NONE) =>
+                 /\ ostate'[z.o] # "live"
+                 /\ z.to \notin lost'
+                 /\ \A y \in tasks' : (y.kind = "borrow" /\ y.to # NONE /\ y.o = z.o) => y = z
             /\ z.kind = "prefetch" => \A y \in tasks' : (y.kind = "prefetch" /\ y.h = z.h) => y = z
-        <4>1. /\ (z.kind = "borrow" /\ ostate[z.o] = "live") =>
-                   /\ \E y \in tasks : y.kind = "lend" /\ y.o = z.o
-                   /\ z.units = TableUnits(z.o)
-              /\ \A u \in Reads(z) :
-                   alloc[u] \in Owners =>
-                     (ostate[alloc[u]] = "live" => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u])
+            /\ (z.kind = "lend" \/ (z.kind = "borrow" /\ z.to # NONE)) =>
+                 \A u \in z.units :
+                   /\ \A d \in deferred' : u \notin d.units
+                   /\ \A c \in copies' : c.read # u /\ c.write # u
+            /\ \A u \in z.units : valid[u] # {} => valid'[u] # {}
+        <4>1. /\ (z.kind = "borrow" /\ z.to = NONE /\ ostate[z.o] = "live") =>
+                   \E y \in tasks : y.kind = "lend" /\ y.o = z.o
+              /\ (z.kind = "borrow" /\ z.to # NONE) =>
+                   /\ ostate[z.o] # "live"
+                   /\ z.to \notin lost
+                   /\ \A y \in tasks : (y.kind = "borrow" /\ y.to # NONE /\ y.o = z.o) => y = z
               /\ z.kind = "prefetch" => \A y \in tasks : (y.kind = "prefetch" /\ y.h = z.h) => y = z
+              /\ (z.kind = "lend" \/ (z.kind = "borrow" /\ z.to # NONE)) => HostHeld(z)
           BY <3>1 DEF TaskOk, Live
+        <4>2. x.to = NONE /\ x.kind \in {"borrow", "lost"}
+          BY <1>1
         <4> QED
-          BY <4>1, <1>4 DEF TableUnits
+          BY <4>1, <4>2, <1>2, <1>4 DEF HostHeld
       <3> QED
         BY <3>1, <3>3, <3>4, <3>5, <3>6, TaskKeep
     <2> QED
@@ -301,7 +309,7 @@ LEMMA BorrowerGone_Inv ==
   ASSUME IndInv, NEW t \in tasks, BorrowerGone(t), UNCHANGED rare
   PROVE  IndInv'
   <1> DEFINE x == [t EXCEPT !.expired = TRUE, !.held = On("R9") /\ "H15" \notin Hazards]
-  <1>1. t.held /\ t.kind = "borrow"
+  <1>1. t.held /\ t.kind = "borrow" /\ t.to = NONE
     BY TaskFacts DEF BorrowerGone, TaskOk
   <1>2. t = [kind |-> t.kind, k |-> t.k, h |-> t.h,
              expired |-> t.expired, p |-> t.p, o |-> t.o, to |-> t.to, held |-> t.held,
@@ -345,7 +353,7 @@ LEMMA ImportLost_Inv ==
   ASSUME IndInv, NEW t \in tasks, ImportLost(t), UNCHANGED rare
   PROVE  IndInv'
   <1> DEFINE x == [t EXCEPT !.kind = "lost", !.held = On("R9") /\ "H16" \notin Hazards]
-  <1>1. t.held /\ t.kind = "import"
+  <1>1. t.held /\ t.kind = "import" /\ t.to = NONE
     BY TaskFacts DEF ImportLost, TaskOk
   <1>2. t = [kind |-> t.kind, k |-> t.k, h |-> t.h,
              expired |-> t.expired, p |-> t.p, o |-> t.o, to |-> t.to, held |-> t.held,

@@ -12,6 +12,8 @@
 EXTENDS KvFrame
 
 USE Sizes, Design DEF On, AllRules
+(* The host blocks a lend or a transfer holds are read through.           *)
+USE DEF HostHeld
 
 -----------------------------------------------------------------------------
 (* What adding copy c0 with a fresh identifier keeps.                      *)
@@ -35,7 +37,9 @@ LEMMA CopiesAdded ==
          \A c \in copies : ~c.fill => c0.write # c.write,
          \A c \in copies : c.fill /\ c.kind = "store" =>
                              hcache'[c.k] = hcache[c.k] /\ c0.write # c.write,
-         \A c \in copies : c.kind \in {"clone", "load"} => ~(c0.o = c.o /\ c0.p = c.p)
+         \A c \in copies : c.kind \in {"clone", "load"} => ~(c0.o = c.o /\ c0.p = c.p),
+         \A c \in copies : (c.kind \in {"clone", "load"} /\ ~c.fill) => c0.read # c.write,
+         c0.kind # "swap"
   PROVE  CopiesOk'
   <1>1. \A q : Lending(q)' = Lending(q)
     BY HandoffTasksSame
@@ -67,7 +71,7 @@ LEMMA RequestsAdded ==
 LEMMA DeferredAdded ==
   ASSUME DeferredOk, NEW c0, copies' = copies \cup {c0},
          UNCHANGED <<deferred, oslot, table, lost, ostate, tasks>>,
-         \A d \in deferred : d.kind = "commit" => \A u \in d.units : alloc'[u] = alloc[u],
+         \A d \in deferred : \A u \in d.units : alloc'[u] = alloc[u],
          \A d \in deferred : (d.kind = "release" /\ ~c0.fill) => c0.write \notin d.units,
          \A d \in deferred : d.kind = "commit" => c0.write \notin d.units
   PROVE  DeferredOk'
@@ -75,7 +79,9 @@ LEMMA DeferredAdded ==
 
 LEMMA TasksAdded ==
   ASSUME TasksOk, NEW c0, copies' = copies \cup {c0},
-         UNCHANGED <<tasks, deferred, oslot, ostate, hcache, vis, valid, table>>,
+         UNCHANGED <<tasks, deferred, oslot, ostate, hcache, vis, valid, table, lost>>,
+         c0.read \notin HostUnits \/ alloc[c0.read] \notin Owners,
+         c0.write \notin HostUnits \/ alloc[c0.write] \notin Owners,
          \A t \in tasks : \A u \in t.units : alloc'[u] = alloc[u],
          \A t \in tasks : t.kind = "import" =>
              /\ \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
@@ -129,8 +135,21 @@ LEMMA TasksAdded ==
       BY <1>1 DEF TaskOk
     <2> QED
       BY <2>1 DEF OrphanOk
+  (* A lend's or a transfer's host blocks are its owner's: the copy, which *)
+  (* reads and writes no owner's host block, holds none of them.           *)
+  <1>11. (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) => HostHeld(t)'
+    <2> SUFFICES ASSUME t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE) PROVE HostHeld(t)'
+      OBVIOUS
+    <2>1. HostHeld(t) /\ t.o \in Owners
+      BY <1>1 DEF TaskOk
+    <2>2. \A u \in t.units : u \in HostUnits /\ alloc[u] = t.o
+      BY <2>1 DEF HostHeld
+    <2>3. \A u \in t.units : c0.read # u /\ c0.write # u
+      BY <2>1, <2>2
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF HostHeld
   <1> QED
-    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF TaskOk, Live
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF TaskOk, Live
 
 (* P8 after a copy c0 that reads where its block is valid is added.        *)
 LEMMA PlacedAdded ==
@@ -260,7 +279,7 @@ LEMMA NewBlockInv ==
     <2>1. TypeOK'
       BY <1>1, <1>2, <1>3, <1>4 DEF NewBlockAt, TypeOK, AllUnits
     <2>2. \A c \in copies' :
-            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys
+            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys \cup {NONE} /\ (c.kind # "swap" => c.k \in Keys)
             /\ c.o \in Owners \cup {NONE} /\ c.p \in Positions \cup {NONE}
             /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.parts \subseteq HostParts
       BY <1>3, WorkTypes DEF NewBlockAt, WorkTyped, AllUnits
@@ -325,13 +344,14 @@ LEMMA NewBlockInv ==
   <1>14. DeferredOk'
     <2>1. \A d \in deferred : w \notin d.units
       BY DEF NewBlockAt, Unheld
-    <2>2. \A d \in deferred : d.kind = "commit" => d.units \subseteq AllUnits
+    <2>2. \A d \in deferred : d.units \subseteq AllUnits
       BY WorkTypes DEF WorkTyped
     <2> QED
       BY <1>2, <2>1, <2>2, DeferredAdded DEF NewBlockAt, IndInv
   <1>15. CopiesOk'
     <2>1. CopyOk(c0)'
-      <3>1. \A x \in copies : x.id \in 1 .. ncopy /\ x.write # w /\ ~(x.o = o /\ x.p = p /\ x.kind \in {"clone", "load"})
+      <3>1. \A x \in copies : /\ x.id \in 1 .. ncopy /\ x.write # w /\ x.read # w
+                             /\ ~(x.o = o /\ x.p = p /\ x.kind \in {"clone", "load"})
         BY DEF IndInv, CopiesOk, NewBlockAt, Unheld, CopyFor
       <3>2. \A x \in copies : x.kind \in {"clone", "load"} => x.o \in Owners /\ x.p \in Positions
         BY DEF IndInv, CopiesOk
@@ -365,8 +385,18 @@ LEMMA NewBlockInv ==
     <2>6. \A c \in copies : c.fill /\ c.kind = "store" =>
             hcache'[c.k] = hcache[c.k] /\ c0.write # c.write
       BY <2>2 DEF NewBlockAt
+    (* A clone's or a load's new block is a device block of its owner,     *)
+    (* which the new copy does not read.                                   *)
+    <2>7. \A c \in copies : (c.kind \in {"clone", "load"} /\ ~c.fill) => c0.read # c.write
+      <3> SUFFICES ASSUME NEW c \in copies, c.kind \in {"clone", "load"}, ~c.fill
+                   PROVE  c0.read # c.write
+        OBVIOUS
+      <3>1. c.write \in Units /\ alloc[c.write] = c.o /\ c.o \in Owners
+        BY DEF IndInv, CopiesOk
+      <3> QED
+        BY <3>1 DEF NewBlockAt
     <2> QED
-      BY <1>2, <1>4, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, CopiesAdded DEF NewBlockAt, IndInv
+      BY <1>2, <1>4, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, CopiesAdded DEF NewBlockAt, IndInv
   <1>16. TasksOk'
     <2>1. \A t \in tasks : t.h # w /\ w \notin t.units
       BY DEF NewBlockAt, Unheld
@@ -394,8 +424,12 @@ LEMMA NewBlockInv ==
         BY <3>1, <3>2, <3>3
       <3> QED
         BY <3>1, <3>4, <2>1, <1>2 DEF NewBlockAt
+    (* The copy reads a shared block and writes a device block.            *)
+    <2>6. /\ c0.read \notin HostUnits \/ alloc[c0.read] \notin Owners
+          /\ c0.write \notin HostUnits \/ alloc[c0.write] \notin Owners
+      BY DEF NewBlockAt
     <2> QED
-      BY <1>2, <1>3, <2>1, <2>2, <2>3, <2>4, <2>5, TasksAdded DEF NewBlockAt, IndInv, AllUnits
+      BY <1>2, <1>3, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, TasksAdded DEF NewBlockAt, IndInv, AllUnits
   <1>17. LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ NoBad'
     BY <1>5, HandoffTasksFrame, LendingUnmappedFrame, LostOkFrame, TablesMappedFrame, HandoffOkFrame,
        NoBadFrame DEF NewBlockAt, IndInv
@@ -516,7 +550,7 @@ LEMMA HostCopyInv ==
     <2>1. TypeOK'
       BY <1>1, <1>2, <1>3, <1>4 DEF HostCopyAt, TypeOK, AllUnits
     <2>2. \A c \in copies' :
-            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys
+            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys \cup {NONE} /\ (c.kind # "swap" => c.k \in Keys)
             /\ c.o \in Owners \cup {NONE} /\ c.p \in Positions \cup {NONE}
             /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.parts \subseteq HostParts
       BY <1>3, <1>7, WorkTypes DEF HostCopyAt, WorkTyped
@@ -562,8 +596,8 @@ LEMMA HostCopyInv ==
   <1>14. DeferredOk'
     <2>1. \A d \in deferred : h \notin d.units
       BY DEF HostCopyAt, Unheld
-    <2>2. \A d \in deferred : d.kind = "commit" => d.units \subseteq Units
-      BY DEF IndInv, DeferredOk
+    <2>2. \A d \in deferred : d.units \subseteq AllUnits
+      BY WorkTypes DEF WorkTyped
     <2> QED
       BY <1>2, <1>3, <2>1, <2>2, DeferredAdded DEF HostCopyAt, IndInv, AllUnits
   <1>15. CopiesOk'
@@ -598,13 +632,23 @@ LEMMA HostCopyInv ==
     <2>6. \A c \in copies : c.fill /\ c.kind = "store" =>
             hcache'[c.k] = hcache[c.k] /\ c0.write # c.write
       BY <2>2 DEF HostCopyAt
+    (* A clone's or a load's new block is a device block of its owner;     *)
+    (* the new copy reads a shared block or a slot row.                    *)
+    <2>7. \A c \in copies : (c.kind \in {"clone", "load"} /\ ~c.fill) => c0.read # c.write
+      <3> SUFFICES ASSUME NEW c \in copies, c.kind \in {"clone", "load"}, ~c.fill
+                   PROVE  c0.read # c.write
+        OBVIOUS
+      <3>1. c.write \in Units /\ alloc[c.write] = c.o /\ c.o \in Owners
+        BY DEF IndInv, CopiesOk
+      <3> QED
+        BY <3>1, <1>6 DEF HostCopyAt
     <2> QED
-      BY <1>2, <1>4, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, CopiesAdded DEF HostCopyAt, IndInv
+      BY <1>2, <1>4, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, CopiesAdded DEF HostCopyAt, IndInv
   <1>16. TasksOk'
     <2>1. \A t \in tasks : t.h # h /\ h \notin t.units
       BY DEF HostCopyAt, Unheld
     <2>2. \A t \in tasks : t.kind \in {"import", "lost"} =>
-            /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
+            /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.writes \subseteq Units
             /\ \A u \in t.writes : \A j \in Keys : cache[j] # u
       BY DEF IndInv, TasksOk
     <2>3. \A t \in tasks : t.units \subseteq AllUnits
@@ -629,8 +673,12 @@ LEMMA HostCopyInv ==
         BY <3>2 DEF HostCopyAt, Moving, Importing
       <3> QED
         BY <3>1, <3>2 DEF HostCopyAt
+    (* The copy reads a shared block or a slot row and writes a free unit.  *)
+    <2>8. /\ c0.read \notin HostUnits \/ alloc[c0.read] \notin Owners
+          /\ c0.write \notin HostUnits \/ alloc[c0.write] \notin Owners
+      BY <1>7 DEF HostCopyAt
     <2> QED
-      BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, TasksAdded DEF HostCopyAt, IndInv, AllUnits
+      BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>8, TasksAdded DEF HostCopyAt, IndInv, AllUnits
   <1>17. LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ NoBad'
     BY <1>5, HandoffTasksFrame, LendingUnmappedFrame, LostOkFrame, TablesMappedFrame, HandoffOkFrame,
        NoBadFrame DEF HostCopyAt, IndInv
@@ -713,7 +761,7 @@ LEMMA FillCopyInv ==
     <2>1. TypeOK'
       BY <1>1, <1>2 DEF FillCopyAt, TypeOK
     <2>2. \A c \in copies' :
-            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys
+            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys \cup {NONE} /\ (c.kind # "swap" => c.k \in Keys)
             /\ c.o \in Owners \cup {NONE} /\ c.p \in Positions \cup {NONE}
             /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.parts \subseteq HostParts
       BY <1>4, WorkTypes DEF FillCopyAt, WorkTyped
@@ -773,9 +821,9 @@ LEMMA FillCopyInv ==
     <2>3. \A c \in copies : ~c.fill => c0.write # c.write
       <3> SUFFICES ASSUME NEW c \in copies, ~c.fill PROVE c0.write # c.write
         OBVIOUS
-      <3>1. /\ c.kind \in {"clone", "load", "store", "save"}
+      <3>1. /\ c.kind \in {"clone", "load", "store", "save", "swap"}
             /\ c.kind \in {"clone", "load"} => c.write \in Units /\ alloc[c.write] = c.o
-            /\ c.kind \in {"store", "save"} => c.write \in HostUnits
+            /\ c.kind \in {"store", "save", "swap"} => c.write \in HostUnits
             /\ c.o \in Owners \cup {NONE}
         BY DEF IndInv, CopiesOk, TypeInv
       <3>2. CASE c0.kind = "load"
@@ -806,11 +854,20 @@ LEMMA FillCopyInv ==
         BY DEF IndInv, CopiesOk
       <3> QED
         BY <3>1, <1>4
+    (* The copy reads a host block; a clone or a load writes a device block. *)
+    <2>6. \A c \in copies : (c.kind \in {"clone", "load"} /\ ~c.fill) => c0.read # c.write
+      <3> SUFFICES ASSUME NEW c \in copies, c.kind \in {"clone", "load"}, ~c.fill
+                   PROVE  c0.read # c.write
+        OBVIOUS
+      <3>1. c.write \in Units
+        BY DEF IndInv, CopiesOk
+      <3> QED
+        BY <3>1 DEF FillCopyAt
     <2> QED
-      BY <1>2, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, CopiesAdded DEF FillCopyAt, IndInv
+      BY <1>2, <1>5, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, CopiesAdded DEF FillCopyAt, IndInv
   <1>11. TasksOk'
     <2>1. \A t \in tasks : t.kind = "import" =>
-            /\ t.o \in Owners /\ t.o # o /\ t.writes \subseteq t.units /\ t.units \subseteq Units
+            /\ t.o \in Owners /\ t.o # o /\ t.writes \subseteq t.units /\ t.writes \subseteq Units
             /\ \A u \in t.writes : \A j \in Keys : cache[j] # u
       BY DEF FillCopyAt, Moving, Importing, IndInv, TasksOk
     (* The copy reads a host unit and writes a cached block or a slot row;  *)
@@ -832,7 +889,7 @@ LEMMA FillCopyInv ==
       <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "lost", NEW u \in t.writes
                    PROVE  c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
         OBVIOUS
-      <3>0. /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
+      <3>0. /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.writes \subseteq Units
             /\ \A v \in t.writes : \A j \in Keys : cache[j] # v
         BY DEF IndInv, TasksOk
       <3>1. CASE c0.kind = "load"
@@ -841,8 +898,16 @@ LEMMA FillCopyInv ==
         BY <3>0, <3>2, <1>4 DEF FillCopyAt, AllUnits
       <3> QED
         BY <3>1, <3>2 DEF FillCopyAt
+    (* The copy reads a cached host block and writes a cached device block *)
+    (* or the owner's slot row.                                             *)
+    <2>4. /\ c0.read \notin HostUnits \/ alloc[c0.read] \notin Owners
+          /\ c0.write \notin HostUnits \/ alloc[c0.write] \notin Owners
+      <3>1. oslot[o] \in Slots \cup {NONE}
+        BY TypeFacts DEF TypeOK
+      <3> QED
+        BY <3>1 DEF FillCopyAt
     <2> QED
-      BY <1>4, <2>1, <2>2, <2>3, TasksAdded DEF FillCopyAt, IndInv
+      BY <1>4, <2>1, <2>2, <2>3, <2>4, TasksAdded DEF FillCopyAt, IndInv
   <1>12. RequestsOk'
     BY <1>2, RequestsAdded DEF FillCopyAt, IndInv
   <1>13. BatchesOk'
@@ -914,7 +979,7 @@ LEMMA StoreFillInv ==
     <2>1. TypeOK'
       BY <1>1, <1>2 DEF StoreFillAt, TypeOK
     <2>2. \A c \in copies' :
-            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys
+            /\ c.seq \in 0 .. MaxBatch /\ c.k \in Keys \cup {NONE} /\ (c.kind # "swap" => c.k \in Keys)
             /\ c.o \in Owners \cup {NONE} /\ c.p \in Positions \cup {NONE}
             /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.parts \subseteq HostParts
       BY <1>3, WorkTypes DEF StoreFillAt, WorkTyped
@@ -972,17 +1037,31 @@ LEMMA StoreFillInv ==
       BY DEF StoreFillAt
     <2>6. \A c \in copies : c.kind \in {"clone", "load"} => ~(c0.o = c.o /\ c0.p = c.p)
       BY DEF StoreFillAt, IndInv, CopiesOk
+    (* A clone's or a load's new block is a device block of its owner,     *)
+    (* which the new copy does not read.                                   *)
+    <2>7. \A c \in copies : (c.kind \in {"clone", "load"} /\ ~c.fill) => c0.read # c.write
+      <3> SUFFICES ASSUME NEW c \in copies, c.kind \in {"clone", "load"}, ~c.fill
+                   PROVE  c0.read # c.write
+        OBVIOUS
+      <3>1. c.write \in Units /\ alloc[c.write] = c.o /\ c.o \in Owners
+        BY DEF IndInv, CopiesOk
+      <3> QED
+        BY <3>1 DEF StoreFillAt
     <2> QED
-      BY <1>2, <1>4, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, CopiesAdded DEF StoreFillAt, IndInv
+      BY <1>2, <1>4, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, CopiesAdded DEF StoreFillAt, IndInv
   <1>10. TasksOk'
     (* The copy reads a cached block and writes a host unit; an import's    *)
     (* new block, and a lost import's, is a device unit no key caches.      *)
     <2>1. \A t \in tasks : t.kind \in {"import", "lost"} =>
-            /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
+            /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.writes \subseteq Units
             /\ \A u \in t.writes : \A j \in Keys : cache[j] # u
       BY DEF IndInv, TasksOk
+    (* The copy reads a cached device block and writes a cached host block. *)
+    <2>2. /\ c0.read \notin HostUnits \/ alloc[c0.read] \notin Owners
+          /\ c0.write \notin HostUnits \/ alloc[c0.write] \notin Owners
+      BY DEF StoreFillAt
     <2> QED
-      BY <1>3, <2>1, TasksAdded DEF StoreFillAt, IndInv, AllUnits
+      BY <1>3, <2>1, <2>2, TasksAdded DEF StoreFillAt, IndInv, AllUnits
   <1>11. RequestsOk'
     BY <1>2, RequestsAdded DEF StoreFillAt, IndInv
   <1>12. BatchesOk'
