@@ -648,6 +648,14 @@ impl Server {
                 }
                 self.reclaimed(id, *gpu, *exhausted)
             }
+            Request::ReclaimFailed { gpu, reason } => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "a failed reclaim must be reported by a local engine head (epoch > 0)",
+                    ));
+                }
+                self.reclaim_failed(id, *gpu, reason)
+            }
             Request::LocalCopyDone {
                 number,
                 ok,

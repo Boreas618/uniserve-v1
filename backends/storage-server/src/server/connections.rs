@@ -116,6 +116,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         Request::LocalCopyDone { .. }
         | Request::SetLocalCopy { .. }
         | Request::Reclaimed { .. }
+        | Request::ReclaimFailed { .. }
         | Request::WindowBegin { .. }
         | Request::WindowEnd { .. }
         | Request::Allocated { .. }

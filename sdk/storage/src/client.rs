@@ -1221,6 +1221,18 @@ impl Client {
         }
     }
 
+    /// See [`Request::ReclaimFailed`]: report that the reclaim pass on `gpu` failed with `reason`.
+    pub fn reclaim_failed(&mut self, gpu: [u8; 16], reason: &str) -> Result<()> {
+        let request = Request::ReclaimFailed {
+            gpu,
+            reason: reason.to_owned(),
+        };
+        match self.request(&request, &[])?.0 {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(unexpected("reclaim_failed", &other)),
+        }
+    }
+
     /// See [`Request::LocalCopyDone`]: report completion (or Transfer Server fallback) for a
     /// same-PID [`Event::LocalCopy`] task delegated to this engine host.
     pub fn local_copy_done(&mut self, number: u64, ok: bool, fallback: bool) -> Result<()> {

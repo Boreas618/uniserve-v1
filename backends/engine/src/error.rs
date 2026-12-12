@@ -66,6 +66,11 @@ pub enum Error {
     /// A Storage Server or peer-relayed GPU quota refusal (`storage::protocol::ErrorKind::Quota`).
     #[error("{0}")]
     Quota(String),
+    /// A dual-arena subregion cannot give segments back now: its peer subregion still maps
+    /// handles the subregion owns (`hlse_core::dual_pool::DualPoolRule::BorrowedByPeer`).
+    /// Nothing was unmapped, and the same give-back is possible once the peer returned them.
+    #[error("{0}")]
+    PeerBorrowed(String),
     /// A library, module or value does not satisfy the interface it is used
     /// under: a missing descriptor, a kernel whose metadata contradicts its
     /// launch, a module path that names no file.
@@ -148,6 +153,21 @@ impl Error {
             Self::Shared(shared) => shared
                 .downcast_ref::<Error>()
                 .is_some_and(Error::is_partial_unmap),
+            _ => false,
+        }
+    }
+
+    /// Whether this error is a give-back refused because the peer dual-arena subregion still
+    /// maps the handles asked back ([`Self::PeerBorrowed`]): the segments are in use now, which
+    /// is neither a failure of the give-back nor the absence of anything to give back. A refusal
+    /// relayed from another host's rank arrives as a transport error and does not match.
+    pub(crate) fn is_peer_borrowed(&self) -> bool {
+        match self {
+            Self::PeerBorrowed(_) => true,
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_peer_borrowed(),
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_peer_borrowed),
             _ => false,
         }
     }
@@ -696,5 +716,21 @@ mod tests {
             },
         );
         assert!(!non_quota_storage.is_quota());
+    }
+
+    #[test]
+    fn a_give_back_the_peer_subregion_borrows_from_is_told_apart_from_a_failed_one() {
+        let refusal = "DualPool refused Detach(Immutable, keep_owned=25): BorrowedByPeer";
+
+        let borrowed = Error::PeerBorrowed(refusal.to_owned());
+        assert!(borrowed.is_peer_borrowed());
+        assert!(!borrowed.is_partial_unmap());
+
+        let shared = Error::Shared(std::sync::Arc::new(Error::PeerBorrowed(refusal.to_owned())));
+        assert!(shared.is_peer_borrowed());
+
+        // The class is the variant: the same text in another error is a failure.
+        assert!(!Error::Invalid(refusal.to_owned()).is_peer_borrowed());
+        assert!(!Error::transport(refusal).is_peer_borrowed());
     }
 }
