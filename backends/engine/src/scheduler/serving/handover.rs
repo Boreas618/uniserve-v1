@@ -26,7 +26,7 @@
 //!   continuation to the engine that serves then, never back to this epoch while it still serves
 //!   beside the target.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crossbeam_channel::Sender;
 use hlse_core::serving::Input;
@@ -141,6 +141,7 @@ impl Scheduler {
             .iter()
             .map(|block| (block.offset, block.key))
             .collect();
+        let mut foreign: BTreeSet<OwnerId> = BTreeSet::new();
         for (offset, _, owner) in self.allocator.held_past(arena, first) {
             // A page that starts below the first segment and crosses into it is held there.
             let Some(index) = segment_of(offset.max(first)) else {
@@ -155,6 +156,7 @@ impl Scheduler {
                         segment.holders.push((lent.key, true));
                     } else {
                         segment.foreign = true;
+                        foreign.insert(owner);
                     }
                 }
                 None => {
@@ -170,7 +172,43 @@ impl Scheduler {
             segment.holders.sort_unstable();
             segment.holders.dedup_by_key(|(key, _)| *key);
         }
+        if !foreign.is_empty() {
+            self.log_foreign_owners(region, &foreign);
+        }
         let _ = reply.send(segments);
+    }
+
+    /// States what the owners of a region's tail pages are that no running or lent request is:
+    /// for each, the request whose entry names it, if any, and whether that request ended, is
+    /// preempted, or waits.
+    fn log_foreign_owners(&self, region: u8, foreign: &BTreeSet<OwnerId>) {
+        let preempted: BTreeSet<RequestId> = self.serving.preempted().into_iter().collect();
+        let described: Vec<String> = foreign
+            .iter()
+            .map(|&owner| {
+                let request = self
+                    .requests
+                    .iter()
+                    .find(|(_, entry)| entry.owner.is_some_and(|(held, _)| held == owner));
+                match request {
+                    Some((id, entry)) => format!(
+                        "{}:request={} ended={} preempted={} waiting={}",
+                        owner.0,
+                        id.0,
+                        entry.delivery.ended,
+                        preempted.contains(id),
+                        self.requests.waiting.contains(id)
+                    ),
+                    None => format!("{}:no request", owner.0),
+                }
+            })
+            .collect();
+        tracing::info!(
+            region,
+            owners = foreign.len(),
+            described = ?described,
+            "owners that are no running or lent request hold pages of a release plan's tail"
+        );
     }
 
     /// The fence of arena `arena`, if a release plan stands on it (`Message::Fence`).

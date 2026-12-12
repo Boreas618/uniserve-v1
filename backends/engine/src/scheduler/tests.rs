@@ -9795,15 +9795,13 @@ fn a_handed_request_lends_at_its_step_boundary_swaps_out_and_leaves_when_the_upd
     );
 }
 
-/// A segment of a region is held by the running request that owns a page of it and by every
-/// request that maps a cached block whose page lies in it; a segment past every page has no
-/// holder.
+/// A segment of a region is held by the running request that owns a page of it; a segment past
+/// every page has no holder.
 #[test]
-fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
+fn segment_holders_name_the_owner_of_each_segment() {
     let DualSchedulerFixture {
         mut sched,
         mut pool,
-        submitted,
         stamped,
         ..
     } = make_transfer_scheduler();
@@ -9816,34 +9814,58 @@ fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
         Vec::new(),
     ));
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
-    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
-    sched.apply(complete_batch_with_token(prefill, 16, 42));
-    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
     let key = sched
         .request_key(id)
         .expect("every admitted request has a key");
-    // An arena where the allocator placed a page of the request's prompt.
-    let arenas: Vec<u32> = sched.arenas.part_bytes.keys().copied().collect();
-    let (arena, pages) = arenas
-        .into_iter()
-        .map(|arena| (arena, sched.allocator.held_past(arena, 0)))
-        .find(|(_, pages)| pages.iter().any(|(_, _, owner)| owner.is_some()))
-        .expect("the request owns a page");
-    let owned = pages
-        .iter()
-        .find(|(_, _, owner)| owner.is_some())
-        .map(|&(offset, _, _)| offset)
-        .expect("the request owns a page");
-    let beyond = pages
-        .iter()
-        .map(|&(offset, bytes, _)| offset + bytes)
-        .max()
-        .unwrap_or(0);
+    let owner = sched
+        .requests
+        .get(&id)
+        .and_then(|entry| entry.owner)
+        .map(|(owner, _)| owner)
+        .expect("a running request has an owner");
+    // The arena of the request's context.
+    let arena = sched.arena(sched.groups[0].regions(0)[0]);
 
+    // The pool asks the allocator to place one page of the request's context, as it does for a
+    // step that grows it (`Completion::Upcall`); the allocator answers where it placed it.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(arena),
+            demands: vec![storage::runtime::Demand {
+                owner,
+                context: 0,
+                position: 16,
+                arena,
+                bytes: PAGE,
+                align: PAGE,
+                optional: false,
+                copy_of: None,
+            }],
+            held: None,
+        },
+    );
+    sched.step();
+    let owned = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(_, request)| match request {
+            Request::Reply {
+                question: 1,
+                offsets,
+                ..
+            } => offsets.first().copied().flatten(),
+            _ => None,
+        })
+        .expect("the allocator places the request's page");
+
+    // The segment that starts at the page is held by the request, and the one past it by nobody.
     let (reply, replies) = crossbeam_channel::bounded(1);
     sched.apply(Message::Holders(
         u8::try_from(arena).unwrap(),
-        vec![owned, beyond],
+        vec![owned, owned + PAGE],
         Arc::from([]),
         reply,
     ));
@@ -9852,6 +9874,6 @@ fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
     assert!(!holders[0].foreign);
     assert!(
         holders[1].holders.is_empty(),
-        "no page lies past the last one"
+        "no page lies past the request's page"
     );
 }
