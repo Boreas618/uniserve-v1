@@ -20,11 +20,25 @@
 //!   appends more, and it is `complete` once it lists every segment the epoch can release before
 //!   it retires. Each region is fenced at its lowest planned segment
 //!   (`crate::scheduler::Message::Fence`), so no planned object gains a holder.
+//! - **The writable half of a dual arena** ([`Writable`]). The read-only half of a dual arena is
+//!   planned like any region, but the writable half maps (borrows) some of its handles, and the
+//!   rank's dual pool releases no handle of the read-only half while the writable half maps any
+//!   (its `BorrowedByPeer` rule). The writable half's slots form a stack that gives handles back
+//!   only from its top, so it returns its borrowed handles by unmapping every slot from its
+//!   lowest borrowed slot (the floor) on, and every page that lies there must leave first. The
+//!   owners of those pages therefore hold the first object the plan lists of the read-only half,
+//!   beside the requests that hold that segment itself; the chain of the region keeps every later
+//!   object of it behind. While a plan holds an object of the read-only half, the writable half
+//!   is fenced at its floor (at the end of what it maps when it borrows nothing), so the return
+//!   gains no holder. When no page lies past the floor, the borrowed handles are given back at
+//!   once and nothing waits on the writable half.
 //! - **A release** ([`release`]). The named objects of a region form its planned tail from some
 //!   segment on, and no request holds them any more. Their cached blocks no request holds are
 //!   demoted to the switch's host memory, the region is bounded at the first released segment,
 //!   which it reaches once the pool's shrink evicted them, and the segments are withdrawn and
-//!   released on every rank.
+//!   released on every rank. A dual arena's writable half first gives its borrowed handles back:
+//!   its cached blocks past the floor are demoted the same way, it is bounded at the floor, its
+//!   slots from the floor on are unmapped and its own handles among them mapped again below.
 //! - **A hand over** ([`hand`]). The scheduler that holds the request stops it at a step
 //!   boundary and lends it; the switch's host region grows by exactly the host units its lent
 //!   owner's pages and unhosted blocks take; the pool swaps the lent owner out to the host; the
@@ -46,10 +60,11 @@ use service::lock;
 use storage::protocol::{Holder, ReleaseStep, RequestKey};
 
 use super::reclaim::{self, HostContext, ReclaimState, ensure_switch_host_attached};
-use crate::process::topology::binding::WeightBinding;
+use crate::process::topology::binding::{Restructuring, WeightBinding};
 use crate::process::updates::epoch::{self, ask, receive, stopped};
 use crate::scheduler::{BoundMode, Bounded, Handed, Message, SegmentHolders};
 use crate::storage::client::StorageClient;
+use crate::storage::pool::info::DualLayout;
 
 /// The buffer pool runtime interface version that adds `Request::SwapOut` (queue-pair record 29):
 /// a hand over swaps the lent owner's blocks out to the host only in a session of this version or
@@ -82,6 +97,41 @@ pub(crate) struct Plans {
 struct GpuPlan {
     objects: Vec<Object>,
     holders: HashMap<RequestKey, usize>,
+    /// By read-only region of a dual arena: the requests whose pages lie in the writable half
+    /// from its floor on ([`Writable`]), which hold the region's first object of the plan.
+    returns: BTreeMap<u8, Vec<(RequestKey, bool)>>,
+}
+
+impl GpuPlan {
+    /// The plan as it is stated: each object with the requests that hold it, the first object of
+    /// a dual arena's read-only half also with the requests the writable half's return waits for.
+    fn steps(&self) -> Vec<ReleaseStep> {
+        let mut seen: BTreeSet<u8> = BTreeSet::new();
+        self.objects
+            .iter()
+            .map(|object| {
+                let mut step = object.step();
+                if seen.insert(object.region)
+                    && let Some(returns) = self.returns.get(&object.region)
+                {
+                    for &(request, import) in returns {
+                        if !step.holders.iter().any(|holder| holder.request == request) {
+                            step.holders.push(Holder { request, import });
+                        }
+                    }
+                }
+                step
+            })
+            .collect()
+    }
+
+    /// Every request the plan states as a holder of an object.
+    fn named(&self) -> BTreeSet<RequestKey> {
+        self.steps()
+            .iter()
+            .flat_map(|step| step.holders.iter().map(|holder| holder.request))
+            .collect()
+    }
 }
 
 /// One object of a plan: a tail segment of a KV region.
@@ -218,50 +268,208 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     Ok(regions)
 }
 
-/// The segments of `region` that the writable half of its dual arena maps now, after the
-/// writable half gave back, without waiting on any request, the ones it maps past the pages its
-/// running requests hold (the dual arena's peer return, `epoch::return_peer_borrowed_tail`). Empty
-/// for a region that is no dual arena's read-only half.
-fn lent_to_peer(parts: &Parts<'_>, region: &Region) -> Result<BTreeSet<storage::Segment>> {
-    let mut held = parts.binding.restructuring();
-    let Some(info) = parts.binding.dual_layout(&region.groups, region.number)? else {
-        return Ok(BTreeSet::new());
-    };
-    if info.peer_borrowed > 0 {
-        let never = || false;
-        let target = epoch::PeerReturnTarget {
-            index: region.index,
-            region: region.number,
-            reserved: region.reserved,
-            unsegmented: false,
-            name: &region.name,
-            scheduler: region.scheduler,
-            part_bytes: region.part_bytes,
-            groups: &region.groups,
-            info,
-        };
-        let options = epoch::PeerReturnOptions {
-            protect_writable: true,
-            restore_writable_headroom: true,
-            allow_partial_park: true,
-            is_cancelled: &never,
-            wait: epoch::TailWait::Immediate,
-        };
-        let _ = epoch::return_peer_borrowed_tail(
-            parts.schedulers,
-            parts.head,
-            parts.binding,
-            &mut held,
-            &target,
-            options,
-        )?;
+/// The writable half of the dual arena whose read-only half is a region of the plan, as the
+/// rank's dual pool states it now.
+///
+/// The writable half's slots map handles as a stack: it gives a handle back only by unmapping
+/// every slot from that handle's on. The read-only half releases no handle while the writable half
+/// maps one of its handles (the dual pool's `BorrowedByPeer` rule), so the read-only half's first
+/// release needs the writable half to unmap every slot from its lowest borrowed slot (its floor)
+/// on, and every page that lies there to leave first.
+struct Writable {
+    /// The writable half's region number, which its scheduler's arena also carries.
+    region: u8,
+    /// Its name at the Storage Server, which resolves its pages to cached blocks by address.
+    name: String,
+    /// The scheduler that places its pages.
+    scheduler: usize,
+    /// Its reserved units, which lie below the units of its first slot.
+    reserved: u32,
+    /// The bytes of one of its units: its scheduler's allocator states places in them.
+    part_bytes: u64,
+    /// The dual pool's layout as the read-only half sees it: `peer_*` are the writable half's.
+    layout: DualLayout,
+}
+
+impl Writable {
+    /// The writable half's units below its slot `slot`.
+    fn units_below(&self, slot: u32) -> u32 {
+        slot.saturating_mul(self.layout.seg_units)
+            .saturating_sub(self.reserved)
     }
-    let lent = parts
-        .binding
-        .lent_segments(&region.groups, region.number)?
-        .map(|(_, lent)| lent.into_iter().map(|(segment, _)| segment).collect())
-        .unwrap_or_default();
-    Ok(lent)
+
+    /// The writable half's units below its floor: what it keeps once it gave every borrowed handle
+    /// back.
+    fn floor_units(&self) -> u32 {
+        self.units_below(self.layout.peer_borrowed_floor.min(self.layout.peer_mapped))
+    }
+
+    /// The byte offset in the writable half's arena where its floor starts.
+    fn floor_bytes(&self) -> u64 {
+        u64::from(self.floor_units()).saturating_mul(self.part_bytes)
+    }
+
+    /// Where the writable half's fence stands while a plan holds an object of the read-only half:
+    /// at its floor while it borrows a handle, so no page lands where the return unmaps; at the
+    /// end of what it maps otherwise, so a handle it borrows meanwhile holds no page when the
+    /// read-only half releases.
+    fn fence_bytes(&self) -> u64 {
+        if self.layout.peer_borrowed > 0 {
+            return self.floor_bytes();
+        }
+        u64::from(self.units_below(self.layout.peer_mapped)).saturating_mul(self.part_bytes)
+    }
+
+    /// The scheduler's inbox of the writable half.
+    fn inbox<'a>(&self, parts: &'a Parts<'_>) -> Result<&'a Sender<Message>> {
+        parts
+            .schedulers
+            .get(self.scheduler)
+            .ok_or_else(|| stopped(self.scheduler))
+    }
+}
+
+/// The writable half of `region`'s dual arena, or `None` when `region` is no dual arena's
+/// read-only half.
+fn writable_of(parts: &Parts<'_>, region: &Region) -> Result<Option<Writable>> {
+    let Some(layout) = parts.binding.dual_layout(&region.groups, region.number)? else {
+        return Ok(None);
+    };
+    if layout.seg_units == 0 {
+        return Ok(None);
+    }
+    let (open, opened) = epoch::session(parts.head)?;
+    let Some(stated) = opened
+        .regions
+        .iter()
+        .position(|&(number, _)| number == layout.peer_region)
+        .and_then(|index| open.regions.get(index))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Writable {
+        region: layout.peer_region,
+        name: stated.name.clone(),
+        scheduler: epoch::scheduler_of(&open, &opened, layout.peer_region)?,
+        reserved: stated.reserved,
+        part_bytes: stated.part_bytes.max(1),
+        layout,
+    }))
+}
+
+/// Gives back, under the structural lock `held`, every handle of `region` that the writable half
+/// `writable` of its dual arena borrows (the dual arena's peer return,
+/// `epoch::return_peer_borrowed_tail`): the writable half's slots from its floor on are unmapped,
+/// and its own handles among them are mapped again from the floor on. The return waits for no
+/// request: it gives back only when no running request's page lies past the floor, and answers
+/// what it found otherwise.
+fn give_back(
+    parts: &Parts<'_>,
+    held: &mut Restructuring<'_>,
+    region: &Region,
+    writable: &Writable,
+) -> Result<epoch::PeerTailReturn> {
+    let never = || false;
+    let target = epoch::PeerReturnTarget {
+        index: region.index,
+        region: region.number,
+        reserved: region.reserved,
+        unsegmented: false,
+        name: &region.name,
+        scheduler: region.scheduler,
+        part_bytes: region.part_bytes,
+        groups: &region.groups,
+        info: writable.layout,
+    };
+    // Every slot from the floor on is unmapped in one pass or none is: a part of them given back
+    // frees no byte while the read-only half still lends a handle. The read-only half's segments
+    // stay as the plan names them: no borrowed handle changes owner.
+    let options = epoch::PeerReturnOptions {
+        protect_writable: false,
+        restore_writable_headroom: true,
+        allow_partial_park: false,
+        is_cancelled: &never,
+        wait: epoch::TailWait::Immediate,
+    };
+    Ok(epoch::return_peer_borrowed_tail(
+        parts.schedulers,
+        parts.head,
+        parts.binding,
+        held,
+        &target,
+        options,
+    )?)
+}
+
+/// Gives back now the handles of `region` the writable half of its dual arena borrows when no
+/// page lies in the writable half from its floor on, so no request holds the return. Returns
+/// whether the dual pool's layout changed.
+fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
+    let mut held = parts.binding.restructuring();
+    let Some(writable) = writable_of(parts, region)? else {
+        return Ok(false);
+    };
+    if writable.layout.peer_borrowed == 0 {
+        return Ok(false);
+    }
+    let floor = writable.floor_units();
+    let pages = ask_one(writable.inbox(parts)?, writable.scheduler, |reply| {
+        Message::TailPages(writable.region, floor, reply)
+    })?;
+    if !pages.offsets.is_empty() {
+        return Ok(false);
+    }
+    Ok(matches!(
+        give_back(parts, &mut held, region, &writable)?,
+        epoch::PeerTailReturn::Ready { parked, .. } if parked > 0
+    ))
+}
+
+/// Fences the writable half of `region`'s dual arena ([`Writable::fence_bytes`]) and reads the
+/// requests whose pages lie there from its floor on: the running requests that own a page and
+/// the requests that map a cached block whose page lies there. `None` when `region` is no dual
+/// arena's read-only half or its writable half borrows none of its handles, so its return waits
+/// for nobody.
+///
+/// The fence is sent under the structural lock the layout is read under: a handle the writable
+/// half borrows after the read is mapped only once the fence stands in its scheduler, so no page
+/// lands past what the fence states. Returns the writable half's scheduler with the holders.
+fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, SegmentHolders)>> {
+    let writable = {
+        let _held = parts.binding.restructuring();
+        let Some(writable) = writable_of(parts, region)? else {
+            return Ok(None);
+        };
+        writable
+            .inbox(parts)?
+            .send(Message::Fence(
+                writable.region,
+                Some(writable.fence_bytes()),
+            ))
+            .map_err(|_| stopped(writable.scheduler))?;
+        writable
+    };
+    if writable.layout.peer_borrowed == 0 {
+        return Ok(None);
+    }
+    let inbox = writable.inbox(parts)?;
+    let floor = writable.floor_units();
+    let pages = ask_one(inbox, writable.scheduler, |reply| {
+        Message::TailPages(writable.region, floor, reply)
+    })?;
+    let blocks: Arc<[storage::protocol::CachedBlock]> = if pages.offsets.is_empty() {
+        Arc::from([])
+    } else {
+        parts.head.cached_blocks(&writable.name, pages)?.into()
+    };
+    let starts = vec![writable.floor_bytes()];
+    let found = ask_one(inbox, writable.scheduler, |reply| {
+        Message::Holders(writable.region, starts.clone(), Arc::clone(&blocks), reply)
+    })?;
+    Ok(Some((
+        writable.scheduler,
+        found.into_iter().next().unwrap_or_default(),
+    )))
 }
 
 /// Asks `inbox` and waits for its one reply.
@@ -339,7 +547,18 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // later plan starts with.
     let serial = Arc::clone(lock(parts.plans).releasing.entry(gpu).or_default());
     let _serial = lock(&serial);
+    // A dual arena's writable half that maps no page past its floor gives its borrowed handles
+    // back before the plan is read: no request holds that return.
     let regions = regions_on(parts, gpu)?;
+    let mut returned = false;
+    for region in &regions {
+        returned |= return_unheld(parts, region)?;
+    }
+    let regions = if returned {
+        regions_on(parts, gpu)?
+    } else {
+        regions
+    };
     let mut plan = lock(parts.plans).gpus.remove(&gpu).unwrap_or_default();
     // The objects whose segments a release on another GPU of their region already took leave the
     // plan wherever they stand; the rest begins the new plan as they were, in their order.
@@ -350,12 +569,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .is_some_and(|region| object.segment < region.table.len())
     });
 
-    // What each region still has to give below the objects already planned. A segment of a dual
-    // arena's read-only half that the writable half maps is not this region's to give: the
-    // region's part of the plan ends above it.
+    // What each region still has to give below the objects already planned.
     let mut listed: u64 = plan.objects.iter().map(|object| object.bytes).sum();
     let mut queues: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut lent_cut: BTreeSet<u8> = BTreeSet::new();
     for (at, region) in regions.iter().enumerate() {
         let planned_floor = plan
             .objects
@@ -364,15 +580,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .map(|object| object.segment)
             .min()
             .unwrap_or(region.table.len());
-        let lent = lent_to_peer(parts, region)?;
-        let mut candidates: Vec<usize> = Vec::new();
-        for segment in (region.tail_start.max(1)..planned_floor).rev() {
-            if lent.contains(&region.table[segment].0) {
-                lent_cut.insert(region.number);
-                break;
-            }
-            candidates.push(segment);
-        }
+        let candidates: Vec<usize> = (region.tail_start.max(1)..planned_floor).rev().collect();
         if !candidates.is_empty() {
             queues.push((at, candidates));
         }
@@ -422,6 +630,75 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         }
     }
 
+    // The writable half of each dual arena whose read-only half a plan holds or this plan may
+    // take from is fenced, and the requests its return waits for are read. A request the last
+    // plan did not name stays unnamed: the fence stood since, so it holds no page past the floor
+    // the plan stated, and only those that still do are named again. A foreign owner past the
+    // floor ends the read-only half's part of the plan: no hand over releases it, so the region
+    // releases nothing before the epoch retires.
+    let mut return_cut: BTreeSet<u8> = BTreeSet::new();
+    let mut returns: BTreeMap<u8, Vec<(RequestKey, bool)>> = BTreeMap::new();
+    for (at, region) in regions.iter().enumerate() {
+        let takes = queues
+            .iter()
+            .any(|(queued, candidates)| *queued == at && !candidates.is_empty());
+        if !takes && !planned.contains_key(&region.number) {
+            continue;
+        }
+        let Some((scheduler, found)) = fence_writable(parts, region)? else {
+            continue;
+        };
+        if found.foreign {
+            return_cut.insert(region.number);
+            continue;
+        }
+        let stated = plan
+            .objects
+            .iter()
+            .any(|object| object.region == region.number);
+        let mut waits = found.holders;
+        if stated {
+            let before = plan
+                .returns
+                .get(&region.number)
+                .cloned()
+                .unwrap_or_default();
+            waits.retain(|(key, _)| before.iter().any(|(named, _)| named == key));
+        }
+        if !waits.is_empty() {
+            for &(key, _) in &waits {
+                plan.holders.entry(key).or_insert(scheduler);
+            }
+            returns.insert(region.number, waits);
+        }
+    }
+    queues.retain(|(at, _)| !return_cut.contains(&regions[*at].number));
+    plan.returns = returns;
+
+    // A region the plan holds no object of yet: its first appended object is held by the
+    // requests its writable half's return waits for, beside its own holders.
+    let mut waiting: HashMap<(usize, usize), usize> = HashMap::new();
+    for (at, candidates) in &queues {
+        let region = &regions[*at];
+        let (Some(&first), Some(waits)) = (candidates.first(), plan.returns.get(&region.number))
+        else {
+            continue;
+        };
+        if plan
+            .objects
+            .iter()
+            .any(|object| object.region == region.number)
+        {
+            continue;
+        }
+        let own = holders.get(&(*at, first));
+        let more = waits
+            .iter()
+            .filter(|(key, _)| own.is_none_or(|found| !found.holders.iter().any(|(k, _)| k == key)))
+            .count();
+        waiting.insert((*at, first), more);
+    }
+
     // Merge the region tails: each time the next segment of the region whose next segment has
     // the fewest holders. A segment a foreign owner holds ends its region's part of the plan.
     let mut cursors: Vec<(usize, std::vec::IntoIter<usize>, Option<usize>)> = queues
@@ -440,7 +717,8 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .filter_map(|(slot, (at, _, next))| {
                 let segment = (*next)?;
                 let found = holders.get(&(*at, segment))?;
-                (!found.foreign).then_some((found.holders.len(), slot))
+                let held = found.holders.len() + waiting.get(&(*at, segment)).copied().unwrap_or(0);
+                (!found.foreign).then_some((held, slot))
             })
             .min();
         let Some((_, slot)) = pick else {
@@ -466,15 +744,16 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             holders: found.holders,
         });
     }
+    // The requests a writable half's return waits for hold the plan's first object of its
+    // read-only half; a region the plan took nothing of has no object they hold.
+    let objects = &plan.objects;
+    plan.returns
+        .retain(|number, _| objects.iter().any(|object| object.region == *number));
 
     // The requests whose lends stand and that no planned object names: their pages lie in
     // segment 0, in segments shared with the other epoch or in no segment the plan lists, yet
     // each keeps this epoch's session until it is handed over.
-    let named: BTreeSet<RequestKey> = plan
-        .objects
-        .iter()
-        .flat_map(|object| object.holders.iter().map(|&(key, _)| key))
-        .collect();
+    let named = plan.named();
     let mut lends: BTreeSet<RequestKey> = BTreeSet::new();
     for (scheduler, inbox) in parts.schedulers.iter().enumerate() {
         for key in ask_one(inbox, scheduler, Message::Lends)? {
@@ -512,6 +791,12 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .send(Message::Fence(region.number, at))
             .map_err(|_| stopped(region.scheduler))?;
     }
+    // The writable half of a dual arena whose read-only half a plan holds keeps the fence it was
+    // given before its holders were read ([`fence_writable`]); the others' is lifted below.
+    let unplanned: Vec<&Region> = regions
+        .iter()
+        .filter(|region| !lowest.contains_key(&region.number))
+        .collect();
 
     // Complete once no region has a releasable segment left below the plan, or the rest of a
     // region is held by an owner no hand over releases, which only the epoch's retirement does.
@@ -528,9 +813,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         })
         .map(|(at, _, _)| regions[*at].number)
         .collect();
-    // A region whose next segment the writable half of its dual arena maps gives nothing more
-    // through this plan: no hand over moves the writable half's units off it.
-    blocked.extend(lent_cut.iter().copied());
+    // A dual arena's read-only half whose writable half maps a foreign owner's page past its
+    // floor gives nothing more either: its first release waits for that page.
+    blocked.extend(return_cut.iter().copied());
     let complete = regions.iter().all(|region| {
         let floor = region.tail_start.max(1);
         blocked.contains(&region.number)
@@ -542,12 +827,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
                 .any(|object| object.segment <= floor)
     });
     let cut_by_foreign = !blocked.is_empty();
-    let steps: Vec<ReleaseStep> = plan.objects.iter().map(Object::step).collect();
-    let held: usize = plan
-        .objects
-        .iter()
-        .filter(|object| !object.holders.is_empty())
-        .count();
+    let steps = plan.steps();
+    let held: usize = steps.iter().filter(|step| !step.holders.is_empty()).count();
+    let waits: usize = plan.returns.values().map(Vec::len).sum();
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
         need,
@@ -559,9 +841,18 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         complete,
         cut_by_foreign,
         lends = lends.len(),
+        waits,
         "stated the epoch's release plan to the Storage Server"
     );
     drop(plans);
+    for region in unplanned {
+        if let Some(writable) = writable_of(parts, region)? {
+            writable
+                .inbox(parts)?
+                .send(Message::Fence(writable.region, None))
+                .map_err(|_| stopped(writable.scheduler))?;
+        }
+    }
     report_plan(parts, gpu, steps, complete, lends.into_iter().collect())
 }
 
@@ -631,15 +922,36 @@ pub(crate) fn release(
 
 /// Releases the segments of `region` from `from` on: demotes the cached blocks no request holds
 /// there to the switch's host memory, bounds the region at `from`, which it reaches once the
-/// pool's shrink evicted them, and withdraws and releases the segments on every rank. Returns
-/// the bytes freed on `gpu`.
+/// pool's shrink evicted them, and withdraws and releases the segments on every rank. A dual
+/// arena's writable half gives the handles it borrows of `region` back first
+/// ([`empty_writable_tail`], [`give_back`]). Returns the bytes freed on `gpu`.
 fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) -> Result<u64> {
+    let emptied = empty_writable_tail(parts, gpu, region)?;
+    let released = release_segments(parts, gpu, region, from);
+    // The writable half's bound at its floor ends with the release, whether it released or
+    // failed: from now on its fence alone keeps its pages where the plans need them.
+    if let Some(writable) = emptied {
+        writable
+            .inbox(parts)?
+            .send(Message::LiftBound(Some(writable.region)))
+            .map_err(|_| stopped(writable.scheduler))?;
+    }
+    released
+}
+
+/// The release of [`release_tail`] once the writable half of a dual arena emptied its tail.
+fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) -> Result<u64> {
     let inbox = parts
         .schedulers
         .get(region.scheduler)
         .ok_or_else(|| stopped(region.scheduler))?;
     let kept = region.kept_units(from);
-    demote_unheld(parts, gpu, region, kept)?;
+    demote_unheld(
+        parts,
+        gpu,
+        (region.scheduler, region.number, &region.name),
+        kept,
+    )?;
 
     let bounded = ask_one(inbox, region.scheduler, |reply| {
         Message::Bound(region.number, kept, None, BoundMode::Wait, reply)
@@ -653,23 +965,35 @@ fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) 
     };
     let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
 
-    let _held = parts.binding.restructuring();
-    // A planned segment gains no unit of the writable half while the plan stands only as long as
-    // the writable half borrows no parked handle of it; one it borrowed since is named here.
-    if let Some((_, lent)) = parts.binding.lent_segments(&region.groups, region.number)?
-        && let Some((segment, slot)) = lent.iter().find(|(segment, _)| {
-            region.table[from..]
-                .iter()
-                .any(|&(planned, _, _)| planned == *segment)
-        })
+    let mut held = parts.binding.restructuring();
+    // The writable half gives back, under the lock the release runs under, every handle it
+    // borrows of this region: the dual pool releases none of them while it maps one. Its slots
+    // from the floor on hold no page: the requests that held one were handed over, its cached
+    // blocks there were demoted, and its bound keeps every new page below the floor. A handle it
+    // borrowed after its tail was emptied lies above the floor and holds no page either.
+    if let Some(writable) = writable_of(parts, region)?
+        && writable.layout.peer_borrowed > 0
     {
-        bail!(
-            "segment {}/{} of region {} that the release names is mapped by slot {slot} of the \
-             writable half of its dual arena",
-            segment.epoch,
-            segment.ordinal,
-            region.number
-        );
+        let refused = match give_back(parts, &mut held, region, &writable)? {
+            epoch::PeerTailReturn::Ready { .. } => None,
+            epoch::PeerTailReturn::Held { reach, .. } => {
+                Some(format!("its pages still reach unit {reach}"))
+            }
+            epoch::PeerTailReturn::HeldWritable { running_reach, .. } => Some(format!(
+                "its running requests' pages still reach unit {running_reach}"
+            )),
+            _ => Some("its return ended before it gave every handle back".to_owned()),
+        };
+        if let Some(cause) = refused {
+            bail!(
+                "the writable half (region {}) of region {}'s dual arena cannot give back the {} \
+                 handles it borrows by unmapping its slots from its floor at unit {} on: {cause}",
+                writable.region,
+                region.number,
+                writable.layout.peer_borrowed,
+                writable.floor_units()
+            );
+        }
     }
     // What the release starts from: the units the bound reached, and, for a dual arena, how many
     // of this half's handles the other half maps, which a withdrawal of their segments meets.
@@ -718,44 +1042,137 @@ fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) 
             pool.version,
         ));
     }
+
+    // The writable half's fence follows what the plans still hold of this region: its floor or
+    // the end of what it maps now that its own handles are mapped again, or none once no plan
+    // holds an object of the region.
+    if let Some(writable) = writable_of(parts, region)? {
+        let planned = lock(parts.plans)
+            .gpus
+            .values()
+            .flat_map(|plan| &plan.objects)
+            .any(|object| object.region == region.number && object.segment < from);
+        writable
+            .inbox(parts)?
+            .send(Message::Fence(
+                writable.region,
+                planned.then(|| writable.fence_bytes()),
+            ))
+            .map_err(|_| stopped(writable.scheduler))?;
+    }
     withdrawn.context("withdrawing the released KV tail segments")?;
     Ok((released_from..region.table.len())
         .map(|segment| region.segment_bytes(segment))
         .sum())
 }
 
-/// Demotes the published blocks no request holds past `kept` units of `region` to the switch's
-/// host memory, so the shrink that releases them drops none: resolves the tail's pages to blocks
-/// by address, counts the host copies they need (`Message::TailDemand`), grows the switch's host
+/// Empties the writable half of `region`'s dual arena from its floor on before `region` releases,
+/// when the writable half borrows a handle of it: demotes the cached blocks no request holds
+/// there to the switch's host memory and bounds the writable half at its floor, which it reaches
+/// once the pool's shrink evicted them. Returns the writable half it bounded, whose bound the
+/// caller ends once the release ended.
+///
+/// No request's page lies there any more: the plan named every request whose page did as a
+/// holder of the region's first object, the Storage Server had each handed over before it
+/// commanded this release, and the writable half's fence kept every later page below the floor.
+/// A running request's page found there is a broken plan, and the release fails with it rather
+/// than wait for a request no command names.
+fn empty_writable_tail(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    region: &Region,
+) -> Result<Option<Writable>> {
+    let Some(writable) = writable_of(parts, region)? else {
+        return Ok(None);
+    };
+    if writable.layout.peer_borrowed == 0 {
+        return Ok(None);
+    }
+    let inbox = writable.inbox(parts)?;
+    let floor = writable.floor_units();
+    let starts = vec![writable.floor_bytes()];
+    let found = ask_one(inbox, writable.scheduler, |reply| {
+        Message::Holders(writable.region, starts.clone(), Arc::from([]), reply)
+    })?
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+    if !found.holders.is_empty() || found.foreign {
+        bail!(
+            "pages of the writable half (region {}) of region {}'s dual arena past its floor at \
+             unit {floor} are held by {:?}{}, while the release of region {} needs none there",
+            writable.region,
+            region.number,
+            found.holders,
+            if found.foreign {
+                " and an owner of no request"
+            } else {
+                ""
+            },
+            region.number
+        );
+    }
+    demote_unheld(
+        parts,
+        gpu,
+        (writable.scheduler, writable.region, &writable.name),
+        floor,
+    )?;
+    match ask_one(inbox, writable.scheduler, |reply| {
+        Message::Bound(writable.region, floor, None, BoundMode::Wait, reply)
+    })? {
+        Bounded::Reached(_) => Ok(Some(writable)),
+        other => {
+            inbox
+                .send(Message::LiftBound(Some(writable.region)))
+                .map_err(|_| stopped(writable.scheduler))?;
+            bail!(
+                "the writable half (region {}) of region {}'s dual arena did not reach its floor \
+                 at unit {floor}: {other:?}",
+                writable.region,
+                region.number
+            )
+        }
+    }
+}
+
+/// Demotes the published blocks no request holds past `kept` units of the region `number` (named
+/// `name` at the Storage Server, its pages placed by scheduler `scheduler`) to the switch's host
+/// memory, so the shrink that releases them drops none: resolves the tail's pages to blocks by
+/// address, counts the host copies they need (`Message::TailDemand`), grows the switch's host
 /// regions by exactly that and has the scheduler store and evict them (`Message::DemoteUnheld`).
-fn demote_unheld(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, kept: u32) -> Result<()> {
+fn demote_unheld(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    (scheduler, number, name): (usize, u8, &str),
+    kept: u32,
+) -> Result<()> {
     let inbox = parts
         .schedulers
-        .get(region.scheduler)
-        .ok_or_else(|| stopped(region.scheduler))?;
-    let pages = ask_one(inbox, region.scheduler, |reply| {
-        Message::TailPages(region.number, kept, reply)
+        .get(scheduler)
+        .ok_or_else(|| stopped(scheduler))?;
+    let pages = ask_one(inbox, scheduler, |reply| {
+        Message::TailPages(number, kept, reply)
     })?;
     if pages.offsets.is_empty() {
         return Ok(());
     }
     let blocks: Arc<[storage::protocol::CachedBlock]> =
-        parts.head.cached_blocks(&region.name, pages)?.into();
+        parts.head.cached_blocks(name, pages)?.into();
     if blocks.is_empty() {
         return Ok(());
     }
-    let demand = ask_one(inbox, region.scheduler, |reply| {
+    let demand = ask_one(inbox, scheduler, |reply| {
         Message::TailDemand(Arc::clone(&blocks), reply)
     })?;
-    grow_host(parts, gpu, (region.scheduler, region.number), &[], &demand)?;
-    let demoted = ask_one(inbox, region.scheduler, |reply| {
-        Message::DemoteUnheld(region.number, Arc::clone(&blocks), reply)
+    grow_host(parts, gpu, (scheduler, number), &[], &demand)?;
+    let demoted = ask_one(inbox, scheduler, |reply| {
+        Message::DemoteUnheld(number, Arc::clone(&blocks), reply)
     })?;
     if let Some(failure) = &demoted.unkept {
         bail!(
             "the host could not keep the cached blocks no request holds past unit {kept} of region \
-             {}: {failure}",
-            region.number
+             {number}: {failure}"
         );
     }
     Ok(())

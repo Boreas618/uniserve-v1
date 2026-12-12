@@ -582,30 +582,6 @@ impl Arena {
         Some((ro_units, rw_units, free_units, seg_units))
     }
 
-    /// The segments of `sub`'s own handles that the other subregion maps now, as
-    /// `(epoch, ordinal, slot)` with the other subregion's slot that maps each, lowest slot first;
-    /// `None` outside `"always"` dual-arena mode. A withdrawal of one of these segments meets the
-    /// other subregion's units in that slot, so a release of `sub`'s tail first has those units
-    /// leave.
-    pub(crate) fn lent_segments(&self, sub: Subregion) -> Option<Vec<(u64, u32, u32)>> {
-        let segments = self.device.as_ref()?.segments.as_ref()?;
-        let dual = segments.dual.as_ref()?;
-        let peer_slots = match sub {
-            Subregion::Immutable => dual.pool.rw_slots(),
-            Subregion::Mutable => dual.pool.ro_slots(),
-        };
-        let mut lent = Vec::new();
-        for (slot, handle) in (0u32..).zip(peer_slots) {
-            if handle.owner != sub {
-                continue;
-            }
-            if let Some((segment, _, _)) = dual.meta.get(&handle.handle_id) {
-                lent.push((segment.epoch, segment.ordinal, slot));
-            }
-        }
-        Some(lent)
-    }
-
     /// Authoritative [`DualPool`] ownership/mapping snapshot for `sub` (`peer_region` filled
     /// by the caller), or `None` outside `"always"` dual-arena mode.
     pub(crate) fn dual_layout(
