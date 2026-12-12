@@ -4386,6 +4386,9 @@ pub proof fn lemma_spec_next_refines(
         lemma_unchanged_storages_tensors_refines(pre, post, h_pre)
     } else if exists|h: HeadId| spec_head_disconnect(pre, post, h) {
         lemma_unchanged_storages_tensors_refines(pre, post, h_pre)
+    } else if exists|f: HeadId, t: HeadId| spec_head_move(pre, post, f, t) {
+        // A head move rewrites only the deployment's head; storages and tensors stay.
+        lemma_unchanged_storages_tensors_refines(pre, post, h_pre)
     } else if exists|h: HeadId| spec_claim_wait(pre, post, h) {
         lemma_unchanged_storages_tensors_refines(pre, post, h_pre)
     } else if exists|h: HeadId, cl: ClaimantId, scopes: Set<ScopeId>, ep: EpochId, ret: Set<EpochId>|

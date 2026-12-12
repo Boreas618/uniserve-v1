@@ -324,6 +324,7 @@ pub(crate) fn restore(
         storage,
         previous,
         window,
+        inheritance,
     } = adopted;
     match snapshot {
         ServiceSnapshot::Leader {
@@ -342,11 +343,11 @@ pub(crate) fn restore(
             node_lease,
             local,
         } => {
-            let mut listener = Listener::restore(listener, &mut fds, &())?;
+            let mut listener = Listener::restore(listener, &mut fds, &inheritance)?;
             let mut joins = joins
                 .map(|joins_snap| {
                     anyhow::Ok(Joins::new(
-                        Listener::restore(joins_snap, &mut fds, &())?,
+                        Listener::restore(joins_snap, &mut fds, &inheritance)?,
                         node_lease,
                         super::super::JOIN_WAIT,
                         None,

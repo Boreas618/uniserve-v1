@@ -612,7 +612,9 @@ impl MulticastBuffer {
 
         // Create per-device physical allocations for every entry in parallel across devices. Each
         // allocation is wrapped in `OwnedAllocationHandle` at creation so any partial failure
-        // releases every unbound allocation automatically on drop.
+        // releases every unbound allocation automatically on drop. Each device's thread runs in
+        // the caller's private scope, so the buffers are booked under the epoch or the sanitizer
+        // session that commits them rather than in the process default scope.
         type PhysAlloc = (OwnedAllocationHandle, PrivateReservation);
         type DeviceAllocs = (PrimaryContext, i32, Vec<PhysAlloc>);
         let created: Vec<Result<DeviceAllocs>> = std::thread::scope(|scope| {
@@ -621,7 +623,7 @@ impl MulticastBuffer {
                 .zip(&dev_handles)
                 .map(|(&device, &dev_handle)| {
                     let extents = &extents;
-                    scope.spawn(move || -> Result<DeviceAllocs> {
+                    private::spawn_in_scope(scope, move || -> Result<DeviceAllocs> {
                         let mut allocs = Vec::with_capacity(extents.len());
                         let mut retained_ctx: Option<PrimaryContext> = None;
                         for &bytes in extents {

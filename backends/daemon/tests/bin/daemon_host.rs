@@ -103,6 +103,7 @@ fn main() -> anyhow::Result<()> {
             runtime: service::RuntimeDirectory::of_user()?,
             // The host's registration file, in its runtime directory: each process is a host.
             gpus: service::RuntimeDirectory::of_user()?.path().join("gpus"),
+            devices: daemon::Devices::of_environment(),
             nnodes,
             node_rank,
             host,

@@ -2021,3 +2021,47 @@ fn room_readonly_native_matches_room_native_on_uninitialized_and_fragmented_aren
     assert_eq!(readonly_frag, native_frag);
     assert_eq!(readonly_frag[0].after_moves, 1);
 }
+
+/// Whether an empty arena places a set of pages follows the cells its runs take: a run of four
+/// checkpoints takes a cell, and a cell holds 99 KV pages, so four cells hold 16 checkpoints, or
+/// 12 beside 99 KV pages, and no more. The answer reads no page the allocator placed and
+/// changes nothing: a full arena answers as an empty one does, and its room is the same after.
+#[test]
+fn holds_answers_for_the_empty_arena_by_the_cells_its_runs_take() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * CELL + 30 * SLAB,
+        pages: vec![(KV, 256), (CONV, 256), (CHECKPOINT, 256)],
+        granularity: SLAB,
+    };
+    let pages = |checkpoints: u64, kv: u64| {
+        [(CHECKPOINT, checkpoints), (KV, kv)].map(|(bytes, enough)| Room {
+            arena: 0,
+            bytes,
+            align: 256,
+            enough,
+        })
+    };
+    let holds = |slabs: &Slabs, checkpoints, kv| {
+        slabs.holds(std::slice::from_ref(&arena), &pages(checkpoints, kv))
+    };
+
+    assert!(holds(&slabs, 16, 0));
+    assert!(!holds(&slabs, 17, 0));
+    assert!(holds(&slabs, 12, 99));
+    assert!(!holds(&slabs, 13, 99));
+    assert!(!holds(&slabs, 12, 100));
+    assert!(
+        !slabs.holds(&[], &pages(1, 0)),
+        "an arena not described holds nothing"
+    );
+
+    place(&mut slabs, &mut base, CHECKPOINT, 16);
+    let room = fit(&mut slabs, &mut base, KV);
+    assert!(holds(&slabs, 16, 0));
+    assert!(holds(&slabs, 12, 99));
+    assert_eq!(fit(&mut slabs, &mut base, KV), room);
+}

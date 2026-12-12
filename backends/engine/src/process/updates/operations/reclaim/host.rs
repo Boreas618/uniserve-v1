@@ -6,10 +6,11 @@
 //! `TierState::switch_hosted` via `Message::AttachHost` so `Message::DemoteUnheld` offloads those
 //! blocks to host DRAM rather than discarding them. The regions together take at most the host
 //! memory the deployment states its KV may take on a host (`kv_cache_config.host_gib`,
-//! [`host_budget`]); a deployment that states none keeps nothing on the host, and its reclaim
-//! refuses a tail that needs host copies with the bytes it lacks. [`detach_switch_hosts`] cleanly
-//! drains in-flight host copies via `Message::DetachHost`, unregisters rank host parts, and
-//! detaches the regions on the Storage Server when the epoch exits.
+//! [`host_budget`]), which a deployment package without a host tier must state; a tail that
+//! needs more host copies than it allows is refused with the bytes it lacks.
+//! [`detach_switch_hosts`] cleanly drains in-flight host copies via `Message::DetachHost`,
+//! unregisters rank host parts, and detaches the regions on the Storage Server when the epoch
+//! exits.
 //!
 //! When the switch ends while the epoch keeps serving (its reclaim lifts once solo, or a
 //! `Command::Grow` follows a rollback or a predecessor's retirement), the regions are closed
@@ -395,12 +396,13 @@ pub(in crate::process::updates::operations) fn ensure_switch_host_attached(
 
 /// The host bytes the switch-time host regions of a deployment of `config` may take together on
 /// a host: the deployment's typed statement of the host memory its KV may take there,
-/// `kv_cache_config.host_gib`, and none when it states none. The budget is the deployment's
-/// configuration, not a share of the memory the host has available at the moment of a switch:
-/// the host's Storage Server admits each region part whole against the memory it measures then
-/// (less its reserve) and refuses one it cannot hold, so the budget only bounds what the
-/// deployment may ask for. A tail the budget cannot hold is refused with the bytes it lacks
-/// ([`build_switch_host_plans`]), which the reclaim reports.
+/// `kv_cache_config.host_gib`, which the daemon requires of a package that caches prefixes
+/// without a host tier, and none for a configuration built otherwise. The budget is the
+/// deployment's configuration, not a share of the memory the host has available at the moment of
+/// a switch: the host's Storage Server admits each region part whole against the memory it
+/// measures then (less its reserve) and refuses one it cannot hold, so the budget only bounds
+/// what the deployment may ask for. A tail the budget cannot hold is refused with the bytes it
+/// lacks ([`build_switch_host_plans`]), which the reclaim reports.
 fn host_budget(config: &EngineConfig) -> u64 {
     config
         .kv_cache

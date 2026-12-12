@@ -112,6 +112,12 @@ pub struct Server {
     /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
     /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
     host_fd_closer: Option<HostFdCloser>,
+    /// The format of the buffer pools' images this server writes for its successor, one of
+    /// [`crate::buffer_pool::FORMATS`]: the newest for a server that started here; the format its
+    /// predecessor wrote for one that took a server over, until the owner tells it that the
+    /// update that started its process committed ([`Control::committed`]). Until then the
+    /// update may roll back to the predecessor's build, which reads that format.
+    image_format: u32,
 }
 
 /// Generates a 128-bit random Storage Server lineage identity from the kernel CSPRNG.
@@ -210,6 +216,7 @@ impl Server {
             node,
             server_id: generate_server_id(),
             host_fd_closer: None,
+            image_format: crate::buffer_pool::FORMATS.newest(),
         };
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
@@ -364,6 +371,15 @@ impl Server {
             if control.child_restarts_suppressed() {
                 self.kv_storage.suppress_restarts();
                 self.transfers.process.suppress_restarts();
+            }
+            let newest = crate::buffer_pool::FORMATS.newest();
+            if control.committed() && self.image_format != newest {
+                tracing::info!(
+                    from = self.image_format,
+                    to = newest,
+                    "the update committed: the storage server writes its newest image format"
+                );
+                self.image_format = newest;
             }
             if let Some(switchover) = control.switchover() {
                 self.begin_switchover(switchover);

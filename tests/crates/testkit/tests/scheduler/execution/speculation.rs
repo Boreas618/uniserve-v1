@@ -334,6 +334,7 @@ fn serve_one_after_another(
         let mut request = token(id, 12, 48);
         request.sampling.n_logprobs = 5;
         let id = harness.submit(request);
+        harness.consume_by_hand(id);
         let mut taken = 0;
         for _ in 0..400 {
             step(harness);
@@ -476,7 +477,9 @@ fn serve_behind_stores(count: u64, stagger: u64, pace: u64, right: usize) {
     for step in 0..600 {
         for id in 1..=count {
             if step == (id - 1) * stagger {
-                ids.push(harness.submit(token(id, 5 + id as u32, 30)));
+                let submitted = harness.submit(token(id, 5 + id as u32, 30));
+                harness.consume_by_hand(submitted);
+                ids.push(submitted);
                 taken.push(0);
             }
         }

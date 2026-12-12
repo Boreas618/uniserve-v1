@@ -237,6 +237,17 @@ pub trait Allocator: crate::Checkpointable {
         let _ = sizes;
         Vec::new()
     }
+
+    /// Whether the arenas `arenas`, each holding no page and of the bytes its descriptor states,
+    /// place together every page of `pages`: `enough` pages of each size, the sizes of one arena
+    /// sharing its room; an arena of `pages` that `arenas` does not describe holds nothing. The
+    /// base asks it of the pages a request's contexts hold at most, with each arena described at
+    /// the bytes it reaches, before it admits the request and when the request finds no room: a
+    /// request no arena could ever hold is refused, or ends at the cache's capacity, rather than
+    /// wait for room nothing would ever free. It is a function of the allocator's own placement
+    /// rules and of its arguments alone: it reads no page the allocator placed, and it changes
+    /// and reserves nothing.
+    fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool;
 }
 
 /// Every arena of the host, by its number.
@@ -333,6 +344,10 @@ mod tests {
                 })
                 .collect()
         }
+
+        fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool {
+            arenas.len() == pages.len()
+        }
     }
 
     /// The base calls a registered allocator's methods at the indices `abi::allocator` states,
@@ -412,6 +427,27 @@ mod tests {
                 slots: 4096,
             }]
         );
+        let room = Room {
+            arena: 2,
+            bytes: 4096,
+            align: 256,
+            enough: 3,
+        };
+        let holds = call(
+            abi::allocator::HOLDS,
+            abi::encode(&(
+                vec![Arena {
+                    index: 2,
+                    medium: Medium::Device,
+                    bytes: 1 << 20,
+                    pages: vec![(4096, 256)],
+                    granularity: 0,
+                }],
+                vec![room],
+            ))
+            .unwrap(),
+        );
+        assert!(abi::decode::<bool>(&holds).unwrap());
         assert_eq!(echo.deallocated, [page]);
         assert_eq!(echo.fixed, [(page, true), (page, false)]);
     }
