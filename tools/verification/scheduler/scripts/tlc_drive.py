@@ -8,14 +8,17 @@
   (`known`, `pending`, `group`, `inflight`, `idle`, `queue`, `step`, `refused`, and `Ready`),
   item for item with its outputs.
 - `model/KvExecutor.tla` (`MC_Executor`) against the executor's parties
-  (`hlse_core::scheduler::{Sequencer, Rank, merge, Word}`), run as the engine
-  runs them; the job log, each rank's device table, each running batch's
-  reads and each release's stamps per rank, which exist only in the model,
-  are kept by the driver, and after every step the parties' values are
-  compared with the model's state (`executor_driver.rs`). A behaviour may
-  state less ended than `Rank::end` does, which states the largest number the
-  model allows, so the driver checks the model's `done` at or below the
-  rank's and reports the model's `done` to the `Word`.
+  (`hlse_core::executor::{Sequencer, Rank, merge, Word}`), run as the engine
+  runs them; the table jobs, the table jobs each batch reads the tables
+  behind, how far each rank applied them, each rank's device table, each
+  running batch's reads and each release's stamps per rank, which exist only
+  in the model, are kept by the driver, which checks that a rank launches a
+  batch only once it applied those table jobs and applies a release only once
+  it launched the batch handed before it, and after every step the parties'
+  values are compared with the model's state (`executor_driver.rs`). A
+  behaviour may state less ended than `Rank::end` does, which states the
+  largest number the model allows, so the driver checks the model's `done` at
+  or below the rank's and reports the model's `done` to the `Word`.
 
 Usage:
     tlc_drive.py [--seed S] [scheduler|executor|all]

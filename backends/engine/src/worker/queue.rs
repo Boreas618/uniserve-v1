@@ -1,18 +1,36 @@
-//! The worker's queue: its jobs in submission order, the job in flight, and the close.
+//! The worker's queue: its jobs in two lanes, the job in flight, and the close.
 //!
 //! Every thread that has work for a device submits a [`Job`] here and holds the
-//! [`Submission`] it gets back; the device's worker thread takes the jobs one at a time, in the
-//! order they were submitted, and blocks on the queue while it holds none. The queue keeps three
-//! things true:
+//! [`Submission`] it gets back; the device's worker thread takes the jobs one at a time and
+//! blocks on the queue while it can take none. The queue keeps four things true:
 //!
-//! - **Order.** A job is taken after every job submitted before it. A job of several turns (a
-//!   warm-up, a generation being prepared) goes back to the tail after each
+//! - **Two lanes.** The *steps* are the batches and the jobs that take effect between two
+//!   batches (a generation's preparation and switch, a sanitizer slot, a control operation); the
+//!   *table jobs* keep the rank's device block tables (a completion to map, requests to stamp,
+//!   host regions to attach and detach). Each lane is taken in the order its jobs were
+//!   submitted. A job states what it runs behind in the other lane ([`Behind`]), and the worker
+//!   takes the oldest step whenever that has happened, otherwise the oldest table job:
+//!   - a batch names the position of the last of its group's table jobs it reads the tables
+//!     behind ([`Job::Execute`]), so it waits for the jobs that give or take the entries of its
+//!     own rows and for no other table job; any other step runs behind every table job
+//!     submitted before it;
+//!   - requests to stamp name the last batch the group handed before them ([`Job::Stamp`]) and
+//!     are applied once the rank launched it, which is the comparison the buffer pool makes
+//!     between a stamp and the group's completed word, over the same batch numbers; every
+//!     table job runs behind the control operations submitted before it, which change what the
+//!     device reads.
+//!
+//!   A table job therefore never delays a batch that does not read what it changes, and the
+//!   table jobs no batch waits for are applied while no step can be taken. A job runs behind
+//!   jobs submitted before it only, so the oldest job of one lane can always be taken.
+//! - **Order.** Within its lane a job is taken after every job submitted before it. A job of
+//!   several turns (a warm-up, a generation being prepared) goes back to the tail after each
 //!   turn, so whatever was submitted meanwhile runs between two of its turns, and its
 //!   submission completes with its last turn. A batch whose work runs on another thread (host
 //!   work on a thread pool, or a step a runner's lander lands) is held aside after its first
-//!   turn and, once that work ended ([`Queue::resume`]), takes its place again among the jobs by
-//!   its submission: before every job submitted after it, so its settling turn waits for none of
-//!   them, and after those submitted before it.
+//!   turn and, once that work ended ([`Queue::resume`]), takes its place again among the jobs
+//!   of its lane by its submission: before every job submitted after it, so its settling turn
+//!   waits for none of them, and after those submitted before it.
 //! - **The job in flight.** From the moment the worker takes a job until it posts the job's
 //!   completion, the queue states what the worker is performing and since when. The control
 //!   thread reads it without waiting for the worker: the watchdog for a job that stopped making
@@ -70,7 +88,18 @@ pub(crate) struct Queue {
 struct State {
     /// The number of the next submission.
     next: u64,
-    pending: VecDeque<Entry>,
+    /// The steps not yet taken, in submission order.
+    steps: VecDeque<Entry>,
+    /// The table jobs not yet taken, in submission order.
+    tables: VecDeque<Entry>,
+    /// The table jobs submitted, and those the worker took: a step other than a batch runs
+    /// behind the ones submitted before it.
+    tables_submitted: u64,
+    tables_taken: u64,
+    /// The control operations submitted, and those the worker took: a table job runs behind the
+    /// ones submitted before it.
+    controls_submitted: u64,
+    controls_taken: u64,
     in_flight: Option<InFlight>,
     /// Set by [`Queue::begin_close`] to reject new submissions and drain queued/parked jobs while
     /// keeping idle workers parked inside [`Queue::next`] until [`Queue::finish_close`] sets
@@ -107,6 +136,29 @@ pub(super) struct Entry {
     pub(super) submitted: Instant,
     /// The job's place among the queue's submissions.
     pub(super) number: u64,
+    /// What the job runs behind in the other lane.
+    pub(super) behind: Behind,
+}
+
+/// What a job runs behind in the other lane (module documentation, "Two lanes"). A job's
+/// remainder, held aside or put back after a turn, keeps what its first turn ran behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Behind {
+    /// A step: the group's table job numbered `position` applied, and `taken` of the queue's
+    /// table jobs taken.
+    Tables { position: u64, taken: u64 },
+    /// A table job: the group's batch numbered `launched` launched, and `controls` of the
+    /// queue's control operations taken.
+    Steps { launched: u64, controls: u64 },
+}
+
+/// How far the worker has come in each lane's own numbers, which it states when it takes its
+/// next job ([`Queue::next`]): the position of the last of the group's table jobs it applied,
+/// and the number of the last batch it launched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Progress {
+    pub(super) applied: u64,
+    pub(super) launched: u64,
 }
 
 /// What the worker is performing, captured without hot-path string formatting and formatted lazily
@@ -152,7 +204,7 @@ impl Activity {
             Job::Resume { batch, .. } => Self::Resume(Arc::clone(batch)),
             Job::Pass { sequence, .. } => Self::Pass(*sequence),
             Job::Map { id, .. } => Self::Map(*id),
-            Job::Stamp(requests) => Self::Stamp(requests.len()),
+            Job::Stamp { requests, .. } => Self::Stamp(requests.len()),
             Job::FinishStamp { requests, .. } => Self::FinishStamp(requests.len()),
             Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
             Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
@@ -249,15 +301,65 @@ impl InFlight {
 }
 
 impl State {
-    /// Puts `entry`, the remainder of a batch whose work on another thread ended, before the
-    /// first queued job submitted after it.
+    /// The lane `job` is taken in.
+    fn lane(&mut self, job: &Job) -> &mut VecDeque<Entry> {
+        if job.keeps_tables() {
+            &mut self.tables
+        } else {
+            &mut self.steps
+        }
+    }
+
+    /// Puts `entry`, the remainder of a job whose work on another thread ended, before the
+    /// first queued job of its lane submitted after it.
     fn take_back(&mut self, entry: Entry) {
-        let at = self
-            .pending
+        let lane = self.lane(&entry.job);
+        let at = lane
             .iter()
             .position(|queued| queued.number > entry.number)
-            .unwrap_or(self.pending.len());
-        self.pending.insert(at, entry);
+            .unwrap_or(lane.len());
+        lane.insert(at, entry);
+    }
+
+    /// Whether what `behind` names has happened, the worker having come as far as `progress`.
+    fn passed(&self, behind: Behind, progress: Progress) -> bool {
+        match behind {
+            Behind::Tables { position, taken } => {
+                progress.applied >= position && self.tables_taken >= taken
+            }
+            Behind::Steps { launched, controls } => {
+                progress.launched >= launched && self.controls_taken >= controls
+            }
+        }
+    }
+
+    /// Takes the next job the worker, having come as far as `progress`, can perform: the oldest
+    /// step when what it runs behind has happened, otherwise the oldest table job when what it
+    /// runs behind has.
+    fn take(&mut self, progress: Progress) -> Option<Entry> {
+        let ready = |lane: &VecDeque<Entry>| {
+            lane.front()
+                .is_some_and(|entry| self.passed(entry.behind, progress))
+        };
+
+        if ready(&self.steps) {
+            let entry = self.steps.pop_front()?;
+            if matches!(entry.job, Job::Control { .. }) {
+                self.controls_taken += 1;
+            }
+            return Some(entry);
+        }
+
+        if ready(&self.tables) {
+            let entry = self.tables.pop_front()?;
+            // A remainder's first turn was counted when it was taken.
+            if entry.job.waits().is_none() {
+                self.tables_taken += 1;
+            }
+            return Some(entry);
+        }
+
+        None
     }
 }
 
@@ -269,7 +371,12 @@ impl Queue {
             oldest: ArcSwapOption::empty(),
             state: Mutex::new(State {
                 next: 0,
-                pending: VecDeque::new(),
+                steps: VecDeque::new(),
+                tables: VecDeque::new(),
+                tables_submitted: 0,
+                tables_taken: 0,
+                controls_submitted: 0,
+                controls_taken: 0,
                 in_flight: None,
                 closing: false,
                 closed: false,
@@ -302,8 +409,8 @@ impl Queue {
         self.functions.store(Arc::new(functions));
     }
 
-    /// Queues `job` behind every job submitted before it and returns the submission that
-    /// completes when the worker has performed the job: with what the job returns
+    /// Queues `job` behind every job of its lane submitted before it and returns the submission
+    /// that completes when the worker has performed the job: with what the job returns
     /// ([`Submission`]).
     ///
     /// # Errors
@@ -330,29 +437,62 @@ impl Queue {
             return Err(Error::State("the worker's queue is closed"));
         }
 
+        let behind = match &job {
+            // A batch and a passed number name what they read the tables behind themselves.
+            Job::Execute { tables, .. } => Behind::Tables {
+                position: *tables,
+                taken: 0,
+            },
+            Job::Pass { .. } => Behind::Tables {
+                position: 0,
+                taken: 0,
+            },
+            Job::Stamp { after, .. } => Behind::Steps {
+                launched: *after,
+                controls: state.controls_submitted,
+            },
+            job if job.keeps_tables() => Behind::Steps {
+                launched: 0,
+                controls: state.controls_submitted,
+            },
+            _ => Behind::Tables {
+                position: 0,
+                taken: state.tables_submitted,
+            },
+        };
+        if job.keeps_tables() {
+            state.tables_submitted += 1;
+        }
+        if matches!(job, Job::Control { .. }) {
+            state.controls_submitted += 1;
+        }
+
         let number = state.next;
         let (submission, completion) = Submission::pending(SubmissionId(number));
         state.next += 1;
-        state.pending.push_back(Entry {
+        let entry = Entry {
             job,
             submission: completion,
             submitted: Instant::now(),
             number,
-        });
+            behind,
+        };
+        state.lane(&entry.job).push_back(entry);
         drop(state);
 
         self.ready.notify_one();
         Ok(submission)
     }
 
-    /// Takes the next job, which is in flight from here on; blocks while the queue holds none.
-    /// `None` once the queue is closed.
-    pub(super) fn next(&self) -> Option<Entry> {
+    /// Takes the next job the worker, having come as far as `progress`, can perform (module
+    /// documentation, "Two lanes"), which is in flight from here on; blocks while the queue
+    /// holds none. `None` once the queue is closed.
+    pub(super) fn next(&self, progress: Progress) -> Option<Entry> {
         let mut state = lock(&self.state);
 
         loop {
             if !state.closing
-                && let Some(entry) = state.pending.pop_front()
+                && let Some(entry) = state.take(progress)
             {
                 state.in_flight = Some(InFlight::from_job(&entry.job));
                 self.sync_oldest(&state);
@@ -394,7 +534,7 @@ impl Queue {
                 return;
             }
 
-            state.pending.push_back(entry);
+            state.lane(&entry.job).push_back(entry);
             self.sync_oldest(&state);
             prev
         };
@@ -606,9 +746,15 @@ impl Queue {
                 dropped_work.push(work);
             }
             self.sync_oldest(&state);
+            let state = &mut *state;
             (
                 in_flight,
-                state.pending.drain(..).chain(parked).collect(),
+                state
+                    .steps
+                    .drain(..)
+                    .chain(state.tables.drain(..))
+                    .chain(parked)
+                    .collect(),
                 dropped_work,
                 waiting_prepare,
             )
@@ -671,7 +817,8 @@ impl std::fmt::Debug for Queue {
 
         formatter
             .debug_struct("Queue")
-            .field("pending", &state.pending.len())
+            .field("steps", &state.steps.len())
+            .field("tables", &state.tables.len())
             .field("parked", &state.parked.len())
             .field("in_flight", &state.in_flight.is_some())
             .field("closing", &state.closing)
@@ -690,6 +837,7 @@ mod tests {
     fn decode_job() -> Job {
         Job::Execute {
             sequence: Some(1),
+            tables: 0,
             batch: Arc::new(ScheduleOutput {
                 id: BatchId(1),
                 group: storage::runtime::GroupId(0),
@@ -707,6 +855,130 @@ mod tests {
             guard: None,
             prepare: None,
         }
+    }
+
+    /// A batch numbered `sequence` that reads the tables behind the group's table job `tables`.
+    fn batch_job(sequence: u64, tables: u64) -> Job {
+        match decode_job() {
+            Job::Execute {
+                batch,
+                guard,
+                prepare,
+                ..
+            } => Job::Execute {
+                batch,
+                sequence: Some(sequence),
+                tables,
+                guard,
+                prepare,
+            },
+            _ => unreachable!("a decode job is a batch"),
+        }
+    }
+
+    /// The map of freed pages as the group's table job `position`.
+    fn map_job(position: u64) -> Job {
+        Job::Map {
+            position,
+            slot: u32::MAX,
+            id: RequestId(0),
+            request: None,
+            completion: storage::runtime::Completion::Freed { pages: Vec::new() },
+        }
+    }
+
+    fn stamp_job(position: u64, after: u64) -> Job {
+        Job::Stamp {
+            position,
+            after,
+            requests: Vec::new(),
+        }
+    }
+
+    fn control_job() -> Job {
+        Job::Control {
+            label: "control".to_owned(),
+            operation: Box::new(|_| Ok(())),
+            quiesce: true,
+        }
+    }
+
+    /// What the queue hands a worker that came as far as `progress`: `B<number>` for a batch,
+    /// `M<position>` for a map, `S<position>` for requests to stamp, `C` for a control operation,
+    /// and `-` when the worker can take nothing yet.
+    fn taken(queue: &Queue, progress: Progress) -> String {
+        let entry = lock(&queue.state).take(progress);
+        match entry.map(|entry| entry.job) {
+            Some(Job::Execute { sequence, .. }) => format!("B{}", sequence.unwrap_or(0)),
+            Some(Job::Map { position, .. }) => format!("M{position}"),
+            Some(Job::Stamp { position, .. }) => format!("S{position}"),
+            Some(Job::Control { .. }) => "C".to_owned(),
+            Some(_) => "?".to_owned(),
+            None => "-".to_owned(),
+        }
+    }
+
+    fn progress(applied: u64, launched: u64) -> Progress {
+        Progress { applied, launched }
+    }
+
+    #[test]
+    fn a_batch_is_taken_before_the_table_jobs_it_does_not_read_behind() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        for position in 1..=3 {
+            let _ = queue.submit(map_job(position)).unwrap();
+        }
+        let _ = queue.submit(batch_job(1, 0)).unwrap();
+
+        // The three maps were submitted first, and the batch reads behind none of them.
+        assert_eq!(taken(&queue, progress(0, 0)), "B1");
+        assert_eq!(taken(&queue, progress(0, 1)), "M1");
+        assert_eq!(taken(&queue, progress(1, 1)), "M2");
+        assert_eq!(taken(&queue, progress(2, 1)), "M3");
+        assert_eq!(taken(&queue, progress(3, 1)), "-");
+    }
+
+    #[test]
+    fn a_batch_waits_for_the_table_job_it_reads_behind_and_for_no_later_one() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        for position in 1..=3 {
+            let _ = queue.submit(map_job(position)).unwrap();
+        }
+        let _ = queue.submit(batch_job(1, 2)).unwrap();
+
+        assert_eq!(taken(&queue, progress(0, 0)), "M1");
+        assert_eq!(taken(&queue, progress(1, 0)), "M2");
+        assert_eq!(taken(&queue, progress(2, 0)), "B1");
+        assert_eq!(taken(&queue, progress(2, 1)), "M3");
+    }
+
+    #[test]
+    fn requests_are_stamped_once_the_batch_handed_before_them_launched() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        let _ = queue.submit(batch_job(1, 0)).unwrap();
+        let _ = queue.submit(stamp_job(1, 1)).unwrap();
+        let _ = queue.submit(map_job(2)).unwrap();
+        let _ = queue.submit(batch_job(2, 2)).unwrap();
+
+        // Neither the stamp nor the map behind it is applied while batch 1 has not launched,
+        // and batch 2, which reads the tables behind both, waits for them.
+        assert_eq!(taken(&queue, progress(0, 0)), "B1");
+        assert_eq!(taken(&queue, progress(0, 0)), "-");
+        assert_eq!(taken(&queue, progress(0, 1)), "S1");
+        assert_eq!(taken(&queue, progress(1, 1)), "M2");
+        assert_eq!(taken(&queue, progress(2, 1)), "B2");
+    }
+
+    #[test]
+    fn a_control_operation_runs_between_the_table_jobs_submitted_around_it() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        let _ = queue.submit(map_job(1)).unwrap();
+        let _ = queue.submit(control_job()).unwrap();
+        let _ = queue.submit(map_job(2)).unwrap();
+
+        assert_eq!(taken(&queue, progress(0, 0)), "M1");
+        assert_eq!(taken(&queue, progress(1, 0)), "C");
+        assert_eq!(taken(&queue, progress(1, 0)), "M2");
     }
 
     #[test]
@@ -730,7 +1002,7 @@ mod tests {
         let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
         let q = Arc::clone(&queue);
         let worker = std::thread::spawn(move || {
-            let next = q.next();
+            let next = q.next(Progress::default());
             let _ = exited_tx.send(next.is_none());
         });
 
@@ -751,7 +1023,7 @@ mod tests {
     fn begin_close_atomically_reports_in_flight_job() {
         let queue = Queue::new(vec!["decode".to_owned()]);
         let submission = queue.submit(decode_job()).expect("submit");
-        let entry = queue.next().expect("worker takes job");
+        let entry = queue.next(Progress::default()).expect("worker takes job");
 
         let report = queue.begin_close();
         assert_eq!(
@@ -765,6 +1037,6 @@ mod tests {
         assert!(matches!(submission.wait(), Status::Success(_)));
 
         queue.finish_close();
-        assert!(queue.next().is_none());
+        assert!(queue.next(Progress::default()).is_none());
     }
 }

@@ -237,10 +237,14 @@ pub struct PageTable {
     named: HashMap<Place, BTreeSet<Position>>,
     /// Positions modified since [`Self::mark_written`], in deterministic order.
     dirty: BTreeSet<Position>,
-    /// Unstarted copies, oldest first, with total moved bytes.
-    queued: VecDeque<(BlockCopy, u64)>,
-    /// Unstarted moves, oldest first.
-    moves: VecDeque<PageMove>,
+    /// The position, among the group's table jobs, of the job the rank applied last
+    /// ([`Self::advance`]): what the tables state, they state up to this job.
+    position: u64,
+    /// Unstarted copies, oldest first, with total moved bytes and the position of the job that
+    /// queued each.
+    queued: VecDeque<(BlockCopy, u64, u64)>,
+    /// Unstarted moves, oldest first, with the position of the job that queued each.
+    moves: VecDeque<(PageMove, u64)>,
     /// Old place -> current page for moves carried out before the pool emits `Freed`.
     carried: Translations,
     /// Pending `Load`/`Clone` destinations: request -> `(owner, finish_applied, entries)`.
@@ -336,6 +340,7 @@ impl PageTable {
             entries: BTreeMap::new(),
             named: HashMap::new(),
             dirty: BTreeSet::new(),
+            position: 0,
             queued: VecDeque::new(),
             moves: VecDeque::new(),
             carried: Translations::default(),
@@ -479,33 +484,64 @@ impl PageTable {
         self.dirty.clear();
     }
 
-    /// Copies no batch has started, oldest first, with their total moved bytes.
-    pub(crate) fn queued_copies(&self) -> impl Iterator<Item = (&BlockCopy, u64)> + '_ {
-        self.queued.iter().map(|(copy, bytes)| (copy, *bytes))
+    /// States that what the rank applies from here on is the group's table job numbered
+    /// `position`: the tables state the group's table jobs up to it, and a copy or a move it
+    /// queues starts with a batch that reads the tables at or behind it.
+    pub(crate) fn advance(&mut self, position: u64) {
+        self.position = position;
     }
 
-    /// Takes the oldest unstarted copy for the batch about to launch.
-    pub(crate) fn start_copy(&mut self) -> Option<BlockCopy> {
-        self.queued.pop_front().map(|(copy, _)| copy)
+    /// The position of the last of the group's table jobs the tables state ([`Self::advance`]).
+    pub(crate) fn position(&self) -> u64 {
+        self.position
     }
 
-    /// Whether page moves wait for a batch to carry them out.
-    pub(crate) fn has_moves(&self) -> bool {
-        !self.moves.is_empty()
+    /// Copies no batch has started that the group's table jobs up to `through` queued, oldest
+    /// first, with their total moved bytes. A batch reads the tables behind the same job on
+    /// every rank, so every rank counts the same copies for it, whatever later job it applied.
+    pub(crate) fn queued_copies(
+        &self,
+        through: u64,
+    ) -> impl Iterator<Item = (&BlockCopy, u64)> + '_ {
+        self.queued
+            .iter()
+            .take_while(move |(_, _, position)| *position <= through)
+            .map(|(copy, bytes, _)| (copy, *bytes))
     }
 
-    /// Takes the oldest moves admitted together under `budget` (a move larger than `budget` starts
-    /// alone).
-    pub(crate) fn start_moves(&mut self, budget: u64) -> Vec<PageMove> {
+    /// Takes the oldest unstarted copy the group's table jobs up to `through` queued, for the
+    /// batch about to launch.
+    pub(crate) fn start_copy(&mut self, through: u64) -> Option<BlockCopy> {
+        let (_, _, position) = self.queued.front()?;
+        if *position > through {
+            return None;
+        }
+        self.queued.pop_front().map(|(copy, _, _)| copy)
+    }
+
+    /// Whether page moves the group's table jobs up to `through` queued wait for a batch to
+    /// carry them out.
+    pub(crate) fn has_moves(&self, through: u64) -> bool {
+        self.moves
+            .front()
+            .is_some_and(|(_, position)| *position <= through)
+    }
+
+    /// Takes the oldest moves the group's table jobs up to `through` queued that are admitted
+    /// together under `budget` (a move larger than `budget` starts alone).
+    pub(crate) fn start_moves(&mut self, budget: u64, through: u64) -> Vec<PageMove> {
         let mut started = Vec::new();
         let mut bytes: u64 = 0;
-        while let Some(next) = self.moves.front() {
+        while let Some((next, position)) = self.moves.front() {
+            if *position > through {
+                break;
+            }
             let after = bytes.saturating_add(next.page.bytes);
             if budget > 0 && !started.is_empty() && after > budget {
                 break;
             }
             bytes = after;
-            started.extend(self.moves.pop_front());
+            started.extend(self.moves.pop_front().map(|(page_move, _)| page_move));
         }
         started
     }
@@ -529,7 +565,7 @@ impl PageTable {
                 *page = moved.to;
             }
         };
-        for (copy, _) in &mut self.queued {
+        for (copy, _, _) in &mut self.queued {
             for (source, target) in &mut copy.pages {
                 repoint(source);
                 repoint(target);
@@ -922,7 +958,7 @@ impl PageTable {
                 if self
                     .queued
                     .iter()
-                    .any(|(queued, _)| queued.request == *copy)
+                    .any(|(queued, _, _)| queued.request == *copy)
                 {
                     return Err(Error::Invalid(format!(
                         "a `Finish` reports copy {} as run, and no batch has started it",
@@ -939,7 +975,7 @@ impl PageTable {
             Request::Finish {
                 copy, ok: false, ..
             } => {
-                self.queued.retain(|(queued, _)| queued.request != *copy);
+                self.queued.retain(|(queued, _, _)| queued.request != *copy);
 
                 let open = self
                     .destinations
@@ -1120,13 +1156,16 @@ impl PageTable {
             Location::Tier(_) => (page, false, false),
         };
 
-        self.moves.push_back(PageMove {
-            id,
-            page,
-            to,
-            copies,
-            possible,
-        });
+        self.moves.push_back((
+            PageMove {
+                id,
+                page,
+                to,
+                copies,
+                possible,
+            },
+            self.position,
+        ));
         Ok(())
     }
 
@@ -1256,7 +1295,7 @@ impl PageTable {
             pages,
             encodings,
         };
-        self.queued.push_back((copy, bytes));
+        self.queued.push_back((copy, bytes, self.position));
         if let Some((owner, ..)) = destination {
             self.destinations.insert(id, (owner, false, entries));
         }

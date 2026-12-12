@@ -249,6 +249,19 @@ pub(crate) fn decode(id: u64, rows: u32) -> ScheduleOutput {
     }
 }
 
+/// Decode batch `id` of one row whose call runs on `slot`: the batch reads the tables behind
+/// the last table job that gave entries under the slot.
+pub(crate) fn decode_on(id: u64, slot: u32) -> ScheduleOutput {
+    let mut batch = decode(id, 1);
+    batch.columns.rows.calls.push(crate::batch::Row {
+        slot,
+        function: Cow::Borrowed("decode"),
+        cache_group: 0,
+        rows: 0..1,
+    });
+    batch
+}
+
 /// Host batch `id` of `function` on `group`: one row of one request, which names no rank and reads
 /// one result and writes another.
 pub(crate) fn host_batch(
@@ -981,9 +994,9 @@ fn cross_host_local_table_prepare_failure_aborts_remote_peer_before_collective()
     let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
     map_pending_block(&groups);
 
-    // Batch 1 fails `write_tables` on local rank 0; remote peer MUST abort before entering
-    // collective `execute`.
-    groups.submit(decode(1, 1));
+    // Batch 1, whose row runs on the mapped slot, fails `write_tables` on local rank 0; remote
+    // peer MUST abort before entering collective `execute`.
+    groups.submit(decode_on(1, 1));
     let first = messages
         .recv_timeout(LONG)
         .expect("batch 1 outcome must arrive without hanging");
@@ -1087,7 +1100,7 @@ fn cross_host_remote_table_prepare_failure_aborts_local_rank_before_collective()
     let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
     map_pending_block(&groups);
 
-    groups.submit(decode(1, 1));
+    groups.submit(decode_on(1, 1));
     let first = messages
         .recv_timeout(LONG)
         .expect("batch 1 outcome must arrive without hanging");
@@ -1453,7 +1466,7 @@ fn worker_begin_close_wakes_worker_blocked_in_prepare_barrier() {
         let _ = prepared_tx.send(());
     });
     let sub = worker
-        .submit_prepared(1, decode(1, 1), None, Some(ticket))
+        .submit_prepared((1, 0), decode(1, 1), None, Some(ticket))
         .expect("submit prepared");
     prepared_rx
         .recv_timeout(LONG)

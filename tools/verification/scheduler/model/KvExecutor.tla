@@ -12,18 +12,23 @@
 (* are the buffer pool model's assumptions A1 to A4                        *)
 (* (../buffer-pool/README.md).                                             *)
 (*                                                                         *)
-(* Every job goes to every rank, in one order (`Route`'s lock): a batch,   *)
-(* numbered from 1 in the order handed; a completion to map, which writes  *)
-(* a position's entry into the rank's device block table; a request to     *)
-(* stamp, which removes the entry and is stamped with the number of the    *)
-(* last batch the rank had launched. A rank takes its jobs in that order;  *)
-(* a batch reads the entries of its rank's table when it is launched. A    *)
-(* job of several turns ends after jobs launched behind it, so a rank's    *)
-(* batches end in any order; once a batch ended, the rank states a number  *)
-(* below every batch still open, and reports it. The group's word is the   *)
-(* smallest ended number over its ranks, written under a lock so that it   *)
-(* only rises. A request is submitted with the largest stamp over the      *)
-(* ranks, once every rank applied it.                                      *)
+(* Every job goes to every rank (`Route`'s lock). The table jobs go in one  *)
+(* order: a completion to map, which writes a position's entry into the    *)
+(* rank's device block table, and a request to stamp, which removes the    *)
+(* entry and is stamped with the number of the last batch the rank had     *)
+(* launched. The batches are numbered from 1 in the order handed, each     *)
+(* with the number of table jobs it reads the tables behind. A rank        *)
+(* applies the table jobs in their order and launches the batches in       *)
+(* theirs, and interleaves the two as it finds time: it launches a batch   *)
+(* once it applied the table jobs the batch reads the tables behind, and   *)
+(* it applies a request to stamp once it launched the last batch handed    *)
+(* before the request. A batch reads the entries of its rank's table when  *)
+(* it is launched. A job of several turns ends after jobs launched behind  *)
+(* it, so a rank's batches end in any order; once a batch ended, the rank  *)
+(* states a number below every batch still open, and reports it. The       *)
+(* group's word is the smallest ended number over its ranks, written under *)
+(* a lock so that it only rises. A request is submitted with the largest   *)
+(* stamp over the ranks, once every rank applied it.                       *)
 (*                                                                         *)
 (* Its neighbours: a scheduler that allocates a position's block, releases *)
 (* it, and hands batches in any order (A1's half of the scheduler, a       *)
@@ -50,9 +55,10 @@ VARIABLES
     free,       \* the pool's free units
     owner,      \* [Positions -> Units \cup {None}]: the pool's entry of each position
     pending,    \* requests submitted to the pool and not taken: [p, u, s]
-    jobs,       \* the jobs handed, in order: every rank takes them in this order
+    tables,     \* the table jobs handed, in order: every rank applies them in this order
+    needs,      \* per batch handed, by its number: the table jobs it reads the tables behind
     nbatch,     \* the number of the last batch handed
-    at,         \* [Ranks -> Nat]: the jobs each rank has taken
+    applied,    \* [Ranks -> Nat]: the table jobs each rank has applied
     tbl,        \* [Ranks -> [Positions -> Units \cup {None}]]: each rank's device block table
     launched,   \* [Ranks -> Nat]: the last batch each rank launched
     running,    \* [Ranks -> SUBSET [n, reads]]: the batches on each rank's stream
@@ -63,8 +69,8 @@ VARIABLES
     sent,       \* the stamp jobs whose request was submitted to the pool
     word        \* the group's `completed` word
 
-vars == <<free, owner, pending, jobs, nbatch, at, tbl, launched, running, done, ended, stamps,
-          releasing, sent, word>>
+vars == <<free, owner, pending, tables, needs, nbatch, applied, tbl, launched, running, done,
+          ended, stamps, releasing, sent, word>>
 
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Max(S) == CHOOSE x \in S : \A y \in S : x >= y
@@ -73,9 +79,10 @@ Init ==
     /\ free = Units
     /\ owner = [p \in Positions |-> None]
     /\ pending = {}
-    /\ jobs = <<>>
+    /\ tables = <<>>
+    /\ needs = <<>>
     /\ nbatch = 0
-    /\ at = [r \in Ranks |-> 0]
+    /\ applied = [r \in Ranks |-> 0]
     /\ tbl = [r \in Ranks |-> [p \in Positions |-> None]]
     /\ launched = [r \in Ranks |-> 0]
     /\ running = [r \in Ranks |-> {}]
@@ -86,8 +93,8 @@ Init ==
     /\ sent = {}
     /\ word = 0
 
-Room == Len(jobs) < MaxJobs
-Hand(j) == jobs' = Append(jobs, j)
+Room == Len(tables) + nbatch < MaxJobs
+Hand(j) == tables' = Append(tables, j)
 
 -----------------------------------------------------------------------------
 (* The scheduler and the buffer pool.                                      *)
@@ -99,37 +106,45 @@ Allocate(p, u) ==
     /\ owner[p] = None /\ u \in free
     /\ free' = free \ {u}
     /\ owner' = [owner EXCEPT ![p] = u]
-    /\ Hand([k |-> "map", p |-> p, u |-> u, id |-> 0])
-    /\ UNCHANGED <<pending, nbatch, at, tbl, launched, running, done, ended, stamps, releasing, sent, word>>
+    /\ Hand([k |-> "map", p |-> p, u |-> u, id |-> 0, after |-> 0])
+    /\ UNCHANGED <<pending, needs, nbatch, applied, tbl, launched, running, done, ended, stamps,
+                   releasing, sent, word>>
 
 (* The scheduler releases a position's block: the request goes to every   *)
-(* rank to stamp. It hands no second request for an entry under way.       *)
+(* rank to stamp, behind the last batch handed. It hands no second request *)
+(* for an entry under way.                                                 *)
 Release(p) ==
     /\ Room
     /\ owner[p] # None /\ p \notin releasing
-    /\ Hand([k |-> "stamp", p |-> p, u |-> owner[p], id |-> Len(stamps) + 1])
+    /\ Hand([k |-> "stamp", p |-> p, u |-> owner[p], id |-> Len(stamps) + 1, after |-> nbatch])
     /\ stamps' = Append(stamps, [r \in Ranks |-> -1])
     /\ releasing' = releasing \cup {p}
-    /\ UNCHANGED <<free, owner, pending, nbatch, at, tbl, launched, running, done, ended, sent, word>>
+    /\ UNCHANGED <<free, owner, pending, needs, nbatch, applied, tbl, launched, running, done,
+                   ended, sent, word>>
 
-(* The scheduler hands a batch, numbered next.                             *)
-Batch ==
+(* The scheduler hands a batch, numbered next, which reads the tables      *)
+(* behind `need` of the table jobs handed: the last that gave an entry it  *)
+(* reads, and the last request to stamp.                                   *)
+Batch(need) ==
     /\ Room /\ nbatch < MaxBatch
+    /\ need \in 0 .. Len(tables)
     /\ nbatch' = nbatch + 1
-    /\ Hand([k |-> "batch", n |-> nbatch + 1, p |-> None, u |-> None, id |-> 0])
-    /\ UNCHANGED <<free, owner, pending, at, tbl, launched, running, done, ended, stamps, releasing, sent, word>>
+    /\ needs' = Append(needs, need)
+    /\ UNCHANGED <<free, owner, pending, tables, applied, tbl, launched, running, done, ended,
+                   stamps, releasing, sent, word>>
 
 (* Every rank applied a stamp job: the request goes to the pool with the   *)
 (* largest stamp over the ranks.                                           *)
 Submit(i) ==
-    /\ jobs[i].k = "stamp"
-    /\ jobs[i].id \notin sent
-    /\ \A r \in Ranks : stamps[jobs[i].id][r] >= 0
-    /\ sent' = sent \cup {jobs[i].id}
+    /\ tables[i].k = "stamp"
+    /\ tables[i].id \notin sent
+    /\ \A r \in Ranks : stamps[tables[i].id][r] >= 0
+    /\ sent' = sent \cup {tables[i].id}
     /\ pending' = pending \cup
-         {[p |-> jobs[i].p, u |-> jobs[i].u,
-           s |-> Max({stamps[jobs[i].id][r] : r \in Ranks})]}
-    /\ UNCHANGED <<free, owner, jobs, nbatch, at, tbl, launched, running, done, ended, stamps, releasing, word>>
+         {[p |-> tables[i].p, u |-> tables[i].u,
+           s |-> Max({stamps[tables[i].id][r] : r \in Ranks})]}
+    /\ UNCHANGED <<free, owner, tables, needs, nbatch, applied, tbl, launched, running, done,
+                   ended, stamps, releasing, word>>
 
 (* R3: the pool takes a release once the word reached its stamp, and the   *)
 (* unit is free again.                                                     *)
@@ -139,35 +154,48 @@ Take(q) ==
     /\ owner' = [owner EXCEPT ![q.p] = None]
     /\ free' = free \cup {q.u}
     /\ releasing' = releasing \ {q.p}
-    /\ UNCHANGED <<jobs, nbatch, at, tbl, launched, running, done, ended, stamps, sent, word>>
+    /\ UNCHANGED <<tables, needs, nbatch, applied, tbl, launched, running, done, ended, stamps,
+                   sent, word>>
 
 -----------------------------------------------------------------------------
 (* The workers.                                                            *)
 
-(* Rank r takes its next job.                                              *)
-Step(r) ==
-    /\ at[r] < Len(jobs)
-    /\ LET j == jobs[at[r] + 1] IN
-         /\ at' = [at EXCEPT ![r] = @ + 1]
-         /\ CASE j.k = "batch" ->
-                   \* A4: the batch reads and writes its rank's table's entries.
-                   /\ running' = [running EXCEPT ![r] =
-                        @ \cup {[n |-> j.n,
-                                 reads |-> {<<p, tbl[r][p]>> : p \in {x \in Positions : tbl[r][x] # None}}]}]
-                   /\ launched' = [launched EXCEPT ![r] = j.n]
-                   /\ UNCHANGED <<tbl, stamps>>
-              [] j.k = "map" ->
+(* Rank r applies its next table job. A request to stamp is applied once   *)
+(* the rank launched the last batch handed before it: every batch that may *)
+(* read the entry it takes away has read it. Hazard `EarlyStamp`: the rank *)
+(* applies it as soon as it is next.                                       *)
+Apply(r) ==
+    /\ applied[r] < Len(tables)
+    /\ LET j == tables[applied[r] + 1] IN
+         /\ applied' = [applied EXCEPT ![r] = @ + 1]
+         /\ CASE j.k = "map" ->
                    /\ tbl' = [tbl EXCEPT ![r][j.p] = j.u]
-                   /\ UNCHANGED <<running, launched, stamps>>
+                   /\ UNCHANGED stamps
               [] j.k = "stamp" ->
                    \* The entry leaves the table, and the request takes the
                    \* number of the last batch the rank launched. Hazard
                    \* `EndedStamp`: it takes what the rank stated ended.
+                   /\ On("EarlyStamp") \/ launched[r] >= j.after
                    /\ tbl' = [tbl EXCEPT ![r][j.p] = None]
                    /\ stamps' = [stamps EXCEPT ![j.id][r] =
                                    IF On("EndedStamp") THEN done[r] ELSE launched[r]]
-                   /\ UNCHANGED <<running, launched>>
-    /\ UNCHANGED <<free, owner, pending, jobs, nbatch, done, ended, releasing, sent, word>>
+    /\ UNCHANGED <<free, owner, pending, tables, needs, nbatch, launched, running, done, ended,
+                   releasing, sent, word>>
+
+(* Rank r launches the batch after the last it launched, once it applied   *)
+(* the table jobs the batch reads the tables behind. Hazard `EarlyBatch`:  *)
+(* it launches the batch as soon as it is next.                            *)
+Launch(r) ==
+    /\ launched[r] < nbatch
+    /\ LET n == launched[r] + 1 IN
+         /\ On("EarlyBatch") \/ applied[r] >= needs[n]
+         \* A4: the batch reads and writes its rank's table's entries.
+         /\ running' = [running EXCEPT ![r] =
+              @ \cup {[n |-> n,
+                       reads |-> {<<p, tbl[r][p]>> : p \in {x \in Positions : tbl[r][x] # None}}]}]
+         /\ launched' = [launched EXCEPT ![r] = n]
+    /\ UNCHANGED <<free, owner, pending, tables, needs, nbatch, applied, tbl, done, ended, stamps,
+                   releasing, sent, word>>
 
 (* Rank r's batch b ends, in any order, and the rank states every batch    *)
 (* up to d ended: d is at or above what it stated before, at or below the  *)
@@ -180,7 +208,8 @@ DeviceEnd(r, b, d) ==
     /\ d \in done[r] .. launched[r]
     /\ \A y \in running'[r] : y.n > d
     /\ done' = [done EXCEPT ![r] = d]
-    /\ UNCHANGED <<free, owner, pending, jobs, nbatch, at, tbl, launched, ended, stamps, releasing, sent, word>>
+    /\ UNCHANGED <<free, owner, pending, tables, needs, nbatch, applied, tbl, launched, ended,
+                   stamps, releasing, sent, word>>
 
 (* The rank reports what it stated ended (`Sequences::ended`, which runs  *)
 (* `Word::report`), and the word rises to the smallest over the ranks.     *)
@@ -193,16 +222,18 @@ Report(r) ==
        IN /\ e # ended
           /\ ended' = e
           /\ word' = IF level > word THEN level ELSE word
-    /\ UNCHANGED <<free, owner, pending, jobs, nbatch, at, tbl, launched, running, done, stamps, releasing, sent>>
+    /\ UNCHANGED <<free, owner, pending, tables, needs, nbatch, applied, tbl, launched, running,
+                   done, stamps, releasing, sent>>
 
 Next ==
     \/ \E p \in Positions, u \in Units : Allocate(p, u)
     \/ \E p \in Positions : Release(p)
-    \/ Batch
-    \/ \E i \in 1 .. Len(jobs) : Submit(i)
+    \/ \E need \in 0 .. Len(tables) : Batch(need)
+    \/ \E i \in 1 .. Len(tables) : Submit(i)
     \/ \E q \in pending : Take(q)
     \/ \E r \in Ranks :
-          \/ Step(r)
+          \/ Apply(r)
+          \/ Launch(r)
           \/ Report(r)
           \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
 
@@ -211,7 +242,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ free \subseteq Units
     /\ owner \in [Positions -> Units \cup {None}]
-    /\ at \in [Ranks -> 0 .. MaxJobs]
+    /\ applied \in [Ranks -> 0 .. MaxJobs]
     /\ tbl \in [Ranks -> [Positions -> Units \cup {None}]]
     /\ word \in 0 .. MaxBatch
 =============================================================================

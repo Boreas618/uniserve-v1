@@ -121,6 +121,10 @@ pub(super) struct Pair {
     /// Requests queued for each group's stamp, passed to the executor in one call per group
     /// before any `map`, after every message and at the end of every step ([`Pair::flush`]).
     pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
+    /// The pages of each group's arenas the pool stated free since the last [`Pair::flush`],
+    /// which passes them to the executor as one `Freed` per group: the pool frees the pages of
+    /// a region it reclaims one completion each, and a rank's tables take them as one job.
+    pending_freed: Vec<(GroupId, Vec<Page>)>,
     /// Every request written whose completion has not been read, by its number: the owner it
     /// acts for, the request, the bytes of its lane's completion queue its response may take, and
     /// the lane it was submitted on.
@@ -240,6 +244,7 @@ impl Pair {
             stamping: BTreeMap::new(),
             stamping_by_owner: HashMap::new(),
             pending_stamps: Vec::new(),
+            pending_freed: Vec::new(),
             outstanding: HashMap::new(),
             unanswered_items: HashMap::new(),
             next_submission: 1,
@@ -1228,7 +1233,7 @@ impl Pair {
                 Completion::decode(&record).map_err(|error| Error::Storage(error.to_string()))?;
             if id.0 == 0 {
                 self.last_completion_lane = None;
-                self.unsolicited(executor, &completion);
+                self.unsolicited(&completion);
                 return Ok(Some((id, None, completion)));
             }
             let (owner, request, lane) = self.responded(id, &completion)?;
@@ -1548,7 +1553,7 @@ impl Pair {
                 }
             }
             (_, Completion::Shortage { rollback_pages, .. }) if !rollback_pages.is_empty() => {
-                self.map_freed_pages(executor, rollback_pages);
+                self.map_freed_pages(rollback_pages);
             }
             _ => {}
         }
@@ -1648,10 +1653,11 @@ impl Pair {
         }
     }
 
-    /// Passes a `Freed` the pool wrote of its own to the group of each page's arena, and queues a
-    /// `Move` for the step that starts it ([`Pair::start_moves`]). A `Fixed` changes no table a
-    /// worker reads: only the scheduler's allocator applies it.
-    fn unsolicited(&mut self, executor: &dyn Executor, completion: &Completion) {
+    /// Keeps a `Freed` the pool wrote of its own for the group of each page's arena
+    /// ([`Pair::map_freed_pages`]), and queues a `Move` for the step that starts it
+    /// ([`Pair::start_moves`]). A `Fixed` changes no table a worker reads: only the scheduler's
+    /// allocator applies it.
+    fn unsolicited(&mut self, completion: &Completion) {
         match completion {
             // A move waits for the step that starts it within the group's copy budget.
             Completion::Move { page, .. } => {
@@ -1660,39 +1666,28 @@ impl Pair {
                         .push_back((*group, page.bytes, completion.clone()));
                 }
             }
-            Completion::Freed { pages } => self.map_freed_pages(executor, pages),
+            Completion::Freed { pages } => self.map_freed_pages(pages),
             _ => {}
         }
     }
 
-    /// Splits freed (or atomically rolled-back `Shortage`) pages by arena group and forwards each
-    /// group's slice to the executor's device tables.
-    fn map_freed_pages(&mut self, executor: &dyn Executor, pages: &[Page]) {
-        if pages.is_empty() {
-            return;
-        }
-        let mut split: Vec<(GroupId, Vec<Page>)> = Vec::new();
+    /// Splits freed (or atomically rolled-back `Shortage`) pages by arena group and keeps each
+    /// group's pages for its next `Freed` ([`Pair::flush`]), which goes to the executor's device
+    /// tables before any later `map`: a completion that gives a freed place out again is mapped
+    /// after the tables took the place as freed.
+    fn map_freed_pages(&mut self, pages: &[Page]) {
         for page in pages {
             let Some(group) = self.arenas.get(&page.arena).copied() else {
                 continue;
             };
-            match split.iter_mut().find(|(known, _)| *known == group) {
+            match self
+                .pending_freed
+                .iter_mut()
+                .find(|(known, _)| *known == group)
+            {
                 Some((_, list)) => list.push(*page),
-                None => split.push((group, vec![*page])),
+                None => self.pending_freed.push((group, vec![*page])),
             }
-        }
-        if split.is_empty() {
-            return;
-        }
-        self.flush(executor);
-        for (group, pages) in split {
-            executor.map(
-                group,
-                NO_SLOT,
-                runtime::RequestId(0),
-                None,
-                Completion::Freed { pages },
-            );
         }
     }
 
@@ -1739,11 +1734,23 @@ impl Pair {
         started.into_keys().collect()
     }
 
-    /// Passes the queued stamps to the executor: a stamp goes before any `map`, so a worker
-    /// applies the requests in the order the scheduler stated them.
+    /// Passes the queued stamps and then the freed pages to the executor: both go before any
+    /// later `map`, so a worker applies the requests in the order the scheduler stated them and
+    /// takes a place as freed, after the release that left it unnamed, before a completion gives
+    /// it out again.
     pub(super) fn flush(&mut self, executor: &dyn Executor) {
         for (group, requests) in std::mem::take(&mut self.pending_stamps) {
             executor.stamp(group, requests);
+        }
+
+        for (group, pages) in std::mem::take(&mut self.pending_freed) {
+            executor.map(
+                group,
+                NO_SLOT,
+                runtime::RequestId(0),
+                None,
+                Completion::Freed { pages },
+            );
         }
     }
 
@@ -2373,9 +2380,9 @@ mod tests {
         assert!(matches!(second.2, runtime::Completion::Listing { .. }));
     }
 
-    /// Atomic `Completion::Shortage { rollback_pages }` forwards `Completion::Freed` to the
-    /// executor inside `Pair::next_completion` so device page tables release rolled-back pages
-    /// without an extra completion record.
+    /// Atomic `Completion::Shortage { rollback_pages }` gives the executor a `Completion::Freed`
+    /// of the rolled-back pages with the next flush, so device page tables release them without
+    /// an extra completion record.
     #[test]
     fn shortage_with_rollback_pages_maps_atomic_freed_to_executor() {
         #[derive(Default)]
@@ -2430,12 +2437,86 @@ mod tests {
             .unwrap()
             .expect("Shortage received");
         assert_eq!(id, grow_id);
+        pair.flush(&exec);
         let mapped = exec.0.lock().unwrap();
         assert_eq!(
             mapped.as_slice(),
             &[runtime::Completion::Freed {
                 pages: vec![rolled],
             }]
+        );
+    }
+
+    /// The pool frees the pages of a region it reclaims one completion each. The pages freed
+    /// between two flushes reach the executor as one `Freed`, in the order the pool freed them,
+    /// and before the map of a completion read after them, which may give a freed place out
+    /// again.
+    #[test]
+    fn the_pages_freed_in_one_drain_reach_the_executor_as_one_freed_before_a_later_map() {
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<runtime::Completion>>);
+        impl super::super::Executor for Capture {
+            fn submit(&self, _batch: super::super::ScheduleOutput) {}
+            fn map(
+                &self,
+                _group: GroupId,
+                _slot: u32,
+                _id: runtime::RequestId,
+                _request: Option<runtime::Request>,
+                completion: runtime::Completion,
+            ) {
+                self.0.lock().unwrap().push(completion);
+            }
+            fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
+        }
+
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owner = OwnerId(9);
+        let page = |index: u64| runtime::Page {
+            arena: 0,
+            offset: index * 4096,
+            bytes: 4096,
+        };
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.post().unwrap();
+
+        let mut rec = Vec::new();
+        let mut attach_id = None;
+        while pool.next_request(&mut rec).unwrap() {
+            let (id, req) = runtime::Request::decode(&rec).unwrap();
+            if matches!(req, runtime::Request::Attach { .. }) {
+                attach_id = Some(id);
+            }
+        }
+
+        // Three pages freed one completion each, then the owner's attachment.
+        for index in 1..=3 {
+            rec.clear();
+            runtime::Completion::Freed {
+                pages: vec![page(index)],
+            }
+            .encode(runtime::RequestId(0), &mut rec);
+            assert!(pool.complete(&rec).unwrap());
+        }
+        rec.clear();
+        runtime::Completion::Attached { slot: 5 }
+            .encode(attach_id.expect("Attach posted"), &mut rec);
+        assert!(pool.complete(&rec).unwrap());
+
+        let exec = Capture::default();
+        while pair.next_completion(&exec).unwrap().is_some() {}
+        pair.flush(&exec);
+
+        let mapped = exec.0.lock().unwrap();
+        assert_eq!(
+            mapped.as_slice(),
+            &[
+                runtime::Completion::Freed {
+                    pages: vec![page(1), page(2), page(3)],
+                },
+                runtime::Completion::Attached { slot: 5 },
+            ]
         );
     }
 
