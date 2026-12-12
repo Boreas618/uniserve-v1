@@ -463,10 +463,6 @@ pub struct TailState {
     pub past_unowned: usize,
     /// Number of running requests holding pages strictly past the proposed unit bound.
     pub past_running: usize,
-    /// Exact count of blocks per context class currently stored in the host tier
-    /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
-    /// so incremental host growth reflects authoritative live host occupancy.
-    pub hosted_by_class: Vec<u32>,
     /// Exact live additional unit demand queued on this arena from pending handoff imports and
     /// active shortage requests (`0` when no import or shortage awaits space on this arena).
     pub pending_demand: u32,

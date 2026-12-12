@@ -270,18 +270,6 @@ impl Scheduler {
             .collect();
         let past_unowned = self.allocator.past_unowned_in(arena, bytes, running.keys());
 
-        let contexts = self.serving.contexts();
-        let mut hosted_by_class: Vec<u32> = Vec::new();
-        for (_, shared) in contexts.tier_blocks() {
-            if let Some(&class) = self.arenas.contexts.get(shared.ctx) {
-                let idx = usize::from(class);
-                if hosted_by_class.len() <= idx {
-                    hosted_by_class.resize(idx + 1, 0);
-                }
-                hosted_by_class[idx] = hosted_by_class[idx].saturating_add(1);
-            }
-        }
-
         let import_bytes: u64 = self
             .handoff
             .imports
@@ -296,7 +284,6 @@ impl Scheduler {
             running_reach,
             past_unowned,
             past_running: past_running.len(),
-            hosted_by_class,
             pending_demand,
         });
     }
