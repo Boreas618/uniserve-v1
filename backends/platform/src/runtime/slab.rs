@@ -836,27 +836,34 @@ mod tests {
 
     #[test]
     fn retiring_private_slabs_returns_their_bytes_without_refilling_the_free_list() {
-        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
-        let scope = crate::private::PrivateScope::new();
-        let _entered = scope.enter();
-        let bytes = (2 * GRAN) as u64;
-        let reservation =
-            crate::private::reserve(DEV0, bytes, crate::private::NvmlPresence::Excluded).unwrap();
-        let private = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
-        let resident = pool.acquire_sized(EpochId(2), DEV0, GRAN, 1).unwrap();
-        let mut batch = crate::ReleasedSegments::empty();
-        batch.retire_private(private, reservation);
-        assert_eq!(scope.reserved_bytes(DEV0), bytes);
-        batch.release().unwrap().wait().unwrap();
-        assert_eq!(scope.reserved_bytes(DEV0), 0);
-        assert_eq!(pool.epoch_bytes(EpochId(1), DEV0), 0);
-        assert_eq!(
-            pool.stats(DEV0).total_physical_bytes,
-            resident.total_bytes()
-        );
-        assert_eq!(pool.stats(DEV0).free_bytes, 0);
-        drop(resident);
-        assert_eq!(pool.stats(DEV0).free_bytes, GRAN as u64);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+            let scope = crate::private::PrivateScope::new();
+            let _entered = scope.enter();
+            let bytes = (2 * GRAN) as u64;
+            let reservation =
+                crate::private::reserve(DEV0, bytes, crate::private::NvmlPresence::Excluded)
+                    .unwrap();
+            let private = pool
+                .acquire_sized(background, EpochId(1), DEV0, GRAN, 2)
+                .unwrap();
+            let resident = pool
+                .acquire_sized(background, EpochId(2), DEV0, GRAN, 1)
+                .unwrap();
+            let mut batch = crate::ReleasedSegments::empty();
+            batch.retire_private(private, reservation);
+            assert_eq!(scope.reserved_bytes(DEV0), bytes);
+            batch.release().unwrap().wait(background).unwrap();
+            assert_eq!(scope.reserved_bytes(DEV0), 0);
+            assert_eq!(pool.epoch_bytes(EpochId(1), DEV0), 0);
+            assert_eq!(
+                pool.stats(DEV0).total_physical_bytes,
+                resident.total_bytes()
+            );
+            assert_eq!(pool.stats(DEV0).free_bytes, 0);
+            drop(resident);
+            assert_eq!(pool.stats(DEV0).free_bytes, GRAN as u64);
+        });
     }
 
     #[test]

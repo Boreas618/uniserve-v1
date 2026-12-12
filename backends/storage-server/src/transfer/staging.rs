@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
-use platform::{CopyBatch, DeviceId, DeviceRange, Event, Lease, Recording, Stream};
+use platform::{Background, CopyBatch, DeviceId, DeviceRange, Event, Lease, Recording, Stream};
 
 use super::contexts::{Hold, StagingReservation};
 use super::storage::Mapping;
@@ -200,6 +200,7 @@ impl Staging {
     /// batch so nothing leaks in the staging.
     pub(super) fn place_many(
         self: &Arc<Self>,
+        background: &Background,
         sizes: &[u64],
         mut register: impl FnMut(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Vec<Place>, String> {
@@ -226,22 +227,23 @@ impl Staging {
                         .map(|b| b.next_multiple_of(ALIGNMENT))
                         .fold(0u64, u64::saturating_add);
                     drop(chunks);
-                    let created = match self.create(remaining.max(wanted), &mut register) {
-                        Ok(storage) => Arc::new(storage),
-                        Err(error) => {
-                            let mut chunks = ::service::lock(&self.state);
-                            rollback_allocated(&mut chunks, allocated);
-                            return Err(error);
-                        }
-                    };
+                    let created =
+                        match self.create(background, remaining.max(wanted), &mut register) {
+                            Ok(storage) => Arc::new(storage),
+                            Err(error) => {
+                                let mut chunks = ::service::lock(&self.state);
+                                rollback_allocated(&mut chunks, allocated);
+                                return Err(error);
+                            }
+                        };
                     let mut free = vec![(0, created.mapping.bytes())];
                     let Some(offset) = take(&mut free, wanted) else {
                         {
                             let mut chunks = ::service::lock(&self.state);
                             rollback_allocated(&mut chunks, allocated);
                         }
-                        // Drop `created` outside `self.state` so `StagingReservation::drop` never
-                        // flushes deferred driver work while holding the chunk table lock.
+                        // Drop `created` outside `self.state`: its mapping's last reference
+                        // undoes its registration, which takes the agent's locks.
                         drop(created);
                         return Err("a new staging chunk holds no place".into());
                     };
@@ -287,6 +289,7 @@ impl Staging {
     /// transport via `register`.
     fn create(
         &self,
+        background: &Background,
         bytes: u64,
         register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Storage, String> {
@@ -299,14 +302,14 @@ impl Staging {
             Some((device, readers, hold)) => {
                 // Device storage counts in the GPU's quotas at its whole size, reserved before
                 // it is created.
-                let granularity = platform::PhysicalAllocation::granularity(*device)
+                let granularity = platform::PhysicalAllocation::granularity(background, *device)
                     .map_err(|error| format!("the device storage granularity: {error}"))?;
                 let bytes = bytes.next_multiple_of(granularity as u64);
                 let reserved = hold.reserve_staging(bytes)?;
                 // A staging is copied and registered by this process alone and never exposed by
                 // a fabric handle: its creating handle goes, and this process's import of the
                 // descriptor keeps the storage.
-                let (descriptor, bytes, _) = super::device_storage(*device, bytes)?;
+                let (descriptor, bytes, _) = super::device_storage(background, *device, bytes)?;
                 let mapping = Mapping::created(
                     end.clone(),
                     bytes,
@@ -327,7 +330,10 @@ impl Staging {
         };
         let region = register(self.transport, &mapping, hold.as_ref())?;
         let reach = match &hold {
-            Some(hold) => Reach::Device(hold.session()?.device_range(&mapping)?),
+            Some(hold) => Reach::Device(
+                hold.session(background)?
+                    .device_range(background, &mapping)?,
+            ),
             None => {
                 // Fault and cache the host mapping before the staging chunk is published.
                 let _ = mapping.host_address()?;
@@ -407,10 +413,14 @@ impl DeviceStagingStream {
 /// Copies each range of `ranges` into its place of `places`, and returns once every copy
 /// completed: device ranges batched onto one stream per GPU via [`CopyBatch`], host ranges by
 /// the CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
-pub(super) fn place(ranges: &[Range<'_>], places: &[Place]) -> Result<(), String> {
+pub(super) fn place(
+    background: &Background,
+    ranges: &[Range<'_>],
+    places: &[Place],
+) -> Result<(), String> {
     let mut streams: Vec<DeviceStagingStream> = Vec::new();
     let mut issued: Vec<Event<Recording>> = Vec::new();
-    let copied = issue(ranges, places, &mut streams, &mut issued);
+    let copied = issue(background, ranges, places, &mut streams, &mut issued);
 
     // Every copy issued completes before this returns, whether or not an earlier copy or stream
     // synchronization failed: `ranges` are borrowed for this call alone, so no stream may remain
@@ -436,6 +446,7 @@ pub(super) fn place(ranges: &[Range<'_>], places: &[Place]) -> Result<(), String
 /// Issues the copies [`place`] makes, caching per-allocation [`DeviceRange`] lookups and batching
 /// device copies per GPU into [`CopyBatch`] submissions whose events live in `issued`.
 fn issue(
+    background: &Background,
     ranges: &[Range<'_>],
     places: &[Place],
     streams: &mut Vec<DeviceStagingStream>,
@@ -455,7 +466,9 @@ fn issue(
                 let base = match range_cache.get(&(device, range.mapped.id())) {
                     Some(&cached) => cached,
                     None => {
-                        let resolved = hold.session()?.device_range(range.mapped)?;
+                        let resolved = hold
+                            .session(background)?
+                            .device_range(background, range.mapped)?;
                         range_cache.insert((device, range.mapped.id()), resolved);
                         resolved
                     }

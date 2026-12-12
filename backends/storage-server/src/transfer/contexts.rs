@@ -72,10 +72,12 @@ use std::time::Instant;
 
 use ::storage::protocol::StorageTag;
 use hlse::kv::Transport;
-use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
+use platform::{
+    Admission, Background, DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext,
+};
 
 use super::TryOnce;
-use super::storage::{HostMap, Mapping};
+use super::storage::Mapping;
 use super::transport::{RegionHandle, RegisteredRange};
 
 /// One GPU as its context is reserved: its device, UUID and total storage, the
@@ -160,12 +162,22 @@ impl Reservations {
 
 /// Bounded asynchronous release queue processed by `hlse-transfer-release`.
 ///
-/// Each GPU slot enqueues at most once (`State::queued_for_release`), so dropping the last
-/// [`Hold`] on ANY thread (including the Transfer Server's main loop thread) never blocks on
-/// `WindowBegin` RPCs or CUDA driver teardown.
+/// Each GPU slot enqueues its session's release at most once (`State::queued_for_release`), so
+/// dropping the last [`Hold`] on ANY thread (including the Transfer Server's main loop thread)
+/// never blocks on `WindowBegin` RPCs or CUDA driver teardown. A staging reservation's end waits
+/// for the release thread of the platform there too ([`StagingReservation`]).
 struct ReleaseQueueState {
-    pending: VecDeque<Arc<Slot>>,
+    pending: VecDeque<Release>,
     closed: bool,
+}
+
+/// One release the `hlse-transfer-release` thread runs, in the order they were queued.
+enum Release {
+    /// Close the slot's session if it is idle ([`Slot::release_if_idle`]).
+    Session(Arc<Slot>),
+    /// End a staging reservation of `bytes` on the slot's GPU once the storage of its chunk is
+    /// free ([`StagingReservation`]).
+    Staging { slot: Arc<Slot>, bytes: u64 },
 }
 
 type ReleaseQueue = Arc<(Mutex<ReleaseQueueState>, Condvar)>;
@@ -182,6 +194,10 @@ pub(super) struct Contexts {
 }
 
 impl Drop for Contexts {
+    /// Closes the release queue: the release thread runs what was queued, then closes every
+    /// remaining live session under `stopping = true` without issuing RPCs, and ends. Closing a
+    /// session releases driver resources, which only a thread with a capability may do, so the
+    /// release thread does it rather than the dropping thread.
     fn drop(&mut self) {
         {
             let (lock, cv) = &*self.release_queue;
@@ -193,12 +209,6 @@ impl Drop for Contexts {
             && handle.join().is_err()
         {
             tracing::warn!("the GPU context release thread panicked");
-        }
-        // Any remaining live sessions after the release thread exits are cleaned up under
-        // `stopping = true` without issuing RPCs.
-        self.stopping.store(true, Ordering::Release);
-        for slot in &self.slots {
-            slot.release_if_idle();
         }
     }
 }
@@ -219,25 +229,6 @@ impl Contexts {
             }),
             Condvar::new(),
         ));
-        let worker_queue = Arc::clone(&release_queue);
-        let release_thread = std::thread::Builder::new()
-            .name("hlse-transfer-release".into())
-            .spawn(move || {
-                let (lock, cv) = &*worker_queue;
-                loop {
-                    let slot = {
-                        let mut queue = ::service::lock(lock);
-                        while queue.pending.is_empty() && !queue.closed {
-                            queue = ::service::wait(cv, queue);
-                        }
-                        match queue.pending.pop_front() {
-                            Some(slot) => slot,
-                            None => return,
-                        }
-                    };
-                    slot.release_if_idle();
-                }
-            })?;
         let stopping = Arc::new(AtomicBool::new(false));
         let slots: Vec<Arc<Slot>> = gpus
             .into_iter()
@@ -258,6 +249,40 @@ impl Contexts {
                 })
             })
             .collect();
+        let worker_queue = Arc::clone(&release_queue);
+        let worker_slots = slots.clone();
+        let worker_stopping = Arc::clone(&stopping);
+        // The Transfer Server serves no online steps: the release thread's driver calls enter the
+        // gate at once.
+        let release_thread = platform::background::spawn(
+            std::thread::Builder::new().name("hlse-transfer-release".into()),
+            Admission::Immediate,
+            move |background| {
+                let (lock, cv) = &*worker_queue;
+                loop {
+                    let release = {
+                        let mut queue = ::service::lock(lock);
+                        while queue.pending.is_empty() && !queue.closed {
+                            queue = ::service::wait(cv, queue);
+                        }
+                        queue.pending.pop_front()
+                    };
+                    match release {
+                        Some(Release::Session(slot)) => slot.release_if_idle(background),
+                        Some(Release::Staging { slot, bytes }) => {
+                            slot.end_staging(background, bytes);
+                        }
+                        None => break,
+                    }
+                }
+                // The queue closed with the contexts: the sessions still live close under
+                // `stopping = true`, without RPCs to a server that is gone.
+                worker_stopping.store(true, Ordering::Release);
+                for slot in &worker_slots {
+                    slot.release_if_idle(background);
+                }
+            },
+        )?;
         Ok(Self {
             slots,
             release_queue,
@@ -311,17 +336,19 @@ impl Contexts {
         let hold = self.hold(device)?;
         let starter = hold.clone();
         let gpu = starter.0.slot.name();
-        let spawned = std::thread::Builder::new()
-            .name("hlse-transfer-start".into())
-            .spawn(move || {
-                if let Err(error) = starter.session() {
+        let spawned = platform::background::spawn(
+            std::thread::Builder::new().name("hlse-transfer-start".into()),
+            Admission::Immediate,
+            move |background| {
+                if let Err(error) = starter.session(background) {
                     tracing::warn!(
                         %error,
                         %gpu,
                         "a transfer session did not start the GPU's context: its first task does"
                     );
                 }
-            });
+            },
+        );
         if let Err(error) = spawned {
             tracing::warn!(
                 %error,
@@ -429,19 +456,42 @@ impl Slot {
     }
 
     fn enqueue_release(self: &Arc<Self>) {
+        self.enqueue(Release::Session(Arc::clone(self)));
+    }
+
+    /// Queues `release` on `hlse-transfer-release`; a release queued once the contexts closed is
+    /// dropped, as the thread closes every session and the server is gone.
+    fn enqueue(&self, release: Release) {
         let (lock, cv) = &*self.release_queue;
         let mut queue = ::service::lock(lock);
         if !queue.closed {
-            queue.pending.push_back(Arc::clone(self));
+            queue.pending.push_back(release);
             cv.notify_one();
+        }
+    }
+
+    /// Ends a staging reservation of `bytes` on this GPU: waits for the driver calls the process
+    /// deferred, among them the unmapping and release of the staging chunk's storage, so the
+    /// storage is free, and then tells the main thread, which owns the staging totals, that the
+    /// bytes are free. The ending is fire-and-forget: it is never refused.
+    fn end_staging(&self, background: &Background, bytes: u64) {
+        if let Err(error) = platform::reclaim::flush(background) {
+            tracing::warn!(%error, gpu = %self.name(), "releasing a staging chunk failed");
+        }
+        if !self.stopping.load(Ordering::Acquire) {
+            let _ = self.reservations.send(Reservation::ReleaseStaging {
+                gpu: self.gpu.uuid,
+                total: self.gpu.total,
+                bytes,
+            });
         }
     }
 
     /// The session, started when there is none. One session starts or
     /// closes at a time: a use while the previous session closes waits for
     /// the close, and then starts a new one.
-    fn session(&self) -> Result<Arc<Session>, String> {
-        self.session_with(|| self.retain())
+    fn session(&self, background: &Background) -> Result<Arc<Session>, String> {
+        self.session_with(|| self.retain(background))
     }
 
     /// Per-GPU single-flight wrapper for [`Self::session`]: guarantees at most one retain/release
@@ -486,15 +536,15 @@ impl Slot {
     /// driver-context size. On CUDA OOM, it exits the window, requests reclaim for this GPU's
     /// calibrated context size via Storage Server, and retries while positive physical bytes are
     /// freed.
-    fn retain(&self) -> Result<Arc<Session>, String> {
+    fn retain(&self, background: &Background) -> Result<Arc<Session>, String> {
         let nvml = platform::Nvml::init().map_err(|error| {
             format!(
                 "opening NVML to measure transfer context on {}: {error}",
                 self.name()
             )
         })?;
-        self.retain_with(|device, read_only_registration| {
-            let _ = platform::reclaim::flush();
+        self.retain_with(background, |device, read_only_registration| {
+            let _ = platform::reclaim::flush(background);
             let context = PrimaryContext::retain(device).map_err(|error| {
                 let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
                 (
@@ -517,8 +567,8 @@ impl Slot {
                 // `MeasuredWindow::enter`/`settle`) so neither deferred `Drop` releases nor
                 // concurrent `PhysicalAllocation::create`/`release` calls can skew `created_bytes`
                 // relative to NVML.
-                let _local = platform::private::lock_device_window(device);
-                let _ = platform::reclaim::flush();
+                let _local = platform::private::lock_device_window(background, device);
+                let _ = platform::reclaim::flush(background);
                 let nvml_bytes = nvml.process_storage(device).map_err(|error| {
                     (
                         format!("measuring NVML process storage on {}: {error}", self.name()),
@@ -555,6 +605,7 @@ impl Slot {
     /// reports `freed > 0` physical bytes reclaimed.
     fn retain_with(
         &self,
+        background: &Background,
         mut acquire_context: impl FnMut(
             DeviceId,
             bool,
@@ -565,7 +616,7 @@ impl Slot {
         let reclaim_bytes = if self.gpu.context_bytes > 0 {
             self.gpu.context_bytes
         } else {
-            platform::DeviceAllocation::granularity(self.gpu.device).unwrap_or(0) as u64
+            platform::DeviceAllocation::granularity(background, self.gpu.device).unwrap_or(0) as u64
         };
 
         loop {
@@ -606,7 +657,7 @@ impl Slot {
                     return Ok(session);
                 }
                 Err((message, is_oom)) => {
-                    let _ = platform::reclaim::flush();
+                    let _ = platform::reclaim::flush(background);
                     self.end_window_with(0);
                     if is_oom && reclaim_bytes > 0 {
                         tracing::warn!(
@@ -638,7 +689,7 @@ impl Slot {
     /// Runs on `hlse-transfer-release` (or during final `Contexts::drop`) to tear down an idle
     /// GPU session when [`Self::should_release`] holds. Returns immediately if a new hold arrived
     /// meanwhile or passive ownership still keeps the context resident without pressure.
-    fn release_if_idle(&self) {
+    fn release_if_idle(&self, background: &Background) {
         let session = {
             let mut state = self.lock();
             state.queued_for_release = false;
@@ -663,7 +714,7 @@ impl Slot {
             session
         };
         let stopping = self.stopping.load(Ordering::Acquire);
-        self.release(&session, stopping);
+        self.release(background, &session, stopping);
         self.lock().phase = Phase::Idle;
         self.changed.notify_all();
     }
@@ -675,7 +726,7 @@ impl Slot {
     ///
     /// During shutdown (`stopping == true`, after the Storage Server connection closed), skips the
     /// Storage Server window RPCs completely so teardown never blocks waiting for a dead event loop.
-    fn release(&self, session: &Session, stopping: bool) {
+    fn release(&self, background: &Background, session: &Session, stopping: bool) {
         let started = Instant::now();
         let entered = if stopping {
             false
@@ -691,7 +742,7 @@ impl Slot {
         };
 
         session.close();
-        if let Err(error) = platform::reclaim::flush() {
+        if let Err(error) = platform::reclaim::flush(background) {
             tracing::warn!(%error, gpu = %self.name(), "releasing a GPU's mappings failed");
         }
         if !stopping {
@@ -760,8 +811,8 @@ impl Hold {
     /// The GPU's session, started (its context reserved and retained) when the
     /// GPU has none. The caller uses it only while it holds this hold, and
     /// never on the main thread, which places the reservation.
-    pub(super) fn session(&self) -> Result<Arc<Session>, String> {
-        self.0.slot.session()
+    pub(super) fn session(&self, background: &Background) -> Result<Arc<Session>, String> {
+        self.0.slot.session(background)
     }
 
     /// Reserves `bytes` more of the peers' stagings on the GPU in every quota of the GPU, before
@@ -808,8 +859,10 @@ impl Hold {
 }
 
 /// Bytes of a peer's staging chunk reserved in every quota of its GPU ([`Hold::reserve_staging`]).
-/// Dropping it, after the chunk's storage is unmapped, waits for the driver calls the process
-/// deferred, so the storage is free, and then sends a fire-and-forget release to the main thread.
+/// Dropping it, after the chunk's storage is unmapped, queues its end on `hlse-transfer-release`,
+/// which waits for the driver calls the process deferred, so the storage is free, and then sends a
+/// fire-and-forget release to the main thread ([`Slot::end_staging`]). The dropping thread waits
+/// for nothing.
 pub(super) struct StagingReservation {
     slot: Arc<Slot>,
     bytes: u64,
@@ -820,18 +873,10 @@ impl Drop for StagingReservation {
         if self.bytes == 0 {
             return;
         }
-        if let Err(error) = platform::reclaim::flush() {
-            tracing::warn!(%error, gpu = %self.slot.name(), "releasing a staging chunk failed");
-        }
-        if !self.slot.stopping.load(Ordering::Acquire) {
-            // An ending is never refused and acquires no lock: the main thread subtracts `bytes`
-            // from its authoritative per-GPU staging total without any reply channel.
-            let _ = self.slot.reservations.send(Reservation::ReleaseStaging {
-                gpu: self.slot.gpu.uuid,
-                total: self.slot.gpu.total,
-                bytes: self.bytes,
-            });
-        }
+        self.slot.enqueue(Release::Staging {
+            slot: Arc::clone(&self.slot),
+            bytes: self.bytes,
+        });
     }
 }
 
@@ -855,12 +900,11 @@ struct Live {
     _context: PrimaryContext,
 }
 
-/// A host allocation mapped for one GPU's copy engines: a mapping of its own
-/// (a range can be registered once, in one context) and its registration in
-/// the GPU's context, undone before the range is unmapped.
+/// A host allocation mapped for one GPU's copy engines: its registration in the GPU's context
+/// of a mapping of its own (a range can be registered once, in one context), which the
+/// registration keeps until it was undone.
 struct HostRange {
     registration: HostRegistration,
-    _map: HostMap,
 }
 
 impl Session {
@@ -880,9 +924,13 @@ impl Session {
     /// The range of `mapped`, a device allocation on this GPU, as this GPU's
     /// mapping of it states it, mapped with access for every GPU that can
     /// address it.
-    pub(super) fn device_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
+    pub(super) fn device_range(
+        &self,
+        background: &Background,
+        mapped: &Mapping,
+    ) -> Result<DeviceRange, String> {
         let entry = self.entry(|live| &mut live.mappings, mapped.id())?;
-        let mapping = entry.get_or_try_init(|| mapped.import_device(self.device))?;
+        let mapping = entry.get_or_try_init(|| mapped.import_device(background, self.device))?;
         Ok(DeviceRange::from(mapping))
     }
 
@@ -896,27 +944,28 @@ impl Session {
     /// ([`super::devices::Gpu::read_only_registration`]). Either way the
     /// Transfer Server only reads a read-only allocation: the server refuses
     /// it as a destination.
-    pub(super) fn host_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
+    pub(super) fn host_range(
+        &self,
+        background: &Background,
+        mapped: &Mapping,
+    ) -> Result<DeviceRange, String> {
         let entry = self.entry(|live| &mut live.host, mapped.id())?;
         let range = entry.get_or_try_init(|| -> Result<HostRange, String> {
             let (map, length) = mapped.map_host()?;
             let pointer = map.address() as *mut u8;
             let read_only = !mapped.writable() && self.read_only_registration;
-            // SAFETY: `map` maps the whole range and is kept beside the
-            // registration, which is undone first.
+            // SAFETY: `map` maps the whole range, and the registration keeps it until its
+            // deferred unregistration ran.
             let registered = unsafe {
                 if read_only {
-                    HostRegistration::read_only(self.device, pointer, length)
+                    HostRegistration::read_only(background, self.device, map, pointer, length)
                 } else {
-                    HostRegistration::new(self.device, pointer, length)
+                    HostRegistration::new(background, self.device, map, pointer, length)
                 }
             };
             let registration =
                 registered.map_err(|error| format!("registering host storage: {error}"))?;
-            Ok(HostRange {
-                registration,
-                _map: map,
-            })
+            Ok(HostRange { registration })
         })?;
         Ok(DeviceRange::from(&range.registration))
     }
@@ -931,12 +980,13 @@ impl Session {
     /// to those device bytes exists.
     pub(super) fn device_region(
         &self,
+        background: &Background,
         transport: Transport,
         mapped: &Mapping,
         register: impl FnOnce(u64, usize) -> Result<RegisteredRange, String>,
     ) -> Result<RegionHandle, String> {
         // The registration names the bytes by address, a value the NIC's library takes.
-        let address = self.device_range(mapped)?.ptr().address();
+        let address = self.device_range(background, mapped)?.ptr().address();
         let entry = {
             let mut live = ::service::lock(&self.live);
             let live = live.as_mut().ok_or("the GPU's transfer session closed")?;

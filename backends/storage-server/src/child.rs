@@ -791,7 +791,12 @@ pub(crate) fn run(channel: OwnedFd, levels: &service::logging::Levels) -> anyhow
         }
         Launch::Transfer(options) => {
             service::logging::init("TransferServer", levels, service::logging::Output::Stderr);
-            let ran = crate::transfer::run(connection, &options).map_err(anyhow::Error::from);
+            // The Transfer Server serves no online steps: its main thread holds a capability
+            // admitted at once, on the thread `background::run` starts for it.
+            let ran = platform::background::run(platform::Admission::Immediate, |background| {
+                crate::transfer::run(background, connection, &options)
+            })
+            .map_err(anyhow::Error::from);
             ("the Transfer Server", ran)
         }
     };
