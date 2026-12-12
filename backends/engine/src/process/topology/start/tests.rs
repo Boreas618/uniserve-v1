@@ -768,7 +768,7 @@ fn fast_h3_launch() -> EngineArgs {
         .into_owned();
     config.model.root = Some(proto::checkpoint::RootFile::ModularIndex);
     config.model.max_model_len = 1024;
-    config.package = Some(testkit::layouts::package());
+    config.package = Some(std::sync::Arc::new(testkit::layouts::package()));
     config.video = proto::config::VideoConfig {
         max_seconds: Some(4.0),
         sizes: Some(vec!["1344x768".to_owned()]),

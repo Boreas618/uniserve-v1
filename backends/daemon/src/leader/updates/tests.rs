@@ -20,8 +20,8 @@ fn served(
     package: Option<proto::config::Package>,
 ) -> EngineConfig {
     let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
-    config.builtins = builtins;
-    config.package = package;
+    config.builtins = std::sync::Arc::new(builtins);
+    config.package = package.map(std::sync::Arc::new);
     config
 }
 
@@ -799,7 +799,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
 
     // The target differs from the serving epoch in the built-in packages' host code alone.
     let mut target = Epoch::of(config).unwrap();
-    target.engine.builtins.digest = "next".to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = "next".to_owned();
     let node = update::node(
         "host-0".to_owned(),
         0,
@@ -1423,11 +1423,11 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
 
     // An epoch update to a target on this host, with no trial.
     let mut target = serving.clone();
-    target.engine.package = Some(proto::config::Package {
+    target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
         directory: "/deployment".to_owned(),
         digest: "next".to_owned(),
         kernels: proto::config::Kernels::new(),
-    });
+    }));
     let mut launch = proto::config::EngineArgs::new(target.engine.clone());
     launch.epoch = 2;
     launch.host = host.clone();
@@ -2074,7 +2074,7 @@ async fn run_generation_trial_rollback_scenario(
 
     // Start a generation update with a long trial and drive it into `Stage::Trial`.
     let mut target = serving.clone();
-    target.engine.builtins.digest = "next-gen".to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = "next-gen".to_owned();
     let node = update::node(
         host,
         0,
@@ -2833,7 +2833,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
         },
     );
     let mut target = Epoch::of(config).unwrap();
-    target.engine.builtins.digest = digest.to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = digest.to_owned();
     let nodes: Vec<Node> = launches
         .iter()
         .enumerate()
@@ -4518,11 +4518,11 @@ fn apply_preparing_epoch_update(
     );
     updater.adopt_records(Vec::new());
     let mut target = serving.clone();
-    target.engine.package = Some(proto::config::Package {
+    target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
         directory: "/deployment".to_owned(),
         digest: "next".to_owned(),
         kernels: proto::config::Kernels::new(),
-    });
+    }));
     let mut record = epochs.get(1).expect("serving record");
     record.epoch = 2;
     record.generation = None;
@@ -5033,11 +5033,11 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
         replica.set_served(proto::config::EngineArgs::new(serving.engine.clone()));
 
         let mut target = serving.clone();
-        target.engine.package = Some(proto::config::Package {
+        target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
             kernels: proto::config::Kernels::new(),
-        });
+        }));
         let mut launch = proto::config::EngineArgs::new(target.engine.clone());
         launch.epoch = 2;
         launch.host = host.clone();

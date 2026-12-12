@@ -450,16 +450,15 @@ impl EpochLoop {
             self.end_program_update();
             return self.operated(front, id, Err(error));
         }
+        // The generation's options and the launch configuration share the program's packages.
+        let (builtins, package) = (Arc::new(builtins), package.map(Arc::new));
         let replaced = (
             Arc::unwrap_or_clone(std::mem::replace(
                 &mut self.generations.options.builtins,
-                Arc::new(builtins.clone()),
+                Arc::clone(&builtins),
             )),
-            std::mem::replace(
-                &mut self.generations.options.package,
-                package.clone().map(Arc::new),
-            )
-            .map(Arc::unwrap_or_clone),
+            std::mem::replace(&mut self.generations.options.package, package.clone())
+                .map(Arc::unwrap_or_clone),
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
@@ -1246,11 +1245,7 @@ mod program_occupancy_tests {
             profiling: Default::default(),
             kv_events: Default::default(),
             package: None,
-            builtins: proto::config::Package {
-                directory: String::new(),
-                digest: String::new(),
-                kernels: Default::default(),
-            },
+            builtins: Default::default(),
         }
     }
 

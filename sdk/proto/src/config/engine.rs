@@ -482,19 +482,24 @@ pub struct EngineConfig {
     /// it into the deployment's module, and a model the module registers for the checkpoint's
     /// architecture serves in place of the engine's own family of it. `None` serves the engine's
     /// families alone.
+    ///
+    /// A configuration's packages are shared, never copied (`GraphOptions::package` states why):
+    /// every clone of the configuration, one per request the engine lowers among them, takes a
+    /// reference to them.
     #[serde(default)]
     #[reload(generation)]
-    pub package: Option<Package>,
+    pub package: Option<std::sync::Arc<Package>>,
     /// The built-in packages (`hlse-builtins`: the model families, layers, kernels,
     /// protocols, schedules, runner and probes every deployment is served with), as the engines
     /// build them from the HLSE source tree the executable was built from. Its digest covers
     /// every path package it depends on, so an edit of a built-in kernel or model is a change of
     /// a module, which a kernel generation takes like a change of the deployment's package. A
     /// record an executable that compiled its built-in packages in wrote names none (the empty
-    /// package), which differs from every package read from a source tree.
+    /// package), which differs from every package read from a source tree. Shared as `package`
+    /// is.
     #[serde(default)]
     #[reload(generation)]
-    pub builtins: Package,
+    pub builtins: std::sync::Arc<Package>,
 }
 
 impl EngineConfig {
@@ -614,8 +619,8 @@ impl EngineConfig {
             draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
             drafter: self.speculative.drafter_source(),
-            package: self.package.clone().map(std::sync::Arc::new),
-            builtins: std::sync::Arc::new(self.builtins.clone()),
+            package: self.package.clone(),
+            builtins: std::sync::Arc::clone(&self.builtins),
         }
     }
 
@@ -1192,7 +1197,7 @@ pub(crate) fn sample_engine() -> EngineConfig {
         profiling: ProfilingConfig::default(),
         kv_events: KvEventsConfig::default(),
         package: None,
-        builtins: Package::default(),
+        builtins: Default::default(),
     }
 }
 
@@ -1385,13 +1390,13 @@ mod tests {
         target.speculative.num_draft_tokens = 3;
         target.speculative.rejection_sample_method = hlse::progress::Rule::Synthetic;
         target.speculative.synthetic_acceptance_length = Some(3.25);
-        target.builtins.directory = "/tmp/new-builtins".to_owned();
-        target.builtins.digest = "deadbeef".to_owned();
-        target.package = Some(Package {
+        std::sync::Arc::make_mut(&mut target.builtins).directory = "/tmp/new-builtins".to_owned();
+        std::sync::Arc::make_mut(&mut target.builtins).digest = "deadbeef".to_owned();
+        target.package = Some(std::sync::Arc::new(Package {
             directory: "/tmp/new-package".to_owned(),
             digest: "cafebabe".to_owned(),
             kernels: Default::default(),
-        });
+        }));
 
         serving.take_generation(&target);
 
