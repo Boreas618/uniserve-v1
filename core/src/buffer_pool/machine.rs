@@ -555,9 +555,9 @@ pub open(crate) spec fn spec_step_frame(
                 ==> super::borrows_unchanged_frame(pre, post)
         }
         Input::ReleaseBorrows { peer, lend } => {
-            &&& peer < super::lends::REVOKING
+            &&& peer < super::lends::REVOKING && peer & super::lends::TRANSFERRED == 0
                 ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
-            &&& peer >= super::lends::REVOKING
+            &&& peer >= super::lends::REVOKING || peer & super::lends::TRANSFERRED != 0
                 ==> super::borrows_unchanged_frame(pre, post)
         }
         Input::Tick(_)
@@ -627,9 +627,9 @@ proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input:
                     ==> super::borrows_unchanged_frame(pre, post)
             }
             Input::ReleaseBorrows { peer, lend } => {
-                &&& peer < super::lends::REVOKING
+                &&& peer < super::lends::REVOKING && peer & super::lends::TRANSFERRED == 0
                     ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
-                &&& peer >= super::lends::REVOKING
+                &&& peer >= super::lends::REVOKING || peer & super::lends::TRANSFERRED != 0
                     ==> super::borrows_unchanged_frame(pre, post)
             }
             Input::Tick(_)
@@ -675,19 +675,9 @@ impl Machine for BufferPool {
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Close { client, budget } => {
-                // The lends transferred to the session end before it closes: their blocks were
-                // held for its imports alone.
-                self.end_transfers_to(client);
-                let ghost mid = *self;
+                // The lends transferred to the session end with it ([`BufferPool::end`]).
                 self.end_budgeted(client, budget);
-                proof {
-                    super::lemma_others_extend(
-                        pre_pool.outbox.completions.view(),
-                        mid.outbox.completions.view(),
-                        client,
-                    );
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Request {
                 queue,

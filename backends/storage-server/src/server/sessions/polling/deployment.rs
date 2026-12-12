@@ -2483,8 +2483,8 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
-        // The lends transferred to the session were its imports' to read: they end with it.
-        self.pool.end_transfers_to(client);
+        // The lends transferred to the session were its imports' to read: they end with it, in
+        // the pool's close.
         self.pool.end_budgeted(client, 0);
         self.watch.acted(deployment, || Input::Close(client, 0));
         self.queues.retain(|queue, _| queue.0 != client);

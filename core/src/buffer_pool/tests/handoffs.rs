@@ -4741,6 +4741,12 @@ fn a_lend_in_host_memory_moves_to_its_importer_and_its_lender_closes() {
         !fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER),
         "a lend is transferred once"
     );
+    // No connection returns or revokes the importing session's borrow: it ends with its
+    // transfer alone.
+    let holder = crate::buffer_pool::lends::TRANSFERRED | u64::from(IMPORTER);
+    assert!(!fixture.pool.release_borrows(holder, (SERVING, OwnerId(1))));
+    assert!(fixture.pool.borrower_gone(holder).is_empty());
+    fixture.checked();
 
     // The lender's epoch ends: its session closes, and the host blocks stay held for the import.
     fixture.pool.end(SERVING);
@@ -4789,7 +4795,6 @@ fn a_transferred_lend_ends_with_its_importing_session() {
     fixture.checked();
     assert_eq!(fixture.free(HOST), host - 2);
 
-    fixture.pool.end_transfers_to(IMPORTER);
     fixture.pool.end(IMPORTER);
     fixture.checked();
     assert_eq!(
