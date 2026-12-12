@@ -296,6 +296,27 @@ impl Scheduler {
             .filter_map(|owner| running.get(&owner).copied())
             .collect();
         let past_unowned = self.allocator.past_unowned_in(arena, bytes, running.keys());
+        // Which running requests' pages the tail state counts past the bound, each with the
+        // bytes its pages reach in the arena.
+        if running_reach_bytes > bytes && tracing::enabled!(tracing::Level::DEBUG) {
+            let past: Vec<(RequestId, u64)> = running
+                .iter()
+                .map(|(owner, &request)| {
+                    let reach = self
+                        .allocator
+                        .running_owner_reach_in(arena, std::iter::once(owner));
+                    (request, reach)
+                })
+                .filter(|&(_, reach)| reach > bytes)
+                .collect();
+            tracing::debug!(
+                arena,
+                bound_bytes = bytes,
+                running_reach_bytes,
+                ?past,
+                "running requests' pages reach past a tail state's bound"
+            );
+        }
 
         let import_bytes: u64 = self
             .handoff

@@ -1148,6 +1148,15 @@ pub(in crate::process::updates) fn bound_region_tail(
                 .div_ceil(seg_units);
             let achievable_segs = target_segs.max(pinned_segs).min(current_segs);
             if achievable_segs >= current_segs {
+                tracing::debug!(
+                    region,
+                    current_segs,
+                    target_segs,
+                    reserved,
+                    seg_units,
+                    ?tail,
+                    "a running request's pages reach every segment past a tail bound"
+                );
                 let current_units = current_segs
                     .saturating_mul(seg_units)
                     .saturating_sub(reserved);
@@ -1190,6 +1199,16 @@ pub(in crate::process::updates) fn bound_region_tail(
                     units: reached,
                 })
             } else {
+                tracing::debug!(
+                    region,
+                    current_segs,
+                    target_segs,
+                    achievable_units,
+                    reached,
+                    kept_segs,
+                    ?tail,
+                    "the pool kept a region's pages past a tail bound's resize"
+                );
                 Ok(TailBound::Held {
                     kept_segs,
                     units: reached,
