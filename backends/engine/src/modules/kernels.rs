@@ -563,7 +563,7 @@ pub(crate) fn ensure_base() {
 /// A kernel source the host does not hold by the digest the launch records.
 pub(crate) fn serve_in(scope: &ops::SourceScope, launch: &EngineArgs) -> Result<()> {
     let config = &launch.engine_config;
-    let sources = super::sources(&config.builtins, config.package.as_ref(), None)
+    let sources = super::sources(&config.builtins, config.package.as_deref(), None)
         .context("reading the kernel sources of the epoch's packages")?;
     scope.set_sources(Arc::new(sources));
     Ok(())

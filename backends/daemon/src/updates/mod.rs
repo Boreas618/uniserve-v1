@@ -590,7 +590,7 @@ impl Updater {
             }
             core::Output::CopySource(copy) => {
                 let target = state.payload.as_ref().map(|p| &p.target.engine);
-                match target.map(|engine| (engine.package.as_ref(), &engine.builtins)) {
+                match target.map(|engine| (engine.package.as_deref(), &*engine.builtins)) {
                     Some(packages) => {
                         effects::send_copy(&mut state.processes, copy, packages, now, now_ns)
                     }

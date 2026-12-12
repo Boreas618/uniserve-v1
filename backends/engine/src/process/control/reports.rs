@@ -109,7 +109,7 @@ impl EpochLoop {
         };
         let host_responses = self.services.handlers.host_responses_bytes(
             &self.launch.engine_config.builtins,
-            self.launch.engine_config.package.as_ref(),
+            self.launch.engine_config.package.as_deref(),
         );
         Some(wire::EngineInfo {
             precopy: self.storage.precopy.clone(),

@@ -1870,7 +1870,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use platform::runtime::{EpochId, MockRuntime};
-    use proto::config::{EngineConfig, ModelConfig, Package, ParallelConfig, World};
+    use proto::config::{EngineConfig, ModelConfig, ParallelConfig, World};
 
     use super::*;
 
@@ -1919,11 +1919,7 @@ mod tests {
             profiling: Default::default(),
             kv_events: Default::default(),
             package: None,
-            builtins: Package {
-                directory: String::new(),
-                digest: String::new(),
-                kernels: Default::default(),
-            },
+            builtins: Default::default(),
         };
         let mut launch = EngineArgs::new(config);
         launch.engine = engine;

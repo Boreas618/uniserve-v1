@@ -1240,7 +1240,7 @@ fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
     config.speculative.synthetic_acceptance_length = golden.synthetic_acceptance_length;
     config.speculative.model = None;
     config.speculative.model_dir = golden.drafter.as_ref().map(PathBuf::from);
-    config.package = golden.package.as_deref().cloned();
+    config.package.clone_from(&golden.package);
     config.builtins.clone_from(&golden.builtins);
     launch
 }
