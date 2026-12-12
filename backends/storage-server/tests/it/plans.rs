@@ -102,8 +102,7 @@ fn chunk(object: u64, bytes: u64) -> ReleaseStep {
 #[test]
 fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release() {
     let server = with_stand_in();
-    let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, THIS_BUILD);
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     match next_event(&mut pred_head) {
@@ -113,7 +112,12 @@ fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release
         other => panic!("expected a question for the release plan, got {other:?}"),
     }
     pred_head
-        .release_plan(GPU, vec![object(7, 200, &[]), object(8, 300, &[])], true)
+        .release_plan(
+            GPU,
+            vec![object(7, 200, &[]), object(8, 300, &[])],
+            true,
+            Vec::new(),
+        )
         .unwrap();
     let command = match next_event(&mut pred_head) {
         Event::Release {
@@ -170,8 +174,7 @@ fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it
 #[test]
 fn every_holder_of_the_next_object_is_handed_over_before_it_is_released() {
     let server = with_stand_in();
-    let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, THIS_BUILD);
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     assert!(matches!(
@@ -179,7 +182,7 @@ fn every_holder_of_the_next_object_is_handed_over_before_it_is_released() {
         Event::DescribeRelease { .. }
     ));
     pred_head
-        .release_plan(GPU, vec![object(7, 200, &[41, 42])], true)
+        .release_plan(GPU, vec![object(7, 200, &[41, 42])], true, Vec::new())
         .unwrap();
     for expected in [41, 42] {
         let command = match next_event(&mut pred_head) {
@@ -230,7 +233,7 @@ fn a_demand_a_complete_plan_cannot_serve_is_refused_with_its_exact_shortfall() {
         Event::DescribeRelease { .. }
     ));
     pred_head
-        .release_plan(GPU, vec![object(7, 50, &[])], true)
+        .release_plan(GPU, vec![object(7, 50, &[])], true, Vec::new())
         .unwrap();
     match successor.join().unwrap() {
         Err(Error::Server { kind, message }) => {
@@ -262,6 +265,68 @@ fn a_predecessor_whose_head_speaks_version_59_is_asked_to_reclaim() {
         .unwrap();
     pred_head.reclaimed(GPU, false).unwrap();
     assert_eq!(successor.join().unwrap().unwrap(), 300);
+}
+
+#[test]
+fn each_lend_no_object_names_is_handed_over_through_the_host_before_a_refusal() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, _pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+    let successor = successor_allocates(&server, claim);
+
+    assert!(matches!(
+        next_event(&mut pred_head),
+        Event::DescribeRelease { .. }
+    ));
+    let lent = RequestKey {
+        origin: 1,
+        request: 51,
+    };
+    pred_head
+        .release_plan(GPU, vec![object(7, 50, &[])], true, vec![lent])
+        .unwrap();
+    let command = match next_event(&mut pred_head) {
+        Event::Hand {
+            command,
+            request,
+            host_stage,
+            ..
+        } => {
+            assert_eq!(request, lent);
+            assert!(host_stage, "a lent request is handed over through the host");
+            command
+        }
+        other => panic!("expected the hand over of the lent request, got {other:?}"),
+    };
+    pred_head.command_done(GPU, command).unwrap();
+    match successor.join().unwrap() {
+        Err(Error::Server { kind, message }) => {
+            assert_eq!(kind, ::storage::protocol::ErrorKind::Quota);
+            assert!(
+                message.contains("200 bytes short") && message.contains("retirement"),
+                "once no lend holds the leaving epoch back, the refusal waits for its \
+                 retirement: {message}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_predecessor_leaves_until_it_retires_after_its_successor_is_published() {
+    let server = with_stand_in();
+    let (claim, mut daemon, mut pred_head, _pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+    daemon.publish(vec![2]).unwrap();
+    let successor = successor_allocates(&server, claim);
+
+    // Epoch 1 still leaves once epoch 2 is published: the demand is answered from its plan.
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected a question for the release plan, got {other:?}"),
+    }
+    pred_head
+        .release_plan(GPU, vec![object(7, 50, &[])], true, Vec::new())
+        .unwrap();
+    assert!(successor.join().unwrap().is_err());
 }
 
 /// This build's window, which agrees on the release plans version.

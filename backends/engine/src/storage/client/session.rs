@@ -386,6 +386,7 @@ impl StorageClient {
                 gpu,
                 steps,
                 complete,
+                lends: Vec::new(),
             })
             .context("stating a release plan to the Storage Server")?
             .0
