@@ -124,7 +124,7 @@ impl WeightBinding {
             rejection_sampling: options.rejection_sampling,
             drafter: options.drafter.clone(),
             package: options.package.clone(),
-            builtins: options.builtins.clone(),
+            builtins: Arc::clone(&options.builtins),
             ..self.target()
         }
     }
