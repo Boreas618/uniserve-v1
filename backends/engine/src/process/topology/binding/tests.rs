@@ -429,7 +429,6 @@ fn mesh_agree_on_enforces_cross_host_equality() {
 #[test]
 fn segment_facts_drops_cache_lock_before_room_query_coalesces_devices_and_runs_concurrently() {
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
 
     struct FakeRank {
         device: DeviceId,
@@ -500,19 +499,16 @@ fn segment_facts_drops_cache_lock_before_room_query_coalesces_devices_and_runs_c
                     let mut entered = lock.lock().unwrap();
                     *entered += 1;
                     cvar.notify_all();
+                    // Reaching two entries also shows that neither sweep holds a cache mutex
+                    // across `query_room`: the second sweep must lock `ranks[0]`'s cache in
+                    // `snapshot_table` while the first waits here. The wait ends on that event;
+                    // `LONG` bounds it only when a defect serializes the sweeps.
                     let (guard, timeout) = cvar
-                        .wait_timeout_while(entered, Duration::from_secs(5), |count| *count < 2)
+                        .wait_timeout_while(entered, testkit::LONG, |count| *count < 2)
                         .unwrap();
                     assert!(
                         !timeout.timed_out() && *guard >= 2,
                         "concurrent segment_facts calls serialized behind a per-rank lock"
-                    );
-                    drop(guard);
-                    // Both threads are past `ranks[0]`'s `snapshot_table`; its cache mutex must
-                    // be unlocked while `query_room` runs.
-                    assert!(
-                        rank.cache.try_lock().is_ok(),
-                        "cache mutex remained locked during concurrent blocking room query"
                     );
                 } else if rank.device == DeviceId(1) {
                     device1_queries.fetch_add(1, Ordering::Relaxed);
