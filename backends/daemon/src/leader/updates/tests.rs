@@ -1562,7 +1562,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
 
 /// A replica whose restart fails (`relaunch_lost`, `recover`, or `recover_with`) transitions
 /// through the single unified restart path and closes its hold with the failure reason instead of
-/// stranding waiting requests indefinitely in `HoldTarget::Holding`.
+/// stranding waiting requests indefinitely in `GateTarget::Holding`.
 #[tokio::test]
 async fn a_failed_replica_restart_closes_the_hold_and_wakes_waiters() {
     let leader = crate::test_support::scripted_leader();
@@ -3821,7 +3821,7 @@ async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_tra
 /// 3. daemon `exec` `RequestEvents::checkpoint()` encodes the updated `transfer` flag.
 #[tokio::test(flavor = "multi_thread")]
 async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint() {
-    use crate::engine::hold::HoldTarget;
+    use crate::engine::hold::GateTarget;
 
     // --- Part 1: `2P2D -> Unified` (`keep`) followed by `Drain` submits `transfer == false`. ---
     let policy1 = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::PdSplit {
@@ -3885,7 +3885,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
     leader1.replicas()[0]
         .next_target(0)
         .hold
-        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_keep.client)));
+        .set_target(GateTarget::Engine(Arc::clone(&epoch2_keep.client)));
     replicas1[0]
         .emit
         .send((
@@ -4015,7 +4015,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
     leader2.replicas()[0]
         .next_target(0)
         .hold
-        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_handoff.client)));
+        .set_target(GateTarget::Engine(Arc::clone(&epoch2_handoff.client)));
     replicas2[0]
         .emit
         .send((

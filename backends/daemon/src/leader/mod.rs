@@ -64,7 +64,7 @@ use crate::updates::{Transition, Updater};
 pub(crate) use self::prepare::stats_sink;
 pub use self::replica::AdapterSelection;
 pub(crate) use self::replica::{Adapter, Replica};
-pub(crate) use self::replicas::{Quiescence, StatusChanges};
+pub(crate) use self::replicas::{QuiesceGuard, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
 /// One deployment served over its engine processes.
@@ -129,7 +129,7 @@ impl Leader {
             .replicas()
             .iter()
             .filter_map(|replica| match replica.hold.state() {
-                crate::engine::hold::HoldState::Closed(reason) => {
+                crate::engine::hold::GateState::Closed(reason) => {
                     Some(format!("replica {} is closed: {reason}", replica.ordinal()))
                 }
                 _ => None,
@@ -410,7 +410,7 @@ impl Leader {
     }
 
     /// Quiesces updates and replica recovery for an exec handoff.
-    pub(crate) async fn quiesce(&self) -> Quiescence<'_> {
+    pub(crate) async fn quiesce(&self) -> QuiesceGuard<'_> {
         self.replicas.quiesce().await
     }
 

@@ -1340,7 +1340,7 @@ pub(crate) struct Engines {
     taken: Taken,
     reports: std::sync::mpsc::Sender<(u64, proto::process::Report)>,
     exits: std::sync::mpsc::Sender<crate::supervision::Reaped>,
-    greetings: std::sync::mpsc::Sender<crate::supervision::Greeting>,
+    greetings: std::sync::mpsc::Sender<crate::supervision::EngineHello>,
     controlled: std::sync::mpsc::Sender<crate::supervision::Start>,
     refusals: Arc<std::sync::Mutex<testkit::process::Refusals>>,
     armed: Option<Arm>,
@@ -1445,7 +1445,7 @@ impl Engines {
             epoch,
         });
         let engine = testkit::process::Engine::serving(generation);
-        let _ = self.greetings.send(crate::supervision::Greeting {
+        let _ = self.greetings.send(crate::supervision::EngineHello {
             engine: generation,
             build: build.to_owned(),
             version: proto::ENGINE_INTERFACE.newest(),
@@ -1468,7 +1468,7 @@ impl Engines {
             if let Some(arm) = &self.armed {
                 arm(&mut engine);
             }
-            let _ = self.greetings.send(crate::supervision::Greeting {
+            let _ = self.greetings.send(crate::supervision::EngineHello {
                 engine: spawn.generation,
                 build: build.to_owned(),
                 version: proto::ENGINE_INTERFACE.newest(),
@@ -1548,7 +1548,7 @@ impl Engines {
     }
 
     pub(crate) fn greet(&self, generation: u64, build: &str) {
-        let _ = self.greetings.send(crate::supervision::Greeting {
+        let _ = self.greetings.send(crate::supervision::EngineHello {
             engine: generation,
             build: build.to_owned(),
             version: proto::ENGINE_INTERFACE.newest(),

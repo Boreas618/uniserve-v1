@@ -39,11 +39,11 @@ const BACKLOG: u32 = 1024;
 
 /// The listeners packages hold on this node and the connections each engine took from them.
 pub(crate) struct Inbound {
-    held: Mutex<Held>,
+    held: Mutex<FrozenListeners>,
 }
 
 #[derive(Default)]
-struct Held {
+struct FrozenListeners {
     /// The identity the next listener takes.
     next: u64,
     listeners: BTreeMap<u64, Listening>,
@@ -70,9 +70,9 @@ impl Inbound {
             })
             .max(1);
         Self {
-            held: Mutex::new(Held {
+            held: Mutex::new(FrozenListeners {
                 next,
-                ..Held::default()
+                ..FrozenListeners::default()
             }),
         }
     }

@@ -34,7 +34,7 @@ use super::replay_buffer::{ReplayBuffer, TokenRangeSource, WalRowRef};
 use crate::engine::client::{
     EngineClient, EventStream, Landing, StateSeeds, StreamCancelCause, SubmitError,
 };
-use crate::engine::hold::RequestHold;
+use crate::engine::hold::AdmissionGate;
 use crate::node::choices::ChoiceSnapshot;
 
 #[cfg(test)]
@@ -89,7 +89,7 @@ pub struct RecoveryCursor {
 #[derive(Clone)]
 pub(crate) struct ActivePlacement {
     /// Hold of the replica currently serving the request.
-    pub(crate) hold: Arc<RequestHold>,
+    pub(crate) hold: Arc<AdmissionGate>,
     /// Scheduler ordinal within that replica's engine (`None` only for an exec-adopted stream
     /// before its next migration).
     pub(crate) scheduler: Option<u32>,
@@ -136,7 +136,7 @@ fn arm_streaming_follow(
     wal_id: RequestId,
     record: &Request,
     stream: &EventStream,
-    source_hold: &RequestHold,
+    source_hold: &AdmissionGate,
     decode: &Next,
     entry: &Arc<Mutex<WalEntry>>,
 ) {
@@ -463,7 +463,7 @@ impl Wal {
     pub(crate) fn is_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
     ) -> bool {
         let Some(entry) = ({
@@ -485,7 +485,7 @@ impl Wal {
     pub(crate) fn stage_decode_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         dest: (u32, u32),
     ) -> bool {
@@ -511,7 +511,7 @@ impl Wal {
     pub(crate) fn revert_staged_decode_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         dest: (u32, u32),
     ) {
@@ -536,7 +536,7 @@ impl Wal {
     pub(crate) fn confirm_transfer_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         transfer: bool,
         decode: Option<(u32, u32)>,
@@ -590,7 +590,7 @@ impl Wal {
     pub(crate) fn is_handoff_in_flight(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
     ) -> bool {
         let state = self.lock();
@@ -834,7 +834,7 @@ pub(crate) trait Router: Send + Sync {
 /// scheduler it names, the replica and the scheduler's index in its engine.
 #[derive(Clone)]
 pub struct Next {
-    pub hold: Arc<RequestHold>,
+    pub hold: Arc<AdmissionGate>,
     pub replica: u32,
     pub scheduler: u32,
 }
@@ -851,7 +851,7 @@ pub struct Target {
 /// Submits the leader's requests, registers them in [`Wal`], and moves token/media requests
 /// transparently across engine boundaries.
 pub struct Migrator {
-    hold: Arc<RequestHold>,
+    hold: Arc<AdmissionGate>,
     /// The deployment's replicas, through whose routing every migrated request's continuation
     /// selects its target replica (`Drain`, `Transfer`, `Loss`, and `Handoff`, [`Router::route`]);
     /// a migrator outlives no deployment it serves.
@@ -872,7 +872,7 @@ impl Migrator {
     /// `max_migrations` migrations caused by losses or failed transfers, and that routes every
     /// migration continuation over the deployment's replicas `routes`.
     pub(crate) fn new(
-        hold: Arc<RequestHold>,
+        hold: Arc<AdmissionGate>,
         max_migrations: u32,
         routes: Option<Weak<dyn Router>>,
     ) -> Self {
@@ -910,7 +910,7 @@ impl Migrator {
     ///
     /// # Errors
     ///
-    /// Fails as `RequestHold::submit` fails.
+    /// Fails as `AdmissionGate::submit` fails.
     pub async fn submit(
         &self,
         mut request: Request,
@@ -1440,7 +1440,7 @@ pub struct RequestEvents {
     /// The hold of the replica that serves the request now, through which a drain or a failed
     /// transfer continues it; `None` for a request this process took over without its record,
     /// which the engine that serves it admitted.
-    hold: Option<Arc<RequestHold>>,
+    hold: Option<Arc<AdmissionGate>>,
     /// The deployment's replicas, whose routing places a continuation a loss or a handoff moves.
     routes: Option<Weak<dyn Router>>,
     max_migrations: u32,

@@ -29,8 +29,8 @@ pub use supervisor::{ExitKind, Reaped};
 pub(crate) use supervisor::{PreviousImage, STOP_BOUND};
 
 pub(crate) use service::{
-    IncomingSwitchover, LeaseRenewer, Local, MemberExecReport, MemberState, ServiceSnapshot,
-    Spoken, SwitchoverOutcome, SwitchoverTarget,
+    IncomingSwitchover, LeaseRenewer, Local, MemberExecReport, MemberState, Negotiated,
+    ServiceSnapshot, SwitchoverOutcome, SwitchoverTarget,
 };
 
 /// How a member daemon's service ended: stopped cleanly, received a planned leader switchover,
@@ -52,7 +52,7 @@ pub(crate) enum MemberEnded {
 /// The process link of an engine that greeted the leader: its engine number, the build its hello
 /// states and the version of the engine interface it agreed on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Greeting {
+pub(crate) struct EngineHello {
     pub(crate) engine: u64,
     pub(crate) build: String,
     pub(crate) version: u32,
@@ -159,7 +159,7 @@ use ::service::{Connection, Listener, Wake, Waker};
 use anyhow::Context as _;
 use proto::process::{Hello, Join, Welcome, hello};
 
-use claims::ClaimHolder;
+use claims::StorageNode;
 use service::Stop;
 use supervisor::Supervisor;
 
@@ -337,7 +337,7 @@ pub struct Daemon {
     table: Option<service::ProcessTable>,
     /// The versions the leader's connections agreed on, which the service keeps current; `None`
     /// on a member.
-    spoken: Option<service::SpokenTable>,
+    spoken: Option<service::NegotiatedVersions>,
     /// One token per thing the updater has to read, so the thread that
     /// advances the update waits instead of polling.
     awake: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -369,7 +369,7 @@ struct RunningEnds {
     egress: EgressLink,
     awake: std::sync::mpsc::Receiver<()>,
     table: service::ProcessTable,
-    spoken: service::SpokenTable,
+    spoken: service::NegotiatedVersions,
     switchover: ToService<service::SwitchoverOp>,
 }
 
@@ -389,7 +389,7 @@ impl LeaderEnds {
         let (asks, asks_rx) = std::sync::mpsc::channel();
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (greetings, greetings_rx) = std::sync::mpsc::channel();
-        let spoken: service::SpokenTable = Default::default();
+        let spoken: service::NegotiatedVersions = Default::default();
         let (exits, exits_rx) = std::sync::mpsc::channel();
         let (started, started_rx) = std::sync::mpsc::channel();
         let (activity, awake) = std::sync::mpsc::channel();
@@ -837,7 +837,7 @@ impl Daemon {
     /// The versions the connections of the leader's service agreed on, as the service last
     /// published them (every round): the engine interface's on its engines' links, its members'
     /// and its clients', and the Storage Server protocol's on its claim. None on a member.
-    pub(crate) fn spoken(&self) -> Spoken {
+    pub(crate) fn spoken(&self) -> Negotiated {
         self.spoken
             .as_ref()
             .map(|spoken| ::service::lock(spoken).clone())
@@ -1020,7 +1020,7 @@ impl Daemon {
     }
 
     /// Has the node's storage server switch over to the daemon's successor process at the
-    /// other end of `channel` while the service serves on (`ClaimHolder::switch_storage`): the
+    /// other end of `channel` while the service serves on (`StorageNode::switch_storage`): the
     /// receiver is told `Ok` once the successor serves the node's storage, and why otherwise.
     /// `None` when no storage server serves the node.
     ///
@@ -1293,7 +1293,7 @@ fn local(
                 })?,
             options.image.clone(),
         ),
-        ClaimHolder::new(
+        StorageNode::new(
             options.runtime.clone(),
             options.deployment.clone(),
             options.host.clone(),

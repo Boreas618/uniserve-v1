@@ -62,7 +62,7 @@ pub enum Missing {
     #[error(
         "`{name}` is not installed: {variable} is unset and it is neither beside this \
          executable{beside} nor on PATH; {provision}",
-        beside = Beside(beside.as_deref())
+        beside = ExecutableDir(beside.as_deref())
     )]
     Absent {
         /// The program's file name.
@@ -78,9 +78,9 @@ pub enum Missing {
 
 /// The running executable's directory as [`Missing::Absent`] states it: ` (DIRECTORY)`, or
 /// nothing when it is unknown.
-struct Beside<'a>(Option<&'a Path>);
+struct ExecutableDir<'a>(Option<&'a Path>);
 
-impl fmt::Display for Beside<'_> {
+impl fmt::Display for ExecutableDir<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Some(directory) => write!(formatter, " ({})", directory.display()),

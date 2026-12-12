@@ -85,7 +85,7 @@ pub(crate) struct Gpus {
 /// A GPU another deployment holds.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("GPU {gpu} belongs to another deployment ({holder}): a GPU serves one deployment")]
-pub(crate) struct Held {
+pub(crate) struct ForeignGpu {
     /// The GPU, by node ordinal.
     pub(crate) gpu: u32,
     /// The holder as its slot names it.
@@ -314,7 +314,7 @@ impl Gpus {
                 continue;
             }
             if !lock(&self.file, gpu)? {
-                return Err(Refusal::Held(Held {
+                return Err(Refusal::Held(ForeignGpu {
                     gpu,
                     holder: self.named(gpu)?,
                 }));
@@ -504,7 +504,7 @@ impl Drop for Gpus {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
     #[error(transparent)]
-    Held(#[from] Held),
+    Held(#[from] ForeignGpu),
     #[error(transparent)]
     NeedsRecovery(#[from] NeedsRecovery),
     #[error("live NVML health check failed for GPU {gpu}: {reason}")]

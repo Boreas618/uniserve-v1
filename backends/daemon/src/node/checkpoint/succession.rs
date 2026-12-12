@@ -164,7 +164,7 @@ impl Successor {
     }
 
     /// Begins the storage server's switchover to the successor: `switch` asks the server to pass
-    /// itself on at the end of a socket pair it is given (`ClaimHolder::switch_storage`),
+    /// itself on at the end of a socket pair it is given (`StorageNode::switch_storage`),
     /// returning where its outcome is told, or `None` when no server serves, and the successor is
     /// sent the other end. The caller waits for the outcome, as its thread can wait, and states it
     /// ([`Self::storage_switched`]).
