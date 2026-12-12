@@ -1568,7 +1568,7 @@ pub(crate) mod wiring {
             .iter()
             .flat_map(|(values, _)| values.iter().copied())
             .collect();
-        let storage = Storage::linear(stream.device(), (all.len() * 8).max(8))?;
+        let storage = Storage::linear(background, stream.device(), (all.len() * 8).max(8))?;
         let bytes: &[u8] = bytemuck::cast_slice(&all);
         let to = storage.lease().slice(0, bytes.len() as u64)?;
         platform::copy_from_host(background, &to, bytes, stream)?.wait()?;
@@ -1627,6 +1627,7 @@ pub(crate) mod wiring {
             )?;
 
             let runner = Self::new(
+                background,
                 model,
                 config,
                 graphs,
@@ -1658,9 +1659,9 @@ pub(crate) mod wiring {
         /// What a shape of the runner under `config` addresses a recurrent state through: the
         /// arena's step pages when they hold what its steps step through (`ModelRunner::step_counts`),
         /// or step pages of its own past them (`KvStorage::shape_pages`), mapped on the device
-        /// when `device` holds the capability of the background work that prepares the shape, and
-        /// laid out alone for a shape measured over meta tensors (`device` is `None`). `None` for a
-        /// model that keeps no recurrent state.
+        /// when `device`, and laid out alone for a shape measured over meta tensors; background
+        /// work (`background`), which takes the pages from the arena. `None` for a model that keeps
+        /// no recurrent state.
         ///
         /// A runner built over an arena it does not share ([`ModelRunner::over`]) has no arena to take
         /// pages from: its shapes step through what it was lent.
@@ -1672,10 +1673,14 @@ pub(crate) mod wiring {
         /// does not share, a shape that steps through more than it was lent.
         pub(in crate::runner::step) fn shape_state(
             &self,
+            background: &platform::Background,
             config: &StepConfig,
-            device: Option<&platform::Background>,
+            device: bool,
         ) -> Result<Option<State>> {
-            let on_device = device.zip(self.stream.as_ref());
+            let on_device = match device {
+                true => self.stream.as_ref().map(|stream| (background, stream)),
+                false => None,
+            };
             let Some(arena) = &self.arena else {
                 let needed = Self::step_counts(config, true);
                 return match &self.active.state {
@@ -1692,7 +1697,7 @@ pub(crate) mod wiring {
             let needed = Self::step_counts(config, true);
             let laid = cache.step_counts();
             let pages = match cache.state_table()?.is_some() && needed.pages > laid.pages {
-                true => Some(cache.shape_pages(needed, device.is_some())?),
+                true => Some(cache.shape_pages(background, needed, device)?),
                 false => None,
             };
             state(&cache, config, on_device, pages)

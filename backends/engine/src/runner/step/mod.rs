@@ -790,6 +790,7 @@ impl ModelRunner {
     /// layers over `config`'s page size and slots, or a state lent exactly when the model keeps
     /// none; the refusals of the slot state's allocation and of the sampler.
     pub(crate) fn new(
+        background: &platform::Background,
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
         graphs: Graphs,
@@ -824,7 +825,7 @@ impl ModelRunner {
 
         let vocabulary = model.vocabulary();
         let slots = Slots::new(
-            stream.clone(),
+            stream.clone().map(|stream| (background, stream)),
             config.slots,
             vocabulary,
             layout.logits() as u32,
@@ -922,11 +923,11 @@ impl ModelRunner {
     ///
     /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
-    pub(crate) fn set_content(&mut self) -> Result<()> {
+    pub(crate) fn set_content(&mut self, background: &platform::Background) -> Result<()> {
         let content = ContentState::new(
             &self.active.model,
             self.active.layout.tokens(),
-            self.stream.as_ref(),
+            self.stream.as_ref().map(|stream| (background, stream)),
         )?;
 
         let function = content.function().to_owned();
@@ -1037,9 +1038,9 @@ impl ModelRunner {
     /// graphs `graphs` makes for the bytes of its input tensors: its config with the phases its
     /// buckets serve, its buckets (their capacity classes for a member of an expert union), its
     /// input layout, its ban masks, its samplers and the content staging, each of the serving
-    /// shape's that the options leave as they are shared. On the device, which `device` holds the
-    /// capability of the background work preparing the shape for, what differs is allocated on the
-    /// runner's stream; for `None` it is made of meta tensors, for a measurement.
+    /// shape's that the options leave as they are shared. Background work (`background`): on the
+    /// `device`, what differs is allocated on the runner's stream; otherwise it is made of meta
+    /// tensors, for a measurement, and step pages of its own are laid out, not mapped.
     ///
     /// `model` is the serving model, or the model a generation of other options loads. Every
     /// shape computes over the runner's views of the recurrent state and its slots' progress.
@@ -1052,7 +1053,7 @@ impl ModelRunner {
         &self,
         options: &GraphOptions,
         model: &Arc<crate::package::PackageModel>,
-        device: Option<&platform::Background>,
+        (background, device): (&platform::Background, bool),
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
         let mut config = StepConfig {
@@ -1086,18 +1087,17 @@ impl ModelRunner {
             buckets = Self::resolve_union_buckets(model, &config.buckets, member, &self.store)?;
         }
 
-        let stream = if device.is_some() {
-            self.stream.as_ref()
-        } else {
-            None
-        };
-        let serving = match device.is_some() {
-            true => self.active.slots.with_rows(layout.logits() as u32)?,
+        let stream = if device { self.stream.as_ref() } else { None };
+        let serving = match device {
+            true => self
+                .active
+                .slots
+                .with_rows(background, layout.logits() as u32)?,
             false => self
                 .active
                 .slots
                 .shared()
-                .with_rows(layout.logits() as u32)?,
+                .with_rows(background, layout.logits() as u32)?,
         };
         // A shape whose rows continue from more next input tokens than the slots' future holds
         // (a generation that starts speculating, or speculates over more drafts), or whose
@@ -1107,7 +1107,7 @@ impl ModelRunner {
         let width = layout.width() as u32;
         let distributed = model.keeps_distributions();
         let slots = match serving.holds_less(width, distributed) {
-            true => serving.with_future(width, distributed)?,
+            true => serving.with_future(background, width, distributed)?,
             false => serving.keeping(distributed),
         };
         if config.candidates > model.vocabulary() {
@@ -1121,7 +1121,13 @@ impl ModelRunner {
             .active
             .content
             .as_ref()
-            .map(|content| content.with_tokens(model, layout.tokens(), stream))
+            .map(|content| {
+                content.with_tokens(
+                    model,
+                    layout.tokens(),
+                    stream.map(|stream| (background, stream)),
+                )
+            })
             .transpose()?;
 
         let graphs = graphs(layout.bytes())?;
@@ -1136,7 +1142,7 @@ impl ModelRunner {
         // The recurrent state the shape steps through, its own step pages mapped on the device
         // when it needs more than the arena laid out; last, so nothing after it can refuse the
         // shape while it holds them.
-        let state = self.shape_state(&config, device)?;
+        let state = self.shape_state(background, &config, device)?;
 
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),
