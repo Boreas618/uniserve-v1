@@ -79,6 +79,10 @@ use platform::Background;
 /// ([`Worker::measure`]); empty for a generation of the serving options.
 pub(crate) type Shapes = Vec<Vec<Option<Measured>>>;
 
+/// Work a generation's preparation hands to the batch boundary of every scheduler (module loads
+/// and peer preparation), run there on a thread that holds the background capability.
+pub(crate) type BoundaryJob = Box<dyn FnOnce(&Background) -> Result<()> + Send>;
+
 /// A generation's graph options where they differ from the serving ones: as the daemon states
 /// them, which every peer's process is told with what it measures, and as this process's runners
 /// take them, of the deployment's buckets bounds (`crate::process::topology::shapes::runner_options`).
@@ -297,7 +301,7 @@ pub(crate) fn kernels(
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
     markers: Option<&crate::profiling::markers::Markers>,
-    boundary: &dyn Fn(Box<dyn FnOnce(&Background) -> Result<()> + Send>) -> Result<()>,
+    boundary: &dyn Fn(BoundaryJob) -> Result<()>,
 ) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
     let staged = stage_kernels(background, workers, (generation, options), binding, markers);
@@ -577,7 +581,7 @@ pub(crate) fn kernels(
     let local_workers = workers.to_vec();
     let local_loaded = Arc::clone(&loaded_at_slot);
     let local_ctx = slot_ctx.clone();
-    let run_prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send> =
+    let run_prepare: BoundaryJob =
         Box::new(move |background| {
             let _slot_guard = local_ctx.enter();
             run_local_prepare(
@@ -1630,7 +1634,7 @@ enum StagedPeer {
     /// Host staging succeeded; `load` is `Some` when work must run inside the scheduler node's
     /// quiescent batch boundary.
     Ready {
-        load: Option<Box<dyn FnOnce(&Background) -> Result<()> + Send>>,
+        load: Option<BoundaryJob>,
         done: Option<Sender<Result<()>>>,
     },
     /// Host staging failed before reaching the boundary.
@@ -1664,7 +1668,7 @@ impl StageTable {
     fn stage(
         &self,
         generation: u64,
-        work: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        work: BoundaryJob,
         phase: &str,
     ) -> Result<crossbeam_channel::Receiver<Result<()>>> {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -1690,7 +1694,7 @@ impl StageTable {
     fn stage_and_wait(
         &self,
         generation: u64,
-        work: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        work: BoundaryJob,
         phase: &str,
     ) -> Result<()> {
         let done_rx = self.stage(generation, work, phase)?;
@@ -1877,7 +1881,7 @@ impl PeerModules {
     pub(crate) fn stage_and_wait(
         &self,
         generation: u64,
-        load: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        load: BoundaryJob,
     ) -> Result<()> {
         self.load
             .stage_and_wait(generation, load, "loading modules")
@@ -1889,7 +1893,7 @@ impl PeerModules {
     pub(crate) fn stage_prepare_and_wait(
         &self,
         generation: u64,
-        prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        prepare: BoundaryJob,
     ) -> Result<()> {
         self.prepare
             .stage_and_wait(generation, prepare, "preparing workers")
@@ -1901,7 +1905,7 @@ impl PeerModules {
     pub(crate) fn stage_combined_and_wait(
         &self,
         generation: u64,
-        prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
+        prepare: BoundaryJob,
     ) -> Result<()> {
         // Stage Phase 2 before waking Phase 1 so the scheduler node's immediate `AwaitPrepare`
         // finds the Phase 2 entry ready without extra waiting.
