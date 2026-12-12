@@ -1394,6 +1394,7 @@ pub(crate) open spec fn target_names_owner(to: Target, owner: OwnerId) -> bool {
         Target::Owner { owner: o, .. } => o == owner,
         Target::Slot { owner: o } => o == owner,
         Target::Import { owner: o, .. } => o == owner,
+        Target::Swap { owner: o, .. } => o == owner,
         _ => false,
     }
 }

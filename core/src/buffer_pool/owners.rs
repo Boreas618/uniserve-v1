@@ -1234,6 +1234,7 @@ impl BufferPool {
                         Target::Owner { owner: o, .. } => o.0 == owner.0,
                         Target::Slot { owner: o } => o.0 == owner.0,
                         Target::Import { owner: o, .. } => o.0 == owner.0,
+                        Target::Swap { owner: o, .. } => o.0 == owner.0,
                         _ => false,
                     };
                     if named {
@@ -2036,10 +2037,14 @@ impl BufferPool {
                         0 <= cj <= list@.len(),
                     decreases list@.len() - cj,
                 {
+                    // A copy that writes for the owner holds its write as the owner's until it
+                    // lands; with the owner gone it no longer does, and the write goes with the
+                    // copy: a swap's host block too, whose lend ended before its copies landed.
                     let named = match list[cj].to {
                         Target::Owner { owner: target, .. }
                         | Target::Slot { owner: target }
-                        | Target::Import { owner: target, .. } => target.0 == owner.0,
+                        | Target::Import { owner: target, .. }
+                        | Target::Swap { owner: target, .. } => target.0 == owner.0,
                         _ => false,
                     };
                     if named && self.live(client, &list[cj]) {

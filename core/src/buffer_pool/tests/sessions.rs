@@ -2236,21 +2236,17 @@ fn an_older_image_format_waits_for_reservations_to_end() {
         "the newest format states the reservation"
     );
     assert!(newest.express(crate::buffer_pool::FORMATS.newest()).is_ok());
+    // The format before the one that states reservations.
+    let before = crate::buffer_pool::image::HOST_RESERVATIONS - 1;
     let mut older = fixture.pool.snapshot().unwrap();
     assert!(
-        older
-            .express(crate::buffer_pool::FORMATS.newest() - 1)
-            .is_err(),
+        older.express(before).is_err(),
         "an older format cannot state a held reservation"
     );
 
     assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(1));
     let mut older = fixture.pool.snapshot().unwrap();
-    assert!(
-        older
-            .express(crate::buffer_pool::FORMATS.newest() - 1)
-            .is_ok()
-    );
+    assert!(older.express(before).is_ok());
     assert_eq!(older.issued, 0, "the count of reservations is left out");
     fixture.checked();
 }
@@ -6606,8 +6602,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 23),
-        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v23 (host region reservations)"
+        crate::storage::Versions::new(21, 24),
+        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v24 (swap copies)"
     );
 
     let mut layout = paged_layout(vec![stated(
