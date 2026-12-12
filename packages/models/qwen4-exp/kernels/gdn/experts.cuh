@@ -517,7 +517,9 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
       for (int j = pa; j <= pb; j++) {
         const int n1 = x_n1(j), kg = x_kg(j);
         const uint32_t vb = PB(j) - 512, rg = j < NFULL ? 16 : 8;
-        const uint32_t d1 = tm + ((j & 1) * 2 + me) * 16;
+        // Decode splits a part's K steps over both issuers into two partial accumulators. Prefill keeps one
+        // accumulator per part, summed in K order, and gives whole parts to the issuers in turn instead.
+        const uint32_t d1 = tm + ((j & 1) * 2 + (Prefill ? 0 : me)) * 16;
         // part 2 (there is one when NPART is 3) reuses part 0's accumulators: epilogue 1 has read them
         if (j == 2 && pa == 0) { mbar_wait(&sm.b2bar[0], pc_mask & 1u); fence_after(); }
 #pragma unroll 1
@@ -526,9 +528,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           mbar_wait(&sm.full[rslot], (G / X_NS) & 1);
           const uint32_t st = smem_u32(ring + rslot * X_SLOT);
           const int first = ms * kg, nk = min(kg, 40 - first);
-          // Prefill accumulates in K order. The second issuer must still release its ring slots.
+          // Prefill accumulates each part in K order on the issuer of the part's parity, so the two issuers
+          // run the products of adjacent parts at once. The other issuer still releases the ring slot.
           if constexpr (Prefill) {
-            if (me != 0) {
+            if ((j & 1) != me) {
               mma_commit(&sm.empty[rslot]);
               continue;
             }
@@ -546,8 +549,8 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
             slo += stride * (512 >> 4);
             blo += stride * 32;
             tlo += stride * 16;
-            // Prefill issues every K step on one thread. Reuse its scale columns in
-            // issue order, even while the other issuer is working on another product.
+            // Prefill issues every K step of a part on one thread. Reuse its scale columns in
+            // issue order, even while the other issuer is working on another part.
             sf += X_SF_STEP;
             if constexpr (Prefill) {
               if (sf == sfa + X_SF_COLS) sf = sfa;
