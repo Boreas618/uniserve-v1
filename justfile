@@ -175,6 +175,16 @@ verify-enumeration:
     CONVERGENCE_TRANSITIONS="{{ justfile_directory() }}/artifacts/verification/convergence/enumeration" \
         python3 tools/verification/scripts/runner.py suite convergence trace
 
+# The engine's worker group replayed against recorded completions, batches and stamped requests in
+# every interleaving the recordings allow (`backends/engine/tests/it/obligations.rs`), each step
+# checked against the control-plane obligations A1 to A4: the `obligations` part of the scheduler
+# model's suite. The suite builds the cases with optimization and the engine's `verification`
+# feature, which alone compiles them; a build without optimization takes tens of minutes over
+# them, so `just test-rust` runs none.
+[doc("Replay the engine workers through every interleaving of their recordings (optimized) against obligations A1-A4")]
+verify-obligations:
+    python3 tools/verification/scripts/runner.py suite scheduler obligations
+
 [doc("Render or check formal verification summaries from real Verus/SANY/TLAPS/TLC logs")]
 verification-report *args:
     python3 tools/verification/scripts/report.py "$@"
