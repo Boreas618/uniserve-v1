@@ -72,7 +72,8 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Detached("reclaim"),
             move |background| {
-                let result = operations::reclaim::reclaim_queued_gpu(background, 
+                let result = operations::reclaim::reclaim_queued_gpu(
+                    background,
                     &schedulers,
                     &head,
                     &binding,
@@ -307,9 +308,9 @@ impl EpochLoop {
             match operations::reclaim::ReclaimWatch::start(peer_hosts, move |background, signal| {
                 let peer_signal = match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
-                        let freed = peer_binding
-                            .upgrade()
-                            .map_or(0, |binding| binding.release_free_slabs_for_gpu(background, gpu, bytes));
+                        let freed = peer_binding.upgrade().map_or(0, |binding| {
+                            binding.release_free_slabs_for_gpu(background, gpu, bytes)
+                        });
                         if bytes > 0 && freed >= bytes {
                             if let Err(error) = peer_head.reclaimed(gpu, false) {
                                 tracing::warn!(
@@ -415,7 +416,7 @@ impl EpochLoop {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |_| sanitizer.succeed(predecessor).map(Some),
-                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(background, sanitized),
+                |sanitized, proc: &mut EpochLoop, background| proc.sanitized(background, sanitized),
             ));
         }
         if let Some(predecessor) = predecessor
@@ -600,7 +601,9 @@ impl EpochLoop {
             let epoch = self.launch.epoch;
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |background| epoch::ready_promotion(background, &schedulers, &head, &binding, epoch),
+                move |background| {
+                    epoch::ready_promotion(background, &schedulers, &head, &binding, epoch)
+                },
                 |readied, proc: &mut EpochLoop, _| proc.readied(readied),
             ));
         }
@@ -691,7 +694,8 @@ impl EpochLoop {
             move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
-                let opened = epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
+                let opened =
+                    epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
                     tracing::info!(
                         queued_ms,
@@ -706,11 +710,18 @@ impl EpochLoop {
                 }
                 opened
             },
-            move |opened, proc: &mut EpochLoop, background| proc.opened(background, promote_gen, opened),
+            move |opened, proc: &mut EpochLoop, background| {
+                proc.opened(background, promote_gen, opened)
+            },
         ));
     }
 
-    pub(super) fn opened(&mut self, background: &Background, promote_gen: u64, opened: Result<epoch::Opening>) {
+    pub(super) fn opened(
+        &mut self,
+        background: &Background,
+        promote_gen: u64,
+        opened: Result<epoch::Opening>,
+    ) {
         if self.storage.promote_gen != promote_gen {
             return;
         }
@@ -781,7 +792,9 @@ impl EpochLoop {
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |background| settle_retired_predecessor(background, &schedulers, &binding, predecessor),
+                move |background| {
+                    settle_retired_predecessor(background, &schedulers, &binding, predecessor)
+                },
                 move |retired, proc, _| {
                     if retired && proc.storage.relist_predecessor == Some(predecessor) {
                         proc.storage.relist_predecessor = None;
@@ -1083,7 +1096,8 @@ impl EpochLoop {
     /// The drain's end releases whatever a failed first release left, before `Drained`. An engine
     /// without schedulers (a peer) releases nothing here.
     pub(super) fn draining(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         epoch: u64,
         drain_gen: u64,
         replies: Result<Vec<Receiver<()>>>,
@@ -1115,7 +1129,8 @@ impl EpochLoop {
     }
 
     fn await_drain(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         epoch: u64,
         drain_gen: u64,
         point: DrainPoint,
@@ -1396,7 +1411,8 @@ impl EpochLoop {
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transition.transfers));
-        dispatch_grow_round(self,
+        dispatch_grow_round(
+            self,
             GrowState {
                 schedulers,
                 head,

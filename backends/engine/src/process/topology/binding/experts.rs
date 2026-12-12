@@ -202,22 +202,24 @@ impl WeightBinding {
                 .map(|share| share.pairs.clone())
                 .unwrap_or_default();
 
-            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                // The worker runs this between two jobs; the observation states that the device
-                // ran every use the rank gave it, which the region permission map asks of each
-                // weight mapping it replaces.
-                let quiet = platform::quiesce(background, weights.device())?;
-                let moved = weights.rebind(&pairs, &quiet)?;
-                // The graphs read the weights at the addresses that were mapped again.
-                crate::profiling::storage_remapped();
+            Box::new(
+                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                    // The worker runs this between two jobs; the observation states that the device
+                    // ran every use the rank gave it, which the region permission map asks of each
+                    // weight mapping it replaces.
+                    let quiet = platform::quiesce(background, weights.device())?;
+                    let moved = weights.rebind(&pairs, &quiet)?;
+                    // The graphs read the weights at the addresses that were mapped again.
+                    crate::profiling::storage_remapped();
 
-                if !suspended {
-                    for runner in runners.iter_mut() {
-                        runner.weights_changed()?;
+                    if !suspended {
+                        for runner in runners.iter_mut() {
+                            runner.weights_changed()?;
+                        }
                     }
-                }
-                Ok(moved)
-            })
+                    Ok(moved)
+                },
+            )
         });
         let moved = match moved {
             Ok(moved) => moved,

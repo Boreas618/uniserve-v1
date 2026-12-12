@@ -402,7 +402,12 @@ impl EpochLoop {
 
     /// A batch computed non-finite logits for `requests`: each is reported, and a generation on
     /// trial rolls back by itself; outside a trial the daemon decides.
-    pub(in crate::process) fn numerical_fault(&mut self, background: &Background, batch: BatchId, requests: Vec<RequestId>) {
+    pub(in crate::process) fn numerical_fault(
+        &mut self,
+        background: &Background,
+        batch: BatchId,
+        requests: Vec<RequestId>,
+    ) {
         tracing::warn!(
             batch = batch.0,
             ?requests,
@@ -428,7 +433,12 @@ impl EpochLoop {
 
     /// The schedule of scheduler `scheduler` faulted and the previous one serves again; a
     /// generation on trial rolls back by itself.
-    pub(in crate::process) fn schedule_rolled_back(&mut self, background: &Background, scheduler: usize, reason: String) {
+    pub(in crate::process) fn schedule_rolled_back(
+        &mut self,
+        background: &Background,
+        scheduler: usize,
+        reason: String,
+    ) {
         let report = lifecycle::report(report::Kind::ScheduleRolledBack(
             proto::process::ScheduleRolledBack {
                 scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),

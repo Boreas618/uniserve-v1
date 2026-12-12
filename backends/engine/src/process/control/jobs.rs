@@ -374,11 +374,11 @@ impl JobQueue {
             },
         )
         .map_err(|error| {
-                (
-                    proto::process::FaultKind::Work,
-                    format!("a job beside the batches could not start: {error}"),
-                )
-            })
+            (
+                proto::process::FaultKind::Work,
+                format!("a job beside the batches could not start: {error}"),
+            )
+        })
     }
 }
 
@@ -434,7 +434,9 @@ pub(crate) struct OperatedJob<F> {
 
 impl<F> OperatedJob<F>
 where
-    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>> + Send + 'static,
+    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>>
+        + Send
+        + 'static,
 {
     pub(crate) fn new(lane: Lane, front: usize, id: u64, work: F) -> Self {
         Self {
@@ -448,7 +450,9 @@ where
 
 impl<F> Job for OperatedJob<F>
 where
-    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>> + Send + 'static,
+    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>>
+        + Send
+        + 'static,
 {
     type Output = (
         usize,

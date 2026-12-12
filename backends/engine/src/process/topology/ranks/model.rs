@@ -502,7 +502,8 @@ impl ModelRunner {
     /// Sources that hold no range markers, a compile job's failure, or a module the device does
     /// not load.
     pub(crate) fn compile_range_markers(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         compiler: &crate::modules::kernels::Compiler,
         sources: &ops::compute::Sources,
     ) -> Result<Option<Vec<(DeviceId, crate::profiling::markers::Kernels)>>> {
