@@ -890,6 +890,7 @@ impl Replicas {
         request: &Request,
         mut prefill_slot: Option<(u32, u32)>,
         mut decode_slot: Option<(u32, u32)>,
+        lender: Option<&proto::request::Lend>,
     ) -> Result<(Arc<Replica>, Target), SubmitError> {
         // While an epoch update's targets take a part of the new requests, this request goes to
         // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
@@ -930,7 +931,21 @@ impl Replicas {
 
             let waiter =
                 *waiter.get_or_insert_with(|| self.waiters.fetch_add(1, Ordering::Relaxed));
-            (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter).await?;
+            // A held slot indexes the current candidate list. Recompute the index
+            // if the schedule waits and the set of serving replicas changes.
+            let held = lender.and_then(|source| {
+                candidates
+                    .iter()
+                    .position(|candidate| {
+                        let ordinal = candidate.slot.replica + candidate.slot.scheduler;
+                        candidate
+                            .replica
+                            .client()
+                            .is_some_and(|client| client.holds_precopy(source, ordinal))
+                    })
+                    .and_then(|index| u32::try_from(index).ok())
+            });
+            (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter, held).await?;
             if prefill_slot.is_none() {
                 // Wait event-driven for any scheduler stats report (free KV positions), request
                 // completion, replica/engine status change, or the configured `starvation_timeout`
@@ -1383,6 +1398,7 @@ impl Replicas {
         request: &Request,
         candidates: &[Candidate],
         waiter: u64,
+        held: Option<u32>,
     ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
         let slots = wire_slots_of(candidates);
         let client = self.wait_client().await?;
@@ -1390,7 +1406,7 @@ impl Replicas {
             request: request.encode_wire(),
             slots,
             waiter,
-            held: None,
+            held,
         };
         let (prefill, decode) = match client.operate(operation).await {
             Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
@@ -1544,9 +1560,10 @@ impl Router for Replicas {
         &'a self,
         request: &'a Request,
         named: Option<(u32, u32)>,
+        lender: Option<&'a proto::request::Lend>,
     ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>> {
         Box::pin(async move {
-            let (_replica, target) = self.route(request, named, None).await?;
+            let (_replica, target) = self.route(request, named, None, lender).await?;
             Ok(target)
         })
     }

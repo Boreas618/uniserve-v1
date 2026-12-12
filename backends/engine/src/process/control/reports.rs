@@ -112,6 +112,7 @@ impl EpochLoop {
             self.launch.engine_config.package.as_ref(),
         );
         Some(wire::EngineInfo {
+            precopy: self.storage.precopy.clone(),
             limits: Some((&engine.schedulers.bounds.limits).into()),
             schedulers: u32::try_from(engine.schedulers.threads.len()).unwrap_or(u32::MAX),
             capacity: Some(wire::BatchCapacity {

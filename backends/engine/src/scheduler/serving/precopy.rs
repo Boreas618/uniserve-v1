@@ -23,6 +23,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use proto::request::wire::PrecopySource;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId, TransportCode};
 
@@ -34,7 +35,7 @@ pub(in crate::scheduler) const DEFAULT_FOLLOWER_TTL: Duration = Duration::from_s
 
 enum PrecopyReply {
     /// Complete pre-copy once every listed owner's initial committed blocks have landed.
-    Run(Sender<()>),
+    Run(Sender<Vec<PrecopySource>>),
     /// Demand-only probe returning exact raw unseeded `(region_number, needed_bytes)` across all
     /// listed predecessor owners (after deducting blocks already seeded in the target prefix cache).
     Demand(Sender<Vec<(u8, u64)>>),
@@ -390,17 +391,15 @@ impl Scheduler {
         });
     }
 
-    /// Queries `Completion::Owners` without submitting imports and replies with exact per-region
-    /// raw unseeded KV byte demand (`(region_number, needed_bytes)`) after deducting blocks already
-    /// seeded into this target's prefix cache so `precopy_beside` can partition demand across
-    /// sibling target schedulers and grow unshared target arenas before pre-copy begins.
+    /// Reports the unseeded demand of the sources assigned to this scheduler. Growth
+    /// and the subsequent streaming subscription use the same assignment.
     pub(in crate::scheduler) fn start_precopy_demand(&mut self, reply: Sender<Vec<(u8, u64)>>) {
         self.begin_precopy(PrecopyReply::Demand(reply));
     }
 
     /// Starts streaming pre-copy of the predecessor's running requests into holder owners of this
     /// scheduler, replying on `reply` once the initially-listed committed blocks land.
-    pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<()>) {
+    pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<Vec<PrecopySource>>) {
         self.begin_precopy(PrecopyReply::Run(reply));
     }
 
@@ -426,7 +425,7 @@ impl Scheduler {
             self.release_waiting_precopy_holders();
             match precopy.reply {
                 PrecopyReply::Run(tx) => {
-                    let _ = tx.send(());
+                    let _ = tx.send(self.precopied());
                 }
                 PrecopyReply::Demand(tx) => {
                     let _ = tx.send(Vec::new());
@@ -535,12 +534,7 @@ impl Scheduler {
             return;
         }
         let mut reserved: HashMap<u32, u64> = HashMap::new();
-        let mut ordered: Vec<MissingOwner> = missing.into_iter().collect();
-        if ordered.len() > 1 {
-            let offset = rotation_offset(self.policy.index as usize, ordered.len());
-            ordered.rotate_left(offset);
-        }
-        for ((session, lent), runs) in ordered {
+        for ((session, lent), runs) in missing {
             let existing = self.handoff.holder_owner_for(session, lent);
             // If a holder already has an open `Request::Import { follow: true }` in flight (for
             // example on a second `Message::Precopy` call), do not queue `Pin` or `pending_follow`
@@ -701,6 +695,20 @@ impl Scheduler {
         }
     }
 
+    /// A source is a routing hint only after its holder actually owns blocks.
+    fn precopied(&self) -> Vec<PrecopySource> {
+        self.handoff
+            .imports
+            .values()
+            .filter(|entry| entry.is_precopy() && !entry.held.is_empty())
+            .filter_map(|entry| entry.lender)
+            .map(|(session, owner)| PrecopySource {
+                session,
+                owner: owner.0,
+            })
+            .collect()
+    }
+
     /// The bytes every pre-copy holder holds, in this session's representation.
     fn held_bytes(&self) -> u64 {
         self.handoff
@@ -789,7 +797,19 @@ impl Scheduler {
             return;
         };
         let runs = match completion {
-            Completion::Owners { runs } => runs,
+            Completion::Owners { mut runs } => {
+                let targets = &self.policy.precopy_targets;
+                if !targets.is_empty() {
+                    runs.retain(|&(session, owner, ..)| {
+                        let source = PrecopySource {
+                            session,
+                            owner: owner.0,
+                        };
+                        source.target(targets) == Some(self.policy.ordinal)
+                    });
+                }
+                runs
+            }
             other => {
                 tracing::warn!(
                     ?other,
@@ -797,7 +817,7 @@ impl Scheduler {
                 );
                 match precopy.reply {
                     PrecopyReply::Run(tx) => {
-                        let _ = tx.send(());
+                        let _ = tx.send(self.precopied());
                     }
                     PrecopyReply::Demand(tx) => {
                         let _ = tx.send(Vec::new());
@@ -852,7 +872,7 @@ impl Scheduler {
                 "streaming pre-copy ready: zero missing blocks"
             );
             if let PrecopyReply::Run(tx) = precopy.reply {
-                let _ = tx.send(());
+                let _ = tx.send(self.precopied());
             }
             return;
         }
@@ -1100,7 +1120,7 @@ impl Scheduler {
             "streaming pre-copy caught up: ready for switch"
         );
         if let PrecopyReply::Run(tx) = precopy.reply {
-            let _ = tx.send(());
+            let _ = tx.send(self.precopied());
         }
     }
 
@@ -1201,18 +1221,6 @@ pub(super) fn lacking(
     }
 }
 
-/// Low-discrepancy bit-reversal (van der Corput) starting offset in `[0, len)` for scheduler
-/// `index`, spreading multi-DP replicas evenly (`0, 1/2, 1/4, 3/4, ...`) without knowing `N`.
-fn rotation_offset(index: usize, len: usize) -> usize {
-    if index == 0 || len <= 1 {
-        return 0;
-    }
-    let bits = usize::BITS - index.leading_zeros();
-    let rev = index.reverse_bits() >> (usize::BITS - bits);
-    let denom = 1_usize << bits;
-    (len.saturating_mul(rev)) / denom
-}
-
 /// A run of a running owner's committed positions the pool lists (`Completion::Owners`):
 /// `(session, owner, class, at, count)`.
 type OwnerRun = (u32, OwnerId, u8, u32, u32);
@@ -1224,25 +1232,6 @@ type PinRun = (u8, u32, Vec<Key>);
 /// A contiguous run of unseeded blocks copied via `Request::Import`: `(class, at, count)`.
 type ImportRun = (u8, u32, u32);
 
-/// One predecessor owner's missing block runs: `((session, owner), runs)`.
-type MissingOwner = ((u32, u64), Vec<ImportRun>);
-
 /// The runs `(class, at, count)` each running owner's holder lacks, by the owner's
 /// `(session, owner)`.
 type Missing = BTreeMap<(u32, u64), Vec<ImportRun>>;
-
-#[cfg(test)]
-mod tests {
-    use super::rotation_offset;
-
-    #[test]
-    fn rotation_offset_spreads_multi_dp_schedulers_across_low_discrepancy_quarters() {
-        // PD S7 shape: 4 DP target schedulers over 68 predecessor owners -> 0, 34, 17, 51.
-        assert_eq!(rotation_offset(0, 68), 0);
-        assert_eq!(rotation_offset(1, 68), 34);
-        assert_eq!(rotation_offset(2, 68), 17);
-        assert_eq!(rotation_offset(3, 68), 51);
-        assert_eq!(rotation_offset(0, 0), 0);
-        assert_eq!(rotation_offset(3, 1), 0);
-    }
-}

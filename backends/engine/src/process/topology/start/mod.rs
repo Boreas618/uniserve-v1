@@ -373,7 +373,13 @@ impl Engine {
             .with_context(|| format!("starting scheduler {index}"))?;
             // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
             // `replica + index` (`EngineArgs::replica`).
-            scheduler.number(launch.replica + u32::try_from(index).unwrap_or(u32::MAX));
+            scheduler.number(
+                launch.replica + u32::try_from(index)?,
+                launch
+                    .predecessor
+                    .as_ref()
+                    .map_or(&[], |source| source.precopy_targets.as_slice()),
+            );
             scheduler.hash_prompts_on(hashing);
             // The scheduler asks the model its executors compute what each request computes next:
             // a token request's next call, a video request's functions.

@@ -86,6 +86,7 @@ pub(crate) fn engine_info() -> EngineInfo {
             max_running_requests: 1,
         },
         prefix_seeds: Vec::new(),
+        precopied: Default::default(),
         stats_period: std::time::Duration::from_secs(1),
         host_responses: None,
     }
