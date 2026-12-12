@@ -135,11 +135,17 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
 /// together, the attached regions' held units counted ([`host_budget`]). A tail is indivisible
 /// once bounded: when the classes' tails do not fit, nothing is planned and the error is the
 /// exact extra bytes needed, every byte of them under a zero budget.
+///
+/// Each region's address range (`limit`) is the whole budget in the region's units, reserved
+/// once when the region is first attached; its active units (`units`) are the host pages it
+/// holds, attached as the tails need them. A region's address range cannot change once its
+/// parts exist, so a range sized by the first tail would cap every later attachment of the same
+/// region below what the budget allows.
 pub(super) fn build_switch_host_plans(
     config: &EngineConfig,
     cache_layout: Option<&CacheLayout>,
     open: &Open,
-    (tail_by_class, hosted_by_class, resident_by_class): (&[u32], &[u32], &[u32]),
+    (tail_by_class, hosted_by_class): (&[u32], &[u32]),
     attached: &[AttachedSwitchHost],
     budget: u64,
 ) -> Result<Vec<SwitchHostPlan>, u64> {
@@ -147,17 +153,13 @@ pub(super) fn build_switch_host_plans(
         return Ok(Vec::new());
     }
 
-    let mut remaining_host_bytes = budget;
-    for entry in attached {
-        let used = u64::from(entry.active_units).saturating_mul(entry.unit_bytes);
-        remaining_host_bytes = remaining_host_bytes.saturating_sub(used);
-    }
+    // What the budget leaves past the attached regions' held units.
+    let room = attached.iter().fold(budget, |room, entry| {
+        room.saturating_sub(u64::from(entry.active_units).saturating_mul(entry.unit_bytes))
+    });
 
     let mut plans = Vec::new();
     let mut required = 0u64;
-    // What the budget leaves past the attached regions' held units.
-    let room = remaining_host_bytes;
-    let mut outside_mapping = 0u64;
     for (idx, class_decl) in open.classes.iter().enumerate() {
         let Ok(class) = u8::try_from(idx) else {
             break;
@@ -184,7 +186,6 @@ pub(super) fn build_switch_host_plans(
         let unit_bytes = part_bytes.saturating_mul(tensor).max(1);
 
         let local_hosted = hosted_by_class.get(idx).copied().unwrap_or(0);
-        let resident = resident_by_class.get(idx).copied().unwrap_or(0);
         let existing = attached.iter().find(|entry| entry.class == class);
         let cur_active = existing.map_or(0, |entry| entry.active_units);
         let cur_limit = existing.map_or(0, |entry| entry.limit_units);
@@ -195,34 +196,18 @@ pub(super) fn build_switch_host_plans(
         }
 
         let delta_units = desired_units.saturating_sub(cur_active);
-        let affordable_delta = u32::try_from(remaining_host_bytes / unit_bytes).unwrap_or(u32::MAX);
         let needed = u64::from(delta_units).saturating_mul(unit_bytes);
         required = required.saturating_add(needed);
-        if existing.is_some() && desired_units > cur_limit {
-            let extra = u64::from(desired_units - cur_limit).saturating_mul(unit_bytes);
-            outside_mapping = outside_mapping.saturating_add(extra);
-        }
-        if required > room || outside_mapping > 0 {
+        if required > room {
             continue;
         }
         let target_units = desired_units;
-        let max_affordable_limit = cur_active.saturating_add(affordable_delta);
-        // A shared sparse mapping has one immutable address range for
-        // every replica. A single scheduler's catalogue cannot bound
-        // what the other sessions can store. Size the shared range by
-        // the host budget, and only register the active prefix returned
-        // by the pool. A private mapping can use its own catalogue.
-        let addressable = if config.parallel.data_parallel_size.get() > 1 {
-            max_affordable_limit
-        } else {
-            resident
-        };
-        let target_limit = addressable
-            .max(target_units)
-            .min(max_affordable_limit)
-            .max(cur_limit)
-            .max(target_units);
-        remaining_host_bytes -= needed;
+        // The address range the budget allows this region, which every replica of a shared
+        // region names alike; only the active prefix the pool grants is registered. The
+        // Storage Server refuses an attachment whose units the range (or the host's memory)
+        // cannot grant, with the exact units it lacks.
+        let budget_units = u32::try_from(budget / unit_bytes).unwrap_or(u32::MAX);
+        let target_limit = budget_units.max(cur_limit).max(target_units);
 
         let name = canonical_host_kv_name(class, &class_decl.encoding, &class_decl.pages, tensor);
         plans.push(SwitchHostPlan {
@@ -247,7 +232,7 @@ pub(super) fn build_switch_host_plans(
         });
     }
 
-    let missing = required.saturating_sub(room).max(outside_mapping);
+    let missing = required.saturating_sub(room);
     if missing > 0 { Err(missing) } else { Ok(plans) }
 }
 
@@ -282,11 +267,7 @@ pub(super) fn ensure_switch_host_attached(
         ctx.config,
         cache_layout.as_deref(),
         &open,
-        (
-            tail_by_class,
-            &tail.hosted_by_class,
-            &tail.resident_by_class,
-        ),
+        (tail_by_class, &tail.hosted_by_class),
         &attached,
         budget,
     ) {

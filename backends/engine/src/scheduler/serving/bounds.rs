@@ -282,36 +282,6 @@ impl Scheduler {
             }
         }
 
-        // `Blocks::class_counts` already tracks deduplicated published device keys per class in
-        // O(1); subtract only any unsettled `Publish` keys that obtained an identity before
-        // `publish.learned(ids)` ran and therefore still lack `shared.id` in `Contexts`.
-        let mut resident_by_class: Vec<u32> = self
-            .blocks
-            .catalogue
-            .class_counts()
-            .iter()
-            .map(|&count| u32::try_from(count).unwrap_or(u32::MAX))
-            .collect();
-        let mut subtracted_unlearned: HashSet<Key, FastBuildHasher> = HashSet::default();
-        for (class, key) in self.blocks.publishes.unlearned_identities() {
-            if !subtracted_unlearned.insert(key) {
-                continue;
-            }
-            let digest = hlse_core::key::Key(key.0);
-            let known_in_contexts = (0..self.groups.len()).any(|group| {
-                contexts
-                    .shared_entry(group, &digest)
-                    .is_some_and(|shared| shared.id.is_some())
-            });
-            if !known_in_contexts && let Some(slot) = resident_by_class.get_mut(usize::from(class))
-            {
-                *slot = slot.saturating_sub(1);
-            }
-        }
-        while resident_by_class.last() == Some(&0) {
-            resident_by_class.pop();
-        }
-
         let import_bytes: u64 = self
             .handoff
             .imports
@@ -327,7 +297,6 @@ impl Scheduler {
             past_unowned,
             past_running: past_running.len(),
             hosted_by_class,
-            resident_by_class,
             pending_demand,
         });
     }

@@ -2457,7 +2457,6 @@ mod tests {
                             past_unowned: 1,
                             past_running: 0,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -2541,7 +2540,6 @@ mod tests {
                             past_unowned: 0,
                             past_running: 1,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -2592,7 +2590,6 @@ mod tests {
                             past_unowned: 5,
                             past_running: 0,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -2638,7 +2635,6 @@ mod tests {
                             past_unowned: 3,
                             past_running: 0,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -2958,7 +2954,6 @@ mod tests {
                             past_unowned: 0,
                             past_running: 0,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }

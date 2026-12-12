@@ -412,10 +412,6 @@ pub struct TailState {
     /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
     /// so incremental host growth reflects authoritative live host occupancy.
     pub hosted_by_class: Vec<u32>,
-    /// Exact count of currently published blocks per context class across all groups of this
-    /// scheduler (deduplicated by digest), used only as the virtual address ceiling (`limit`) of
-    /// sparse temporary switch host memfds.
-    pub resident_by_class: Vec<u32>,
     /// Exact live additional unit demand queued on this arena from pending handoff imports and
     /// active shortage requests (`0` when no import or shortage awaits space on this arena).
     pub pending_demand: u32,
