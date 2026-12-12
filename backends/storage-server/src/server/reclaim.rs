@@ -1211,12 +1211,35 @@ impl Server {
         for (loc, dep, ep) in orphan_keys {
             self.reclaim.clear_reclaim_notified(loc, dep, ep);
         }
+        // A standing demand against an epoch that has no connected head responsible for the GPU
+        // any more can never be answered: only a head carries out a reclaim command
+        // ([`Self::can_release_on`]). The epoch stops being a target there, so the requests
+        // that waited on it are judged again on the GPU and, with no target left, refused with
+        // their exact shortfall instead of waiting for a release nobody can make.
+        let headless: Vec<(LocationId, DeploymentId, u64)> = self
+            .reclaim
+            .queue
+            .demands()
+            .iter()
+            .map(|d| (d.gpu, d.deployment, d.epoch))
+            .filter(|&(gpu, dep, epoch)| self.reclaim_heads_for_gpu(dep, epoch, gpu).is_empty())
+            .collect();
+        let mut judged_gpus = overrun_gpus;
+        for (gpu, deployment, epoch) in headless {
+            self.reclaim.clear_reclaim_notified(gpu, deployment, epoch);
+            self.step_reclaim(ReclaimInput::TargetReleased {
+                gpu,
+                deployment,
+                epoch,
+            });
+            judged_gpus.insert(gpu);
+        }
         let deferred_locs: Vec<LocationId> =
             self.reclaim.deferred_exhausted.keys().copied().collect();
         for loc in deferred_locs {
             self.replay_deferred_exhausted(loc);
         }
-        for loc in overrun_gpus {
+        for loc in judged_gpus {
             self.on_gpu_space_freed(loc);
         }
     }
@@ -2580,6 +2603,20 @@ impl Server {
             .collect()
     }
 
+    /// Whether `(dep, epoch)` can release bytes on `location` when told to: it is a reclaimable
+    /// engine epoch and a connected engine head of it is responsible for `location`
+    /// ([`Self::reclaim_heads_for_gpu`]).
+    ///
+    /// Only a head carries out a reclaim command. An epoch whose engine stopped while the epoch
+    /// has not retired keeps its storage until the retirement, and no command reaches it before:
+    /// a request waiting for its release would wait for an event nobody was commanded to cause.
+    /// Such an epoch is therefore no reclaim target. A request it alone could serve is answered
+    /// at once, refused with the exact shortfall, and its storage returns with the retirement.
+    fn can_release_on(&self, dep: DeploymentId, epoch: u64, location: LocationId) -> bool {
+        self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
+            && !self.reclaim_heads_for_gpu(dep, epoch, location).is_empty()
+    }
+
     /// Returns reclaimable `(deployment, epoch)` holders on `location`:
     /// - enforces same-deployment epoch monotonicity for engine epochs (`Caller::Epoch`): an
     ///   engine epoch never targets itself or any newer epoch of its own deployment
@@ -2590,7 +2627,9 @@ impl Server {
     ///   oldest epoch when multiple epochs coexist;
     /// - if `allow_self_fallback` is true and no older/other epoch holds reclaimable memory
     ///   (single-epoch OOM recovery or overrun absorption), falls back to `caller` itself (never
-    ///   to a newer epoch of the same deployment).
+    ///   to a newer epoch of the same deployment);
+    /// - never returns an epoch without a connected engine head responsible for `location`
+    ///   ([`Self::can_release_on`]).
     fn reclaim_targets(
         &self,
         location: LocationId,
@@ -2603,24 +2642,24 @@ impl Server {
             .iter()
             .copied()
             .filter(|&(dep, epoch)| {
-                self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
-                    && match caller {
-                        Caller::Epoch(caller_dep, caller_epoch) if dep == caller_dep => {
-                            epoch < caller_epoch
-                        }
-                        _ => true,
+                let older = match caller {
+                    Caller::Epoch(caller_dep, caller_epoch) if dep == caller_dep => {
+                        epoch < caller_epoch
                     }
+                    _ => true,
+                };
+                older && self.can_release_on(dep, epoch, location)
             })
             .collect();
         if targets.is_empty() && allow_self_fallback {
             if let Caller::Epoch(dep, epoch) = caller {
-                if self.reclaim.queue.is_reclaimable_epoch(dep, epoch) {
+                if self.can_release_on(dep, epoch, location) {
                     targets.push((dep, epoch));
                 }
             } else {
                 targets = holders
                     .into_iter()
-                    .filter(|&(dep, epoch)| self.reclaim.queue.is_reclaimable_epoch(dep, epoch))
+                    .filter(|&(dep, epoch)| self.can_release_on(dep, epoch, location))
                     .collect();
             }
         }
@@ -3729,6 +3768,43 @@ impl Server {
         }
     }
 
+    /// The current gap of the FIFO head `head_id` on `location` while an unabsorbed `overrun`
+    /// stands there: its remaining ledger shortfall, which counts the overrun, and never less
+    /// than the overrun itself.
+    fn overrun_gap(&self, location: LocationId, head_id: u64, overrun: u64) -> u64 {
+        self.reclaim
+            .pending
+            .get(&head_id)
+            .map_or(overrun, |p| {
+                p.waiter.remaining_shortfall(self, p.client, location)
+            })
+            .max(overrun)
+    }
+
+    /// Names the current gap of the FIFO head `head_id` on `location` to the epochs the GPU's
+    /// standing demands target, while an unabsorbed `overrun` stands there.
+    ///
+    /// [`ReclaimQueue`] sizes a demand by the largest single request or overrun backing it, and
+    /// notifies a target only when that size changes. A head's gap is its ledger shortfall plus
+    /// the overrun, so an overrun that appears beside a request that already waits, such as the
+    /// context a successor's own transfer session made the Transfer Server create, or that takes
+    /// the bytes a predecessor just released, leaves the demand's size unchanged while the gap
+    /// grew: without this notice no command would ask for the difference, and the head would
+    /// wait for a release nobody was told to make. The notice is deduplicated against the pass a
+    /// target already runs for at least these bytes ([`Coordinator::should_notify_reclaim`]).
+    fn renotify_overrun_gap(&mut self, location: LocationId, head_id: u64, overrun: u64) {
+        let Some(allow_transfer_ctx) = self
+            .reclaim
+            .pending
+            .get(&head_id)
+            .map(|p| !p.waiter.is_transfer_server())
+        else {
+            return;
+        };
+        let gap = self.overrun_gap(location, head_id, overrun);
+        self.renotify_remaining_shortfall(location, gap, allow_transfer_ctx);
+    }
+
     /// Attempts to resolve pending entries on `location` in strict FIFO order while no device
     /// window is held on `location`.
     fn try_resolve_pending(&mut self, location: LocationId) {
@@ -3768,16 +3844,17 @@ impl Server {
                             unreachable!("Waiter::Reclaim only returns Replied or RetryLater")
                         }
                     }
-                    if self.reclaim.queue.pending_bytes(head_id) != Some(0)
-                        && !self.can_wait_for_active_transfer_context(location, head_id, overrun)
-                    {
-                        self.step_reclaim(ReclaimInput::Resolve {
-                            id: head_id,
-                            granted: false,
-                        });
-                        if !self.reclaim.pending.contains_key(&head_id) {
-                            continue;
+                    if self.reclaim.queue.pending_bytes(head_id) != Some(0) {
+                        if !self.can_wait_for_active_transfer_context(location, head_id, overrun) {
+                            self.step_reclaim(ReclaimInput::Resolve {
+                                id: head_id,
+                                granted: false,
+                            });
+                            if !self.reclaim.pending.contains_key(&head_id) {
+                                continue;
+                            }
                         }
+                        self.renotify_overrun_gap(location, head_id, overrun);
                     }
                     return;
                 }
@@ -3786,14 +3863,7 @@ impl Server {
                         continue;
                     }
                 } else {
-                    let needed = self
-                        .reclaim
-                        .pending
-                        .get(&head_id)
-                        .map_or(overrun, |p| {
-                            p.waiter.remaining_shortfall(self, p.client, location)
-                        })
-                        .max(overrun);
+                    let needed = self.overrun_gap(location, head_id, overrun);
                     if !self.can_wait_for_active_transfer_context(location, head_id, needed) {
                         self.step_reclaim(ReclaimInput::Resolve {
                             id: head_id,
@@ -3803,6 +3873,7 @@ impl Server {
                             continue;
                         }
                     }
+                    self.renotify_overrun_gap(location, head_id, overrun);
                 }
                 return;
             }
