@@ -1305,7 +1305,7 @@ mod tests {
             for row in 0..2_u64 {
                 let to = device.table(Table::Future, row * 16, 8).unwrap();
                 let from = &staged[row as usize * 8..][..8];
-                drop(platform::copy_from_host(&to, from, &stream).unwrap());
+                drop(platform::copy_from_host(background, &to, from, &stream).unwrap());
             }
             wider.carry(&serving).unwrap();
             stream.synchronize().unwrap();
