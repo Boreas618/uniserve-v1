@@ -14,6 +14,30 @@ fn no_tail_blocks(region: u8) -> storage::protocol::TailPages {
     }
 }
 
+/// The cache of the switch-time host tests' sessions: `classes` attention contexts, each of one
+/// layer of 16 positions of one head of 64 keys and as many values, stored in `stored`. A block of
+/// a BF16 context takes 4096 bytes on a rank, the pages the tests' sessions state.
+fn switch_cache(stored: tensor::DType, classes: usize) -> crate::storage::pool::CacheLayout {
+    use crate::storage::context::{ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: tensor::DType::BF16,
+        dims: vec![1, 64],
+    };
+    let contexts: Vec<ContextLayout> = (0..classes)
+        .map(|class| {
+            ContextLayout::appended_planes(
+                format!("kv{class}"),
+                (0, 0),
+                1,
+                vec![field("keys"), field("values")],
+            )
+        })
+        .collect();
+    crate::storage::pool::CacheLayout::new(&contexts, 16, stored).unwrap()
+}
+
 #[test]
 fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleared_peers() {
     let gpu_a = [1u8; 16];
@@ -1785,29 +1809,73 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     cfg.parallel.worker_groups.clear();
     cfg.kv_cache.host_tier = true;
     cfg.kv_cache.prefix_caching = true;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[4],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // `prefix_caching = false` never attaches temporary switch host regions.
     cfg.kv_cache.host_tier = false;
     cfg.kv_cache.prefix_caching = false;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[4],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // `tail == 0` attaches nothing.
     cfg.kv_cache.prefix_caching = true;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[0], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[0],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // A region's address range is the whole budget in its units, reserved when it is first
     // attached, whatever the first tail; the attachment grows nothing, and the plan states the
     // units the tail reserves. Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`),
     // budget 1 GiB.
-    let first = build_switch_host_plans(&cfg, None, &open, &[3], &[], 1 << 30);
+    let first = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[3],
+        &[],
+        1 << 30,
+    );
     assert_eq!(first[0].attachment.region.units, 0);
     assert_eq!(first[0].units, 3);
     assert_eq!(first[0].attachment.region.limit, (1 << 30) / 8192);
 
     // Budget = 5 units (40960 bytes); tail = 3 -> a reservation of 3 units in a region whose
     // address range is the 5 units the budget holds, canonical name `host kv 0 <16-hex>`.
-    let plans = build_switch_host_plans(&cfg, None, &open, &[3], &[], 5 * 8192);
+    let plans = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[3],
+        &[],
+        5 * 8192,
+    );
     assert_eq!(plans.len(), 1);
     let plan = &plans[0];
     assert_eq!(plan.class, 0);
@@ -1828,7 +1896,14 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
         limit_units: 5,
         unit_bytes: 8192,
     }];
-    let wave2 = build_switch_host_plans(&cfg, None, &open, &[2], &existing, 5 * 8192);
+    let wave2 = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[2],
+        &existing,
+        5 * 8192,
+    );
     assert_eq!(wave2.len(), 1);
     assert!(!wave2[0].is_new);
     assert_eq!(wave2[0].units, 2);
@@ -1934,7 +2009,14 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         schedulers: vec![vec![G0]],
     };
 
-    let plans = build_switch_host_plans(&cfg, None, &open, &[2], &[], 1 << 30);
+    let plans = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[2],
+        &[],
+        1 << 30,
+    );
     assert_eq!(plans.len(), 1);
     let attach = &plans[0].attachment;
     assert_eq!(attach.region.part_bytes, 4096);
@@ -2129,7 +2211,14 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
     // Seed head's `BufferPool` with an address range larger than the one the plan asks for (the
     // budget's units) for the canonical class-0 host region, then detach it so the pool
     // preserves that larger `pool_limit` while the next switch-host plan asks for less.
-    let seed_plans = build_switch_host_plans(&config, None, &open, &[4], &[], 1 << 30);
+    let seed_plans = build_switch_host_plans(
+        &config,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[4],
+        &[],
+        1 << 30,
+    );
     assert_eq!(seed_plans.len(), 1);
     let canonical_name = seed_plans[0].attachment.region.name.clone();
     let requested_limit = seed_plans[0].attachment.region.limit;
@@ -2232,6 +2321,7 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2249,6 +2339,7 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
     unbudgeted.kv_cache.host_gib = None;
     let unbudgeted_ctx = ReleaseContext {
         config: &unbudgeted,
+        cache: ctx.cache.clone(),
         ..ctx
     };
     assert_eq!(
@@ -2522,6 +2613,7 @@ fn reserve_switch_host_partial_failure_rollback_preserves_earlier_live_class() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 2))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2735,6 +2827,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2799,4 +2892,62 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
         lock(&sent)
     );
     assert!(!lock(&switch_host).has_attached_hosts());
+}
+
+/// A switch-time host region of a class that stores its keys and values in E4M3 holds each block
+/// whole: a unit's part on a rank is the block's page of 2048 bytes (16 positions of one head of 64
+/// E4M3 keys and as many values), then the scales of its one layer's keys and values, two F32s
+/// padded to 256 bytes. The plan reserves the tail's units in the class's region, whose address
+/// range is the budget in those units.
+#[test]
+fn build_switch_host_plans_holds_the_scales_of_an_e4m3_class_after_its_pages() {
+    use storage::runtime::{Class, Group, GroupId, Open};
+
+    use super::host::build_switch_host_plans;
+
+    let cache = switch_cache(tensor::DType::F8E4M3, 1);
+    let (tensors, encoding) = cache.class_digests(0, 2);
+    let open = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors,
+            encoding,
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: cache.classes[0].pages(),
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "host0/0,host0/1".to_owned(),
+            slots: 0,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let mut cfg = testkit::serving::launch().engine_config;
+    cfg.parallel.worker_groups.clear();
+    cfg.kv_cache.host_tier = false;
+    cfg.kv_cache.prefix_caching = true;
+
+    assert_eq!(cache.classes[0].pages(), vec![(2048, 2048)]);
+    let part = 2048 + 256;
+    let plans = build_switch_host_plans(&cfg, &cache, &open, &[3], &[], 1 << 30);
+    let [plan] = plans.as_slice() else {
+        panic!("the E4M3 class's tail is planned: {plans:?}");
+    };
+    assert_eq!(plan.attachment.region.part_bytes, part);
+    assert_eq!(plan.attachment.region.unit_bytes, 2 * part);
+    assert_eq!(plan.units, 3);
+    assert_eq!(
+        u64::from(plan.attachment.region.limit),
+        (1 << 30) / (2 * part)
+    );
 }
