@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
 use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message, Reservations};
-use proto::request::FinishReason;
+use proto::request::{FinishReason, MigrationCause};
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
 
@@ -1438,6 +1438,74 @@ fn a_bound_compacts_movable_tail_pages_and_shared_prefix_below_bound_preserving_
         assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
         assert_eq!(harness.tokens(id).len(), expected);
     }
+}
+
+/// An update rolls back while the serving epoch drains lending its running requests. The target's
+/// promotion took the lease of the shared KV region while the serving epoch still ran requests,
+/// whose steps the target's allocator then placed, and the drain lent them at its first step
+/// boundary. The serving epoch's promotion reaches its own units before any `Resume`, as an engine
+/// resumes only once its region holds no unit past the segments its ranks map, and the serving
+/// epoch then serves on.
+#[test]
+fn a_rollback_while_a_lending_drain_runs_reaches_the_epoch_s_units_and_serves_on() {
+    let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
+    let running: Vec<_> = (1..=4)
+        .map(|id| serving.submit(token(id, 13, 200)))
+        .collect();
+    serving.run(20);
+    assert!(
+        running.iter().all(|&id| serving.terminal(id).is_none()),
+        "the requests still run when the update starts"
+    );
+
+    // The target's ranks create units 16 to 63, and its promotion takes the lease of the region.
+    let mut target = serving.beside(Deployment::tokens().kv_units(64));
+    target.grant("kv-0", 1, 16, 48);
+    target.resize("kv-0", 64);
+
+    // The serving epoch steps again beside the target and drains at its next step boundary,
+    // lending its running requests.
+    let mut serving = target.switch_to_parked();
+    let (reply, _drained) = bounded(1);
+    let boundary = serving.now();
+    serving.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(boundary),
+        false,
+        true,
+        reply,
+    ));
+    serving.run(5);
+
+    // The update rolls back: the target's session closes and the serving epoch is promoted again.
+    let target = serving.switch_to_parked();
+    let before = target.responses().len();
+    let mut serving = target.roll_back();
+    let kv = u32::from(serving.region("kv-0"));
+    let own = 16 * KV_UNIT;
+    let reached = |harness: &Harness| {
+        let responses = harness.responses().into_iter().skip(before);
+        responses
+            .filter_map(|response| match response {
+                (Request::SetTarget { arena, bytes }, Completion::Resized { bytes: took })
+                    if arena == kv && bytes == own =>
+                {
+                    Some(took)
+                }
+                _ => None,
+            })
+            .any(|took| took <= own)
+    };
+    serving.run_until(50, |harness| reached(harness));
+
+    serving.apply(Message::Resume);
+    let fresh = serving.submit(token(10, 13, 8));
+    serving.settle(800);
+    assert!(
+        serving.finished_with(fresh, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(fresh)
+    );
 }
 
 /// A rollback's promotion asks the pool for the serving epoch's own units while the target's
