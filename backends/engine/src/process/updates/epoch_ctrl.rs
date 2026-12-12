@@ -157,7 +157,7 @@ impl EpochLoop {
     /// actively reclaiming disjoint regions), then, for an engine that serves, queues KV regrow
     /// and temporary host detach on the serial operations thread. An engine that starts, is
     /// parked or drains keeps the growth for its promotion.
-    fn on_lift_reclaim(&mut self, gpu: [u8; 16]) {
+    fn on_lift_reclaim(&mut self, background: &Background, gpu: [u8; 16]) {
         let (lift_gen, cancelled_regions, all_clear) =
             lock(&self.storage.switch_host).clear_pending_with_regions(gpu);
         let Some(engine) = self.engine.as_ref() else {
@@ -202,7 +202,7 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| match operations::reclaim::lift_reclaim(
+            move |background| match operations::reclaim::lift_reclaim(background, 
                 &schedulers,
                 &head,
                 &binding,
@@ -255,12 +255,12 @@ impl EpochLoop {
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
             match operations::reclaim::ReclaimWatch::start(head, move |background, signal| {
-                let _ = control.post(move |proc, _| match signal {
+                let _ = control.post(move |proc, background| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         proc.on_reclaim(gpu, bytes);
                     }
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
-                        proc.on_lift_reclaim(gpu);
+                        proc.on_lift_reclaim(background, gpu);
                     }
                 });
             }) {
@@ -289,7 +289,7 @@ impl EpochLoop {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc, _| proc.on_lift_reclaim(gpu));
+                        let _ = control.post(move |proc, background| proc.on_lift_reclaim(background, gpu));
                     }
                 });
             }
@@ -1455,13 +1455,13 @@ impl EpochLoop {
                         wait,
                     )
                 },
-                move |result, proc: &mut EpochLoop, _| match result {
-                    Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
+                move |result, proc: &mut EpochLoop, background| match result {
+                    Ok(()) => proc.on_ranks(background, front, id, Ok(RankOperation::StartExperts)),
                     Err(error) => proc.operated(front, id, Err(error)),
                 },
             ));
         } else {
-            self.on_ranks(front, id, Ok(RankOperation::StartExperts));
+            self.on_ranks(background, front, id, Ok(RankOperation::StartExperts));
         }
     }
 }

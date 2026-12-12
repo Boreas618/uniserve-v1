@@ -876,7 +876,7 @@ impl EpochLoop {
                     kind: Some(engine_command::Kind::MediaFetched(fetched)),
                 })) => self.media_fetched(front, fetched, media),
                 Some(wire::to_engine::Kind::Engine(command)) => {
-                    self.engine_command(front, command);
+                    self.engine_command(background, front, command);
                 }
                 Some(wire::to_engine::Kind::Follow(follow)) => self.follow_request(follow),
                 Some(wire::to_engine::Kind::CancelFollow(cancel)) => {
@@ -1506,7 +1506,7 @@ impl EpochLoop {
                     .into_iter()
                     .map(|(module, order)| (module, order.experts))
                     .collect();
-                self.on_ranks(
+                self.on_ranks(background, 
                     front,
                     prepare.id,
                     Ok(RankOperation::PrepareExperts { orders }),
@@ -1515,20 +1515,20 @@ impl EpochLoop {
             Kind::StartExperts(start) => self.start_experts(background, front, start.id),
             Kind::AbortExperts(abort) => {
                 self.storage.prepared_experts.clear();
-                self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
+                self.on_ranks(background, front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
                 let operation = RankOperation::LoadAdapter {
                     slot: load.slot,
                     path: PathBuf::from(load.path),
                 };
-                self.on_ranks(front, load.id, Ok(operation));
+                self.on_ranks(background, front, load.id, Ok(operation));
             }
             Kind::UnloadAdapter(unload) => {
                 let operation = RankOperation::UnloadAdapter { slot: unload.slot };
-                self.on_ranks(front, unload.id, Ok(operation));
+                self.on_ranks(background, front, unload.id, Ok(operation));
             }
-            Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
+            Kind::ReadSpans(read) => self.read_spans(background, front, read.id, read.since),
             Kind::FetchResponse(response) => self.fetch_response(front, response),
             // An answer of media reaches its handler with them (`input`); this one came with none.
             Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
@@ -1570,7 +1570,7 @@ impl EpochLoop {
                     Lane::Serial,
                     front,
                     commit.id,
-                    move |_| {
+                    move |background| {
                         operations::commit_experts(background, &schedulers, &binding, &order)
                             .map(|reports| Some(weight_reports(reports)))
                     },

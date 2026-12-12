@@ -55,6 +55,7 @@ use crate::storage::pool::View;
 use host::{Files, Meta, Overwritten, Replaced, Runtime};
 pub(crate) use host::{element, package_element};
 use shapes::{NO_REQUESTS, NO_WORKSPACE, ProbedShapes, lend_checkpoint, refused};
+use platform::Background;
 
 /// The function of a model that computes an image's rows of its context keyed by content.
 const ENCODE: &str = "encode";
@@ -722,7 +723,7 @@ pub(crate) fn acceptance(
 /// No model registered for the architecture, a module whose `main` or the model's `open` fails,
 /// or a forward that lays out no context of every layer's keys and values.
 pub(crate) fn load_with_format(
-    (builtins, module): (&Module, Option<&Module>),
+    background: &Background, (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
     (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
@@ -755,7 +756,7 @@ pub(crate) fn load_with_format(
         bracketed,
         files,
         open_keys,
-    } = open_with_format(
+    } = open_with_format(background, 
         (builtins, module),
         architecture,
         (checkpoint, mesh, (blocks, unread), order),
@@ -865,7 +866,7 @@ pub(crate) struct Opened {
 /// No model registered for the architecture, or a module whose `main` or the model's `open`
 /// fails.
 pub(crate) fn open_with_format(
-    (builtins, module): (&Module, Option<&Module>),
+    background: &Background, (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
     (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
@@ -947,7 +948,7 @@ pub(crate) fn open_with_format(
                 &(checkpoint, mesh),
             );
             let finalized = match &model {
-                Ok(_) => lock(&tensor_host).finalize_open(),
+                Ok(_) => lock(&tensor_host).finalize_open(background),
                 Err(_) => Ok(()),
             };
             drop(entered);
