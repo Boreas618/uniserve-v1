@@ -1437,3 +1437,54 @@ fn releasing_a_request_evicts_tail_blocks_before_prefix_root_block_zero() {
         harness.summary()
     );
 }
+
+/// A model whose recurrent state's page takes a cell of its own while its keys and values share
+/// one: two requests that each fit the arena alone but whose state pages do not fit together.
+/// When one request's step finds no cell for its state page while the appended blocks' run
+/// still holds vacant slots, the request that gives way stays preempted until a state page's
+/// cell is free again, rather than resume at once, fall short of the same page size and give
+/// way again: the running request commits every step meanwhile, both requests run to their
+/// end, and the preemptions stay few.
+#[test]
+fn a_request_preempted_for_a_full_page_size_resumes_only_once_that_size_has_room() {
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    // Pages of 64 KiB and 3 MiB: cells of 4 MiB, each holding one state page or 64 blocks.
+    // Ten slabs of 2 MiB are five cells: one request's live state, the checkpoints of its
+    // committed and in-flight steps and its blocks fill four of them, so two requests do
+    // not fit together.
+    let (kv, state) = (64 << 10, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(10)
+        .build();
+    let ids: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 8, 40);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 40);
+    }
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted <= ids.len(),
+        "{preempted} preemptions, {} shortages: {}",
+        shortages(&harness),
+        harness.summary()
+    );
+}
