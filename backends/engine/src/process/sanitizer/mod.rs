@@ -131,6 +131,10 @@ pub(crate) struct MemberStart {
     pub golden: Box<GraphOptions>,
     pub batches: Vec<ReplayBatch>,
     pub replay_tokens: usize,
+    /// Whether this sanitizer session takes room it lacks from its own epoch's KV cache (true for
+    /// a serving epoch's generation verify or reference publish, false for a starting epoch's
+    /// succession check whose Storage Server reclaims from the predecessor instead).
+    pub own_room: bool,
 }
 
 /// Starts and ends multi-host sanitizer members on peer hosts.
@@ -1179,6 +1183,7 @@ impl Sanitizer {
             golden: Box::new(spec.golden.clone()),
             batches: spec.batches.clone(),
             replay_tokens: spec.replay_tokens,
+            own_room: spec.room.is_some(),
         };
         spec.role = Role::Leader {
             instance,

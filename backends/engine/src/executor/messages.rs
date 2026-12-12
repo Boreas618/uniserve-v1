@@ -191,6 +191,11 @@ pub(crate) enum MainProcessRequest {
         ok: bool,
         reason: Option<String>,
     },
+    /// Answers a peer's [`MainProcessResponse::RoomWanted`] `token` once the scheduler node
+    /// made the room the peer asked for from the epoch's KV cache (`refusal` is `None`), or
+    /// could not, with the exact bytes a device still lacks. Carries no response frame
+    /// (`ToPeer::id == 0`).
+    RoomAnswered { token: u64, refusal: Option<String> },
     /// Maps completions of the buffer pool, in order, each with the request it
     /// responds, into the device block tables of the process's ranks of `group`:
     /// the process's route numbers them as the group's consecutive table jobs,
@@ -341,6 +346,15 @@ impl MainProcessRequest {
     /// Constructs the Phase-1 answer to a peer that asked for sanitizer slot `token`.
     pub(crate) fn sanitizer_slot_prepared(token: u64, ok: bool, reason: Option<String>) -> Self {
         Self::SanitizerSlotPrepared { token, ok, reason }
+    }
+
+    /// Constructs the answer to a peer that asked for room `token`: `made`, or why the room
+    /// could not be made.
+    pub(crate) fn room_answered(token: u64, made: std::result::Result<(), String>) -> Self {
+        Self::RoomAnswered {
+            token,
+            refusal: made.err(),
+        }
     }
 
     /// Constructs the request that maps `mappings`, in order, into the device
@@ -818,6 +832,8 @@ pub(crate) enum ResponseKind {
     SanitizerSlotWanted,
     /// Unsolicited decision of a peer host's sanitizer on the slot it asked for.
     SanitizerSlotDecided,
+    /// Unsolicited request of a peer for room on its GPUs from the epoch's KV cache.
+    RoomWanted,
     /// Explicit Phase-1 per-host acknowledgement for [`MainProcessRequest::StageCold`].
     ColdInstalled,
     /// Explicit cancellation reply (for example retryable transient memory pressure or superseded
@@ -1015,6 +1031,16 @@ pub(crate) enum MainProcessResponse {
         proceed: bool,
         reason: Option<String>,
     },
+    /// The peer asks the scheduler node for room `token` (`FromPeer::id == 0`): `needed`, the
+    /// bytes each GPU of the peer (by UUID) must add beside what it holds, for storage the peer
+    /// maps when it is not told beforehand (the private storage of the member it holds of the
+    /// scheduler node's sanitizer). Only the scheduler node releases segments of the epoch's KV
+    /// cache, on every host, so it makes that room and answers with
+    /// [`MainProcessRequest::RoomAnswered`]. `token` is the asking process's own.
+    RoomWanted {
+        token: u64,
+        needed: BTreeMap<[u8; 16], u64>,
+    },
     /// Explicit Phase-1 staging acknowledgement for [`MainProcessRequest::StageCold`]: reports
     /// [`ColdInstallAck::Installed`] only when every serving rank of the group on this peer
     /// staged (or already held) the graph, and [`ColdInstallAck::Dropped`] otherwise.
@@ -1059,6 +1085,7 @@ impl MainProcessResponse {
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
             Self::SanitizerSlotWanted { .. } => ResponseKind::SanitizerSlotWanted,
             Self::SanitizerSlotDecided { .. } => ResponseKind::SanitizerSlotDecided,
+            Self::RoomWanted { .. } => ResponseKind::RoomWanted,
             Self::ColdInstalled { .. } => ResponseKind::ColdInstalled,
             Self::Cancelled { .. } => ResponseKind::Cancelled,
             Self::Closing => ResponseKind::Closing,
@@ -1669,6 +1696,8 @@ mod link_tests {
             },
             MainProcessRequest::cancel_start("scheduler node rank load failed"),
             MainProcessRequest::cancel_prepare(2, "scheduler node prepare failed"),
+            MainProcessRequest::room_answered(3, Ok(())),
+            MainProcessRequest::room_answered(4, Err("device 07 still lacks 2097152 bytes".into())),
             MainProcessRequest::close(),
         ];
         fixtures.extend(operations().into_iter().map(MainProcessRequest::data));
@@ -1771,6 +1800,10 @@ mod link_tests {
                 bytes: 1 << 30,
             },
             MainProcessResponse::LiftReclaim { gpu: [7; 16] },
+            MainProcessResponse::RoomWanted {
+                token: 3,
+                needed: std::collections::BTreeMap::from([([7; 16], 4 << 20)]),
+            },
             MainProcessResponse::ColdAdmitted {
                 group: storage::runtime::GroupId(2),
                 generation: 2,
