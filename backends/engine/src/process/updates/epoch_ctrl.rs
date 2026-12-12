@@ -159,8 +159,9 @@ impl EpochLoop {
 
     /// Handles an unsolicited Storage Server `Event::LiftReclaim { gpu }`: cancels only the
     /// scheduler bounds whose owning GPUs are all lifted (never disturbing sibling GPUs still
-    /// actively reclaiming disjoint regions), then queues KV regrow and temporary host detach on
-    /// the serial operations thread.
+    /// actively reclaiming disjoint regions), then, for an engine that serves, queues KV regrow
+    /// and temporary host detach on the serial operations thread. An engine that starts, is
+    /// parked or drains keeps the growth for its promotion.
     fn on_lift_reclaim(&mut self, gpu: [u8; 16]) {
         let (lift_gen, cancelled_regions, all_clear) =
             lock(&self.storage.switch_host).clear_pending_with_regions(gpu);
@@ -181,6 +182,16 @@ impl EpochLoop {
                         .send(crate::scheduler::Message::LiftBound(Some(region)));
                 }
             }
+        }
+        // An engine that does not serve regrows nothing. A draining engine's regions shrink and
+        // its request slots' step pages go to the epoch that takes its requests: mapping them
+        // again takes back what the drain gave, and raises this process's storage on GPUs the
+        // other epoch fills, a raise that waits on the operations thread for memory only this
+        // engine's own release frees, with a rollback's promotion queued behind it. The growth
+        // is kept for the promotion that makes the engine serve again, which closes the
+        // switch-time host regions too (`lifecycle::grow`).
+        if !lifecycle::grow(self.lifecycle, &mut self.storage.growth.pending) {
+            return;
         }
         // While a generation update is in flight (`Prepare`/`Prepared`/`Trial`/`Committing`),
         // old and new generation graphs coexist and `grow_after_update()` will regrow the KV
@@ -1821,6 +1832,78 @@ mod tests {
     /// The host of the peer process of [`serving_over_a_peer`].
     const PEER_HOST: &str = "peer-host";
 
+    /// An engine that serves with `scheduler` and one peer process, `remote`, which holds the
+    /// group's second rank on a host of its own, and with `head` as the head of its session with
+    /// the buffer pool. Returns the engine's loop and the daemon's end of its process connection.
+    fn serving_with(
+        scheduler: SchedulerThread,
+        remote: &Arc<Remote>,
+        head: Option<crate::storage::client::StorageClient>,
+    ) -> (EpochLoop, Connection) {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The peer process holds the group's second rank, on a host of its own.
+        let mut launch = testkit::serving::launch();
+        let mut peer_rank = launch.engine_config.parallel.worker_groups[0].ranks[0].clone();
+        peer_rank.host = PEER_HOST.to_owned();
+        launch.engine_config.parallel.worker_groups[0]
+            .ranks
+            .push(peer_rank);
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: vec![scheduler],
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    vec![(vec![GroupId(0)], Arc::clone(remote))],
+                )),
+                head,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Serving;
+
+        (main, Connection::new(daemon_process).unwrap())
+    }
+
     /// An engine that serves with one scheduler ([`idle_scheduler`]) and one peer process,
     /// which counts in `released` the `ReleaseStepPages` it is asked and answers each with one
     /// mebibyte released on its device 0. Returns the engine's loop, the daemon's end of its
@@ -1863,78 +1946,14 @@ mod tests {
         let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
         let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
 
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        // The peer process holds the group's second rank, on a host of its own.
-        let mut launch = testkit::serving::launch();
-        let mut peer_rank = launch.engine_config.parallel.worker_groups[0].ranks[0].clone();
-        peer_rank.host = PEER_HOST.to_owned();
-        launch.engine_config.parallel.worker_groups[0]
-            .ranks
-            .push(peer_rank);
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
         let (scheduler, draining) = idle_scheduler();
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: vec![scheduler],
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
+        let (main, daemon) = serving_with(scheduler, &remote, None);
 
         let close = move || {
             remote.close();
             peer_thread.join().unwrap();
         };
-        (
-            main,
-            Connection::new(daemon_process).unwrap(),
-            draining,
-            close,
-        )
+        (main, daemon, draining, close)
     }
 
     /// The reports the engine sent the daemon so far, in order.
@@ -1951,6 +1970,180 @@ mod tests {
             }
         }
         kinds
+    }
+
+    /// A draining engine gave its request slots' step pages to the epoch that takes its requests.
+    /// When the Storage Server lifts a reclaim on one of its GPUs meanwhile, the engine maps no
+    /// step page again on any rank, its peers' included: the operations thread stays free for
+    /// the promotion a rollback sends, and the growth waits for that promotion.
+    #[test]
+    fn a_draining_engine_maps_no_step_pages_when_a_reclaim_is_lifted() {
+        use storage::runtime::{self, Class, Group, Medium, Open, Region};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        use crate::process::updates::operations::tests::{SEGMENT_UNITS, UNIT_BYTES};
+        use crate::storage::client::StorageClient;
+
+        const GPU: [u8; 16] = [7; 16];
+
+        // The engine's session: one KV region and the slots region of its one group, whose
+        // step pages a peer process maps.
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("connect head");
+        head.open(Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: SEGMENT_UNITS,
+                    limit: SEGMENT_UNITS,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        SEGMENT_UNITS,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 64,
+                    limit: 65,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: GroupId(0),
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        })
+        .expect("open session");
+
+        // The peer holds no mapped step page, as after the drain's release, and counts the
+        // `GrowStepPages` it is asked.
+        let grown = Arc::new(AtomicUsize::new(0));
+        let grown_by_peer = Arc::clone(&grown);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                let reply = match request {
+                    MainProcessRequest::Data {
+                        operation: DataOperation::MappedStepSlots { .. },
+                    } => OperatedReply::Count(0),
+                    MainProcessRequest::Data {
+                        operation: DataOperation::GrowStepPages,
+                    } => {
+                        grown_by_peer.fetch_add(1, Ordering::AcqRel);
+                        OperatedReply::Count(1)
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                };
+                channel
+                    .deliver(&FromPeer {
+                        id,
+                        response: MainProcessResponse::Operated { reply },
+                    })
+                    .expect("deliver the peer's reply");
+            }
+        });
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        // A scheduler that answers every resize with the units it is asked for.
+        let (inbox, messages) = crossbeam_channel::unbounded::<crate::scheduler::Message>();
+        let (outputs_open, outputs) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(move || {
+            let _outputs_open = outputs_open;
+            for message in messages {
+                if let crate::scheduler::Message::Resize(_, units, reply) = message {
+                    let _ = reply.send(units);
+                }
+            }
+        });
+        let scheduler = SchedulerThread {
+            inbox,
+            outputs,
+            thread,
+        };
+
+        let (mut main, _daemon) = serving_with(scheduler, &remote, Some(head));
+        let done = main.jobs.completions();
+        main.lifecycle = Lifecycle::Draining;
+
+        main.on_lift_reclaim(GPU);
+
+        // Whatever the lift queued on the operations thread has run once a job queued behind it
+        // has.
+        let (flushed, flush) = crossbeam_channel::bounded(1);
+        main.dispatch(FnJob::new(
+            Lane::Serial,
+            || (),
+            move |(), _| {
+                let _ = flushed.send(());
+            },
+        ));
+        while flush.try_recv().is_err() {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("the operations thread is free");
+            finish.apply(&mut main);
+        }
+
+        assert_eq!(
+            grown.load(Ordering::Acquire),
+            0,
+            "a draining engine maps no step page again"
+        );
+        assert_eq!(main.lifecycle, Lifecycle::Draining);
+
+        drop(main);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(server);
     }
 
     #[test]
