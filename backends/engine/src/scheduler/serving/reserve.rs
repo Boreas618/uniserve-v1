@@ -1307,6 +1307,28 @@ impl Scheduler {
             return u64::from(!in_flight_demoting.is_empty());
         }
 
+        // Which blocks the reserve takes, by the first bytes of their keys and how long ago each
+        // was published, for the debug record below: it tells a prompt's cached chain from a
+        // running request's decode blocks.
+        let taken: Vec<(String, u128)> = if tracing::enabled!(tracing::Level::DEBUG) {
+            let now = self.clock.now();
+            offered
+                .iter()
+                .filter_map(|&(block, _)| {
+                    let key = self.blocks.catalogue.key_of(block)?;
+                    let age = self
+                        .blocks
+                        .catalogue
+                        .published_at(block)
+                        .map_or(0, |at| now.saturating_duration_since(at).as_millis());
+                    let prefix: String = key.0[..6].iter().map(|b| format!("{b:02x}")).collect();
+                    Some((prefix, age))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut demoted: u64 = 0;
         let mut demote_offered: Vec<(usize, Key, Places)> = Vec::new();
         let mut reclaim_offered: Vec<(usize, Option<Key>, Places)> = Vec::new();
@@ -1350,6 +1372,7 @@ impl Scheduler {
             ?wanted,
             evicted,
             demoted,
+            ?taken,
             "the page reserve evicted or demoted released blocks"
         );
 
