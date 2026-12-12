@@ -2885,7 +2885,8 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
 /// from its lowest borrowed one (its floor) on. With a running request's page past the floor, the
 /// release plan lists the read-only half's tail segment held by that request; once the request was
 /// handed over, the release of that segment gives the borrowed handles back, maps the writable
-/// half's own handles again and releases the segment.
+/// half's own handles again and releases the segment. A standing lend no planned object names is
+/// listed in the plan's lends.
 #[test]
 fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_over() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2916,6 +2917,11 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
     let holder = RequestKey {
         origin: 1,
         request: 77,
+    };
+    // A request whose lend stands while none of its pages lies in a segment the plan lists.
+    let standing = RequestKey {
+        origin: 1,
+        request: 78,
     };
 
     // `rw_slots = [RW(100), RW(101), RO(3), RO(2), RW(102), RW(103)]`, `ro_slots = [RO(0), RO(1)]`:
@@ -2962,7 +2968,7 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
     // pool's operations and keeps the plans and the commands done it is told.
     let peer_pool = Arc::new(Mutex::new(pool));
     let peer_pool_bg = Arc::clone(&peer_pool);
-    let stated: Arc<Mutex<Vec<Vec<ReleaseStep>>>> = Arc::default();
+    let stated: Arc<Mutex<Vec<(Vec<ReleaseStep>, Vec<RequestKey>)>>> = Arc::default();
     let stated_bg = Arc::clone(&stated);
     let done: Arc<Mutex<Vec<u64>>> = Arc::default();
     let done_bg = Arc::clone(&done);
@@ -3100,8 +3106,11 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                 DataOperation::ReclaimGpuInfo { .. } => {
                     OperatedReply::ReclaimGpuInfo(crate::storage::client::ReclaimGpuInfo::default())
                 }
-                DataOperation::ReportReleasePlan { steps, .. } => {
-                    stated_bg.lock().unwrap().push(steps.clone());
+                DataOperation::ReportReleasePlan { steps, lends, .. } => {
+                    stated_bg
+                        .lock()
+                        .unwrap()
+                        .push((steps.clone(), lends.clone()));
                     OperatedReply::Unit
                 }
                 DataOperation::ReportCommandDone { command, .. } => {
@@ -3209,7 +3218,7 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                     let _ = reply.send(vec![found; starts.len()]);
                 }
                 Message::Lends(reply) => {
-                    let _ = reply.send(Vec::new());
+                    let _ = reply.send(vec![holder, standing]);
                 }
                 Message::DemoteUnheld(_, _, reply) => {
                     let _ = reply.send(DemotedUnheld::default());
@@ -3240,7 +3249,10 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
     // The plan of one segment's bytes lists the read-only half's tail segment, held by the
     // request whose page lies past the writable half's floor; nothing was given back yet.
     handover::describe_release(&parts, gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES).unwrap();
-    let steps = stated.lock().unwrap().pop().expect("the plan is stated");
+    let (steps, lends) = stated.lock().unwrap().pop().expect("the plan is stated");
+    // Of the two standing lends, the plan names the holder of its object; the other lend is
+    // listed apart, for the Storage Server to hand over before it refuses for retirement.
+    assert_eq!(lends, vec![standing]);
     let first = steps.first().expect("the plan lists the read-only tail");
     assert_eq!(first.chain, Some(u64::from(ro_num)));
     assert_eq!(first.bytes, u64::from(SEGMENT_UNITS) * UNIT_BYTES);
