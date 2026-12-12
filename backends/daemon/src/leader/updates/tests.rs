@@ -2928,7 +2928,6 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
                         session: 1,
                         owner: 1,
                         tokens: 4,
-                        stored: 0,
                         root: None,
                     }),
                 },

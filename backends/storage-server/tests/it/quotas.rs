@@ -13,7 +13,7 @@ use crate::server::{
 
 /// Connects the head of an engine epoch that speaks version 59 as `role`: a demand on its epoch
 /// is asked of it with a reclaim pass (`Event::Reclaim`), as during the rolling update to builds
-/// of version 62, whose leaving epochs state release plans instead (`plans.rs`).
+/// of version 63, whose leaving epochs state release plans instead (`plans.rs`).
 fn pass_head(socket: &std::path::Path, role: Role) -> ::storage::Result<Client> {
     Client::connect_speaking(socket, role, service::Versions::new(59, 59))
 }

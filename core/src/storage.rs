@@ -351,18 +351,20 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 21 alone
-/// (21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
-/// streaming block-by-block follow transfers).
+/// The versions of the buffer-pool runtime interface this build speaks: 21 through 22.
+/// 21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
+/// streaming block-by-block follow transfers. 22 adds the swap of a lent owner's blocks to host
+/// memory (`Request::SwapOut`, record 29); a session of version 21 sends none, and its records
+/// read alike in both.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 21,
+        VERSIONS.spec_newest() == 22,
 {
     Versions {
         oldest: 21,
-        newest: 21,
+        newest: 22,
     }
 }
 
@@ -968,6 +970,28 @@ pub enum Request {
         class: u8,
         at: u32,
         count: u32,
+    },
+    /// The lent owner `owner` swaps its blocks out to host memory: every position keeps its
+    /// owner and its table, and the block it names moves from device memory to the host region
+    /// its class binds (`Class::host`). A private block (a running request's tail among them) is
+    /// copied into a private host block; a shared block is replaced by its key's host copy, which
+    /// the request then pins, so that requests sharing a prefix hold one host copy of it: the
+    /// key's existing host copy when every epoch may use it and it is valid in the group's host
+    /// parts of the class, otherwise a new one the swap copies and caches. The device blocks are
+    /// let go once the copies landed; a shared block's device copy stays cached for its other
+    /// holders. The lend must stand and nothing may read it (no import of this pool, no borrow of
+    /// another host's server, no swap already running): an import reads the pages the lend
+    /// names, which must not change while it runs.
+    ///
+    /// Responded to with `Completion::Copy` when copies are needed: the group's workers copy
+    /// each device block into its host block and end the copies with a `Finish` naming this
+    /// request, which completes `Done` once the stamps it names are reached; the positions then
+    /// name their host blocks. Responded to with `Done` at once when no position needs a copy,
+    /// and with `Shortage` when the host regions hold no room for every copy, changing nothing.
+    /// Refused with `Cause::Copy` while something reads the lend, `Cause::Owner` for an owner
+    /// that is not lent, and `Cause::Class` for a class that binds no host region or host parts.
+    SwapOut {
+        owner: OwnerId,
     },
 }
 

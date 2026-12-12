@@ -1,10 +1,10 @@
-//! The release plans of leaving epochs whose engine heads speak version 62, and the commands the
+//! The release plans of leaving epochs whose engine heads speak version 63, and the commands the
 //! Storage Server sends them ([`HandoverBook`]).
 //!
 //! A demand of a deployment's epoch for device memory waits in the [`ReclaimQueue`] with the
 //! epochs it may take bytes from as targets, as at version 59. What differs is how a target that
 //! leaves its deployment is asked for the bytes. Where version 59 sends `Event::Reclaim` and waits
-//! for the head's best-effort pass, version 62 asks the head for its release plan of the GPU
+//! for the head's best-effort pass, version 63 asks the head for its release plan of the GPU
 //! (`Event::DescribeRelease`), and decides on the plan exactly: it commands the release of the
 //! named objects that release now (`Event::Release`), commands a named request to be handed over
 //! (`Event::Hand`), asks for the next part of an incomplete plan, or ends the target's part in the
@@ -15,7 +15,7 @@
 //! The plan of an epoch ends when the epoch no longer leaves or its demand on the GPU lifts
 //! (`Event::LiftReclaim`), and with it the commands not yet done. A version 59 head and an epoch
 //! that does not leave keep the version 59 coordination during the rolling update of resident
-//! services; the build that speaks version 62 alone removes it.
+//! services; the build that speaks version 63 alone removes it.
 //!
 //! [`ReclaimQueue`]: hlse_core::device_storage::ReclaimQueue
 
@@ -51,7 +51,7 @@ struct Command {
     hand: Option<RequestKey>,
 }
 
-/// The release plans of the leaving epochs whose heads speak version 62.
+/// The release plans of the leaving epochs whose heads speak version 63.
 #[derive(Debug, Default)]
 pub(super) struct Plans {
     plans: BTreeMap<Leaving, Plan>,
@@ -84,7 +84,7 @@ impl Plans {
 
 impl Server {
     /// Whether the demand on `(gpu, deployment, epoch)` is answered by its head's release plan:
-    /// the epoch leaves its deployment and its head `head` speaks version 62.
+    /// the epoch leaves its deployment and its head `head` speaks version 63.
     pub(super) fn answers_by_plan(
         &self,
         head: ClientId,

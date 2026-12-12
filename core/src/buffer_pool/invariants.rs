@@ -2038,6 +2038,272 @@ pub(crate) open spec fn imported_sources_wf(
         imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], blocks, owners, sessions)
 }
 
+/// Whether `block` holds units of a host region: a block of runs lies in the region of its first
+/// run (every run of a block is of one region), and a paged block's pages lie in a device arena.
+pub(crate) open spec fn block_on_host(block: Block, regions: Seq<Region>) -> bool {
+    &&& block.paged.is_none()
+    &&& block.runs@.len() > 0
+    &&& (block.runs@[0].region as int) < regions.len()
+    &&& regions[block.runs@[0].region as int].tier == crate::storage::Medium::Host
+}
+
+/// Whether `owner`'s table of class `c` names, at position `p`, a live block lying in a host
+/// region.
+pub(crate) open spec fn owner_names_host(
+    owner: Owner,
+    c: int,
+    p: u32,
+    blocks: Seq<Option<Block>>,
+    regions: Seq<Region>,
+) -> bool {
+    &&& 0 <= c < owner.tables@.len()
+    &&& match table_lookup_spec(owner.tables@[c]@, p) {
+        Some(h) => {
+            let b = h.block_id_spec();
+            &&& (b as int) < blocks.len()
+            &&& blocks[b as int].is_some()
+            &&& block_on_host(blocks[b as int].unwrap(), regions)
+        }
+        None => false,
+    }
+}
+
+/// Host isolation (P9): only a lent owner's table names a block lying in a host region, so a
+/// block a swap moved to host memory ([`crate::storage::Request::SwapOut`]) is read by imports
+/// alone and never by a step's kernels. A lent owner is `moving` from its `Lend` on, and every
+/// request but a `Detach` refuses a moving owner (`Workload::settled`), so no step names it; its
+/// lend ends only with the owner ([`BufferPool::give_back`], [`BufferPool::detach`], a session's
+/// close), so no owner outlives its lend holding a host block.
+#[verifier::opaque]
+pub(crate) open spec fn host_blocks_lent_wf(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    lends: Set<(ClientId, OwnerId)>,
+    blocks: Seq<Option<Block>>,
+    regions: Seq<Region>,
+) -> bool {
+    forall|o: (ClientId, OwnerId), c: int, p: u32|
+        owners.dom().contains(o) && #[trigger] owner_names_host(owners[o], c, p, blocks, regions)
+            ==> lends.contains(o)
+}
+
+/// [`host_blocks_lent_wf`] carries over any change after which every owner naming a host block at
+/// a position is lent, either because it is lent now or because it named a host block there
+/// before the change, when it was lent, and stays lent.
+pub(crate) proof fn lemma_host_blocks_lent(
+    owners1: Map<(ClientId, OwnerId), Owner>,
+    lends1: Set<(ClientId, OwnerId)>,
+    blocks1: Seq<Option<Block>>,
+    regions1: Seq<Region>,
+    owners2: Map<(ClientId, OwnerId), Owner>,
+    lends2: Set<(ClientId, OwnerId)>,
+    blocks2: Seq<Option<Block>>,
+    regions2: Seq<Region>,
+)
+    requires
+        host_blocks_lent_wf(owners1, lends1, blocks1, regions1),
+        forall|o: (ClientId, OwnerId), c: int, p: u32|
+            owners2.dom().contains(o) && #[trigger] owner_names_host(owners2[o], c, p, blocks2, regions2)
+                ==> lends2.contains(o) || (
+                    owners1.dom().contains(o)
+                        && owner_names_host(owners1[o], c, p, blocks1, regions1)
+                        && (lends1.contains(o) ==> lends2.contains(o))
+                ),
+    ensures
+        host_blocks_lent_wf(owners2, lends2, blocks2, regions2),
+{
+    reveal(host_blocks_lent_wf);
+    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+        owners2.dom().contains(o) && #[trigger] owner_names_host(owners2[o], c, p, blocks2, regions2)
+        implies lends2.contains(o)
+    by {
+        if !lends2.contains(o) {
+            assert(owner_names_host(owners1[o], c, p, blocks1, regions1));
+            assert(lends1.contains(o));
+        }
+    };
+}
+
+/// [`host_blocks_lent_wf`] carries over a change of class `class` of owner `okey`'s tables in which
+/// every position that names a host block named one before or belongs to a lent owner.
+pub(crate) proof fn lemma_host_blocks_lent_table(
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    okey: (ClientId, OwnerId),
+    new_owner: Owner,
+    class: int,
+    lends: Set<(ClientId, OwnerId)>,
+    blocks: Seq<Option<Block>>,
+    regions: Seq<Region>,
+)
+    requires
+        host_blocks_lent_wf(pre, lends, blocks, regions),
+        pre.dom().contains(okey),
+        post == pre.insert(okey, new_owner),
+        new_owner.tables@.len() == pre[okey].tables@.len(),
+        forall|c: int| 0 <= c < new_owner.tables@.len() && c != class
+            ==> #[trigger] new_owner.tables@[c] == pre[okey].tables@[c],
+        forall|p: u32| #[trigger] owner_names_host(new_owner, class, p, blocks, regions)
+            ==> owner_names_host(pre[okey], class, p, blocks, regions) || lends.contains(okey),
+    ensures
+        host_blocks_lent_wf(post, lends, blocks, regions),
+{
+    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+        post.dom().contains(o) && #[trigger] owner_names_host(post[o], c, p, blocks, regions)
+        implies lends.contains(o) || (
+            pre.dom().contains(o)
+                && owner_names_host(pre[o], c, p, blocks, regions)
+                && (lends.contains(o) ==> lends.contains(o))
+        )
+    by {
+        if o == okey && c != class {
+            assert(new_owner.tables@[c] == pre[okey].tables@[c]);
+        }
+    };
+    lemma_host_blocks_lent(pre, lends, blocks, regions, post, lends, blocks, regions);
+}
+
+/// [`host_blocks_lent_wf`] carries over the insertion of `held` at position `pos` of class `class`
+/// of owner `okey`'s tables, which names a host block only for a lent owner.
+pub(crate) proof fn lemma_host_blocks_lent_insert(
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    okey: (ClientId, OwnerId),
+    new_owner: Owner,
+    class: int,
+    pos: u32,
+    held: Held,
+    lends: Set<(ClientId, OwnerId)>,
+    blocks: Seq<Option<Block>>,
+    regions: Seq<Region>,
+)
+    requires
+        host_blocks_lent_wf(pre, lends, blocks, regions),
+        pre.dom().contains(okey),
+        post == pre.insert(okey, new_owner),
+        new_owner.tables@.len() == pre[okey].tables@.len(),
+        forall|c: int| 0 <= c < new_owner.tables@.len() && c != class
+            ==> #[trigger] new_owner.tables@[c] == pre[okey].tables@[c],
+        0 <= class < new_owner.tables@.len() ==> {
+            &&& table_lookup_spec(new_owner.tables@[class]@, pos) == Some(held)
+            &&& forall|p: u32| p != pos ==> #[trigger] table_lookup_spec(new_owner.tables@[class]@, p)
+                == table_lookup_spec(pre[okey].tables@[class]@, p)
+        },
+        ((held.block_id_spec() as int) < blocks.len()
+            && blocks[held.block_id_spec() as int].is_some()
+            && block_on_host(blocks[held.block_id_spec() as int].unwrap(), regions))
+            ==> lends.contains(okey),
+    ensures
+        host_blocks_lent_wf(post, lends, blocks, regions),
+{
+    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+        post.dom().contains(o) && #[trigger] owner_names_host(post[o], c, p, blocks, regions)
+        implies lends.contains(o) || (
+            pre.dom().contains(o)
+                && owner_names_host(pre[o], c, p, blocks, regions)
+                && (lends.contains(o) ==> lends.contains(o))
+        )
+    by {
+        if o == okey {
+            if c != class {
+                assert(new_owner.tables@[c] == pre[okey].tables@[c]);
+            } else if p != pos {
+                assert(table_lookup_spec(new_owner.tables@[class]@, p)
+                    == table_lookup_spec(pre[okey].tables@[class]@, p));
+            }
+        }
+    };
+    lemma_host_blocks_lent(pre, lends, blocks, regions, post, lends, blocks, regions);
+}
+
+/// [`host_blocks_lent_wf`] carries over a change of the owners that keeps every lend, block and
+/// region, in which every owner either keeps the tables it had or holds empty tables (a new
+/// owner): no owner names a host block it did not name before.
+pub(crate) proof fn lemma_host_blocks_lent_owners(
+    owners1: Map<(ClientId, OwnerId), Owner>,
+    owners2: Map<(ClientId, OwnerId), Owner>,
+    lends: Set<(ClientId, OwnerId)>,
+    blocks: Seq<Option<Block>>,
+    regions: Seq<Region>,
+)
+    requires
+        host_blocks_lent_wf(owners1, lends, blocks, regions),
+        forall|o: (ClientId, OwnerId)| #[trigger] owners2.dom().contains(o) ==> (
+            (owners1.dom().contains(o) && owners2[o].tables@ == owners1[o].tables@)
+                || forall|c: int| 0 <= c < owners2[o].tables@.len() ==> (#[trigger] owners2[o].tables@[c])@.len() == 0
+        ),
+    ensures
+        host_blocks_lent_wf(owners2, lends, blocks, regions),
+{
+    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+        owners2.dom().contains(o) && #[trigger] owner_names_host(owners2[o], c, p, blocks, regions)
+        implies lends.contains(o) || (
+            owners1.dom().contains(o)
+                && owner_names_host(owners1[o], c, p, blocks, regions)
+                && (lends.contains(o) ==> lends.contains(o))
+        )
+    by {
+        if !(owners1.dom().contains(o) && owners2[o].tables@ == owners1[o].tables@) {
+            assert(owners2[o].tables@[c]@.len() == 0);
+            assert(!table_has_pos(owners2[o].tables@[c]@, p));
+        }
+    };
+    lemma_host_blocks_lent(owners1, lends, blocks, regions, owners2, lends, blocks, regions);
+}
+
+/// [`host_blocks_lent_wf`] carries over a change that keeps every owner's tables and every lend
+/// and changes no live block's runs nor any region's tier: every block an owner names lies where
+/// it lay.
+pub(crate) proof fn lemma_host_blocks_lent_runs_kept(
+    owners1: Map<(ClientId, OwnerId), Owner>,
+    owners2: Map<(ClientId, OwnerId), Owner>,
+    lends: Set<(ClientId, OwnerId)>,
+    blocks1: Seq<Option<Block>>,
+    regions1: Seq<Region>,
+    blocks2: Seq<Option<Block>>,
+    regions2: Seq<Region>,
+)
+    requires
+        host_blocks_lent_wf(owners1, lends, blocks1, regions1),
+        owners2.dom() == owners1.dom(),
+        forall|o: (ClientId, OwnerId)| #[trigger] owners2.dom().contains(o)
+            ==> owners2[o].tables@ == owners1[o].tables@,
+        regions_tiers_kept(regions1, regions2),
+        forall|b: int| 0 <= b < blocks2.len() && (#[trigger] blocks2[b]).is_some() ==> {
+            &&& b < blocks1.len()
+            &&& blocks1[b].is_some()
+            &&& blocks2[b].unwrap().runs@ == blocks1[b].unwrap().runs@
+            &&& blocks2[b].unwrap().paged == blocks1[b].unwrap().paged
+        },
+        forall|b: int| 0 <= b < blocks1.len() && (#[trigger] blocks1[b]).is_some()
+            && blocks1[b].unwrap().runs@.len() > 0
+            ==> (blocks1[b].unwrap().runs@[0].region as int) < regions1.len(),
+    ensures
+        host_blocks_lent_wf(owners2, lends, blocks2, regions2),
+{
+    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+        owners2.dom().contains(o) && #[trigger] owner_names_host(owners2[o], c, p, blocks2, regions2)
+        implies lends.contains(o) || (
+            owners1.dom().contains(o)
+                && owner_names_host(owners1[o], c, p, blocks1, regions1)
+                && (lends.contains(o) ==> lends.contains(o))
+        )
+    by {
+        assert(owners2[o].tables@ == owners1[o].tables@);
+        let h = table_lookup_spec(owners2[o].tables@[c]@, p).unwrap();
+        let b = h.block_id_spec();
+        assert(blocks2[b as int].is_some());
+        let r = blocks1[b as int].unwrap().runs@[0].region as int;
+        assert(regions2[r].tier == regions1[r].tier);
+    };
+    lemma_host_blocks_lent(owners1, lends, blocks1, regions1, owners2, lends, blocks2, regions2);
+}
+
+/// Every region of `regions1` keeps its tier in `regions2`, which holds at least as many regions.
+pub(crate) open spec fn regions_tiers_kept(regions1: Seq<Region>, regions2: Seq<Region>) -> bool {
+    &&& regions1.len() <= regions2.len()
+    &&& forall|r: int| 0 <= r < regions1.len() ==> (#[trigger] regions2[r]).tier == regions1[r].tier
+}
+
 /// Bijection invariant linking [`BufferPool::imported_sources`] (`ImportSourceKey -> BlockId`)
 /// and its O(1) reverse index [`BufferPool::imported_by_block`] (`BlockId -> ImportSourceKey`).
 #[verifier::opaque]
@@ -2354,6 +2620,7 @@ pub(crate) fn sync_immutable_partners(
             &&& post.free_units_spec() == pre.free_units_spec()
             &&& post.memory_spec() == pre.memory_spec()
             &&& post.closed_spec() == pre.closed_spec()
+            &&& post.tier == pre.tier
         },
         immutable_partners_wf(final(regions)@, groups.vals_spec()),
 {
@@ -2375,6 +2642,7 @@ pub(crate) fn sync_immutable_partners(
                 &&& cur.free_units_spec() == pre.free_units_spec()
                 &&& cur.memory_spec() == pre.memory_spec()
                 &&& cur.closed_spec() == pre.closed_spec()
+                &&& cur.tier == pre.tier
             },
             forall|i: int| 0 <= i < r ==> (#[trigger] regions@[i]).immutable_partner is None,
         decreases regions@.len() - r,
@@ -2408,6 +2676,7 @@ pub(crate) fn sync_immutable_partners(
                 &&& cur.free_units_spec() == pre.free_units_spec()
                 &&& cur.memory_spec() == pre.memory_spec()
                 &&& cur.closed_spec() == pre.closed_spec()
+                &&& cur.tier == pre.tier
             },
             forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
                 Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
@@ -2444,6 +2713,7 @@ pub(crate) fn sync_immutable_partners(
                     &&& cur.free_units_spec() == pre.free_units_spec()
                     &&& cur.memory_spec() == pre.memory_spec()
                     &&& cur.closed_spec() == pre.closed_spec()
+                &&& cur.tier == pre.tier
                 },
                 forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
                     Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),

@@ -85,7 +85,6 @@ fn generation() -> GenerationRequest {
             session: 1,
             owner: 5,
             tokens: 64,
-            stored: 0,
             root: None,
         }),
         extras: BTreeMap::from([
@@ -272,7 +271,6 @@ fn events_come_back_from_their_messages_unchanged() {
                 session: 3,
                 owner: 17,
                 tokens: 129,
-                stored: 2,
                 root: Some([7; 32]),
             }),
         },

@@ -277,21 +277,31 @@ use crate::runtime::{Open, Opened};
 /// In version 61 a head's connection takes the deployment's claim over from the connection that
 /// holds it ([`Request::TakeClaim`]), so that the daemon's claim speaks the newest version both
 /// images speak once either of them changed image.
-/// In version 62 the server answers a demand of a deployment's epoch for device memory that a
-/// leaving epoch of the deployment holds with one of three answers, never by waiting to see what
-/// a reclaim pass frees: it asks the leaving epoch's head for a release plan of the GPU
-/// ([`Event::DescribeRelease`], [`Request::ReleasePlan`]); it grants the demand from the free
-/// quota and the plan's objects that release now, which it commands the head to release
+/// In version 62 ([`TAIL_PAGES`]) a head's segment query may name the pages of a device arena's
+/// tail ([`Request::Segments`] with [`TailPages`]), which the server resolves to the cached blocks
+/// they hold ([`Response::Cached`]). A connection of version 62 is one a server that ignores the
+/// tail of a segment query does not speak, so such a server refuses to succeed one that serves it
+/// (`storage_server::server::succession`) instead of answering its reclaim with the whole segment
+/// table; no request of an older version is answered differently.
+/// In version 63 ([`RELEASE_PLANS`]) the server answers a demand of a deployment's epoch for
+/// device memory that a leaving epoch of the deployment holds with one of three answers, never by
+/// waiting to see what a reclaim pass frees: it asks the leaving epoch's head for a release plan
+/// of the GPU ([`Event::DescribeRelease`], [`Request::ReleasePlan`]); it grants the demand from
+/// the free quota and the plan's objects that release now, which it commands the head to release
 /// ([`Event::Release`]); it commands the head to hand a named request over first
 /// ([`Event::Hand`]); or it refuses the demand with the exact shortfall ([`Response::Refused`]).
 /// The head reports each command done ([`Request::CommandDone`]). A head that agreed on an
 /// earlier version keeps the reclaim coordination of version 51 while resident services roll
 /// over to builds of this version.
-pub const VERSIONS: service::Versions = service::Versions::new(59, 62);
+pub const VERSIONS: service::Versions = service::Versions::new(59, RELEASE_PLANS);
+
+/// The protocol version from which a head's segment query resolves the cached blocks in the pages
+/// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
+pub const TAIL_PAGES: u32 = 62;
 
 /// The first version whose engine heads state release plans and whose servers answer a leaving
 /// epoch's part in a demand from them ([`Event::DescribeRelease`]).
-pub const RELEASE_PLANS: u32 = 62;
+pub const RELEASE_PLANS: u32 = 63;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -1032,7 +1042,7 @@ pub enum Request {
     /// waiting on the head's epoch alone are refused with `reason`. Responded with
     /// [`Response::ReclaimNoted`].
     ReclaimFailed { gpu: [u8; 16], reason: String },
-    /// From an engine head (version 62): the release plan of its epoch on `gpu`, answering
+    /// From an engine head (version 63): the release plan of its epoch on `gpu`, answering
     /// [`Event::DescribeRelease`]: the objects its regions and step pages give back for its epoch
     /// alone, tail first in the only order they can be released, each with its exact bytes and the
     /// requests that hold pages in it; what releases only when the epoch retires is not listed.
@@ -1046,7 +1056,7 @@ pub enum Request {
         steps: Vec<ReleaseStep>,
         complete: bool,
     },
-    /// From an engine head (version 62): the command `command` on `gpu` ([`Event::Release`],
+    /// From an engine head (version 63): the command `command` on `gpu` ([`Event::Release`],
     /// [`Event::Hand`]) is done. After a release the named objects' storage left the head's
     /// epoch; after a hand over the request holds nothing in the objects of the plan. Responded with
     /// [`Response::ReclaimNoted`].
@@ -1061,10 +1071,11 @@ pub enum Request {
     ExpirePending { deployment: String, epoch: u64 },
     /// From the connection that opened its engine's session, on the host (version 53): read the
     /// authoritative segment table currently held by the buffer pool for the memory space of
-    /// device region `region`. A head may instead resolve the pages it
-    /// needs to release, in which case it requires [`Response::Cached`].
-    /// A server unaware of the optional field returns [`Response::Segments`],
-    /// which cannot establish that the tail is safe to release.
+    /// device region `region`. From version 62 ([`TAIL_PAGES`]) a head may instead name the pages
+    /// of the tail it needs to release (`tail`), which the server answers with
+    /// [`Response::Cached`]. A server before version 62 ignores the field and answers
+    /// [`Response::Segments`], which cannot establish that the tail is safe to release; such a
+    /// server never serves a connection of version 62.
     Segments {
         region: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1342,7 +1353,7 @@ pub enum Response {
     WindowSettled(Usage),
     /// A [`Request::Reclaimed`] report was recorded.
     ReclaimNoted,
-    /// A demand for device memory is refused (version 62): `shortfall` bytes are missing after
+    /// A demand for device memory is refused (version 63): `shortfall` bytes are missing after
     /// everything the deployment's leaving epoch can give, and with `retirement` that epoch's
     /// retirement would give them. A requester grows again when the leaving epoch retires.
     Refused {
@@ -1387,14 +1398,17 @@ pub enum Response {
 
 impl Response {
     /// Reads the reply to a segment query carrying [`TailPages`].
-    /// A peer that ignored the optional query has not identified any
-    /// block, so the engine must refuse the reclaim before releasing pages.
+    /// A server that answers with its segment table ignored the tail, as only a server before
+    /// version [`TAIL_PAGES`] does: it has not identified any block, so the engine must refuse the
+    /// reclaim before releasing pages.
     pub fn into_cached_blocks(self) -> crate::Result<Vec<CachedBlock>> {
         match self {
             Self::Cached { blocks } => Ok(blocks),
-            Self::Segments { .. } => Err(crate::Error::Protocol(
-                "the storage server cannot resolve cached blocks in a segment tail".into(),
-            )),
+            Self::Segments { .. } => Err(crate::Error::Protocol(format!(
+                "the storage server answered a segment tail's pages with its segment table, as a \
+                 server before protocol version {TAIL_PAGES} does, so no cached block of the tail \
+                 is known"
+            ))),
             _ => Err(crate::Error::Protocol(
                 "expected a cache block listing".into(),
             )),
@@ -1557,15 +1571,15 @@ pub enum Event {
     /// blocks to a temporary host region and withdrawing freed tail segments).
     Reclaim { gpu: [u8; 16], bytes: u64 },
     /// To an engine head (version 51): no pending demand remains on `gpu`; lift any temporary
-    /// allocator bound and detach any temporary switch host region. From version 62 it also tells
+    /// allocator bound and detach any temporary switch host region. From version 63 it also tells
     /// the head of an epoch that no longer leaves its deployment (given up, serving again after a
     /// rollback, or retired) that its release plan on `gpu` and the commands not yet done are
     /// dropped, and the fences on the plan's objects are lifted.
     LiftReclaim { gpu: [u8; 16] },
-    /// To an engine head (version 62): state the release plan of the head's epoch on `gpu`
+    /// To an engine head (version 63): state the release plan of the head's epoch on `gpu`
     /// ([`Request::ReleasePlan`]); a demand of `need` bytes waits for it.
     DescribeRelease { gpu: [u8; 16], need: u64 },
-    /// To an engine head (version 62): release the plan's `objects` on `gpu`, which release now,
+    /// To an engine head (version 63): release the plan's `objects` on `gpu`, which release now,
     /// and report [`Request::CommandDone`] for `command`. The released bytes are booked to the
     /// epoch whose demand they grant.
     Release {
@@ -1573,7 +1587,7 @@ pub enum Event {
         command: u64,
         objects: Vec<u64>,
     },
-    /// To an engine head (version 62): hand `request` over to the deployment's other epoch now,
+    /// To an engine head (version 63): hand `request` over to the deployment's other epoch now,
     /// and report [`Request::CommandDone`] for `command` once the request holds nothing in the
     /// objects of the head's plan on `gpu`: in a region the other epoch shares, its committed
     /// blocks are taken over in place; otherwise its blocks are stored to the host and their

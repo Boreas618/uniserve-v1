@@ -1675,6 +1675,7 @@ impl Sessions {
             endpoint: None,
             runs: runs.to_vec(),
             layout,
+            host_part: None,
         };
         self.places.insert(place, rank);
         self.places_version += 1;
@@ -1722,6 +1723,7 @@ impl Sessions {
             endpoint: Some(endpoint.to_owned()),
             runs: runs.to_vec(),
             layout,
+            host_part: None,
         };
         self.places.insert(place, rank);
         self.places_version += 1;

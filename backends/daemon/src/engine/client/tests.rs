@@ -1638,7 +1638,6 @@ fn draining(lending: usize) -> (EngineClient, ScriptedEngine) {
                     session: 1,
                     owner: 1,
                     tokens: 4,
-                    stored: 0,
                     root: None,
                 }),
             }]

@@ -306,6 +306,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             lent.0,
             span(*at, *count as usize)
         ),
+        Request::SwapOut { owner } => format!("swapout o={}", owned(owner)),
         Request::Pin {
             owner,
             class,
@@ -835,6 +836,12 @@ impl BufferPool {
                     owner_name(client, owner),
                     "-".to_owned(),
                     Memories::NONE,
+                ),
+                Target::Swap { owner, at, .. } => (
+                    "swap",
+                    owner_name(client, owner),
+                    at.to_string(),
+                    copy.memory,
                 ),
                 Target::Entry { .. }
                     if copy

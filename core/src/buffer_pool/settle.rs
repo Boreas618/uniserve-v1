@@ -2266,6 +2266,7 @@ impl BufferPool {
             self.store.cache.lemma_wf_lens();
         }
         let ghost mut new_owner_ghost: Option<(usize, Owner)> = None;
+        let ghost pre_host_owners = self.workload.owners.map_view();
         if let Some(oidx) = match_oidx {
             let mut found = Owner {
                 group: GroupId(0),
@@ -2273,6 +2274,8 @@ impl BufferPool {
                 tables: Vec::new(),
                 moving: false,
             };
+            let ghost okey = self.workload.owners.keys_spec()[oidx as int];
+            let ghost pre_found_tables = self.workload.owners.vals_spec()[oidx as int].tables@;
             self.workload.owners.swap_val(oidx, &mut found);
             if (class as usize) < found.tables.len() {
                 let ghost pre_tbl = found.tables@[class as int]@;
@@ -2311,7 +2314,35 @@ impl BufferPool {
             proof {
                 new_owner_ghost = Some((oidx, found));
             }
+            let ghost new_found = found;
             self.workload.owners.swap_val(oidx, &mut found);
+            proof {
+                // The position keeps its block, now shared: every owner names the blocks it named
+                // (P9).
+                self.workload.owners.lemma_map_view_at(oidx as int);
+                assert(pre_host_owners.dom().contains(okey));
+                assert(pre_host_owners[okey].tables@ == pre_found_tables);
+                assert(self.workload.owners.map_view() =~= pre_host_owners.insert(okey, new_found));
+                assert forall|p: u32| #[trigger] owner_names_host(new_found, class as int, p, self.store.blocks@, self.topology.regions@)
+                    implies owner_names_host(pre_host_owners[okey], class as int, p, self.store.blocks@, self.topology.regions@)
+                        || self.handoffs.lends.dom_spec().contains(okey)
+                by {
+                    if (class as int) < pre_found_tables.len() && p != at {
+                        assert(table_lookup_spec(new_found.tables@[class as int]@, p)
+                            == table_lookup_spec(pre_found_tables[class as int]@, p));
+                    }
+                };
+                lemma_host_blocks_lent_table(
+                    pre_host_owners,
+                    self.workload.owners.map_view(),
+                    okey,
+                    new_found,
+                    class as int,
+                    self.handoffs.lends.dom_spec(),
+                    self.store.blocks@,
+                    self.topology.regions@,
+                );
+            }
         }
         let ghost pre_tk = self.store.trial_keys;
         let key = *self.store.cache.key_at(cidx);
