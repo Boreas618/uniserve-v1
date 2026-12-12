@@ -1545,7 +1545,7 @@ impl Scheduler {
 
     /// Per-arena byte sum of currently submitted in-flight imports across both cross-replica
     /// handoffs and intra-engine group migrations.
-    fn in_flight_import_needs(&self) -> HashMap<u32, u64> {
+    pub(super) fn in_flight_import_needs(&self) -> HashMap<u32, u64> {
         let mut in_flight: HashMap<u32, u64> = HashMap::new();
         for pending in self.handoff.imports.values() {
             if let Some(transfer) = pending.transfer()
@@ -1607,7 +1607,7 @@ impl Scheduler {
     }
 
     /// Whether request `req_id` is currently tracked as a cross-epoch drain continuation.
-    fn is_cross_epoch_request(&self, req_id: RequestId) -> bool {
+    pub(super) fn is_cross_epoch_request(&self, req_id: RequestId) -> bool {
         self.requests
             .get(&req_id)
             .is_some_and(|entry| self.is_cross_epoch_handoff(&entry.input))
@@ -1823,8 +1823,10 @@ impl Scheduler {
         in_flight: &HashMap<u32, u64>,
         pool_rejected: bool,
     ) -> Result<bool, Error> {
+        // A demand without an answer still gives the arena the bytes it asked for.
         if needs.is_empty()
             || self.below_reach(index)?
+            || self.demanding(needs)
             || needs.keys().any(|&arena| {
                 self.resizing(arena)
                     || self.arenas.is_expanding(arena)
@@ -2226,6 +2228,15 @@ impl Scheduler {
                 if self.expand_for_import_shortage(&needs, &in_flight) {
                     continue;
                 }
+                // A continuation of the leaving epoch lacks bytes only the leaving epoch holds:
+                // the import asks for exactly those and waits for the answer, which judges it
+                // again, while the group's pre-copy holders keep what continuations import.
+                if !is_move
+                    && self.is_cross_epoch_request(req_id)
+                    && self.demand_room(&needs, &in_flight)
+                {
+                    continue;
+                }
                 let cross_repr = !is_move
                     && self.requests.get(&req_id).is_some_and(|entry| {
                         entry
@@ -2600,7 +2611,12 @@ impl Scheduler {
             return;
         }
         // The group's pre-copy holders stay: each holds what a continuation imports, so giving
-        // them up frees no room the imports need without making them copy everything again.
+        // them up frees no room the imports need without making them copy everything again. A
+        // continuation of the leaving epoch asks it for exactly the bytes the import lacks and
+        // stays parked until the answer wakes it.
+        if !is_move && self.is_cross_epoch_request(req_id) && self.demand_room(&needs, &in_flight) {
+            return;
+        }
         if !is_move {
             self.yield_non_continuations_for_imports(index);
         }

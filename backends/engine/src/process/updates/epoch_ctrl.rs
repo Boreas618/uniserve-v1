@@ -1072,6 +1072,81 @@ impl EpochLoop {
         ));
     }
 
+    /// Handles a scheduler's `Output::Demand { region, bytes }` on the operations thread's serial
+    /// lane, off the scheduler and worker step loops: creates the region's next segments that
+    /// cover the bytes, which the Storage Server grants from the leaving epoch's release plan,
+    /// has every scheduler resize to them, and answers the demanding scheduler
+    /// (`Message::Answered`) after those resizes ([`epoch::answer_demand`]). Every demand is
+    /// answered: a failure of the work answers it refused with the whole demand as the
+    /// shortfall, since no growth is known then, and a partial unmap divergence also fails the
+    /// engine.
+    pub(in crate::process) fn demand(&mut self, scheduler: usize, region: u8, bytes: u64) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(inbox) = engine
+            .schedulers
+            .threads
+            .get(scheduler)
+            .map(|s| s.inbox.clone())
+        else {
+            return;
+        };
+        let Some(head) = engine.execution.head.clone() else {
+            let _ = inbox.send(crate::scheduler::Message::Answered {
+                region,
+                refusal: Some(crate::scheduler::Refusal {
+                    shortfall: bytes,
+                    cause: "this engine process holds no session with the buffer pool".to_owned(),
+                }),
+            });
+            return;
+        };
+        let schedulers = engine.inboxes();
+        let binding = Arc::clone(&engine.execution.binding);
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                let answer = epoch::answer_demand(&schedulers, &head, &binding, region, bytes);
+                let refusal = match &answer {
+                    Ok(refusal) => refusal.clone(),
+                    Err(error) => Some(crate::scheduler::Refusal {
+                        shortfall: bytes,
+                        cause: format!("{error:#}"),
+                    }),
+                };
+                // Sent after `answer_demand`'s resizes on the same inbox, so the scheduler reads
+                // the region's new room before the answer.
+                let _ = inbox.send(crate::scheduler::Message::Answered { region, refusal });
+                answer.map(drop)
+            },
+            move |result, proc: &mut EpochLoop| {
+                let Err(error) = result else {
+                    return;
+                };
+                if crate::error::has_partial_unmap(&error) {
+                    let reason = format!(
+                        "partial VMM unmap divergence while growing region {region} for a \
+                         demand of {bytes} bytes: {error:#}"
+                    );
+                    tracing::error!(scheduler, region, bytes, %reason);
+                    proc.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                } else {
+                    tracing::warn!(
+                        scheduler,
+                        region,
+                        bytes,
+                        error = %format!("{error:#}"),
+                        "growing a region for a demand of the taking epoch failed"
+                    );
+                }
+            },
+        ));
+    }
+
     /// `Drain`: every scheduler admits nothing more and steps its requests in flight until each
     /// ends by itself or the deadline ends it as migratable; an update no switch took is
     /// discarded. The drain begins on the operations thread, behind every job accepted before it

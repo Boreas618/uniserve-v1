@@ -99,7 +99,7 @@ pub(crate) use types::Budget;
 pub use types::{
     BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
     ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, ModelCheckpoint, Output,
-    SegmentHolders, StoreLoss, TailState, ceilings,
+    Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -210,6 +210,14 @@ pub enum Message {
     Resize(u8, u32, Sender<u32>),
     /// The region (by number) has growth outstanding toward `Some(units)`.
     Growing(u8, Option<u32>),
+    /// The engine head's answer to the scheduler's `Output::Demand` for device region `region`
+    /// (by number): `None` once the region grew by the bytes asked, its `Resize` sent before
+    /// this answer; otherwise the refusal with the bytes the region still lacks
+    /// ([`Scheduler::answered`]).
+    Answered {
+        region: u8,
+        refusal: Option<Refusal>,
+    },
     /// Sets the total physical units (`ro + rw + free`) backing the dual-arena pool whose mutable
     /// region is numbered `u8`, tagged with a monotonic mirror version (`u64`) so stale
     /// out-of-order receipts are rejected.
@@ -358,6 +366,7 @@ impl Message {
             Self::Flush(..) => "Flush",
             Self::Resize(..) => "Resize",
             Self::Growing(..) => "Growing",
+            Self::Answered { .. } => "Answered",
             Self::PoolCapacity(..) => "PoolCapacity",
             Self::PoolFree(..) => "PoolFree",
             Self::CancelExpand { .. } => "CancelExpand",
@@ -1210,6 +1219,7 @@ impl Scheduler {
             Message::Holders(region, starts, blocks, reply) => {
                 self.segment_holders(region, &starts, &blocks, reply);
             }
+            Message::Answered { region, refusal } => self.answered(region, refusal),
             Message::Fence(region, bytes) => self.set_fence(region, bytes),
             Message::Unfence => self.unfence(),
             Message::Hand(key, reply) => self.hand(key, reply),
