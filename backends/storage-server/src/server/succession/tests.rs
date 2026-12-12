@@ -108,6 +108,10 @@ struct Session {
 
 /// Opens a [`Session`] on the server at `socket`.
 fn session(socket: &std::path::Path) -> Session {
+    session_in(socket, runtime::VERSIONS).0
+}
+
+fn session_in(socket: &std::path::Path, versions: runtime::Versions) -> (Session, Option<u32>) {
     let region = |name: &str, units| Region {
         name: name.into(),
         tier: Medium::Device,
@@ -121,8 +125,8 @@ fn session(socket: &std::path::Path) -> Session {
         memory: String::new(),
     };
     let mut open = Open {
-        oldest: runtime::VERSIONS.oldest(),
-        newest: Some(runtime::VERSIONS.newest()),
+        oldest: versions.oldest(),
+        newest: Some(versions.newest()),
         epoch: 0,
         trial: false,
         regions: vec![region("units", 4), region("rows", 2)],
@@ -172,16 +176,20 @@ fn session(socket: &std::path::Path) -> Session {
     )
     .unwrap();
     let (opened, descriptors) = engine.open_pool(open).unwrap();
+    let version = opened.version;
     let pair = ::storage::QueuePair::open(descriptors.into_iter().next().unwrap(), true).unwrap();
     let completed = opened.registers[0].completed[0] as usize;
     let arena = u32::from(opened.regions[0].0);
-    Session {
-        _daemon: daemon,
-        engine,
-        pair,
-        completed,
-        arena,
-    }
+    (
+        Session {
+            _daemon: daemon,
+            engine,
+            pair,
+            completed,
+            arena,
+        },
+        version,
+    )
 }
 
 /// The pool's question to the queue pair's allocator, under request number 0, for one page: its
@@ -1500,7 +1508,10 @@ fn a_successor_writes_its_predecessors_image_format_until_the_update_commits() {
     let path = directory.path().join("storage.sock");
     let (listener, lock) = bound(&path);
     let mut predecessor = server_on(listener);
-    predecessor.image_format = older;
+    predecessor.hold_to(Previous {
+        format: older,
+        protocol: VERSIONS.newest(),
+    });
     let control = Arc::new(Control::new().unwrap());
     let thread = running(predecessor, Arc::clone(&control), lock);
     let Session {
@@ -1531,7 +1542,7 @@ fn a_successor_writes_its_predecessors_image_format_until_the_update_commits() {
     );
     assert_eq!(stated_format(&control), older);
 
-    control.commit();
+    control.commit().recv().unwrap();
     assert_eq!(stated_format(&control), FORMATS.newest());
 
     // A successor of the committed server takes the pool over in the newest format.
@@ -1541,6 +1552,55 @@ fn a_successor_writes_its_predecessors_image_format_until_the_update_commits() {
         completion(&mut pair),
         (RequestId(3), Completion::Listing { keys: Vec::new() })
     );
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A server taken over from a predecessor whose connections agreed on an older version of the
+/// storage protocol agrees no newer protocol version with a new connection until its owner tells
+/// it that the update committed, since the predecessor's build, which a rollback hands the server
+/// back to, does not speak the newer one; from then on a new connection agrees on the newest.
+/// Meanwhile, a target engine of the new build can still open its buffer-pool runtime session in
+/// `runtime::VERSIONS.newest()` while the server is held to the predecessor's protocol and image
+/// format (and a rollback closes that target session before handing the server back).
+#[test]
+fn a_successor_agrees_its_predecessors_protocol_until_the_update_commits() {
+    let older = VERSIONS.oldest();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let mut server = server_on(listener);
+    server.hold_to(Previous {
+        format: FORMATS.oldest(),
+        protocol: older,
+    });
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server, Arc::clone(&control), lock);
+    let head = || {
+        ::storage::Client::connect(
+            &path,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(head().version(), older);
+
+    // While held to `older` storage protocol and `FORMATS.oldest()` image format, a target engine
+    // offering only `runtime::VERSIONS.newest()` still opens its buffer-pool session.
+    let newest_only =
+        runtime::Versions::new(runtime::VERSIONS.newest(), runtime::VERSIONS.newest());
+    let (target, agreed) = session_in(&path, newest_only);
+    assert_eq!(target.engine.version(), older);
+    assert_eq!(agreed, Some(runtime::VERSIONS.newest()));
+    drop(target);
+
+    control.commit().recv().unwrap();
+    assert_eq!(head().version(), VERSIONS.newest());
     control.stop();
     assert!(!thread.join().unwrap().0);
 }
