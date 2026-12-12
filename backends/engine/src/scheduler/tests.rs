@@ -9809,11 +9809,13 @@ fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
     let key = sched
         .request_key(id)
         .expect("every admitted request has a key");
-    // The arena of the request's context class where the allocator placed its prompt's pages.
-    let (arena, pages) = sched.groups[0]
-        .regions(0)
+    // An arena of one of the request's context classes where the allocator placed a page of its
+    // prompt.
+    let classes = sched.arenas.contexts.clone();
+    let (arena, pages) = classes
         .iter()
-        .map(|&region| sched.arena(region))
+        .flat_map(|&class| sched.groups[0].regions(class).to_vec())
+        .map(|region| sched.arena(region))
         .map(|arena| (arena, sched.allocator.held_past(arena, 0)))
         .find(|(_, pages)| pages.iter().any(|(_, _, owner)| owner.is_some()))
         .expect("the request owns a page");

@@ -940,9 +940,12 @@ fn reclaim_claimed_regions(
 
         let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
             PeerReturn::Ready(info) => info,
+            // The peer subregion's running requests hold the handles this tail lent it: nothing
+            // of the tail is releasable without them, in this pass or a later one.
             PeerReturn::Held | PeerReturn::HeldWritable => {
                 if had_retained {
                     retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    retained_releasable = retained_releasable.saturating_sub(1);
                 }
                 continue;
             }
