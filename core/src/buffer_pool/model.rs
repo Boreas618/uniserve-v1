@@ -306,7 +306,21 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             lent.0,
             span(*at, *count as usize)
         ),
-        Request::SwapOut { owner } => format!("swapout o={}", owned(owner)),
+        Request::SwapOut {
+            owner,
+            reservations,
+        } => {
+            let reserved: Vec<String> = reservations
+                .iter()
+                .map(|(class, number)| format!("{class}:{number}"))
+                .collect();
+            let reserved = if reserved.is_empty() {
+                String::new()
+            } else {
+                format!(" reservations={}", reserved.join(","))
+            };
+            format!("swapout o={}{reserved}", owned(owner))
+        }
         Request::Pin {
             owner,
             class,

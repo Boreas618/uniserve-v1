@@ -475,9 +475,27 @@ impl Request {
                         + spec_u32_to_le_bytes(*count));
                 }
             }
-            Self::SwapOut { owner } => {
-                record.push(29);
-                push_u64_le(record, owner.0);
+            Self::SwapOut { owner, reservations } => {
+                let ghost base = record@;
+                // A swap naming reservations is its own variant, which a server of a version
+                // without reservations refuses rather than reading as an unreserved swap.
+                if reservations.len() == 0 {
+                    record.push(29);
+                    push_u64_le(record, owner.0);
+                    proof {
+                        assert(record@ =~= base + seq![29u8] + spec_u64_to_le_bytes(owner.0));
+                    }
+                } else {
+                    record.push(32);
+                    push_u64_le(record, owner.0);
+                    let ghost head = record@;
+                    push_reservations(record, reservations);
+                    proof {
+                        assert(head =~= base + seq![32u8] + spec_u64_to_le_bytes(owner.0));
+                        assert(record@ =~= base + seq![32u8] + spec_u64_to_le_bytes(owner.0)
+                            + spec_encode_reservations(reservations@));
+                    }
+                }
             }
             _ => {}
         }
@@ -1405,6 +1423,49 @@ impl Request {
         Ok(decoded)
     }
 
+    /// Decodes a swap naming reservations (variant 32): its owner, then its non-empty
+    /// `(class, reservation)` list; an empty list is variant 29's, so variant 32 never states one.
+    pub(super) fn decode_reserved_swap(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => decoded.spec_wire_valid()
+                    && spec_u64_to_le_bytes(id.0) + seq![32u8] + old(reader).rem()
+                        =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![32u8];
+        let ghost r0 = reader.rem();
+        let owner = OwnerId(reader.long()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
+        }
+        let reservations = reader.reservations()?;
+        if reservations.len() == 0 {
+            return Err(wire_err("request variant 32 states no reservation"));
+        }
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_reservations(reservations@);
+        let decoded = DecodedRequest::Ready(Self::SwapOut { owner, reservations });
+        proof {
+            lemma_seq_step(b1, spec_encode_reservations(reservations@), r2, r1);
+            assert(b0 + r0 == b2 + r2);
+            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b2);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b2, r2, b2 + r2);
+        }
+        Ok(decoded)
+    }
+
     /// Decodes request variants 21 through 29 after the record's identity and tag.
     ///
     /// Every variant of three or more fields is decoded by its own function whose proof chains
@@ -1436,7 +1497,10 @@ impl Request {
             26 => Ok(DecodedRequest::Ready(Self::Owners)),
             27 => Err(wire_err("request variant 27 is of no version this build speaks")),
             28 => Self::decode_take(Ghost(id), reader),
-            _ => Ok(DecodedRequest::Ready(Self::SwapOut { owner: OwnerId(reader.long()?) })),
+            _ => Ok(DecodedRequest::Ready(Self::SwapOut {
+                owner: OwnerId(reader.long()?),
+                reservations: Vec::new(),
+            })),
         }
     }
 
@@ -1465,6 +1529,8 @@ impl Request {
             Self::decode_store(Ghost(id), 30, &mut reader)?
         } else if tag == 31 {
             DecodedRequest::Ready(Self::EvictHost { keys: reader.keys()? })
+        } else if tag == 32 {
+            Self::decode_reserved_swap(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "request variant ",

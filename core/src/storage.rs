@@ -1006,8 +1006,13 @@ pub enum Request {
     /// and with `Shortage` when the host regions hold no room for every copy, changing nothing.
     /// Refused with `Cause::Copy` while something reads the lend, `Cause::Owner` for an owner
     /// that is not lent, and `Cause::Class` for a class that binds no host region or host parts.
+    ///
+    /// The host blocks of a class `reservations` names (`(class, reservation)`) take their units
+    /// from that reservation of the session's alone (`BufferPool::reserve_host`); those of any
+    /// other class take only the free units no reservation holds.
     SwapOut {
         owner: OwnerId,
+        reservations: Vec<(u8, u64)>,
     },
 }
 

@@ -2193,6 +2193,31 @@ fn a_reservation_ends_with_its_holder() {
     fixture.checked();
 }
 
+/// A later reclaim of the same session reserves in a switch host region whose units an earlier
+/// reclaim's stores still hold: the pool answers only the free units left past them, so the
+/// Storage Server grows the region by exactly the units the later tail lacks.
+#[test]
+fn a_reservation_after_stores_counts_only_the_free_units_left() {
+    let (mut fixture, region) = switch_host_with(3, &[41, 42, 43]);
+    let first = match fixture.pool.reserve_host(SERVING, region, 2) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("two of the three free units are reservable, got {other:?}"),
+    };
+    for name in [41, 42] {
+        assert!(matches!(
+            host_store(&mut fixture, name, Some(first)),
+            Some(Completion::Stored { .. })
+        ));
+    }
+    assert_eq!(fixture.pool.end_reservation(SERVING, first), Some(0));
+    assert_eq!(
+        fixture.pool.reserve_host(SERVING, region, 2),
+        Ok(Reserved::Short(1)),
+        "the two stored blocks hold their units: one free unit is left"
+    );
+    fixture.checked();
+}
+
 /// An image of a format before reservations cannot state a pool whose host region holds one,
 /// and states the pool once the reservation ended, leaving the count of reservations out; the
 /// newest format states the reservation, which a restored pool holds.
