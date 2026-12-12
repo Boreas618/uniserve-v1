@@ -4637,6 +4637,46 @@ fn a_swapped_lend_states_its_host_blocks_on_its_lent_line() {
     }
 }
 
+/// A lend that ends while its swap's copies run releases its owner, and with it the host blocks
+/// the copies write: the pool's records agree with its holders at once, and once the copies land
+/// the host blocks go with them, so the host region gets every unit back.
+#[test]
+fn a_lend_given_back_while_its_swap_runs_lets_the_host_blocks_go() {
+    let mut fixture = Fixture::with_host_units(4);
+    let host = fixture.free(HOST);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert!(fixture.free(HOST) < host);
+
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    fixture.checked();
+
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    fixture.checked();
+    assert_eq!(
+        fixture.free(HOST),
+        host,
+        "the host blocks go with the copies"
+    );
+}
+
 /// Two lent owners that share a cached block hold one host copy of it: the second swap mounts
 /// the copy the first one made and copies nothing.
 #[test]
