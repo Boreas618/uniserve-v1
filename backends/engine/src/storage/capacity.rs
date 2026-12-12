@@ -97,8 +97,8 @@ pub(crate) struct CoResidentPredecessor {
 pub(crate) struct ProcessFootprint {
     /// Whole-process driver-owned bytes (`CapacityPlanner::process_bytes`).
     pub(crate) process: u64,
-    /// The epoch's own booked private VMM bytes (`platform::private::reserved_bytes` in the epoch's
-    /// serving private scope).
+    /// The private VMM bytes booked under the epoch (`platform::private::reserved_bytes` in the
+    /// epoch's serving private scope).
     pub(crate) private: u64,
     /// Retiring same-process predecessor bytes excluded from `alone` sizing.
     pub(crate) predecessor: CoResidentPredecessor,

@@ -183,6 +183,8 @@ pub(super) struct ServingAccounting {
     pub(super) ledger: Mutex<DeltaLedger>,
     /// Held by the one raise of the epoch's private bytes that is being stated.
     pub(super) raising: Mutex<()>,
+    /// The epoch's serving private scope, when the epoch runs in one.
+    pub(super) scope: Option<platform::private::PrivateScope>,
 }
 
 impl ServingAccounting {
@@ -504,16 +506,23 @@ impl DeviceAccounting {
             }
         }
         // The epoch's own private storage is booked in the serving private scope its threads run
-        // in, by the epoch's own connection. Outside a serving scope (a process that hosts one
-        // epoch without an epoch context, as unit tests do) everything books in the default scope.
-        let epoch_private = match platform::private::current_scope() {
-            Some(_) => {
+        // in, by the epoch's own connection, and so is the storage of the process's threads that
+        // run in no scope while the epoch is the newest: the Storage Server keeps one figure of an
+        // epoch's private storage per scope, so the epoch's storage is stated whole by one
+        // connection. Outside a serving scope (a process that hosts one epoch without an epoch
+        // context, as unit tests do) everything books in the default scope.
+        let epoch_private = match &backend.scope {
+            Some(scope) => {
                 let backend: Arc<dyn StorageAccounting> = Arc::new(EpochPrivate {
                     slot: Arc::clone(&backend),
                     hub: Arc::clone(self),
                 });
+                let _entered = scope.enter();
                 match platform::private::register(self.device, backend) {
-                    Ok(guard) => Some(guard),
+                    Ok(guard) => {
+                        platform::private::set_process_scope(self.device, Some(scope));
+                        Some(guard)
+                    }
                     Err(error) => {
                         // Unregister the slot exactly as a retiring epoch does.
                         drop(AccountingGuard::serving(Arc::clone(self), token, None));
@@ -721,6 +730,11 @@ impl Drop for AccountingGuard {
                 slot.active.store(Some(idx) == last_idx, Ordering::Release);
             }
             let survivor = slots.last().map(|(_, _, b)| Arc::clone(b));
+            // The threads that run in no scope book their storage under the newest epoch left.
+            platform::private::set_process_scope(
+                hub.device,
+                survivor.as_ref().and_then(|slot| slot.scope.as_ref()),
+            );
             (removed.map(|(_, _, retiring)| retiring), survivor)
         };
         // Zero the retiring slot's process/private reservations on BOTH its main and dedicated
