@@ -629,7 +629,7 @@ mod tests {
             })
             .expect("detached job submits");
 
-        assert!(queue.control().post(|_proc| {}));
+        assert!(queue.control().post(|_proc, _| {}));
 
         let completions = queue.completions();
         for _ in 0..2 {

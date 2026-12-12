@@ -1390,106 +1390,111 @@ mod program_occupancy_tests {
 
     #[test]
     fn a_queued_program_refuses_competing_updates_and_releases_after_success_or_failure() {
-        let (mut main, mut daemon_requests, mut daemon_process) = test_epoch_loop();
-        let done = main.jobs.completions();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (mut main, mut daemon_requests, mut daemon_process) = test_epoch_loop();
+            let done = main.jobs.completions();
 
-        // Hold `Lane::Serial` behind a deterministic gate so `install_program` remains queued.
-        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
-        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
-        main.dispatch(SilentJob::serial(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-        }));
-        entered_rx
-            .recv_timeout(LONG)
-            .expect("serial gate job started");
-
-        let target = (
-            proto::config::Package {
-                directory: "/nonexistent/program-builtins".to_owned(),
-                digest: "digest-program".to_owned(),
-                kernels: BTreeMap::new(),
-            },
-            None,
-        );
-        main.generations.kept_program = Some(minimal_program_ready(&main, target.clone()));
-        main.apply_program(
-            0,
-            wire::ApplyProgram {
-                id: 41,
-                builtins: target.0.directory.clone(),
-                builtins_digest: target.0.digest.clone(),
-                ..Default::default()
-            },
-        );
-
-        // Both competing commands must receive a refusal before the first swap runs.
-        main.command(Command {
-            kind: Some(command::Kind::Prepare(proto::process::Prepare {
-                generation: 2,
-                update: 10,
-                ..Default::default()
-            })),
-        });
-        let frame: Upstream = daemon_process
-            .recv(LONG)
-            .expect("read PrepareFailed")
-            .expect("report frame");
-        assert!(
-            matches!(
-                frame.kind,
-                Some(upstream::Kind::Report(proto::process::Report {
-                    kind: Some(report::Kind::PrepareFailed(_)),
-                    ..
-                }))
-            ),
-            "expected PrepareFailed while Update::Program queued, got {:?}",
-            frame.kind
-        );
-
-        main.apply_program(
-            0,
-            wire::ApplyProgram {
-                id: 42,
-                builtins: target.0.directory.clone(),
-                builtins_digest: target.0.digest.clone(),
-                ..Default::default()
-            },
-        );
-        let second = operation(&mut daemon_requests);
-        assert_eq!(second.id, 42);
-        assert!(!second.error.is_empty());
-
-        release_tx.send(()).unwrap();
-        while main.generations.update != Update::Steady {
-            let finish = done
+            // Hold `Lane::Serial` behind a deterministic gate so `install_program` remains queued.
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+            main.dispatch(SilentJob::serial(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+            entered_rx
                 .recv_timeout(LONG)
-                .expect("program_installed completion");
-            finish.apply(&mut main);
-        }
+                .expect("serial gate job started");
 
-        let first = operation(&mut daemon_requests);
-        assert_eq!(first.id, 41);
-        assert!(first.error.is_empty(), "{}", first.error);
+            let target = (
+                proto::config::Package {
+                    directory: "/nonexistent/program-builtins".to_owned(),
+                    digest: "digest-program".to_owned(),
+                    kernels: BTreeMap::new(),
+                },
+                None,
+            );
+            main.generations.kept_program = Some(minimal_program_ready(&main, target.clone()));
+            main.apply_program(
+                0,
+                wire::ApplyProgram {
+                    id: 41,
+                    builtins: target.0.directory.clone(),
+                    builtins_digest: target.0.digest.clone(),
+                    ..Default::default()
+                },
+            );
 
-        main.apply_program(
-            0,
-            wire::ApplyProgram {
-                id: 43,
-                builtins: "/nonexistent/missing-builtins".to_owned(),
-                builtins_digest: "digest-missing".to_owned(),
-                ..Default::default()
-            },
-        );
-        while main.generations.update != Update::Steady {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("failed apply_program completion");
-            finish.apply(&mut main);
-        }
-        let missing = operation(&mut daemon_requests);
-        assert_eq!(missing.id, 43);
-        assert!(!missing.error.is_empty());
-        assert_ne!(missing.error, second.error);
+            // Both competing commands must receive a refusal before the first swap runs.
+            main.command(
+                background,
+                Command {
+                    kind: Some(command::Kind::Prepare(proto::process::Prepare {
+                        generation: 2,
+                        update: 10,
+                        ..Default::default()
+                    })),
+                },
+            );
+            let frame: Upstream = daemon_process
+                .recv(LONG)
+                .expect("read PrepareFailed")
+                .expect("report frame");
+            assert!(
+                matches!(
+                    frame.kind,
+                    Some(upstream::Kind::Report(proto::process::Report {
+                        kind: Some(report::Kind::PrepareFailed(_)),
+                        ..
+                    }))
+                ),
+                "expected PrepareFailed while Update::Program queued, got {:?}",
+                frame.kind
+            );
+
+            main.apply_program(
+                0,
+                wire::ApplyProgram {
+                    id: 42,
+                    builtins: target.0.directory.clone(),
+                    builtins_digest: target.0.digest.clone(),
+                    ..Default::default()
+                },
+            );
+            let second = operation(&mut daemon_requests);
+            assert_eq!(second.id, 42);
+            assert!(!second.error.is_empty());
+
+            release_tx.send(()).unwrap();
+            while main.generations.update != Update::Steady {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("program_installed completion");
+                finish.apply(&mut main, background);
+            }
+
+            let first = operation(&mut daemon_requests);
+            assert_eq!(first.id, 41);
+            assert!(first.error.is_empty(), "{}", first.error);
+
+            main.apply_program(
+                0,
+                wire::ApplyProgram {
+                    id: 43,
+                    builtins: "/nonexistent/missing-builtins".to_owned(),
+                    builtins_digest: "digest-missing".to_owned(),
+                    ..Default::default()
+                },
+            );
+            while main.generations.update != Update::Steady {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("failed apply_program completion");
+                finish.apply(&mut main, background);
+            }
+            let missing = operation(&mut daemon_requests);
+            assert_eq!(missing.id, 43);
+            assert!(!missing.error.is_empty());
+            assert_ne!(missing.error, second.error);
+        })
     }
 }
