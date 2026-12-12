@@ -5,8 +5,7 @@
 //!   1. `hlse_core::dual_pool::DualPool` (exact physical slot sequences, `GuardPage` isolation,
 //!      two-phase non-blocking retire/migrate, owner-exact symmetrical detach/restore), AND
 //!   2. `hlse_core::dual_pool::expand::DualExpandPolicy` (single-session cross-frontier gate,
-//!      drain suppression, resize/bound exclusion, event-driven `donor_pinned`, RO-reclaimable
-//!      protection).
+//!      drain suppression, resize/bound exclusion, event-driven `donor_pinned`).
 //!
 //! At every step, asserts element-for-element state agreement AND negative refusal checks on a
 //! cloned policy whenever TLC's guards forbid expansion.
@@ -91,7 +90,6 @@ struct TraceState {
     next_id: u64,
     mirror_version: u64,
     cap: usize,
-    ro_reclaimable: bool,
     resizing: bool,
     bounded: bool,
     sessions: u32,
@@ -142,7 +140,6 @@ impl TraceState {
             next_id,
             mirror_version: 0,
             cap,
-            ro_reclaimable: false,
             resizing: false,
             bounded: false,
             sessions: 1,
@@ -271,7 +268,6 @@ fn check_state(
             probe.take(ExpandInput::RequestExpand {
                 target_arena: RW_ARENA,
                 missing_units: 1,
-                ro_has_reclaimable: st.ro_reclaimable,
                 rw_held_units: 0,
                 rw_reserve_units: 0,
             });
@@ -288,7 +284,6 @@ fn check_state(
                 probe.take(ExpandInput::RequestExpand {
                     target_arena: RW_ARENA,
                     missing_units: 1,
-                    ro_has_reclaimable: st.ro_reclaimable,
                     rw_held_units: 0,
                     rw_reserve_units: 0,
                 });
@@ -297,23 +292,6 @@ fn check_state(
                     out,
                     vec![ExpandOutput::Refused {
                         rule: ExpandRule::SharedSession
-                    }]
-                );
-            } else if st.sessions <= 1 && st.ro_reclaimable && !got_pin_rw && st.pool.rw_held() > 0
-            {
-                let mut probe = st.policy.clone();
-                probe.take(ExpandInput::RequestExpand {
-                    target_arena: RO_ARENA,
-                    missing_units: 1,
-                    ro_has_reclaimable: true,
-                    rw_held_units: 0,
-                    rw_reserve_units: 0,
-                });
-                let out = drain_policy(&mut probe);
-                assert_eq!(
-                    out,
-                    vec![ExpandOutput::Refused {
-                        rule: ExpandRule::RoReclaimable
                     }]
                 );
             }
@@ -529,9 +507,6 @@ fn main() {
                         });
                         assert!(drain_policy(&mut st.policy).is_empty());
                     }
-                    "SetRoReclaimable" => {
-                        st.ro_reclaimable = arg1.parse().expect("ro_reclaimable");
-                    }
                     "DonorFreed" => {
                         let side = parse_subregion(arg1);
                         let arena = match side {
@@ -550,7 +525,6 @@ fn main() {
                         st.policy.take(ExpandInput::RequestExpand {
                             target_arena,
                             missing_units: 1,
-                            ro_has_reclaimable: st.ro_reclaimable,
                             rw_held_units: 0,
                             rw_reserve_units: 0,
                         });

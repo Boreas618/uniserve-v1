@@ -610,7 +610,7 @@ impl Scheduler {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
                 if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) || can_grow_private {
-                    self.request_arena_expansion(rw, bytes, false, 0);
+                    self.request_arena_expansion(rw, bytes, 0);
                 }
             }
         }
