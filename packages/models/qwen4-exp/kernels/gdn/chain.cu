@@ -1998,16 +1998,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
         float sum = 0.f;
 #pragma unroll
         for (int r = 0; r < TOPK; r++) sum += __shfl_sync(0xffffffffu, w, r);
-        if (lane < TOPK) {
-          const int e = my_e;
-          const float2 a1 = p.alpha1[e];
-          const float a2 = p.alpha2[e];
-          const uint32_t pos = atomicAdd(p.cnt + e, 1u);
-          p.list_pack[(size_t)e * T_MAX + pos] = make_uint2((uint32_t)t | ((uint32_t)(t * TOPK + lane) << 16), __float_as_uint(w / sum));
-          p.sel[t * TOPK + lane] = e;
-          p.selw[t * TOPK + lane] = w / sum * a2;
-          p.sela[t * TOPK + lane] = a1;
-        }
+        if (lane < TOPK) route_choice(p.cnt, p.list_pack, p.sel, p.selw, p.sela, p.alpha1, p.alpha2, t, lane, my_e, w / sum);
         probe(p.tr, 4);
       } else if (warp >= 1 && warp < 4) {
         // Spread each token's 160 xq blocks across 2 CTAs (80 blocks/CTA -> single pass).
@@ -2091,16 +2082,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
       float sum = 0.f;
 #pragma unroll
       for (int r = 0; r < TOPK; r++) sum += __shfl_sync(0xffffffffu, w, r);
-      if (lane < TOPK) {
-        const int e = my_e;
-        const float2 a1 = p.alpha1[e];
-        const float a2 = p.alpha2[e];
-        const uint32_t pos = atomicAdd(p.cnt + e, 1u);
-        p.list_pack[(size_t)e * T_MAX + pos] = make_uint2((uint32_t)t | ((uint32_t)(t * TOPK + lane) << 16), __float_as_uint(w / sum));
-        p.sel[t * TOPK + lane] = e;
-        p.selw[t * TOPK + lane] = w / sum * a2;
-        p.sela[t * TOPK + lane] = a1;
-      }
+      if (lane < TOPK) route_choice(p.cnt, p.list_pack, p.sel, p.selw, p.sela, p.alpha1, p.alpha2, t, lane, my_e, w / sum);
       if (t == (int)blockIdx.x) probe(p.tr, 4);
     } else if (tid < 192) {
       // Warps 1..5 (160 threads): a 16-element block's E4M3 scale and exact reference E2M1 codes.

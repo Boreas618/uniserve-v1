@@ -41,6 +41,21 @@ __device__ __forceinline__ void route_quant_block(const uint4 v0, const uint4 v1
   scales[blk] = (uint8_t)sb;
 }
 
+// Choice `k` of token `t` going to expert `e` at routing weight `weight` (its softmax over the token's ten
+// choices), as the routed experts (`k_expert`) read it: by expert, the token and its slot `t * TOPK + k` at the
+// next place of `lists[e]` (`counts[e]` counts them, zero at the step's start), and by pair, the expert, its
+// weight times the expert's output scale and the expert's GEMM1 output scales. Every routing kernel that hands
+// the step to `k_expert` writes its choices through this.
+__device__ __forceinline__ void route_choice(uint32_t* counts, uint2* lists, int32_t* sel, float* selw, float2* sela,
+                                             const float2* alpha1, const float* alpha2, int t, int k, int e,
+                                             float weight) {
+  const uint32_t pos = atomicAdd(counts + e, 1u);
+  lists[(size_t)e * T_MAX + pos] = make_uint2((uint32_t)t | ((uint32_t)(t * TOPK + k) << 16), __float_as_uint(weight));
+  sel[t * TOPK + k] = e;
+  selw[t * TOPK + k] = weight * alpha2[e];
+  sela[t * TOPK + k] = alpha1[e];
+}
+
 // =============================================================================================
 // Routed experts. A group is one expert on a chunk of up to 16 of its tokens; its work is NPART parts
 // (`weights.cuh`: NFULL of 64 intermediate channels, then a tail of 32 when ED is no multiple of 64; at four

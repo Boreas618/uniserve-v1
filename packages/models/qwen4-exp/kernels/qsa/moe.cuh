@@ -9,58 +9,41 @@
 //   logits = x · gateᵀ                    [512 router | ED gate | ED up | 1 shared gate | pad]
 //   routes = top 10 of logits[:512],  weights = softmax over those ten
 //   shared = (silu(g) · u) · shared_downᵀ · sigmoid(logits[512 + 2 ED])
-//   out    = all_reduce(Σ_k weight_k · second_scale_e · routed_k + shared)
+//   out    = all_reduce(Σ routed slots + shared)
 //
-// The quantization of `x` uses the experts' input global scale (`first_scales[513]`): a block of
-// 16 values takes the E4M3 scale `max|x| / 6 / global`, its values the nearest E2M1 code of
-// `x / (scale · global)`. A routed product is FP32 before its scale; `second_scales[e]` is
-// expert `e`'s weight scale times the intermediate's global scale.
+// The routed products are the gated delta layer's routed experts (`k_expert`, launched by
+// `experts.cu`): the routing hands them a step as that layer's routing does (`route_choice` and
+// `route_quant_block` of `gdn/experts.cuh`), and they write each choice's product already
+// weighted, a slot a choice and part (`routed_parts`), which the combine adds in slot order.
 
 #pragma once
 
+#include "gdn/experts.cuh"
+
 namespace qsa {
 
-/// The entries of the experts' first scales past the 512 experts' (`fp4.h`): the global scale
-/// of the activation between the two products, then of the block's input.
-constexpr int INTERMEDIATE_GLOBAL = 512, INPUT_GLOBAL = 513, FIRST_SCALES = 514;
-
-__device__ __forceinline__ float max16(float x) {
-    #pragma unroll
-    for (int delta = 8; delta; delta >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, delta, 16));
-    return x;
+/// Row `row`'s block `block` of 16 values of the block's input `x` `[rows, 2560]`, quantized for the
+/// routed experts at the input's global scale: its E2M1 codes and E4M3 scale in the row's
+/// `[1440]` bytes of `quantized` (`gdn::route_quant_block`, ties toward zero as the gated delta
+/// layer's decode quantizes).
+__device__ __forceinline__ void quantize_block(const bf16* x, float input_global, uint8_t* quantized,
+    int row, int block) {
+    const uint4* source = reinterpret_cast<const uint4*>(x + int64_t(row) * H + block * 16);
+    uint8_t* codes = quantized + int64_t(row) * gdn::XQ_ROW;
+    gdn::route_quant_block<false>(source[0], source[1], input_global, codes, codes + H / 2, block);
 }
 
-__device__ __forceinline__ unsigned fp4_code(float v, float scale) {
-    float a = fminf(fabsf(v) / fmaxf(scale, 1.e-20f), 6.f);
-    unsigned c = (a > .25f) + (a > .75f) + (a > 1.25f) + (a > 1.75f)
-                 + (a > 2.5f) + (a > 3.5f) + (a > 5.f);
-    return c | (v < 0.f ? 8 : 0);
-}
-
-/// One 256-value tile of row `row` of `x` into NVFP4 codes and E4M3 block scales.
-__device__ __forceinline__ void route_quantize(const bf16* x, const float* first_scales,
-    uint8_t* packed, fp8* sf, int row, int tile) {
-    int d = tile * 256 + threadIdx.x;
-    const float global = first_scales[INPUT_GLOBAL];
-    float value = float(x[row * H + d]);
-    fp8 block_scale(fminf(max16(fabsf(value)) / 6.f / global, 448.f));
-    unsigned code = fp4_code(value, float(block_scale) * global);
-    unsigned next = __shfl_down_sync(0xffffffff, code, 1);
-    if ((d & 1) == 0) packed[row * (H / 2) + d / 2] = code | (next << 4);
-    if ((d & 15) == 0) sf[row * (H / 16) + d / 16] = block_scale;
-}
-
-__global__ void route_quantize_kernel(const bf16* x, const float* first_scales, uint8_t* packed,
-    fp8* sf, int* counts) {
+/// The input's quantization of a step whose router product the runtime ran, a block of 160
+/// threads a row (a thread a block of 16 values); it also zeroes the experts' counts and job
+/// counter (`counts[0 ..= 512]`), so the routing follows by programmatic dependence without a
+/// memset between them.
+__global__ void quantize_kernel(const bf16* x, const float* first_scales, uint8_t* quantized,
+    uint32_t* counts) {
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    route_quantize(x, first_scales, packed, sf, blockIdx.x, blockIdx.y);
-    // Zero `counts[0..EXPERTS]` inside the quantize pass so `route_cutoff_kernel` follows directly
-    // via PDL without a separate `cudaMemsetAsync` barrier. Grid y-dim is `H / 256 == 10 >= 3`.
-    if (blockIdx.x == 0) {
-        if (blockIdx.y < 2) counts[blockIdx.y * 256 + threadIdx.x] = 0;
-        else if (blockIdx.y == 2 && threadIdx.x == 0) counts[EXPERTS] = 0;
-    }
+    quantize_block(x, first_scales[2 * EXPERTS], quantized, blockIdx.x, threadIdx.x);
+    if (blockIdx.x == 0)
+        for (int i = threadIdx.x; i <= EXPERTS; i += blockDim.x) counts[i] = 0;
 }
 
 }  // namespace qsa
@@ -69,11 +52,12 @@ namespace qsa_routing {
 using qsa::bf16;
 
 // Find the exact top-ten set, then normalize only those ten logits. Their internal order is free;
-// each route carries its own expert and weight.
-__device__ __forceinline__ void route_cutoff(const float* logits, int* counts,
-    int* route_rows, int* route_slots, float* route_weights, int* active,
-    int* slot_experts, int* slot_indices, bf16* shared_mid,
-    int rows, int stride, const float* second_scales = nullptr, float* route_scales = nullptr) {
+// each choice carries its own expert and weight, written for the routed experts (`route_choice`):
+// `counts` and `lists` by expert, `sel`, `selw` and `sela` by choice, with each expert's output
+// scales `alpha1` (the first product's gate and up rows) and `alpha2` (the second product).
+__device__ __forceinline__ void route_cutoff(const float* logits, uint32_t* counts, uint2* lists,
+    int32_t* sel, float* selw, float2* sela, const float2* alpha1, const float* alpha2,
+    bf16* shared_mid, int stride) {
     using Scan = cub::BlockScan<int, 256>;
     __shared__ typename Scan::TempStorage scan;
     __shared__ int histogram[256], selected_rank, selected_count;
@@ -162,17 +146,9 @@ __device__ __forceinline__ void route_cutoff(const float* logits, int* counts,
         #pragma unroll
         for (int delta = 16; delta; delta >>= 1)
             denominator += __shfl_xor_sync(0xffffffff, denominator, delta);
-        if (lane < 10) {
-            int expert = top_experts[lane], index = atomicAdd(counts + expert, 1);
-            if (index == 0) active[atomicAdd(counts + 512, 1)] = expert;
-            int slot = row * 10 + lane;
-            route_rows[expert * rows + index] = row;
-            route_slots[expert * rows + index] = slot;
-            slot_experts[slot] = expert;
-            slot_indices[slot] = index;
-            route_weights[slot] = numerator / denominator;
-            if (route_scales) route_scales[slot] = second_scales[expert];
-        }
+        if (lane < 10)
+            gdn::route_choice(counts, lists, sel, selw, sela, alpha1, alpha2, row, lane,
+                top_experts[lane], numerator / denominator);
     }
     // The shared expert's activation: its gate logits follow the router's, its up logits the gate's.
     static_assert(qsa::ED <= 256, "a thread a shared column");
@@ -184,14 +160,12 @@ __device__ __forceinline__ void route_cutoff(const float* logits, int* counts,
     }
 }
 
-__global__ void route_cutoff_kernel(const float* logits, int* counts,
-    int* route_rows, int* route_slots, float* route_weights, int* active,
-    int* slot_experts, int* slot_indices, bf16* shared_mid,
-    int rows, int stride, const float* second_scales, float* route_scales) {
+__global__ void route_cutoff_kernel(const float* logits, uint32_t* counts, uint2* lists,
+    int32_t* sel, float* selw, float2* sela, const float2* alpha1, const float* alpha2,
+    bf16* shared_mid, int stride) {
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    route_cutoff(logits, counts, route_rows, route_slots, route_weights, active,
-        slot_experts, slot_indices, shared_mid, rows, stride, second_scales, route_scales);
+    route_cutoff(logits, counts, lists, sel, selw, sela, alpha1, alpha2, shared_mid, stride);
 }
 }  // namespace qsa_routing
 
@@ -199,19 +173,19 @@ namespace qsa {
 
 /// The 16-column tiles of the router's product, and the blocks of the four-token step's launch:
 /// every tile's block (53 at 840 rows, 43 at 680), and at least the four routing blocks and the
-/// 40 quantization blocks after them.
+/// 40 quantization blocks after them (a block a quarter of a row: 40 of its 160 blocks of 16
+/// values).
 constexpr int GATE_TILES = (GATE_ROWS + 15) / 16;
-constexpr int GATE_FOUR_QUANTIZED = 4 + 4 * (H / 256);
+constexpr int GATE_FOUR_QUANTIZED = 4 + 4 * 4;
 constexpr int GATE_FOUR_BLOCKS = GATE_TILES > GATE_FOUR_QUANTIZED ? GATE_TILES : GATE_FOUR_QUANTIZED;
 
 /// The router's product, the routes and the quantized input of a four-token step, one
 /// cooperative launch: `GATE_TILES` blocks of the dense product, a grid barrier, then four blocks
 /// of routing beside 40 blocks of quantization.
 __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
-    const bf16* x, const uint4* weight, float* logits, int* counts,
-    int* route_rows, int* route_slots, float* route_weights, int* active,
-    int* slot_experts, int* slot_indices, bf16* shared_mid,
-    uint8_t* packed, fp8* sf, const float* first_scales) {
+    const bf16* x, const uint4* weight, float* logits, uint32_t* counts, uint2* lists,
+    int32_t* sel, float* selw, float2* sela, const float* first_scales, const float* second_scales,
+    bf16* shared_mid, uint8_t* quantized) {
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(weight);
     auto grid = cooperative_groups::this_grid();
@@ -231,22 +205,21 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
     if (index <= EXPERTS) counts[index] = 0;
     grid.sync();
     if (blockIdx.x < 4)
-        qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
-            active, slot_experts, slot_indices, shared_mid, 4, GATE_ROWS);
-    if (blockIdx.x >= 4 && blockIdx.x < GATE_FOUR_QUANTIZED) {
-        int tile = blockIdx.x - 4;
-        route_quantize(x, first_scales, packed, sf, tile / 10, tile % 10);
+        qsa_routing::route_cutoff(logits, counts, lists, sel, selw, sela,
+            reinterpret_cast<const float2*>(first_scales), second_scales, shared_mid, GATE_ROWS);
+    if (blockIdx.x >= 4 && blockIdx.x < GATE_FOUR_QUANTIZED && threadIdx.x < H / 16 / 4) {
+        int quarter = blockIdx.x - 4;
+        quantize_block(x, first_scales[2 * EXPERTS], quantized, quarter / 4,
+            (quarter % 4) * (H / 16 / 4) + threadIdx.x);
     }
 }
 
 /// The same for a step of 32 tokens: four row groups of eight tokens (`GATE_TILES` blocks each),
 /// then the 32 tokens' routes and each route's down scale.
 __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
-    const bf16* x, const uint4* weight, float* logits, int* counts,
-    int* route_rows, int* route_slots, float* route_weights, int* active,
-    int* slot_experts, int* slot_indices, bf16* shared_mid,
-    uint8_t* packed, fp8* sf, const float* first_scales, const float* second_scales,
-    float* route_scales) {
+    const bf16* x, const uint4* weight, float* logits, uint32_t* counts, uint2* lists,
+    int32_t* sel, float* selw, float2* sela, const float* first_scales, const float* second_scales,
+    bf16* shared_mid, uint8_t* quantized) {
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(weight);
     auto grid = cooperative_groups::this_grid();
@@ -259,25 +232,24 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
     grid.sync();
     static_assert(GATE_TILES >= 32, "a routing block a token");
     if (blockIdx.y == 0 && blockIdx.x < 32)
-        qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
-            active, slot_experts, slot_indices, shared_mid, 32, GATE_ROWS, second_scales,
-            route_scales);
-    for (int tile = linear; tile < 320; tile += gridDim.x * gridDim.y) {
-        route_quantize(x, first_scales, packed, sf, tile / 10, tile % 10);
-        __syncthreads();
-    }
+        qsa_routing::route_cutoff(logits, counts, lists, sel, selw, sela,
+            reinterpret_cast<const float2*>(first_scales), second_scales, shared_mid, GATE_ROWS);
+    const float input_global = first_scales[2 * EXPERTS];
+    for (int block = index; block < 32 * (H / 16); block += gridDim.x * gridDim.y * 256)
+        quantize_block(x, input_global, quantized, block / (H / 16), block % (H / 16));
 }
 
 /// The combine of a step of any token count (`rows > 4`) with fused shared-expert down projection
 /// and Lamport all-reduce: preloads immutable `shared_weight[c0..c0+15, 0..ED-1]` before PDL wait,
-/// computes `shared_mid @ shared_weight^T` via `m16n8k16` MMAs, combines with the 10 routed
-/// experts across all 32 warp lanes, immediately broadcasts each row-group over NVSwitch so
-/// transit overlaps subsequent row-groups and previous-buffer clearing, then sums all `RANKS`
-/// ranks in canonical `(0, 1, ..., RANKS - 1)` order.
+/// computes `shared_mid @ shared_weight^T` via `m16n8k16` MMAs, adds a row's `10 · Parts` routed
+/// slots (already weighted, `routed_parts`) in slot order across all 32 warp lanes, immediately
+/// broadcasts each row-group over NVSwitch so transit overlaps subsequent row-groups and
+/// previous-buffer clearing, then sums all `RANKS` ranks in canonical `(0, 1, ..., RANKS - 1)`
+/// order.
+template <int Parts>
 __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective_kernel(
-    const bf16* shared_mid, const bf16* shared_weight,
-    const float* routed, const float* weights, const float* gate,
-    const float* route_scales, uint4* output, int rows, int gate_stride,
+    const bf16* shared_mid, const bf16* shared_weight, const float* routed,
+    const float* gate, uint4* output, int rows, int gate_stride,
     uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride, int rank) {
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(shared_weight);
@@ -359,15 +331,13 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
             const int d = c0 + q * 4;
             float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
             #pragma unroll
-            for (int k = 0; k < TOP; ++k) {
-                const int slot = row * TOP + k;
-                const float scale = route_scales[slot];
-                const float weight = weights[slot];
-                const float4 r4 = *reinterpret_cast<const float4*>(routed + int64_t(slot) * H + d);
-                v0 += r4.x * scale * weight;
-                v1 += r4.y * scale * weight;
-                v2 += r4.z * scale * weight;
-                v3 += r4.w * scale * weight;
+            for (int k = 0; k < TOP * Parts; ++k) {
+                const int64_t slot = int64_t(row) * TOP * Parts + k;
+                const float4 r4 = *reinterpret_cast<const float4*>(routed + slot * H + d);
+                v0 += r4.x;
+                v1 += r4.y;
+                v2 += r4.z;
+                v3 += r4.w;
             }
             const float gain = sigmoid(gate[row * gate_stride + EXPERTS + 2 * ED]);
             p0 = pack_bf16_pair(v0 + sh_tile[warp][rl][q * 4 + 0] * gain,
@@ -447,12 +417,14 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
 }
 
 /// The combine of a four-token step and its all-reduce: four channels a warp share the shared
-/// expert's BF16 input over the four tokens, and the same warp adds the ten routed products.
+/// expert's BF16 input over the four tokens, and the same warp adds a token's routed slots
+/// (already weighted) in slot order: four rows run every part of a choice apart (`routed_parts`),
+/// so a token has `10 · NPART` of them, all loaded at once.
 __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const bf16* shared_mid,
-    const bf16* shared_weight, const float* routed, const float* route_weights,
-    const float* gate, const int* slot_experts, const float* second_scales, bf16* output,
+    const bf16* shared_weight, const float* routed, const float* gate, bf16* output,
     int gate_stride, uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
     int rank, int rows) {
+    constexpr int SLOTS = TOP * gdn::NPART;
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(shared_weight);
     int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
@@ -505,10 +477,7 @@ __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const 
         int row = lane / 4, d = blockIdx.x * 4 + lane % 4;
         float value = 0.f;
         #pragma unroll
-        for (int k = 0; k < TOP; ++k) {
-            int slot = row * TOP + k, e = slot_experts[slot];
-            value += routed[int64_t(slot) * H + d] * second_scales[e] * route_weights[slot];
-        }
+        for (int k = 0; k < SLOTS; ++k) value += routed[int64_t(row * SLOTS + k) * H + d];
         value += sums[row] * sigmoid(gate[row * gate_stride + EXPERTS + 2 * ED]);
         final_value = value;
     }
