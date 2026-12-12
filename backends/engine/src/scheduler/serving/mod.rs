@@ -1897,6 +1897,28 @@ impl Scheduler {
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
                 if let Some(lend) = self.handoff.lending.remove(owner) {
                     let id = lend.request();
+                    // A request that ended while its lend was on the way (a cancellation) was
+                    // told of its end and of no lend: no continuation will name the lend the
+                    // pool took, so nothing but its lender ends it. The lend is not kept: the
+                    // request is forgotten as one that lent nothing, and the `Detach` of its
+                    // owner that follows ends the lend at the pool with the owner.
+                    let ended = self
+                        .requests
+                        .get(&id)
+                        .is_none_or(|entry| entry.delivery.ended);
+                    if ended {
+                        tracing::info!(
+                            request = id.0,
+                            owner = owner.0,
+                            "a lend of a request that ended is not kept"
+                        );
+                        self.take(lend.refused());
+                        self.perform();
+                        if self.handoff.lending.is_empty() && self.serving.drained() {
+                            self.give_back();
+                        }
+                        return;
+                    }
                     // The lend holds the committed positions `[0, through)`, which the
                     // continuation's prompt (the record whose tokens were all sent) extends.
                     let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);

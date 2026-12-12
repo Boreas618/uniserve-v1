@@ -654,6 +654,43 @@ fn a_lend_that_holds_no_position_is_returned_and_its_request_finishes_on_the_tar
     );
 }
 
+/// A request cancelled while its lend is on the way to the pool is told of its end at once, and
+/// of no lend: no continuation will name the lend the pool then answers. The lender ends that
+/// lend itself, with the request's owner, so the drain, which has no lease to end a lend by, is
+/// responded to, and the pool holds nothing of the request.
+#[test]
+fn a_request_cancelled_while_its_lend_is_on_the_way_leaves_no_lend_standing() {
+    let mut harness = Deployment::tokens().no_lease().build();
+    let id = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Lend { .. }));
+    let replied = harness.drain_lending(harness.now());
+    harness.run_until(40, |harness| harness.pool.withheld() > 0);
+    harness.apply(Message::Cancel(id, FinishReason::Cancelled));
+    assert!(
+        matches!(
+            harness.terminal(id),
+            Some(Event::Finished {
+                reason: FinishReason::Cancelled,
+                ..
+            })
+        ),
+        "{:?}",
+        harness.events(id)
+    );
+    harness.pool.release();
+
+    assert!(
+        replied_within(&mut harness, &replied, 60),
+        "the drain was not responded to after its cancelled request's lend: {}",
+        harness.summary()
+    );
+    harness.settle(40);
+}
+
 /// The running requests of a lending drain (to an epoch of another layout, which gives the
 /// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
 /// each on the owner it held before the drain: none is preempted, ended early or lent.
