@@ -218,8 +218,10 @@ impl MediaRunner {
         plan::profile(model, functions, partitionings, records)
     }
 
-    /// Device load-planning pass walking eager calls and captured buckets before quota division.
+    /// Device load-planning pass walking eager calls and captured buckets before quota division:
+    /// background work of the rank's load (`background`).
     pub(crate) fn plan_load(
+        background: &platform::Background,
         model: &Arc<PackageModel>,
         (functions, captures): (&[String], &Captures),
         partitionings: &BTreeMap<String, Partitioning>,
@@ -227,6 +229,7 @@ impl MediaRunner {
         (stream, kernels, values): (Stream, &Arc<ops::Generation>, u64),
     ) -> Result<MediaPlan> {
         plan::plan_load(
+            background,
             model,
             (functions, captures),
             partitionings,
@@ -337,13 +340,11 @@ impl MediaRunner {
         self.synchronize()?;
         self.encode_finished(row, computing, &finished)?;
 
-        if captured
-            && !replayed
-            && self.captures.is_stale(&bucket, self.graphs.generation())
-            && let Err(error) = self.capture(&bucket, (media, row.call), true)
-        {
-            tracing::warn!(%bucket, %error, "a media call's bucket was not captured again");
-            self.captures.mark_refused(bucket);
+        // A step captures nothing: a capture is background work. A bucket whose graph is stale
+        // under the serving generation is captured again by the worker's background work
+        // (`Runner::warm`), and its calls run eagerly until then.
+        if captured && !replayed && self.captures.is_stale(&bucket, self.graphs.generation()) {
+            self.captures.want(&bucket);
         }
         Ok(())
     }
@@ -519,13 +520,23 @@ impl MediaRunner {
         Ok(true)
     }
 
-    fn warm_buckets(&mut self) -> Result<()> {
+    /// Captures every planned bucket not captured yet, and again every bucket a step wanted
+    /// whose graph is stale under the serving generation ([`MediaCaptures::want`]): background
+    /// work, as every capture is.
+    fn warm_buckets(&mut self, background: &platform::Background) -> Result<()> {
+        let serving = self.graphs.generation();
         for (bucket, media, index) in self.captures.planned() {
-            if self.captures.is_refused(&bucket) {
+            if self.captures.is_refused(&bucket) || self.captures.is_captured(&bucket) {
                 continue;
             }
-            if let Err(error) = self.capture(&bucket, (&media, index), false) {
+            if let Err(error) = self.capture(background, &bucket, (&media, index), false) {
                 tracing::warn!(%bucket, %error, "a media call's bucket was not captured");
+                self.captures.mark_refused(bucket);
+            }
+        }
+        for (bucket, media, index) in self.captures.stale_wanted(serving) {
+            if let Err(error) = self.capture(background, &bucket, (&media, index), true) {
+                tracing::warn!(%bucket, %error, "a media call's bucket was not captured again");
                 self.captures.mark_refused(bucket);
             }
         }
@@ -534,6 +545,7 @@ impl MediaRunner {
 
     fn capture(
         &mut self,
+        background: &platform::Background,
         bucket: &Bucket,
         (media, index): (&Arc<Media>, u32),
         warmed: bool,
@@ -541,21 +553,26 @@ impl MediaRunner {
         self.topology
             .partition(&self.graphs, &self.model, &bucket.function)?;
         self.captures.set_current(Some((Arc::clone(media), index)));
-        let captured = self.capture_current(bucket, warmed);
+        let captured = self.capture_current(background, bucket, warmed);
         self.captures.set_current(None);
         let number = captured?;
         self.captures.mark_captured(bucket.clone(), number);
         Ok(())
     }
 
-    fn capture_current(&mut self, bucket: &Bucket, warmed: bool) -> Result<u64> {
+    fn capture_current(
+        &mut self,
+        background: &platform::Background,
+        bucket: &Bucket,
+        warmed: bool,
+    ) -> Result<u64> {
         let kernels = self.graphs.kernels();
         self.graphs
             .profile_buckets(&*self, std::slice::from_ref(bucket))?;
         self.captures
             .record_first_uses(&self.graphs, bucket, &kernels, warmed)?;
 
-        let graph = self.graphs.capture(&*self, bucket, &kernels)?;
+        let graph = self.graphs.capture(background, &*self, bucket, &kernels)?;
         let costs = graph.costs();
         self.graphs
             .install_at_first_replay(bucket, kernels.number(), graph)?;
@@ -572,6 +589,11 @@ impl MediaRunner {
 
     fn replays(&self, bucket: &Bucket, (media, index): (&Arc<Media>, u32)) -> Result<bool> {
         if !self.captures.is_ready(bucket, self.graphs.generation()) {
+            return Ok(false);
+        }
+        // A step replays only a current executable: one the background has not instantiated yet
+        // is wanted now, and the call runs eagerly until it is installed.
+        if !self.graphs.is_current(bucket) {
             return Ok(false);
         }
         self.captures.set_current(Some((Arc::clone(media), index)));
@@ -662,8 +684,12 @@ impl Runner for MediaRunner {
         ))
     }
 
-    fn warm(&mut self) -> Result<()> {
-        self.warm_buckets()
+    fn warm(&mut self, background: &platform::Background) -> Result<()> {
+        self.warm_buckets(background)
+    }
+
+    fn wants_warm(&self) -> bool {
+        self.captures.wants_capture(self.graphs.generation())
     }
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {

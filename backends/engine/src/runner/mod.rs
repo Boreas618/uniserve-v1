@@ -409,13 +409,14 @@ impl UnionMember {
         Self(member)
     }
 
-    /// Releases the member's transport, collectively over the union (`Member::release`).
+    /// Releases the member's transport, collectively over the union (`Member::release`):
+    /// background work of the worker's retirement (`background`).
     ///
     /// # Errors
     ///
     /// As `Member::release`.
-    pub(crate) fn release(self) -> Result<()> {
-        self.0.release()
+    pub(crate) fn release(self, background: &platform::Background) -> Result<()> {
+        self.0.release(background)
     }
 }
 
@@ -488,14 +489,33 @@ pub trait Runner: Forward {
     /// Captures what the runner captures itself, on the worker's thread at its warm-up, before
     /// the capture thread is handed the buckets the runner states ([`Forward::buckets`]): every
     /// rank of a group calls it at the same point of its start, so an eager forward it runs
-    /// meets its group's collectives. The default captures nothing.
+    /// meets its group's collectives. The worker calls it again as background work between
+    /// batches whenever [`Runner::wants_warm`] says a step wanted a capture: a capture holds the
+    /// driver's resource lock, so a step makes none. The default captures nothing.
     ///
     /// # Errors
     ///
     /// What fails the warm-up; a runner that computes a bucket it could not capture eagerly
     /// returns none.
-    fn warm(&mut self) -> Result<()> {
+    fn warm(&mut self, background: &platform::Background) -> Result<()> {
+        let _ = background;
         Ok(())
+    }
+
+    /// Whether a step wanted a capture only [`Runner::warm`] makes: a comparison the worker
+    /// makes after a batch, calling no driver, to schedule `warm` as background work. The
+    /// default wants none.
+    fn wants_warm(&self) -> bool {
+        false
+    }
+
+    /// The page-locked host bytes one step of the runner carves at most from the memory its
+    /// rank reserved for its steps ([`platform::PinnedBuffer::carve`]), from what the runner's
+    /// load made known: a step allocates no page-locked memory, so the rank reserves this once
+    /// for each step its worker keeps in flight ([`platform::warm_pinned`]) before it serves. By
+    /// default what the runner's graphs carve ([`Graphs::host_staging`]).
+    fn host_staging(&self) -> u64 {
+        self.graphs().host_staging(0)
     }
 
     /// The forward of the runner's shape under `options` over graphs that hold no device, and
@@ -577,13 +597,16 @@ pub trait Runner: Forward {
     /// Builds the capture-thread `(capture, planning)` pair for the prepared shape together with
     /// the shape's captured bucket list, using one isolated Wasm instance shared solely within
     /// the serial capture/planning pair and disjoint from the serving worker thread.
-    fn reshaped_capture_pair(&self) -> Result<(Pair, Vec<buckets::Bucket>)> {
+    fn reshaped_capture_pair(
+        &self,
+        background: &platform::Background,
+    ) -> Result<(Pair, Vec<buckets::Bucket>)> {
         let (_, graphs) = self
             .reshaped()
             .ok_or(crate::error::Error::State("the runner prepares no shape"))?;
         let capture = self.reshaped_capturer(graphs.beside()?)?;
         let all_buckets = capture.buckets();
-        let planning = self.reshaped_capturer(graphs.planning(&all_buckets)?)?;
+        let planning = self.reshaped_capturer(graphs.planning(background, &all_buckets)?)?;
         Ok(((capture, planning), all_buckets))
     }
 
@@ -599,13 +622,18 @@ pub trait Runner: Forward {
     ///
     /// What allocating the instances' own tensors, or instantiating the model's runner policy,
     /// fails with.
-    fn instances(&self, model: &model::Model) -> Result<Option<Pair>> {
-        let _ = model;
+    fn instances(
+        &self,
+        background: &platform::Background,
+        model: &model::Model,
+    ) -> Result<Option<Pair>> {
+        let _ = (background, model);
         Ok(None)
     }
 
     /// Prepares one two-phase hot-update resource (`spec`, either a replacement model or a
-    /// replacement graph shape) for generation `number` alongside the runner's serving state.
+    /// replacement graph shape) for generation `number` alongside the runner's serving state:
+    /// background work (`background`), which allocates and writes the resource's device state.
     /// Returns whether this runner prepared the resource (`false` when the resource does not
     /// apply to this runner).
     ///
@@ -613,8 +641,13 @@ pub trait Runner: Forward {
     ///
     /// Another resource of the same kind is already held, options cannot be served in place, or
     /// allocation/instantiation fails.
-    fn prepare_resource(&mut self, number: u64, spec: PrepareSpec<'_>) -> Result<bool> {
-        let _ = (number, spec);
+    fn prepare_resource(
+        &mut self,
+        background: &platform::Background,
+        number: u64,
+        spec: PrepareSpec<'_>,
+    ) -> Result<bool> {
+        let _ = (background, number, spec);
         Ok(false)
     }
 
