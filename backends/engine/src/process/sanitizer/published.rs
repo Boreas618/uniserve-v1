@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use hlse::progress::{Drafting, Rule};
 use proto::config::{EngineConfig, GraphOptions, WorkerGroupRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -71,6 +72,47 @@ pub(crate) struct Identity {
     /// Zero (`[0; 32]`) means unavailable (never skips verification).
     #[serde(default)]
     pub(crate) options_digest: [u8; 32],
+    /// The speculative decoding the reference was replayed under, which a successor of another
+    /// speculative decoding replays its cross-epoch comparison under so that both replays run the
+    /// same steps. `None` for a reference published by a build that did not state it.
+    #[serde(default)]
+    pub(crate) speculative: Option<Speculation>,
+}
+
+/// The speculative decoding a replay runs under: the options of [`GraphOptions`] that decide its
+/// decode steps (how many drafts each verifies, how they are accepted, and who proposes them).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Speculation {
+    /// Drafts each verification step carries per slot (`num_draft_tokens`; zero does not
+    /// speculate).
+    pub(crate) drafts: u32,
+    /// How a verification accepts its drafts (`rejection_sample_method`).
+    pub(crate) rejection: Rule,
+    /// How the drafter chooses its drafts (`draft_sample_method`).
+    pub(crate) drafting: Drafting,
+    /// Mean tokens a verification commits under the synthetic rule
+    /// (`synthetic_acceptance_length`).
+    pub(crate) acceptance_length: Option<f32>,
+    /// The drafter's own checkpoint directory (`drafter`); `None` drafts with the drafter the
+    /// model's checkpoint carries.
+    pub(crate) drafter: Option<String>,
+}
+
+// A stated acceptance length is a finite number (`SpeculativeConfig` validation), so equality of
+// speculations is reflexive.
+impl Eq for Speculation {}
+
+impl Speculation {
+    /// The speculative decoding `options` open the model under.
+    pub(crate) fn of(options: &GraphOptions) -> Self {
+        Self {
+            drafts: options.num_draft_tokens,
+            rejection: options.rejection_sample_method,
+            drafting: options.draft_sample_method,
+            acceptance_length: options.synthetic_acceptance_length,
+            drafter: options.drafter.clone(),
+        }
+    }
 }
 
 /// Normalizes a filesystem path string identically across `Identity`, `Session`, and Tier 1
@@ -587,6 +629,17 @@ pub(super) fn decode_published(bytes: &[u8]) -> Result<Published> {
             "HSB1 sanitizer reference has {} trailing bytes",
             bytes.len().saturating_sub(cursor)
         );
+    }
+    // A reference that does not state its speculative decoding cannot be replayed under it, so
+    // a successor replays under its own, possibly running other steps. Its rows' places are
+    // dropped: `NumericGate` then pairs its steps with the successor's in order, which holds when
+    // both ran the same steps and is refused as such when they did not, and teacher forcing
+    // follows it by scored step order. Rows are never paired across two step structures.
+    if header.identity.speculative.is_none() {
+        for step in &mut steps {
+            step.places.clear();
+            step.inputs.clear();
+        }
     }
     Ok(Published {
         identity: header.identity,

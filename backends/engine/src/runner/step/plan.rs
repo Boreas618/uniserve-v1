@@ -1701,7 +1701,7 @@ pub(crate) mod wiring {
     /// # Errors
     ///
     /// Step pages of fewer spare pages than the request slots' state rings take.
-    fn state(
+    pub(in crate::runner::step) fn state(
         cache: &KvStorage,
         config: &StepConfig,
         stream: Option<&Stream>,

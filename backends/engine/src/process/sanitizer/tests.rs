@@ -1145,6 +1145,7 @@ fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
         build_digest: [7; 32],
         kernel_digest: [11; 32],
         options_digest: [22; 32],
+        speculative: None,
     };
     assert!(base.uncompared(&base, 1).is_none());
     assert!(base.reordered(&base, 1).is_none());
@@ -1194,6 +1195,7 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
         build_digest: [5; 32],
         kernel_digest: [3; 32],
         options_digest: [4; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004982,
@@ -1286,6 +1288,7 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.002,
@@ -1380,6 +1383,7 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004,
@@ -2734,6 +2738,7 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
             build_digest: [0; 32],
             kernel_digest: [0; 32],
             options_digest: [0; 32],
+            speculative: None,
         }
     };
 
@@ -2862,6 +2867,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
         build_digest: [10; 32],
         kernel_digest: k_a,
         options_digest: options_digest_of(&gen0),
+        speculative: None,
     };
     assert!(base.isomorphic_to(&base));
     assert!(!base.isomorphic_to(&Identity {
@@ -3736,6 +3742,7 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
             build_digest: bd,
             kernel_digest: [0x42; 32],
             options_digest: options_digest_of(g),
+            speculative: None,
         };
 
     let base_id = make_identity(&cfg, &golden, build_digest);
@@ -4477,6 +4484,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         build_digest: [3; 32],
         kernel_digest: [4; 32],
         options_digest: [5; 32],
+        speculative: None,
     };
     let outputs = SuiteOutputs {
         steps: vec![StepOutputs {
@@ -5109,12 +5117,12 @@ fn a_single_real_row_is_calibrated_at_the_design_width() {
 /// A replay side whose logits are a fixed function of each row's context, as a model's are, and
 /// which verifies speculative drafts greedily: a draft is accepted while it equals the token the
 /// row before it chose, the slot commits through its last accepted draft, and the next step's
-/// first input is the token chosen after it. Its choices lie in the upper half of the vocabulary
-/// and its drafter proposes tokens of the lower half, as the replayed rows' recorded tokens are, so
-/// every draft it verifies is rejected.
+/// first input is the token chosen after it. It proposes as many drafts as the replayed plan's
+/// verification steps carry. Its choices lie in the upper half of the vocabulary and its drafter
+/// proposes tokens of the lower half, as the replayed rows' recorded tokens are, so every draft it
+/// verifies is rejected.
 struct ContextModel {
     vocab: u32,
-    drafts: u32,
     /// Tokens fed to each slot by absolute position.
     fed: BTreeMap<u32, Vec<u32>>,
     /// Each slot's next inputs `[token, draft_1, ...]`.
@@ -5122,10 +5130,9 @@ struct ContextModel {
 }
 
 impl ContextModel {
-    fn new(vocab: u32, drafts: u32) -> Self {
+    fn new(vocab: u32) -> Self {
         Self {
             vocab,
-            drafts,
             fed: BTreeMap::new(),
             next: BTreeMap::new(),
         }
@@ -5151,6 +5158,13 @@ impl ReplaySide for ContextModel {
     fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
         let step = &plan.steps[index];
         let decode = plan.buckets[step.bucket].is_decode();
+        let drafts = plan
+            .buckets
+            .iter()
+            .map(|bucket| bucket.stride())
+            .max()
+            .unwrap_or(1)
+            - 1;
         let rows = &step.columns.rows;
         let mut outputs = StepOutputs {
             scored: step.scored,
@@ -5192,7 +5206,7 @@ impl ReplaySide for ContextModel {
             };
             let half = self.vocab / 2;
             let future: Vec<u32> = std::iter::once(bonus)
-                .chain((1..=self.drafts).map(|draft| (bonus + draft) % half))
+                .chain((1..=drafts).map(|draft| (bonus + draft) % half))
                 .collect();
             self.next.insert(call.slot, future.clone());
 
@@ -5205,7 +5219,7 @@ impl ReplaySide for ContextModel {
             }
             outputs.rows += chosen.len();
             outputs.chosen.extend(chosen);
-            if self.drafts > 0 {
+            if drafts > 0 {
                 outputs.futures.push(future);
                 outputs.lengths.push(committed);
             }
@@ -5286,15 +5300,11 @@ fn replays_of_other_speculative_strides_compare_every_position_both_computed() {
     for (reference_drafts, candidate_drafts) in [(0, 3), (3, 0)] {
         let reference_plan = plan(reference_drafts);
         let candidate_plan = plan(candidate_drafts);
-        let reference = run_replay_steps(
-            &mut ContextModel::new(vocab, reference_drafts),
-            &reference_plan,
-            None,
-        )
-        .expect("reference replay")
-        .expect("reference outputs");
+        let reference = run_replay_steps(&mut ContextModel::new(vocab), &reference_plan, None)
+            .expect("reference replay")
+            .expect("reference outputs");
         let candidate = run_replay_steps(
-            &mut ContextModel::new(vocab, candidate_drafts),
+            &mut ContextModel::new(vocab),
             &candidate_plan,
             Some(&reference),
         )
@@ -5337,5 +5347,145 @@ fn replays_of_other_speculative_strides_compare_every_position_both_computed() {
         assert_eq!(tally.diverged_rows, diverged, "{case}");
         assert_eq!(tally.js.len(), shared.len() - diverged, "{case}");
         assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+    }
+}
+
+/// A target whose speculative decoding differs from the predecessor's reference replays its
+/// cross-epoch comparison under the speculative decoding the reference states, so both run the
+/// same steps: every row the target computes is a row of the reference in the same context, and
+/// identical computations compare with zero divergence in both directions (a plain target against
+/// a reference of three drafts, and the reverse). A reference that states no speculative decoding
+/// is replayed under the target's own and aligned by step order: equal speculative decoding
+/// compares every row, another one is refused.
+#[test]
+fn a_target_replays_under_the_speculative_decoding_its_reference_states() {
+    use super::published::{Speculation, decode_published, encode_published};
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 0, rows };
+    let all: Vec<usize> = (0..batch.rows.len()).collect();
+    let shape = |drafts: u32| ReplayShape {
+        vocabulary: vocab,
+        drafts,
+        ..test_shape(4)
+    };
+    let plan = |shape: &ReplayShape| {
+        ReplayPlan::build_subset(&batch.rows, &all, shape, 16, false).expect("replay plan")
+    };
+    let speculation = |drafts: u32| Speculation {
+        drafts,
+        rejection: hlse::progress::Rule::Standard,
+        drafting: hlse::progress::Drafting::Argmax,
+        acceptance_length: None,
+        drafter: None,
+    };
+    // The reference an epoch of `drafts` drafts publishes, as its successor reads it back.
+    let published = |drafts: u32, speculative: Option<Speculation>| {
+        let outputs = run_replay_steps(&mut ContextModel::new(vocab), &plan(&shape(drafts)), None)
+            .expect("reference replay")
+            .expect("reference outputs");
+        let identity = Identity {
+            checkpoint: "/checkpoints/model".into(),
+            format: "auto:BFloat16".into(),
+            batch_digest: batch_digest(&batch),
+            layout: "Model [text tp1 pp1 Local None]".into(),
+            weights_digest: [1; 32],
+            config_digest: [2; 32],
+            build_digest: [3; 32],
+            kernel_digest: [4; 32],
+            options_digest: [5; 32],
+            speculative,
+        };
+        let encoded =
+            encode_published(&identity, &batch, &outputs, &CalibrationBaseline::default())
+                .expect("encoded reference");
+        decode_published(&encoded).expect("decoded reference")
+    };
+    let scored_places = |outputs: &SuiteOutputs| -> Vec<Vec<RowPlace>> {
+        outputs
+            .scored_steps()
+            .iter()
+            .map(|step| step.places.clone())
+            .collect()
+    };
+
+    for (reference_drafts, target_drafts) in [(3, 0), (0, 3)] {
+        let case = format!("{reference_drafts} reference drafts, {target_drafts} target drafts");
+        let reference = published(reference_drafts, Some(speculation(reference_drafts)));
+        let stated = reference.identity.speculative.as_ref().expect("stated");
+        assert_eq!(stated, &speculation(reference_drafts), "{case}");
+
+        // The target replays under the reference's speculative decoding.
+        let replayed = ReplayShape {
+            drafts: stated.drafts,
+            ..shape(target_drafts)
+        };
+        let target_plan = plan(&replayed);
+        let target = run_replay_steps(
+            &mut ContextModel::new(vocab),
+            &target_plan,
+            Some(&reference.outputs),
+        )
+        .expect("target replay")
+        .expect("target outputs");
+        assert_eq!(
+            scored_places(&target),
+            scored_places(&reference.outputs),
+            "{case}"
+        );
+
+        let tally = GateTally::of_refs(&target_plan, &[Some(&reference.outputs)], &[Some(&target)]);
+        let rows: usize = target.scored_steps().iter().map(|step| step.rows).sum();
+        assert!(rows > 0, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, rows, "{case}");
+        assert_eq!(tally.diverged_rows, 0, "{case}");
+        assert_eq!(tally.js.len(), rows, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+
+        // A reference that states no speculative decoding is replayed under the target's own:
+        // aligned by step order, compared when both ran the same steps and refused otherwise.
+        let unstated = published(reference_drafts, None);
+        assert!(
+            unstated
+                .outputs
+                .steps
+                .iter()
+                .all(|step| step.places.is_empty()),
+            "{case}"
+        );
+        for drafts in [reference_drafts, target_drafts] {
+            let own_plan = plan(&shape(drafts));
+            let own = run_replay_steps(
+                &mut ContextModel::new(vocab),
+                &own_plan,
+                Some(&unstated.outputs),
+            )
+            .expect("target replay")
+            .expect("target outputs");
+            let tally = GateTally::of_refs(&own_plan, &[Some(&unstated.outputs)], &[Some(&own)]);
+            assert_eq!(
+                tally.suite_mismatch,
+                drafts != reference_drafts,
+                "{case}, {drafts}"
+            );
+            if drafts == reference_drafts {
+                assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+            }
+        }
     }
 }
