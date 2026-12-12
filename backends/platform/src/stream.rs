@@ -348,10 +348,20 @@ impl DeviceRegistry {
 
     /// Observes that every stream currently registered for this device passed a newly recorded
     /// blocking point.
+    ///
+    /// The points are recorded on the capture gate's side opposite stream capture
+    /// ([`crate::driver_gate::enter_plan`]): no [`crate::Capture`] of this process begins or runs
+    /// while a stream's capture state is read and its point recorded, so a point is never
+    /// recorded into a capture that began after the stream was found not capturing, and the
+    /// wait for it is never a wait on an event last recorded in a capturing stream
+    /// (`CUDA_ERROR_CAPTURED_EVENT`). The gate is left before the waits: a point recorded outside
+    /// any capture stays waitable whatever capture begins on its stream afterwards.
     fn quiesce(&self) -> Result<Quiet> {
         let device = self.device;
         self.quiesce_with(
             |pinned| {
+                let _no_capture = crate::driver_gate::enter_plan("quiesce");
+
                 // Retain the device primary context once outside the registry lock so event
                 // creation keeps the context alive without cloning or dropping any `Arc` while
                 // holding the registry mutex.
@@ -366,6 +376,8 @@ impl DeviceRegistry {
                         retention: retention.clone(),
                         _created: None,
                     };
+                    // A stream another library captures outside `Capture` runs nothing on the
+                    // device until its graph is replayed elsewhere.
                     if view.capture_status()? != CaptureStatus::None {
                         continue;
                     }
@@ -718,7 +730,9 @@ impl Quiet {
 /// thread's active [`StreamScope`] (or the process default scope outside an entered epoch): a
 /// point is recorded on every non-capturing stream of `device` in that scope, and each is waited
 /// for. A stream that is capturing runs nothing on the device (its uses run when the graph is
-/// replayed on another stream), so it is left out.
+/// replayed on another stream), so it is left out. No [`crate::Capture`] of this process runs
+/// while the points are recorded: a capture that begins meanwhile waits until they are, and the
+/// caller waits for a capture in progress to end before it records them.
 ///
 /// Streams belonging to other GPUs or to sibling epochs sharing `device` are never touched or
 /// waited on.
