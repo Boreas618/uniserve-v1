@@ -144,8 +144,8 @@ pub(in crate::process) struct Node {
 }
 
 impl Node {
-    pub(in crate::process) fn start() -> Self {
-        Self::open(Arc::new(StorageServer::start()), layout(1))
+    pub(in crate::process) fn start(background: &platform::Background) -> Self {
+        Self::open(background, Arc::new(StorageServer::start()), layout(1))
     }
 
     /// An engine of epoch `epoch` beside this one, of the same layout, whose division numbers its
@@ -153,22 +153,27 @@ impl Node {
     /// `kv_cache_config.max_tokens` numbers them: its session names the region of the KV planes
     /// this one's names and, as a start's does, asks for no unit of it at `Open` and states no
     /// segment of it; its one scheduler runs over a worker of its own.
-    pub(in crate::process) fn successor(&self, epoch: u64, units: u32) -> Self {
+    pub(in crate::process) fn successor(
+        &self,
+        background: &platform::Background,
+        epoch: u64,
+        units: u32,
+    ) -> Self {
         let mut layout = layout(epoch);
         layout.regions[0].units = 0;
         layout.regions[0].limit = units;
-        Self::open(Arc::clone(&self.server), layout)
+        Self::open(background, Arc::clone(&self.server), layout)
     }
 
     /// The parts of an engine of `layout`'s epoch whose session `server` responds, its scheduler
     /// running over the session as the head keeps it.
-    fn open(server: Arc<StorageServer>, layout: Open) -> Self {
+    fn open(background: &platform::Background, server: Arc<StorageServer>, layout: Open) -> Self {
         let epoch = layout.epoch;
         let head = head(&server, epoch);
         let mut pairs = head.open(layout).unwrap();
         let (layout, opened) = head.session().unwrap();
 
-        let (route, workers) = node(1);
+        let (route, workers) = node(background, 1);
         let (inbox, messages) = crossbeam_channel::unbounded();
         let (output, outputs) = crossbeam_channel::unbounded();
         let served = Arc::new(crate::batch::Generations::new(1, 1));
@@ -280,17 +285,19 @@ impl Drop for Node {
 
 #[test]
 fn a_boundary_resumes_every_scheduler_after_its_work_failed() {
-    let node = Node::start();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
 
-    let failed: anyhow::Result<()> = at_boundary(&node.schedulers, || {
-        // The work runs at the boundary: the scheduler takes no step meanwhile.
-        assert_eq!(node.steps_in_a_second(), 0);
-        bail!("the work fails")
+        let failed: anyhow::Result<()> = at_boundary(&node.schedulers, || {
+            // The work runs at the boundary: the scheduler takes no step meanwhile.
+            assert_eq!(node.steps_in_a_second(), 0);
+            bail!("the work fails")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the work fails");
+
+        // The scheduler resumed: it steps again.
+        assert!(node.steps_in_a_second() > 0);
     });
-    assert_eq!(failed.unwrap_err().to_string(), "the work fails");
-
-    // The scheduler resumed: it steps again.
-    assert!(node.steps_in_a_second() > 0);
 }
 
 #[test]
@@ -352,7 +359,7 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
 #[test]
 fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
     platform::background::run(platform::Admission::Immediate, |background| {
-        let node = Node::start();
+        let node = Node::start(background);
         let gpu = [0x42_u8; 16];
         let config = testkit::serving::launch().engine_config;
         let switch_host = Mutex::new(super::reclaim::ReclaimState::default());

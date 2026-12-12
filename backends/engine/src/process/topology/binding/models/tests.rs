@@ -336,7 +336,7 @@ fn a_failed_discard_keeps_the_generation_s_region_and_models() {
         let (mapped, retained_before) = (bench.mapped(), retained(&bench.client, device));
 
         // A worker that takes no job any longer refuses the generation's release.
-        let node = crate::process::updates::operations::tests::Node::start();
+        let node = crate::process::updates::operations::tests::Node::start(background);
         node.workers[0].close_queue();
         let failed = crate::process::updates::generation::discard(
             background,
