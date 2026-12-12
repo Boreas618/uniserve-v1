@@ -439,6 +439,7 @@ pub(super) fn tail_plan(
 
 #[cfg(test)]
 pub(crate) fn reclaim_gpu(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -449,6 +450,7 @@ pub(crate) fn reclaim_gpu(
 ) -> Result<()> {
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
+        background,
         schedulers,
         head,
         binding,
@@ -461,6 +463,7 @@ pub(crate) fn reclaim_gpu(
 
 #[cfg(test)]
 pub(super) fn reclaim_gpu_with_deadline(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -472,6 +475,7 @@ pub(super) fn reclaim_gpu_with_deadline(
     let config = testkit::serving::launch().engine_config;
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
+        background,
         schedulers,
         head,
         binding,

@@ -1490,205 +1490,208 @@ mod tests {
     /// immediately once its schedulers reach `running == 0 && in_flight == 0`.
     #[test]
     fn stale_drain_idle_reply_ignored_during_subsequent_drain() {
-        let release_calls = Arc::new(AtomicUsize::new(0));
-        let release_calls_bg = Arc::clone(&release_calls);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let release_calls = Arc::new(AtomicUsize::new(0));
+            let release_calls_bg = Arc::clone(&release_calls);
 
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let peer_thread = std::thread::spawn(move || {
-            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                match request {
-                    MainProcessRequest::Data {
-                        operation: DataOperation::ReleaseStepPages,
-                    } => {
-                        release_calls_bg.fetch_add(1, Ordering::AcqRel);
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::Operated {
-                                    reply: OperatedReply::StepReleased {
-                                        devices: vec![0],
-                                        bytes: 1 << 20,
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data {
+                            operation: DataOperation::ReleaseStepPages,
+                        } => {
+                            release_calls_bg.fetch_add(1, Ordering::AcqRel);
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::Operated {
+                                        reply: OperatedReply::StepReleased {
+                                            devices: vec![0],
+                                            bytes: 1 << 20,
+                                        },
                                     },
-                                },
-                            })
-                            .expect("deliver StepReleased");
+                                })
+                                .expect("deliver StepReleased");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
                     }
-                    MainProcessRequest::Close => return,
-                    other => panic!("unexpected peer request: {other:?}"),
                 }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                    )),
+                    head: None,
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            let done = main.jobs.completions();
+
+            // Drain #1 starts from Serving (`drain_gen = 1`), and a rollback `Promote` cancels it
+            // immediately while both `drain1_tx` and `idle1_tx` are still stuck open.
+            main.lifecycle = Lifecycle::Serving;
+            assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
+            main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
+            let gen1 = main.storage.drain_gen;
+            assert_eq!(gen1, 1);
+
+            let (drain1_tx, drain1_rx) = crossbeam_channel::bounded(1);
+            let (idle1_tx, idle1_rx) = crossbeam_channel::bounded(1);
+            main.draining(1, gen1, Ok(vec![drain1_rx]), Some(vec![idle1_rx]));
+
+            // Rollback `Promote` arrives while Drain #1 is still stuck (neither `drain1_tx` nor
+            // `idle1_tx` has fired): `open_admission()` bumps `drain_gen` to `2` and immediately
+            // transitions `Draining -> Serving` without waiting for `drain1_tx`!
+            let serving = lifecycle::serving(main.launch.engine, main.generations.generation);
+            assert_eq!(lifecycle::promote(&mut main.lifecycle, serving), Ok(true));
+            main.open_admission();
+            assert_eq!(main.storage.drain_gen, 2);
+            while main.lifecycle != Lifecycle::Serving {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("immediate Promote completion");
+                finish.apply(&mut main, background);
             }
-        });
+            assert_eq!(
+                release_calls.load(Ordering::Acquire),
+                0,
+                "cancelled Drain #1 must not have released step pages"
+            );
 
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            // Drain #2 begins from Serving, bumping `drain_gen` to `3` with active requests in flight
+            // (`drain2_tx` and `idle2_tx` both held open).
+            assert_eq!(lifecycle::drain(&mut main.lifecycle, 2), Ok(true));
+            main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
+            let gen2 = main.storage.drain_gen;
+            assert_eq!(gen2, 3);
+            let (drain2_tx, drain2_rx) = crossbeam_channel::bounded(1);
+            let (idle2_tx, idle2_rx) = crossbeam_channel::bounded(1);
+            main.draining(2, gen2, Ok(vec![drain2_rx]), Some(vec![idle2_rx]));
 
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+            // Stale `idle1_tx` and `drain1_tx` from cancelled Drain #1 now fire while Drain #2 is
+            // actively `Lifecycle::Draining`. Both detached callbacks must be dropped by
+            // `drain_gen != 3` and MUST NOT release step pages or park Drain #2.
+            idle1_tx.send(()).unwrap();
+            drain1_tx.send(()).unwrap();
+            for _ in 0..2 {
+                let stale_finish = done.recv_timeout(LONG).expect("stale Drain #1 completion");
+                stale_finish.apply(&mut main, background);
+            }
 
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        let done = main.jobs.completions();
+            // Flush `Lane::Serial` with a deterministic barrier job so any wrongly enqueued
+            // `release_step_pages()` would have executed before we assert.
+            let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
+            main.dispatch(FnJob::new(
+                Lane::Serial,
+                |_| (),
+                move |(), _, _| {
+                    let _ = flushed_tx.send(());
+                },
+            ));
+            while flushed_rx.try_recv().is_err() {
+                let finish = done.recv_timeout(LONG).expect("serial flush completion");
+                finish.apply(&mut main, background);
+            }
+            assert_eq!(
+                release_calls.load(Ordering::Acquire),
+                0,
+                "stale Drain #1 callbacks must never release step pages during active Drain #2"
+            );
+            assert_eq!(main.lifecycle, Lifecycle::Draining);
 
-        // Drain #1 starts from Serving (`drain_gen = 1`), and a rollback `Promote` cancels it
-        // immediately while both `drain1_tx` and `idle1_tx` are still stuck open.
-        main.lifecycle = Lifecycle::Serving;
-        assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
-        main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
-        let gen1 = main.storage.drain_gen;
-        assert_eq!(gen1, 1);
+            // Now Drain #2's own `idle_replies` fires while `serves_again = false`: must release step
+            // pages immediately.
+            idle2_tx.send(()).unwrap();
+            while release_calls.load(Ordering::Acquire) < 1 {
+                let finish = done.recv_timeout(LONG).expect("Drain #2 idle completion");
+                finish.apply(&mut main, background);
+            }
+            assert_eq!(release_calls.load(Ordering::Acquire), 1);
 
-        let (drain1_tx, drain1_rx) = crossbeam_channel::bounded(1);
-        let (idle1_tx, idle1_rx) = crossbeam_channel::bounded(1);
-        main.draining(1, gen1, Ok(vec![drain1_rx]), Some(vec![idle1_rx]));
+            // Complete Drain #2 cleanly and verify that the next `EpochLoop::drain` bumps
+            // `drain_gen` again.
+            drain2_tx.send(()).unwrap();
+            while main.lifecycle != Lifecycle::Parked {
+                let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
+                finish.apply(&mut main, background);
+            }
+            main.lifecycle = Lifecycle::Serving;
+            main.drain(proto::process::Drain {
+                epoch: 3,
+                shrink: false,
+                lend: true,
+                complete: false,
+            });
+            assert_eq!(
+                main.storage.drain_gen, 4,
+                "EpochLoop::drain must monotonically increment drain_gen"
+            );
+            while main.lifecycle != Lifecycle::Parked {
+                let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
+                finish.apply(&mut main, background);
+            }
 
-        // Rollback `Promote` arrives while Drain #1 is still stuck (neither `drain1_tx` nor
-        // `idle1_tx` has fired): `open_admission()` bumps `drain_gen` to `2` and immediately
-        // transitions `Draining -> Serving` without waiting for `drain1_tx`!
-        let serving = lifecycle::serving(main.launch.engine, main.generations.generation);
-        assert_eq!(lifecycle::promote(&mut main.lifecycle, serving), Ok(true));
-        main.open_admission();
-        assert_eq!(main.storage.drain_gen, 2);
-        while main.lifecycle != Lifecycle::Serving {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("immediate Promote completion");
-            finish.apply(&mut main);
-        }
-        assert_eq!(
-            release_calls.load(Ordering::Acquire),
-            0,
-            "cancelled Drain #1 must not have released step pages"
-        );
-
-        // Drain #2 begins from Serving, bumping `drain_gen` to `3` with active requests in flight
-        // (`drain2_tx` and `idle2_tx` both held open).
-        assert_eq!(lifecycle::drain(&mut main.lifecycle, 2), Ok(true));
-        main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
-        let gen2 = main.storage.drain_gen;
-        assert_eq!(gen2, 3);
-        let (drain2_tx, drain2_rx) = crossbeam_channel::bounded(1);
-        let (idle2_tx, idle2_rx) = crossbeam_channel::bounded(1);
-        main.draining(2, gen2, Ok(vec![drain2_rx]), Some(vec![idle2_rx]));
-
-        // Stale `idle1_tx` and `drain1_tx` from cancelled Drain #1 now fire while Drain #2 is
-        // actively `Lifecycle::Draining`. Both detached callbacks must be dropped by
-        // `drain_gen != 3` and MUST NOT release step pages or park Drain #2.
-        idle1_tx.send(()).unwrap();
-        drain1_tx.send(()).unwrap();
-        for _ in 0..2 {
-            let stale_finish = done.recv_timeout(LONG).expect("stale Drain #1 completion");
-            stale_finish.apply(&mut main);
-        }
-
-        // Flush `Lane::Serial` with a deterministic barrier job so any wrongly enqueued
-        // `release_step_pages()` would have executed before we assert.
-        let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
-        main.dispatch(FnJob::new(
-            Lane::Serial,
-            |_| (),
-            move |(), _, _| {
-                let _ = flushed_tx.send(());
-            },
-        ));
-        while flushed_rx.try_recv().is_err() {
-            let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            finish.apply(&mut main);
-        }
-        assert_eq!(
-            release_calls.load(Ordering::Acquire),
-            0,
-            "stale Drain #1 callbacks must never release step pages during active Drain #2"
-        );
-        assert_eq!(main.lifecycle, Lifecycle::Draining);
-
-        // Now Drain #2's own `idle_replies` fires while `serves_again = false`: must release step
-        // pages immediately.
-        idle2_tx.send(()).unwrap();
-        while release_calls.load(Ordering::Acquire) < 1 {
-            let finish = done.recv_timeout(LONG).expect("Drain #2 idle completion");
-            finish.apply(&mut main);
-        }
-        assert_eq!(release_calls.load(Ordering::Acquire), 1);
-
-        // Complete Drain #2 cleanly and verify that the next `EpochLoop::drain` bumps
-        // `drain_gen` again.
-        drain2_tx.send(()).unwrap();
-        while main.lifecycle != Lifecycle::Parked {
-            let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
-            finish.apply(&mut main);
-        }
-        main.lifecycle = Lifecycle::Serving;
-        main.drain(proto::process::Drain {
-            epoch: 3,
-            shrink: false,
-            lend: true,
-            complete: false,
-        });
-        assert_eq!(
-            main.storage.drain_gen, 4,
-            "EpochLoop::drain must monotonically increment drain_gen"
-        );
-        while main.lifecycle != Lifecycle::Parked {
-            let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
-            finish.apply(&mut main);
-        }
-
-        drop(main);
-        remote.close();
-        peer_thread.join().unwrap();
+            drop(main);
+            remote.close();
+            peer_thread.join().unwrap();
+        })
     }
 
     /// Regression for MNNVL `E02`/`E04`/`E06` 3/3 `CUDA_ERROR_ILLEGAL_ADDRESS (700)`:
@@ -1698,134 +1701,137 @@ mod tests {
     /// scheduler actually reaches `running == 0 && in_flight == 0`.
     #[test]
     fn peer_drain_never_unilaterally_releases_step_pages() {
-        let release_calls = Arc::new(AtomicUsize::new(0));
-        let release_calls_bg = Arc::clone(&release_calls);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let release_calls = Arc::new(AtomicUsize::new(0));
+            let release_calls_bg = Arc::clone(&release_calls);
 
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let peer_thread = std::thread::spawn(move || {
-            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                match request {
-                    MainProcessRequest::Data {
-                        operation: DataOperation::ReleaseStepPages,
-                    } => {
-                        release_calls_bg.fetch_add(1, Ordering::AcqRel);
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::Operated {
-                                    reply: OperatedReply::StepReleased {
-                                        devices: vec![0],
-                                        bytes: 1 << 20,
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data {
+                            operation: DataOperation::ReleaseStepPages,
+                        } => {
+                            release_calls_bg.fetch_add(1, Ordering::AcqRel);
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::Operated {
+                                        reply: OperatedReply::StepReleased {
+                                            devices: vec![0],
+                                            bytes: 1 << 20,
+                                        },
                                     },
-                                },
-                            })
-                            .expect("deliver StepReleased");
+                                })
+                                .expect("deliver StepReleased");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
                     }
-                    MainProcessRequest::Close => return,
-                    other => panic!("unexpected peer request: {other:?}"),
                 }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                    )),
+                    head: None,
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            main.lifecycle = Lifecycle::Serving;
+            let done = main.jobs.completions();
+
+            // Peer node receives `Drain { shrink: true, lend: true, complete: false }` while
+            // `schedulers.threads` is empty.
+            main.drain(proto::process::Drain {
+                epoch: 1,
+                shrink: true,
+                lend: true,
+                complete: false,
+            });
+            while main.lifecycle != Lifecycle::Parked {
+                let finish = done.recv_timeout(LONG).expect("peer drain completion");
+                finish.apply(&mut main, background);
             }
-        });
 
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            // Flush `Lane::Serial` to guarantee no delayed `release_step_pages` job was queued.
+            let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
+            main.dispatch(FnJob::new(
+                Lane::Serial,
+                |_| (),
+                move |(), _, _| {
+                    let _ = flushed_tx.send(());
+                },
+            ));
+            while flushed_rx.try_recv().is_err() {
+                let finish = done.recv_timeout(LONG).expect("serial flush completion");
+                finish.apply(&mut main, background);
+            }
+            assert_eq!(
+                release_calls.load(Ordering::Acquire),
+                0,
+                "peer engine with empty scheduler list must never unilaterally release step pages"
+            );
 
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
-        let done = main.jobs.completions();
-
-        // Peer node receives `Drain { shrink: true, lend: true, complete: false }` while
-        // `schedulers.threads` is empty.
-        main.drain(proto::process::Drain {
-            epoch: 1,
-            shrink: true,
-            lend: true,
-            complete: false,
-        });
-        while main.lifecycle != Lifecycle::Parked {
-            let finish = done.recv_timeout(LONG).expect("peer drain completion");
-            finish.apply(&mut main);
-        }
-
-        // Flush `Lane::Serial` to guarantee no delayed `release_step_pages` job was queued.
-        let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
-        main.dispatch(FnJob::new(
-            Lane::Serial,
-            |_| (),
-            move |(), _, _| {
-                let _ = flushed_tx.send(());
-            },
-        ));
-        while flushed_rx.try_recv().is_err() {
-            let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            finish.apply(&mut main);
-        }
-        assert_eq!(
-            release_calls.load(Ordering::Acquire),
-            0,
-            "peer engine with empty scheduler list must never unilaterally release step pages"
-        );
-
-        drop(main);
-        remote.close();
-        peer_thread.join().unwrap();
+            drop(main);
+            remote.close();
+            peer_thread.join().unwrap();
+        })
     }
 
     /// A scheduler's end of its inbox on a thread of the test's: it answers
@@ -2011,172 +2017,174 @@ mod tests {
     /// the promotion a rollback sends, and the growth waits for that promotion.
     #[test]
     fn a_draining_engine_maps_no_step_pages_when_a_reclaim_is_lifted() {
-        use storage::runtime::{self, Class, Group, Medium, Open, Region};
-        use testkit::serving::{DEPLOYMENT, StorageServer};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use storage::runtime::{self, Class, Group, Medium, Open, Region};
+            use testkit::serving::{DEPLOYMENT, StorageServer};
 
-        use crate::process::updates::operations::tests::{SEGMENT_UNITS, UNIT_BYTES};
-        use crate::storage::client::StorageClient;
+            use crate::process::updates::operations::tests::{SEGMENT_UNITS, UNIT_BYTES};
+            use crate::storage::client::StorageClient;
 
-        const GPU: [u8; 16] = [7; 16];
+            const GPU: [u8; 16] = [7; 16];
 
-        // The engine's session: one KV region and the slots region of its one group, whose
-        // step pages a peer process maps.
-        let server = StorageServer::start();
-        let head = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            1,
-            1,
-            server.claim(1),
-            crate::storage::client::StorageContext::default(),
-        )
-        .expect("connect head");
-        head.open(Open {
-            oldest: runtime::VERSIONS.oldest(),
-            newest: Some(runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: vec![
-                Region {
-                    name: "kv".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv".to_owned(),
-                    unit_bytes: UNIT_BYTES,
-                    part_bytes: UNIT_BYTES,
-                    reserved: 0,
-                    units: SEGMENT_UNITS,
-                    limit: SEGMENT_UNITS,
-                    segments: vec![(
-                        storage::Segment {
-                            epoch: 1,
-                            ordinal: 0,
-                        },
-                        0,
-                        SEGMENT_UNITS,
-                    )],
-                    memory: String::new(),
-                },
-                Region {
-                    name: "slots".to_owned(),
-                    tier: Medium::Device,
-                    space: "slots".to_owned(),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 1,
-                    units: 64,
-                    limit: 65,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-            ],
-            classes: vec![Class {
-                units: 1,
-                host: None,
-                tensors: [0; 32],
-                encoding: [0; 32],
-                context: None,
-                pages: Vec::new(),
-            }],
-            trajectory: 0,
-            groups: vec![Group {
-                id: GroupId(0),
-                memory: "node-b/0".to_owned(),
-                slots: 1,
-                regions: vec![vec![0]],
-                receives: Vec::new(),
-                parts: Vec::new(),
-            }],
-            schedulers: vec![vec![GroupId(0)]],
-        })
-        .expect("open session");
+            // The engine's session: one KV region and the slots region of its one group, whose
+            // step pages a peer process maps.
+            let server = StorageServer::start();
+            let head = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("connect head");
+            head.open(Open {
+                oldest: runtime::VERSIONS.oldest(),
+                newest: Some(runtime::VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    Region {
+                        name: "kv".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv".to_owned(),
+                        unit_bytes: UNIT_BYTES,
+                        part_bytes: UNIT_BYTES,
+                        reserved: 0,
+                        units: SEGMENT_UNITS,
+                        limit: SEGMENT_UNITS,
+                        segments: vec![(
+                            storage::Segment {
+                                epoch: 1,
+                                ordinal: 0,
+                            },
+                            0,
+                            SEGMENT_UNITS,
+                        )],
+                        memory: String::new(),
+                    },
+                    Region {
+                        name: "slots".to_owned(),
+                        tier: Medium::Device,
+                        space: "slots".to_owned(),
+                        unit_bytes: 256,
+                        part_bytes: 256,
+                        reserved: 1,
+                        units: 64,
+                        limit: 65,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                ],
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                }],
+                trajectory: 0,
+                groups: vec![Group {
+                    id: GroupId(0),
+                    memory: "node-b/0".to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            })
+            .expect("open session");
 
-        // The peer holds no mapped step page, as after the drain's release, and counts the
-        // `GrowStepPages` it is asked.
-        let grown = Arc::new(AtomicUsize::new(0));
-        let grown_by_peer = Arc::clone(&grown);
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let peer_thread = std::thread::spawn(move || {
-            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                let reply = match request {
-                    MainProcessRequest::Data {
-                        operation: DataOperation::MappedStepSlots { .. },
-                    } => OperatedReply::Count(0),
-                    MainProcessRequest::Data {
-                        operation: DataOperation::GrowStepPages,
-                    } => {
-                        grown_by_peer.fetch_add(1, Ordering::AcqRel);
-                        OperatedReply::Count(1)
-                    }
-                    MainProcessRequest::Close => return,
-                    other => panic!("unexpected peer request: {other:?}"),
-                };
-                channel
-                    .deliver(&FromPeer {
-                        id,
-                        response: MainProcessResponse::Operated { reply },
-                    })
-                    .expect("deliver the peer's reply");
-            }
-        });
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-
-        // A scheduler that answers every resize with the units it is asked for.
-        let (inbox, messages) = crossbeam_channel::unbounded::<crate::scheduler::Message>();
-        let (outputs_open, outputs) = crossbeam_channel::unbounded();
-        let thread = std::thread::spawn(move || {
-            let _outputs_open = outputs_open;
-            for message in messages {
-                if let crate::scheduler::Message::Resize(_, units, reply) = message {
-                    let _ = reply.send(units);
+            // The peer holds no mapped step page, as after the drain's release, and counts the
+            // `GrowStepPages` it is asked.
+            let grown = Arc::new(AtomicUsize::new(0));
+            let grown_by_peer = Arc::clone(&grown);
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    let reply = match request {
+                        MainProcessRequest::Data {
+                            operation: DataOperation::MappedStepSlots { .. },
+                        } => OperatedReply::Count(0),
+                        MainProcessRequest::Data {
+                            operation: DataOperation::GrowStepPages,
+                        } => {
+                            grown_by_peer.fetch_add(1, Ordering::AcqRel);
+                            OperatedReply::Count(1)
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .expect("deliver the peer's reply");
                 }
+            });
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+            // A scheduler that answers every resize with the units it is asked for.
+            let (inbox, messages) = crossbeam_channel::unbounded::<crate::scheduler::Message>();
+            let (outputs_open, outputs) = crossbeam_channel::unbounded();
+            let thread = std::thread::spawn(move || {
+                let _outputs_open = outputs_open;
+                for message in messages {
+                    if let crate::scheduler::Message::Resize(_, units, reply) = message {
+                        let _ = reply.send(units);
+                    }
+                }
+            });
+            let scheduler = SchedulerThread {
+                inbox,
+                outputs,
+                thread,
+            };
+
+            let (mut main, _daemon) = serving_with(scheduler, &remote, Some(head));
+            let done = main.jobs.completions();
+            main.lifecycle = Lifecycle::Draining;
+
+            main.on_lift_reclaim(GPU);
+
+            // Whatever the lift queued on the operations thread has run once a job queued behind it
+            // has.
+            let (flushed, flush) = crossbeam_channel::bounded(1);
+            main.dispatch(FnJob::new(
+                Lane::Serial,
+                |_| (),
+                move |(), _, _| {
+                    let _ = flushed.send(());
+                },
+            ));
+            while flush.try_recv().is_err() {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("the operations thread is free");
+                finish.apply(&mut main, background);
             }
-        });
-        let scheduler = SchedulerThread {
-            inbox,
-            outputs,
-            thread,
-        };
 
-        let (mut main, _daemon) = serving_with(scheduler, &remote, Some(head));
-        let done = main.jobs.completions();
-        main.lifecycle = Lifecycle::Draining;
+            assert_eq!(
+                grown.load(Ordering::Acquire),
+                0,
+                "a draining engine maps no step page again"
+            );
+            assert_eq!(main.lifecycle, Lifecycle::Draining);
 
-        main.on_lift_reclaim(GPU);
-
-        // Whatever the lift queued on the operations thread has run once a job queued behind it
-        // has.
-        let (flushed, flush) = crossbeam_channel::bounded(1);
-        main.dispatch(FnJob::new(
-            Lane::Serial,
-            |_| (),
-            move |(), _, _| {
-                let _ = flushed.send(());
-            },
-        ));
-        while flush.try_recv().is_err() {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("the operations thread is free");
-            finish.apply(&mut main);
-        }
-
-        assert_eq!(
-            grown.load(Ordering::Acquire),
-            0,
-            "a draining engine maps no step page again"
-        );
-        assert_eq!(main.lifecycle, Lifecycle::Draining);
-
-        drop(main);
-        remote.close();
-        peer_thread.join().unwrap();
-        drop(server);
+            drop(main);
+            remote.close();
+            peer_thread.join().unwrap();
+            drop(server);
+        })
     }
 
     #[test]
@@ -2221,78 +2229,80 @@ mod tests {
     /// release (`Shrunk`), so the epoch that serves next grows its own step pages then.
     #[test]
     fn every_drain_releases_its_step_pages_once_idle_and_reports_the_release() {
-        let drains = [
-            ("lending", true, false),
-            ("recomputing", false, false),
-            ("complete", false, true),
-        ];
-        for (what, lend, complete) in drains {
-            let released = Arc::new(AtomicUsize::new(0));
-            let (mut main, mut daemon, draining, close) = serving_over_a_peer(&released);
-            let done = main.jobs.completions();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let drains = [
+                ("lending", true, false),
+                ("recomputing", false, false),
+                ("complete", false, true),
+            ];
+            for (what, lend, complete) in drains {
+                let released = Arc::new(AtomicUsize::new(0));
+                let (mut main, mut daemon, draining, close) = serving_over_a_peer(&released);
+                let done = main.jobs.completions();
 
-            main.drain(proto::process::Drain {
-                epoch: 1,
-                shrink: false,
-                lend,
-                complete,
-            });
-            while released.load(Ordering::Acquire) == 0 {
-                let finish = done.recv_timeout(LONG).expect("the idle drain's release");
-                finish.apply(&mut main);
+                main.drain(proto::process::Drain {
+                    epoch: 1,
+                    shrink: false,
+                    lend,
+                    complete,
+                });
+                while released.load(Ordering::Acquire) == 0 {
+                    let finish = done.recv_timeout(LONG).expect("the idle drain's release");
+                    finish.apply(&mut main, background);
+                }
+                // The release's report follows its answer on the control thread.
+                let (flushed, flush) = crossbeam_channel::bounded(1);
+                main.dispatch(FnJob::new(
+                    Lane::Serial,
+                    |_| (),
+                    move |(), _, _| {
+                        let _ = flushed.send(());
+                    },
+                ));
+                while flush.try_recv().is_err() {
+                    let finish = done.recv_timeout(LONG).expect("the release's report");
+                    finish.apply(&mut main, background);
+                }
+
+                assert_eq!(
+                    main.lifecycle,
+                    Lifecycle::Draining,
+                    "the {what} drain has not ended yet"
+                );
+                let shrunk: Vec<proto::process::Shrunk> = reports(&mut daemon)
+                    .into_iter()
+                    .filter_map(|kind| match kind {
+                        proto::process::report::Kind::Shrunk(shrunk) => Some(shrunk),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    shrunk.len(),
+                    1,
+                    "one release on the peer's host by the {what} drain: {shrunk:?}"
+                );
+                assert_eq!(shrunk[0].host, PEER_HOST);
+                assert_eq!(shrunk[0].bytes, 1 << 20);
+                assert_eq!(shrunk[0].devices, [0]);
+
+                // The scheduler's drain ends, and the engine's with it.
+                let reply = draining.recv_timeout(LONG).expect("the scheduler's drain");
+                reply.send(()).unwrap();
+                while main.lifecycle != Lifecycle::Parked {
+                    let finish = done.recv_timeout(LONG).expect("the drain's end");
+                    finish.apply(&mut main, background);
+                }
+                assert!(
+                    reports(&mut daemon)
+                        .iter()
+                        .any(|kind| matches!(kind, proto::process::report::Kind::Drained(_))),
+                    "the {what} drain reports its end"
+                );
+
+                drop(main);
+                close();
             }
-            // The release's report follows its answer on the control thread.
-            let (flushed, flush) = crossbeam_channel::bounded(1);
-            main.dispatch(FnJob::new(
-                Lane::Serial,
-                |_| (),
-                move |(), _, _| {
-                    let _ = flushed.send(());
-                },
-            ));
-            while flush.try_recv().is_err() {
-                let finish = done.recv_timeout(LONG).expect("the release's report");
-                finish.apply(&mut main);
-            }
-
-            assert_eq!(
-                main.lifecycle,
-                Lifecycle::Draining,
-                "the {what} drain has not ended yet"
-            );
-            let shrunk: Vec<proto::process::Shrunk> = reports(&mut daemon)
-                .into_iter()
-                .filter_map(|kind| match kind {
-                    proto::process::report::Kind::Shrunk(shrunk) => Some(shrunk),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                shrunk.len(),
-                1,
-                "one release on the peer's host by the {what} drain: {shrunk:?}"
-            );
-            assert_eq!(shrunk[0].host, PEER_HOST);
-            assert_eq!(shrunk[0].bytes, 1 << 20);
-            assert_eq!(shrunk[0].devices, [0]);
-
-            // The scheduler's drain ends, and the engine's with it.
-            let reply = draining.recv_timeout(LONG).expect("the scheduler's drain");
-            reply.send(()).unwrap();
-            while main.lifecycle != Lifecycle::Parked {
-                let finish = done.recv_timeout(LONG).expect("the drain's end");
-                finish.apply(&mut main);
-            }
-            assert!(
-                reports(&mut daemon)
-                    .iter()
-                    .any(|kind| matches!(kind, proto::process::report::Kind::Drained(_))),
-                "the {what} drain reports its end"
-            );
-
-            drop(main);
-            close();
-        }
+        })
     }
 
     /// Regression for `#2156` Item 1: a fatal partial-unmap error reported by a peer during
@@ -2300,116 +2310,119 @@ mod tests {
     /// than logging a warning and continuing.
     #[test]
     fn partial_unmap_during_drain_step_release_fails_epoch_immediately() {
-        use crate::executor::messages::MainProcessResponseError;
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use crate::executor::messages::MainProcessResponseError;
 
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let peer_thread = std::thread::spawn(move || {
-            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                match request {
-                    MainProcessRequest::Data {
-                        operation: DataOperation::ReleaseStepPages,
-                    } => {
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::failed_error(
-                                    MainProcessResponseError::fatal(
-                                        "partial VMM unmap divergence (detached 1, partial 1)",
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data {
+                            operation: DataOperation::ReleaseStepPages,
+                        } => {
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::failed_error(
+                                        MainProcessResponseError::fatal(
+                                            "partial VMM unmap divergence (detached 1, partial 1)",
+                                        ),
+                                        &[],
+                                        0,
                                     ),
-                                    &[],
-                                    0,
-                                ),
-                            })
-                            .expect("deliver fatal error");
+                                })
+                                .expect("deliver fatal error");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
                     }
-                    MainProcessRequest::Close => return,
-                    other => panic!("unexpected peer request: {other:?}"),
                 }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                    )),
+                    head: None,
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            main.lifecycle = Lifecycle::Serving;
+            assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
+            main.storage.drain_gen = 1;
+            let done = main.jobs.completions();
+
+            let (_drain_tx, drain_rx) = crossbeam_channel::bounded(1);
+            let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+            main.draining(1, 1, Ok(vec![drain_rx]), Some(vec![idle_rx]));
+            idle_tx.send(()).unwrap();
+
+            while main.lifecycle != Lifecycle::Failed {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("fatal partial-unmap failure");
+                finish.apply(&mut main, background);
             }
-        });
+            assert_eq!(main.lifecycle, Lifecycle::Failed);
 
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
-        assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
-        main.storage.drain_gen = 1;
-        let done = main.jobs.completions();
-
-        let (_drain_tx, drain_rx) = crossbeam_channel::bounded(1);
-        let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
-        main.draining(1, 1, Ok(vec![drain_rx]), Some(vec![idle_rx]));
-        idle_tx.send(()).unwrap();
-
-        while main.lifecycle != Lifecycle::Failed {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("fatal partial-unmap failure");
-            finish.apply(&mut main);
-        }
-        assert_eq!(main.lifecycle, Lifecycle::Failed);
-
-        drop(main);
-        remote.close();
-        peer_thread.join().unwrap();
+            drop(main);
+            remote.close();
+            peer_thread.join().unwrap();
+        })
     }
 
     /// Regression for `#2211` P0-3d: a fatal partial-unmap error returned by
@@ -2417,233 +2430,236 @@ mod tests {
     /// `EpochLoop` (`Lifecycle::Failed`) rather than being logged and swallowed as `Vec::new()`.
     #[test]
     fn partial_unmap_during_drain_parked_dual_release_fails_epoch_immediately() {
-        use crate::executor::messages::MainProcessResponseError;
-        use crate::storage::client::StorageClient;
-        use crate::storage::pool::info::DualLayout;
-        use storage::runtime::{Class, Group, Medium, Open, Region};
-        use testkit::serving::{DEPLOYMENT, StorageServer};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use crate::executor::messages::MainProcessResponseError;
+            use crate::storage::client::StorageClient;
+            use crate::storage::pool::info::DualLayout;
+            use storage::runtime::{Class, Group, Medium, Open, Region};
+            use testkit::serving::{DEPLOYMENT, StorageServer};
 
-        let server = StorageServer::start();
-        let head = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            1,
-            1,
-            server.claim(1),
-            crate::storage::client::StorageContext::default(),
-        )
-        .unwrap();
-        let unit_bytes = 64u64;
-        let seg_units = 16u32;
-        let kv_units = 64u32;
-        let ro_segments: Vec<_> = (0..kv_units / seg_units)
-            .map(|ordinal| {
-                (
-                    storage::Segment { epoch: 1, ordinal },
-                    ordinal * seg_units,
-                    seg_units,
-                )
-            })
-            .collect();
-        let open = Open {
-            oldest: storage::runtime::VERSIONS.oldest(),
-            newest: Some(storage::runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: vec![
-                Region {
-                    name: "kv-rw-drain-fatal".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv-rw-drain-fatal".to_owned(),
-                    unit_bytes,
-                    part_bytes: unit_bytes,
-                    reserved: 1,
-                    units: kv_units - 1,
-                    limit: kv_units,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-                Region {
-                    name: "kv-ro-drain-fatal".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv-ro-drain-fatal".to_owned(),
-                    unit_bytes,
-                    part_bytes: unit_bytes,
-                    reserved: 1,
-                    units: kv_units - 1,
-                    limit: kv_units,
-                    segments: ro_segments,
-                    memory: String::new(),
-                },
-                Region {
-                    name: "slots 1".to_owned(),
-                    tier: Medium::Device,
-                    space: "slots 1".to_owned(),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 1,
-                    units: 4,
-                    limit: 5,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-            ],
-            classes: vec![Class {
-                units: 1,
-                host: None,
-                tensors: [0; 32],
-                encoding: [0; 32],
-                context: None,
-                pages: Vec::new(),
-            }],
-            trajectory: 0,
-            groups: vec![Group {
-                id: GroupId(0),
-                memory: "memory".to_owned(),
-                slots: 2,
-                regions: vec![vec![0, 1]],
-                receives: Vec::new(),
-                parts: Vec::new(),
-            }],
-            schedulers: vec![vec![GroupId(0)]],
-        };
-        let _pairs = head.open(open).unwrap();
+            let server = StorageServer::start();
+            let head = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                crate::storage::client::StorageContext::default(),
+            )
+            .unwrap();
+            let unit_bytes = 64u64;
+            let seg_units = 16u32;
+            let kv_units = 64u32;
+            let ro_segments: Vec<_> = (0..kv_units / seg_units)
+                .map(|ordinal| {
+                    (
+                        storage::Segment { epoch: 1, ordinal },
+                        ordinal * seg_units,
+                        seg_units,
+                    )
+                })
+                .collect();
+            let open = Open {
+                oldest: storage::runtime::VERSIONS.oldest(),
+                newest: Some(storage::runtime::VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    Region {
+                        name: "kv-rw-drain-fatal".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv-rw-drain-fatal".to_owned(),
+                        unit_bytes,
+                        part_bytes: unit_bytes,
+                        reserved: 1,
+                        units: kv_units - 1,
+                        limit: kv_units,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    Region {
+                        name: "kv-ro-drain-fatal".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv-ro-drain-fatal".to_owned(),
+                        unit_bytes,
+                        part_bytes: unit_bytes,
+                        reserved: 1,
+                        units: kv_units - 1,
+                        limit: kv_units,
+                        segments: ro_segments,
+                        memory: String::new(),
+                    },
+                    Region {
+                        name: "slots 1".to_owned(),
+                        tier: Medium::Device,
+                        space: "slots 1".to_owned(),
+                        unit_bytes: 256,
+                        part_bytes: 256,
+                        reserved: 1,
+                        units: 4,
+                        limit: 5,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                ],
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                }],
+                trajectory: 0,
+                groups: vec![Group {
+                    id: GroupId(0),
+                    memory: "memory".to_owned(),
+                    slots: 2,
+                    regions: vec![vec![0, 1]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let _pairs = head.open(open).unwrap();
 
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let peer_thread = std::thread::spawn(move || {
-            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                match request {
-                    MainProcessRequest::Data {
-                        operation: DataOperation::DualLayout { region, .. },
-                    } => {
-                        // Report 1 parked owned handle on `kv_rw` (region 0) so
-                        // `release_parked_dual_segments` invokes `release_segments_bounded`.
-                        let info = DualLayout {
-                            peer_region: u8::from(region == 0),
-                            mapped: 2,
-                            peer_mapped: 2,
-                            peer_borrowed: 0,
-                            peer_borrowed_floor: 2,
-                            parked_owned: u32::from(region == 0),
-                            peer_parked_owned: 0,
-                            borrowed_tail: 0,
-                            owned: if region == 0 { 3 } else { 2 },
-                            seg_units,
-                        };
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::Operated {
-                                    reply: OperatedReply::DualLayout(Some(info)),
-                                },
-                            })
-                            .expect("deliver DualLayout");
-                    }
-                    MainProcessRequest::Data {
-                        operation: DataOperation::ReleaseSegments { .. },
-                    } => {
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::failed_error(
-                                    MainProcessResponseError::fatal(
-                                        "partial VMM unmap during drain parked release",
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data {
+                            operation: DataOperation::DualLayout { region, .. },
+                        } => {
+                            // Report 1 parked owned handle on `kv_rw` (region 0) so
+                            // `release_parked_dual_segments` invokes `release_segments_bounded`.
+                            let info = DualLayout {
+                                peer_region: u8::from(region == 0),
+                                mapped: 2,
+                                peer_mapped: 2,
+                                peer_borrowed: 0,
+                                peer_borrowed_floor: 2,
+                                parked_owned: u32::from(region == 0),
+                                peer_parked_owned: 0,
+                                borrowed_tail: 0,
+                                owned: if region == 0 { 3 } else { 2 },
+                                seg_units,
+                            };
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::Operated {
+                                        reply: OperatedReply::DualLayout(Some(info)),
+                                    },
+                                })
+                                .expect("deliver DualLayout");
+                        }
+                        MainProcessRequest::Data {
+                            operation: DataOperation::ReleaseSegments { .. },
+                        } => {
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::failed_error(
+                                        MainProcessResponseError::fatal(
+                                            "partial VMM unmap during drain parked release",
+                                        ),
+                                        &[],
+                                        0,
                                     ),
-                                    &[],
-                                    0,
-                                ),
-                            })
-                            .expect("deliver fatal ReleaseSegments error");
+                                })
+                                .expect("deliver fatal ReleaseSegments error");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
                     }
-                    MainProcessRequest::Close => return,
-                    other => panic!("unexpected peer request: {other:?}"),
                 }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                    )),
+                    head: Some(head),
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            main.lifecycle = Lifecycle::Serving;
+            let done = main.jobs.completions();
+
+            main.drain(proto::process::Drain {
+                epoch: 1,
+                shrink: true,
+                lend: false,
+                complete: false,
+            });
+
+            while main.lifecycle != Lifecycle::Failed {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("fatal partial-unmap failure from drain parked release");
+                finish.apply(&mut main, background);
             }
-        });
+            assert_eq!(main.lifecycle, Lifecycle::Failed);
 
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
-                )),
-                head: Some(head),
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
-        let done = main.jobs.completions();
-
-        main.drain(proto::process::Drain {
-            epoch: 1,
-            shrink: true,
-            lend: false,
-            complete: false,
-        });
-
-        while main.lifecycle != Lifecycle::Failed {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("fatal partial-unmap failure from drain parked release");
-            finish.apply(&mut main);
-        }
-        assert_eq!(main.lifecycle, Lifecycle::Failed);
-
-        drop(main);
-        remote.close();
-        peer_thread.join().unwrap();
-        drop(server);
+            drop(main);
+            remote.close();
+            peer_thread.join().unwrap();
+            drop(server);
+        })
     }
 
     /// A `Drain` arriving while an immediate `Promote` (`open_admission`) is still queued on
@@ -2652,84 +2668,87 @@ mod tests {
     /// `Lane::Serial`.
     #[test]
     fn drain_overtaking_in_flight_promote_re_drains_and_ignores_stale_opened() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    Vec::new(),
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Draining;
-        let done = main.jobs.completions();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        Vec::new(),
+                    )),
+                    head: None,
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            main.lifecycle = Lifecycle::Draining;
+            let done = main.jobs.completions();
 
-        // Start immediate Promote from Draining, then before `opened()` applies on the control
-        // thread, issue a fresh Drain that overtakes it.
-        main.open_admission();
-        assert!(main.storage.promoting);
-        let stale_promote_gen = main.storage.promote_gen;
-        main.drain(proto::process::Drain {
-            epoch: 7,
-            shrink: false,
-            lend: false,
-            complete: true,
-        });
-        assert!(!main.storage.promoting);
-        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+            // Start immediate Promote from Draining, then before `opened()` applies on the control
+            // thread, issue a fresh Drain that overtakes it.
+            main.open_admission();
+            assert!(main.storage.promoting);
+            let stale_promote_gen = main.storage.promote_gen;
+            main.drain(proto::process::Drain {
+                epoch: 7,
+                shrink: false,
+                lend: false,
+                complete: true,
+            });
+            assert!(!main.storage.promoting);
+            assert_ne!(main.storage.promote_gen, stale_promote_gen);
 
-        // Process all queued jobs (stale `opened(stale_promote_gen)` must be ignored, and the
-        // overtaking Drain #7 must complete and park the engine).
-        while main.lifecycle != Lifecycle::Parked {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("overtaking drain completion");
-            finish.apply(&mut main);
-        }
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
+            // Process all queued jobs (stale `opened(stale_promote_gen)` must be ignored, and the
+            // overtaking Drain #7 must complete and park the engine).
+            while main.lifecycle != Lifecycle::Parked {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("overtaking drain completion");
+                finish.apply(&mut main, background);
+            }
+            assert_eq!(main.lifecycle, Lifecycle::Parked);
+        })
     }
 
     /// `Drain` arriving while `Lifecycle::Parked && promoting` (overtaking an in-flight
@@ -2740,110 +2759,113 @@ mod tests {
     /// overtaking drain finishes.
     #[test]
     fn drain_overtaking_in_flight_promote_from_parked_re_drains_and_ignores_stale_opened() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let config = &launch.engine_config;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
-        let scheduling = proto::config::SchedulerConfig::of(
-            config,
-            config.scheduler.max_batch.get(),
-            config
-                .max_num_batched_tokens
-                .map_or(1024, std::num::NonZeroUsize::get),
-        );
-        main.engine = Some(Engine {
-            schedulers: SchedulerPlane {
-                threads: Vec::new(),
-                bounds: Bounds::of(
-                    Vec::new(),
-                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
-                    config.model.generation_limits.clone(),
-                    (scheduling, None),
-                ),
-                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
-                    config, 0,
-                ))),
-                max_running_requests: config.scheduler.max_batch.get(),
-                served: Arc::new(crate::batch::Generations::new(0, 0)),
-                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
-                storage_endpoint: None,
-            },
-            execution: ExecutionPlane {
-                workers: Vec::new(),
-                groups: None,
-                binding: Arc::new(WeightBinding::new(
-                    Vec::new(),
-                    LoadTarget::of(config, BTreeMap::new()),
-                    Vec::new(),
-                )),
-                head: None,
-                session: Box::new(|| Ok(())),
-            },
-            peers: PeerLinks::standalone(),
-            transition: EpochTransition::none(),
-            observability: Observability::for_config(config, None),
-        });
-        main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Parked;
-        let done = main.jobs.completions();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let config = &launch.engine_config;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+            let scheduling = proto::config::SchedulerConfig::of(
+                config,
+                config.scheduler.max_batch.get(),
+                config
+                    .max_num_batched_tokens
+                    .map_or(1024, std::num::NonZeroUsize::get),
+            );
+            main.engine = Some(Engine {
+                schedulers: SchedulerPlane {
+                    threads: Vec::new(),
+                    bounds: Bounds::of(
+                        Vec::new(),
+                        crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                        config.model.generation_limits.clone(),
+                        (scheduling, None),
+                    ),
+                    tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                        config, 0,
+                    ))),
+                    max_running_requests: config.scheduler.max_batch.get(),
+                    served: Arc::new(crate::batch::Generations::new(0, 0)),
+                    numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                    storage_endpoint: None,
+                },
+                execution: ExecutionPlane {
+                    workers: Vec::new(),
+                    groups: None,
+                    binding: Arc::new(WeightBinding::new(
+                        Vec::new(),
+                        LoadTarget::of(config, BTreeMap::new()),
+                        Vec::new(),
+                    )),
+                    head: None,
+                    session: Box::new(|| Ok(())),
+                },
+                peers: PeerLinks::standalone(),
+                transition: EpochTransition::none(),
+                observability: Observability::for_config(config, None),
+            });
+            main.requests.warmed = true;
+            main.lifecycle = Lifecycle::Parked;
+            let done = main.jobs.completions();
 
-        // Start Promote from Parked, then issue Drain before `opened()` lands on the control
-        // thread.
-        main.open_admission();
-        assert!(main.storage.promoting);
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
-        let stale_promote_gen = main.storage.promote_gen;
+            // Start Promote from Parked, then issue Drain before `opened()` lands on the control
+            // thread.
+            main.open_admission();
+            assert!(main.storage.promoting);
+            assert_eq!(main.lifecycle, Lifecycle::Parked);
+            let stale_promote_gen = main.storage.promote_gen;
 
-        main.drain(proto::process::Drain {
-            epoch: 8,
-            shrink: false,
-            lend: false,
-            complete: true,
-        });
-        assert_eq!(
-            main.lifecycle,
-            Lifecycle::Draining,
-            "Drain overtaking Promote from Parked must enter Draining rather than staying Parked"
-        );
-        assert!(!main.storage.promoting);
-        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+            main.drain(proto::process::Drain {
+                epoch: 8,
+                shrink: false,
+                lend: false,
+                complete: true,
+            });
+            assert_eq!(
+                main.lifecycle,
+                Lifecycle::Draining,
+                "Drain overtaking Promote from Parked must enter Draining rather than staying Parked"
+            );
+            assert!(!main.storage.promoting);
+            assert_ne!(main.storage.promote_gen, stale_promote_gen);
 
-        // Process queued jobs in order: stale `opened(stale_promote_gen)` must be ignored and
-        // Drain #8 must run behind Promote and park the engine before reporting `Drained(8)`.
-        while main.lifecycle != Lifecycle::Parked {
-            let finish = done
-                .recv_timeout(LONG)
-                .expect("overtaking drain completion from Parked");
-            finish.apply(&mut main);
-        }
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
-
-        let mut daemon = Connection::new(daemon_process).unwrap();
-        let mut saw_drained = false;
-        while let Ok(Some(upstream)) =
-            daemon.recv::<proto::process::Upstream>(std::time::Duration::from_millis(200))
-        {
-            if let Some(proto::process::upstream::Kind::Report(proto::process::Report {
-                kind: Some(proto::process::report::Kind::Drained(drained)),
-            })) = upstream.kind
-                && drained.epoch == 8
-            {
-                saw_drained = true;
-                break;
+            // Process queued jobs in order: stale `opened(stale_promote_gen)` must be ignored and
+            // Drain #8 must run behind Promote and park the engine before reporting `Drained(8)`.
+            while main.lifecycle != Lifecycle::Parked {
+                let finish = done
+                    .recv_timeout(LONG)
+                    .expect("overtaking drain completion from Parked");
+                finish.apply(&mut main, background);
             }
-        }
-        assert!(
-            saw_drained,
-            "overtaking drain from Parked must report Drained(8) once finished"
-        );
+            assert_eq!(main.lifecycle, Lifecycle::Parked);
+
+            let mut daemon = Connection::new(daemon_process).unwrap();
+            let mut saw_drained = false;
+            while let Ok(Some(upstream)) =
+                daemon.recv::<proto::process::Upstream>(std::time::Duration::from_millis(200))
+            {
+                if let Some(proto::process::upstream::Kind::Report(proto::process::Report {
+                    kind: Some(proto::process::report::Kind::Drained(drained)),
+                })) = upstream.kind
+                    && drained.epoch == 8
+                {
+                    saw_drained = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_drained,
+                "overtaking drain from Parked must report Drained(8) once finished"
+            );
+        })
     }
 
     /// `Output::DrainFailed` from a scheduler must report a non-fatal `FaultKind::Drain` to the
@@ -2851,45 +2873,51 @@ mod tests {
     /// promote the previous engine cleanly.
     #[test]
     fn scheduler_drain_failed_output_reports_non_fatal_fault_kind_drain() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let launch = testkit::serving::launch();
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch,
-        )
-        .unwrap();
-        main.lifecycle = Lifecycle::Serving;
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch,
+            )
+            .unwrap();
+            main.lifecycle = Lifecycle::Serving;
 
-        main.output(
-            0,
-            crate::scheduler::Output::DrainFailed("target cannot fit migrated cache".to_owned()),
-        );
-        assert!(
-            main.ending.is_none(),
-            "Output::DrainFailed must not terminate the epoch"
-        );
-        assert_eq!(main.lifecycle, Lifecycle::Serving);
+            main.output(
+                background,
+                0,
+                crate::scheduler::Output::DrainFailed(
+                    "target cannot fit migrated cache".to_owned(),
+                ),
+            );
+            assert!(
+                main.ending.is_none(),
+                "Output::DrainFailed must not terminate the epoch"
+            );
+            assert_eq!(main.lifecycle, Lifecycle::Serving);
 
-        let mut daemon = Connection::new(daemon_process).unwrap();
-        let upstream = daemon
-            .recv::<proto::process::Upstream>(LONG)
-            .expect("read upstream frame")
-            .expect("FaultKind::Drain upstream frame");
-        match upstream.kind {
-            Some(proto::process::upstream::Kind::Report(proto::process::Report {
-                kind: Some(proto::process::report::Kind::Fault(fault)),
-            })) => {
-                assert_eq!(
-                    proto::process::FaultKind::try_from(fault.kind),
-                    Ok(proto::process::FaultKind::Drain)
-                );
-                assert!(fault.reason.contains("target cannot fit migrated cache"));
+            let mut daemon = Connection::new(daemon_process).unwrap();
+            let upstream = daemon
+                .recv::<proto::process::Upstream>(LONG)
+                .expect("read upstream frame")
+                .expect("FaultKind::Drain upstream frame");
+            match upstream.kind {
+                Some(proto::process::upstream::Kind::Report(proto::process::Report {
+                    kind: Some(proto::process::report::Kind::Fault(fault)),
+                })) => {
+                    assert_eq!(
+                        proto::process::FaultKind::try_from(fault.kind),
+                        Ok(proto::process::FaultKind::Drain)
+                    );
+                    assert!(fault.reason.contains("target cannot fit migrated cache"));
+                }
+                other => panic!("expected FaultKind::Drain report, got {other:?}"),
             }
-            other => panic!("expected FaultKind::Drain report, got {other:?}"),
-        }
+        })
     }
 }
