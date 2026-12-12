@@ -295,7 +295,7 @@ pub(crate) fn kernels(
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
     markers: Option<&crate::profiling::markers::Markers>,
-    boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
+    boundary: &dyn Fn(Box<dyn FnOnce(&Background) -> Result<()> + Send>) -> Result<()>,
 ) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
     let staged = stage_kernels(workers, (generation, options), binding, markers);
@@ -330,7 +330,7 @@ pub(crate) fn kernels(
         if binding.has_peers() {
             if binding.await_peer_modules(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move |background| {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)
@@ -341,7 +341,7 @@ pub(crate) fn kernels(
             }
             if binding.await_peer_prepare(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move |background| {
                     peer_binding
                         .prepare_peer_workers(generation)
                         .map_err(anyhow::Error::from)
@@ -395,7 +395,7 @@ pub(crate) fn kernels(
                 let stage_ctx = slot_ctx.clone();
                 let staged_result = peer_modules.stage_and_wait(
                     generation,
-                    Box::new(move || {
+                    Box::new(move |background| {
                         let _slot_guard = stage_ctx.enter();
                         let loaded = finish_prepared(background, compiler, prepared)?;
                         let _ = tx.send(loaded);
@@ -421,7 +421,7 @@ pub(crate) fn kernels(
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 let peer_binding = peers_need_load.then(|| Arc::clone(binding));
                 let load_ctx = slot_ctx.clone();
-                boundary(Box::new(move || {
+                boundary(Box::new(move |background| {
                     let _slot_guard = load_ctx.enter();
                     let loaded = match peer_binding {
                         Some(peer_binding) => std::thread::scope(|scope| {
@@ -506,7 +506,7 @@ pub(crate) fn kernels(
                             return Ok(());
                         }
                         let peer_binding = Arc::clone(binding);
-                        boundary(Box::new(move || {
+                        boundary(Box::new(move |background| {
                             peer_binding
                                 .load_peer_modules(generation)
                                 .map_err(anyhow::Error::from)
@@ -533,7 +533,7 @@ pub(crate) fn kernels(
                     .map_err(|error| given_back(error.into()))?
             {
                 let peer_binding = Arc::clone(binding);
-                boundary(Box::new(move || {
+                boundary(Box::new(move |background| {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)
@@ -561,7 +561,7 @@ pub(crate) fn kernels(
     let local_workers = workers.to_vec();
     let local_loaded = Arc::clone(&loaded_at_slot);
     let local_ctx = slot_ctx.clone();
-    let run_prepare: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || {
+    let run_prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send> = Box::new(move |background| {
         let _slot_guard = local_ctx.enter();
         run_local_prepare(background, &local_workers, generation, compiler, ready, &local_loaded)
     });
@@ -577,7 +577,7 @@ pub(crate) fn kernels(
             Ok(peers_need_prepare) => {
                 let peer_binding = peers_need_prepare.then(|| Arc::clone(binding));
                 let boundary_ctx = slot_ctx;
-                boundary(Box::new(move || {
+                boundary(Box::new(move |background| {
                     let _slot_guard = boundary_ctx.enter();
                     match peer_binding {
                         Some(peer_binding) => std::thread::scope(|scope| {
@@ -586,14 +586,14 @@ pub(crate) fn kernels(
                                     .prepare_peer_workers(generation)
                                     .map_err(anyhow::Error::from)
                             });
-                            let local = run_prepare();
+                            let local = run_prepare(background);
                             let peers = peers
                                 .join()
                                 .map_err(|_| anyhow!("preparing peer workers panicked"))?;
                             local?;
                             peers
                         }),
-                        None => run_prepare(),
+                        None => run_prepare(background),
                     }
                 }))
             }
@@ -1570,7 +1570,7 @@ enum StagedPeer {
     /// Host staging succeeded; `load` is `Some` when work must run inside the scheduler node's
     /// quiescent batch boundary.
     Ready {
-        load: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+        load: Option<Box<dyn FnOnce(&Background) -> Result<()> + Send>>,
         done: Option<Sender<Result<()>>>,
     },
     /// Host staging failed before reaching the boundary.
@@ -1604,7 +1604,7 @@ impl StageTable {
     fn stage(
         &self,
         generation: u64,
-        work: Box<dyn FnOnce() -> Result<()> + Send>,
+        work: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
         phase: &str,
     ) -> Result<crossbeam_channel::Receiver<Result<()>>> {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -1630,7 +1630,7 @@ impl StageTable {
     fn stage_and_wait(
         &self,
         generation: u64,
-        work: Box<dyn FnOnce() -> Result<()> + Send>,
+        work: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
         phase: &str,
     ) -> Result<()> {
         let done_rx = self.stage(generation, work, phase)?;
@@ -1683,7 +1683,7 @@ impl StageTable {
         }
     }
 
-    fn run(&self, generation: u64, phase: &str) -> Result<()> {
+    fn run(&self, background: &Background, generation: u64, phase: &str) -> Result<()> {
         let entry = {
             let mut state = lock(&self.state);
             if let Some(reason) = &state.closed {
@@ -1706,7 +1706,7 @@ impl StageTable {
             None => return Ok(()),
         };
         let result = match load {
-            Some(load) => load(),
+            Some(load) => load(background),
             None => Ok(()),
         };
         match result {
@@ -1817,7 +1817,7 @@ impl PeerModules {
     pub(crate) fn stage_and_wait(
         &self,
         generation: u64,
-        load: Box<dyn FnOnce() -> Result<()> + Send>,
+        load: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
     ) -> Result<()> {
         self.load
             .stage_and_wait(generation, load, "loading modules")
@@ -1829,7 +1829,7 @@ impl PeerModules {
     pub(crate) fn stage_prepare_and_wait(
         &self,
         generation: u64,
-        prepare: Box<dyn FnOnce() -> Result<()> + Send>,
+        prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
     ) -> Result<()> {
         self.prepare
             .stage_and_wait(generation, prepare, "preparing workers")
@@ -1841,7 +1841,7 @@ impl PeerModules {
     pub(crate) fn stage_combined_and_wait(
         &self,
         generation: u64,
-        prepare: Box<dyn FnOnce() -> Result<()> + Send>,
+        prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
     ) -> Result<()> {
         // Stage Phase 2 before waking Phase 1 so the scheduler node's immediate `AwaitPrepare`
         // finds the Phase 2 entry ready without extra waiting.
@@ -1862,8 +1862,8 @@ impl PeerModules {
     }
 
     /// Executes Phase 1 staged CUDA module load for `generation`.
-    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
-        self.load.run(generation, "loading modules")
+    pub(crate) fn run_load(&self, background: &Background, generation: u64) -> Result<()> {
+        self.load.run(background, generation, "loading modules")
     }
 
     /// Waits on the peer's operations thread until Phase 2 staging for `generation` completes (or
@@ -1875,8 +1875,8 @@ impl PeerModules {
 
     /// Executes Phase 2 staged worker preparation (and any combined CUDA module load) for
     /// `generation`.
-    pub(crate) fn run_prepare(&self, generation: u64) -> Result<()> {
-        self.prepare.run(generation, "preparing workers")
+    pub(crate) fn run_prepare(&self, background: &Background, generation: u64) -> Result<()> {
+        self.prepare.run(background, generation, "preparing workers")
     }
 
     /// Cancels any pending Phase 1 or Phase 2 staged work for `generation`, waking both the

@@ -139,9 +139,9 @@ pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs)
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
-    let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+    let boundary = move |job: Box<dyn FnOnce(&Background) -> Result<()> + Send>| -> Result<()> {
         if alone {
-            return service::logging::timed("load", job);
+            return service::logging::timed("load", || job(background));
         }
         let (reply, replied) = crossbeam_channel::bounded(1);
         if !control.post(move |proc| proc.load_modules(generation, job, reply)) {
@@ -379,7 +379,7 @@ pub(in crate::process) fn settle_retired_predecessor(
             for scheduler in schedulers {
                 let _ = scheduler.send(crate::scheduler::Message::Relist);
             }
-            if let Err(error) = binding.settle_process_all() {
+            if let Err(error) = binding.settle_process_all(background) {
                 tracing::warn!(
                     predecessor,
                     error = %format!("{error:#}"),

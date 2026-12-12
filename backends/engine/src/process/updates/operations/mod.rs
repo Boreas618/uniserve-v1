@@ -644,14 +644,14 @@ fn operate(
             OperatedReply::Bool(peer_modules.await_staged(generation)?)
         }
         Operation::LoadModules { generation } => {
-            peer_modules.run_load(generation)?;
+            peer_modules.run_load(background, generation)?;
             OperatedReply::Unit
         }
         Operation::AwaitPrepare { generation } => {
             OperatedReply::Bool(peer_modules.await_prepare(generation)?)
         }
         Operation::PrepareWorkers { generation } => {
-            peer_modules.run_prepare(generation)?;
+            peer_modules.run_prepare(background, generation)?;
             OperatedReply::Unit
         }
         Operation::Reclaim => {

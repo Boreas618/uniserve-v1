@@ -75,7 +75,9 @@ use platform::Background;
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
-pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
+/// The start runs on the epoch's start thread, which lends it its capability of background work:
+/// a start loads, maps and captures.
+pub type Start = Box<dyn FnOnce(&Background, &EngineArgs) -> Result<Engine> + Send>;
 
 /// Reports startup stage transitions from the rank-start thread back to [`EpochLoop`] and carries
 /// a non-blocking cancellation receiver that closes immediately when the epoch ends or cancels.
@@ -301,7 +303,7 @@ pub(super) fn run_epoch(
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
     let start_progress = main.start_progress();
-    let start: Start = Box::new(move |launch| {
+    let start: Start = Box::new(move |background, launch| {
         let ctx = host::EpochContext::current();
         start_progress.stage("loading_schedule");
         // Load the schedule wasm module on a background thread while the ranks initialize their
@@ -752,7 +754,7 @@ impl EpochLoop {
                 "start",
                 FnJob::new(
                     Lane::Detached("start"),
-                    move |_| {
+                    move |background| {
                         struct NotifyOnExit(Option<Sender<()>>);
                         impl Drop for NotifyOnExit {
                             fn drop(&mut self) {
@@ -769,7 +771,7 @@ impl EpochLoop {
                                     open_predecessor_processor(&chat, modules);
                                 });
                             }
-                            start(&launch)
+                            start(background, &launch)
                         });
                         *service::lock(&start_result) = Some(outcome);
                     },
@@ -780,7 +782,7 @@ impl EpochLoop {
                         }
                         let started = service::lock(&proc.start_result).take();
                         if let Some(started) = started {
-                            proc.started(started);
+                            proc.started(background, started);
                         }
                     },
                 ),
@@ -802,7 +804,7 @@ impl EpochLoop {
         loop {
             self.retune();
             if let Some(ending) = self.take_ending() {
-                return self.end(ending);
+                return self.end(background, ending);
             }
 
             // Sleep until the earliest stall deadline or the metrics second.
@@ -1815,7 +1817,7 @@ mod tests {
             }
         }
 
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _guard = UnwindFlag(unwound_start);
             let _ = entered_tx.send(());
             let err = rank0
@@ -2152,7 +2154,7 @@ mod tests {
             }
         }
 
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _guard = UnwindFlag(unwound_start);
             let _ = entered_tx.send(());
             let err = rank0
@@ -2221,7 +2223,7 @@ mod tests {
 
         let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
             Err(anyhow::anyhow!("wedged start released"))
@@ -2361,7 +2363,7 @@ mod tests {
 
         let (advance_tx, advance_rx) = crossbeam_channel::bounded::<()>(1);
         let (cancelled_tx, cancelled_rx) = crossbeam_channel::bounded::<bool>(1);
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             progress.stage("meeting_peers");
             advance_rx.recv().unwrap();
             progress.stage("loading_ranks");

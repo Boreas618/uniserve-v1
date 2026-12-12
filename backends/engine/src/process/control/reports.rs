@@ -421,7 +421,7 @@ impl EpochLoop {
                 "batch {} of generation {generation} computed non-finite logits",
                 batch.0
             );
-            self.roll_back(generation, true, true, reason);
+            self.roll_back(background, generation, true, true, reason);
         }
     }
 
@@ -440,7 +440,7 @@ impl EpochLoop {
             lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
         {
             let reason = format!("the schedule of generation {generation} faulted: {reason}");
-            self.roll_back(generation, true, true, reason);
+            self.roll_back(background, generation, true, true, reason);
         }
     }
 

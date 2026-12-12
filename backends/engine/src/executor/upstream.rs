@@ -262,7 +262,7 @@ impl Upstream {
             channel,
             route,
             liveness,
-            Box::new(|background, _| {
+            Box::new(|_, _| {
                 Err(MainProcessResponseError::non_fatal(
                     "this peer runs no operation",
                 ))
