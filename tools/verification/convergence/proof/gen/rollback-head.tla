@@ -606,6 +606,31 @@ LEMMA ContPendingR ==
   <1> QED
     BY <1>1, <1>6, <1>7 DEF WorldR
 
+(* The retirement record's cursor, error and ticket changed, or the        *)
+(* retirement ended with the epochs awaiting retirement changed: daemon     *)
+(* fields no fact reads.                                                    *)
+LEMMA RetirementFieldsR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW a, NEW e, NEW t, NEW x
+  PROVE  /\ WorldR([w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t], b)
+         /\ WorldR([w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x], b)
+  <1> DEFINE w1 == [w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t]
+             w2 == [w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x]
+  <1>1. WorldOK(w1) /\ WorldOK(w2)
+    BY RetirementFieldsW DEF WorldR
+  <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields
+    BY WorldFactsR
+  <1>3. /\ w1.out = w.out /\ w1.d.u = w.d.u /\ w1.d.active = w.d.active /\ w1.d.ended = w.d.ended
+        /\ w1.d.ticket = w.d.ticket /\ w1.d.cont = w.d.cont
+        /\ w2.out = w.out /\ w2.d.u = w.d.u /\ w2.d.active = w.d.active /\ w2.d.ended = w.d.ended
+        /\ w2.d.ticket = w.d.ticket /\ w2.d.cont = w.d.cont
+    BY <1>2 DEF DFields
+  <1>4. WorldR(w1, b)
+    BY <1>1, <1>3, FrameR DEF U
+  <1>5. WorldR(w2, b)
+    BY <1>1, <1>3, FrameR DEF U
+  <1> QED
+    BY <1>4, <1>5
+
 -----------------------------------------------------------------------------
 (* What the machine sends.                                                  *)
 
@@ -1997,9 +2022,11 @@ ApplyFactR(i) ==
     /\ \A j \in DOMAIN i.launches : i.launches[j].launch \in Launches /\ Info[i.launches[j].launch].kind = "target"
 
 (* The state an input's operators start from: for an apply taken while no  *)
-(* update is active, the update it activates.                               *)
+(* update and no retirement is in flight, the update it activates.          *)
 ActBase(x, input) ==
-    IF input.k = "apply" /\ ~x.active THEN [x EXCEPT !.active = TRUE, !.u = NewUpdate(input, x)] ELSE x
+    IF input.k = "apply" /\ ~x.active /\ ~x.retirement.on
+    THEN [x EXCEPT !.active = TRUE, !.u = NewUpdate(input, x)]
+    ELSE x
 
 InputFactR(x, input) ==
     /\ input.k = "apply" => ApplyFactR(input) /\ (~x.active => x.cont.k = "none")
@@ -2021,9 +2048,10 @@ LEMMA BaseR ==
   <1> QED
     BY <1>1, <1>3 DEF WorldR
 
-(* An update activated in a state with none active and nothing ended.       *)
+(* An update activated in a state with none active, no retirement in       *)
+(* flight and nothing ended.                                                *)
 LEMMA ActivateR ==
-  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, x.cont.k = "none",
+  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, ~x.retirement.on, x.cont.k = "none",
          NEW input, input.k = "apply", ApplyOK(input), ApplyFactR(input),
          NEW w1, WorldOK(w1), w1.out = << >>, w1.d.active, w1.d.u = NewUpdate(input, x), w1.d.ended = x.ended,
          w1.d.ticket = x.ticket, w1.d.cont = x.cont
