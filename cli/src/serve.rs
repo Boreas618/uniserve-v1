@@ -11,8 +11,9 @@
 //!   Ending the command stops serving.
 //! - **A daemon serves it:** the command is the update ([`update`]). It submits the address and
 //!   its own executable, prints the update's phases, what the probes measure each second from
-//!   the switch on, each probe metric before and after the switch, and its revision as the
-//!   daemon reports them,
+//!   the switch on, each probe metric before and after the switch, and its revision, with the
+//!   rows the sanitizer calibrated the bounds it admitted the change under on, as the daemon
+//!   reports them,
 //!   and ends with the change: normally once it converged, which commits it, with a failure
 //!   status when it was refused or rolled back. While it runs the change is on trial;
 //!   interrupting it rolls the change back. A change that passes the deployment on to a successor
@@ -275,6 +276,17 @@ fn print_record(record: &Record) {
                     .map(|value| value as &dyn std::fmt::Display)
             ),
             change.effect.name()
+        );
+    }
+    // How many real requests the sanitizer's bounds rested on, how many batch rows their
+    // placement to the calibration's width replayed, and whether those rows are fewer than the
+    // bound is designed for.
+    if let Some((rows, placements)) =
+        proto::admin::calibration_sample(record.calibration_rows, record.calibration_placements)
+    {
+        println!(
+            "hlse: the sanitizer admitted the change: {}",
+            proto::replay::calibration_statement(rows, placements)
         );
     }
     if let Some(reason) = &record.reason {

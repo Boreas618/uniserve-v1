@@ -519,7 +519,23 @@ impl Server {
                 ) {
                     Ok(held)
                 } else {
-                    Err((ErrorKind::Quota, msg))
+                    // Nothing on the GPU can be reclaimed for the request: the refusal states the
+                    // bytes it adds and how many of them find no room, from the ledger's exact
+                    // usage, limits and room.
+                    let lacks = self.physical_shortfall(
+                        caller,
+                        location,
+                        raises_bytes,
+                        quota_in_scope,
+                        limit,
+                    );
+                    Err((
+                        ErrorKind::Quota,
+                        format!(
+                            "{msg}: the request adds {raises_bytes} bytes, {lacks} of which find \
+                             no room that storage held on the GPU can give back"
+                        ),
+                    ))
                 }
             }
             Err(ReserveError::Reclaimable(err) | ReserveError::Immediate(err)) => Err(err),

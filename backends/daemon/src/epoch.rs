@@ -510,9 +510,6 @@ mod tests {
             ("sanitizer_config.timeout", |config: &mut Config| {
                 config.diagnostics.sanitizer.timeout = std::time::Duration::from_secs(60)
             }),
-            ("sanitizer_config.memory_limit", |config: &mut Config| {
-                config.diagnostics.sanitizer.memory_limit = 1 << 30
-            }),
             ("sanitizer_config.replay_tokens", |config: &mut Config| {
                 config.diagnostics.sanitizer.replay_tokens = proto::config::positive(4096)
             }),

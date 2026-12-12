@@ -782,70 +782,139 @@ fn capture_shadow_buckets(
 
     let cancel = peers.cancel_signal();
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
-    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
+    let targets: Vec<_> = ranks
+        .iter_mut()
+        .map(
+            |rank| match candidate_iter.as_mut().and_then(Iterator::next) {
+                Some(candidate) => {
+                    let kernels = Arc::clone(&candidate.kernels);
+                    match candidate.replacement.as_ref() {
+                        Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
+                        None => (Arc::clone(&rank.runner), kernels),
+                    }
+                }
+                None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
+            },
+        )
+        .collect();
+
+    // Phase 1: plan every uncached bucket across all local ranks before any rank opens a stream
+    // capture. Kernel `hlse_plan` entries call `cudaFuncSetAttribute`, which acquires a
+    // process-wide CUDA driver lock that deadlocks against an open stream capture on another
+    // thread in the same process.
+    let planned_per_rank: Vec<(BTreeSet<usize>, Vec<usize>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
             .enumerate()
-            .map(|(index, rank)| {
-                let candidate = candidate_iter.as_mut().and_then(Iterator::next);
+            .map(|(index, (runner_arc, kernels))| {
+                let runner_arc = Arc::clone(runner_arc);
+                let kernels = Arc::clone(kernels);
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
                 spawn_rank(scope, index, move || {
-                    let (runner_arc, kernels) = match candidate {
-                        Some(candidate) => {
-                            let kernels = Arc::clone(&candidate.kernels);
-                            match candidate.replacement.as_ref() {
-                                Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
-                                None => (Arc::clone(&rank.runner), kernels),
-                            }
-                        }
-                        None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
-                    };
                     let runner = service::lock(&runner_arc);
                     let graphs = Forward::graphs(&*runner);
-                    let mut captured = BTreeSet::new();
+                    let mut cached = BTreeSet::new();
+                    let mut planned = Vec::new();
                     for &bucket_idx in wanted {
                         if cancel.is_cancelled() {
                             break;
                         }
                         let bucket = &plan.buckets[bucket_idx];
                         if graphs.has_shadow_graph(bucket, kernels.number()) {
-                            captured.insert(bucket_idx);
+                            cached.insert(bucket_idx);
                             continue;
                         }
-                        // The capture records the native calls' launches, not their host work:
-                        // the bucket is planned first, as a serving bucket is before its capture.
-                        let captured_bucket = graphs
-                            .plan_shadow_bucket(&*runner, bucket, &kernels, || {
-                                runner.shadow_forward(bucket).map(drop)
-                            })
-                            .and_then(|_| {
-                                graphs.capture_shadow_bucket(
-                                    &*runner,
-                                    bucket,
-                                    Arc::clone(&kernels),
-                                    |block| runner.idle_inputs(bucket, block),
-                                    || runner.shadow_forward(bucket),
-                                )
-                            });
-                        match captured_bucket {
-                            Ok(()) => {
-                                captured.insert(bucket_idx);
-                            }
+                        match graphs.plan_shadow_bucket(&*runner, bucket, &kernels, || {
+                            runner.shadow_forward(bucket).map(drop)
+                        }) {
+                            Ok(_) => planned.push(bucket_idx),
                             Err(error) => {
                                 tracing::info!(
                                     rank = index,
                                     %bucket,
                                     generation = kernels.number(),
                                     %error,
-                                    "sanitizer bucket graph capture skipped; using eager replay"
+                                    "sanitizer bucket graph planning skipped; using eager replay"
                                 );
                             }
                         }
                     }
-                    captured
+                    (cached, planned)
                 })
             })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, spawned)| {
+                let handle = spawned
+                    .with_context(|| format!("starting sanitizer rank {index}'s plan thread"))?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    peers
+        .check_cancelled()
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    // Only capture buckets that every local rank either already cached or planned cleanly.
+    let mut local_ready: BTreeSet<usize> = wanted.iter().copied().collect();
+    for (cached, planned) in &planned_per_rank {
+        local_ready.retain(|idx| cached.contains(idx) || planned.contains(idx));
+    }
+
+    // Phase 2: now that all local ranks have completed `hlse_plan`, capture and instantiate the
+    // planned buckets in parallel.
+    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .zip(planned_per_rank)
+            .enumerate()
+            .map(
+                |(index, ((runner_arc, kernels), (mut captured, planned)))| {
+                    let runner_arc = Arc::clone(runner_arc);
+                    let kernels = Arc::clone(kernels);
+                    let local_ready = &local_ready;
+                    let cancel = Arc::clone(cancel);
+                    spawn_rank(scope, index, move || {
+                        let runner = service::lock(&runner_arc);
+                        let graphs = Forward::graphs(&*runner);
+                        for bucket_idx in planned {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if !local_ready.contains(&bucket_idx) {
+                                continue;
+                            }
+                            let bucket = &plan.buckets[bucket_idx];
+                            match graphs.capture_shadow_bucket(
+                                &*runner,
+                                bucket,
+                                Arc::clone(&kernels),
+                                |block| runner.idle_inputs(bucket, block),
+                                || runner.shadow_forward(bucket),
+                            ) {
+                                Ok(()) => {
+                                    captured.insert(bucket_idx);
+                                }
+                                Err(error) => {
+                                    tracing::info!(
+                                        rank = index,
+                                        %bucket,
+                                        generation = kernels.number(),
+                                        %error,
+                                        "sanitizer bucket graph capture skipped; using eager replay"
+                                    );
+                                }
+                            }
+                        }
+                        captured
+                    })
+                },
+            )
             .collect();
         handles
             .into_iter()
@@ -1775,8 +1844,8 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
 
 /// Merges [`CalibrationBaseline`] observations (of the hosts of one session, or of a predecessor
 /// epoch and its successor) by taking the conservative element-wise maximum of `eps_nat_max`,
-/// `eps_nat_mean`, and the sample counts `rows`, `batches` and `bisections`, summing non-finite
-/// rows, and propagating `NaN`.
+/// `eps_nat_mean`, and the sample counts `rows`, `batches`, `bisections`, `requests` and
+/// `placements`, summing non-finite rows, and propagating `NaN`.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
@@ -1787,6 +1856,8 @@ pub(crate) fn merge_calibration_baselines(
         cal.rows = cal.rows.max(part.rows);
         cal.batches = cal.batches.max(part.batches);
         cal.bisections = cal.bisections.max(part.bisections);
+        cal.requests = cal.requests.max(part.requests);
+        cal.placements = cal.placements.max(part.placements);
         cal.non_finite_rows += part.non_finite_rows;
     }
     cal
@@ -1877,12 +1948,17 @@ pub(in crate::process::sanitizer) fn tally_against_predecessor(
 const CALIBRATION_FULL_PHASE: &str = "golden_calibration_full";
 
 /// Local sample and tally of one `GoldenRef` self-calibration: how many real batches and
-/// bisections were replayed, and every scored row's divergence between a full batch and its
-/// halves on this host's ranks.
+/// bisections were replayed, the real requests of the widest batch and the rows it placed
+/// them in, and every scored row's divergence between a full batch and its halves on this host's ranks.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(in crate::process::sanitizer) struct CalibrationTally {
     pub(in crate::process::sanitizer) batches: usize,
     pub(in crate::process::sanitizer) bisections: usize,
+    /// Real requests (distinct real rows) of the widest batch replayed.
+    pub(in crate::process::sanitizer) requests: usize,
+    /// Rows the widest batch replayed its real requests in: as many as `requests`, or the
+    /// design width when a request was placed more than once ([`CalibratedPlan::build`]).
+    pub(in crate::process::sanitizer) placements: usize,
     pub(in crate::process::sanitizer) rows: GateTally,
 }
 
@@ -1891,12 +1967,19 @@ impl CalibrationTally {
     pub(in crate::process::sanitizer) fn merge(&mut self, later: Self) {
         self.batches = self.batches.max(later.batches);
         self.bisections = self.bisections.max(later.bisections);
+        self.requests = self.requests.max(later.requests);
+        self.placements = self.placements.max(later.placements);
         self.rows.merge(later.rows);
     }
 
     /// Reduces the tally into the [`CalibrationBaseline`] of its sample.
     pub(in crate::process::sanitizer) fn into_calibration(self) -> CalibrationBaseline {
-        self.rows.into_calibration(self.batches, self.bisections)
+        self.rows.into_calibration(
+            self.batches,
+            self.bisections,
+            self.requests,
+            self.placements,
+        )
     }
 }
 
@@ -1974,6 +2057,7 @@ fn calibrate_batch<E>(
     tracing::info!(
         batch_seq = plan.batch.seq,
         batch_rows = plan.batch.rows.len(),
+        real_rows = plan.real_rows(),
         batch_tokens = plan.batch.total_tokens(),
         bisections = plan.bisections.len(),
         scored_rows = batch_rows.js.len(),
@@ -1982,6 +2066,8 @@ fn calibrate_batch<E>(
     );
     tally.batches += 1;
     tally.bisections += plan.bisections.len();
+    tally.requests = tally.requests.max(plan.real_rows());
+    tally.placements = tally.placements.max(plan.batch.rows.len());
     tally.rows.merge(batch_rows);
     Ok(())
 }

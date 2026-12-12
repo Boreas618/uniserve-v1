@@ -1955,6 +1955,8 @@ mod tests {
                 d_mean: 0.011508,
                 eps_nat_max: 0.063321,
                 eps_nat_mean: 0.005484,
+                calibration_requests: 2,
+                calibration_placements: 4,
                 max_bound: 0.126641,
                 mean_bound: 0.010968,
                 l_inf: 0.551205,
@@ -2028,6 +2030,16 @@ mod tests {
             "Engine::close must run and release session resources on non-sticky refusal"
         );
         assert!(failed.error.to_string().contains("d_mean 0.011508"));
+        // The refusal states the real requests its bounds rest on and the rows they were placed
+        // in to reach the width the bound is designed for.
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("calibration used 2 real requests placed in 4 batch rows"),
+            "{}",
+            failed.error
+        );
 
         let mut daemon = Connection::new(daemon_requests).unwrap();
         let mut saw_failed = false;

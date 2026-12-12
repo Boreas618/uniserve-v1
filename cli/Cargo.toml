@@ -36,6 +36,9 @@ mimalloc.workspace = true
 tikv-jemalloc-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The replay contract's statement of the rows a verdict's bounds were calibrated on, which an
+# update's result prints (`serve`).
+proto.workspace = true
 service.workspace = true
 storage-server.workspace = true
 tokio = { workspace = true, features = ["net"] }
@@ -47,7 +50,6 @@ workspace = true
 
 [dev-dependencies]
 procfs.workspace = true
-proto.workspace = true
 rustix = { workspace = true, features = ["event", "pipe", "process"] }
 storage.workspace = true
 tempfile.workspace = true

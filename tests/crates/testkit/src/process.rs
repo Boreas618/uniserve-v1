@@ -44,6 +44,11 @@ pub struct Engine {
     update: u64,
     /// How many times its preparations state they opened a model (`Prepared.opens`).
     opens: u64,
+    /// The sample its shadow sandbox's verdicts state they calibrated their bounds on, as the
+    /// wire states it: the real rows (`Prepared.calibration_rows`, `Parked.calibration_rows`)
+    /// and their placements (`Prepared.calibration_placements`,
+    /// `Parked.calibration_placements`).
+    calibration: (Option<u64>, Option<u64>),
 }
 
 impl Engine {
@@ -63,6 +68,7 @@ impl Engine {
         Self {
             update: 0,
             opens: 0,
+            calibration: (None, None),
             launch_generation,
             lifecycle,
             generation: 1,
@@ -109,6 +115,14 @@ impl Engine {
     /// The engine's preparations state they opened a model `opens` times.
     pub fn open_models(&mut self, opens: u64) {
         self.opens = opens;
+    }
+
+    /// The engine's `Prepared` and `Parked` reports state its shadow sandbox calibrated the
+    /// bounds it admitted the generation or the epoch update's target under on `rows` real
+    /// requests placed `placements` times (`None` rows: it calibrated none; `None` placements
+    /// beside rows: an engine of a build that states no placements).
+    pub fn state_calibration(&mut self, rows: Option<u64>, placements: Option<u64>) {
+        self.calibration = (rows, placements);
     }
 
     /// The engine's acknowledgements of `Promote`, `Drain` and `Commit` wait
@@ -185,6 +199,8 @@ impl Engine {
                             module_keys: Vec::new(),
                             update: prepare.update,
                             opens: self.opens,
+                            calibration_rows: self.calibration.0,
+                            calibration_placements: self.calibration.1,
                         }))]
                     }
                 }
@@ -256,6 +272,8 @@ impl Engine {
             shares_regions: self.shares_regions,
             module_keys: Vec::new(),
             uncompared: Vec::new(),
+            calibration_rows: self.calibration.0,
+            calibration_placements: self.calibration.1,
         }))
     }
 
@@ -390,6 +408,8 @@ mod tests {
                 module_keys: Vec::new(),
                 update: 0,
                 opens: 0,
+                calibration_rows: None,
+                calibration_placements: None,
             }))
         );
         assert_eq!(engine.generation(), 1, "serving is untouched");

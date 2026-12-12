@@ -531,6 +531,7 @@ impl EpochLoop {
             eps_nat_mean = metrics.eps_nat_mean,
             max_bound = metrics.max_bound,
             mean_bound = metrics.mean_bound,
+            calibration = metrics.calibration().as_deref().unwrap_or("no bound calibrated"),
             poison_tampered_bytes = metrics.poison_tampered_bytes,
             non_finite_rows = metrics.non_finite_rows,
             l_inf = metrics.l_inf,
@@ -555,7 +556,10 @@ impl EpochLoop {
                 ),
                 sticky_fault: metrics.poison_tampered_bytes > 0,
             }),
-            sanitizer::Verdict::Admitted => Ok(()),
+            sanitizer::Verdict::Admitted => {
+                self.sanitizer.succession_calibration = super::verify::calibration_sample(&metrics);
+                Ok(())
+            }
         }
     }
 
@@ -651,11 +655,12 @@ impl EpochLoop {
             .as_ref()
             .and_then(|engine| engine.transition.shares_regions);
         let uncompared = std::mem::take(&mut self.sanitizer.succession_uncompared);
+        let calibration = self.sanitizer.succession_calibration.take();
         self.report(lifecycle::parked(
             self.launch.engine,
             self.generations.generation,
             shares,
-            uncompared,
+            (uncompared, calibration),
         ));
     }
 

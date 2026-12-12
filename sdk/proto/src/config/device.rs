@@ -632,9 +632,11 @@ impl Default for WorkerConfig {
 
 /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
 ///
-/// Five domain-level controls that take effect at the engines' next step (`Tuning`). Internal
+/// Four domain-level controls that take effect at the engines' next step (`Tuning`). Internal
 /// sanitizer invariants (`D = 4` teacher-forced decode steps, `0x7FC0_0000` poison fill,
-/// `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) remain engine-internal.
+/// `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) remain engine-internal. No option bounds
+/// the sanitizer's device memory: it reserves exactly what each verification needs, and the
+/// Storage Server admits it against the GPU's room.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct SanitizerConfig {
@@ -645,10 +647,6 @@ pub struct SanitizerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub timeout: Duration,
-    /// Hard per-GPU device memory limit outside the serving quota (`sanitizer_config.memory_limit`).
-    #[serde(with = "values::bytes")]
-    #[reload(step)]
-    pub memory_limit: u64,
     /// Maximum total prompt + decode tokens selected from the leader's `ReplayBuffer`
     /// (`sanitizer_config.replay_tokens`).
     #[reload(step)]
@@ -662,9 +660,6 @@ pub struct SanitizerConfig {
 /// Default wall-clock duration of one sanitizer verification pass (`sanitizer_config.timeout`).
 pub const DEFAULT_SANITIZER_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Default per-GPU outside-quota device memory limit (`sanitizer_config.memory_limit`): 2 GiB.
-pub const DEFAULT_SANITIZER_MEMORY_LIMIT: u64 = 2 << 30;
-
 /// Default maximum total tokens selected from `ReplayBuffer` (`sanitizer_config.replay_tokens`).
 pub const DEFAULT_SANITIZER_REPLAY_TOKENS: usize = 8192;
 
@@ -676,7 +671,6 @@ impl Default for SanitizerConfig {
         Self {
             enabled: true,
             timeout: DEFAULT_SANITIZER_TIMEOUT,
-            memory_limit: DEFAULT_SANITIZER_MEMORY_LIMIT,
             replay_tokens: positive(DEFAULT_SANITIZER_REPLAY_TOKENS),
             tolerance: DEFAULT_SANITIZER_TOLERANCE,
         }
@@ -688,9 +682,6 @@ impl SanitizerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.timeout.is_zero() {
             return Err("`sanitizer_config.timeout` must be positive".into());
-        }
-        if self.memory_limit == 0 {
-            return Err("`sanitizer_config.memory_limit` must be positive".into());
         }
         if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
             return Err(format!(
@@ -706,7 +697,6 @@ impl SanitizerConfig {
         crate::request::wire::SanitizerConfig {
             enabled: self.enabled,
             timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
-            memory_limit: self.memory_limit,
             replay_tokens: u64::try_from(self.replay_tokens.get()).unwrap_or(u64::MAX),
             tolerance: self.tolerance,
         }
@@ -717,7 +707,6 @@ impl SanitizerConfig {
         let config = Self {
             enabled: wire.enabled,
             timeout: Duration::from_millis(wire.timeout_ms),
-            memory_limit: wire.memory_limit,
             replay_tokens: usize::try_from(wire.replay_tokens)
                 .ok()
                 .and_then(NonZeroUsize::new)?,

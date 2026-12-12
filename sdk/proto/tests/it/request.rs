@@ -348,7 +348,6 @@ fn step_values_come_back_from_their_command() {
         sanitizer: proto::config::SanitizerConfig {
             enabled: true,
             timeout: Duration::from_secs(120),
-            memory_limit: 1 << 30,
             replay_tokens: NonZeroUsize::new(4096).unwrap(),
             tolerance: 2.5,
         },

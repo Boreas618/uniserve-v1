@@ -815,9 +815,9 @@ message Tune {
 
 // Pre-switch colocated sanitizer configuration (`proto::config::SanitizerConfig`).
 message SanitizerConfig {
+  reserved 3;
   bool enabled = 1;
   uint64 timeout_ms = 2;
-  uint64 memory_limit = 3;
   uint64 replay_tokens = 4;
   double tolerance = 5;
 }
