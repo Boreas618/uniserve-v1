@@ -822,6 +822,19 @@ pub(crate) enum Job {
         /// only reads or builds host state does not, so the steps in flight keep the device busy.
         quiesce: bool,
     },
+    /// Settle the failure `error` of a job of the rank, the group's job numbered `sequence` when
+    /// it is a numbered one: once the device has passed everything the rank issued, report each
+    /// of `copies`, which started with the job, given up with a `Finish` stamped `stamp`, and the
+    /// moves the job carried as carried out, and end the job's number. A failed job's turn
+    /// leaves its settlement to this remainder, taken in the lane of table jobs, whose jobs hold
+    /// the capability a wait for the device requires ([`queue::Background`]); the job's
+    /// submission completes with it.
+    Settle {
+        sequence: Option<u64>,
+        stamp: u64,
+        error: Box<Error>,
+        copies: Vec<(RequestId, bool)>,
+    },
 }
 
 impl Job {
@@ -843,6 +856,7 @@ impl Job {
                 | Self::FinishStamp { .. }
                 | Self::AttachHostRegions { .. }
                 | Self::DetachHostRegions(_)
+                | Self::Settle { .. }
         )
     }
 
@@ -887,6 +901,7 @@ impl Job {
             Self::Rollback(_) => c"hlse.worker.rollback",
             Self::SanitizerSlot(_) => c"hlse.worker.sanitizer_slot",
             Self::Control { .. } => c"hlse.worker.control",
+            Self::Settle { .. } => c"hlse.worker.settle",
         }
     }
 }
@@ -979,6 +994,20 @@ impl std::fmt::Display for Job {
                 write!(formatter, "executing sanitizer slot {}", ticket.token)
             }
             Self::Control { label, .. } => formatter.write_str(label),
+            Self::Settle {
+                sequence, copies, ..
+            } => match sequence {
+                Some(sequence) => write!(
+                    formatter,
+                    "settling the failure of job {sequence} and its {} copies",
+                    copies.len()
+                ),
+                None => write!(
+                    formatter,
+                    "settling the failure of an unnumbered job and its {} copies",
+                    copies.len()
+                ),
+            },
         }
     }
 }
