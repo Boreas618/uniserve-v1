@@ -205,8 +205,7 @@ fn plan_small_packs(blob: &SmallBlob, gran: u64) -> Vec<Vec<(usize, u64, u64, u6
 fn finish_small_packs(
     background: &Background,
     store: &WeightStore,
-    blob: &SmallBlob,
-    blob_guard: Option<&mut RetainedRecordGuard>,
+    (blob, blob_guard): (&SmallBlob, Option<&mut RetainedRecordGuard>),
     targets: &[(&WeightKey, Key, storage::manifest::Storage)],
     packs: &[Vec<(usize, u64, u64, u64)>],
     allocated: Vec<(u64, StorageRecord, OwnedFd)>,
@@ -308,7 +307,13 @@ pub(super) fn unpack_small_blob(
     let sizes = vec![gran; packs.len()];
     let allocated = store.allocate_batch("allocating packed direct weight storages", &sizes)?;
     finish_small_packs(
-        background, store, blob, blob_guard, targets, &packs, allocated, outcome,
+        background,
+        store,
+        (blob, blob_guard),
+        targets,
+        &packs,
+        allocated,
+        outcome,
     )
 }
 
@@ -654,8 +659,7 @@ pub(super) fn convert_host_waves(
         finish_small_packs(
             background,
             store,
-            blob,
-            small_blob_guard,
+            (blob, small_blob_guard),
             targets,
             packs,
             small_allocs,

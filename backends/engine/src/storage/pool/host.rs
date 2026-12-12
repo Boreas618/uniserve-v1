@@ -200,8 +200,7 @@ impl HostCache {
                 client,
                 device,
                 (spec.name, part),
-                spec.part_bytes,
-                Some(spec.active_units),
+                (spec.part_bytes, Some(spec.active_units)),
                 numa_node,
             )?;
             parts.insert(spec.name.to_owned(), held);
@@ -251,8 +250,7 @@ impl HostCache {
                 client,
                 device,
                 (name, part),
-                *bytes,
-                *active_units,
+                (*bytes, *active_units),
                 numa_node,
             )?;
             ready.push(MappedTemporaryHost {
