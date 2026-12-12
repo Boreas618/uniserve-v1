@@ -38,8 +38,8 @@ pub(crate) use meta::Meta;
 pub(crate) use wire::{RequestStore, runtime_objects};
 
 use derived::DerivedGraph;
-use wire::ProbeStack;
 use platform::Background;
+use wire::ProbeStack;
 
 /// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
 /// `Tensor::context_content` returns.

@@ -70,7 +70,8 @@ pub(super) enum PeerReturn {
 /// decode keeps full writable headroom while the returned `kv_ro` handles remain parked for
 /// zero-eviction release.
 pub(super) fn return_peer_borrowed_segments(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
     deadline: Option<Instant>,
 ) -> Result<PeerReturn> {
@@ -129,7 +130,8 @@ pub(super) fn return_peer_borrowed_segments(
             ask_bound: &ask_bound,
         },
     };
-    let outcome = epoch::return_peer_borrowed_tail(background, 
+    let outcome = epoch::return_peer_borrowed_tail(
+        background,
         ctx.schedulers,
         ctx.head,
         ctx.binding,
@@ -336,7 +338,8 @@ pub(super) fn release_region_tail(
         } else {
             from_u32
         };
-        match ctx.binding.release_segments_bounded(background, 
+        match ctx.binding.release_segments_bounded(
+            background,
             &candidate.groups,
             candidate.number,
             keep_owned,
@@ -477,7 +480,8 @@ pub(super) struct SavedTail {
 /// If the whole suffix cannot fit, the last segment is the smallest possible
 /// release. Its shortfall is the extra capacity required to make any progress.
 pub(super) fn offload_tail_unheld(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     plan: (usize, u32),
@@ -535,7 +539,8 @@ pub(super) fn offload_tail_unheld(
 /// holders give way. Returns the additional host bytes needed, without copying any block, when
 /// the host cannot keep them all, and the blocks past `kept`.
 fn save_tail(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,

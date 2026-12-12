@@ -413,7 +413,7 @@ fn open_sanitizer_rank(
     text.cache = cache;
     let runner = text.runner.insert(runner);
     if text.has_content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
     Forward::graphs(runner).adopt_profiles(&text.profiles);

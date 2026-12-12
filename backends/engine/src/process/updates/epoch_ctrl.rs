@@ -202,7 +202,8 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |background| match operations::reclaim::lift_reclaim(background, 
+            move |background| match operations::reclaim::lift_reclaim(
+                background,
                 &schedulers,
                 &head,
                 &binding,
@@ -289,7 +290,8 @@ impl EpochLoop {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc, background| proc.on_lift_reclaim(background, gpu));
+                        let _ = control
+                            .post(move |proc, background| proc.on_lift_reclaim(background, gpu));
                     }
                 });
             }
@@ -867,7 +869,8 @@ impl EpochLoop {
     /// segments or migrates freed tail segments across the dual-arena frontier in one batched VMM
     /// call.
     pub(in crate::process) fn expand_arena(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         scheduler: usize,
         target: u8,
         donor: u8,
@@ -895,7 +898,8 @@ impl EpochLoop {
             Lane::Serial,
             move |background| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
-                epoch::expand_arena(background, 
+                epoch::expand_arena(
+                    background,
                     &inbox,
                     &head,
                     &binding,
@@ -1281,7 +1285,9 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |background| epoch::release(background, &schedulers, &head, &binding, region, units),
+            move |background| {
+                epoch::release(background, &schedulers, &head, &binding, region, units)
+            },
             move |released, proc: &mut EpochLoop, _| match released {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
@@ -1437,7 +1443,12 @@ impl EpochLoop {
 
     /// Shrinks KV tail segments if `PrepareExperts` reported pending allocations, then starts
     /// experts on every rank.
-    pub(in crate::process) fn start_experts(&mut self, background: &Background, front: usize, id: u64) {
+    pub(in crate::process) fn start_experts(
+        &mut self,
+        background: &Background,
+        front: usize,
+        id: u64,
+    ) {
         let devices = std::mem::take(&mut self.storage.prepared_experts);
         if devices.values().any(|&bytes| bytes > 0)
             && let Ok((schedulers, head, binding)) = self.segment_parts()
@@ -1446,7 +1457,8 @@ impl EpochLoop {
             self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |background| {
-                    operations::shrink_for_limits(background, 
+                    operations::shrink_for_limits(
+                        background,
                         &schedulers,
                         &head,
                         &binding,

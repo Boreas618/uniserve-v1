@@ -28,8 +28,8 @@ use storage::manifest::{Epoch, Manifest, Rank, Request, Storage};
 use super::ranks::ModelRunner;
 use crate::storage::manifest;
 use crate::storage::storage_key;
-use weights::MetaWeights;
 use platform::Background;
+use weights::MetaWeights;
 
 /// What placing each rank `describing.launch` places on its host on each GPU the launch gives
 /// those ranks costs ([`Description`]).
@@ -46,11 +46,11 @@ use platform::Background;
 /// When the target's model cannot be opened on the meta device, two of the host's ranks share a
 /// GPU (nothing to permute), the host's Storage Server or a GPU's identity cannot be read, or the
 /// costs cannot be computed.
-pub fn describe(describing: &Describing) -> Result<Description> {
+pub fn describe(background: &Background, describing: &Describing) -> Result<Description> {
     let began = Instant::now();
     std::thread::scope(|scope| {
         let reading = scope.spawn(|| read_retained(describing));
-        let (plan, mut phases) = plan(describing)?;
+        let (plan, mut phases) = plan(background, describing)?;
         // The fingerprints are read from the ranks' storages, whose fields name each tensor by
         // its fingerprint, so no weight is hashed twice; they borrow the fields' names, over a
         // million for a checkpoint of one module an expert, while the manifests may still be
@@ -252,7 +252,7 @@ struct DescribePlan {
 /// does before it loads (no GPU memory, no share of a quota, no claim), and states each rank's
 /// weights as the copy manifest's storages, the ranks on threads of their own: each rank's load
 /// is planned apart from the others'.
-fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
+fn plan(background: &Background, describing: &Describing) -> Result<(DescribePlan, Phases)> {
     let launch = &describing.launch;
     let mut phases = Phases::new();
     // Each describe call owns its own SourceScope so concurrent describes or tests never share
@@ -289,7 +289,7 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
             .iter()
             .map(|runner| {
                 let source_scope = source_scope.clone();
-                scope.spawn(move || {
+                background.spawn_in(scope, move |background| {
                     let _guard = source_scope.enter();
                     rank_storages(background, runner)
                 })
@@ -319,7 +319,10 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
 /// copy-manifest storages alongside their retention record keys; a table the model writes after
 /// its load is no weight another epoch retains.
-fn rank_storages(background: &Background, runner: &ModelRunner) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
+fn rank_storages(
+    background: &Background,
+    runner: &ModelRunner,
+) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
     let planned = MetaWeights::new();
     runner
         .open_text(background, &planned, &runner.experts())

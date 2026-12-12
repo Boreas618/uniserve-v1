@@ -407,7 +407,7 @@ fn remodel_rank(
     let ((planned_peaks, planned_state), inputs_bytes, held_state) = {
         let runner = service::lock(&rank.runner);
         let planned = runner
-            .size_shadow_workspaces(&opened.model, &kernels, buckets, width)
+            .size_shadow_workspaces(background, &opened.model, &kernels, buckets, width)
             .map_err(|error| Failure::clean(format!("sizing candidate workspaces: {error}")))?;
         (
             planned,
@@ -524,6 +524,7 @@ fn open_candidate(
             .with_sources(Arc::clone(sources)),
     );
     let opened = load_model_weights(
+        background,
         aimed,
         &rank.store.bound(background),
         experts,
@@ -559,7 +560,7 @@ fn open_candidate(
     opening.record_launches();
     {
         let _guard = opening.enter();
-        aimed.load_text(&weights::MetaWeights::new(), experts)
+        aimed.load_text(background, &weights::MetaWeights::new(), experts)
     }
     .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
     let open_keys: BTreeSet<ops::LaunchRecord> = opening
@@ -575,6 +576,7 @@ fn open_candidate(
     let modules = compile_and_load(background, compiler, rank.device, &missing)?;
     let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
     let (model, keys) = load_model_weights(
+        background,
         aimed,
         &rank.store.bound(background),
         experts,

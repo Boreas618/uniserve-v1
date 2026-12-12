@@ -476,7 +476,8 @@ impl EpochLoop {
     /// responds command `id` of front `front` with every rank's reports; an operation the command
     /// could not state is refused, and so is one while the engine starts.
     pub(in crate::process) fn on_ranks(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         front: usize,
         id: u64,
         operation: std::result::Result<RankOperation, String>,
@@ -496,7 +497,9 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move |background| operations::on_ranks(background, &binding, &operation).map(rank_reports),
+            move |background| {
+                operations::on_ranks(background, &binding, &operation).map(rank_reports)
+            },
         ));
     }
 
@@ -505,7 +508,13 @@ impl EpochLoop {
     /// Pages are bounded by `proto::SPAN_PAGE_BYTES` and served from a bounded snapshot captured
     /// once on the first page so live token events on the shared front socket are not blocked
     /// behind repeated ring scans.
-    pub(in crate::process) fn read_spans(&mut self, background: &Background, front: usize, id: u64, since: u64) {
+    pub(in crate::process) fn read_spans(
+        &mut self,
+        background: &Background,
+        front: usize,
+        id: u64,
+        since: u64,
+    ) {
         let Some(binding) = self
             .engine
             .as_ref()
@@ -526,22 +535,26 @@ impl EpochLoop {
                     Some(result) => result.map_err(anyhow::Error::from),
                     None => {
                         let cutoff = service::span::now();
-                        operations::on_ranks(background, &binding, &RankOperation::ReadSpans { since })
-                            .and_then(|reports| {
-                                let RankReports::Spans(processes) = reports else {
-                                    anyhow::bail!(
-                                        "the processes responded to a read of their spans with \
+                        operations::on_ranks(
+                            background,
+                            &binding,
+                            &RankOperation::ReadSpans { since },
+                        )
+                        .and_then(|reports| {
+                            let RankReports::Spans(processes) = reports else {
+                                anyhow::bail!(
+                                    "the processes responded to a read of their spans with \
                                          {reports:?}"
-                                    );
-                                };
-                                let spans = processes
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|span| span.end <= cutoff)
-                                    .collect();
-                                Ok(service::lock(&pager)
-                                    .start_snapshot(spans, since, cutoff, page_bytes)?)
-                            })
+                                );
+                            };
+                            let spans = processes
+                                .into_iter()
+                                .flatten()
+                                .filter(|span| span.end <= cutoff)
+                                .collect();
+                            Ok(service::lock(&pager)
+                                .start_snapshot(spans, since, cutoff, page_bytes)?)
+                        })
                     }
                 }
                 .map(|(spans, next)| {
@@ -844,7 +857,12 @@ impl EpochLoop {
 
     /// `ResizeCache`: a sleep, a wake, a growth or room made in the devices' quotas, each on the
     /// operations thread, responded with `Operated`.
-    pub(in crate::process) fn resize_cache(&mut self, background: &Background, front: usize, resize: &wire::ResizeCache) {
+    pub(in crate::process) fn resize_cache(
+        &mut self,
+        background: &Background,
+        front: usize,
+        resize: &wire::ResizeCache,
+    ) {
         let id = resize.id;
         let change = wire::CacheChange::try_from(resize.change);
         if matches!(
@@ -862,14 +880,24 @@ impl EpochLoop {
         // A change of the cache reports nothing beyond its success.
         match change {
             Ok(wire::CacheChange::Sleep) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |background| {
-                    operations::sleep(background, &schedulers, &head, &binding).map(|()| None)
-                }));
+                self.dispatch(OperatedJob::new(
+                    Lane::Serial,
+                    front,
+                    id,
+                    move |background| {
+                        operations::sleep(background, &schedulers, &head, &binding).map(|()| None)
+                    },
+                ));
             }
             Ok(wire::CacheChange::Wake) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |background| {
-                    operations::wake(background, &schedulers, &head, &binding).map(|_| None)
-                }));
+                self.dispatch(OperatedJob::new(
+                    Lane::Serial,
+                    front,
+                    id,
+                    move |background| {
+                        operations::wake(background, &schedulers, &head, &binding).map(|_| None)
+                    },
+                ));
             }
             Ok(wire::CacheChange::Grow) => {
                 self.request_grow(super::super::updates::GrowTrigger::Operated { front, id });
@@ -884,7 +912,8 @@ impl EpochLoop {
                 self.dispatch(FnJob::new(
                     Lane::Serial,
                     move |background| {
-                        let lowered = operations::set_shares(background, 
+                        let lowered = operations::set_shares(
+                            background,
                             &schedulers,
                             &head,
                             &binding,

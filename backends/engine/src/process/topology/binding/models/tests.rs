@@ -105,12 +105,18 @@ fn rank_client(server: &StorageServer) -> (Client, Arc<StorageClient>) {
 struct Unloaded;
 
 impl ModelLoad for Unloaded {
-    fn load(&self, _: &Target, _: &dyn weights::RetainedWeights) -> Result<(), String> {
+    fn load(
+        &self,
+        _: &platform::Background,
+        _: &Target,
+        _: &dyn weights::RetainedWeights,
+    ) -> Result<(), String> {
         Err("the test loads no model".to_owned())
     }
 
     fn model(
         &self,
+        _: &platform::Background,
         _: &Target,
         _: &dyn weights::RetainedWeights,
     ) -> Result<crate::runner::model::Model, String> {

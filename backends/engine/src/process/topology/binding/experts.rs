@@ -25,7 +25,9 @@ impl WeightBinding {
             );
 
             let meta = MetaWeights::new();
-            model.load(&target, &meta).map_err(Error::Invalid)?;
+            model
+                .load(background, &target, &meta)
+                .map_err(Error::Invalid)?;
             let order = meta.into_order();
 
             let pairs = paired(&serving, &order).map_err(|difference| {
@@ -62,7 +64,11 @@ impl WeightBinding {
     ///
     /// When a rank's load fails: everything this load published is released, and the ranks serve
     /// on as they did.
-    fn load_here(&self, background: &Background, mut replacement: Replacement) -> Result<Replacement> {
+    fn load_here(
+        &self,
+        background: &Background,
+        mut replacement: Replacement,
+    ) -> Result<Replacement> {
         let target = replacement.target.clone();
 
         // One rank's share of the load, copied out so no serving lock is held while the loads run.
@@ -94,7 +100,14 @@ impl WeightBinding {
                     let slot_ctx = slot_ctx.clone();
                     background.spawn_in(scope, move |background| {
                         let _ctx = slot_ctx.enter();
-                        reload(background, model.as_ref(), weights, serving, target, (member, share))
+                        reload(
+                            background,
+                            model.as_ref(),
+                            weights,
+                            serving,
+                            target,
+                            (member, share),
+                        )
                     })
                 })
                 .collect();
@@ -254,7 +267,8 @@ impl WeightBinding {
     /// When an order is no permutation of its layer's experts, or names no routed layer; nothing
     /// changed.
     pub(crate) fn prepare_experts(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         orders: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<ExpertAllocation>> {
         let mut experts = lock(&self.models.experts);
@@ -389,7 +403,8 @@ impl WeightBinding {
     ///
     /// As [`Self::commit_experts_here`], on any rank.
     pub(crate) fn commit_experts(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
         let responses = self.ask_peers(None, || DataOperation::CommitExperts {
@@ -407,7 +422,8 @@ impl WeightBinding {
     /// When its copies have not completed, or `order` is not the one they were made for; when a
     /// rank's mappings change part of the way, which poisons the epoch.
     pub(super) fn commit_experts_here(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
         let state = lock(&self.models.experts).take();
@@ -440,7 +456,8 @@ impl WeightBinding {
     /// When the payload names no path or slot, or the directory holds no adapter file; nothing
     /// stays loaded.
     pub(crate) fn load_adapter(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         slot: u32,
         path: &std::path::Path,
     ) -> Result<Vec<AdapterReport>> {
@@ -494,14 +511,15 @@ impl WeightBinding {
     /// Loads the tensors `names` of the adapter `checkpoint` through `store`, one rank's. A load
     /// that fails releases what it published.
     fn load_adapter_on(
-        background: &Background, checkpoint: &weights::Checkpoint,
+        background: &Background,
+        checkpoint: &weights::Checkpoint,
         names: &[String],
         store: WeightStore,
     ) -> Result<Adapter> {
         let mut tensors = BTreeMap::new();
         let loaded = (|| -> Result<()> {
             let bound = store.bound(background);
-        let loader = weights::CheckpointLoader::new(checkpoint, &bound, None);
+            let loader = weights::CheckpointLoader::new(checkpoint, &bound, None);
             for name in names {
                 let shape = checkpoint
                     .tensor(name)

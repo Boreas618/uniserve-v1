@@ -78,7 +78,8 @@ pub(super) fn sync_dual_rw_demand(
 /// `Immutable`-owned segments to `BufferPool::segments[kv_ro]` so `BufferPool::mapped` stays
 /// strictly in lockstep with `ro_mapped` before `grow_regions` resizes `kv_ro`.
 pub(super) fn map_parked_owned_after_grow(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     blocked_grants: &mut BTreeSet<usize>,
 ) -> Result<()> {
@@ -111,7 +112,8 @@ pub(super) fn map_parked_owned_after_grow(
                 .and_then(|(_, _, sessions)| sessions)
                 .is_some_and(|sessions| sessions <= 1);
             if single_session {
-                let _ = binding.map_free_segments(background, &groups, ro_num, ro_info.parked_owned)?;
+                let _ =
+                    binding.map_free_segments(background, &groups, ro_num, ro_info.parked_owned)?;
                 mapped_any = true;
                 mapped_ro = true;
             }
@@ -132,7 +134,8 @@ pub(super) fn map_parked_owned_after_grow(
 /// effect on running requests), returning freed `(devices, bytes)` entries so the daemon can grow
 /// the incoming engine immediately instead of waiting until the last draining request finishes.
 pub(crate) fn release_parked_dual_segments(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(Released, u64)>> {
     // Each parked tail is read and released under the structural lock.
@@ -205,8 +208,13 @@ pub(crate) fn release_parked_dual_segments(
         if actual_keep >= info.owned {
             continue;
         }
-        let devices =
-            binding.release_segments_bounded(background, &groups, region, actual_keep, info.mapped)?;
+        let devices = binding.release_segments_bounded(
+            background,
+            &groups,
+            region,
+            actual_keep,
+            info.mapped,
+        )?;
         let released_segs = binding
             .dual_layout(&groups, region)?
             .map_or(0, |after| info.owned.saturating_sub(after.owned));
@@ -441,7 +449,8 @@ pub(crate) struct ExpandRequest {
 ///   [`hlse_core::dual_pool::DualExpandPolicy`] marks the donor pinned cleanly until `DonorFreed`
 ///   arrives without issuing a no-op `Request::Lease`.
 pub(crate) fn expand_arena(
-    background: &Background, inbox: &Sender<Message>,
+    background: &Background,
+    inbox: &Sender<Message>,
     head: &StorageClient,
     binding: &WeightBinding,
     reclaim_active: bool,
@@ -580,13 +589,14 @@ pub(crate) fn expand_arena(
             cancel_local(None, false);
             return Ok(());
         }
-        let mapped = match binding.map_free_segments_versioned(background, &groups, target, map_segs) {
-            Ok(mapped) => mapped,
-            Err(error) => {
-                cancel_local(Some((free_units, init_pool_version)), false);
-                return Err(error.into());
-            }
-        };
+        let mapped =
+            match binding.map_free_segments_versioned(background, &groups, target, map_segs) {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    cancel_local(Some((free_units, init_pool_version)), false);
+                    return Err(error.into());
+                }
+            };
         let Some(DualPoolSnapshot {
             ro_units: new_ro,
             rw_units: new_rw,
@@ -683,7 +693,8 @@ pub(crate) fn expand_arena(
         let max_rw_owned = max_segs.saturating_sub(ro_owned);
         let target_rw_owned = rw_owned.saturating_add(want_segs).min(max_rw_owned);
         if target_rw_owned > rw_owned {
-            let grown = match try_grow_private_rw(background, 
+            let grown = match try_grow_private_rw(
+                background,
                 head,
                 binding,
                 &groups,
@@ -863,7 +874,8 @@ pub(crate) fn expand_arena(
         if let Some(rw_info) = binding.dual_layout(&groups, rw_num)? {
             let keep_rw_owned = rw_info.safe_keep_owned(keep_donor_segs, keep_donor_segs);
             if keep_rw_owned < rw_info.owned {
-                let _ = binding.release_segments_bounded(background, 
+                let _ = binding.release_segments_bounded(
+                    background,
                     &groups,
                     rw_num,
                     keep_rw_owned,
@@ -875,21 +887,22 @@ pub(crate) fn expand_arena(
             }
         }
         let target_ro_owned = ro_before_owned.saturating_add(released_rw_segs.max(freed_segs));
-        let created_tables = match binding.create_segments(background, &groups, ro_num, Some(target_ro_owned)) {
-            Ok(tables) => Some(tables),
-            Err(error)
-                if error.is_quota() && target_ro_owned > ro_before_owned.saturating_add(1) =>
-            {
-                let one = ro_before_owned.saturating_add(1);
-                match binding.create_segments(background, &groups, ro_num, Some(one)) {
-                    Ok(tables) => Some(tables),
-                    Err(single_err) if single_err.is_quota() => None,
-                    Err(single_err) => return Err(single_err.into()),
+        let created_tables =
+            match binding.create_segments(background, &groups, ro_num, Some(target_ro_owned)) {
+                Ok(tables) => Some(tables),
+                Err(error)
+                    if error.is_quota() && target_ro_owned > ro_before_owned.saturating_add(1) =>
+                {
+                    let one = ro_before_owned.saturating_add(1);
+                    match binding.create_segments(background, &groups, ro_num, Some(one)) {
+                        Ok(tables) => Some(tables),
+                        Err(single_err) if single_err.is_quota() => None,
+                        Err(single_err) => return Err(single_err.into()),
+                    }
                 }
-            }
-            Err(error) if error.is_quota() => None,
-            Err(error) => return Err(error.into()),
-        };
+                Err(error) if error.is_quota() => None,
+                Err(error) => return Err(error.into()),
+            };
         if let Some(tables) = created_tables {
             binding.place_peers(head, Some(&groups))?;
             if let Some(ro_index) = ro_idx {
@@ -900,7 +913,8 @@ pub(crate) fn expand_arena(
         if let Some(after_ro) = binding.dual_layout(&groups, ro_num)?
             && after_ro.parked_owned > 0
         {
-            let _ = binding.map_free_segments(background, &groups, ro_num, after_ro.parked_owned)?;
+            let _ =
+                binding.map_free_segments(background, &groups, ro_num, after_ro.parked_owned)?;
             binding.place_peers(head, Some(&groups))?;
             if let Some(ro_index) = ro_idx {
                 let tables = binding.segment_tables(&groups, ro_num)?;
@@ -1337,7 +1351,8 @@ pub(in crate::process::updates) enum PeerTailReturn {
 /// changed it during the wait, nothing is parked from the stale plan: the return reports `Held`
 /// with the current layout, which the caller handles as a borrow still held.
 pub(in crate::process::updates) fn return_peer_borrowed_tail(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     held: &mut Restructuring<'_>,
@@ -1414,7 +1429,8 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                 target_peer_bytes,
             ) {
                 if !target.unsegmented
-                    && let Some((from, updated)) = try_rehome_unmapped_ro_tail(background, 
+                    && let Some((from, updated)) = try_rehome_unmapped_ro_tail(
+                        background,
                         head,
                         binding,
                         schedulers.get(target.scheduler),
@@ -1492,8 +1508,12 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                 let extra_peer_owned = park_count.saturating_sub(info.peer_borrowed);
                 let restore_segs = extra_peer_owned.min(updated.peer_parked_owned);
                 if restore_segs > 0
-                    && let Some((new_ro, new_rw, _, _)) =
-                        binding.map_free_segments(background, target.groups, info.peer_region, restore_segs)?
+                    && let Some((new_ro, new_rw, _, _)) = binding.map_free_segments(
+                        background,
+                        target.groups,
+                        info.peer_region,
+                        restore_segs,
+                    )?
                 {
                     restored_peer_owned = restore_segs;
                     binding.place_peers(head, Some(target.groups))?;
@@ -1560,7 +1580,12 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                     .max(target_peer_segs);
                 let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
                 if parkable > 0 && !(options.is_cancelled)() {
-                    binding.park_dual_segments(background, target.groups, info.peer_region, parkable)?;
+                    binding.park_dual_segments(
+                        background,
+                        target.groups,
+                        info.peer_region,
+                        parkable,
+                    )?;
                     binding.place_peers(head, Some(target.groups))?;
                     parked = parkable;
                     if let Some(updated) = binding.dual_layout(target.groups, target.region)? {
@@ -1597,7 +1622,8 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
 ///
 /// Returns `Some((withdrawn_from, updated_info))` when the tail withdrawal and rehome ran.
 pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     ro_inbox: Option<&Sender<Message>>,
     ro_name: &str,
@@ -1648,7 +1674,8 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
 /// (success, zero-growth `Ok(None)`, or `Err`) synchronizes `rw_demand_segments` back to actual
 /// `DualPool` `owned` segments so `rw_demand_segments` never leaks inflated.
 fn try_grow_private_rw(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     groups: &[GroupId],
     rw_num: u8,

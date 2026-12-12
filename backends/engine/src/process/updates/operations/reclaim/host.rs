@@ -242,7 +242,8 @@ pub(super) fn build_switch_host_plans(
 /// `Message::DemoteUnheld` to offload them to host DRAM. Returns the
 /// byte shortfall if this tail cannot fit, or zero when it fits.
 pub(super) fn ensure_switch_host_attached(
-    background: &Background, ctx: &ReleaseContext<'_>,
+    background: &Background,
+    ctx: &ReleaseContext<'_>,
     tail: &TailState,
     tail_by_class: &[u32],
 ) -> Result<u64> {
@@ -341,7 +342,8 @@ pub(super) fn ensure_switch_host_attached(
         }
 
         ctx.binding
-            .attach_temporary_host_parts(background, 
+            .attach_temporary_host_parts(
+                background,
                 ctx.head,
                 &attached_specs,
                 &mapped_entries,
