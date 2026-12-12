@@ -1764,3 +1764,229 @@ fn unsubmitted_import_times_out_at_lease_and_unblocks_waiting_requests() {
     assert_eq!(dst.failure(), None);
     assert_eq!(dst.failure(), None);
 }
+
+/// While a request that already ran in the writable half has been preempted and awaits
+/// readmission, the read-only half must not take segments from the writable half's newly freed
+/// surplus (`Output::ExpandArena { target: ro, donor: rw }`): it must evict its own unheld
+/// cached blocks instead so the preempted request can resume cleanly.
+#[test]
+fn read_only_half_takes_no_writable_segment_while_a_preempted_request_waits_for_readmission() {
+    let pool_units = 28u32;
+    let mut harness = Deployment::tokens()
+        .batch(8, 128)
+        .chunk(128)
+        .kv_units(20)
+        .dual_arena(8)
+        .kv_limit(pool_units)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+    struct Expands {
+        rw: u8,
+        ro: u8,
+        rw_mapped: u32,
+        ro_mapped: u32,
+        rw_to_ro: usize,
+        ro_to_rw: usize,
+        seen: usize,
+    }
+    impl Expands {
+        fn drive(&mut self, harness: &mut Harness) -> usize {
+            let pending: Vec<_> = harness.outputs()[self.seen..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                        flight_id,
+                    } => Some((*target, *donor, *units, *flight_id)),
+                    _ => None,
+                })
+                .collect();
+            self.seen = harness.outputs().len();
+            let mut rw_to_ro_now = 0usize;
+            for (target, donor, units, flight_id) in pending {
+                let donor_cur = if donor == self.rw {
+                    self.rw_mapped
+                } else {
+                    self.ro_mapped
+                };
+                let target_cur = if target == self.rw {
+                    self.rw_mapped
+                } else {
+                    self.ro_mapped
+                };
+                let want = donor_cur.saturating_sub(units).max(1);
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(donor, want, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let reached = rx.try_recv().unwrap_or(donor_cur).min(donor_cur);
+                let freed = donor_cur.saturating_sub(reached);
+                if freed == 0 {
+                    harness.apply(Message::CancelExpand {
+                        target,
+                        flight_id,
+                        free_units: None,
+                        donor_pinned: true,
+                    });
+                    continue;
+                }
+                if target == self.ro && donor == self.rw {
+                    self.rw_mapped = reached;
+                    self.ro_mapped = target_cur + freed;
+                    self.rw_to_ro += 1;
+                    rw_to_ro_now += 1;
+                } else if target == self.rw && donor == self.ro {
+                    self.ro_mapped = reached;
+                    self.rw_mapped = target_cur + freed;
+                    self.ro_to_rw += 1;
+                }
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(target, target_cur + freed, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let _ = rx.try_recv();
+            }
+            rw_to_ro_now
+        }
+    }
+    let mut expands = Expands {
+        rw,
+        ro,
+        rw_mapped: 20,
+        ro_mapped: 8,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: harness.outputs().len(),
+    };
+
+    // Fill `ro` (8/8 units) with a shared 8-block prefix that `reader` will hold throughout,
+    // pinning `ro` completely so `ro -> rw` cannot expand `rw`.
+    let seed = harness.submit(sharing(1, 100, 32, 1));
+    for _ in 0..200 {
+        harness.step();
+        let _ = expands.drive(&mut harness);
+        if harness.terminal(seed).is_some() && harness.held() == 0 {
+            break;
+        }
+    }
+    assert!(harness.finished_with(seed, FinishReason::MaxTokens));
+    harness.run(12);
+    let _ = expands.drive(&mut harness);
+    assert_eq!(expands.rw_mapped, 20);
+    assert_eq!(expands.ro_mapped, 8);
+
+    // Pin all 8 blocks of `ro` with a running reader and start the caching `publisher` first so
+    // LIFO preemption targets `no_cache_b` (submitted last) once both `no_cache_a` and `no_cache_b`
+    // are decoding. Freeing `no_cache_b`'s 12 blocks leaves large surplus in `rw` (`rw_held ~ 9`,
+    // `rw_mapped = 20`) yet still too little to readmit `no_cache_b` until `no_cache_a` finishes,
+    // while `publisher` keeps publishing blocks into full `ro`.
+    // Hold half of `ro`'s 8 cached blocks with `reader` (leaving 4 unheld cached blocks in `ro`
+    // that `ro` can evict in place instead of taking a writable segment).
+    let mut reader_req = sharing(2, 100, 16, 32);
+    reader_req.cache.write = false;
+    let reader = harness.submit(reader_req);
+    harness.run(2);
+    let _ = expands.drive(&mut harness);
+    assert_eq!(expands.rw_mapped, 20);
+    assert_eq!(expands.ro_mapped, 8);
+
+    // Submit the caching `publisher` first (so LIFO preemption targets `no_cache_b`, submitted
+    // last) together with `no_cache_a` and `no_cache_b` in one prefill batch (`3 + 28 + 41 = 72
+    // <= chunk(128)`). Giving `publisher` a 3-token prompt keeps block 0 incomplete during prefill
+    // so `ro` stays completely full (`8/8`) entering decode step 1. On decode step 1, `no_cache_a`
+    // (`28 = 7 * 4`) needs block 8 and preempts `no_cache_b` (`41 = 10 * 4 + 1`, 11 blocks),
+    // dropping `rw_held` from 20 to 10 (leaving 10 free blocks: too little to readmit `no_cache_b`
+    // yet large surplus over `rw_high`) while `publisher` completes its first 4-token block and
+    // publishes into full `ro`.
+    let publisher = harness.submit(token(3, 3, 40));
+    let mut no_cache_a = token(10, 28, 24);
+    no_cache_a.cache.write = false;
+    let mut no_cache_b = token(11, 41, 24);
+    no_cache_b.cache.write = false;
+    let ids = [
+        reader,
+        publisher,
+        harness.submit(no_cache_a),
+        harness.submit(no_cache_b),
+    ];
+
+    let mut total_preempts = 0u64;
+    let mut total_readmits = 0u64;
+    let mut active_preempted = 0u64;
+    let mut rw_to_ro_while_preempted = 0usize;
+    let mut decoded_once: Vec<RequestId> = Vec::new();
+    let mut seen_batches = harness.batches().len();
+
+    for _step in 0..2000 {
+        harness.step();
+        let rw_to_ro_delta = expands.drive(&mut harness);
+
+        // Track every preemption via scheduler reports and every readmission via a request that
+        // already decoded re-entering a prefill batch, counting `rw -> ro` shifts during any
+        // window where a preempted request awaits readmission.
+        harness.next_report();
+        let reports_preempts: u64 = harness
+            .reports()
+            .into_iter()
+            .map(|r| r.preempted_requests)
+            .sum();
+        if reports_preempts > total_preempts {
+            active_preempted = active_preempted.saturating_add(reports_preempts - total_preempts);
+            total_preempts = reports_preempts;
+        }
+
+        let batches = harness.batches();
+        for batch in &batches[seen_batches..] {
+            if batch.function == "decode" {
+                for &req in &batch.requests {
+                    if !decoded_once.contains(&req) {
+                        decoded_once.push(req);
+                    }
+                }
+            } else if batch.function == "prefill" && active_preempted > 0 {
+                let readmitted = batch
+                    .requests
+                    .iter()
+                    .filter(|req| decoded_once.contains(req))
+                    .count() as u64;
+                if readmitted > 0 {
+                    total_readmits = total_readmits.saturating_add(readmitted);
+                    active_preempted = active_preempted.saturating_sub(readmitted);
+                }
+            }
+        }
+        seen_batches = batches.len();
+
+        if active_preempted > 0 {
+            rw_to_ro_while_preempted += rw_to_ro_delta;
+        }
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) && harness.held() == 0 {
+            break;
+        }
+    }
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "request {id:?} did not finish cleanly: {:?}\n{}",
+            harness.terminal(id),
+            harness.summary()
+        );
+    }
+    assert!(
+        total_preempts > 0 && total_readmits > 0,
+        "test setup must preempt and readmit at least one request (total_preempts={total_preempts}, total_readmits={total_readmits}, rw={}, ro={}, rw->ro={}, ro->rw={})",
+        expands.rw_mapped,
+        expands.ro_mapped,
+        expands.rw_to_ro,
+        expands.ro_to_rw
+    );
+    assert_eq!(
+        rw_to_ro_while_preempted, 0,
+        "read-only half must not take a writable segment while a preempted request awaits readmission (total_preempts={total_preempts}, total_readmits={total_readmits}, rw={}, ro={}, rw->ro={}, ro->rw={})",
+        expands.rw_mapped, expands.ro_mapped, expands.rw_to_ro, expands.ro_to_rw
+    );
+    assert_eq!(harness.failure(), None);
+}
