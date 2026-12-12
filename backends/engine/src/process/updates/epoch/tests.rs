@@ -389,6 +389,35 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
     }
 }
 
+/// A move can still refer to the last occupied segment even after the scheduler
+/// requests a smaller arena. Only a suffix the server relinquishes can extend
+/// the writable arena, and the entire retained prefix must remain addressable.
+#[test]
+fn an_occupied_tail_keeps_its_mapping_and_gives_no_writable_capacity() {
+    use super::dual_arena::withdraw_for_migration;
+
+    let node = Node::start();
+    let mapped = KV_UNITS / SEGMENT_UNITS;
+    let full = (0..mapped).map(segment).collect::<Vec<_>>();
+    let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 1).unwrap();
+    assert_eq!(growth, 0);
+    assert_eq!(node.segments_seen(READER), full);
+    assert_eq!(node.units_seen(READER), KV_UNITS - 1);
+
+    // Releasing the final segment leaves an occupied segment immediately below it.
+    // Ask for both, as a larger writable expansion would.
+    let retained = KV_UNITS - SEGMENT_UNITS - 1;
+    let reached = ask(&node.schedulers, |reply| {
+        Message::Resize(node.kv(), retained, reply)
+    })
+    .unwrap();
+    assert_eq!(reached, [retained]);
+    let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 2).unwrap();
+    assert_eq!(growth, 1);
+    assert_eq!(node.segments_seen(READER), full[..full.len() - 1]);
+    assert_eq!(node.units_seen(READER), retained);
+}
+
 /// `withdraw_from_reclaim` never punches an interior gap in the Storage Server segment table when
 /// another epoch holds segments past this engine's tail: process-local (`retained = false`)
 /// updates only the local table so the rank can release its local VMM, while `retained = true`
