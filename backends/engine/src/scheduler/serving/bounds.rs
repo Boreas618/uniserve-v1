@@ -314,7 +314,10 @@ impl Scheduler {
         self.end_bounds(Some(arena));
         let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
         let bytes = u64::from(units).saturating_mul(part);
-        let (_, holds) = self.allocator.usage(arena);
+        // What the region holds at the pool, which a release of its tail needs to have shrunk:
+        // not the allocator's effective quota, which a fence of a release plan or a mapped limit
+        // lowers while the pool's region still spans the units past it.
+        let holds = self.allocator.bytes(arena);
         if holds <= bytes {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, holds)));
             return;

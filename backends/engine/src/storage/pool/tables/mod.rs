@@ -834,6 +834,28 @@ impl PageTable {
                 None,
             ),
 
+            // A swap-out copies each device block of a lent owner into its host block: the copy
+            // names no key, and states one host part set per block (`parts`), so the blocks are
+            // counted by their parts. Nothing is filled in the rank's tables: the owner's
+            // positions take their host blocks at the pool when the copy's `Finish` lands, and no
+            // step reads a lent owner's blocks.
+            (
+                Request::SwapOut { .. },
+                Completion::Copy {
+                    group,
+                    from,
+                    to,
+                    encodings,
+                    parts,
+                    ..
+                },
+            ) => self.queue(
+                id,
+                (*group, parts.len()),
+                (from, to, *encodings, parts),
+                None,
+            ),
+
             (
                 Request::Replicate {
                     owner,

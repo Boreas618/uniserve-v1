@@ -50,6 +50,11 @@ use crate::process::updates::epoch::{self, ask, receive, stopped};
 use crate::scheduler::{BoundMode, Bounded, Handed, Message, SegmentHolders};
 use crate::storage::client::StorageClient;
 
+/// The buffer pool runtime interface version that adds `Request::SwapOut` (queue-pair record 29):
+/// a hand over swaps the lent owner's blocks out to the host only in a session of this version or
+/// a later one.
+const SWAP_OUT: u32 = 22;
+
 /// The engine's parts a hand over command reads.
 pub(crate) struct Parts<'a> {
     pub(crate) schedulers: &'a [Sender<Message>],
@@ -720,6 +725,18 @@ pub(crate) fn hand(
     command: u64,
     request: RequestKey,
 ) -> Result<()> {
+    // A session opened in an interface older than the swap-out cannot move a lent owner to the
+    // host: the request is not lent at all then, and the command fails with the reason.
+    let (open, opened) = epoch::session(parts.head)?;
+    let agreed = open
+        .versions()
+        .and_then(|offered| opened.agreed_version(offered));
+    if agreed.is_none_or(|version| version < SWAP_OUT) {
+        bail!(
+            "the epoch's buffer pool session speaks version {agreed:?} of its interface, which \
+             cannot swap a lent owner out (from version {SWAP_OUT})"
+        );
+    }
     let known = lock(parts.plans)
         .gpus
         .get(&gpu)
