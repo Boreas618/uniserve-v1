@@ -36,7 +36,7 @@ use super::replay::{
 use super::worker::{
     HostGpuCandidate, PlacementPlan, ReplaySide, calibrate, choose_sanitizer_devices,
     evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
-    reserve_outside, resolve_publish_baseline, run_replay_steps,
+    reserve_outside, resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
 };
 use super::*;
 
@@ -433,28 +433,33 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     assert_eq!(
         halves_of(&plan),
         vec![
-            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2, 4]]),
-            (BisectionKind::Contiguous, vec![vec![1, 2], vec![3, 4]]),
+            (
+                BisectionKind::RowBit { bit: 0 },
+                vec![vec![1, 3], vec![2, 4]],
+            ),
+            (
+                BisectionKind::RowBit { bit: 1 },
+                vec![vec![1, 2], vec![3, 4]],
+            ),
         ]
     );
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
 
-    // An odd row count puts the extra row in the first interleaved half and in the second
-    // contiguous half.
+    // Three row indices take two bits: the last row is alone on the set side of the high bit.
     let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &shape, 16).unwrap();
     assert_eq!(
         halves_of(&odd),
         vec![
-            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2]]),
-            (BisectionKind::Contiguous, vec![vec![1], vec![2, 3]]),
+            (BisectionKind::RowBit { bit: 0 }, vec![vec![1, 3], vec![2]]),
+            (BisectionKind::RowBit { bit: 1 }, vec![vec![1, 2], vec![3]]),
         ]
     );
 
-    // Two rows part one way only, so a two-row batch has a single bisection.
+    // Two row indices take one bit, so a two-row batch has a single bisection.
     let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &shape, 16).unwrap();
     assert_eq!(
         halves_of(&pair),
-        vec![(BisectionKind::Interleaved, vec![vec![1], vec![2]])]
+        vec![(BisectionKind::RowBit { bit: 0 }, vec![vec![1], vec![2]])]
     );
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
@@ -2283,12 +2288,16 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
     let shape = test_shape(16);
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
 
-    assert_eq!(plan.bisections.len(), 2);
-    let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[1]);
-    assert_eq!(interleaved.kind, BisectionKind::Interleaved);
+    // Eight row indices take three bits: the lowest parts even rows from odd ones, the highest
+    // the first four rows from the last four.
+    assert_eq!(plan.bisections.len(), 3);
+    let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[2]);
+    assert_eq!(interleaved.kind, BisectionKind::RowBit { bit: 0 });
+    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![1, 2, 5, 6]);
+    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![3, 4, 7, 8]);
     assert_eq!(interleaved.halves[0].active_slots, vec![1, 3, 5, 7]);
     assert_eq!(interleaved.halves[1].active_slots, vec![2, 4, 6, 8]);
-    assert_eq!(contiguous.kind, BisectionKind::Contiguous);
+    assert_eq!(contiguous.kind, BisectionKind::RowBit { bit: 2 });
     assert_eq!(contiguous.halves[0].active_slots, vec![1, 2, 3, 4]);
     assert_eq!(contiguous.halves[1].active_slots, vec![5, 6, 7, 8]);
 
@@ -3560,6 +3569,91 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
     ));
 }
 
+/// A rank that holds no logits (the experts-only rank of a dedicated expert group) returns no
+/// outputs from a step. It must still execute every step of the plan, with the inputs each step
+/// states, because the other ranks of the replay meet it at each step; its suite has no outputs.
+/// A rank that returns outputs for some steps only is refused, since its outputs would not align
+/// with the plan.
+#[test]
+fn a_rank_without_logits_executes_every_step_of_the_replay() {
+    use super::worker::run_replay_steps;
+
+    /// A side that records the steps it is asked to execute and the inputs forced before each,
+    /// and returns outputs only for the steps in `with_outputs`.
+    struct SilentSide {
+        with_outputs: std::ops::Range<usize>,
+        executed: Vec<usize>,
+        forced_before: Vec<usize>,
+    }
+
+    impl ReplaySide for SilentSide {
+        fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+            Ok(())
+        }
+
+        fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+            self.executed.push(index);
+            if !self.with_outputs.contains(&index) {
+                return Ok(None);
+            }
+            let step = &plan.steps[index];
+            Ok(Some(StepOutputs {
+                rows: step.logical_rows.len(),
+                chosen: vec![0; step.logical_rows.len()],
+                logits: Vec::new(),
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: false,
+            }))
+        }
+
+        fn force(&mut self, _slot: u32, _futures: &[u32]) -> Result<()> {
+            Ok(())
+        }
+
+        fn force_batch(&mut self, _updates: &[(u32, &[u32])]) -> Result<()> {
+            // The step these inputs precede is the one executed next.
+            self.forced_before.push(self.executed.len());
+            Ok(())
+        }
+
+        fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+            Ok(None)
+        }
+    }
+
+    let batch = sample_multi_row_batch(7, 2);
+    let indices: Vec<usize> = (0..batch.rows.len()).collect();
+    let plan = ReplayPlan::build_subset(&batch.rows, &indices, &test_shape(2), 16, false)
+        .expect("build a plan of a captured step and its follow-up decodes");
+    let every_step: Vec<usize> = (0..plan.steps.len()).collect();
+    assert!(plan.steps.len() > 1);
+    let forced_steps: Vec<usize> = every_step
+        .iter()
+        .copied()
+        .filter(|&index| !plan.steps[index].force_before.is_empty())
+        .collect();
+
+    let mut silent = SilentSide {
+        with_outputs: 0..0,
+        executed: Vec::new(),
+        forced_before: Vec::new(),
+    };
+    let outputs = run_replay_steps(&mut silent, &plan, None).expect("a rank without logits");
+    assert!(outputs.is_none());
+    assert_eq!(silent.executed, every_step);
+    assert_eq!(silent.forced_before, forced_steps);
+
+    let mut partial = SilentSide {
+        with_outputs: 0..1,
+        executed: Vec::new(),
+        forced_before: Vec::new(),
+    };
+    let refused = run_replay_steps(&mut partial, &plan, None)
+        .expect_err("outputs for the first step only do not align with the plan");
+    assert!(refused.to_string().contains("none for the other"));
+}
+
 /// Both `Sanitizer::build_spec` (after `apply_engine_config`) and `SanitizerMember::build_spec`
 /// (from `MemberStart.engine_config`) must carry the tuned `chunked_prefill_size` rather than the
 /// cold-start launch value.
@@ -4482,7 +4576,9 @@ fn self_calibration_takes_maximum_and_mean_over_every_row_of_every_batch_and_bis
     // bisection of the pinned batch, so an estimate from that bisection alone would be smaller.
     let pinned_interleaved = expected
         .iter()
-        .filter(|&&(seq, kind, _)| seq == pinned.batch.seq && kind == BisectionKind::Interleaved)
+        .filter(|&&(seq, kind, _)| {
+            seq == pinned.batch.seq && kind == BisectionKind::RowBit { bit: 0 }
+        })
         .map(|&(_, _, js)| js)
         .fold(0.0, f64::max);
     assert!(
@@ -4712,4 +4808,268 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     // Let the handle's drop, which closes it, find nothing to wait for.
     sanitizer.complete_run(false, false, false);
     service::lock(&sanitizer.core).pre_publishing = false;
+}
+
+/// A verification that waits for a generation to finish resolving ends when the sanitizer
+/// closes: the epoch may end before that generation reports its resolution.
+#[test]
+fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-resolving-test.sock".to_owned(),
+        deployment: "resolving-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let gen0 = default_graph_options();
+    let sanitizer = Sanitizer::spawn(launch, storage, gen0.clone(), None);
+    sanitizer.committing(1);
+
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    let verifying = {
+        let sanitizer = Arc::clone(&sanitizer);
+        std::thread::spawn(move || {
+            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)]);
+            let _ = ended_tx.send(outcome.map(|_| ()));
+        })
+    };
+    assert!(
+        ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the verification started beside a resolving generation"
+    );
+
+    sanitizer.close();
+    let outcome = ended_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the verification must end once the sanitizer closed");
+    outcome.expect_err("a closed sanitizer verifies nothing");
+    verifying.join().unwrap();
+}
+
+/// A target whose layout spans a host its predecessor did not (a tensor group widened from one
+/// host to two) is compared on the logits of the replayed batch by the host that holds the
+/// predecessor's reference. The host that holds none scores no row, so it neither refuses the
+/// target as a mismatch nor loosens the verdict of the host that compares; its ranks are still
+/// held to the hard gates, and the bounds are those of every other comparison.
+#[test]
+fn a_host_without_the_predecessors_reference_scores_nothing_and_keeps_the_hard_gates() {
+    let shape = test_shape(4);
+    let batch = sample_multi_row_batch(1090, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+    let mut model = SimulatedModel::new(16);
+    let reference = run_replay_steps(&mut model, &plan.full, None)
+        .unwrap()
+        .expect("the predecessor's reference");
+    let calibration = CalibrationBaseline {
+        eps_nat_max: 0.01,
+        eps_nat_mean: 0.005,
+        rows: 16,
+        non_finite_rows: 0,
+        ..CalibrationBaseline::default()
+    };
+    let verdict_of = |hosts: Vec<GateTally>| {
+        let mut hosts = hosts.into_iter();
+        let mut merged = hosts.next().unwrap();
+        for later in hosts {
+            merged.merge(later);
+        }
+        let metrics = merged.into_metrics(calibration, DEFAULT_SANITIZER_TOLERANCE);
+        (
+            evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
+            metrics,
+        )
+    };
+    // Each host of the target: two ranks that compute the logits of the same batch.
+    let host = |outputs: &SuiteOutputs, holds_reference: bool| {
+        tally_against_predecessor(
+            &plan.full,
+            holds_reference.then_some(&reference),
+            &[(true, Some(outputs)), (true, Some(outputs))],
+        )
+    };
+
+    // The same logits on both hosts: the comparing host's rows alone are scored, and admitted.
+    let (_, compared) = verdict_of(vec![host(&reference, true)]);
+    assert!(compared.rows > 0);
+    let joined = host(&reference, false);
+    assert!(!joined.suite_mismatch);
+    let (verdict, metrics) = verdict_of(vec![host(&reference, true), joined]);
+    assert!(matches!(verdict, Verdict::Admitted));
+    assert_eq!(metrics.rows, compared.rows);
+
+    // A divergence the comparing host measures refuses the target as it does on one host.
+    let mut diverged = reference.clone();
+    for step in diverged.steps.iter_mut().filter(|step| step.scored) {
+        for logit in step.logits.iter_mut().step_by(3) {
+            *logit += 4.0;
+        }
+    }
+    let (alone, _) = verdict_of(vec![host(&diverged, true)]);
+    let (widened, _) = verdict_of(vec![host(&diverged, true), host(&reference, false)]);
+    assert!(matches!(alone, Verdict::Refused(_)));
+    assert!(matches!(widened, Verdict::Refused(_)));
+
+    // The host without the reference still fails the hard gates: non-finite logits, and a rank
+    // that computes logits and produced none.
+    let mut non_finite = reference.clone();
+    let scored = non_finite
+        .steps
+        .iter_mut()
+        .find(|step| step.scored)
+        .expect("a scored step");
+    scored.logits[0] = f32::NAN;
+    let (verdict, metrics) = verdict_of(vec![host(&reference, true), host(&non_finite, false)]);
+    assert!(metrics.non_finite_rows > 0);
+    assert!(matches!(verdict, Verdict::Refused(_)));
+
+    let absent = tally_against_predecessor(&plan.full, None, &[(true, None)]);
+    assert!(absent.suite_mismatch);
+    let (verdict, _) = verdict_of(vec![host(&reference, true), absent]);
+    assert!(matches!(verdict, Verdict::Refused(_)));
+
+    // No host holds the reference: nothing was compared, which is refused, never admitted.
+    let (verdict, _) = verdict_of(vec![host(&reference, false), host(&reference, false)]);
+    assert!(matches!(verdict, Verdict::Refused(_)));
+}
+
+/// A sanitizer offloaded onto idle GPUs runs the deployment's own ranks there: each rank of this
+/// host keeps its number, group and position and is placed on the offload device that stands in
+/// for its serving device, so every rank lands on a device the sanitizer's process serves. Ranks
+/// of other hosts keep the devices the deployment gave them.
+#[test]
+fn offloaded_sanitizer_ranks_are_placed_on_the_devices_the_sanitizer_serves() {
+    use proto::config::{RankDevice, WorkerRank};
+
+    use crate::process::topology::ranks::members;
+
+    let mut launch = testkit::serving::launch();
+    let host = launch.host.clone();
+    launch.devices = vec![0, 1];
+    let group = &mut launch.engine_config.parallel.worker_groups[0];
+    group.ranks = vec![
+        WorkerRank {
+            host: host.clone(),
+            device: RankDevice::cuda(0),
+        },
+        WorkerRank {
+            host: "another-host".to_owned(),
+            device: RankDevice::cuda(0),
+        },
+        WorkerRank {
+            host,
+            device: RankDevice::cuda(1),
+        },
+    ];
+    let serving: Vec<_> = members(&launch).expect("the serving placement");
+
+    let plan = PlacementPlan {
+        devices: vec![2, 3],
+        offloaded: true,
+    };
+    plan.place(&mut launch);
+
+    assert_eq!(launch.devices, [2, 3]);
+    let offloaded = members(&launch).expect("every rank is on a device the sanitizer serves");
+    assert_eq!(offloaded.len(), serving.len());
+    for (was, now) in serving.iter().zip(&offloaded) {
+        assert_eq!((was.0, was.1, was.2), (now.0, now.1, now.2));
+    }
+    let devices: Vec<i32> = offloaded.iter().map(|member| member.3.0).collect();
+    assert_eq!(devices, [2, 3]);
+    let ranks = &launch.engine_config.parallel.worker_groups[0].ranks;
+    assert_eq!(ranks[1].device, RankDevice::cuda(0));
+}
+
+/// The divisions a batch is calibrated over part every two of its rows, with the fewest
+/// divisions that can: one for each bit of a row index. Every row is therefore replayed both
+/// beside and apart from each other row, wherever the batch placed them, so which rows happen
+/// to be neighbours no longer decides whether a row's variation with its batch is measured.
+#[test]
+fn calibration_divisions_part_every_two_rows_whatever_their_order() {
+    use super::replay::row_bit_halves;
+
+    for rows in 2_usize..=65 {
+        let divisions = row_bit_halves(rows);
+        let fewest = (0_u32..).find(|bits| 1_usize << bits >= rows).unwrap();
+        assert_eq!(divisions.len(), fewest as usize, "{rows} rows");
+
+        for halves in &divisions {
+            // Each division replays every row once, and neither half is empty.
+            assert!(halves.iter().all(|half| !half.is_empty()), "{rows} rows");
+            let mut replayed: Vec<usize> = halves.iter().flatten().copied().collect();
+            replayed.sort_unstable();
+            assert_eq!(replayed, (0..rows).collect::<Vec<_>>(), "{rows} rows");
+        }
+        for first in 0..rows {
+            for second in first + 1..rows {
+                assert!(
+                    divisions.iter().any(|halves| halves[0].contains(&first)
+                        != halves[1].contains(&first)
+                        && halves[0].contains(&first) != halves[0].contains(&second)),
+                    "rows {first} and {second} of {rows} are never parted"
+                );
+            }
+        }
+    }
+
+    // A discrete deviation that one row shows only apart from one particular other row (two
+    // near-tied logits that move one step of the output dtype). Whatever places the two rows
+    // take in the batch, a calibration over these divisions replays the row apart from the
+    // other and measures the step; over the even/odd and first/second halves alone it measured
+    // it for some orders only.
+    let step = 0.004359_f64;
+    let rows = 16_usize;
+    let measured = |divisions: &[[Vec<usize>; 2]], row: usize, other: usize| {
+        divisions
+            .iter()
+            .filter(|halves| halves[0].contains(&row) != halves[0].contains(&other))
+            .map(|_| step)
+            .fold(0.0, f64::max)
+    };
+    let two_ways = [
+        [
+            (0..rows).step_by(2).collect::<Vec<_>>(),
+            (1..rows).step_by(2).collect::<Vec<_>>(),
+        ],
+        [(0..rows / 2).collect(), (rows / 2..rows).collect()],
+    ];
+    let by_bit = row_bit_halves(rows);
+    let mut two_ways_estimates = BTreeSet::new();
+    for row in 0..rows {
+        for other in (0..rows).filter(|&other| other != row) {
+            assert_eq!(measured(&by_bit, row, other), step, "rows {row}, {other}");
+            two_ways_estimates.insert(measured(&two_ways, row, other).to_bits());
+        }
+    }
+    assert_eq!(
+        two_ways_estimates.len(),
+        2,
+        "the two fixed divisions measured the step for some row orders and missed it for others"
+    );
+
+    // The plans of a real batch are those divisions, in the batch's own slots.
+    let plan = CalibratedPlan::build(&sample_multi_row_batch(1100, 5), &test_shape(8), 16).unwrap();
+    let slots: Vec<Vec<Vec<u32>>> = plan
+        .bisections
+        .iter()
+        .map(|bisection| {
+            bisection
+                .halves
+                .iter()
+                .map(|half| half.active_slots.clone())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        vec![
+            vec![vec![1, 3, 5], vec![2, 4]],
+            vec![vec![1, 2, 5], vec![3, 4]],
+            vec![vec![1, 2, 3, 4], vec![5]],
+        ]
+    );
 }

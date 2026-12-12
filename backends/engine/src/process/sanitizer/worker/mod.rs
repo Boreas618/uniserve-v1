@@ -51,7 +51,7 @@ pub(crate) use self::replay::{ReplaySide, merge_calibration_baselines, run_repla
 #[cfg(test)]
 pub(in crate::process::sanitizer) use self::replay::{
     calibrate, evaluate_candidate_tally, needs_forced_rerun, project_forced_for_half,
-    project_published_row_prefix, resolve_publish_baseline,
+    project_published_row_prefix, resolve_publish_baseline, tally_against_predecessor,
 };
 
 use self::session::Session;

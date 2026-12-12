@@ -822,7 +822,7 @@ impl Sanitizer {
             bail!("{reason}");
         }
 
-        self.await_resolution();
+        self.await_resolution()?;
         let _run_guard = service::lock(&self.run_lock);
         self.acquire_run(RunKind::Verify, generation)?;
 
@@ -1218,14 +1218,24 @@ impl Sanitizer {
         let _ = self.step(SanitizerInput::FinishResolve { generation });
     }
 
-    fn await_resolution(&self) {
+    /// Waits until no generation is being committed or discarded.
+    ///
+    /// # Errors
+    ///
+    /// Once the sanitizer closes: a generation that was resolving when its epoch ended may
+    /// never report its resolution, and no verification starts on a closing sanitizer.
+    fn await_resolution(&self) -> Result<()> {
         let mut state = service::lock(&self.core);
         while state.machine.resolving().is_some() {
+            if state.closing {
+                bail!("the sanitizer closed while a generation was resolving");
+            }
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        Ok(())
     }
 
     fn spawn_worker(

@@ -1745,7 +1745,7 @@ fn sanitizer_slot_multi_group_fifo_interleaves_and_releases_worker_ownership() {
     active_epochs.publish_route(
         &key,
         &route,
-        true,
+        None,
         BTreeMap::from([
             (DeviceId(20), GROUP_A),
             (DeviceId(21), GROUP_A),
@@ -2018,6 +2018,74 @@ fn sanitizer_slot_cross_host_commits_parks_bystander_hosts_and_aborts_unready_pe
 
     remote.close();
     upstream.close();
+}
+
+/// A sanitizer whose every rank is on this host withdraws its committed step when it is
+/// cancelled before a serving worker claimed a launch of it: each rank gets its launch back
+/// unlaunched, and a worker that reaches the slot afterwards passes it. A step a worker already
+/// launched part of is not withdrawn, so its other launches still run.
+#[test]
+fn a_cancelled_sanitizer_withdraws_a_committed_slot_no_worker_claimed() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+
+    use crate::process::control::sanitizer_slot::{
+        SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome,
+    };
+
+    let slots = SanitizerSlotRegistry::default();
+    let route_id = 9;
+    let devices = [DeviceId(60), DeviceId(61)];
+    let launched = Arc::new(AtomicUsize::new(0));
+    let commit = |token: u64| {
+        for device in devices {
+            let launched = Arc::clone(&launched);
+            slots.register(
+                device,
+                token,
+                BTreeSet::from([route_id]),
+                SanitizerSlotAction::new(None, GroupMode::GraphSubmit, move || {
+                    launched.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }),
+            );
+        }
+        slots.mark_committed(&devices, token);
+    };
+
+    let unclaimed = slots.next_token();
+    commit(unclaimed);
+    assert!(slots.withdraw_unclaimed(unclaimed, "sanitizer replay cancelled"));
+    for device in devices {
+        assert!(matches!(
+            slots.wait_or_take(device, unclaimed),
+            SlotWaitOutcome::Aborted(_, reason) if reason == "sanitizer replay cancelled"
+        ));
+        slots
+            .execute_on_serving_worker(device, unclaimed, route_id, &[])
+            .expect("a worker passes a withdrawn slot");
+    }
+    assert_eq!(launched.load(Ordering::Acquire), 0);
+
+    let claimed = slots.next_token();
+    commit(claimed);
+    slots
+        .execute_on_serving_worker(devices[0], claimed, route_id, &[])
+        .expect("the first worker launches its rank's step");
+    assert!(!slots.withdraw_unclaimed(claimed, "sanitizer replay cancelled"));
+    slots
+        .execute_on_serving_worker(devices[1], claimed, route_id, &[])
+        .expect("the second worker still launches its rank's step");
+    for device in devices {
+        assert!(matches!(
+            slots.wait_or_take(device, claimed),
+            SlotWaitOutcome::Completed(Ok(()))
+        ));
+    }
+    assert_eq!(launched.load(Ordering::Acquire), 2);
 }
 
 /// A serving group wider than the sanitizer on one host (`TP4` serving on GPUs `0..3` under a

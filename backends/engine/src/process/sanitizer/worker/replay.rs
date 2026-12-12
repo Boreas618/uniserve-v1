@@ -55,13 +55,58 @@ struct HostOverlapReport {
     has_slots: bool,
     overlapping_gpus: usize,
     peer_driven_groups: Vec<(String, u64, u64, u8)>,
+    /// The serving epochs whose scheduler node this host is.
+    scheduler_epochs: Vec<(String, u64, u64)>,
+    /// This host's name among the session's hosts (`SanitizerSlotRegistry::identity`).
+    host: u64,
+}
+
+/// One overlapping serving epoch whose scheduler node takes no part in the sanitizer session:
+/// the session's host that asks that scheduler node for the slot over the epoch's peer link, and
+/// the groups to ask it across, which are those of every host of the session.
+#[derive(Serialize, Deserialize)]
+struct PeerAsk {
+    epoch: (String, u64, u64),
+    host: u64,
+    groups: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ClusterOverlapPlan {
     total_overlap_gpus: usize,
     all_peer_groups: Vec<(String, u64, u64, u8)>,
+    /// A serving epoch whose scheduler node is a host of this sanitizer session has that host
+    /// enqueue the slot across the epoch's peer-driven groups. Every other overlapping
+    /// peer-driven epoch is listed here, with the one host that asks its scheduler node.
+    asks: Vec<PeerAsk>,
     token: u64,
+}
+
+/// The asks of a step ([`PeerAsk`]): for each peer-driven epoch none of `parts` is the scheduler
+/// node of, the lowest-named host that overlaps it asks, across the groups every host overlaps.
+fn peer_asks(parts: &[HostOverlapReport]) -> Vec<PeerAsk> {
+    let mut asks: BTreeMap<(String, u64, u64), (u64, BTreeSet<u8>)> = BTreeMap::new();
+    for part in parts {
+        for (deployment, epoch, engine, group) in &part.peer_driven_groups {
+            let key = (deployment.clone(), *epoch, *engine);
+            if parts
+                .iter()
+                .any(|part| part.scheduler_epochs.contains(&key))
+            {
+                continue;
+            }
+            let (host, groups) = asks.entry(key).or_insert((part.host, BTreeSet::new()));
+            *host = (*host).min(part.host);
+            groups.insert(*group);
+        }
+    }
+    asks.into_iter()
+        .map(|(epoch, (host, groups))| PeerAsk {
+            epoch,
+            host,
+            groups: groups.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// How one sanitizer GPU step is launched, decided once for all ranks of every host.
@@ -90,6 +135,161 @@ struct StepSyncState {
     staged: Vec<(DeviceId, SanitizerSlotAction)>,
     dispatched: Option<HostDispatchOutcome>,
     aborted: Option<String>,
+    /// The committed slot of the step in progress, when every rank of the step is on this host:
+    /// a cancellation withdraws it while no serving worker has claimed a launch of it
+    /// ([`SanitizerSlotRegistry::withdraw_unclaimed`]), so the ranks waiting for the serving
+    /// workers stop waiting. A step that spans hosts is not withdrawn: ranks of it on another
+    /// host may have launched, and their collective completes only once every rank launched.
+    withdrawable: Option<(Arc<SanitizerSlotRegistry>, u64)>,
+}
+
+/// The host rendezvous of a replay's local expert-union ranks before each exchange launch of an
+/// eager step (`ops::Context::set_exchange`'s `meet`).
+///
+/// An exchange launch waits on its device for the same launch of every rank of the union, and
+/// the first use of a kernel takes a lock of the whole process and waits for its device to
+/// drain. A replay's eager step is where its kernels are first used, and the ranks of a union
+/// do not reach their exchange after the same work: a rank that holds only experts launches its
+/// exchange at once, while an attention rank first runs its attention and its products. Without
+/// a meeting the expert rank's device waits in the exchange, its thread waits for that device,
+/// and the attention rank's first use of a kernel waits for the process lock: neither ends.
+/// With it no rank launches an exchange before every rank has finished the first uses that
+/// precede its own, as a serving runner's warm-up forward is held.
+///
+/// Every rank of the union launches the same exchanges in the same order, so one round of the
+/// meeting is one exchange launch of every rank. A rank that fails, or a cancelled replay,
+/// aborts the meeting: the ranks waiting in it fail instead of waiting for a rank that will not
+/// come.
+pub(super) struct ExchangeMeeting {
+    parties: usize,
+    state: Mutex<ExchangeMeetingState>,
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct ExchangeMeetingState {
+    /// The ranks waiting in the current round.
+    waiting: usize,
+    /// The rounds every rank has met in.
+    rounds: u64,
+    aborted: Option<String>,
+}
+
+impl ExchangeMeeting {
+    pub(super) fn new(parties: usize) -> Arc<Self> {
+        Arc::new(Self {
+            parties,
+            state: Mutex::default(),
+            arrived: Condvar::new(),
+        })
+    }
+
+    /// Returns once every rank of the meeting has called this for the current round.
+    ///
+    /// # Errors
+    ///
+    /// Why the meeting was aborted.
+    pub(super) fn meet(&self) -> std::result::Result<(), String> {
+        let mut state = service::lock(&self.state);
+        if let Some(reason) = &state.aborted {
+            return Err(reason.clone());
+        }
+
+        state.waiting += 1;
+        if state.waiting == self.parties {
+            state.waiting = 0;
+            state.rounds += 1;
+            self.arrived.notify_all();
+            return Ok(());
+        }
+
+        let round = state.rounds;
+        while state.rounds == round && state.aborted.is_none() {
+            state = self
+                .arrived
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        match (state.rounds > round, &state.aborted) {
+            (true, _) => Ok(()),
+            (false, Some(reason)) => Err(reason.clone()),
+            (false, None) => Err("the expert exchange's meeting ended".to_owned()),
+        }
+    }
+
+    /// Fails the ranks waiting in the meeting and every later call with `reason`.
+    pub(super) fn abort(&self, reason: &str) {
+        let mut state = service::lock(&self.state);
+        state.aborted.get_or_insert_with(|| reason.to_owned());
+        self.arrived.notify_all();
+    }
+}
+
+/// Withdraws a replay's [`ExchangeMeeting`] from its runners when the replay ends, however it
+/// ends: a later replay meets under a meeting of its own.
+struct ExchangeMeetingGuard {
+    runners: Vec<Arc<Mutex<step::ModelRunner>>>,
+}
+
+impl Drop for ExchangeMeetingGuard {
+    fn drop(&mut self) {
+        for runner in &self.runners {
+            let runner = service::lock(runner);
+            Forward::graphs(&*runner).set_exchange_meet(None);
+        }
+    }
+}
+
+/// Gives the runners of a replay that exchange over an expert union one [`ExchangeMeeting`]
+/// (none when fewer than two of this host's ranks exchange), aborted when `cancel` fires.
+/// The meeting stays theirs until the returned guard drops.
+fn meet_at_exchanges(
+    runners: Vec<Arc<Mutex<step::ModelRunner>>>,
+    cancel: &Arc<CancelSignal>,
+) -> (Option<Arc<ExchangeMeeting>>, ExchangeMeetingGuard) {
+    // A runner states whether it exchanges as the meeting is set, so set a placeholder first
+    // and count; the real meeting needs the count.
+    let exchanging: Vec<Arc<Mutex<step::ModelRunner>>> = runners
+        .into_iter()
+        .filter(|runner| {
+            let runner = service::lock(runner);
+            Forward::graphs(&*runner).set_exchange_meet(None)
+        })
+        .collect();
+    if exchanging.len() < 2 {
+        return (
+            None,
+            ExchangeMeetingGuard {
+                runners: Vec::new(),
+            },
+        );
+    }
+
+    let meeting = ExchangeMeeting::new(exchanging.len());
+    for runner in &exchanging {
+        let meeting = Arc::clone(&meeting);
+        let meet: ops::collective::Meet = Arc::new(move || {
+            meeting.meet().map_err(|problem| ops::Error::Collective {
+                collective: "expert_exchange",
+                problem,
+            })
+        });
+        let runner = service::lock(runner);
+        Forward::graphs(&*runner).set_exchange_meet(Some(meet));
+    }
+
+    let on_cancel = Arc::downgrade(&meeting);
+    cancel.on_cancel(move || {
+        if let Some(meeting) = on_cancel.upgrade() {
+            meeting.abort("sanitizer replay cancelled");
+        }
+    });
+    (
+        Some(meeting),
+        ExchangeMeetingGuard {
+            runners: exchanging,
+        },
+    )
 }
 
 /// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
@@ -151,6 +351,7 @@ impl StepSync {
                 staged: Vec::new(),
                 dispatched: None,
                 aborted: None,
+                withdrawable: None,
             }),
             cv: Condvar::new(),
         });
@@ -172,7 +373,18 @@ impl StepSync {
         self.cv.notify_all();
     }
 
+    /// Withdraws the committed slot of the step in progress, if it may be
+    /// ([`StepSyncState::withdrawable`]).
+    fn withdraw_committed(&self, reason: &str) {
+        let committed = service::lock(&self.state).withdrawable.take();
+        if let Some((slots, token)) = committed {
+            let _ = slots.withdraw_unclaimed(token, reason);
+        }
+    }
+
     fn abort_from_cancel(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.withdraw_committed(&reason);
         let mut state = service::lock(&self.state);
         if state.in_host_dispatch {
             // The host dispatch coordinator monitors `cancel` directly before commit and must let
@@ -180,7 +392,7 @@ impl StepSync {
             return;
         }
         if state.aborted.is_none() {
-            state.aborted = Some(reason.into());
+            state.aborted = Some(reason);
         }
         state.staged.clear();
         self.cv.notify_all();
@@ -215,6 +427,7 @@ impl StepSync {
             if state.arrived == self.ranks {
                 let staged = std::mem::take(&mut state.staged);
                 state.in_host_dispatch = true;
+                state.withdrawable = None;
                 (my_round, my_index, Some(staged))
             } else {
                 (my_round, my_index, None)
@@ -312,7 +525,15 @@ impl StepSync {
                         }
                         state.round += 1;
                         state.arrived = 0;
+                        if !peers.spans_hosts() {
+                            state.withdrawable = Some((Arc::clone(&slots), token));
+                        }
                         self.cv.notify_all();
+                    }
+                    // A cancellation that fired while the step was being committed found
+                    // nothing to withdraw yet.
+                    if self.cancel.is_cancelled() {
+                        self.withdraw_committed("sanitizer replay cancelled");
                     }
                     return wait_slot_outcome(&slots, device, token);
                 }
@@ -380,7 +601,7 @@ fn wait_slot_outcome(slots: &SanitizerSlotRegistry, device: DeviceId, token: u64
             action.execute_direct_under(hold).map_err(Into::into)
         }
         SlotWaitOutcome::Aborted(_, reason) => {
-            bail!("committed sanitizer slot aborted unexpectedly: {reason}")
+            bail!("the committed sanitizer slot was withdrawn: {reason}")
         }
     }
 }
@@ -398,7 +619,7 @@ fn dispatch_host_step(
             bail!("sanitizer replay cancelled");
         }
         let local_devices: Vec<DeviceId> = staged.iter().map(|(device, _)| *device).collect();
-        let (overlapping_gpus, peer_driven_groups) = match slots.as_ref() {
+        let (overlapping_gpus, peer_driven_groups, scheduler_epochs) = match slots.as_ref() {
             Some(_) => {
                 let snap = overlapping_serving_routes(&local_devices, &[]);
                 let count = snap.expected_routes.len();
@@ -407,9 +628,9 @@ fn dispatch_host_step(
                     .into_iter()
                     .map(|((dep, epoch, eng), group)| (dep, epoch, eng, group.0))
                     .collect();
-                (count, peer_groups)
+                (count, peer_groups, snap.scheduler_epochs)
             }
-            None => (0, Vec::new()),
+            None => (0, Vec::new(), Vec::new()),
         };
 
         let leader_slots = slots.as_ref();
@@ -419,11 +640,14 @@ fn dispatch_host_step(
                     has_slots: slots.is_some(),
                     overlapping_gpus,
                     peer_driven_groups,
+                    scheduler_epochs,
+                    host: leader_slots.map_or(0, |registry| registry.identity()),
                 },
                 |parts| {
                     let all_have_slots = parts.iter().all(|part| part.has_slots);
                     let total_overlap_gpus: usize =
                         parts.iter().map(|part| part.overlapping_gpus).sum();
+                    let asks = peer_asks(&parts);
                     let mut all_peer_groups: Vec<(String, u64, u64, u8)> = parts
                         .into_iter()
                         .flat_map(|part| part.peer_driven_groups)
@@ -440,6 +664,7 @@ fn dispatch_host_step(
                     ClusterOverlapPlan {
                         total_overlap_gpus,
                         all_peer_groups,
+                        asks,
                         token,
                     }
                 },
@@ -486,11 +711,19 @@ fn dispatch_host_step(
             return Err(anyhow!(failure.reason));
         }
 
-        // Dispatch `SanitizerSlot` synchronously onto every overlapping scheduler-node `Route` on
-        // this host, dropping every `RouteDispatchLease` before Phase-1 wait. Comparing
-        // `snap.expected_routes != expected_map` closes the microsecond window where a route
-        // starts or closes between `register` and dispatch.
+        // Every overlapping serving route must have a party that enqueues the slot among its
+        // batches, or the registered step would wait for a worker that never comes:
+        // - a route whose scheduler node is this host is dispatched to synchronously here,
+        //   dropping every `RouteDispatchLease` before the Phase-1 wait;
+        // - a peer-driven route whose scheduler node is another host of this session is
+        //   dispatched to by that host, which was told its groups (`extra_peer_groups`);
+        // - a peer-driven route whose scheduler node takes no part in this session is asked for
+        //   the slot over the epoch's own peer link (`SlotAsks`), by the one host of the session
+        //   the agreement named for it.
+        // Comparing `snap.expected_routes != expected_map` closes the microsecond window where a
+        // route starts or closes between `register` and dispatch.
         let mut prepared_slots = Vec::new();
+        let mut asked_slots = Vec::new();
         let mut dispatch_err: Option<String> = None;
         {
             let snap = overlapping_serving_routes(&local_devices, &extra_peer_groups);
@@ -508,6 +741,44 @@ fn dispatch_host_step(
                         }
                     }
                 }
+                for ask in &plan.asks {
+                    if dispatch_err.is_some() || ask.host != registry.identity() {
+                        continue;
+                    }
+                    let epoch = &ask.epoch;
+                    let groups = ask.groups.iter().map(|&group| GroupId(group)).collect();
+                    let slot_asks = snap
+                        .peer_asks
+                        .iter()
+                        .find(|(asked, _)| asked == epoch)
+                        .and_then(|(_, slot_asks)| slot_asks.as_ref());
+                    let asked = match slot_asks {
+                        Some(slot_asks) => slot_asks.want(groups, token),
+                        None => Err("its peer link does not serve here".to_owned()),
+                    };
+                    match asked {
+                        Ok(asked) => {
+                            // The scheduler node logs the ask it enqueues and its decision
+                            // (`Route::peer_slot_ask`) under the same token.
+                            tracing::info!(
+                                epoch = epoch.1,
+                                engine = epoch.2,
+                                groups = ?ask.groups,
+                                token,
+                                "the sanitizer asked a serving epoch's scheduler node for a \
+                                 sanitizer slot"
+                            );
+                            asked_slots.push(asked);
+                        }
+                        Err(reason) => {
+                            dispatch_err = Some(format!(
+                                "asking the scheduler node of epoch {} of {} for the sanitizer \
+                                 slot failed: {reason}",
+                                epoch.1, epoch.0
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -522,12 +793,24 @@ fn dispatch_host_step(
                 }
             }
         }
+        if local_ok {
+            for asked in &mut asked_slots {
+                if let Err(reason) = asked.wait_phase1(&cancel_rx) {
+                    dispatch_err = Some(reason);
+                    local_ok = false;
+                    break;
+                }
+            }
+        }
         if !local_ok {
             let reason = dispatch_err
                 .clone()
                 .unwrap_or_else(|| "sanitizer slot Phase-1 aborted".to_owned());
             for prepared in prepared_slots.drain(..) {
                 prepared.abort(reason.clone());
+            }
+            for asked in asked_slots.drain(..) {
+                asked.abort(reason.clone());
             }
         }
 
@@ -536,6 +819,9 @@ fn dispatch_host_step(
             Err(failure) => {
                 for prepared in prepared_slots.drain(..) {
                     prepared.abort(failure.reason.clone());
+                }
+                for asked in asked_slots.drain(..) {
+                    asked.abort(failure.reason.clone());
                 }
                 for &device in &local_devices {
                     registry.remove_if_unclaimed(device, token);
@@ -550,6 +836,9 @@ fn dispatch_host_step(
             for prepared in prepared_slots {
                 prepared.proceed();
             }
+            for asked in asked_slots {
+                asked.proceed();
+            }
             return Ok(HostDispatchOutcome::Slot {
                 slots: Arc::clone(registry),
                 token,
@@ -560,6 +849,9 @@ fn dispatch_host_step(
             dispatch_err.unwrap_or_else(|| "peer host aborted sanitizer slot Phase-1".to_owned());
         for prepared in prepared_slots.drain(..) {
             prepared.abort(abort_reason.clone());
+        }
+        for asked in asked_slots.drain(..) {
+            asked.abort(abort_reason.clone());
         }
         for &device in &local_devices {
             registry.abort_before_commit(device, token, abort_reason.clone());
@@ -741,6 +1033,22 @@ pub(super) fn run_replay_suites_with_forced(
     let graphed_buckets = capture_shadow_buckets(ranks, candidates.as_deref_mut(), plan, peers)?;
     let cancel = peers.cancel_signal();
     let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
+
+    // The runner each rank's steps run on: its candidate's replacement, or its own.
+    let step_runners: Vec<Arc<Mutex<step::ModelRunner>>> = ranks
+        .iter()
+        .enumerate()
+        .map(|(index, rank)| {
+            let replacement = candidates
+                .as_deref()
+                .and_then(|candidates| candidates.get(index))
+                .and_then(|candidate| candidate.replacement.as_ref())
+                .map(|(_, runner, _, _)| Arc::clone(runner));
+            replacement.unwrap_or_else(|| Arc::clone(&rank.runner))
+        })
+        .collect();
+    let (meeting, _meeting_guard) = meet_at_exchanges(step_runners, cancel);
+    let meeting = meeting.as_ref();
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
 
     std::thread::scope(|scope| {
@@ -768,8 +1076,14 @@ pub(super) fn run_replay_suites_with_forced(
                             (&sync, &cancel, graphed_buckets, peers),
                         ),
                     );
-                    if outcome.is_ok() {
-                        sync_guard.finish();
+                    match &outcome {
+                        Ok(_) => sync_guard.finish(),
+                        // The other ranks may wait in an exchange's meeting for this one.
+                        Err(_) => {
+                            if let Some(meeting) = meeting {
+                                meeting.abort("a sanitizer rank of the expert union failed");
+                            }
+                        }
                     }
                     outcome
                 })
@@ -1133,6 +1447,16 @@ impl ReplaySide for RankSide<'_> {
 
 /// Runs every step of `plan` on `side`, injecting explicit `force_before` inputs (captured real
 /// tokens / observed follow-ups) and teacher-forcing onto `reference` outputs when provided.
+///
+/// A rank that holds no logits (an experts-only rank of a dedicated expert group) returns no
+/// outputs from its steps, and the suite's outputs are then `None`. It still executes every step:
+/// each step is one launch of every rank of the replay, which the other ranks meet it at
+/// ([`StepSync`]) and whose collectives complete only once it launched too.
+///
+/// # Errors
+///
+/// When a step fails, or when the side returns outputs for some steps of the plan and none for
+/// others: the suite's outputs would then no longer align with the plan's steps.
 pub(crate) fn run_replay_steps(
     side: &mut impl ReplaySide,
     plan: &ReplayPlan,
@@ -1141,6 +1465,8 @@ pub(crate) fn run_replay_steps(
     side.start(plan)?;
 
     let mut steps = Vec::with_capacity(plan.steps.len());
+    // The steps the side executed without host outputs, which a rank without logits does on all.
+    let mut silent_steps = 0_usize;
     // Align teacher-forcing by scored step ordinal so a predecessor reference captured under a
     // different `chunked_prefill_size` (different leading unscored prefill chunk count) still
     // feeds every scored decode/prefill step in exact semantic order.
@@ -1160,7 +1486,9 @@ pub(crate) fn run_replay_steps(
             .step(plan, index)
             .with_context(|| format!("replay step {index} ({})", step.label))?
         else {
-            return Ok(None);
+            // Nothing to keep or to teacher-force from; the following steps still run.
+            silent_steps += 1;
+            continue;
         };
 
         // Teacher-force subsequent steps onto `reference`'s next inputs whenever present.
@@ -1202,6 +1530,15 @@ pub(crate) fn run_replay_steps(
             }
         }
         steps.push(outputs);
+    }
+
+    if silent_steps > 0 && !steps.is_empty() {
+        bail!(
+            "a sanitizer rank returned outputs for {} of the replay's {} steps and none for the \
+             other {silent_steps}",
+            steps.len(),
+            plan.steps.len()
+        );
     }
     Ok((!steps.is_empty()).then_some(SuiteOutputs { steps }))
 }
@@ -1620,6 +1957,37 @@ pub(in crate::process::sanitizer) fn resolve_publish_baseline<E>(
         return Ok((existing, false));
     }
     Ok((calibrate()?, true))
+}
+
+/// Production cross-epoch tally of one host's ranks against the predecessor epoch's reference,
+/// shared by [`super::session::Session::succeed`] and behavioral tests.
+///
+/// The predecessor's reference is the logits of the replayed batch, one copy on each host the
+/// predecessor published it on; it is not a set of per-rank outputs. Every local rank that
+/// computes logits computes the logits of that same batch, whatever the target's layout and
+/// rank count, and is compared with the host's copy. `candidates` states, for each local rank,
+/// whether it computes logits and what it produced.
+///
+/// A host the predecessor did not span (one the target's layout newly joins) holds no copy
+/// (`reference == None`). Its ranks replay with every other rank, teacher-forced by the
+/// reference's skeleton, and the logits they compute are scored on no host; they are held to
+/// the hard gates alone ([`GateTally::unreferenced`]). The epoch is still compared, by the ranks
+/// of the hosts that hold the reference.
+pub(in crate::process::sanitizer) fn tally_against_predecessor(
+    plan: &ReplayPlan,
+    reference: Option<&SuiteOutputs>,
+    candidates: &[(bool, Option<&SuiteOutputs>)],
+) -> GateTally {
+    let Some(reference) = reference else {
+        return GateTally::unreferenced(plan, candidates);
+    };
+    let references: Vec<Option<&SuiteOutputs>> = candidates
+        .iter()
+        .map(|&(computes_logits, _)| computes_logits.then_some(reference))
+        .collect();
+    let produced: Vec<Option<&SuiteOutputs>> =
+        candidates.iter().map(|&(_, produced)| produced).collect();
+    GateTally::of_refs(plan, &references, &produced)
 }
 
 /// Phase of the free-running full pass that produces the reference outputs of a batch calibrated

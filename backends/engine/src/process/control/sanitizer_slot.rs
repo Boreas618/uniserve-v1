@@ -24,11 +24,21 @@
 //!      zero `stream.synchronize()` and zero host wait:
 //!      `E_pre.record(H_r) -> L_r.wait_event(E_pre) -> launch L_k on L_r -> E_post.record(L_r) -> H_r.wait_event(E_post)`
 //!      with `cuEventRecord(E_post, L_r)` strictly preceding `cuStreamWaitEvent(H_r, E_post)`.
+//!
+//!    Only the scheduler node of a serving epoch orders a job among every rank of a group, so
+//!    it is the one that enqueues the slot: for a sanitizer whose session spans its host, at
+//!    that host's dispatch; for a sanitizer that runs only on a peer host of the epoch, when the
+//!    peer asks it over the epoch's peer link (`executor::upstream::SlotAsks`). A step is
+//!    registered only once each overlapping route has one of the two.
 //! 3. If an overlapping serving route closes after `token` has already committed (mid-switch),
 //!    idempotent route-id removal (`note_serving_declined` / `note_serving_route_closed`) hands
 //!    the unclaimed action back to the sanitizer rank thread ([`SlotWaitOutcome::RunDirect`]) —
 //!    or lets a surviving co-resident serving route launch it — so sibling groups/hosts never
 //!    hang half-way through a multi-GPU collective.
+//! 4. A sanitizer that is cancelled stops waiting: before commit its coordinator aborts the
+//!    slot on every host, and after commit a sanitizer whose every rank is on this host
+//!    withdraws the step while no serving worker has claimed a launch of it
+//!    ([`SanitizerSlotRegistry::withdraw_unclaimed`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,18 +241,35 @@ impl RegistryState {
     }
 }
 
+/// The low bits of a token, which its registry counts in; the bits above them are the registry's
+/// identity among the processes of a deployment.
+const TOKEN_COUNT_BITS: u32 = 32;
+
 /// Process-owned registry coordinating `(device, token)` sanitizer steps between sanitizer rank
 /// threads and overlapping serving workers. Held inside `EpochContext` (zero global statics).
 pub(crate) struct SanitizerSlotRegistry {
-    next_token: AtomicU64,
+    /// The registry's identity in the high bits of every token it issues. A token names a slot
+    /// in the registry of every process a serving route or a sanitizer session spans, so the
+    /// tokens of two processes must never coincide: a worker classifies itself by `(device,
+    /// token)`, and a route keys its prepare barriers by token.
+    identity: u64,
+    next_count: AtomicU64,
     state: Mutex<RegistryState>,
     changed: Condvar,
 }
 
 impl Default for SanitizerSlotRegistry {
     fn default() -> Self {
+        use std::hash::{BuildHasher as _, Hasher as _};
+
+        // The standard library keys every `RandomState` from the operating system's random
+        // source, so the hash of nothing under a fresh one differs between processes.
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
         Self {
-            next_token: AtomicU64::new(1),
+            identity: random >> TOKEN_COUNT_BITS,
+            next_count: AtomicU64::new(1),
             state: Mutex::new(RegistryState::default()),
             changed: Condvar::new(),
         }
@@ -319,13 +346,22 @@ impl Drop for LaunchCompletionGuard<'_> {
 }
 
 impl SanitizerSlotRegistry {
-    /// Allocates a strictly positive process-unique slot token.
+    /// This registry's identity among the processes of a deployment: nonzero in the tokens it
+    /// issues, and how the hosts of a sanitizer session name one of themselves.
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    /// Allocates a nonzero slot token no other process of the deployment issues: this
+    /// registry's identity above its own count.
     pub(crate) fn next_token(&self) -> u64 {
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        if token == 0 {
-            self.next_token.fetch_add(1, Ordering::Relaxed)
-        } else {
-            token
+        let count_mask = (1_u64 << TOKEN_COUNT_BITS) - 1;
+        loop {
+            let count = self.next_count.fetch_add(1, Ordering::Relaxed) & count_mask;
+            let token = (self.identity << TOKEN_COUNT_BITS) | count;
+            if token != 0 {
+                return token;
+            }
         }
     }
 
@@ -518,6 +554,45 @@ impl SanitizerSlotRegistry {
             entry.status = SlotStatus::Aborted(reason);
             self.changed.notify_all();
         }
+    }
+
+    /// Withdraws `token` from every device of this host, committed or not, when its sanitizer
+    /// is cancelled, provided no serving worker has claimed any of its launches yet: each entry
+    /// becomes aborted, which hands its unlaunched action back to its sanitizer rank thread
+    /// ([`SlotWaitOutcome::Aborted`]) and lets a serving worker that arrives later pass the slot
+    /// without launching. Returns whether it withdrew.
+    ///
+    /// Once a worker claimed one launch of the step, the others must launch too (a collective
+    /// launched on some ranks only never completes on the device), so nothing is withdrawn then.
+    /// For the same reason the caller withdraws only a step whose every rank is on this host.
+    pub(crate) fn withdraw_unclaimed(&self, token: u64, reason: &str) -> bool {
+        let mut state = lock(&self.state);
+        let mut entries = state
+            .entries
+            .iter()
+            .filter(|&(&(_, held), _)| held == token)
+            .map(|(_, entry)| entry)
+            .peekable();
+        // An entry handed off to its sanitizer rank thread, which did not take it yet, is as
+        // unclaimed as one no serving worker reached.
+        let unclaimed = entries.peek().is_some()
+            && entries.all(|entry| {
+                entry.action.is_some()
+                    && matches!(entry.status, SlotStatus::Registered | SlotStatus::Handoff)
+            });
+        if !unclaimed {
+            return false;
+        }
+
+        for (&(_, held), entry) in &mut state.entries {
+            if held == token {
+                entry.hold = None;
+                entry.status = SlotStatus::Aborted(reason.to_owned());
+            }
+        }
+        state.token_holds.remove(&token);
+        self.changed.notify_all();
+        true
     }
 
     /// Idempotently records that serving route `route_id` on `device` exited or cancelled
