@@ -150,7 +150,7 @@ pub(in crate::server::sessions) enum Notice {
         endpoint: String,
         result: Result<storage::protocol::Bandwidths, String>,
     },
-    /// Buffer-pool thread finished computing a migration import's copy manifest off the main loop.
+    /// The import planner's thread finished computing a migration import's copy manifest.
     ImportPlanned {
         number: u64,
         elapsed: Duration,
