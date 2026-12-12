@@ -955,6 +955,10 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
             proto::request::Event::MediaProgress {
                 phase: "denoising".to_owned(),
                 completed_steps: video_jobs::TOTAL_STEPS,
+                elapsed: Some(proto::request::Elapsed {
+                    queued_s: 0.5,
+                    phase_s: 2.0,
+                }),
             },
             video_jobs::artifact(made.clone()),
             proto::request::Event::Finished {

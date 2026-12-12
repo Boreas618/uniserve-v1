@@ -1146,7 +1146,10 @@ message JobCreate {
 message JobList {}
 
 // The record of a background request, as `hlse::handler::Job` states it.
-// Timestamps are Unix seconds.
+// Timestamps are Unix seconds. `stage_durations` and `inference_time_s` sum
+// what the request's progress reports state (`MediaProgress.elapsed`): the
+// seconds it spent in each phase and waiting for admission (`queued`), and
+// the seconds it spent in its phases together.
 message JobRecord {
   string id = 1;
   string model = 2;
@@ -2090,9 +2093,22 @@ message PromptLogprobs {
   repeated hlse.common.PositionLogprobs positions = 1;
 }
 
+// A landed call of a media request: the phase the call belongs to and the
+// denoising steps landed. `elapsed` accounts for the request's time on the
+// engine since its previous report (since its arrival, for its first); a
+// report of an engine that measures no time states none.
 message MediaProgress {
   string phase = 1;
   uint32 completed_steps = 2;
+  Elapsed elapsed = 3;
+}
+
+// The time between two progress reports of a media request: `queued_s`
+// seconds the request waited for an admission, then `phase_s` seconds it
+// spent in the phase of the call the later report states.
+message Elapsed {
+  double queued_s = 1;
+  double phase_s = 2;
 }
 
 // A generated artifact: its bytes are the shared memory whose descriptor
