@@ -166,13 +166,7 @@ impl Moe {
     /// checkpoint stores them in ([`Stacks`]), at the rank `mesh` places.
     pub fn new(stacks: Stacks, routing: Routing, held: &Held, mesh: &DeviceMesh) -> Result<Self> {
         let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
-        let identity_slots = held.first == 0
-            && held.experts.len() == routing.experts
-            && held
-                .experts
-                .iter()
-                .enumerate()
-                .all(|(slot, &expert)| slot == expert);
+        let identity_slots = held.identity(routing.experts);
         let exchanges = mesh.exchanges_experts();
 
         Ok(Self {

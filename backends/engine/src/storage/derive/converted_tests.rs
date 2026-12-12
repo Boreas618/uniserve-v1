@@ -472,13 +472,10 @@ fn assert_converted_bytes(
     assert_eq!(weight.apply(&staging), expected, "{label}");
 }
 
-/// A 3D stacked checkpoint tensor (`[experts, 2 * inter, hidden]` for `gate_up_proj` and
-/// `[experts, hidden, inter]` for `down_proj`, `Held::stacked` format) holds every
-/// expert as its own encoded group under the same logical tensor name. Splitting TP1 -> TP2
-/// and joining TP2 -> TP1 must convert every expert bit-exact, both for aligned widths
-/// (`inter = 128`) and unaligned padded widths (`inter = 192` -> `96` padded to `128`).
+/// Each expert is a separate encoding group. After a tensor degree change, the bytes of every
+/// projection shard must match a direct checkpoint load, including interleaved rows and padding.
 #[test]
-fn a_stacked_3d_expert_tensor_converts_between_tp1_and_tp2_for_every_expert() {
+fn stacked_experts_derive_each_shard_from_other_degrees_and_layouts() {
     let up_gate_layout = UP_GATE.padded(128, 1);
     let down_layout =
         Layout::new(Rows::Shuffled { gated: false }, Tiles::BlockMajorK).padded(1, 64);
@@ -510,7 +507,7 @@ fn a_stacked_3d_expert_tensor_converts_between_tp1_and_tp2_for_every_expert() {
 
         // Helper matching `Held::stacked` for `gate_up_proj`: per expert, up rows then gate
         // rows of `col_start..col_start + width`.
-        let load_up_gate = |col_start: usize, width: usize| {
+        let load_up_gate = |col_start: usize, width: usize, layout: Layout| {
             let mut parts = Vec::with_capacity(experts * 2);
             for expert in 0..experts {
                 let base = (expert * 2 * inter * hidden) as u64;
@@ -542,12 +539,12 @@ fn a_stacked_3d_expert_tensor_converts_between_tp1_and_tp2_for_every_expert() {
                     parts,
                     shape: shape.clone(),
                 },
-                up_gate_layout,
+                layout,
                 &shape,
             )
         };
 
-        let load_down = |col_start: usize, width: usize| {
+        let load_down = |col_start: usize, width: usize, layout: Layout| {
             let parts = (0..experts)
                 .map(|expert| {
                     let base = (expert * hidden * inter) as u64;
@@ -570,67 +567,84 @@ fn a_stacked_3d_expert_tensor_converts_between_tp1_and_tp2_for_every_expert() {
                     parts,
                     shape: shape.clone(),
                 },
-                down_layout,
+                layout,
                 &shape,
             )
         };
 
-        let half = inter / 2;
-        let (ug_full_k, ug_full_b) = load_up_gate(0, inter);
-        let (ug_r0_k, ug_r0_b) = load_up_gate(0, half);
-        let (ug_r1_k, ug_r1_b) = load_up_gate(half, half);
-        assert_converted_bytes(
-            &[(0, ug_full_k.clone(), ug_full_b.clone())],
-            1,
-            &ug_r0_k,
-            &ug_r0_b,
-            &format!("gate_up inter={inter} TP1->TP2 rank0"),
-        );
-        assert_converted_bytes(
-            &[(0, ug_full_k.clone(), ug_full_b.clone())],
-            1,
-            &ug_r1_k,
-            &ug_r1_b,
-            &format!("gate_up inter={inter} TP1->TP2 rank1"),
-        );
-        assert_converted_bytes(
-            &[
-                (0, ug_r0_k.clone(), ug_r0_b.clone()),
-                (1, ug_r1_k.clone(), ug_r1_b.clone()),
-            ],
-            2,
-            &ug_full_k,
-            &ug_full_b,
-            &format!("gate_up inter={inter} TP2->TP1"),
-        );
-
-        let (dn_full_k, dn_full_b) = load_down(0, inter);
-        let (dn_r0_k, dn_r0_b) = load_down(0, half);
-        let (dn_r1_k, dn_r1_b) = load_down(half, half);
-        assert_converted_bytes(
-            &[(0, dn_full_k.clone(), dn_full_b.clone())],
-            1,
-            &dn_r0_k,
-            &dn_r0_b,
-            &format!("down inter={inter} TP1->TP2 rank0"),
-        );
-        assert_converted_bytes(
-            &[(0, dn_full_k.clone(), dn_full_b.clone())],
-            1,
-            &dn_r1_k,
-            &dn_r1_b,
-            &format!("down inter={inter} TP1->TP2 rank1"),
-        );
-        assert_converted_bytes(
-            &[
-                (0, dn_r0_k.clone(), dn_r0_b.clone()),
-                (1, dn_r1_k.clone(), dn_r1_b.clone()),
-            ],
-            2,
-            &dn_full_k,
-            &dn_full_b,
-            &format!("down inter={inter} TP2->TP1"),
-        );
+        // Use the checkpoint as the reference for each shard to detect symmetric conversion errors.
+        let interleaved = Rows::Interleaved { block: 8 };
+        let blocked = |column_major| Tiles::Blocked {
+            rows: 64,
+            columns: 32,
+            width: 8,
+            column_major,
+        };
+        let xor = Tiles::Xor {
+            rows: 64,
+            width: 8,
+            period: 4,
+        };
+        let projections = [
+            (
+                up_gate_layout,
+                Layout::new(interleaved, blocked(false)),
+                Layout::new(interleaved, xor),
+            ),
+            (
+                down_layout,
+                Layout::new(Rows::Stored, blocked(true)),
+                Layout::new(Rows::Stored, xor),
+            ),
+            (
+                Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled),
+                Layout::new(Rows::Stored, Tiles::SwizzledK),
+                Layout::new(Rows::Stored, Tiles::Swizzled),
+            ),
+        ];
+        for (projection, (standard, tiled, swizzled)) in projections.into_iter().enumerate() {
+            for layout in [tiled, swizzled] {
+                let shards = |degree: usize| {
+                    let width = inter / degree;
+                    let order = if degree <= 2 {
+                        standard
+                    } else {
+                        layout.padded(1, 16)
+                    };
+                    (0..degree)
+                        .map(|rank| {
+                            let (key, bytes) = if projection == 0 {
+                                load_up_gate(rank * width, width, order)
+                            } else {
+                                load_down(rank * width, width, order)
+                            };
+                            (rank as u8, key, bytes)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let degrees = [1, 2, 4, 8].map(shards);
+                for pair in degrees.windows(2) {
+                    if pair[0].len() == 1 && layout != tiled {
+                        continue;
+                    }
+                    for (source, target) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
+                        for (rank, key, bytes) in target {
+                            assert_converted_bytes(
+                                source,
+                                source.len() as u8,
+                                key,
+                                bytes,
+                                &format!(
+                                    "projection {projection} TP{} -> TP{} rank {rank}",
+                                    source.len(),
+                                    target.len()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

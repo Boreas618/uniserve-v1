@@ -61,6 +61,7 @@ pub enum Stacks {
     /// F32 each, the largest calibrated scale over every expert of the block, so a token is
     /// encoded once whichever rank holds its experts).
     Nvfp4 {
+        product: Box<dyn Nvfp4Product>,
         up_gate: Encoded,
         down: Encoded,
         hidden_scale: Tensor,
@@ -96,10 +97,29 @@ pub struct Routes<'a> {
     pub norm: (&'a Tensor, f32),
 }
 
-/// Borrowed NVFP4 routed-expert stacks in [`Nvfp4FusedMoe`] layout (`up_gate` in
-/// [`Nvfp4FusedMoe::UP_GATE`] / [`Nvfp4FusedMoe::UP_GATE_SCALES`], `down` in
-/// [`Nvfp4FusedMoe::DOWN`] / [`Nvfp4FusedMoe::DOWN_SCALES`]), shared with open-time fused packers
-/// so they never load a second copy of the checkpoint's routed experts.
+/// The expert product declares the value and block-scale layouts of both projections.
+/// Fused and ordinary forwards share the matrices the loader registers in those layouts.
+pub trait Nvfp4Product: Send + Sync {
+    fn up_gate(&self) -> (Layout, Layout);
+    fn down(&self) -> (Layout, Layout);
+    fn forward(&self, args: Nvfp4FusedMoeArgs<'_>) -> Result<()>;
+}
+
+impl Nvfp4Product for Nvfp4FusedMoe {
+    fn up_gate(&self) -> (Layout, Layout) {
+        (Self::UP_GATE, Self::UP_GATE_SCALES)
+    }
+
+    fn down(&self) -> (Layout, Layout) {
+        (Self::DOWN, Self::DOWN_SCALES)
+    }
+
+    fn forward(&self, args: Nvfp4FusedMoeArgs<'_>) -> Result<()> {
+        call::<Self>(args)
+    }
+}
+
+/// Fused kernels borrow the four matrices and their quantization scales from the expert product.
 #[derive(Clone, Copy)]
 pub struct Nvfp4Stacks<'a> {
     pub up_gate: &'a Encoded,
@@ -117,6 +137,7 @@ impl Stacks {
                 down,
                 hidden_scale,
                 gated_scale,
+                ..
             } => Some(Nvfp4Stacks {
                 up_gate,
                 down,
@@ -189,7 +210,8 @@ impl Stacks {
                 down,
                 hidden_scale,
                 gated_scale,
-            } => call::<Nvfp4FusedMoe>(Nvfp4FusedMoeArgs {
+                product,
+            } => product.forward(Nvfp4FusedMoeArgs {
                 hidden,
                 hidden_scale,
                 up_gate: &up_gate.values,
@@ -237,6 +259,11 @@ impl Stacks {
 const UP_GATE: [&str; 2] = ["up_proj", "gate_proj"];
 
 impl Held {
+    /// Direct expert indexing requires all experts on this rank in expert-id order.
+    pub fn identity(&self, vocabulary: usize) -> bool {
+        self.first == 0 && self.experts.iter().copied().eq(0..vocabulary)
+    }
+
     /// The held experts' BF16 stacks from a Hugging Face checkpoint's own stacks at `experts`:
     /// `gate_up_proj` of `[vocabulary, 2 · intermediate, hidden]` (each expert's gate rows, then
     /// its up rows) and `down_proj` of `[vocabulary, hidden, intermediate]` (Qwen3.6's routed
@@ -293,6 +320,24 @@ impl Held {
         (vocabulary, hidden): (usize, usize),
         columns: &Range<usize>,
     ) -> Result<Stacks> {
+        self.modules_with(
+            experts,
+            quantization,
+            (vocabulary, hidden),
+            columns,
+            Nvfp4FusedMoe,
+        )
+    }
+
+    /// Only NVFP4 weights with NVFP4 activations use the supplied product and layouts.
+    pub fn modules_with(
+        &self,
+        experts: &Weights<'_>,
+        quantization: &Quantization,
+        (vocabulary, hidden): (usize, usize),
+        columns: &Range<usize>,
+        product: impl Nvfp4Product + 'static,
+    ) -> Result<Stacks> {
         let first = self.experts.first().copied().unwrap_or(0);
         let scheme = quantization.scheme(&experts.at(first).at(UP_GATE[0]))?;
         let stack = Stack {
@@ -319,30 +364,25 @@ impl Held {
                     )));
                 }
                 let all: Vec<usize> = (0..vocabulary).collect();
+                let (up_gate, up_gate_scales) = product.up_gate();
+                let (down, down_scales) = product.down();
                 Ok(Stacks::Nvfp4 {
+                    product: Box::new(product),
                     up_gate: Encoded {
-                        values: stack.up_gate(
-                            fields.values,
-                            (1, 2),
-                            (DType::U8, Nvfp4FusedMoe::UP_GATE),
-                        )?,
+                        values: stack.up_gate(fields.values, (1, 2), (DType::U8, up_gate))?,
                         scales: stack.up_gate(
                             fields.block_scale,
                             (1, NVFP4_BLOCK),
-                            (DType::Fp8, Nvfp4FusedMoe::UP_GATE_SCALES),
+                            (DType::Fp8, up_gate_scales),
                         )?,
                         scale: stack.scales(&self.experts, &UP_GATE, fields.tensor_scale)?,
                     },
                     down: Encoded {
-                        values: stack.down(
-                            fields.values,
-                            (1, 2),
-                            (DType::U8, Nvfp4FusedMoe::DOWN),
-                        )?,
+                        values: stack.down(fields.values, (1, 2), (DType::U8, down))?,
                         scales: stack.down(
                             fields.block_scale,
                             (1, NVFP4_BLOCK),
-                            (DType::Fp8, Nvfp4FusedMoe::DOWN_SCALES),
+                            (DType::Fp8, down_scales),
                         )?,
                         scale: stack.down_scale(&self.experts, fields.tensor_scale)?,
                     },

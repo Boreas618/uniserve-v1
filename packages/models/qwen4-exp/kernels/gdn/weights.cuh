@@ -8,10 +8,8 @@
 // W[R, K] is cut into tiles of `tile` rows; a tile's K step (16 elements) is two 16-byte columns,
 // each the tile's row groups of 8 rows x 16 bytes; the last tile keeps only the row groups it
 // needs. Tile-major stores a tile's K steps contiguously ([tile][K step][tile bytes]); step-major
-// stores one K step of every tile contiguously ([K step][tile][tile bytes]). The routed experts'
-// NVFP4 weights are packed per expert, part (64 intermediate channels, the last part of a rank
-// whose channels are no multiple of 64 holding 32) and K step or row tile, each followed by its
-// block scales in the 128x4 order the block-scaled tensor cores read.
+// stores one K step of every tile contiguously ([K step][tile][tile bytes]).
+// Prefill and decode borrow the same routed NVFP4 values and block scales.
 //
 // Both modules are compiled once per rank shape of the layer's tensor split
 // (`layers::ops::DeltaShape`); the build defines its constants for every unit (`chain_build.py`,
@@ -64,17 +62,10 @@ constexpr int T_MAX = 256, SPAN_MAX = 4;
 // down columns and every block scale of them, so silu(0) * 0 adds nothing); TAIL_Q of the tail's
 // two 16-channel blocks hold channels.
 constexpr int NFULL = ED / 64, TAIL = ED % 64, NPART = NFULL + (TAIL ? 1 : 0), TAIL_Q = TAIL / 16;
-// Bytes of one expert's packed GEMM1 (gate and up: per K step of 64) and GEMM2 (down: per
+// Shared-memory bytes of one expert's GEMM1 (gate and up: per K step of 64) and GEMM2 (down: per
 // 128-row tile) weights of part j, the same for both: a full part's 2 columns of 16 row groups,
-// the tail's 1 of 16 (GEMM2) or 2 of 8 (GEMM1), and their 512-byte block-scale chunk; see
-// `pack.cu`.
+// the tail's 1 of 16 (GEMM2) or 2 of 8 (GEMM1), and their 512-byte block-scale chunk.
 __host__ __device__ constexpr int PB(int j) { return j < NFULL ? 4608 : 2560; }
-constexpr int W13_E = 40 * (NFULL * 4608 + (TAIL ? 2560 : 0)), W2_E = 20 * (NFULL * 4608 + (TAIL ? 2560 : 0));
-// Part j's offset in an expert's bytes: only the last part (j < NPART <= 3) may be the tail, so every part before j
-// is a full one.
-__host__ __device__ constexpr int W13_OFF(int j) { return j == 0 ? 0 : j == 1 ? 40 * 4608 : 2 * 40 * 4608; }
-__host__ __device__ constexpr int W2_OFF(int j) { return j == 0 ? 0 : j == 1 ? 20 * 4608 : 2 * 20 * 4608; }
-
 static_assert(RANKS >= 2 && RANKS <= 32, "the all-reduces track the ranks' slots in one 32-bit mask");
 static_assert(KH >= 1 && VH % KH == 0, "whole groups of value heads over each key head");
 static_assert(2 * VH <= 128, "the b and a rows of the value heads share one 128-row group");
@@ -115,8 +106,6 @@ struct WeightLayout {
   uint64_t scales;     // activation scales of the experts' two products, [2] f32
   uint64_t alpha1;     // per expert the GEMM1 output scales of its gate and up rows, [512][2] f32
   uint64_t alpha2;     // per expert the GEMM2 output scale, [512] f32
-  uint64_t w13;        // routed experts' gate and up, NVFP4, W13_E bytes an expert
-  uint64_t w2;         // routed experts' down, NVFP4, W2_E bytes an expert
   uint64_t total;
 };
 
@@ -148,14 +137,10 @@ constexpr WeightLayout make_weight_layout() {
   L.scales = take(2 * 4);
   L.alpha1 = take(NE * 2 * 4);
   L.alpha2 = take(NE * 4);
-  L.w13 = take((uint64_t)NE * W13_E);
-  L.w2 = take((uint64_t)NE * W2_E);
   L.total = at;
   return L;
 }
 constexpr WeightLayout kW = make_weight_layout();
 // The bytes the package allocates for each shape it builds (`src/gdn.rs`'s `Layout::of`).
-static_assert(RANKS != 4 || kW.total == 454136064, "sync Layout::of in gdn.rs (and test_fused_gdn_layer_kernel.py)");
-static_assert(RANKS != 8 || kW.total == 295641344, "sync Layout::of in gdn.rs");
 
 }  // namespace gdn

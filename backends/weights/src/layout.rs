@@ -16,7 +16,8 @@ fn tile_width(tiles: Tiles, cols: usize) -> usize {
     match tiles {
         Tiles::RowMajor => cols,
         Tiles::BlockMajorK => BLOCK_MAJOR_K_COLS,
-        Tiles::Swizzled => SWIZZLE_COLS,
+        Tiles::Swizzled | Tiles::SwizzledK => SWIZZLE_COLS,
+        Tiles::Blocked { width, .. } | Tiles::Xor { width, .. } => width as usize,
     }
 }
 
@@ -45,7 +46,7 @@ fn visit_row_pairs(
                 }
             }
         }
-        Rows::Stored | Rows::Shuffled { .. } => {
+        Rows::Stored | Rows::Shuffled { .. } | Rows::Interleaved { .. } => {
             for (r, &held_row) in dest_rows.iter().enumerate() {
                 visit(r, held_row)?;
             }
@@ -80,8 +81,44 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
             format!("layout `{layout}` states each row zero times"),
         ));
     }
+    if let Rows::Interleaved { block } = layout.rows
+        && (block == 0 || !rows.is_multiple_of(2 * block as usize))
+    {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` cannot interleave {rows} rows"),
+        ));
+    }
     // The tiles arrange the padded matrix.
     let (_, padded_cols) = layout.padding.whole((rows, cols));
+    let valid = match layout.tiles {
+        Tiles::Blocked {
+            rows,
+            columns,
+            width,
+            ..
+        } => {
+            rows != 0
+                && columns != 0
+                && width != 0
+                && columns.is_multiple_of(width)
+                && padded_cols.is_multiple_of(width as usize)
+        }
+        Tiles::Xor {
+            rows,
+            width,
+            period,
+        } => {
+            rows != 0 && width != 0 && period != 0 && padded_cols.is_multiple_of(2 * width as usize)
+        }
+        _ => true,
+    };
+    if !valid {
+        return Err(Error::weight(
+            tensor,
+            format!("invalid tile dimensions for {shape:?} in `{layout}`"),
+        ));
+    }
     if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(BLOCK_MAJOR_K_COLS) {
         return Err(Error::weight(
             tensor,
@@ -458,6 +495,16 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
 fn held_rows(order: Rows, rows: usize) -> Vec<usize> {
     match order {
         Rows::Stored | Rows::Expanded { .. } => (0..rows).collect(),
+        Rows::Interleaved { block } => {
+            let width = block as usize;
+            let half = rows / 2;
+            (0..rows)
+                .map(|r| {
+                    let in_half = r % half;
+                    (2 * (in_half / width) + usize::from(r < half)) * width + in_half % width
+                })
+                .collect()
+        }
         Rows::Shuffled { gated } => {
             let half = rows / 2;
             (0..rows)
@@ -482,13 +529,42 @@ fn held_position(tiles: Tiles, rows: usize, cols: usize, row: usize, c: usize) -
         // `[cols / 64, rows, 64]`.
         Tiles::BlockMajorK => (c / 64 * rows + row) * 64 + c % 64,
         // The 128x4 atom over columns padded to 4 ([`Tiles::Swizzled`]).
-        Tiles::Swizzled => {
-            let padded_cols = cols.div_ceil(4) * 4;
-            (row / 128) * (128 * padded_cols)
-                + (row % 32) * 16
-                + ((row % 128) / 32) * 4
-                + (c / 4) * 512
-                + c % 4
+        Tiles::Swizzled | Tiles::SwizzledK => {
+            let tile = if tiles == Tiles::SwizzledK {
+                (c / 4) * rows.div_ceil(128) + row / 128
+            } else {
+                (row / 128) * cols.div_ceil(4) + c / 4
+            };
+            tile * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + c % 4
+        }
+        Tiles::Blocked {
+            rows: m,
+            columns: n,
+            width,
+            column_major,
+        } => {
+            let (m, n, width) = (m as usize, n as usize, width as usize);
+            let (top, left) = (row / m * m, c / n * n);
+            // Edge tiles are unpadded. Full tile rows and columns span the corresponding matrix dimension.
+            let height = m.min(rows - top);
+            let base = if column_major {
+                left * rows + top * n.min(cols - left)
+            } else {
+                top * cols + left * height
+            };
+            base + ((c - left) / width * height + row - top) * width + c % width
+        }
+        Tiles::Xor {
+            rows: m,
+            width,
+            period,
+        } => {
+            let (m, width) = (m as usize, width as usize);
+            let top = row / m * m;
+            let height = m.min(rows - top);
+            let pair = width * 2;
+            let lane = ((c / width) & 1) ^ (((row - top) / period as usize) & 1);
+            top * cols + (c / pair * height + row - top) * pair + lane * width + c % width
         }
     }
 }
@@ -706,8 +782,31 @@ mod tests {
             Rows::Stored,
             Rows::Shuffled { gated: false },
             Rows::Shuffled { gated: true },
+            Rows::Interleaved { block: 8 },
         ];
-        let tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+        let tiles = [
+            Tiles::RowMajor,
+            Tiles::BlockMajorK,
+            Tiles::Swizzled,
+            Tiles::SwizzledK,
+            Tiles::Blocked {
+                rows: 64,
+                columns: 32,
+                width: 8,
+                column_major: false,
+            },
+            Tiles::Blocked {
+                rows: 64,
+                columns: 32,
+                width: 8,
+                column_major: true,
+            },
+            Tiles::Xor {
+                rows: 64,
+                width: 16,
+                period: 4,
+            },
+        ];
         rows.iter()
             .flat_map(|rows| tiles.iter().map(|tiles| Layout::new(*rows, *tiles)))
             .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
